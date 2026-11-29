@@ -24,7 +24,7 @@ export interface TerminalSpawnResult {
 }
 
 export type TerminalStreamEvent =
-  | { kind: "data"; bytes: number[]; seq: number }
+  | { kind: "data"; bytes: Uint8Array | number[]; seq?: number }
   | { kind: "exit"; exitCode?: number | null; signal?: string | null }
   | { kind: "error"; message: string };
 

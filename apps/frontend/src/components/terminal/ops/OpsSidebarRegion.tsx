@@ -87,9 +87,11 @@ export function OpsSidebarRegion({
     undefined,
   );
   const onNotifyRef = useRef(onNotify);
+  const tRef = useRef(t);
   useEffect(() => {
     onNotifyRef.current = onNotify;
-  }, [onNotify]);
+    tRef.current = t;
+  }, [onNotify, t]);
 
   // Initial load + live tunnel status event subscription
   useEffect(() => {
@@ -116,13 +118,16 @@ export function OpsSidebarRegion({
       const host = store.getState().hosts.find((item) => item.id === runtime.hostId);
       if (host?.notifyOnStatusChange && prevState !== runtime.state) {
         if (runtime.state === "connected") {
-          onNotifyRef.current(t("ops.toast.tunnelConnected", { value0: host.name }));
+          onNotifyRef.current(tRef.current("ops.toast.tunnelConnected", { value0: host.name }));
         } else if (runtime.state === "error") {
           onNotifyRef.current(
-            t("ops.toast.tunnelError", { value0: host.name, value1: runtime.lastError ?? "" }),
+            tRef.current("ops.toast.tunnelError", {
+              value0: host.name,
+              value1: runtime.lastError ?? "",
+            }),
           );
         } else if (runtime.state === "disconnected" && prevState === "connected") {
-          onNotifyRef.current(t("ops.toast.tunnelDisconnected", { value0: host.name }));
+          onNotifyRef.current(tRef.current("ops.toast.tunnelDisconnected", { value0: host.name }));
         }
       }
     });
@@ -132,7 +137,7 @@ export function OpsSidebarRegion({
       window.removeEventListener("nodalstudio:ops-sync-updated", handleSyncUpdated);
       void unlistenPromise.then((dispose) => dispose(), () => {});
     };
-  }, [api, store, t]);
+  }, [api, store]);
 
   const handleSelectFilter = useCallback(
     (next: OpsFilter) => {
@@ -161,28 +166,40 @@ export function OpsSidebarRegion({
   const handleDeleteHost = useCallback(
     async (host: SshHostProfile) => {
       if (!window.confirm(t("ops.confirmDeleteHost", { value0: host.name }))) return;
-      await api.deleteHost(host.id);
-      store.getState().removeHost(host.id);
-      onNotify(t("ops.toast.hostDeleted", { value0: host.name }));
+      try {
+        await api.deleteHost(host.id);
+        store.getState().removeHost(host.id);
+        onNotify(t("ops.toast.hostDeleted", { value0: host.name }));
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err));
+      }
     },
     [api, onNotify, store, t],
   );
 
   const handleDuplicateHost = useCallback(
     async (host: SshHostProfile) => {
-      const copy = await api.duplicateHost(host.id);
-      store.getState().upsertHost(copy);
-      onNotify(t("ops.toast.hostDuplicated", { value0: copy.name }));
+      try {
+        const copy = await api.duplicateHost(host.id);
+        store.getState().upsertHost(copy);
+        onNotify(t("ops.toast.hostDuplicated", { value0: copy.name }));
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err));
+      }
     },
     [api, onNotify, store, t],
   );
 
   const handleTogglePinHost = useCallback(
     async (host: SshHostProfile) => {
-      const saved = await api.saveHost({ profile: { ...host, pinned: !host.pinned } });
-      store.getState().upsertHost(saved);
+      try {
+        const saved = await api.saveHost({ profile: { ...host, pinned: !host.pinned } });
+        store.getState().upsertHost(saved);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err));
+      }
     },
-    [api, store],
+    [api, onNotify, store],
   );
 
   const handleToggleRuleEnabled = useCallback(
@@ -190,17 +207,25 @@ export function OpsSidebarRegion({
       const nextTunnels = host.tunnels.map((rule) =>
         rule.id === ruleId ? { ...rule, enabled: !rule.enabled } : rule,
       );
-      const saved = await api.saveHost({ profile: { ...host, tunnels: nextTunnels } });
-      store.getState().upsertHost(saved);
+      try {
+        const saved = await api.saveHost({ profile: { ...host, tunnels: nextTunnels } });
+        store.getState().upsertHost(saved);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err));
+      }
     },
-    [api, store],
+    [api, onNotify, store],
   );
 
   const handleToggleTunnel = useCallback(
     async (host: SshHostProfile) => {
       const current = store.getState().runtimes[host.id];
       if (isTunnelActive(current)) {
-        await api.disconnectTunnel(host.id);
+        try {
+          await api.disconnectTunnel(host.id);
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : String(err));
+        }
         return;
       }
       try {
@@ -336,7 +361,11 @@ export function OpsSidebarRegion({
         onImportSshConfig={() => setImportOpen(true)}
         onCreateTag={() => setTagModal({})}
         onEditTag={(tag) => setTagModal({ tag })}
-        onDisconnectAll={() => void api.disconnectAllTunnels()}
+        onDisconnectAll={() => {
+          void api.disconnectAllTunnels().catch((err: unknown) => {
+            onNotify(err instanceof Error ? err.message : String(err));
+          });
+        }}
       />
 
       {sidebarOpen && (
@@ -440,9 +469,14 @@ export function OpsSidebarRegion({
                 label: t("ops.tagEditor.delete"),
                 separatorBefore: true,
                 run: () => {
-                  void api.deleteTag(tagMenu.tag.id).then(() => {
-                    store.getState().removeTag(tagMenu.tag.id);
-                  });
+                  void api
+                    .deleteTag(tagMenu.tag.id)
+                    .then(() => {
+                      store.getState().removeTag(tagMenu.tag.id);
+                    })
+                    .catch((err: unknown) => {
+                      onNotify(err instanceof Error ? err.message : String(err));
+                    });
                 },
               },
             ]}
@@ -462,9 +496,14 @@ export function OpsSidebarRegion({
                 label: t("ops.tagEditor.delete"),
                 separatorBefore: true,
                 run: () => {
-                  void api.deleteTag(tagMenu.tag.id).then(() => {
-                    store.getState().removeTag(tagMenu.tag.id);
-                  });
+                  void api
+                    .deleteTag(tagMenu.tag.id)
+                    .then(() => {
+                      store.getState().removeTag(tagMenu.tag.id);
+                    })
+                    .catch((err: unknown) => {
+                      onNotify(err instanceof Error ? err.message : String(err));
+                    });
                 },
               },
             ]}

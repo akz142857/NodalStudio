@@ -284,12 +284,30 @@ pub(crate) fn resolve_shell(
     Ok((default_profile.path, default_profile.args, display))
 }
 
+pub(crate) fn is_blocked_user_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("NODAL_SSH_ASKPASS")
+        || matches!(
+            upper.as_str(),
+            "SSH_ASKPASS"
+                | "SSH_ASKPASS_REQUIRE"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "IFS"
+                | "PROMPT_COMMAND"
+        )
+}
+
 pub(crate) fn build_command(
     program: &str,
     args: &[String],
     cwd: &Path,
     app_version: &str,
     extra_env: Option<&HashMap<String, String>>,
+    trusted_env: Option<&HashMap<String, String>>,
 ) -> CommandBuilder {
     let mut command = CommandBuilder::new(program);
     for arg in args {
@@ -314,7 +332,25 @@ pub(crate) fn build_command(
     if let Some(vars) = extra_env {
         for (key, value) in vars {
             let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.contains('=') && !trimmed.contains('\0') {
+            if !trimmed.is_empty()
+                && !trimmed.contains('=')
+                && !trimmed.contains('\0')
+                && !value.contains('\0')
+                && !is_blocked_user_env_key(trimmed)
+            {
+                command.env(trimmed, value);
+            }
+        }
+    }
+
+    if let Some(vars) = trusted_env {
+        for (key, value) in vars {
+            let trimmed = key.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains('=')
+                && !trimmed.contains('\0')
+                && !value.contains('\0')
+            {
                 command.env(trimmed, value);
             }
         }

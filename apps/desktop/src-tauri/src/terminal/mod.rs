@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
@@ -16,6 +16,7 @@ use crate::ops::{
     OpsState, catalog::OpsSshAuth, credentials as ops_credentials, load_host_and_all,
     tunnel::build_ssh_base_args,
 };
+use process::SHUTDOWN_GRACE;
 use session::{PtySession, TerminalStreamEvent};
 use shell::{ShellProfile, build_command, list_profiles, resolve_home_dir, resolve_initial_cwd};
 
@@ -43,6 +44,10 @@ impl TerminalState {
             .sessions
             .lock()
             .map_err(|_| "Terminal session registry lock was poisoned.".to_owned())?;
+        // If the child exited and ran `on_finish` before we acquired the lock, do not leak it.
+        if session.is_reaped() {
+            return Ok(());
+        }
         if sessions.len() >= MAX_SESSIONS {
             return Err(format!(
                 "Maximum number of concurrent terminal sessions ({MAX_SESSIONS}) reached."
@@ -65,8 +70,19 @@ impl TerminalState {
             .lock()
             .map(|mut sessions| sessions.drain().map(|(_, session)| session).collect())
             .unwrap_or_default();
-        for session in drained {
-            session.kill();
+        // Phase 1: send SIGHUP to all active sessions in parallel.
+        let pending: Vec<Arc<PtySession>> = drained
+            .into_iter()
+            .filter(|session| session.begin_kill())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        // Wait a single shared grace period instead of sleeping sequentially per session.
+        std::thread::sleep(SHUTDOWN_GRACE);
+        // Phase 2: force-kill any sessions that did not exit cleanly.
+        for session in pending {
+            session.finish_kill();
         }
     }
 }
@@ -75,6 +91,17 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
     if let Some(state) = app.try_state::<TerminalState>() {
         state.close_all();
     }
+}
+
+fn send_stream_event(events: &Channel<InvokeResponseBody>, event: TerminalStreamEvent) -> bool {
+    let body = match event {
+        TerminalStreamEvent::Data { bytes, .. } => InvokeResponseBody::Raw(bytes),
+        other => match serde_json::to_string(&other) {
+            Ok(json) => InvokeResponseBody::Json(json),
+            Err(_) => return false,
+        },
+    };
+    events.send(body).is_ok()
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,19 +126,21 @@ pub(crate) struct TerminalSpawnResult {
 }
 
 #[tauri::command]
-pub(crate) fn terminal_list_profiles() -> Vec<ShellProfile> {
-    list_profiles()
+pub(crate) async fn terminal_list_profiles() -> Result<Vec<ShellProfile>, String> {
+    tauri::async_runtime::spawn_blocking(list_profiles)
+        .await
+        .map_err(|error| format!("Failed to list shell profiles: {error}"))
 }
 
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn terminal_spawn(
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
+pub(crate) async fn terminal_spawn(
     app: AppHandle,
     state: State<'_, TerminalState>,
     review: State<'_, ReviewState>,
     ops: State<'_, OpsState>,
     input: TerminalSpawnInput,
-    events: Channel<TerminalStreamEvent>,
+    events: Channel<InvokeResponseBody>,
 ) -> Result<TerminalSpawnResult, String> {
     {
         let sessions = state
@@ -132,31 +161,38 @@ pub(crate) fn terminal_spawn(
     let outcome = if let Some(ssh_host_id) = input.ssh_host_id {
         let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
         let mut args = build_ssh_base_args(&host, &all_hosts, false);
+        args.push("--".to_owned());
         args.push(format!("{}@{}", host.username, host.host));
 
-        let secret = match host.auth {
+        let host_id = host.id;
+        let auth = host.auth;
+        let secret = match auth {
             OpsSshAuth::Agent => None,
-            OpsSshAuth::PrivateKey | OpsSshAuth::Password => ops_credentials::load_secret(host.id)?,
+            OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
+                tauri::async_runtime::spawn_blocking(move || ops_credentials::load_secret(host_id))
+                    .await
+                    .map_err(|error| format!("Failed to load SSH credential: {error}"))??
+            }
         };
         let askpass = match secret.as_deref() {
             Some(value) => Some(crate::connection_security::start_ops_askpass(value)?),
             None => None,
         };
 
-        let mut env_map = input.env.unwrap_or_default();
+        let mut trusted_env = HashMap::new();
         if let Some(helper) = &askpass {
-            env_map.insert(
+            trusted_env.insert(
                 "SSH_ASKPASS".to_owned(),
                 helper.executable.to_string_lossy().into_owned(),
             );
-            env_map.insert("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned());
-            env_map.insert("DISPLAY".to_owned(), "nodalstudio:0".to_owned());
-            env_map.insert("NODAL_SSH_ASKPASS".to_owned(), "1".to_owned());
-            env_map.insert(
+            trusted_env.insert("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned());
+            trusted_env.insert("DISPLAY".to_owned(), "nodalstudio:0".to_owned());
+            trusted_env.insert("NODAL_SSH_ASKPASS".to_owned(), "1".to_owned());
+            trusted_env.insert(
                 "NODAL_SSH_ASKPASS_SOCKET".to_owned(),
                 helper.socket.to_string_lossy().into_owned(),
             );
-            env_map.insert("NODAL_SSH_ASKPASS_TOKEN".to_owned(), helper.token.clone());
+            trusted_env.insert("NODAL_SSH_ASKPASS_TOKEN".to_owned(), helper.token.clone());
         }
 
         #[cfg(target_os = "macos")]
@@ -164,49 +200,70 @@ pub(crate) fn terminal_spawn(
         #[cfg(not(target_os = "macos"))]
         let ssh_program = "ssh";
 
-        let cwd = resolve_home_dir();
-        let command = build_command(ssh_program, &args, &cwd, &version, Some(&env_map));
-        PtySession::spawn_command(
-            session_id,
-            cwd,
-            host.name,
-            command,
-            input.cols,
-            input.rows,
-            askpass,
-            move |event| events.send(event).is_ok(),
-            move |finished_id| {
-                if let Ok(mut guard) = sessions_ref.lock() {
-                    guard.remove(&finished_id);
-                }
-            },
-        )?
+        let host_name = host.name;
+        let extra_env = input.env;
+        let cols = input.cols;
+        let rows = input.rows;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let cwd = resolve_home_dir();
+            let command = build_command(
+                ssh_program,
+                &args,
+                &cwd,
+                &version,
+                extra_env.as_ref(),
+                Some(&trusted_env),
+            );
+            PtySession::spawn_command(
+                session_id,
+                cwd,
+                host_name,
+                command,
+                cols,
+                rows,
+                askpass,
+                move |event| send_stream_event(&events, event),
+                move |finished_id| {
+                    if let Ok(mut guard) = sessions_ref.lock() {
+                        guard.remove(&finished_id);
+                    }
+                },
+            )
+        })
+        .await
+        .map_err(|error| format!("Failed to spawn SSH terminal: {error}"))??
     } else {
         let active_project_root = review.active_project_root();
-        let cwd = resolve_initial_cwd(
-            input.cwd.as_deref(),
-            input.relative_path.as_deref(),
-            active_project_root,
-        );
-        PtySession::spawn(
-            session_id,
-            cwd,
-            input.shell.as_deref(),
-            input.cols,
-            input.rows,
-            &version,
-            input.env.as_ref(),
-            move |event| events.send(event).is_ok(),
-            move |finished_id| {
-                if let Ok(mut guard) = sessions_ref.lock() {
-                    guard.remove(&finished_id);
-                }
-            },
-        )?
+        tauri::async_runtime::spawn_blocking(move || {
+            let cwd = resolve_initial_cwd(
+                input.cwd.as_deref(),
+                input.relative_path.as_deref(),
+                active_project_root,
+            );
+            PtySession::spawn(
+                session_id,
+                cwd,
+                input.shell.as_deref(),
+                input.cols,
+                input.rows,
+                &version,
+                input.env.as_ref(),
+                move |event| send_stream_event(&events, event),
+                move |finished_id| {
+                    if let Ok(mut guard) = sessions_ref.lock() {
+                        guard.remove(&finished_id);
+                    }
+                },
+            )
+        })
+        .await
+        .map_err(|error| format!("Failed to spawn terminal: {error}"))??
     };
 
     if let Err(error) = state.insert(session_id, Arc::clone(&outcome.session)) {
-        outcome.session.kill();
+        let session = outcome.session;
+        let _ = tauri::async_runtime::spawn_blocking(move || session.kill()).await;
         return Err(error);
     }
 
@@ -220,25 +277,29 @@ pub(crate) fn terminal_spawn(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn terminal_write(
+pub(crate) async fn terminal_write(
     state: State<'_, TerminalState>,
     session_id: Uuid,
     data: Vec<u8>,
 ) -> Result<(), String> {
     let session = state.get(session_id)?;
-    session.write(&data)
+    tauri::async_runtime::spawn_blocking(move || session.write(&data))
+        .await
+        .map_err(|error| format!("Failed to write to terminal: {error}"))?
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn terminal_resize(
+pub(crate) async fn terminal_resize(
     state: State<'_, TerminalState>,
     session_id: Uuid,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
     let session = state.get(session_id)?;
-    session.resize(cols, rows)
+    tauri::async_runtime::spawn_blocking(move || session.resize(cols, rows))
+        .await
+        .map_err(|error| format!("Failed to resize terminal: {error}"))?
 }
 
 #[tauri::command]
@@ -251,31 +312,43 @@ pub(crate) fn terminal_ack(state: State<'_, TerminalState>, session_id: Uuid, by
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn terminal_kill(state: State<'_, TerminalState>, session_id: Uuid) {
+pub(crate) async fn terminal_kill(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+) -> Result<(), String> {
     if let Some(session) = state.remove(session_id) {
-        session.kill();
+        let _ = tauri::async_runtime::spawn_blocking(move || session.kill()).await;
     }
+    Ok(())
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn terminal_get_cwd(
+pub(crate) async fn terminal_get_cwd(
     state: State<'_, TerminalState>,
     session_id: Uuid,
 ) -> Result<Option<String>, String> {
     let session = state.get(session_id)?;
-    Ok(session.current_cwd())
+    tauri::async_runtime::spawn_blocking(move || session.current_cwd())
+        .await
+        .map_err(|error| format!("Failed to query terminal directory: {error}"))
 }
 
 #[tauri::command]
-pub(crate) fn terminal_open_url(url: &str) -> Result<(), String> {
-    process::open_external_url(url)
+pub(crate) async fn terminal_open_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || process::open_external_url(&url))
+        .await
+        .map_err(|error| format!("Could not open URL: {error}"))?
 }
 
 #[cfg(test)]
 mod tests {
+    use super::process::parse_external_url;
     use super::session::{FlowControl, HIGH_WATERMARK_BYTES, PtySession, TerminalStreamEvent};
-    use super::shell::{expand_tilde, list_profiles, resolve_initial_cwd, shell_display_name};
+    use super::shell::{
+        expand_tilde, is_blocked_user_env_key, list_profiles, resolve_initial_cwd,
+        shell_display_name,
+    };
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -345,6 +418,28 @@ mod tests {
     fn shell_display_name_extracts_stem() {
         assert_eq!(shell_display_name("/bin/zsh"), "zsh");
         assert_eq!(shell_display_name("/usr/bin/bash"), "bash");
+    }
+
+    #[test]
+    fn blocked_user_env_keys_reject_loader_and_askpass_injection() {
+        assert!(is_blocked_user_env_key("LD_PRELOAD"));
+        assert!(is_blocked_user_env_key("dyld_insert_libraries"));
+        assert!(is_blocked_user_env_key("SSH_ASKPASS"));
+        assert!(is_blocked_user_env_key("NODAL_SSH_ASKPASS_SOCKET"));
+        assert!(is_blocked_user_env_key("BASH_ENV"));
+        assert!(!is_blocked_user_env_key("TERM"));
+        assert!(!is_blocked_user_env_key("MY_APP_FLAG"));
+    }
+
+    #[test]
+    fn parse_external_url_allows_only_http_and_https_with_host() {
+        assert!(parse_external_url("https://example.com/a?b=1&c=2").is_ok());
+        assert!(parse_external_url("http://localhost:3000").is_ok());
+        assert!(parse_external_url("file:///etc/passwd").is_err());
+        assert!(parse_external_url("javascript:alert(1)").is_err());
+        assert!(parse_external_url("https://").is_err());
+        let huge = format!("https://example.com/{}", "a".repeat(9000));
+        assert!(parse_external_url(&huge).is_err());
     }
 
     #[test]
@@ -418,6 +513,7 @@ mod tests {
             captured.contains("NODAL_PTY_OK"),
             "expected echoed token in PTY output, got: {captured:?}"
         );
+        assert!(outcome.session.is_reaped());
         outcome.session.kill();
     }
 }

@@ -1,31 +1,50 @@
 //! Process group termination and live working-directory inspection without unsafe code.
 use std::path::PathBuf;
-use std::time::Duration;
 
 use portable_pty::ChildKiller;
 
-pub(crate) fn terminate_process_tree(
+/// Grace period between the polite hang-up and the forced kill of a PTY process group.
+pub(crate) const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(60);
+
+#[cfg(unix)]
+fn process_group(pid: Option<u32>) -> Option<rustix::process::Pid> {
+    pid.and_then(|value| i32::try_from(value).ok())
+        .and_then(rustix::process::Pid::from_raw)
+}
+
+/// First shutdown phase: ask the shell's process group to hang up cleanly.
+///
+/// The PTY child is a session leader (`setsid`), so its PID is also its process group ID.
+/// Callers must only invoke this while the child has not yet been reaped; otherwise the
+/// PID may have been recycled by an unrelated process group.
+pub(crate) fn hangup_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = process_group(pid) {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::HUP);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Second shutdown phase: terminate, then force-kill whatever is left of the process group.
+/// The same PID-reuse precondition as [`hangup_process_group`] applies.
+pub(crate) fn force_kill_process_group(
     pid: Option<u32>,
     killer: &mut Box<dyn ChildKiller + Send + Sync>,
 ) {
     #[cfg(unix)]
-    if let Some(raw_pid) = pid.and_then(|value| i32::try_from(value).ok())
-        && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
-    {
-        // Ask the foreground shell process group to hang up cleanly first.
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::HUP);
-        std::thread::sleep(Duration::from_millis(60));
+    if let Some(pgid) = process_group(pid) {
         let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM);
     }
 
     let _ = killer.kill();
 
     #[cfg(unix)]
-    if let Some(raw_pid) = pid.and_then(|value| i32::try_from(value).ok())
-        && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
-    {
+    if let Some(pgid) = process_group(pid) {
         let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 #[cfg(target_os = "macos")]
@@ -66,21 +85,35 @@ pub(crate) fn query_process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn open_external_url(raw: &str) -> Result<(), String> {
+/// Validates that a terminal link is a plain web URL before handing it to the OS.
+pub(crate) fn parse_external_url(raw: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
+    if trimmed.len() > 8192 {
+        return Err("URL is too long.".to_owned());
+    }
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid URL.".to_owned())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs can be opened from the terminal.".to_owned());
     }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("Invalid URL.".to_owned());
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn open_external_url(raw: &str) -> Result<(), String> {
+    let parsed = parse_external_url(raw)?;
 
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("/usr/bin/open")
         .arg(parsed.as_str())
         .status();
 
+    // Never route URLs through `cmd /C start`: cmd.exe would interpret `&`, `|`, `^` … in the
+    // query string as command separators. The URL protocol handler takes the URL verbatim.
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", parsed.as_str()])
+    let status = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", parsed.as_str()])
         .status();
 
     #[cfg(all(unix, not(target_os = "macos")))]

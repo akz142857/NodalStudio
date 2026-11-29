@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,15 +11,22 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::catalog::{OpsSshAuth, PortForwardKind, PortForwardRule, SshHostProfile};
+use super::catalog::{
+    OpsSshAuth, PortForwardKind, PortForwardRule, SshHostProfile, valid_hostname, valid_proxy_jump,
+    valid_username,
+};
 use super::credentials;
 
 pub(crate) const TUNNEL_STATUS_EVENT: &str = "nodalstudio-ops-tunnel-status";
 const MAX_LOG_LINES: usize = 120;
+const MAX_LOG_LINE_CHARS: usize = 1024;
 const BACKOFF_SECONDS: &[u64] = &[1, 2, 5, 10, 15];
+const READY_FALLBACK_SECONDS: u64 = 8;
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,12 +63,15 @@ impl HostTunnelRuntime {
 }
 
 struct RunningTunnel {
+    run_id: u64,
     cancel: CancellationToken,
+    done: Arc<Notify>,
 }
 
 #[derive(Default)]
 pub(crate) struct OpsTunnelManager {
-    running: Mutex<HashMap<Uuid, RunningTunnel>>,
+    next_run_id: AtomicU64,
+    running: Arc<Mutex<HashMap<Uuid, RunningTunnel>>>,
     statuses: Arc<Mutex<HashMap<Uuid, HostTunnelRuntime>>>,
 }
 
@@ -212,6 +223,7 @@ pub(crate) fn build_tunnel_args(
             rule_ids.push(rule.id);
         }
     }
+    args.push("--".to_owned());
     args.push(format!("{}@{}", host.username, host.host));
     Ok((args, rule_ids))
 }
@@ -244,12 +256,12 @@ pub(crate) fn build_copyable_ssh_command(
             for rule in enabled {
                 if let Some((flag, spec)) = format_forward_flag(rule) {
                     parts.push(flag);
-                    parts.push(spec);
+                    parts.push(shell_quote(&spec));
                 }
             }
         }
     }
-    parts.push(format!("{}@{}", host.username, host.host));
+    parts.push(shell_quote(&format!("{}@{}", host.username, host.host)));
     parts.join(" ")
 }
 
@@ -306,9 +318,51 @@ fn update_and_emit(
 
 fn is_ready_log_line(line: &str) -> bool {
     line.contains("Entering interactive session")
+        || line.contains("Authenticated to ")
         || line.contains("Local forwarding listening on")
         || line.contains("Allocated port")
         || line.contains("forwarding success")
+}
+
+fn is_current_run(
+    running: &Arc<Mutex<HashMap<Uuid, RunningTunnel>>>,
+    host_id: Uuid,
+    run_id: u64,
+) -> bool {
+    running.lock().is_ok_and(|guard| {
+        guard
+            .get(&host_id)
+            .is_some_and(|entry| entry.run_id == run_id)
+    })
+}
+
+fn finish_run(
+    running: &Arc<Mutex<HashMap<Uuid, RunningTunnel>>>,
+    host_id: Uuid,
+    run_id: u64,
+    done: &Notify,
+) {
+    if let Ok(mut guard) = running.lock()
+        && guard
+            .get(&host_id)
+            .is_some_and(|entry| entry.run_id == run_id)
+    {
+        guard.remove(&host_id);
+    }
+    done.notify_waiters();
+}
+
+fn update_and_emit_if_current(
+    app: &AppHandle,
+    running: &Arc<Mutex<HashMap<Uuid, RunningTunnel>>>,
+    statuses: &Arc<Mutex<HashMap<Uuid, HostTunnelRuntime>>>,
+    run_id: u64,
+    runtime: HostTunnelRuntime,
+) {
+    if !is_current_run(running, runtime.host_id, run_id) {
+        return;
+    }
+    update_and_emit(app, statuses, runtime);
 }
 
 fn summarize_error_line(lines: &VecDeque<String>) -> Option<String> {
@@ -337,29 +391,53 @@ impl OpsTunnelManager {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn connect(
+    pub(crate) async fn connect(
         &self,
         app: AppHandle,
         host: &SshHostProfile,
         all_hosts: &[SshHostProfile],
     ) -> Result<HostTunnelRuntime, String> {
         let (args, active_rule_ids) = build_tunnel_args(host, all_hosts)?;
-        let secret = match host.auth {
+        let host_id = host.id;
+        let auth = host.auth;
+        let secret = match auth {
             OpsSshAuth::Agent => None,
-            OpsSshAuth::PrivateKey | OpsSshAuth::Password => credentials::load_secret(host.id)?,
+            OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
+                tauri::async_runtime::spawn_blocking(move || credentials::load_secret(host_id))
+                    .await
+                    .map_err(|error| format!("Failed to load SSH credential: {error}"))??
+            }
         };
-        if host.auth == OpsSshAuth::Password && secret.is_none() {
+        if auth == OpsSshAuth::Password && secret.is_none() {
             return Err("Save the SSH password before starting tunnels for this host.".to_owned());
         }
 
-        // Stop any existing runner before checking ports so we don't collide with ourselves.
-        self.disconnect_internal(host.id);
-        preflight_local_ports(&host.tunnels)?;
+        // Stop any existing runner and wait briefly for it to release its local bound ports
+        // before running port preflight so we don't collide with ourselves.
+        if let Some(prev_done) = self.disconnect_internal(host.id) {
+            let _ = tokio::time::timeout(STOP_WAIT_TIMEOUT, prev_done.notified()).await;
+        }
+        let tunnels_for_preflight = host.tunnels.clone();
+        tauri::async_runtime::spawn_blocking(move || preflight_local_ports(&tunnels_for_preflight))
+            .await
+            .map_err(|error| format!("Failed to preflight tunnel ports: {error}"))??;
 
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
         let child_cancel = cancel.clone();
-        if let Ok(mut guard) = self.running.lock() {
-            guard.insert(host.id, RunningTunnel { cancel });
+        let done = Arc::new(Notify::new());
+        let done_for_task = Arc::clone(&done);
+        if let Ok(mut guard) = self.running.lock()
+            && let Some(replaced) = guard.insert(
+                host.id,
+                RunningTunnel {
+                    run_id,
+                    cancel,
+                    done,
+                },
+            )
+        {
+            replaced.cancel.cancel();
         }
 
         let initial = HostTunnelRuntime {
@@ -376,10 +454,10 @@ impl OpsTunnelManager {
                 host.port
             )],
         };
-        update_and_emit(&app, &self.statuses, initial.clone());
+        update_and_emit_if_current(&app, &self.running, &self.statuses, run_id, initial.clone());
 
+        let running = Arc::clone(&self.running);
         let statuses = Arc::clone(&self.statuses);
-        let host_id = host.id;
         let auto_reconnect = host.auto_reconnect;
         let rules_for_preflight = host.tunnels.clone();
 
@@ -398,9 +476,11 @@ impl OpsTunnelManager {
                         .copied()
                         .unwrap_or(15);
                     push_log(&mut logs, format!("Reconnecting in {wait_secs}s…"));
-                    update_and_emit(
+                    update_and_emit_if_current(
                         &app,
+                        &running,
                         &statuses,
+                        run_id,
                         HostTunnelRuntime {
                             host_id,
                             state: TunnelConnectionState::Reconnecting,
@@ -417,11 +497,18 @@ impl OpsTunnelManager {
                     if child_cancel.is_cancelled() {
                         break;
                     }
-                    if let Err(port_err) = preflight_local_ports(&rules_for_preflight) {
+                    let rules = rules_for_preflight.clone();
+                    let preflight =
+                        tauri::async_runtime::spawn_blocking(move || preflight_local_ports(&rules))
+                            .await
+                            .unwrap_or_else(|err| Err(format!("Port preflight failed: {err}")));
+                    if let Err(port_err) = preflight {
                         push_log(&mut logs, port_err.clone());
-                        update_and_emit(
+                        update_and_emit_if_current(
                             &app,
+                            &running,
                             &statuses,
+                            run_id,
                             HostTunnelRuntime {
                                 host_id,
                                 state: TunnelConnectionState::Error,
@@ -440,9 +527,11 @@ impl OpsTunnelManager {
                         Ok(helper) => Some(helper),
                         Err(error) => {
                             push_log(&mut logs, error.clone());
-                            update_and_emit(
+                            update_and_emit_if_current(
                                 &app,
+                                &running,
                                 &statuses,
+                                run_id,
                                 HostTunnelRuntime {
                                     host_id,
                                     state: TunnelConnectionState::Error,
@@ -479,9 +568,11 @@ impl OpsTunnelManager {
                     Err(error) => {
                         let msg = format!("Could not launch ssh: {error}");
                         push_log(&mut logs, msg.clone());
-                        update_and_emit(
+                        update_and_emit_if_current(
                             &app,
+                            &running,
                             &statuses,
+                            run_id,
                             HostTunnelRuntime {
                                 host_id,
                                 state: TunnelConnectionState::Error,
@@ -497,7 +588,7 @@ impl OpsTunnelManager {
 
                 let mut stderr_lines = child.stderr.take().map(|err| BufReader::new(err).lines());
                 let mut marked_connected = false;
-                let ready_timer = tokio::time::sleep(Duration::from_secs(2));
+                let ready_timer = tokio::time::sleep(Duration::from_secs(READY_FALLBACK_SECONDS));
                 tokio::pin!(ready_timer);
 
                 let exit_status = loop {
@@ -510,9 +601,11 @@ impl OpsTunnelManager {
                         () = &mut ready_timer, if !marked_connected => {
                             marked_connected = true;
                             attempt = 0;
-                            update_and_emit(
+                            update_and_emit_if_current(
                                 &app,
+                                &running,
                                 &statuses,
+                                run_id,
                                 HostTunnelRuntime {
                                     host_id,
                                     state: TunnelConnectionState::Connected,
@@ -535,9 +628,11 @@ impl OpsTunnelManager {
                                 if ready && !marked_connected {
                                     marked_connected = true;
                                     attempt = 0;
-                                    update_and_emit(
+                                    update_and_emit_if_current(
                                         &app,
+                                        &running,
                                         &statuses,
+                                        run_id,
                                         HostTunnelRuntime {
                                             host_id,
                                             state: TunnelConnectionState::Connected,
@@ -561,7 +656,13 @@ impl OpsTunnelManager {
                 drop(askpass);
 
                 if child_cancel.is_cancelled() {
-                    update_and_emit(&app, &statuses, HostTunnelRuntime::disconnected(host_id));
+                    update_and_emit_if_current(
+                        &app,
+                        &running,
+                        &statuses,
+                        run_id,
+                        HostTunnelRuntime::disconnected(host_id),
+                    );
                     break;
                 }
 
@@ -574,9 +675,11 @@ impl OpsTunnelManager {
                 push_log(&mut logs, reason.clone());
 
                 if !auto_reconnect || !marked_connected {
-                    update_and_emit(
+                    update_and_emit_if_current(
                         &app,
+                        &running,
                         &statuses,
+                        run_id,
                         HostTunnelRuntime {
                             host_id,
                             state: TunnelConnectionState::Error,
@@ -591,21 +694,25 @@ impl OpsTunnelManager {
 
                 attempt = attempt.saturating_add(1);
             }
+
+            finish_run(&running, host_id, run_id, &done_for_task);
         });
 
         Ok(initial)
     }
 
-    fn disconnect_internal(&self, host_id: Uuid) {
+    fn disconnect_internal(&self, host_id: Uuid) -> Option<Arc<Notify>> {
         if let Ok(mut guard) = self.running.lock()
             && let Some(entry) = guard.remove(&host_id)
         {
             entry.cancel.cancel();
+            return Some(entry.done);
         }
+        None
     }
 
     pub(crate) fn disconnect(&self, app: &AppHandle, host_id: Uuid) {
-        self.disconnect_internal(host_id);
+        let _ = self.disconnect_internal(host_id);
         update_and_emit(
             app,
             &self.statuses,
@@ -640,7 +747,14 @@ fn push_log(logs: &mut VecDeque<String>, line: String) {
     if logs.len() >= MAX_LOG_LINES {
         logs.pop_front();
     }
-    logs.push_back(line);
+    let truncated = if line.chars().count() > MAX_LOG_LINE_CHARS {
+        let mut clipped: String = line.chars().take(MAX_LOG_LINE_CHARS).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        line
+    };
+    logs.push_back(truncated);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -700,20 +814,33 @@ pub(crate) fn build_test_args(
         args.push(jump);
     }
 
+    args.push("--".to_owned());
     args.push(format!("{}@{}", host.username.trim(), host.host.trim()));
     args.push("uname -sm 2>/dev/null || echo ok".to_owned());
     args
 }
 
-fn validate_test_input(host: &SshHostProfile, secret: Option<&str>) -> Option<String> {
-    if host.host.trim().is_empty() {
-        return Some("Host / IP address is required.".to_owned());
+pub(crate) fn validate_test_input(host: &SshHostProfile, secret: Option<&str>) -> Option<String> {
+    if !valid_hostname(&host.host) {
+        return Some("Enter a valid SSH host or IP address.".to_owned());
     }
-    if host.username.trim().is_empty() {
-        return Some("Username is required.".to_owned());
+    if !valid_username(&host.username) {
+        return Some("Enter a valid SSH username.".to_owned());
     }
     if host.port == 0 {
         return Some("Port must be between 1 and 65535.".to_owned());
+    }
+    if host.proxy_jump_host_id == Some(host.id) {
+        return Some("A host cannot use itself as its ProxyJump host.".to_owned());
+    }
+    if let Some(raw_jump) = host
+        .proxy_jump_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && !valid_proxy_jump(raw_jump)
+    {
+        return Some("Enter a valid ProxyJump host.".to_owned());
     }
     if host.auth == OpsSshAuth::PrivateKey {
         let Some(raw_path) = host

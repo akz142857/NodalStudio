@@ -5,7 +5,7 @@ pub(crate) mod ssh_config;
 pub(crate) mod tunnel;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -23,7 +23,7 @@ const CATALOG_FILE_NAME: &str = "ops-ssh-catalog.json";
 
 #[derive(Default)]
 pub(crate) struct OpsState {
-    catalog_lock: Mutex<()>,
+    catalog_lock: Arc<Mutex<()>>,
     pub(crate) tunnels: OpsTunnelManager,
 }
 
@@ -91,7 +91,8 @@ pub(crate) fn load_host_and_all(
         .catalog_lock
         .lock()
         .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-    let catalog = load_catalog_hydrated(app)?;
+    let path = catalog_path(app)?;
+    let catalog = OpsCatalog::load(&path)?;
     let target = catalog
         .hosts
         .iter()
@@ -108,18 +109,29 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
 }
 
 pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
-    let Ok(catalog) = load_catalog_hydrated(app) else {
-        return;
-    };
-    let Some(state) = app.try_state::<OpsState>() else {
-        return;
-    };
-    let all_hosts = catalog.hosts.clone();
-    for host in &catalog.hosts {
-        if host.auto_connect_tunnels && host.tunnels.iter().any(|rule| rule.enabled) {
-            let _ = state.tunnels.connect(app.clone(), host, &all_hosts);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(path) = catalog_path(&app_handle) else {
+            return;
+        };
+        let Ok(Ok(catalog)) =
+            tauri::async_runtime::spawn_blocking(move || OpsCatalog::load(&path)).await
+        else {
+            return;
+        };
+        let Some(state) = app_handle.try_state::<OpsState>() else {
+            return;
+        };
+        let all_hosts = catalog.hosts.clone();
+        for host in &catalog.hosts {
+            if host.auto_connect_tunnels && host.tunnels.iter().any(|rule| rule.enabled) {
+                let _ = state
+                    .tunnels
+                    .connect(app_handle.clone(), host, &all_hosts)
+                    .await;
+            }
         }
-    }
+    });
 }
 
 #[derive(Debug, Serialize)]
@@ -141,15 +153,20 @@ pub(crate) struct SaveSshHostInput {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_get_catalog(
+pub(crate) async fn ops_get_catalog(
     app: AppHandle,
     state: State<'_, OpsState>,
 ) -> Result<OpsCatalogSnapshot, String> {
-    let _guard = state
-        .catalog_lock
-        .lock()
-        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-    let catalog = load_catalog_hydrated(&app)?;
+    let lock = Arc::clone(&state.catalog_lock);
+    let app_clone = app.clone();
+    let catalog = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        load_catalog_hydrated(&app_clone)
+    })
+    .await
+    .map_err(|error| format!("Could not load Ops catalog: {error}"))??;
     Ok(OpsCatalogSnapshot {
         tags: catalog.tags,
         hosts: catalog.hosts,
@@ -159,17 +176,18 @@ pub(crate) fn ops_get_catalog(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_save_host(
+pub(crate) async fn ops_save_host(
     app: AppHandle,
     state: State<'_, OpsState>,
     input: SaveSshHostInput,
 ) -> Result<SshHostProfile, String> {
-    let (saved, all_hosts, should_reconnect) = {
-        let _guard = state
-            .catalog_lock
+    let lock = Arc::clone(&state.catalog_lock);
+    let app_clone = app.clone();
+    let (saved, all_hosts) = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
             .lock()
             .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-        let path = catalog_path(&app)?;
+        let path = catalog_path(&app_clone)?;
         let mut catalog = OpsCatalog::load(&path)?;
         let mut profile = input.profile;
 
@@ -184,13 +202,14 @@ pub(crate) fn ops_save_host(
         let mut saved = catalog.upsert_host(profile)?;
         catalog.save(&path)?;
         saved.has_saved_secret = credentials::has_secret(saved.id);
-        let was_active = state.tunnels.is_active(saved.id);
-        (saved, catalog.hosts, was_active)
-    };
+        Ok::<_, String>((saved, catalog.hosts))
+    })
+    .await
+    .map_err(|error| format!("Could not save SSH host: {error}"))??;
 
-    if should_reconnect {
+    if state.tunnels.is_active(saved.id) {
         if saved.tunnels.iter().any(|rule| rule.enabled) {
-            let _ = state.tunnels.connect(app, &saved, &all_hosts);
+            let _ = state.tunnels.connect(app, &saved, &all_hosts).await;
         } else {
             state.tunnels.disconnect(&app, saved.id);
         }
@@ -201,102 +220,124 @@ pub(crate) fn ops_save_host(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_delete_host(
+pub(crate) async fn ops_delete_host(
     app: AppHandle,
     state: State<'_, OpsState>,
     host_id: Uuid,
 ) -> Result<bool, String> {
     state.tunnels.disconnect(&app, host_id);
-    credentials::delete_secret(host_id);
-    let _guard = state
-        .catalog_lock
-        .lock()
-        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-    let path = catalog_path(&app)?;
-    let mut catalog = OpsCatalog::load(&path)?;
-    let removed = catalog.delete_host(host_id);
-    if removed {
-        catalog.save(&path)?;
-    }
-    Ok(removed)
+    let lock = Arc::clone(&state.catalog_lock);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        credentials::delete_secret(host_id);
+        let _guard = lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(&app_clone)?;
+        let mut catalog = OpsCatalog::load(&path)?;
+        let removed = catalog.delete_host(host_id);
+        if removed {
+            catalog.save(&path)?;
+        }
+        Ok(removed)
+    })
+    .await
+    .map_err(|error| format!("Could not delete SSH host: {error}"))?
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_duplicate_host(
+pub(crate) async fn ops_duplicate_host(
     app: AppHandle,
     state: State<'_, OpsState>,
     host_id: Uuid,
 ) -> Result<SshHostProfile, String> {
-    let _guard = state
-        .catalog_lock
-        .lock()
-        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-    let path = catalog_path(&app)?;
-    let mut catalog = OpsCatalog::load(&path)?;
-    let source = catalog
-        .hosts
-        .iter()
-        .find(|item| item.id == host_id)
-        .cloned()
-        .ok_or_else(|| format!("SSH host not found: {host_id}"))?;
+    let lock = Arc::clone(&state.catalog_lock);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(&app_clone)?;
+        let mut catalog = OpsCatalog::load(&path)?;
+        let source = catalog
+            .hosts
+            .iter()
+            .find(|item| item.id == host_id)
+            .cloned()
+            .ok_or_else(|| format!("SSH host not found: {host_id}"))?;
 
-    let mut copy = source;
-    copy.id = Uuid::new_v4();
-    copy.name = format!("{} (Copy)", copy.name);
-    copy.pinned = false;
-    copy.auto_connect_tunnels = false;
-    copy.has_saved_secret = false;
-    for rule in &mut copy.tunnels {
-        rule.id = Uuid::new_v4();
-    }
+        let mut copy = source;
+        copy.id = Uuid::new_v4();
+        copy.name = format!("{} (Copy)", copy.name);
+        copy.pinned = false;
+        copy.auto_connect_tunnels = false;
+        copy.has_saved_secret = false;
+        for rule in &mut copy.tunnels {
+            rule.id = Uuid::new_v4();
+        }
 
-    let saved = catalog.upsert_host(copy)?;
-    catalog.save(&path)?;
-    Ok(saved)
+        let saved = catalog.upsert_host(copy)?;
+        catalog.save(&path)?;
+        Ok(saved)
+    })
+    .await
+    .map_err(|error| format!("Could not duplicate SSH host: {error}"))?
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_save_tag(
+pub(crate) async fn ops_save_tag(
     app: AppHandle,
     state: State<'_, OpsState>,
     tag: OpsTag,
 ) -> Result<OpsTag, String> {
-    let _guard = state
-        .catalog_lock
-        .lock()
-        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-    let path = catalog_path(&app)?;
-    let mut catalog = OpsCatalog::load(&path)?;
-    let saved = catalog.upsert_tag(tag)?;
-    catalog.save(&path)?;
-    Ok(saved)
+    let lock = Arc::clone(&state.catalog_lock);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(&app_clone)?;
+        let mut catalog = OpsCatalog::load(&path)?;
+        let saved = catalog.upsert_tag(tag)?;
+        catalog.save(&path)?;
+        Ok(saved)
+    })
+    .await
+    .map_err(|error| format!("Could not save tag: {error}"))?
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_delete_tag(
+pub(crate) async fn ops_delete_tag(
     app: AppHandle,
     state: State<'_, OpsState>,
     tag_id: Uuid,
 ) -> Result<bool, String> {
-    let _guard = state
-        .catalog_lock
-        .lock()
-        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
-    let path = catalog_path(&app)?;
-    let mut catalog = OpsCatalog::load(&path)?;
-    let removed = catalog.delete_tag(tag_id);
-    if removed {
-        catalog.save(&path)?;
-    }
-    Ok(removed)
+    let lock = Arc::clone(&state.catalog_lock);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(&app_clone)?;
+        let mut catalog = OpsCatalog::load(&path)?;
+        let removed = catalog.delete_tag(tag_id);
+        if removed {
+            catalog.save(&path)?;
+        }
+        Ok(removed)
+    })
+    .await
+    .map_err(|error| format!("Could not delete tag: {error}"))?
 }
 
 #[tauri::command]
-pub(crate) fn ops_scan_ssh_config() -> Vec<SshConfigCandidate> {
-    scan_default_ssh_config()
+pub(crate) async fn ops_scan_ssh_config() -> Result<Vec<SshConfigCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(scan_default_ssh_config)
+        .await
+        .map_err(|error| format!("Could not scan SSH config: {error}"))
 }
 
 #[tauri::command]
@@ -322,13 +363,13 @@ pub(crate) async fn ops_pick_private_key(app: AppHandle) -> Option<String> {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_connect_tunnel(
+pub(crate) async fn ops_connect_tunnel(
     app: AppHandle,
     state: State<'_, OpsState>,
     host_id: Uuid,
 ) -> Result<HostTunnelRuntime, String> {
     let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
-    state.tunnels.connect(app, &host, &all_hosts)
+    state.tunnels.connect(app, &host, &all_hosts).await
 }
 
 #[tauri::command]
@@ -351,7 +392,7 @@ pub(crate) fn ops_get_tunnel_statuses(state: State<'_, OpsState>) -> Vec<HostTun
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn ops_build_ssh_command(
+pub(crate) async fn ops_build_ssh_command(
     app: AppHandle,
     state: State<'_, OpsState>,
     host_id: Uuid,
@@ -380,12 +421,15 @@ pub(crate) async fn ops_test_host(
         OpsCatalog::load(&path)?.hosts
     };
 
+    let host_id = input.profile.id;
     let secret = if let Some(typed) = input.secret.filter(|value| !value.is_empty()) {
         Some(typed)
     } else if input.clear_secret {
         None
     } else {
-        credentials::load_secret(input.profile.id)?
+        tauri::async_runtime::spawn_blocking(move || credentials::load_secret(host_id))
+            .await
+            .map_err(|error| format!("Could not load SSH credential: {error}"))??
     };
 
     Ok(test_ssh_connection(&input.profile, &all_hosts, secret).await)
@@ -400,6 +444,7 @@ mod tests {
     use super::ssh_config::parse_ssh_config_text;
     use super::tunnel::{
         build_copyable_ssh_command, build_test_args, build_tunnel_args, preflight_local_ports,
+        validate_test_input,
     };
     use std::net::TcpListener;
     use uuid::Uuid;
@@ -557,5 +602,29 @@ Host prod-api
 
         let with_secret = build_test_args(&host, std::slice::from_ref(&host), true);
         assert!(!with_secret.contains(&"BatchMode=yes".to_owned()));
+        assert!(with_secret.contains(&"--".to_owned()));
+    }
+
+    #[test]
+    fn validate_test_input_blocks_ssh_option_injection_and_self_jump() {
+        let mut injected_host = sample_host();
+        injected_host.host = "-oProxyCommand=id".to_owned();
+        assert!(validate_test_input(&injected_host, None).is_some());
+
+        let mut injected_user = sample_host();
+        injected_user.username = "-oPermitLocalCommand=yes".to_owned();
+        assert!(validate_test_input(&injected_user, None).is_some());
+
+        let mut injected_jump = sample_host();
+        injected_jump.proxy_jump_raw = Some("bastion -oProxyCommand=id".to_owned());
+        assert!(validate_test_input(&injected_jump, None).is_some());
+
+        let mut self_jump = sample_host();
+        self_jump.proxy_jump_host_id = Some(self_jump.id);
+        assert!(validate_test_input(&self_jump, None).is_some());
+
+        let mut valid_multi_jump = sample_host();
+        valid_multi_jump.proxy_jump_raw = Some("jump1@10.0.0.1:22,jump2@10.0.0.2:2222".to_owned());
+        assert!(validate_test_input(&valid_multi_jump, None).is_none());
     }
 }

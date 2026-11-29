@@ -176,7 +176,7 @@ pub(crate) fn default_preset_tags() -> Vec<OpsTag> {
     ]
 }
 
-fn valid_hostname(host: &str) -> bool {
+pub(crate) fn valid_hostname(host: &str) -> bool {
     let trimmed = host.trim();
     !trimmed.is_empty()
         && !trimmed.starts_with('-')
@@ -185,13 +185,27 @@ fn valid_hostname(host: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ".-_:[]".contains(ch))
 }
 
-fn valid_username(user: &str) -> bool {
+pub(crate) fn valid_username(user: &str) -> bool {
     let trimmed = user.trim();
     !trimmed.is_empty()
         && !trimmed.starts_with('-')
         && trimmed
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || "._-@".contains(ch))
+}
+
+pub(crate) fn valid_proxy_jump(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.split(',').all(|hop| {
+            let hop = hop.trim();
+            !hop.is_empty()
+                && !hop.starts_with('-')
+                && hop
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ".-_:@[]".contains(ch))
+        })
 }
 
 pub(crate) fn validate_host_profile(profile: &mut SshHostProfile) -> Result<(), String> {
@@ -234,8 +248,11 @@ fn validate_host_profile_inner(
     {
         return Err("Choose an SSH private key file.".to_owned());
     }
+    if profile.proxy_jump_host_id == Some(profile.id) {
+        return Err("A host cannot use itself as its ProxyJump host.".to_owned());
+    }
     if let Some(raw_jump) = &profile.proxy_jump_raw
-        && (raw_jump.starts_with('-') || raw_jump.contains(['\n', '\r', '\0']))
+        && !valid_proxy_jump(raw_jump)
     {
         return Err("Enter a valid ProxyJump host.".to_owned());
     }

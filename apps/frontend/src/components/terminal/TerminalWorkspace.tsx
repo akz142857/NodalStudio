@@ -96,13 +96,17 @@ export function TerminalWorkspace({
   );
 
   // Load shell profiles once when Terminal becomes visible
+  const profilesLoadedRef = useRef(false);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || profilesLoadedRef.current) return;
     let active = true;
     void api
       .listProfiles()
       .then((list) => {
-        if (active) setProfiles(list);
+        if (active) {
+          profilesLoadedRef.current = true;
+          setProfiles(list);
+        }
       })
       .catch(() => {});
     return () => {
@@ -223,7 +227,7 @@ export function TerminalWorkspace({
       const state = store.getState();
       const sourcePane = state.panes[targetPaneId];
       let liveCwd = sourcePane?.cwd;
-      if (sourcePane?.sessionId) {
+      if (sourcePane?.sessionId && !sourcePane.sshHostId) {
         try {
           const queried = await api.getCwd(sourcePane.sessionId);
           if (queried) liveCwd = queried;

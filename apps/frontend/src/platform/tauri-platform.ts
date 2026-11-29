@@ -2,6 +2,8 @@ import type { CodeReviewPlatform } from "./code-review";
 import type { HostTunnelRuntime, OpsPlatform } from "./ops";
 import type { TerminalPlatform, TerminalStreamEvent } from "./terminal";
 import { Channel } from "@tauri-apps/api/core";
+
+const terminalTextEncoder = new TextEncoder();
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DatabaseExportProgress, DatabaseExportReceipt, DatabaseExportRequest } from "./database-export";
@@ -153,13 +155,19 @@ export class TauriPlatform implements NodalStudioPlatform {
   readonly terminal: TerminalPlatform = {
     listProfiles: () => invoke("terminal_list_profiles"),
     spawn: (input, onEvent) => {
-      const events = new Channel<TerminalStreamEvent>();
-      events.onmessage = onEvent;
+      const events = new Channel<ArrayBuffer | TerminalStreamEvent>();
+      events.onmessage = (payload) => {
+        if (payload instanceof ArrayBuffer) {
+          onEvent({ kind: "data", bytes: new Uint8Array(payload) });
+        } else {
+          onEvent(payload);
+        }
+      };
       return invoke("terminal_spawn", { input, events });
     },
     write: (sessionId, data) => {
       const bytes = typeof data === "string"
-        ? Array.from(new TextEncoder().encode(data))
+        ? Array.from(terminalTextEncoder.encode(data))
         : Array.from(data);
       return invoke("terminal_write", { sessionId, data: bytes });
     },

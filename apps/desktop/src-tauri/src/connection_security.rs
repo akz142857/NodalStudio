@@ -184,6 +184,7 @@ pub(crate) fn start_ops_askpass(secret: &str) -> Result<OpsAskpass, String> {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .map_err(|_| "Unable to secure private SSH authentication directory.".to_owned())?;
     }
+    check_socket_paths(directory.path(), &directory.path().join("askpass.sock"))?;
     let executable = askpass_executable()?;
     let askpass = Askpass::start(directory.path(), secret)?;
     let socket = askpass.socket.clone();

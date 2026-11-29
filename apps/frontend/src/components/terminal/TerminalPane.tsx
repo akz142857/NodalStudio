@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -79,7 +79,23 @@ export function TerminalPane({
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const sessionIdRef = useRef<string | undefined>(undefined);
+  const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const sendResizeIfChanged = useCallback(
+    (sid: string | undefined, cols: number, rows: number) => {
+      if (!sid || cols <= 1 || rows <= 1) return;
+      const prev = lastSentSizeRef.current;
+      if (prev && prev.sessionId === sid && prev.cols === cols && prev.rows === rows) return;
+      lastSentSizeRef.current = { sessionId: sid, cols, rows };
+      void api.resize(sid, cols, rows).catch(() => {
+        if (lastSentSizeRef.current?.sessionId === sid) {
+          lastSentSizeRef.current = null;
+        }
+      });
+    },
+    [api],
+  );
 
   const [searchQuery, setSearchQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -113,6 +129,12 @@ export function TerminalPane({
 
     const apple = usesAppleKeyboard();
     const initialSettings = settingsRef.current;
+    const openLinkWithModifier = (event: globalThis.MouseEvent, uri: string) => {
+      const modifierPressed = apple ? event.metaKey : event.ctrlKey;
+      if (!modifierPressed) return;
+      void api.openUrl(uri).catch(() => {});
+    };
+
     const term = new Terminal({
       allowProposedApi: true,
       cursorStyle: initialSettings.cursorStyle,
@@ -124,16 +146,15 @@ export function TerminalPane({
       macOptionIsMeta: false,
       macOptionClickForcesSelection: true,
       theme: readTerminalTheme(),
+      linkHandler: {
+        activate: openLinkWithModifier,
+      },
     });
 
     const fitAddon = new FitAddon();
     const searchAddon = new SearchAddon();
     const unicodeAddon = new Unicode11Addon();
-    const webLinksAddon = new WebLinksAddon((event, uri) => {
-      const modifierPressed = apple ? event.metaKey : event.ctrlKey;
-      if (!modifierPressed) return;
-      void api.openUrl(uri).catch(() => {});
-    });
+    const webLinksAddon = new WebLinksAddon(openLinkWithModifier);
 
     term.loadAddon(fitAddon);
     term.loadAddon(searchAddon);
@@ -149,6 +170,9 @@ export function TerminalPane({
         const webgl = new WebglAddon();
         webgl.onContextLoss(() => {
           webgl.dispose();
+          if (webglAddon === webgl) {
+            webglAddon = undefined;
+          }
         });
         term.loadAddon(webgl);
         webglAddon = webgl;
@@ -376,10 +400,7 @@ export function TerminalPane({
       fit: () => {
         try {
           fitAddon.fit();
-          const sid = sessionIdRef.current;
-          if (sid && term.cols > 1 && term.rows > 1) {
-            void api.resize(sid, term.cols, term.rows).catch(() => {});
-          }
+          sendResizeIfChanged(sessionIdRef.current, term.cols, term.rows);
         } catch {
           // ignore fit while hidden
         }
@@ -409,10 +430,7 @@ export function TerminalPane({
             if (!container.offsetWidth || !container.offsetHeight) return;
             try {
               fitAddon.fit();
-              const sid = sessionIdRef.current;
-              if (sid && term.cols > 1 && term.rows > 1) {
-                void api.resize(sid, term.cols, term.rows).catch(() => {});
-              }
+              sendResizeIfChanged(sessionIdRef.current, term.cols, term.rows);
             } catch {
               // ignore transient zero-size layout frames
             }
@@ -422,6 +440,30 @@ export function TerminalPane({
     resizeObserver?.observe(container);
 
     let cancelled = false;
+    let pendingAckBytes = 0;
+    let ackFlushScheduled = false;
+    const ACK_BATCH_THRESHOLD = 16 * 1024;
+    const flushPendingAck = () => {
+      ackFlushScheduled = false;
+      if (cancelled || pendingAckBytes <= 0) return;
+      const sid = sessionIdRef.current;
+      if (!sid) return;
+      const bytesToAck = pendingAckBytes;
+      pendingAckBytes = 0;
+      void api.ack(sid, bytesToAck).catch(() => {});
+    };
+    const queueAck = (count: number) => {
+      if (cancelled || count <= 0) return;
+      pendingAckBytes += count;
+      if (!sessionIdRef.current) return;
+      if (pendingAckBytes >= ACK_BATCH_THRESHOLD) {
+        flushPendingAck();
+      } else if (!ackFlushScheduled) {
+        ackFlushScheduled = true;
+        queueMicrotask(flushPendingAck);
+      }
+    };
+
     const spawnedAt = Date.now();
     const initialCols = Math.max(20, term.cols || 80);
     const initialRows = Math.max(6, term.rows || 24);
@@ -440,12 +482,10 @@ export function TerminalPane({
         (event) => {
           if (cancelled) return;
           if (event.kind === "data") {
-            const bytes = new Uint8Array(event.bytes);
-            const sid = sessionIdRef.current;
+            const bytes =
+              event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
             term.write(bytes, () => {
-              if (sid && !cancelled) {
-                void api.ack(sid, bytes.length).catch(() => {});
-              }
+              queueAck(bytes.length);
             });
           } else if (event.kind === "exit") {
             onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
@@ -463,6 +503,12 @@ export function TerminalPane({
           return;
         }
         sessionIdRef.current = result.sessionId;
+        lastSentSizeRef.current = {
+          sessionId: result.sessionId,
+          cols: initialCols,
+          rows: initialRows,
+        };
+        flushPendingAck();
         onUpdatePaneRef.current(paneIdRef.current, {
           sessionId: result.sessionId,
           shellName: result.shellName,
@@ -476,9 +522,7 @@ export function TerminalPane({
           if (cancelled || !container.offsetWidth || !container.offsetHeight) return;
           try {
             fitAddon.fit();
-            if (term.cols > 1 && term.rows > 1) {
-              void api.resize(result.sessionId, term.cols, term.rows).catch(() => {});
-            }
+            sendResizeIfChanged(result.sessionId, term.cols, term.rows);
           } catch {
             // ignore
           }
@@ -500,6 +544,7 @@ export function TerminalPane({
       registerController(pane.paneId, null);
       const sid = sessionIdRef.current;
       sessionIdRef.current = undefined;
+      lastSentSizeRef.current = null;
       if (sid) {
         void api.kill(sid).catch(() => {});
       }
@@ -512,7 +557,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, registerController]);
+  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, registerController, sendResizeIfChanged]);
 
   // Live settings & theme synchronization without restarting the PTY
   useEffect(() => {
@@ -527,10 +572,7 @@ export function TerminalPane({
     if (visible && hostRef.current?.offsetWidth) {
       try {
         fitRef.current?.fit();
-        const sid = sessionIdRef.current;
-        if (sid && term.cols > 1 && term.rows > 1) {
-          void api.resize(sid, term.cols, term.rows).catch(() => {});
-        }
+        sendResizeIfChanged(sessionIdRef.current, term.cols, term.rows);
       } catch {
         // ignore
       }
@@ -544,6 +586,7 @@ export function TerminalPane({
     settings.scrollback,
     themeRevision,
     visible,
+    sendResizeIfChanged,
   ]);
 
   // Refit and focus when returning to Terminal mode or switching tabs/panes
@@ -554,9 +597,8 @@ export function TerminalPane({
       try {
         fitRef.current?.fit();
         const term = terminalRef.current;
-        const sid = sessionIdRef.current;
-        if (sid && term && term.cols > 1 && term.rows > 1) {
-          void api.resize(sid, term.cols, term.rows).catch(() => {});
+        if (term) {
+          sendResizeIfChanged(sessionIdRef.current, term.cols, term.rows);
         }
       } catch {
         // ignore
@@ -566,17 +608,18 @@ export function TerminalPane({
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [api, visible, isActive, isZoomed, searchOpen]);
+  }, [api, visible, isActive, isZoomed, searchOpen, sendResizeIfChanged]);
 
   useEffect(() => {
     if (!searchOpen) {
       searchRef.current?.clearDecorations();
       return;
     }
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     });
+    return () => cancelAnimationFrame(frame);
   }, [searchOpen]);
 
   function runFind(direction: "next" | "previous", query = searchQuery) {
@@ -588,10 +631,14 @@ export function TerminalPane({
       return;
     }
     const opts = { caseSensitive, regex: useRegex, incremental: direction === "next" };
-    if (direction === "next") {
-      addon.findNext(query, opts);
-    } else {
-      addon.findPrevious(query, opts);
+    try {
+      if (direction === "next") {
+        addon.findNext(query, opts);
+      } else {
+        addon.findPrevious(query, opts);
+      }
+    } catch {
+      setMatchStatus({ index: -1, count: 0 });
     }
   }
 

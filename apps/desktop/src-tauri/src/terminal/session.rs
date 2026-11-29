@@ -9,7 +9,9 @@ use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::process::{query_process_cwd, terminate_process_tree};
+use super::process::{
+    SHUTDOWN_GRACE, force_kill_process_group, hangup_process_group, query_process_cwd,
+};
 use super::shell::{build_command, resolve_shell};
 
 pub(crate) const MAX_WRITE_BYTES: usize = 1024 * 1024;
@@ -111,6 +113,7 @@ pub(crate) struct PtySession {
     initial_cwd: PathBuf,
     flow: Arc<FlowControl>,
     closed: AtomicBool,
+    reaped: Arc<AtomicBool>,
     _askpass: Option<crate::connection_security::OpsAskpass>,
 }
 
@@ -139,13 +142,13 @@ impl PtySession {
         C: FnOnce(Uuid) + Send + 'static,
     {
         let (program, args, shell_name) = resolve_shell(requested_shell)?;
-        let command = build_command(&program, &args, &cwd, app_version, extra_env);
+        let command = build_command(&program, &args, &cwd, app_version, extra_env, None);
         Self::spawn_command(
             session_id, cwd, shell_name, command, cols, rows, None, emit, on_finish,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn spawn_command<F, C>(
         session_id: Uuid,
         cwd: PathBuf,
@@ -176,17 +179,27 @@ impl PtySession {
 
         let pid = child.process_id();
         let killer = child.clone_killer();
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| format!("Failed to attach PTY reader: {error}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| format!("Failed to attach PTY writer: {error}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to attach PTY reader: {error}"));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to attach PTY writer: {error}"));
+            }
+        };
 
         let flow = Arc::new(FlowControl::new());
         let flow_for_reader = Arc::clone(&flow);
+        let reaped = Arc::new(AtomicBool::new(false));
+        let reaped_for_reader = Arc::clone(&reaped);
         let initial_cwd_str = cwd.to_string_lossy().into_owned();
 
         let session = Arc::new(Self {
@@ -197,15 +210,18 @@ impl PtySession {
             initial_cwd: cwd,
             flow,
             closed: AtomicBool::new(false),
+            reaped,
             _askpass: askpass,
         });
 
+        let mut reader_killer = child.clone_killer();
         let thread_name = format!("nodal-pty-{}", &session_id.to_string()[..8]);
-        std::thread::Builder::new()
+        let spawn_thread = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
                 let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
                 let mut seq: u64 = 0;
+                let mut consumer_dropped = false;
 
                 loop {
                     if !flow_for_reader.wait_for_capacity() {
@@ -218,6 +234,7 @@ impl PtySession {
                             let chunk = buffer[..count].to_vec();
                             flow_for_reader.record_sent(count);
                             if !emit(TerminalStreamEvent::Data { bytes: chunk, seq }) {
+                                consumer_dropped = true;
                                 break;
                             }
                         }
@@ -232,6 +249,14 @@ impl PtySession {
                     }
                 }
 
+                // If the IPC consumer vanished before the child exited, terminate the process
+                // group so `child.wait()` does not block forever and leak an orphaned shell.
+                if consumer_dropped && !flow_for_reader.closed.load(Ordering::Acquire) {
+                    hangup_process_group(pid);
+                    std::thread::sleep(SHUTDOWN_GRACE);
+                    force_kill_process_group(pid, &mut reader_killer);
+                }
+
                 let (exit_code, signal) = match child.wait() {
                     Ok(status) => (
                         Some(status.exit_code()),
@@ -239,11 +264,18 @@ impl PtySession {
                     ),
                     Err(_) => (None, None),
                 };
+                reaped_for_reader.store(true, Ordering::Release);
 
-                let _ = emit(TerminalStreamEvent::Exit { exit_code, signal });
+                if !consumer_dropped {
+                    let _ = emit(TerminalStreamEvent::Exit { exit_code, signal });
+                }
                 on_finish(session_id);
-            })
-            .map_err(|error| format!("Failed to start PTY reader thread: {error}"))?;
+            });
+
+        if let Err(error) = spawn_thread {
+            session.kill();
+            return Err(format!("Failed to start PTY reader thread: {error}"));
+        }
 
         Ok(SpawnOutcome {
             session,
@@ -253,8 +285,12 @@ impl PtySession {
         })
     }
 
+    pub(crate) fn is_reaped(&self) -> bool {
+        self.reaped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn write(&self, data: &[u8]) -> Result<(), String> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.is_reaped() {
             return Err("Terminal session is closed.".to_owned());
         }
         if data.len() > MAX_WRITE_BYTES {
@@ -273,7 +309,7 @@ impl PtySession {
     }
 
     pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.is_reaped() {
             return Ok(());
         }
         let master = self
@@ -290,20 +326,50 @@ impl PtySession {
     }
 
     pub(crate) fn current_cwd(&self) -> Option<String> {
+        if self.is_reaped() {
+            return self
+                .initial_cwd
+                .is_dir()
+                .then(|| self.initial_cwd.to_string_lossy().into_owned());
+        }
         self.pid
             .and_then(query_process_cwd)
             .or_else(|| self.initial_cwd.is_dir().then(|| self.initial_cwd.clone()))
             .map(|path| path.to_string_lossy().into_owned())
     }
 
-    pub(crate) fn kill(&self) {
+    /// Phase 1 of shutdown: mark closed, wake flow control, and send SIGHUP if still running.
+    /// Returns `true` if the caller should wait [`SHUTDOWN_GRACE`] and call [`Self::force_kill`].
+    pub(crate) fn begin_kill(&self) -> bool {
         if self.closed.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         self.flow.close();
-        if let Ok(mut killer) = self.killer.lock() {
-            terminate_process_tree(self.pid, &mut killer);
+        if self.is_reaped() {
+            return false;
         }
+        hangup_process_group(self.pid);
+        true
+    }
+
+    /// Phase 2 of shutdown: escalate to SIGTERM/SIGKILL if the child has not yet been reaped.
+    pub(crate) fn finish_kill(&self) {
+        if self.is_reaped() {
+            return;
+        }
+        if let Ok(mut killer) = self.killer.lock()
+            && !self.is_reaped()
+        {
+            force_kill_process_group(self.pid, &mut killer);
+        }
+    }
+
+    pub(crate) fn kill(&self) {
+        if !self.begin_kill() {
+            return;
+        }
+        std::thread::sleep(SHUTDOWN_GRACE);
+        self.finish_kill();
     }
 }
 

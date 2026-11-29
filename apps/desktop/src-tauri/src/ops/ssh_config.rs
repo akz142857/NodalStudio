@@ -197,7 +197,15 @@ pub(crate) fn scan_default_ssh_config() -> Vec<SshConfigCandidate> {
     scan_ssh_config_file(&path)
 }
 
+const MAX_SSH_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
 pub(crate) fn scan_ssh_config_file(path: &Path) -> Vec<SshConfigCandidate> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_SSH_CONFIG_BYTES {
+        return Vec::new();
+    }
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
