@@ -164,7 +164,7 @@
 .query-schema-comment-empty { color: var(--ds-secondary); opacity: 0.65; }
 .query-schema-col-action { white-space: nowrap; text-align: right; width: 1%; }
 .query-schema-col-action button { padding: 4px 10px; font-size: var(--ds-text-caption); white-space: nowrap; }
-.query-schema-badge { padding: 1px 6px; font-size: 11px; }
+.query-schema-badge { padding: 1px 6px; }
 .query-schema-badge[data-kind="pk"] { background: var(--ds-accent-soft); color: var(--ds-accent); }
 .query-canvas-path-list { margin: 0; padding-left: 0; list-style: none; display: grid; gap: 10px; }
 .query-canvas-path-item { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--ds-separator); border-radius: var(--ds-radius-group); background: var(--ds-field); font-size: var(--ds-text-control); }
