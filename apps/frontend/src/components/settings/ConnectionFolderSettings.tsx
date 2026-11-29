@@ -148,9 +148,8 @@ export function ConnectionFolderSettings({
     });
   }
 
-  function scopeDescription(descriptionKey: Parameters<typeof t>[0], count?: number): string {
-    const base = t(descriptionKey);
-    return count === undefined ? base : `${base} · ${t("connectionFolder.localCount", { count })}`;
+  function scopeDescription(description: string, count?: number): string {
+    return count === undefined ? description : `${description} · ${t("connectionFolder.localCount", { count })}`;
   }
 
   function confirm() {
@@ -224,28 +223,28 @@ export function ConnectionFolderSettings({
     {!folder && !preview ? <SettingsGroup title={t("connectionFolder.syncScope")}>
       <ToggleRow
         label={t("connectionFolder.scopeConnections")}
-        description={scopeDescription("connectionFolder.scopeConnectionsDescription", status?.localCounts?.connections)}
+        description={scopeDescription(t("connectionFolder.scopeConnectionsDescription"), status?.localCounts?.connections)}
         checked={scope.connections}
         disabled={busy}
         onChange={(checked) => updateScope("connections", checked)}
       />
       {showSshSync ? <ToggleRow
         label={t("connectionFolder.scopeSshHosts")}
-        description={scopeDescription("connectionFolder.scopeSshHostsDescription", status?.localCounts?.sshHosts)}
+        description={scopeDescription(t("connectionFolder.scopeSshHostsDescription"), status?.localCounts?.sshHosts)}
         checked={scope.sshHosts}
         disabled={busy}
         onChange={(checked) => updateScope("sshHosts", checked)}
       /> : null}
       <ToggleRow
         label={t("connectionFolder.scopeModelViews")}
-        description={scopeDescription("connectionFolder.scopeModelViewsDescription", status?.localCounts?.modelViews)}
+        description={scopeDescription(t("connectionFolder.scopeModelViewsDescription"), status?.localCounts?.modelViews)}
         checked={scope.modelViews}
         disabled={busy}
         onChange={(checked) => updateScope("modelViews", checked)}
       />
       <ToggleRow
         label={t("connectionFolder.scopeModelRelationships")}
-        description={scopeDescription("connectionFolder.scopeModelRelationshipsDescription", status?.localCounts?.modelRelationships)}
+        description={scopeDescription(t("connectionFolder.scopeModelRelationshipsDescription"), status?.localCounts?.modelRelationships)}
         checked={scope.modelRelationships}
         disabled={busy}
         onChange={(checked) => updateScope("modelRelationships", checked)}

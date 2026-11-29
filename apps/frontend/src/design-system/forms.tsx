@@ -19,15 +19,21 @@ export function SettingsGroup({ title, description, children }: { title: string;
   return <fieldset className="settings-group"><legend>{title}</legend>{description ? <p className="settings-group-description">{description}</p> : null}<div className="settings-group-content">{children}</div></fieldset>;
 }
 
-export function ToggleRow({ label, description, checked, managed, onChange }: { label: string; description?: string; checked: boolean; managed?: ManagedSetting; onChange: (value: boolean) => void }) {
+export function ToggleRow({ label, description, checked, managed, disabled, onChange }: { label: string; description?: string; checked: boolean; managed?: ManagedSetting; disabled?: boolean; onChange: (value: boolean) => void }) {
   const { t } = useI18n();
 
   const descriptionId = useId();
-  return <label className="setting-row setting-toggle"><span><strong>{label}</strong><span id={descriptionId}>{description ? <small>{description}</small> : null}{managed ? <em title={managed.reason}>{t("settings.managed")}{" "}{managed.source}</em> : null}</span></span><input className="ds-switch" aria-label={label} aria-describedby={description || managed ? descriptionId : undefined} type="checkbox" checked={checked} disabled={Boolean(managed)} onChange={(event) => onChange(event.target.checked)} /></label>;
+  return <label className="setting-row setting-toggle"><span><strong>{label}</strong><span id={descriptionId}>{description ? <small>{description}</small> : null}{managed ? <em title={managed.reason}>{t("settings.managed")}{" "}{managed.source}</em> : null}</span></span><input className="ds-switch" aria-label={label} aria-describedby={description || managed ? descriptionId : undefined} type="checkbox" checked={checked} disabled={disabled || Boolean(managed)} onChange={(event) => onChange(event.target.checked)} /></label>;
 }
 
-export function SelectRow({ label, value, options, onChange, disabled }: { label: string; value: string; disabled?: boolean; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) {
-  return <label className="setting-row setting-select"><span><strong>{label}</strong></span><select className="ds-select" disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)}>{options.map(([optionValue, text]) => <option key={optionValue} value={optionValue}>{text}</option>)}</select></label>;
+export function SelectRow({ label, description, value, options, onChange, disabled }: { label: string; description?: string; value: string; disabled?: boolean; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) {
+  const descriptionId = useId();
+  return <label className="setting-row setting-select">
+    <span><strong>{label}</strong>{description ? <small id={descriptionId}>{description}</small> : null}</span>
+    <select className="ds-select" aria-label={label} aria-describedby={description ? descriptionId : undefined} disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)}>
+      {options.map(([optionValue, text]) => <option key={optionValue} value={optionValue}>{text}</option>)}
+    </select>
+  </label>;
 }
 
 export function RangeRow({ label, value, min, max, unit, onChange }: { label: string; value: number; min: number; max: number; unit: string; onChange: (value: number) => void }) {
