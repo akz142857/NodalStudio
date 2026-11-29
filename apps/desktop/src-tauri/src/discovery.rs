@@ -94,6 +94,17 @@ pub struct DiscoveryPreview {
     pub expires_at: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryMetrics {
+    pub http_attempts: u32,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryResult {
@@ -105,6 +116,8 @@ pub struct DiscoveryResult {
     pub model: Option<String>,
     pub generated_at: String,
     pub answer: DiscoveryAnswer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<DiscoveryMetrics>,
 }
 
 struct Prepared {
@@ -442,6 +455,9 @@ async fn execute(
     key: Option<&str>,
 ) -> Result<DiscoveryResult, String> {
     let prepared = &task.prepared;
+    let started = Instant::now();
+    let mut http_attempts: u32 = 0;
+    let mut usage = crate::table_understanding::ProviderUsage::default();
     let answer = if prepared.ai.provider == AiProviderKind::Offline {
         validate_current(app, task).await?;
         discovery::offline_answer()
@@ -463,12 +479,14 @@ async fn execute(
                 .record_external_access("ai", "attempted")
                 .await
                 .map_err(safe_store_error)?;
+            http_attempts = http_attempts.saturating_add(1);
             let response = tokio::select! {
                 () = task.cancellation.cancelled() => return Err("Explanation cancelled. A request already sent cannot be recalled.".into()),
-                result = crate::table_understanding::send_request(&client, prepared.preview.endpoint.as_deref().ok_or("AI endpoint is unavailable.")?, &prepared.preview.request_body, key.ok_or("AI key is unavailable.")?) => result,
+                result = crate::table_understanding::send_request_with_usage(&client, prepared.preview.endpoint.as_deref().ok_or("AI endpoint is unavailable.")?, &prepared.preview.request_body, key.ok_or("AI key is unavailable.")?) => result,
             };
             match response {
-                Ok(text) => {
+                Ok((text, attempt_usage)) => {
+                    usage = attempt_usage;
                     accepted = Some(discovery::validate_output(
                         &text,
                         &prepared.preview.context,
@@ -511,6 +529,13 @@ async fn execute(
         }
         .map_err(|e| e.to_string())?;
     }
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let metrics = Some(DiscoveryMetrics {
+        http_attempts,
+        duration_ms,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+    });
     Ok(DiscoveryResult {
         request_id: prepared.preview.request_id,
         source_id: prepared.preview.source_id,
@@ -520,6 +545,7 @@ async fn execute(
         model: prepared.preview.model.clone(),
         generated_at: chrono::Utc::now().to_rfc3339(),
         answer,
+        metrics,
     })
 }
 

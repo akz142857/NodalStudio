@@ -8,10 +8,12 @@ import "./query-result-artifact.css";
 export interface QueryResultArtifactProps {
   queryId: string; columns: string[]; rows: string[][]; total: number; columnCount: number; duration: number; truncated: boolean;
   presentation: ResultPresentation;
+  onLocateRow?: (rowIndex: number) => void;
+  onOpenFullTable?: (focusRowIndex?: number) => void;
 }
 const tick = (value: number) => value !== 0 && Math.abs(value) < .01 ? value.toExponential(1) : Math.abs(value) < 1 ? new Intl.NumberFormat("en", { maximumSignificantDigits: 3 }).format(value) : new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value);
 
-function ResultChart({ presentation, mode }: { presentation: Extract<ResultPresentation, { kind: "chart" }>; mode: "line" | "bar" }) {
+function ResultChart({ presentation, mode, onLocateRow }: { presentation: Extract<ResultPresentation, { kind: "chart" }>; mode: "line" | "bar"; onLocateRow?: (rowIndex: number) => void }) {
   const { t: bt } = useI18n();
   const titleId = useId(); const descriptionId = useId();
   const [selected, setSelected] = useState<number | null>(null);
@@ -29,14 +31,18 @@ function ResultChart({ presentation, mode }: { presentation: Extract<ResultPrese
   const active = points[shown];
   const labelIndices = points.length <= 5 ? points.map((_, i) => i) : [0, Math.floor((points.length - 1) / 2), points.length - 1];
   return <div className="query-artifact-chart">
-    <div className="query-chart-reading" aria-live="polite"><strong>{active.exact}</strong><span>{active.label}{selected === null && temporal ? bt("business.latestReturnedPeriod") : ""}</span></div>
+    <div className="query-chart-reading" aria-live="polite">
+      <strong>{active.exact}</strong>
+      <span>{active.label}{selected === null && temporal ? bt("business.latestReturnedPeriod") : ""}</span>
+      {onLocateRow ? <button type="button" className="query-chart-locate-row" onClick={() => onLocateRow(active.rowIndex)}>{bt("agent.locateOriginalRow", { row: active.rowIndex + 1 })}</button> : null}
+    </div>
     <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby={`${titleId} ${descriptionId}`}>
       <title id={titleId}>{presentation.title} {bt("business.by")} {presentation.dimension} · {mode === "line" ? bt("business.lineChart") : bt("business.barChart")}</title>
       <desc id={descriptionId}>{bt("business.valuesFrom")} {points.length} {bt("business.returnedRows")} {temporal ? bt("business.chronologicalOrderMissingPeriodsAreNotFilled") : bt("business.queryOrderPreserved")} {bt("business.exactValuesAreAvailableInDataView")}</desc>
       {[max, min + range / 2, min].filter((value, i, all) => all.indexOf(value) === i).map((value) => <g key={value}><line className="query-chart-grid" x1={left} x2={W - right} y1={y(value)} y2={y(value)} /><text className="query-chart-label" x={left - 10} y={y(value) + 4} textAnchor="end">{tick(value)}</text></g>)}
       <line className="query-chart-baseline" x1={left} x2={W - right} y1={y(0)} y2={y(0)} />
       {mode === "line" ? points.slice(1).map((point, i) => !temporal || point.order - points[i].order === 1 ? <line key={point.label} className="query-chart-line" x1={x(points[i], i)} y1={y(points[i].value)} x2={x(point, i + 1)} y2={y(point.value)} /> : null) : null}
-      {points.map((point, i) => <g key={point.label} className="query-chart-point" data-active={i === shown || undefined} tabIndex={0} role="button" aria-label={`${point.label}: ${point.exact}`} onFocus={() => setSelected(i)} onBlur={() => setSelected(null)} onMouseEnter={() => setSelected(i)} onMouseLeave={() => setSelected(null)} onClick={() => setSelected(i)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelected(i); } }}>
+      {points.map((point, i) => <g key={point.label} className="query-chart-point" data-active={i === shown || undefined} tabIndex={0} role="button" aria-label={`${point.label}: ${point.exact}`} onFocus={() => setSelected(i)} onBlur={() => setSelected(null)} onMouseEnter={() => setSelected(i)} onMouseLeave={() => setSelected(null)} onClick={() => { setSelected(i); onLocateRow?.(point.rowIndex); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelected(i); onLocateRow?.(point.rowIndex); } }}>
         <title>{point.label}: {point.exact}</title>
         {mode === "bar" ? <rect className="query-chart-bar" x={x(point, i) - Math.min(44, step * .7) / 2} y={Math.min(y(point.value), y(0))} width={Math.min(44, step * .7)} height={Math.max(1, Math.abs(y(point.value) - y(0)))} rx={3} /> : <circle className="query-chart-dot" cx={x(point, i)} cy={y(point.value)} r={i === shown ? 5 : 3.5} />}
         <rect fill="transparent" x={x(point, i) - Math.min(22, step / 2)} y={top} width={Math.min(44, step)} height={height} />
@@ -48,7 +54,7 @@ function ResultChart({ presentation, mode }: { presentation: Extract<ResultPrese
 }
 
 export function QueryResultArtifact(props: QueryResultArtifactProps) { return <ResultArtifact key={props.queryId} {...props} />; }
-function ResultArtifact({ columns, rows, total, columnCount, duration, truncated, presentation }: QueryResultArtifactProps) {
+function ResultArtifact({ columns, rows, total, columnCount, duration, truncated, presentation, onLocateRow, onOpenFullTable }: QueryResultArtifactProps) {
   const { t: bt } = useI18n();
   const [view, setView] = useState<"chart" | "data">(presentation.kind === "table" ? "data" : "chart");
   const [mode, setMode] = useState<"line" | "bar">(presentation.kind === "chart" && presentation.temporal ? "line" : "bar");
@@ -61,9 +67,10 @@ function ResultArtifact({ columns, rows, total, columnCount, duration, truncated
     <div className="query-artifact-toolbar"><span><ActionIcon name={view === "data" ? "table" : "chart"} />{truncated ? bt("business.partialResult") : bt("business.queryResult")}</span><div className="query-artifact-controls">
       {presentation.kind !== "table" ? <div className="query-artifact-switch" role="group" aria-label={bt("business.resultDisplay")}><button type="button" aria-pressed={view === "chart"} onClick={() => setView("chart")}>{presentation.kind === "metric" ? bt("business.metric") : bt("business.chart")}</button><button type="button" aria-pressed={view === "data"} onClick={() => setView("data")}>{bt("business.data")}</button></div> : null}
       {chart?.temporal && view === "chart" ? <select aria-label={bt("business.chartType")} value={mode} onChange={(event) => setMode(event.target.value as "line" | "bar")}><option value="line">{bt("business.line")}</option><option value="bar">{bt("business.bar")}</option></select> : null}
+      {onOpenFullTable ? <button type="button" onClick={() => onOpenFullTable()}>{bt("agent.openFullTable")}</button> : null}
     </div></div>
     <div className="query-artifact-body" id={bodyId}>
-      {view === "chart" && chart ? <ResultChart presentation={chart} mode={mode} /> : view === "chart" && presentation.kind === "metric" ? <div className="query-artifact-metric"><strong>{presentation.value}</strong><span>{presentation.title}</span></div> : <><div className="query-answer-table-scroll"><table><thead><tr>{columns.map((name, i) => <th key={i}>{name}</th>)}</tr></thead><tbody>{rows.map((row, i) => <tr key={i}>{row.map((value, j) => <td key={j}>{value}</td>)}</tr>)}</tbody></table></div>{presentation.kind === "table" ? <p className="query-artifact-note">{translateUiLabel(presentation.reason, bt)}</p> : null}{total > rows.length || columnCount > columns.length ? <p className="query-artifact-note">{bt("business.previewFirst")} {rows.length} {bt("business.of")} {total} {bt("business.rowsDetail")} {columns.length} {bt("business.of")} {columnCount} {bt("business.columnsFullResultInSQLEditor")}</p> : null}</>}
+      {view === "chart" && chart ? <ResultChart presentation={chart} mode={mode} onLocateRow={onLocateRow} /> : view === "chart" && presentation.kind === "metric" ? <div className="query-artifact-metric"><strong>{presentation.value}</strong><span>{presentation.title}</span></div> : <><div className="query-answer-table-scroll"><table><thead><tr>{columns.map((name, i) => <th key={i}>{name}</th>)}</tr></thead><tbody>{rows.map((row, i) => <tr key={i}>{row.map((value, j) => <td key={j}>{value}</td>)}</tr>)}</tbody></table></div>{presentation.kind === "table" ? <p className="query-artifact-note">{translateUiLabel(presentation.reason, bt)}</p> : null}{total > rows.length || columnCount > columns.length ? <p className="query-artifact-note">{bt("business.previewFirst")} {rows.length} {bt("business.of")} {total} {bt("business.rowsDetail")} {columns.length} {bt("business.of")} {columnCount} {bt("business.columnsFullResultInSQLEditor")}</p> : null}</>}
       {chart && view === "chart" ? <p className="query-artifact-note">{chart.temporal ? bt("business.timeOrderMissingPeriodsAreNotFilled") : bt("business.queryOrderNoAdditionalAggregation")}</p> : null}
       {truncated ? <p className="query-artifact-limit">{bt("business.rowLimitReachedThisPreviewShowsOnlyTheReturned")}</p> : null}
     </div>

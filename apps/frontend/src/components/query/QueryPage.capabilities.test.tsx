@@ -22,7 +22,7 @@ describe("Query capability boundaries", () => {
     expect(screen.getByRole("button", { name: /Run/ })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Editor execution shortcut" }));
     await waitFor(() => expect(api.executeReadonlyQuery).toHaveBeenCalledOnce());
-    expect(api.executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sourceId: reportSnapshot.sourceId, sql: "SELECT 1;", rowLimit: 100 }));
+    expect(api.executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sourceId: reportSnapshot.sourceId, sql: "SELECT 1;", rowLimit: 100 }), expect.any(Function));
   });
   it("ignores pending history when switching from PostgreSQL to another MySQL source", async () => {
     const api = platform(); let finish!: (entries: QueryHistoryEntry[]) => void;

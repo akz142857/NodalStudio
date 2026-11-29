@@ -425,6 +425,27 @@ export function App() {
     setLocateRequest({ sourceId: snapshot.sourceId, snapshotId: snapshot.id,
       nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
   }, [snapshot, setPreflightOpen, setQuery, setSearchOpen]);
+  const locateColumn = useCallback((table: TableDefinition, columnName: string) => {
+    if (!snapshot) return;
+    setObjectDocument(undefined);
+    setDatabaseObjectSelection(undefined);
+    setMode("explore");
+    setRelationshipSearch(undefined);
+    setPreflightOpen(false);
+    setQuery("");
+    setSearchOpen(false);
+    setSavedView(undefined);
+    setSelectedTable(table);
+    setColumnFocus({ snapshot, table, name: columnName });
+    setRightPanel((panel) => ({ ...panel, expanded: true }));
+    setLocateRequest({ sourceId: snapshot.sourceId, snapshotId: snapshot.id,
+      nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
+  }, [snapshot, setPreflightOpen, setQuery, setSearchOpen, setRightPanel]);
+  const openRelationshipCreate = useCallback((source: TableDefinition) => {
+    if (!snapshot) return;
+    locateTable(source);
+    setRightPanel((panel) => ({ ...panel, expanded: true }));
+  }, [snapshot, locateTable, setRightPanel]);
   const locateSearchResult = useCallback((result: SchemaSearchResult) => locateTable(result.table), [locateTable]);
   const revealModelTableChanges = useCallback(() => {
     setRightPanel((panel) => ({ ...panel, expanded: true }));
@@ -1711,7 +1732,11 @@ export function App() {
               semantics={semantics}
               selectedTable={historicalSelection ? undefined : selectedTable}
               draftSeed={queryDraftSeed}
+              connectionRevision={activeProfile?.updatedAt}
               onOpenAiSettings={() => openSettings("ai")}
+              onLocateTable={locateTable}
+              onLocateColumn={locateColumn}
+              onCreateRelationship={openRelationshipCreate}
               ontology={queryOntologyScope ? {
                 entries: queryOntology.data ?? [], loading: queryOntology.isPending,
                 reload: () => { void queryOntology.refetch(); },

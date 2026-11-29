@@ -72,7 +72,7 @@ it("localizes capability details, filters, and leaves dialect identifiers intact
   expect(within(matrix).getByRole("columnheader", { name: "桌面端 · MySQL 当前" })).toHaveAttribute("data-current", "true");
   fireEvent.change(within(matrix).getByRole("searchbox", { name: "搜索功能" }), { target: { value: "只读 SQL" } });
   expect(within(matrix).getByRole("button", { name: "执行只读 SQL" })).toBeVisible();
-  expect(within(matrix).getByText(/桌面端 MySQL：单条只读 SELECT/)).toBeVisible();
+  expect(within(matrix).getByText(/桌面端 MySQL：支持只读 SELECT 或 WITH 查询，逐条显示结果/)).toBeVisible();
 });
 
 it("edits bilingual reply preferences as a draft, cancels, and saves without touching credentials", async () => {

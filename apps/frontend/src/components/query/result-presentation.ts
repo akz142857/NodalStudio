@@ -1,7 +1,7 @@
 import type { QueryCell, QueryExecutionResult } from "../../platform";
 import { resultCellText } from "./result-profile";
 
-export interface ChartPoint { label: string; value: number; exact: string; order: number }
+export interface ChartPoint { label: string; value: number; exact: string; order: number; rowIndex: number }
 export type ResultPresentation =
   | { kind: "table"; reason: string }
   | { kind: "metric"; title: string; value: string }
@@ -52,7 +52,7 @@ export function presentResult(result: QueryExecutionResult): ResultPresentation 
     if (!value || !cell || cell.kind === "null" || cell.kind === "json" || cell.kind === "binary" || (cell.kind === "text" && cell.truncated)) return table("Some values are missing, incomplete or too precise to plot safely. Original values are kept in the table.");
     const label = resultCellText(cell);
     if (!label.trim()) return table("Some labels are empty. Review the original values in the table.");
-    points.push({ label, ...value, order: index });
+    points.push({ label, ...value, order: index, rowIndex: index });
   }
   if (new Set(points.map((point) => point.label)).size !== points.length) return table("Repeated labels need an explicit grouping in SQL. Values have not been combined.");
   const periods = points.map((point) => period(point.label));

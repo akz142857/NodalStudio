@@ -336,13 +336,16 @@ export class TauriPlatform implements NodalStudioPlatform {
   }
 
   executeReadonlyQuery(input: ExecuteReadonlyQueryInput, receiveRegistration?: () => void): Promise<QueryExecutionResult> {
-    if (!receiveRegistration) {
-      const { projectHandoff, ...request } = input;
-      return invoke<QueryExecutionResult>("execute_readonly_query", projectHandoff ? { input: request, projectHandoff } : { input });
+    const { projectHandoff, ...request } = input;
+    let onRegistered: Channel<null> | undefined;
+    if (receiveRegistration) {
+      onRegistered = new Channel<null>();
+      onRegistered.onmessage = receiveRegistration;
     }
-    const onRegistered = new Channel<null>();
-    onRegistered.onmessage = receiveRegistration;
-    return invoke<QueryExecutionResult>("execute_table_preview_query", { input, onRegistered });
+    if (onRegistered && input.tableBrowse && !projectHandoff) {
+      return invoke<QueryExecutionResult>("execute_table_preview_query", { input: request, onRegistered });
+    }
+    return invoke<QueryExecutionResult>("execute_readonly_query", { input: request, projectHandoff, onRegistered });
   }
 
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]> {

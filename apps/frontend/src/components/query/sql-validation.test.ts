@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifySqlExecution, currentSqlStatement, validateSqlText, currentPostgresStatement, validatePostgresSqlText } from "./sql-validation";
+import { planSqlExecution, currentSqlStatement, validateSqlText, currentPostgresStatement, validatePostgresSqlText } from "./sql-validation";
 
 describe("PostgreSQL syntax validation", () => {
   it("accepts a complete select and reports an incomplete expression", () => {
@@ -53,6 +53,7 @@ describe("Query editor execution routing", () => {
     ["CREATE UNIQUE INDEX idx_tag ON orders (tag);", "ddl"],
     ["DROP INDEX idx_tag ON orders;", "ddl"],
     ["SELECT 'one;two'; -- trailing comment;", "query"],
+    ["SELECT 'one;two'; WITH ids AS (SELECT 1) SELECT * FROM ids;", "query"],
     ["WITH ids AS (SELECT 1) SELECT * FROM ids;", "query"],
     ["(SELECT 1) UNION ALL SELECT 2;", "query"],
     ["WITH ids AS (SELECT 1) UPDATE orders SET id = 0;", "unsupported"],
@@ -61,6 +62,24 @@ describe("Query editor execution routing", () => {
     ["SELECT 1; ALTER TABLE orders ADD COLUMN tag INT;", "multiple"],
     [";; -- no statement;\n/* nor here; */", "empty"],
   ])("classifies %s as %s", (sql, expected) => {
-    expect(classifySqlExecution(sql, "mySql")).toBe(expected);
+    expect(planSqlExecution(sql, "mySql").kind).toBe(expected);
+  });
+
+  it.each([
+    ["mySql", "SELECT `a;b` FROM orders;", "SELECT 2 # inside; comment\n + 3;"],
+    ["postgreSql", "SELECT $tag$a;b$tag$;", "SELECT 2 /* outer; /* inner; */ end; */;"],
+    ["sqlite", "SELECT [a;b] FROM orders;", "SELECT 'c;d';"],
+  ] as const)("keeps %s statement boundaries and comments", (dialect, first, second) => {
+    expect(planSqlExecution(`; -- leading; comment\n${first}\n;;\n${second} -- trailing; comment`, dialect)).toEqual({
+      kind: "query",
+      statements: [`-- leading; comment\n${first}`, `${second} -- trailing; comment`],
+    });
+  });
+
+  it("passes MySQL executable comments between statements to native validation", () => {
+    expect(planSqlExecution("SELECT 1; /*!40101 SET @value = 1 */; SELECT 2;", "mySql")).toEqual({
+      kind: "query",
+      statements: ["SELECT 1;", "/*!40101 SET @value = 1 */ SELECT 2;"],
+    });
   });
 });

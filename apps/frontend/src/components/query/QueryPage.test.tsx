@@ -60,9 +60,10 @@ describe("QueryPage", () => {
     const { container } = render(<QueryPage snapshot={reportSnapshot} platform={platform} runtimeKind="desktop"
       settings={discoverySettings()} semantics={reportSemantics}
       ontology={{ entries: [entry], loading: false, review: vi.fn(), reload: vi.fn() }} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Draft query" }));
+    fireEvent.click(screen.getByRole("tab", { name: "AI canvas" }));
     fireEvent.change(screen.getByLabelText("Question"), { target: { value: "列出上月已付款订单。" } });
     fireEvent.click(screen.getByRole("button", { name: "Create SQL draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open definition recipe" }));
     const sheet = screen.getByRole("dialog", { name: "Use a business definition" });
     fireEvent.click(within(sheet).getByRole("button", { name: "Preview SQL" }));
     expect(await within(sheet).findByText(draft.sql)).toBeVisible();
@@ -141,7 +142,7 @@ describe("QueryPage", () => {
     expect(loadQuerySession(sourceKey)).toMatchObject({ draft: sql, previousDraft: { sql: "SELECT 2" } });
     expect(executeReadonlyQuery).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql, projectHandoff: handoff })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql, projectHandoff: handoff }), expect.any(Function)));
 
     view.rerender(page(other));
     expect(loadQuerySession(otherKey).draft).toBe("SELECT 3");
@@ -163,7 +164,7 @@ describe("QueryPage", () => {
     const sql = "SELECT `semi;colon` FROM `orders`;\nSELECT 9;";
     act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: sql }, selection: { anchor: sql.indexOf("9") } }));
     fireEvent.keyDown(editor, { key: "R", metaKey: true, shiftKey: true });
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sourceId: snapshot.sourceId, sql: "SELECT 9;" })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sourceId: snapshot.sourceId, sql: "SELECT 9;" }), expect.any(Function)));
     rerender(<QueryPage platform={api} snapshot={{ ...snapshot, sourceId: "other-source" }} runtimeKind="desktop" />);
     expect(screen.getByRole("textbox", { name: "SQL editor" })).not.toHaveTextContent("SELECT 9;");
     expect(cancelQuery).toHaveBeenCalledWith(executeReadonlyQuery.mock.calls[0][0].queryId);
@@ -176,7 +177,7 @@ describe("QueryPage", () => {
   it("keeps each database's draft and suppresses another database's output on remount", () => {
     const sessionKey = queryWorkspaceKey(snapshot.sourceId);
     saveQuerySession(sessionKey, { ...loadQuerySession(sessionKey), outputSourceId: snapshot.sourceId,
-      draft: "SELECT 42;", message: "Output from the previous connection", result, outcome: "succeeded", rowLimit: 500 });
+      draft: "SELECT 42;", message: "Output from the previous connection", output: { results: [result], numbered: false }, outcome: "succeeded", rowLimit: 500 });
     const api = { listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
     const nextSnapshot = { ...snapshot, sourceId: "other-source" };
     const { container, rerender } = render(<QueryPage platform={api} snapshot={nextSnapshot} runtimeKind="desktop" />);
@@ -262,7 +263,7 @@ describe("QueryPage", () => {
     expect(screen.getByRole("menuitem", { name: /^Run Query (?:⌘R|Ctrl\+R)$/ })).toBeEnabled();
     fireEvent.keyDown(editor!, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: /Run/ }));
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 1;", rowLimit: 100 })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 1;", rowLimit: 100 }), expect.any(Function)));
     expect(container.querySelector(".cm-content")).toHaveTextContent("SELECT 1;");
     act(() => finishQuery(result));
     expect(await screen.findByRole("region", { name: "Query results" })).toBeInTheDocument();
@@ -276,6 +277,102 @@ describe("QueryPage", () => {
     expect(splitter).toHaveAttribute("aria-valuenow", "410");
     expect(document.body).not.toHaveClass("is-resizing-query-output");
   });
+  it("runs a MySQL script in order and switches between its separate results", async () => {
+    const mysql = { ...snapshot, database: { ...snapshot.database, databaseType: "mySql" as const } };
+    const firstSql = "SELECT 'orders;literal' AS order_id;";
+    const secondSql = "SELECT 2 AS goods_id;";
+    const workspace = queryWorkspaceKey(mysql.sourceId);
+    saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: `${firstSql}\n${secondSql}`, rowLimit: 500 });
+    let finishFirst!: (value: QueryExecutionResult) => void;
+    const executeReadonlyQuery = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }))
+      .mockImplementationOnce(({ queryId }) => Promise.resolve({
+        ...result, queryId, columns: [{ name: "goods_id", databaseType: "int4" }], durationMs: 13,
+      }));
+    const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    render(<QueryPage platform={platform} snapshot={mysql} runtimeKind="desktop" />);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    expect(executeReadonlyQuery).toHaveBeenCalledTimes(1);
+    const [first] = executeReadonlyQuery.mock.calls[0];
+    expect(first).toMatchObject({ sql: firstSql, rowLimit: 500 });
+    await act(async () => {
+      finishFirst({ ...result, queryId: first.queryId, columns: [{ name: "order_id", databaseType: "text" }] });
+      await Promise.resolve();
+    });
+
+    const tab1 = await screen.findByRole("tab", { name: "Result 1" });
+    const tab2 = screen.getByRole("tab", { name: "Result 2" });
+    expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
+    const [second] = executeReadonlyQuery.mock.calls[1];
+    expect(second).toMatchObject({ sql: secondSql, sourceId: mysql.sourceId, rowLimit: 500 });
+    expect(second.queryId).not.toBe(first.queryId);
+    expect(tab1).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("columnheader", { name: /order_id/ })).toBeVisible();
+    fireEvent.keyDown(tab1, { key: "ArrowRight" });
+    expect(tab2).toHaveFocus();
+    expect(screen.getByRole("tabpanel", { name: "Result 2" })).toBeVisible();
+    expect(screen.getByRole("columnheader", { name: /goods_id/ })).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("1 row · 13 ms");
+    fireEvent.click(tab1);
+    expect(screen.getByRole("columnheader", { name: /order_id/ })).toBeVisible();
+    expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves successful results and skips remaining selected SQL when a statement fails", async () => {
+    const sql = "SELECT 0;\nSELECT 1;\nSELECT missing;\nSELECT 3;";
+    const executeReadonlyQuery = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>()
+      .mockResolvedValueOnce(result)
+      .mockRejectedValueOnce({ kind: "database", message: "Unknown column." });
+    const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    const { container } = render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop" />);
+    const editor = container.querySelector<HTMLElement>(".cm-editor")!;
+    const view = EditorView.findFromDOM(editor)!;
+    act(() => view.dispatch({ changes: { from: 0, insert: sql }, selection: { anchor: sql.indexOf("SELECT 1"), head: sql.length } }));
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+
+    expect(await screen.findByText(/Statement 2: .*Unknown column/)).toBeVisible();
+    expect(executeReadonlyQuery.mock.calls.map(([input]) => input.sql)).toEqual(["SELECT 1;", "SELECT missing;"]);
+    fireEvent.click(screen.getByRole("tab", { name: "Result 1" }));
+    expect(screen.getByRole("columnheader", { name: /value/ })).toBeVisible();
+  });
+
+  it("cancels a batch even if Stop is pressed before the active statement registers", async () => {
+    const workspace = queryWorkspaceKey(snapshot.sourceId);
+    saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: "SELECT 1;\nSELECT 2;\nSELECT 3;" });
+    let finishSecond!: (value: QueryExecutionResult) => void;
+    const executeReadonlyQuery = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>()
+      .mockResolvedValueOnce(result)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishSecond = resolve; }));
+    const cancelQuery = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const platform = { executeReadonlyQuery, cancelQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop" />);
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledTimes(2));
+    const [active, registered] = executeReadonlyQuery.mock.calls[1];
+    fireEvent.click(screen.getByRole("button", { name: /^Stop/ }));
+    registered?.();
+    expect(cancelQuery.mock.calls).toEqual([[active.queryId], [active.queryId]]);
+    await act(async () => {
+      finishSecond({ ...result, queryId: active.queryId });
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/Stopped before statement 3/)).toBeVisible();
+    expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("tab", { name: "Result 2" })).toBeVisible();
+  });
+
+  it("requires a separate review for schema changes in a batch", () => {
+    const workspace = queryWorkspaceKey(snapshot.sourceId);
+    saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: "SELECT 1;\nDROP TABLE orders;" });
+    const executeReadonlyQuery = vi.fn();
+    const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop" />);
+    fireEvent.click(screen.getByRole("button", { name: /^Check SQL/ }));
+    expect(screen.getByText(/A batch can contain only read-only SELECT or WITH queries/)).toBeVisible();
+    expect(executeReadonlyQuery).not.toHaveBeenCalled();
+  });
+
   it("disables empty execution and dismisses a menu when its SQL changes", () => {
     const platform = { listQueryHistory: vi.fn().mockResolvedValue([]), cancelQuery: vi.fn() } as unknown as NodalStudioPlatform;
     const { container } = render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop" />);
@@ -304,7 +401,7 @@ describe("QueryPage", () => {
     act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: sql }, selection: { anchor: 10, head: sql.length } }));
     fireEvent.contextMenu(editor, { clientX: 200, clientY: 150 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Run selected SQL" }));
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 2;", rowLimit: 100, timeoutMs: 30000 })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 2;", rowLimit: 100, timeoutMs: 30000 }), expect.any(Function)));
     expect(view.state.selection.main.from).toBe(10);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
@@ -321,7 +418,7 @@ describe("QueryPage", () => {
     fireEvent.contextMenu(editor);
     expect(screen.getByRole("menuitem", { name: "Run selected SQL" })).toBeDisabled();
     fireEvent.click(screen.getByRole("menuitem", { name: "Run current statement" }));
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 2;" })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 2;" }), expect.any(Function)));
     fireEvent.contextMenu(editor);
     expect(screen.getByRole("menuitem", { name: "Run current statement" })).toBeDisabled();
     fireEvent.click(screen.getByRole("menuitem", { name: "Stop query" }));
@@ -362,7 +459,7 @@ describe("QueryPage", () => {
     const sql = "SELECT 'one;two';\nSELECT 2;";
     act(() => { view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: sql }, selection: { anchor: sql.indexOf("2") } }); });
     fireEvent.keyDown(editor, { key: "R", metaKey: true, shiftKey: true });
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 2;" })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledWith(expect.objectContaining({ sql: "SELECT 2;" }), expect.any(Function)));
     fireEvent.keyDown(editor, { key: ".", metaKey: true });
     expect(cancelQuery).toHaveBeenCalledWith(executeReadonlyQuery.mock.calls[0][0].queryId);
     fireEvent.keyDown(editor, { key: "r", metaKey: true });
@@ -370,11 +467,8 @@ describe("QueryPage", () => {
     await act(async () => { finish(result); await Promise.resolve(); });
     act(() => { view.dispatch({ selection: { anchor: 0, head: sql.indexOf("\n") } }); });
     fireEvent.keyDown(editor, { key: "r", ctrlKey: true });
-    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenLastCalledWith(expect.objectContaining({ sql: "SELECT 'one;two';" })));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenLastCalledWith(expect.objectContaining({ sql: "SELECT 'one;two';" }), expect.any(Function)));
     await act(async () => { finish(result); await Promise.resolve(); });
-    act(() => { view.dispatch({ selection: { anchor: 0 } }); });
-    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
-    expect(screen.getByText("Select one SQL statement or use Run Current Statement.")).toBeVisible();
     expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
     act(() => { view.dispatch({ selection: { anchor: 0, head: sql.indexOf("\n") } }); });
     fireEvent.click(screen.getByRole("button", { name: "Query execution options" }));

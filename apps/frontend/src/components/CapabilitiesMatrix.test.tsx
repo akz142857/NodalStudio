@@ -10,7 +10,7 @@ describe("CapabilitiesMatrix", () => {
     const row = within(table).getByRole("row", { name: /Read-only SQL execution/ });
     expect(within(row).getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["Supported", "Unavailable", "Supported", "Supported", "Unavailable", "Unavailable"]);
     const details = screen.getByRole("region", { name: "Capability details" });
-    expect(details).toHaveTextContent("maximum 5,000"); expect(details).toHaveTextContent("Desktop MySQL: one read-only SELECT or WITH query");
+    expect(details).toHaveTextContent("maximum 5,000"); expect(details).toHaveTextContent("Desktop MySQL: read-only SELECT or WITH queries");
   });
   it("updates context without assuming PostgreSQL when no database is loaded", () => {
     const { rerender, container } = render(<CapabilitiesMatrix />);

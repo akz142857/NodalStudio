@@ -3,6 +3,8 @@ import { codeQueryHandoffSchema } from "../../platform/code-view";
 import type { QueryExecutionResult } from "../../platform";
 import { setUpdateBlocker } from "../../platform/update-guard";
 import type { SavedQuery } from "./saved-queries";
+import { queryAgentStore } from "./query-agent-store";
+import { queryResultStore } from "./query-result-store";
 
 const draftOriginSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("project"), handoff: codeQueryHandoffSchema, sql: z.string() }),
@@ -17,7 +19,7 @@ function readOrigin(raw: unknown): DraftOrigin | undefined {
   return result.success ? result.data : { kind: "unavailable" };
 }
 
-export type QueryTab = "results" | "message" | "history";
+export type QueryTab = "results" | "message" | "history" | number;
 
 export interface QuerySession {
   draft: string;
@@ -25,8 +27,8 @@ export interface QuerySession {
   origin?: DraftOrigin;
   savedQuery?: Pick<SavedQuery, "id" | "name">;
   outputSourceId?: string;
-  result?: QueryExecutionResult;
-  message: string;
+  output?: { results: QueryExecutionResult[]; numbered: boolean };
+  message?: string;
   activeTab: QueryTab;
   rowLimit: number;
   resultHeight: number;
@@ -84,7 +86,7 @@ export function loadQuerySession(sourceId: string): QuerySession {
     previousDraft,
     origin,
     savedQuery,
-    message: restoreFailed ? "The saved SQL draft could not be restored from local storage." : "Ready. Only one read-only SELECT statement can be executed.",
+    message: restoreFailed ? "The saved SQL draft could not be restored from local storage." : undefined,
     activeTab: restoreFailed ? "message" : "results",
     rowLimit: 100,
     resultHeight: 310,
@@ -123,4 +125,6 @@ export function clearQuerySessions(): void {
   keys.filter((key): key is string => Boolean(key?.startsWith(draftPrefix))).forEach((key) => localStorage.removeItem(key));
   for (const workspace of sessions.keys()) setUpdateBlocker(`query-draft:${workspace}`, undefined);
   sessions.clear();
+  queryAgentStore.clearAll();
+  queryResultStore.clearAll();
 }

@@ -523,12 +523,29 @@ async fn send_once(
     .await
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ProviderUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
 pub(super) async fn send_request(
     client: &reqwest::Client,
     endpoint: &str,
     body: &Value,
     key: &str,
 ) -> Result<String, (String, bool)> {
+    send_request_with_usage(client, endpoint, body, key)
+        .await
+        .map(|(text, _)| text)
+}
+
+pub(super) async fn send_request_with_usage(
+    client: &reqwest::Client,
+    endpoint: &str,
+    body: &Value,
+    key: &str,
+) -> Result<(String, ProviderUsage), (String, bool)> {
     let mut response = client
         .post(endpoint)
         .bearer_auth(key)
@@ -555,7 +572,18 @@ pub(super) async fn send_request(
     }
     let envelope: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ("The provider returned an invalid response.".into(), false))?;
-    crate::ai_chat::response_text(&envelope).map_err(|message| (message, false))
+    let usage = ProviderUsage {
+        prompt_tokens: envelope
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_u64),
+        completion_tokens: envelope
+            .get("usage")
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64),
+    };
+    let text = crate::ai_chat::response_text(&envelope).map_err(|message| (message, false))?;
+    Ok((text, usage))
 }
 
 #[cfg(test)]

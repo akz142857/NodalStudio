@@ -8,8 +8,11 @@ pub(crate) async fn execute_readonly_query(
     input: ExecuteReadonlyQueryInput,
     state: State<'_, AppState>,
     project_handoff: Option<crate::code_view::QueryHandoff>,
+    on_registered: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
 ) -> Result<QueryExecutionResult, QueryCommandError> {
-    run_readonly_query_with_handoff(input, &state, None, project_handoff).await
+    let on_registered = on_registered.map(|channel| channel.channel_on(webview));
+    run_readonly_query_with_handoff(input, &state, on_registered, project_handoff).await
 }
 
 #[tauri::command]

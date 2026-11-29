@@ -51,6 +51,12 @@ export interface DiscoveryAnswer {
   readingOrder: string[];
   unknowns: string[];
 }
+export interface DiscoveryMetrics {
+  httpAttempts: number;
+  durationMs: number;
+  promptTokens?: number;
+  completionTokens?: number;
+}
 export interface DiscoveryResult {
   requestId: string;
   sourceId: string;
@@ -60,4 +66,5 @@ export interface DiscoveryResult {
   model: string | null;
   generatedAt: string;
   answer: DiscoveryAnswer;
+  metrics?: DiscoveryMetrics;
 }

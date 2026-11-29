@@ -1,12 +1,42 @@
 import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n, useEventTranslator } from "../../i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { DatabaseSnapshot, EffectiveSettings, NodalStudioPlatform, ObjectKey, QueryExecutionResult, SemanticBundle, SqlDraft, TableDefinition } from "../../platform";
-import { objectId, objectLabel } from "../../graph/business-discovery";
-import { DiscoveryAssistant } from "../DiscoveryAssistant";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import type {
+  DatabaseSnapshot,
+  DiscoveryInput,
+  EffectiveSettings,
+  NodalStudioPlatform,
+  ObjectKey,
+  QueryExecutionResult,
+  SemanticBundle,
+  TableDefinition,
+} from "../../platform";
+import type { ConfirmedDefinition } from "../../platform/ontology-types";
+import {
+  discoverTables,
+  findColumnNameClues,
+  findKnownPaths,
+  findSelfRelationships,
+  hasParallelEdgesBetween,
+  knownRelationships,
+  objectId,
+  objectLabel,
+} from "../../graph/business-discovery";
 import { ActionIcon } from "../ActionIcon";
-import { QueryDraftAnswer } from "./QueryDraftAnswer";
 import { resolveDraftContext, validateDraftContext, type DraftContext } from "./query-context";
+import { buildDraftGoalBrief, routeAgentQuestion, type AgentTaskKind } from "./query-agent-router";
+import {
+  computeSemanticBinding,
+  computeSessionBindingKey,
+  queryAgentStore,
+  watchPreviewExpiry,
+  type AgentTurn,
+  type RelationshipTurnPayload,
+  type TurnDiagnosticStep,
+} from "./query-agent-store";
+import { queryResultStore } from "./query-result-store";
+import { validateCanvasSpec, type CanvasBlock } from "./query-answer-spec";
+import { QueryCanvasPane } from "./QueryCanvasPane";
 import "./query-draft.css";
 
 export interface QueryDraftSeed {
@@ -18,6 +48,7 @@ export interface QueryDraftSeed {
   tables: ObjectKey[];
   domainId: string | null;
 }
+
 interface Props {
   platform: NodalStudioPlatform;
   snapshot: DatabaseSnapshot;
@@ -25,44 +56,131 @@ interface Props {
   semantics: SemanticBundle;
   seed?: QueryDraftSeed;
   initialTable?: TableDefinition;
-  onUseSql: (sql: string) => void;
+  canDraftSql?: boolean;
+  onUseSql: (sql: string, turnId?: string) => void;
   onOpenSettings: () => void;
+  onLocateTable?: (table: TableDefinition) => void;
+  onLocateColumn?: (table: TableDefinition, columnName: string) => void;
+  onCreateRelationship?: (source: TableDefinition, target?: TableDefinition) => void;
+  ontologyEntries?: readonly ConfirmedDefinition[];
+  onOpenOntology?: (definitionId: string) => void;
+  onReviewOntology?: (definitionId: string) => void;
   onResolveOntology?: (question: string) => boolean;
   ontologyLoading?: boolean;
   execution?: { sql: string; result: QueryExecutionResult };
 }
-interface DraftTurn {
-  id: number;
-  question: string;
-  requestQuestion: string;
-  context?: DraftContext;
-  answer?: SqlDraft;
-  autoPrepare: boolean;
-  semanticBinding: string;
-}
-export function QueryDraftPanel(props: Props) {
-  return <DraftPanel key={JSON.stringify([props.snapshot.id, props.snapshot.sourceId, props.snapshot.fingerprint, props.settings.source, props.settings.app.privacy, props.seed?.id])} {...props} />;
-}
-function DraftPanel({ platform, snapshot, settings, semantics, seed, initialTable, onUseSql, onOpenSettings, onResolveOntology, ontologyLoading, execution }: Props) {
-  const { t: bt, locale } = useI18n();
+
+const taskLabelKey = (kind: AgentTaskKind) => {
+  switch (kind) {
+    case "find_tables": return "agent.taskFindTables" as const;
+    case "inspect_schema": return "agent.taskInspectSchema" as const;
+    case "find_relationships": return "agent.taskFindRelationships" as const;
+    case "find_tables_and_relationships": return "agent.taskFindAndRelate" as const;
+    case "ontology_recipe": return "agent.taskOntologyRecipe" as const;
+    case "draft_sql": return "agent.taskDraftSql" as const;
+  }
+};
+
+export function QueryDraftPanel({
+  platform,
+  snapshot,
+  settings,
+  semantics,
+  seed,
+  initialTable,
+  canDraftSql: canDraftSqlProp,
+  onUseSql,
+  onOpenSettings,
+  onLocateTable,
+  onLocateColumn,
+  onCreateRelationship,
+  ontologyEntries = [],
+  onOpenOntology,
+  onReviewOntology,
+  execution,
+}: Props) {
+  const { t: bt, locale, formatDate } = useI18n();
   const eventBt = useEventTranslator(bt);
-  const semanticBinding = JSON.stringify([semantics.logicalRelationships, semantics.domainGroups, semantics.knowledge]);
+  useSyncExternalStore(queryAgentStore.subscribe, queryAgentStore.getVersion);
+
+  const sourceId = snapshot.sourceId;
+  const session = queryAgentStore.getOrCreateSession(sourceId);
+  const bindingKey = computeSessionBindingKey(snapshot, settings, semantics);
+  const semanticBinding = computeSemanticBinding(semantics);
+
   const questionId = useId();
   const contextId = useId();
-  const nextId = useRef(1);
   const composer = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
-  const usableSeed = seed?.sourceId === snapshot.sourceId && seed.snapshotId === snapshot.id ? seed : undefined;
-  const carried = usableSeed?.root && usableSeed.tables.length ? { root: usableSeed.root, tables: usableSeed.tables } : undefined;
-  const [question, setQuestion] = useState(carried ? "" : usableSeed?.question ?? "");
-  const [turns, setTurns] = useState<DraftTurn[]>(carried && usableSeed?.question ? [{ id: 0, question: usableSeed.question, requestQuestion: usableSeed.question, context: carried, autoPrepare: false, semanticBinding }] : []);
-  const [manual, setManual] = useState<DraftContext | undefined>(carried);
+  const appliedSeedRef = useRef<string | undefined>(undefined);
+
+  const [question, setQuestion] = useState("");
   const [contextOpen, setContextOpen] = useState(false);
-  const [domainId, setDomainId] = useState(usableSeed?.domainId ?? "");
   const [contextSearch, setContextSearch] = useState("");
-  const [latest, setLatest] = useState(false);
+  const [latest, setLatest] = useState(true);
   const [snapshotError, setSnapshotError] = useState("");
   const [composerError, setComposerError] = useState("");
+  const [narrowView, setNarrowView] = useState<"conversation" | "canvas">("conversation");
+
+  const isSqlite = snapshot.database.databaseType === "sqlite";
+  const canDraftSql = (canDraftSqlProp ?? !isSqlite) && !isSqlite;
+  const scope = settings.source?.ai.contextScope ?? "currentTable";
+  const configured = settings.source?.sourceId === sourceId
+    && settings.source.ai.enabled
+    && settings.source.ai.provider === "openAiCompatible"
+    && !settings.app.privacy.offlineMode;
+  const tables = snapshot.schemas.flatMap((schema) => schema.tables);
+  const domains = semantics.domainGroups.filter((d) => d.sourceId === sourceId);
+
+  // Sync environment binding changes (snapshot/settings/semantics) into the App-level store.
+  useEffect(() => {
+    queryAgentStore.syncBinding(sourceId, bindingKey, platform);
+  }, [sourceId, bindingKey, platform]);
+
+  // Verify whether this snapshot is the latest one for the source.
+  useEffect(() => {
+    let active = true;
+    void platform.listRecentSnapshotIds(sourceId)
+      .then(([latestId]) => { if (active) setLatest(!latestId || latestId === snapshot.id); })
+      .catch(() => { if (active) setSnapshotError(eventBt("business.unableToVerifyTheLatestSnapshotReopenDraftingTo")); });
+    return () => { active = false; };
+  }, [platform, sourceId, snapshot.id, eventBt]);
+
+  // Proactively expire prepared previews when their lifetime elapses or the window regains focus.
+  const activePreviewTurn = session.turns.find((t) => t.remote.phase === "preview_ready" && t.remote.preview);
+  const activePreviewTurnId = activePreviewTurn?.turnId;
+  const activePreviewExpiresAt = activePreviewTurn?.remote.preview?.expiresAt;
+  useEffect(() => {
+    if (!activePreviewTurnId || !activePreviewExpiresAt) return;
+    return watchPreviewExpiry(activePreviewExpiresAt, () => {
+      queryAgentStore.expireTurnPreview(sourceId, activePreviewTurnId, platform);
+    });
+  }, [activePreviewExpiresAt, activePreviewTurnId, platform, sourceId]);
+
+  // Keep standalone `execution` prop synced into result store & matching turn for backward compatibility.
+  useEffect(() => {
+    if (!execution) return;
+    const current = queryAgentStore.getSession(sourceId);
+    const matching = current?.turns.slice().reverse().find((t) => t.sqlDraft?.sql?.trim() === execution.sql.trim());
+    if (!matching) return;
+    const resultId = `${execution.result.queryId}:0`;
+    if (matching.resultRefs.some((r) => r.resultId === resultId)) return;
+    const ref = {
+      resultId,
+      queryId: execution.result.queryId,
+      statementIndex: 0,
+      sourceId,
+      snapshotId: snapshot.id,
+      origin: "agentDraft" as const,
+      turnId: matching.turnId,
+      executedSql: execution.sql,
+      executedAt: new Date().toISOString(),
+    };
+    queryResultStore.store(ref, execution.result);
+    queryAgentStore.attachResultsToTurn(sourceId, matching.turnId, [ref]);
+  }, [execution, sourceId, snapshot.id]);
+
+  // Auto-grow composer height without losing content or scroll position.
   useLayoutEffect(() => {
     const input = composer.current;
     if (!input) return;
@@ -84,24 +202,20 @@ function DraftPanel({ platform, snapshot, settings, semantics, seed, initialTabl
       window.removeEventListener("resize", fitContent);
     };
   }, [question]);
-  useEffect(() => {
-    let active = true;
-    void platform.listRecentSnapshotIds(snapshot.sourceId).then(([latestId]) => { if (active) setLatest(latestId === snapshot.id); }).catch(() => { if (active) setSnapshotError(eventBt("business.unableToVerifyTheLatestSnapshotReopenDraftingTo")); });
-    return () => { active = false; };
-  }, [platform, snapshot.sourceId, snapshot.id, eventBt]);
+
   const followLatest = useRef(true);
   useLayoutEffect(() => {
     followLatest.current = true;
     const node = transcript.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [turns.length]);
+  }, [session.turns.length]);
+
   useEffect(() => {
     const node = transcript.current;
     const content = node?.firstElementChild;
     if (!node || !content) return;
     const follow = () => { if (followLatest.current) node.scrollTop = node.scrollHeight; };
     const onScroll = () => { followLatest.current = node.scrollHeight - node.clientHeight - node.scrollTop < 48; };
-    // Preview, errors and answers arrive inside the child without changing turns.
     const mutations = new MutationObserver(follow);
     mutations.observe(content, { childList: true, subtree: true, characterData: true });
     const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(follow);
@@ -110,75 +224,786 @@ function DraftPanel({ platform, snapshot, settings, semantics, seed, initialTabl
     node.addEventListener("scroll", onScroll);
     return () => { mutations.disconnect(); resize?.disconnect(); node.removeEventListener("scroll", onScroll); };
   }, []);
-  const tables = snapshot.schemas.flatMap((schema) => schema.tables);
-  const domains = semantics.domainGroups.filter((d) => d.sourceId === snapshot.sourceId);
-  const scope = settings.source?.ai.contextScope ?? "currentTable";
-  const configured = settings.source?.sourceId === snapshot.sourceId && settings.source.ai.enabled && settings.source.ai.provider === "openAiCompatible" && !settings.app.privacy.offlineMode;
-  const activeTurn = turns.at(-1);
-  const automatic = activeTurn && !activeTurn.context ? resolveDraftContext(snapshot, semantics, settings, activeTurn.requestQuestion, domainId, initialTable?.key, bt) : undefined;
-  const context = activeTurn?.context ?? (automatic?.kind === "ready" ? automatic.context : undefined);
-  const problem = context ? validateDraftContext(snapshot, semantics, settings, context, domainId, bt) : automatic?.kind === "blocked" ? automatic.message : undefined;
-  const input = { replyLanguage: { currentQuestion: activeTurn?.question ?? "", uiLocale: locale }, snapshotId: snapshot.id, domainId: domainId || null, task: { operation: "draftSql" as const, question: activeTurn?.requestQuestion ?? "", root: context?.root ?? null, candidates: context?.tables ?? [], pathTables: [], pathRelationships: [] } };
-  const examples = ["Summarize monthly trends for the last six months", "Which customers have no recent orders?", "Count users by status"].map((label) => translateUiLabel(label, bt));
-  function changeQuestion(value: string) { setQuestion(value); setComposerError(""); }
-  function pinContext(next?: DraftContext) {
-    setManual(next);
-    const id = nextId.current++;
-    if (activeTurn && !activeTurn.answer) setTurns((current) => current.map((turn) => turn.id === activeTurn.id ? { ...turn, id, context: next, autoPrepare: false, semanticBinding } : turn));
+
+  const buildDiscoveryInput = (
+    currentQuestion: string,
+    goalBrief: string,
+    context: DraftContext,
+    domainIdValue: string,
+  ): DiscoveryInput => ({
+    replyLanguage: { currentQuestion, uiLocale: locale },
+    snapshotId: snapshot.id,
+    domainId: domainIdValue || null,
+    task: {
+      operation: "draftSql",
+      question: goalBrief,
+      root: context.root,
+      candidates: context.tables,
+      pathTables: [],
+      pathRelationships: [],
+    },
+  });
+
+  const buildRelationshipPayload = (resolvedTables: TableDefinition[]): RelationshipTurnPayload => {
+    const { relationships, gaps } = knownRelationships(snapshot, semantics.logicalRelationships);
+    const sourceTable = resolvedTables[0];
+    const targetTable = resolvedTables[1];
+    if (sourceTable && targetTable) {
+      const { paths, truncated, maxDepth } = findKnownPaths(sourceTable.key, targetTable.key, relationships, 2, 8);
+      const hasParallel = hasParallelEdgesBetween([sourceTable.key, targetTable.key], relationships);
+      const clues = paths.length === 0 ? findColumnNameClues(sourceTable, targetTable) : [];
+      return {
+        sourceTable: sourceTable.key,
+        targetTable: targetTable.key,
+        paths,
+        truncated,
+        maxDepth,
+        selfRelationships: [],
+        clues,
+        hasParallelEdges: hasParallel,
+        gapsCount: gaps.length,
+      };
+    }
+    const selfRelationships = sourceTable ? findSelfRelationships(sourceTable.key, relationships) : [];
+    return {
+      sourceTable: sourceTable?.key,
+      paths: [],
+      truncated: false,
+      maxDepth: 2,
+      selfRelationships,
+      clues: [],
+      hasParallelEdges: false,
+      gapsCount: gaps.length,
+    };
+  };
+
+  function executeTurn(
+    text: string,
+    options?: {
+      explicitAction?: AgentTaskKind;
+      explicitTables?: ObjectKey[];
+      domainOverride?: string;
+      autoPrepare?: boolean;
+    },
+  ): { error?: string } {
+    const trimmed = text.trim();
+    if (!trimmed) return {};
+    const currentSession = queryAgentStore.getOrCreateSession(sourceId);
+    const activeDomain = options?.domainOverride ?? currentSession.domainId;
+    const lastTurn = currentSession.turns.at(-1);
+    const answeringClarification = !options?.explicitAction
+      && !options?.explicitTables?.length
+      && lastTurn?.taskKind === "draft_sql"
+      && lastTurn.status === "needs_clarification";
+
+    const t0 = performance.now();
+    const pinnedTables = options?.explicitTables ?? currentSession.pinnedContext?.tables ?? [];
+    const route = routeAgentQuestion({
+      snapshot,
+      semantics,
+      includeComments: !!settings.source?.ai.includeComments,
+      includeConfirmedSemantics: !!settings.source?.ai.includeConfirmedSemantics,
+      domainId: scope === "domain" ? activeDomain : "",
+      question: trimmed,
+      activeTopic: currentSession.activeTopic,
+      boundTables: lastTurn?.boundTables ?? [],
+      pinnedTables,
+      explicitAction: options?.explicitAction,
+      ontologyEntries,
+      answeringSqlClarification: answeringClarification,
+    });
+    const trace: TurnDiagnosticStep[] = [{
+      stage: "route",
+      count: route.resolvedTables.length,
+      durationMs: Math.round(performance.now() - t0),
+      reasonCode: route.taskKind,
+    }];
+
+    const domainFilter = scope === "domain" ? activeDomain : "";
+    const runLocalSearch = (queryText: string) => {
+      const s0 = performance.now();
+      const found = discoverTables(
+        snapshot,
+        queryText,
+        semantics.domainGroups,
+        !!settings.source?.ai.includeComments,
+        domainFilter,
+        [],
+        settings.source?.ai.includeConfirmedSemantics ? semantics.knowledge : [],
+      );
+      trace.push({
+        stage: "find_tables",
+        count: found.length,
+        durationMs: Math.round(performance.now() - s0),
+        reasonCode: route.inheritedTopic ? "inherited_topic" : "direct_search",
+      });
+      return found;
+    };
+
+    const blocks: CanvasBlock[] = [];
+
+    if (route.taskKind === "find_tables") {
+      const candidates = runLocalSearch(route.searchQuery);
+      blocks.push({ blockId: "tables", kind: "table_list" });
+      const created = queryAgentStore.appendTurn(sourceId, {
+        sourceId,
+        snapshotId: snapshot.id,
+        snapshotFingerprint: snapshot.fingerprint,
+        snapshotCapturedAt: snapshot.capturedAt,
+        isHistoricalSnapshot: !latest,
+        taskKind: "find_tables",
+        userText: trimmed,
+        inheritedTopic: route.inheritedTopic,
+        boundTables: candidates.slice(0, 5).map((c) => c.table.key),
+        status: "answered",
+        ambiguousFallback: route.ambiguousFallback,
+        tableCandidates: candidates,
+        remote: { phase: "idle" },
+        semanticBinding,
+        resultRefs: [],
+        trace,
+      }, { nextTopic: route.nextTopic, platform });
+      const spec = validateCanvasSpec({ version: 1, turnId: created.turnId, blocks });
+      if (spec) queryAgentStore.updateTurn(sourceId, created.turnId, (t) => ({ ...t, canvasSpec: spec }));
+      return {};
+    }
+
+    if (route.taskKind === "inspect_schema") {
+      const target = route.resolvedTables[0];
+      trace.push({ stage: "inspect_schema", count: target?.columns.length ?? 0, durationMs: 0, reasonCode: target ? "resolved" : "not_found" });
+      const relPayload = target ? buildRelationshipPayload([target]) : undefined;
+      blocks.push({ blockId: "schema", kind: "schema_detail" });
+      if (relPayload?.selfRelationships.length) blocks.push({ blockId: "self-rel", kind: "relationship_paths" });
+      const created = queryAgentStore.appendTurn(sourceId, {
+        sourceId,
+        snapshotId: snapshot.id,
+        snapshotFingerprint: snapshot.fingerprint,
+        snapshotCapturedAt: snapshot.capturedAt,
+        isHistoricalSnapshot: !latest,
+        taskKind: "inspect_schema",
+        userText: trimmed,
+        inheritedTopic: route.inheritedTopic,
+        boundTables: target ? [target.key] : [],
+        status: "answered",
+        inspectedTable: target?.key,
+        relationshipPayload: relPayload?.selfRelationships.length ? relPayload : undefined,
+        remote: { phase: "idle" },
+        semanticBinding,
+        resultRefs: [],
+        trace,
+      }, { nextTopic: route.nextTopic, platform });
+      const spec = validateCanvasSpec({ version: 1, turnId: created.turnId, blocks });
+      if (spec) queryAgentStore.updateTurn(sourceId, created.turnId, (t) => ({ ...t, canvasSpec: spec }));
+      return {};
+    }
+
+    if (route.taskKind === "find_relationships" || route.taskKind === "find_tables_and_relationships") {
+      const candidates = route.taskKind === "find_tables_and_relationships" ? runLocalSearch(route.searchQuery) : undefined;
+      const pairTables = route.resolvedTables.length >= 2
+        ? route.resolvedTables.slice(0, 2)
+        : (candidates ?? runLocalSearch(route.searchQuery)).slice(0, 2).map((c) => c.table);
+      const r0 = performance.now();
+      const relPayload = buildRelationshipPayload(pairTables);
+      trace.push({
+        stage: "find_relationships",
+        count: relPayload.paths.length,
+        durationMs: Math.round(performance.now() - r0),
+        reasonCode: relPayload.paths.length ? "paths_found" : "no_confirmed_path",
+      });
+      if (candidates) blocks.push({ blockId: "tables", kind: "table_list" });
+      blocks.push({ blockId: "paths", kind: "relationship_paths" });
+      const created = queryAgentStore.appendTurn(sourceId, {
+        sourceId,
+        snapshotId: snapshot.id,
+        snapshotFingerprint: snapshot.fingerprint,
+        snapshotCapturedAt: snapshot.capturedAt,
+        isHistoricalSnapshot: !latest,
+        taskKind: route.taskKind,
+        userText: trimmed,
+        inheritedTopic: route.inheritedTopic,
+        boundTables: pairTables.map((t) => t.key),
+        status: "answered",
+        tableCandidates: candidates,
+        relationshipPayload: relPayload,
+        remote: { phase: "idle" },
+        semanticBinding,
+        resultRefs: [],
+        trace,
+      }, { nextTopic: route.nextTopic, platform });
+      const spec = validateCanvasSpec({ version: 1, turnId: created.turnId, blocks });
+      if (spec) queryAgentStore.updateTurn(sourceId, created.turnId, (t) => ({ ...t, canvasSpec: spec }));
+      return {};
+    }
+
+    if (route.taskKind === "ontology_recipe") {
+      trace.push({ stage: "ontology", count: route.ontologyMatches.length, durationMs: 0, reasonCode: "matched_definition" });
+      const created = queryAgentStore.appendTurn(sourceId, {
+        sourceId,
+        snapshotId: snapshot.id,
+        snapshotFingerprint: snapshot.fingerprint,
+        snapshotCapturedAt: snapshot.capturedAt,
+        isHistoricalSnapshot: !latest,
+        taskKind: "ontology_recipe",
+        userText: trimmed,
+        boundTables: [],
+        status: "awaiting_action",
+        ontologyMatches: route.ontologyMatches,
+        remote: { phase: "idle" },
+        semanticBinding,
+        resultRefs: [],
+        trace,
+      }, { nextTopic: route.nextTopic, platform });
+      const spec = validateCanvasSpec({ version: 1, turnId: created.turnId, blocks: [{ blockId: "ontology", kind: "summary" }] });
+      if (spec) queryAgentStore.updateTurn(sourceId, created.turnId, (t) => ({ ...t, canvasSpec: spec }));
+      return {};
+    }
+
+    // taskKind === "draft_sql"
+    if (isSqlite || !canDraftSql) {
+      queryAgentStore.appendTurn(sourceId, {
+        sourceId,
+        snapshotId: snapshot.id,
+        snapshotFingerprint: snapshot.fingerprint,
+        snapshotCapturedAt: snapshot.capturedAt,
+        isHistoricalSnapshot: !latest,
+        taskKind: "draft_sql",
+        userText: trimmed,
+        boundTables: route.resolvedTables.map((t) => t.key),
+        status: "failed",
+        blockedReason: bt("agent.sqliteLocalOnlyNotice"),
+        blockedCode: "sqliteUnsupported",
+        remote: { phase: "idle" },
+        semanticBinding,
+        resultRefs: [],
+        trace,
+      }, { platform });
+      return {};
+    }
+
+    if (!latest) {
+      queryAgentStore.appendTurn(sourceId, {
+        sourceId,
+        snapshotId: snapshot.id,
+        snapshotFingerprint: snapshot.fingerprint,
+        snapshotCapturedAt: snapshot.capturedAt,
+        isHistoricalSnapshot: true,
+        taskKind: "draft_sql",
+        userText: trimmed,
+        boundTables: route.resolvedTables.map((t) => t.key),
+        status: "failed",
+        blockedReason: bt("agent.historicalSnapshotNotice", { capturedAt: formatDate(snapshot.capturedAt, "local", { dateStyle: "medium", timeStyle: "short" }) }),
+        blockedCode: "historicalSnapshot",
+        remote: { phase: "idle" },
+        semanticBinding,
+        resultRefs: [],
+        trace,
+      }, { platform });
+      return {};
+    }
+
+    // Compose clean goal brief (preserving SQL goal + user's clarification answers, zero internal labels/model prose).
+    const baseGoal = answeringClarification || (lastTurn?.taskKind === "draft_sql" && !options?.explicitTables?.length && !options?.explicitAction && lastTurn.draftGoalBrief)
+      ? buildDraftGoalBrief(lastTurn.draftGoalBrief ?? lastTurn.userText, [trimmed])
+      : buildDraftGoalBrief(trimmed, []);
+    if (baseGoal.overLimit) {
+      return { error: bt("business.thisConversationHasReachedTheContextLimitStartA") };
+    }
+
+    // Resolve draft context (explicit/pinned tables, inherited draft context on follow-up, or local retrieval).
+    let draftContext: DraftContext | undefined;
+    let blockedReason: string | undefined;
+    let blockedCode: AgentTurn["blockedCode"];
+    let clarificationChoices: { key: ObjectKey; reason: string }[] | undefined;
+
+    if (options?.explicitTables?.length) {
+      const candidateContext: DraftContext = { root: options.explicitTables[0], tables: options.explicitTables };
+      const problem = validateDraftContext(snapshot, semantics, settings, candidateContext, activeDomain, bt);
+      if (problem) {
+        blockedReason = problem;
+        blockedCode = problem === bt("queryContext.outOfScope")
+          ? "outOfScope"
+          : problem === bt("agent.parallelRelationshipsBlocked")
+            ? "parallelRelationships"
+            : problem === bt("queryContext.noKnownPath")
+              ? "noKnownPath"
+              : "invalidTables";
+      } else {
+        draftContext = candidateContext;
+      }
+    } else if (currentSession.pinnedContext) {
+      const problem = validateDraftContext(snapshot, semantics, settings, currentSession.pinnedContext, activeDomain, bt);
+      if (problem) {
+        blockedReason = problem;
+        blockedCode = problem === bt("queryContext.outOfScope") ? "outOfScope" : "invalidTables";
+      } else {
+        draftContext = currentSession.pinnedContext;
+      }
+    } else if ((answeringClarification || (lastTurn?.taskKind === "draft_sql" && lastTurn.draftContext)) && lastTurn?.draftContext) {
+      const problem = validateDraftContext(snapshot, semantics, settings, lastTurn.draftContext, activeDomain, bt);
+      if (!problem) draftContext = lastTurn.draftContext;
+      else {
+        blockedReason = problem;
+        blockedCode = problem === bt("queryContext.outOfScope") ? "outOfScope" : "invalidTables";
+      }
+    } else {
+      const resolved = resolveDraftContext(snapshot, semantics, settings, trimmed, activeDomain, initialTable?.key, bt);
+      if (resolved.kind === "ready") {
+        draftContext = resolved.context;
+      } else if (resolved.kind === "clarify") {
+        clarificationChoices = resolved.choices.map((c) => ({ key: c.key, reason: c.reason }));
+      } else {
+        blockedReason = resolved.message;
+        blockedCode = resolved.reasonCode;
+      }
+    }
+
+    if (!blockedReason && !clarificationChoices && !configured) {
+      blockedReason = bt("business.useTheModelConfiguredForThisDatabaseToTurn");
+      blockedCode = "aiNotConfigured";
+    }
+
+    const boundTables = draftContext?.tables ?? options?.explicitTables ?? route.resolvedTables.map((t) => t.key);
+    const created = queryAgentStore.appendTurn(sourceId, {
+      sourceId,
+      snapshotId: snapshot.id,
+      snapshotFingerprint: snapshot.fingerprint,
+      snapshotCapturedAt: snapshot.capturedAt,
+      isHistoricalSnapshot: false,
+      taskKind: "draft_sql",
+      userText: trimmed,
+      boundTables,
+      status: blockedReason ? "failed" : clarificationChoices ? "needs_clarification" : "awaiting_action",
+      draftContext,
+      draftGoalBrief: baseGoal.brief,
+      clarificationChoices,
+      blockedReason,
+      blockedCode,
+      remote: { phase: "idle" },
+      semanticBinding,
+      resultRefs: [],
+      trace,
+    }, { nextTopic: route.nextTopic, platform });
+
+    const shouldPrepare = (options?.autoPrepare ?? true) && Boolean(draftContext && !blockedReason && configured && latest);
+    if (shouldPrepare && draftContext) {
+      void queryAgentStore.prepareRemotePreview({
+        platform,
+        snapshot,
+        settings,
+        sourceId,
+        turnId: created.turnId,
+        input: buildDiscoveryInput(trimmed, baseGoal.brief, draftContext, activeDomain),
+      });
+    }
+    return {};
   }
+
+  const applySeedToStore = useEffectEvent((incoming: QueryDraftSeed) => {
+    if (incoming.domainId) queryAgentStore.setDomainId(sourceId, incoming.domainId, platform);
+    if (incoming.root && incoming.tables.length) {
+      queryAgentStore.setPinnedContext(sourceId, { root: incoming.root, tables: incoming.tables });
+      if (incoming.question.trim()) {
+        executeTurn(incoming.question, {
+          explicitAction: "draft_sql",
+          explicitTables: incoming.tables,
+          domainOverride: incoming.domainId ?? undefined,
+          autoPrepare: true,
+        });
+      }
+    }
+  });
+
+  // Apply incoming seed from BusinessExplorer once per seed id.
+  const seedKey = seed && seed.sourceId === sourceId && seed.snapshotId === snapshot.id
+    ? `${seed.sourceId}:${seed.snapshotId}:${seed.id}` : undefined;
+  const [questionSeedKey, setQuestionSeedKey] = useState<string | undefined>(undefined);
+  if (seed && seedKey && questionSeedKey !== seedKey && !(seed.root && seed.tables.length) && seed.question.trim()) {
+    setQuestionSeedKey(seedKey);
+    setQuestion(seed.question);
+  }
+  useEffect(() => {
+    if (!seed || !seedKey || appliedSeedRef.current === seedKey) return;
+    appliedSeedRef.current = seedKey;
+    applySeedToStore(seed);
+  }, [seed, seedKey]);
+
   function submit() {
     const text = question.trim();
-    if (!text || ontologyLoading) return;
-    if (onResolveOntology?.(text)) return;
-    // Carry requests and the questions being answered, never SQL result rows/history.
-    const clarification = activeTurn?.answer?.clarification.length ? `\n\nPrevious clarification questions:\n${activeTurn.answer.clarification.join("\n")}` : "";
-    const requestQuestion = activeTurn ? `${activeTurn.requestQuestion}${clarification}\n\nFollow-up request:\n${text}` : text;
-    if ([...requestQuestion].length > 2000) { setComposerError(bt("business.thisConversationHasReachedTheContextLimitStartA")); return; }
-    const turn: DraftTurn = { id: nextId.current++, question: text, requestQuestion, context: manual ?? context, autoPrepare: true, semanticBinding };
-    setTurns((current) => [...current.map((item) => item.id === activeTurn?.id ? { ...item, context } : item), turn]);
-    setQuestion(""); setContextOpen(false); setComposerError(""); composer.current?.focus();
+    if (!text) return;
+    setComposerError("");
+    const outcome = executeTurn(text);
+    if (outcome.error) {
+      setComposerError(outcome.error);
+      return;
+    }
+    setQuestion("");
+    setContextOpen(false);
+    composer.current?.focus();
   }
-  function startNew() { setTurns([]); setManual(undefined); setQuestion(""); setContextOpen(false); setComposerError(""); composer.current?.focus(); }
-  return <section className="query-draft-panel" aria-label={bt("business.draftQueryWithAI")} data-start={!turns.length || undefined}>
-    <header className="query-conversation-toolbar"><span><ActionIcon name="ai" />{bt("business.queryAssistant")}</span><button type="button" onClick={startNew} disabled={!turns.length && !question.trim()}>{bt("business.newConversation")}</button></header>
-    <div className="query-transcript" ref={transcript} aria-label={bt("business.queryConversation")} tabIndex={0}>
-      <div className="query-draft-content">
-        {!turns.length ? <div className="query-conversation-welcome"><header className="query-ask-heading"><span className="query-ask-symbol"><ActionIcon name="ai" /></span><h2>{bt("business.whatWouldYouLikeToKnow")}</h2><p>{bt("business.exploreYourDataBuildAQueryThenRefineIt")}</p></header><div className="query-example-prompts" aria-label={bt("business.exampleQuestions")}>{examples.map((example) => <button type="button" key={example} onClick={() => { changeQuestion(example); composer.current?.focus(); }}>{example}</button>)}</div></div> : null}
-        {!configured ? <div className="query-model-setup"><ActionIcon name="ai" /><div><strong>{bt("business.connectYourAIModel")}</strong><p>{bt("business.useTheModelConfiguredForThisDatabaseToTurn")}</p></div><button type="button" onClick={onOpenSettings}>{bt("business.openAISettings")}</button></div> : null}
-        {turns.map((turn) => <article className="query-conversation-turn" key={turn.id} aria-label={bt("business.question", { value0: turn.id + 1 })}>
-          <div className="query-user-message"><span>{bt("business.you")}</span><p>{turn.question}</p></div>
-          <div className="query-assistant-message"><div className="query-assistant-label"><ActionIcon name="ai" /><span>Nodal Studio</span></div>
-            {turn !== activeTurn ? turn.answer ? <QueryDraftAnswer draft={turn.answer} disabled={!configured || !latest || turn.semanticBinding !== semanticBinding || (!turn.context || !!validateDraftContext(snapshot, semantics, settings, turn.context, domainId, bt))} onUseSql={onUseSql} result={execution && execution.sql.trim() === turn.answer.sql?.trim() ? execution.result : undefined} /> : <p className="query-superseded">{bt("business.continuedInTheNextMessage")}</p> : <>
-              {automatic?.kind === "clarify" ? <section className="query-context-response" aria-label={bt("business.clarifyQueryContext")}><h3>{bt("business.aLittleMoreContext")}</h3><p>{automatic.message}</p><div className="query-context-choices">{automatic.choices.map((choice) => <button type="button" key={objectId(choice.key)} onClick={() => setTurns((current) => current.map((item) => item.id === turn.id ? { ...item, context: { root: choice.key, tables: [choice.key] }, autoPrepare: true } : item))}><strong>{objectLabel(choice.key)}</strong><span>{choice.reason}</span></button>)}</div></section> : null}
-              {problem ? <p className="query-context-response" role="alert">{problem}</p> : null}
-              {context && !problem ? <section className="query-context-response" aria-label={bt("business.queryContext")}><div className="query-context-chips">{context.tables.map((key) => <span key={objectId(key)}><ActionIcon name="database" />{objectLabel(key)}</span>)}</div>
-                {configured ? <DiscoveryAssistant platform={platform} snapshot={snapshot} settings={settings} input={input} autoPrepare={turn.autoPrepare} directSend binding={JSON.stringify([turn.id, semantics.logicalRelationships, semantics.domainGroups, semantics.knowledge])} available={latest} onApplyTerms={() => {}} onLocate={() => {}} onOpenSettings={onOpenSettings} onUseSql={onUseSql} execution={execution} onSqlDraft={(answer) => setTurns((current) => current.map((item) => item.id === turn.id ? { ...item, answer, context, semanticBinding } : item))} /> : null}
-              </section> : null}
-            </>}
-          </div>
-        </article>)}
-        {snapshotError ? <p role="alert">{snapshotError}</p> : null}
-      </div>
-    </div>
-    <div className="query-composer-dock">
-      <div className="query-composer-width">
-        {scope === "domain" ? <div className="query-domain-choice"><label>{bt("business.businessDomainDetail")} <select value={domainId} onChange={(e) => { setDomainId(e.target.value); setTurns([]); }}><option value="">{bt("business.chooseADomain")}</option>{domains.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>{!domains.length ? <button type="button" onClick={onOpenSettings}>{bt("business.reviewAIScopeInSettings")}</button> : null}</div> : null}
-        <div className="query-context-tools">
-          <span>{manual ? bt("business.customContext") : context ? bt("business.followUpSameData") : bt("business.automaticContext")}</span>
-          <button type="button" aria-expanded={contextOpen} aria-controls={contextId} onClick={() => setContextOpen(!contextOpen)}>{bt("business.adjustContext")}</button>
-          {contextOpen ? <section id={contextId} role="dialog" aria-label={bt("business.adjustQueryContext")} className="query-context-adjustment" onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setContextOpen(false); composer.current?.focus(); } }}><header><strong>{bt("business.dataForYourQuestion")}</strong><button type="button" onClick={() => setContextOpen(false)} aria-label={bt("business.closeContext")}>×</button></header><p>{bt("business.chooseUpToThreeRelatedTablesStartANew")}</p>{manual ? <button type="button" onClick={() => pinContext(undefined)}>{bt("business.findContextAutomatically")}</button> : null}<label>{bt("business.searchData")}<input type="search" value={contextSearch} onChange={(e) => setContextSearch(e.target.value)} placeholder={bt("business.searchTables")} /></label><div className="query-context-options">{tables.filter((t) => objectLabel(t.key).toLowerCase().includes(contextSearch.toLowerCase())).map((table) => {
-            const checked = manual?.tables.some((key) => objectId(key) === objectId(table.key)) ?? false;
-            return <label key={objectId(table.key)}><input type="checkbox" checked={checked} disabled={!checked && (manual?.tables.length ?? 0) >= 3} onChange={(e) => { const next = e.target.checked ? [...manual?.tables ?? [], table.key] : manual?.tables.filter((key) => objectId(key) !== objectId(table.key)) ?? []; pinContext(next.length ? { root: next[0], tables: next } : undefined); }} /><span>{objectLabel(table.key)}</span></label>;
-          })}</div></section> : null}
+
+  function startNew() {
+    queryAgentStore.resetSession(sourceId, platform);
+    setQuestion("");
+    setContextOpen(false);
+    setComposerError("");
+    composer.current?.focus();
+  }
+
+  const activeTurn = session.turns.find((t) => t.turnId === session.activeTurnId) ?? session.turns.at(-1);
+  const examples = [
+    "Summarize monthly trends for the last six months",
+    "Which customers have no recent orders?",
+    "Count users by status",
+  ].map((label) => translateUiLabel(label, bt));
+
+  const manual = session.pinnedContext;
+  const domainId = session.domainId;
+
+  return (
+    <section
+      className="query-draft-panel"
+      aria-label={bt("business.draftQueryWithAI")}
+      data-start={!session.turns.length || undefined}
+      data-has-canvas={session.turns.length > 0 || undefined}
+      data-narrow-view={narrowView}
+    >
+      <header className="query-conversation-toolbar">
+        <span><ActionIcon name="ai" />{bt("business.queryAssistant")}</span>
+        <div className="query-toolbar-right">
+          {session.turns.length > 0 ? (
+            <div className="query-narrow-toggle" role="tablist" aria-label={bt("agent.aiCanvasTab")}>
+              <button type="button" role="tab" aria-selected={narrowView === "conversation"} onClick={() => setNarrowView("conversation")}>
+                {bt("agent.conversationView")}
+              </button>
+              <button type="button" role="tab" aria-selected={narrowView === "canvas"} onClick={() => setNarrowView("canvas")}>
+                {bt("agent.canvasView")}
+              </button>
+            </div>
+          ) : null}
+          <button type="button" onClick={startNew} disabled={!session.turns.length && !question.trim()}>
+            {bt("business.newConversation")}
+          </button>
         </div>
-        {composerError ? <p role="alert">{composerError}</p> : null}
-        <form className="query-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
-          <label className="visually-hidden" htmlFor={questionId}>{bt("business.questionDetail")}</label>
-          <textarea ref={composer} id={questionId} aria-label={bt("business.questionDetail")} value={question} wrap="soft" rows={2} maxLength={2000} placeholder={bt(turns.length ? "business.followUpQuestionPlaceholder" : "business.initialQuestionPlaceholder")} onChange={(e) => changeQuestion(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
-          <div className="query-composer-footer"><span><ActionIcon name="database" />{snapshot.database.name}<span className="query-model-name">{configured ? settings.source?.ai.model : bt("business.aINotConfigured")}</span></span><button className="query-compose-submit" type="submit" aria-label={turns.length ? bt("business.sendFollowUp") : bt("business.createSQLDraft")} disabled={!question.trim() || ontologyLoading}><ActionIcon name="chevronUp" /></button></div>
-        </form>
-        <p className="query-draft-footnote">{bt("business.enterToSendShiftEnterForANewLine")}</p>
+      </header>
+
+      {!latest ? (
+        <div className="query-agent-banner" role="status">
+          {bt("agent.historicalSnapshotNotice", { capturedAt: formatDate(snapshot.capturedAt, "local", { dateStyle: "medium", timeStyle: "short" }) })}
+        </div>
+      ) : null}
+      {isSqlite ? (
+        <div className="query-agent-banner" role="status">
+          {bt("agent.sqliteLocalOnlyNotice")}
+        </div>
+      ) : null}
+
+      <div className="query-agent-split">
+        <div className="query-conversation-column">
+          <div className="query-transcript" ref={transcript} aria-label={bt("business.queryConversation")} tabIndex={0}>
+            <div className="query-draft-content">
+              {!session.turns.length ? (
+                <div className="query-conversation-welcome">
+                  <header className="query-ask-heading">
+                    <span className="query-ask-symbol"><ActionIcon name="ai" /></span>
+                    <h2>{bt("business.whatWouldYouLikeToKnow")}</h2>
+                    <p>{bt("business.exploreYourDataBuildAQueryThenRefineIt")}</p>
+                  </header>
+                  <div className="query-example-prompts" aria-label={bt("business.exampleQuestions")}>
+                    {examples.map((example) => (
+                      <button type="button" key={example} onClick={() => { setQuestion(example); setComposerError(""); composer.current?.focus(); }}>
+                        {example}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {!configured && canDraftSql ? (
+                <div className="query-model-setup">
+                  <ActionIcon name="ai" />
+                  <div>
+                    <strong>{bt("business.connectYourAIModel")}</strong>
+                    <p>{bt("business.useTheModelConfiguredForThisDatabaseToTurn")}</p>
+                  </div>
+                  <button type="button" onClick={onOpenSettings}>{bt("business.openAISettings")}</button>
+                </div>
+              ) : null}
+
+              {session.turns.map((turn, index) => {
+                const selected = activeTurn?.turnId === turn.turnId;
+                return (
+                  <article
+                    className="query-conversation-turn"
+                    key={turn.turnId}
+                    data-active={selected || undefined}
+                    aria-label={bt("business.question", { value0: index + 1 })}
+                  >
+                    <div className="query-user-message">
+                      <span>{bt("business.you")}</span>
+                      <p>{turn.userText}</p>
+                    </div>
+                    <div className="query-assistant-message">
+                      <div className="query-assistant-label">
+                        <ActionIcon name="ai" />
+                        <span>Nodal Studio</span>
+                        <span className="query-turn-kind-tag">{bt(taskLabelKey(turn.taskKind))}</span>
+                        {turn.inheritedTopic ? (
+                          <span className="query-topic-tag">{bt("agent.inheritedTopic", { topic: turn.inheritedTopic })}</span>
+                        ) : null}
+                      </div>
+                      <div className="query-turn-summary-card">
+                        {turn.tableCandidates ? (
+                          <p>
+                            {turn.tableCandidates.length
+                              ? bt("agent.foundTablesSummary", { count: turn.tableCandidates.length })
+                              : bt("agent.noMatchingTables")}
+                          </p>
+                        ) : null}
+                        {turn.inspectedTable ? <p>{objectLabel(turn.inspectedTable)}</p> : null}
+                        {turn.relationshipPayload?.sourceTable && turn.relationshipPayload?.targetTable ? (
+                          <p>
+                            {turn.relationshipPayload.paths.length > 0
+                              ? bt("agent.confirmedPathsTitle", { hops: turn.relationshipPayload.maxDepth })
+                              : bt("agent.noConfirmedPath", {
+                                source: objectLabel(turn.relationshipPayload.sourceTable),
+                                target: objectLabel(turn.relationshipPayload.targetTable),
+                                hops: turn.relationshipPayload.maxDepth,
+                              })}
+                          </p>
+                        ) : null}
+                        {turn.ontologyMatches?.length ? <p>{bt("agent.ontologyMatchedSummary")}</p> : null}
+                        {turn.sqlDraft ? <p>{turn.sqlDraft.explanation}</p> : null}
+                        {turn.blockedReason ? <p role="alert">{turn.blockedReason}</p> : null}
+                        {turn.remote.phase === "preview_ready" ? <p>{bt("agent.previewPendingNotice")}</p> : null}
+                        <button
+                          type="button"
+                          className="query-turn-open-canvas"
+                          aria-pressed={selected}
+                          onClick={() => {
+                            queryAgentStore.selectTurn(sourceId, turn.turnId);
+                            setNarrowView("canvas");
+                          }}
+                        >
+                          {bt("agent.viewInCanvas")}
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+              {snapshotError ? <p role="alert">{snapshotError}</p> : null}
+            </div>
+          </div>
+
+          <div className="query-composer-dock">
+            <div className="query-composer-width">
+              {scope === "domain" ? (
+                <div className="query-domain-choice">
+                  <label>
+                    {bt("business.businessDomainDetail")}
+                    <select value={domainId} onChange={(e) => queryAgentStore.setDomainId(sourceId, e.target.value, platform)}>
+                      <option value="">{bt("business.chooseADomain")}</option>
+                      {domains.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                    </select>
+                  </label>
+                  {!domains.length ? <button type="button" onClick={onOpenSettings}>{bt("business.reviewAIScopeInSettings")}</button> : null}
+                </div>
+              ) : null}
+
+              <div className="query-context-tools">
+                <div className="query-context-pills">
+                  <span>{manual ? bt("business.customContext") : bt("business.automaticContext")}</span>
+                  {session.activeTopic ? (
+                    <span className="query-topic-pill">
+                      {bt("agent.inheritedTopic", { topic: session.activeTopic })}
+                      <button
+                        type="button"
+                        aria-label={bt("agent.clearTopic")}
+                        onClick={() => queryAgentStore.setActiveTopic(sourceId, undefined)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ) : null}
+                </div>
+                <button type="button" aria-expanded={contextOpen} aria-controls={contextId} onClick={() => setContextOpen(!contextOpen)}>
+                  {bt("business.adjustContext")}
+                </button>
+                {contextOpen ? (
+                  <section
+                    id={contextId}
+                    role="dialog"
+                    aria-label={bt("business.adjustQueryContext")}
+                    className="query-context-adjustment"
+                    onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setContextOpen(false); composer.current?.focus(); } }}
+                  >
+                    <header>
+                      <strong>{bt("business.dataForYourQuestion")}</strong>
+                      <button type="button" onClick={() => setContextOpen(false)} aria-label={bt("business.closeContext")}>×</button>
+                    </header>
+                    <p>{bt("business.chooseUpToThreeRelatedTablesStartANew")}</p>
+                    {manual ? (
+                      <button type="button" onClick={() => queryAgentStore.setPinnedContext(sourceId, undefined)}>
+                        {bt("business.findContextAutomatically")}
+                      </button>
+                    ) : null}
+                    <label>
+                      {bt("business.searchData")}
+                      <input type="search" value={contextSearch} onChange={(e) => setContextSearch(e.target.value)} placeholder={bt("business.searchTables")} />
+                    </label>
+                    <div className="query-context-options">
+                      {tables.filter((t) => objectLabel(t.key).toLowerCase().includes(contextSearch.toLowerCase())).map((table) => {
+                        const checked = manual?.tables.some((key) => objectId(key) === objectId(table.key)) ?? false;
+                        return (
+                          <label key={objectId(table.key)}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={!checked && (manual?.tables.length ?? 0) >= 3}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                  ? [...(manual?.tables ?? []), table.key]
+                                  : (manual?.tables.filter((key) => objectId(key) !== objectId(table.key)) ?? []);
+                                queryAgentStore.setPinnedContext(sourceId, next.length ? { root: next[0], tables: next } : undefined);
+                              }}
+                            />
+                            <span>{objectLabel(table.key)}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
+
+              {composerError ? <p role="alert">{composerError}</p> : null}
+              <form className="query-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+                <label className="visually-hidden" htmlFor={questionId}>{bt("business.questionDetail")}</label>
+                <textarea
+                  ref={composer}
+                  id={questionId}
+                  aria-label={bt("business.questionDetail")}
+                  value={question}
+                  wrap="soft"
+                  rows={2}
+                  maxLength={2000}
+                  placeholder={bt(session.turns.length ? "business.followUpQuestionPlaceholder" : "business.initialQuestionPlaceholder")}
+                  onChange={(e) => { setQuestion(e.target.value); setComposerError(""); }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      submit();
+                    }
+                  }}
+                />
+                <div className="query-composer-footer">
+                  <span>
+                    <ActionIcon name="database" />
+                    {snapshot.database.name}
+                    <span className="query-model-name">
+                      {configured && canDraftSql ? settings.source?.ai.model : bt("business.aINotConfigured")}
+                    </span>
+                  </span>
+                  <button
+                    className="query-compose-submit"
+                    type="submit"
+                    aria-label={session.turns.length ? bt("business.sendFollowUp") : bt("business.createSQLDraft")}
+                    disabled={!question.trim()}
+                  >
+                    <ActionIcon name="chevronUp" />
+                  </button>
+                </div>
+              </form>
+              <p className="query-draft-footnote">{bt("business.enterToSendShiftEnterForANewLine")}</p>
+            </div>
+          </div>
+        </div>
+
+        {session.turns.length > 0 ? (
+          <QueryCanvasPane
+            platform={platform}
+            snapshot={snapshot}
+            settings={settings}
+            semantics={semantics}
+            domainId={domainId}
+            latest={latest}
+            configured={configured}
+            canDraftSql={canDraftSql}
+            semanticBinding={semanticBinding}
+            turn={activeTurn}
+            onLocateTable={onLocateTable}
+            onLocateColumn={onLocateColumn}
+            onCreateRelationship={onCreateRelationship}
+            onInspectTable={(key) => executeTurn(objectLabel(key), { explicitAction: "inspect_schema", explicitTables: [key] })}
+            onCheckRelationships={(keys) => executeTurn(keys.map(objectLabel).join(" ↔ "), { explicitAction: "find_relationships", explicitTables: keys })}
+            onDraftWithTables={(keys, customQuestion) => {
+              const prompt = customQuestion?.trim() || `${bt("agent.draftSqlForTable")}: ${keys.map(objectLabel).join(", ")}`;
+              executeTurn(prompt, { explicitAction: "draft_sql", explicitTables: keys, autoPrepare: true });
+            }}
+            onChooseClarificationTable={(turnId, key) => {
+              const targetTurn = session.turns.find((t) => t.turnId === turnId);
+              if (!targetTurn) return;
+              const nextContext: DraftContext = { root: key, tables: [key] };
+              const problem = validateDraftContext(snapshot, semantics, settings, nextContext, domainId, bt);
+              if (problem) {
+                queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, blockedReason: problem, clarificationChoices: undefined, status: "failed" }));
+                return;
+              }
+              queryAgentStore.updateTurn(sourceId, turnId, (t) => ({
+                ...t,
+                draftContext: nextContext,
+                boundTables: [key],
+                clarificationChoices: undefined,
+                blockedReason: undefined,
+                status: "awaiting_action",
+              }));
+              if (configured && latest) {
+                void queryAgentStore.prepareRemotePreview({
+                  platform,
+                  snapshot,
+                  settings,
+                  sourceId,
+                  turnId,
+                  input: buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, nextContext, domainId),
+                });
+              }
+            }}
+            onUpdateGoalBrief={(turnId, nextBrief) => {
+              const targetTurn = session.turns.find((t) => t.turnId === turnId);
+              if (!targetTurn?.draftContext) return;
+              queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, draftGoalBrief: nextBrief }));
+              void queryAgentStore.prepareRemotePreview({
+                platform,
+                snapshot,
+                settings,
+                sourceId,
+                turnId,
+                input: buildDiscoveryInput(targetTurn.userText, nextBrief, targetTurn.draftContext, domainId),
+              });
+            }}
+            onConfirmSend={(turnId) => {
+              void queryAgentStore.confirmAndSendPreview({ platform, snapshot, sourceId, turnId });
+            }}
+            onCancelRemote={(turnId) => queryAgentStore.cancelTurnRemote(sourceId, turnId, platform)}
+            onRetryPrepare={(turnId) => {
+              const targetTurn = session.turns.find((t) => t.turnId === turnId);
+              if (!targetTurn?.draftContext) return;
+              void queryAgentStore.prepareRemotePreview({
+                platform,
+                snapshot,
+                settings,
+                sourceId,
+                turnId,
+                input: buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, targetTurn.draftContext, domainId),
+              });
+            }}
+            onUseSql={(sql, turnId) => onUseSql(sql, turnId)}
+            onOpenSettings={onOpenSettings}
+            onOpenOntology={onOpenOntology}
+            onReviewOntology={onReviewOntology}
+          />
+        ) : null}
       </div>
-    </div>
-  </section>;
+    </section>
+  );
 }

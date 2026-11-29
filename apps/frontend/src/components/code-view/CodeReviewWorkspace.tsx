@@ -38,6 +38,28 @@ import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./cod
 import { codeReviewKeys } from "./code-review-query-keys";
 import { codeReviewSidebarMinWidth, createCodeReviewStore, useCodeReviewLayout, type CodeReviewStore, type ReviewDock } from "./code-review-store";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
+import { CodeTabBar, type GroupEditorTarget } from "./CodeTabBar";
+import {
+  assignTabToGroup,
+  autoGroupTabsByFolder,
+  autoGroupTabsByRole,
+  closeTabsInState,
+  createInitialTabState,
+  createTabGroup,
+  loadPreviewModePreference,
+  openTabInState,
+  promotePreviewTab,
+  savePreviewModePreference,
+  toggleGroupCollapsed,
+  togglePinTab,
+  ungroupAllTabs,
+  ungroupTabGroup,
+  updateTabGroup,
+  visualTabOrder,
+  type CodeTabGroup,
+  type CodeTabState,
+  type TabReviewStatusInfo,
+} from "./code-review-tabs";
 import "./code-review.css";
 
 const compactFoldersKey = "nodalstudio:code-review:compact-folders";
@@ -58,6 +80,7 @@ type Draft = { number: number; text: string };
 
 type ReviewContext = {
   tabs: string[] | undefined;
+  tabState?: CodeTabState;
   selected: string | undefined;
   drafts: ReadonlyMap<string, Draft>;
   draftCount: number;
@@ -461,7 +484,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     setShowProjects(next === "projects");
     if (next !== "projects") setSelectedView(next);
   }, [setShowProjects]);
-  const [tabs, setTabs] = useState(remembered?.tabs);
+  const [tabState, setTabState] = useState<CodeTabState | undefined>(() => {
+    if (remembered?.tabState) return remembered.tabState;
+    if (remembered?.tabs) return createInitialTabState(remembered.tabs, loadPreviewModePreference());
+    return undefined;
+  });
+  const [groupEditor, setGroupEditor] = useState<GroupEditorTarget>();
   const closedTabs = useRef<string[]>([]);
   const [wordWrap, setWordWrap] = useState(false);
   const [selected, setSelected] = useState(remembered?.selected);
@@ -543,8 +571,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }), [changes.data, historical]);
   const changedPaths = useMemo(() => indexChangedPaths(modernChanges ? allScoped : changed), [allScoped, changed, modernChanges]);
   const firstChange = (branchView?.files ?? (historical ? previousChanges : allScoped))[0]?.path;
-  if (tabs === undefined && firstChange) setTabs([firstChange]);
-  const openTabs = useMemo(() => tabs ?? [], [tabs]);
+  if (tabState === undefined && firstChange) setTabState(createInitialTabState([firstChange], loadPreviewModePreference()));
+  const currentTabState = useMemo(
+    () => tabState ?? createInitialTabState([], loadPreviewModePreference()),
+    [tabState],
+  );
+  const openTabs = useMemo(() => visualTabOrder(currentTabState), [currentTabState]);
   const active = selected && openTabs.includes(selected) ? selected : openTabs[0];
   const activeDraft = active ? drafts.get(active) : undefined;
   const selectedComparison = active ? comparisonChoices.get(active) : undefined;
@@ -605,9 +637,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       contexts = new Map();
       reviewContexts.set(api, contexts);
     }
-    const localTabs = tabs?.filter((path) => !path.startsWith("\0") || drafts.has(path));
+    const localTabs = tabState?.tabs.filter((path) => !path.startsWith("\0") || drafts.has(path));
+    const savedTabState = tabState && localTabs
+      ? closeTabsInState(tabState, tabState.tabs.filter((p) => !localTabs.includes(p)), { includePinned: true }).nextState
+      : firstChange ? createInitialTabState([firstChange], loadPreviewModePreference()) : undefined;
     contexts.set(project.key, {
       tabs: localTabs ?? (firstChange ? [firstChange] : undefined),
+      tabState: savedTabState,
       selected: active && (!active.startsWith("\0") || drafts.has(active)) ? active : undefined,
       drafts,
       draftCount: draftCount.current,
@@ -622,7 +658,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       showHidden,
       showNote: dock === "note" && Boolean(active),
     });
-  }, [active, api, comparisonChoices, contentQuery, dock, drafts, expanded, filter, firstChange, modes, project.key, projectView, recentFiles, showHidden, tabs]);
+  }, [active, api, comparisonChoices, contentQuery, dock, drafts, expanded, filter, firstChange, modes, project.key, projectView, recentFiles, showHidden, tabState]);
 
   useEffect(() => {
     const file = checkRun?.files.find((item) => item.target.path === active && item.status === "checked");
@@ -649,7 +685,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       definitionVersion.current += 1;
       setDefinitionDialog(undefined);
       pendingFocus.current = "tab";
-      setTabs(openTabs);
+      setTabState((prev) => openTabInState(prev ?? currentTabState, path));
       setSelected(path);
       setNotice("");
     };
@@ -659,7 +695,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.removeEventListener("nodalstudio:code-quick-open", showQuickOpen);
       window.removeEventListener("keydown", cycle);
     };
-  }, [active, api, openTabs, quickOpen]);
+  }, [active, api, currentTabState, openTabs, quickOpen]);
 
   useLayoutEffect(() => {
     if (!pendingFocus.current) return;
@@ -840,13 +876,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [refreshProject, refreshRef]);
   useEffect(() => () => refreshVerifyAbort.current?.abort(), []);
 
-  const open = (path: string, mode?: ReadingMode, comparison?: CodeChangeComparison | null) => {
+  const open = (path: string, mode?: ReadingMode, comparison?: CodeChangeComparison | null, options?: { preview?: boolean }) => {
     definitionVersion.current += 1;
     setDefinitionDialog(undefined);
     if (mode) setReadingMode(path, mode);
     if (comparison !== undefined) selectComparison(path, comparison);
     closedTabs.current = closedTabs.current.filter((closed) => closed !== path);
-    setTabs(openTabs.includes(path) ? openTabs : [...openTabs, path]);
+    setTabState((prev) => openTabInState(prev ?? currentTabState, path, options));
     setSelected(path);
     if (!path.startsWith("\0")) setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
     setNotice("");
@@ -1046,27 +1082,30 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       if (version === definitionVersion.current) setNotice(t("codeReview.definitionUnavailable"));
     }
   };
-  const closeTabs = (paths: readonly string[], discard = false) => {
-    if (!discard && paths.some((path) => drafts.get(path)?.text)) {
-      setDiscardTabs(paths);
+  const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean }) => {
+    const { nextState, closedPaths } = closeTabsInState(currentTabState, paths, options);
+    if (!closedPaths.length) return;
+    if (!discard && closedPaths.some((path) => drafts.get(path)?.text)) {
+      setDiscardTabs(closedPaths);
       return;
     }
-    if (paths.some((path) => drafts.has(path))) {
-      setDrafts(new Map(Array.from(drafts).filter(([path]) => !paths.includes(path))));
+    if (closedPaths.some((path) => drafts.has(path))) {
+      setDrafts(new Map(Array.from(drafts).filter(([path]) => !closedPaths.includes(path))));
     }
-    const closingActive = active !== undefined && paths.includes(active);
-    const closingFiles = paths.filter((path) => !path.startsWith("\0"));
-    closedTabs.current = [...closingFiles, ...closedTabs.current.filter((path) => !paths.includes(path))].slice(0, 40);
+    const closingActive = active !== undefined && closedPaths.includes(active);
+    const closingFiles = closedPaths.filter((path) => !path.startsWith("\0"));
+    closedTabs.current = [...closingFiles, ...closedTabs.current.filter((path) => !closedPaths.includes(path))].slice(0, 40);
     if (closingActive) {
       definitionVersion.current += 1;
       setDefinitionDialog(undefined);
       setNotice("");
     }
-    const remaining = openTabs.filter((tab) => !paths.includes(tab));
+    const remaining = visualTabOrder(nextState);
     const next = closingActive && active !== undefined ? remaining[Math.min(openTabs.indexOf(active), remaining.length - 1)] : active;
+    const finalState = closingActive && next ? openTabInState(nextState, next) : nextState;
     pendingFocus.current = next ? "tab" : sidebarOpen ? "list" : undefined;
     if (!next && !sidebarOpen) toolbar.current?.focus();
-    setTabs(remaining);
+    setTabState(finalState);
     setSelected(next);
   };
   const browseFiles = () => {
@@ -1249,6 +1288,60 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const actions = [...createActions(path), ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? [])];
     if (actions.length) contextMenu.show(event, path ? basename(path) : project.name, actions);
   };
+  const tabStatusByPath = useMemo(() => {
+    const map = new Map<string, TabReviewStatusInfo>();
+    for (const { entry, status } of scopedStatus) {
+      map.set(entry.path, {
+        reviewStatus: status,
+        staged: byScope.staged.has(entry.path),
+      });
+    }
+    if (checkRun && checkRun.status !== "running") {
+      for (const file of checkRun.files) {
+        if (file.status !== "checked") continue;
+        const existing = map.get(file.target.path) ?? {};
+        const hasErrors = file.findings.some((f) => f.severity === "error");
+        const hasWarnings = file.findings.some((f) => f.severity === "warning");
+        map.set(file.target.path, {
+          ...existing,
+          hasErrors: existing.hasErrors || hasErrors,
+          hasWarnings: existing.hasWarnings || hasWarnings,
+        });
+      }
+    }
+    return map;
+  }, [byScope.staged, checkRun, scopedStatus]);
+
+  const reviewedOrStagedOpenTabs = useMemo(
+    () => openTabs.filter((path) => {
+      if (currentTabState.pinned.includes(path)) return false;
+      const info = tabStatusByPath.get(path);
+      return Boolean(info?.staged || info?.reviewStatus === "reviewed");
+    }),
+    [currentTabState.pinned, openTabs, tabStatusByPath],
+  );
+
+  const groupMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, group: CodeTabGroup) => {
+    const memberPaths = currentTabState.tabs.filter((p) => currentTabState.tabGroupByPath[p] === group.id);
+    contextMenu.show(event, group.name, [
+      { label: t("codeReview.tabs.editGroup"), run: () => setGroupEditor({ mode: "edit", group }) },
+      {
+        label: t(group.collapsed ? "codeReview.tabs.expandGroup" : "codeReview.tabs.collapseGroup", { name: group.name }),
+        run: () => setTabState((prev) => toggleGroupCollapsed(prev ?? currentTabState, group.id)),
+      },
+      {
+        label: t("codeReview.tabs.ungroup"),
+        separatorBefore: true,
+        run: () => setTabState((prev) => ungroupTabGroup(prev ?? currentTabState, group.id)),
+      },
+      {
+        label: t("codeReview.tabs.closeGroup"),
+        disabled: memberPaths.length === 0,
+        run: () => closeTabs(memberPaths, false, { includePinned: false }),
+      },
+    ]);
+  };
+
   const fileMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, key: string, source: "tree" | "changes" | "tab", comparison?: CodeChangeComparison) => {
     const draft = drafts.get(key);
     const external = externalFiles.get(key);
@@ -1257,6 +1350,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       : (comparison ? byScope[comparison].get(key) : undefined) ?? (historical ? previousChanges : modernChanges ? allScoped : changed).find((entry) => entry.path === key);
     const tab = source === "tab";
     const right = tab ? openTabs.slice(openTabs.indexOf(key) + 1) : [];
+    const isPinned = tab && currentTabState.pinned.includes(key);
+    const isPreview = tab && !isPinned && currentTabState.previewTab === key;
+    const assignedGroupId = tab ? currentTabState.tabGroupByPath[key] : undefined;
     const trigger = tab ? event.currentTarget.querySelector("button") ?? event.currentTarget : event.currentTarget;
     const reveal = !draft ? revealFileInFinder(key, external) : undefined;
     const diskActions = draft || external || edited?.kind === "deleted"
@@ -1278,10 +1374,40 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       ...(!draft && !external && source !== "tree" ? [{ label: t("codeReview.menu.reveal"), run: () => revealFile(key) }] : []),
       ...diskActions,
       ...(tab ? [
-        { label: t("codeReview.menu.close"), separatorBefore: !draft, run: () => closeTabs([key]) },
-        { label: t("codeReview.menu.closeOthers"), disabled: openTabs.length < 2, run: () => closeTabs(openTabs.filter((item) => item !== key)) },
-        { label: t("codeReview.menu.closeRight"), disabled: right.length === 0, run: () => closeTabs(right) },
-        { label: t("codeReview.menu.closeAll"), run: () => closeTabs(openTabs) },
+        {
+          label: t(isPinned ? "codeReview.tabs.unpin" : "codeReview.tabs.pin"),
+          separatorBefore: !draft,
+          run: () => setTabState((prev) => togglePinTab(prev ?? currentTabState, key)),
+        },
+        ...(isPreview ? [{
+          label: t("codeReview.tabs.keepOpen"),
+          run: () => setTabState((prev) => promotePreviewTab(prev ?? currentTabState, key)),
+        }] : []),
+        ...(!isPinned ? [
+          {
+            label: t("codeReview.tabs.addToNewGroup"),
+            run: () => setGroupEditor({ mode: "create", targetPath: key }),
+          },
+          ...currentTabState.groups
+            .filter((group) => group.id !== assignedGroupId)
+            .slice(0, 6)
+            .map((group) => ({
+              label: t("codeReview.tabs.moveToGroup", { name: group.name }),
+              run: () => setTabState((prev) => assignTabToGroup(prev ?? currentTabState, key, group.id)),
+            })),
+          ...(assignedGroupId ? [{
+            label: t("codeReview.tabs.removeFromGroup"),
+            run: () => setTabState((prev) => assignTabToGroup(prev ?? currentTabState, key, undefined)),
+          }] : []),
+        ] : []),
+        { label: t("codeReview.menu.close"), separatorBefore: true, run: () => closeTabs([key], false, { includePinned: true }) },
+        { label: t("codeReview.menu.closeOthers"), disabled: openTabs.length < 2, run: () => closeTabs(openTabs.filter((item) => item !== key), false, { includePinned: false }) },
+        { label: t("codeReview.menu.closeRight"), disabled: right.length === 0, run: () => closeTabs(right, false, { includePinned: false }) },
+        ...(reviewedOrStagedOpenTabs.length > 0 ? [{
+          label: t("codeReview.tabs.closeReviewedAndStaged"),
+          run: () => closeTabs(reviewedOrStagedOpenTabs, false, { includePinned: false }),
+        }] : []),
+        { label: t("codeReview.menu.closeAll"), run: () => closeTabs(openTabs, false, { includePinned: true }) },
       ] : []),
     ], trigger);
   };
@@ -1296,7 +1422,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       aria-haspopup="menu" aria-keyshortcuts="Shift+F10"
       onContextMenu={(event) => fileMenu(event, entry.path, "changes", entry.comparison)}
       onKeyDown={(event) => { if (isCodeContextMenuKey(event)) fileMenu(event, entry.path, "changes", entry.comparison); }}
-      aria-current={selected ? "true" : undefined} title={entry.path} onClick={() => open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null)}>
+      aria-current={selected ? "true" : undefined} title={entry.path}
+      onClick={() => open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: true })}
+      onDoubleClick={() => open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: false })}>
       <ActionIcon name={entry.path.endsWith(".sql") ? "codeDocument" : "document"} />
       <span className="code-review-filename">{basename(entry.path)}</span>
       <span className="code-review-kind" data-kind={entry.kind}>{t(`codeReview.kind.${entry.kind}`)}</span>
@@ -1436,7 +1564,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 setReviewFilter("all");
                 setFilter("");
                 pendingFocus.current = "tab";
-                open(nextReviewEntry.path, "diff", nextReviewEntry.comparison);
+                open(nextReviewEntry.path, "diff", nextReviewEntry.comparison, { preview: true });
               }
             }} onUpdateBaseline={() => baselineMutation.mutate()} />}
           {view === "changes" && scoped.length > 0 && <div className="code-review-sidebar-controls">
@@ -1451,7 +1579,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             {view === "files" ? <>
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
               <DirectoryTree api={api} project={project} path="" active={active}
-                focusedKey={focusedTreeKey} onFocusRow={setFocusedTreeKey} onOpen={open} onFileMenu={fileMenu}
+                focusedKey={focusedTreeKey} onFocusRow={setFocusedTreeKey}
+                onOpen={(path, mode, options) => open(path, mode, undefined, options)} onFileMenu={fileMenu}
                 onFolderMenu={finderMenu || api.createEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
                 compact={compactFolders ? showHidden ? "all" : "visible" : undefined}
                 changedPaths={changedPaths} expanded={expanded} onToggle={(paths) => setExpanded((current) => {
@@ -1481,21 +1610,52 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           <header className="code-review-editor-bar" ref={toolbar} tabIndex={-1}>
             {!sidebarOpen && <div className="code-review-header-actions">{refreshButton}{choose}</div>}
             {returnPoints.length > 0 && <IconButton icon="chevronLeft" className="code-review-tool" label={t("codeReview.definitionBack")} onClick={back} />}
-            <nav className="code-review-tabs" aria-label={t("codeReview.openFiles")} onKeyDown={navigateTabBar}>
-              {openTabs.map((key) => {
+            <CodeTabBar
+              tabState={currentTabState}
+              active={active}
+              displayPathFor={(key) => {
                 const draft = drafts.get(key);
-                const path = draft ? t("codeReview.draftTitle", { number: draft.number }) : externalFiles.get(key)?.path ?? key;
-                return <div className="code-review-tab" key={key}
-                  onContextMenu={(event) => fileMenu(event, key, "tab")}
-                  onKeyDown={(event) => { if (isCodeContextMenuKey(event)) fileMenu(event, key, "tab"); }}>
-                  <Button variant="ghost" size="small" title={path} aria-current={key === active ? "true" : undefined}
-                    aria-haspopup="menu" aria-keyshortcuts="Shift+F10"
-                    onClick={() => open(key)}><CodeFileIcon path={path} />
-                    <span>{basename(path.replaceAll("\\", "/"))}</span></Button>
-                  <IconButton icon="close" className="code-review-tab-close" label={t("codeReview.close", { path })} onClick={() => closeTabs([key])} />
-                </div>;
-              })}
-            </nav>
+                return draft ? t("codeReview.draftTitle", { number: draft.number }) : externalFiles.get(key)?.path ?? key;
+              }}
+              statusFor={(key) => tabStatusByPath.get(key)}
+              onSelectTab={(key) => open(key)}
+              onPromoteTab={(key) => setTabState((prev) => promotePreviewTab(prev ?? currentTabState, key))}
+              onCloseTabs={(keys, options) => closeTabs(keys, false, options)}
+              onTogglePin={(key) => setTabState((prev) => togglePinTab(prev ?? currentTabState, key))}
+              onTogglePreviewMode={(enabled) => {
+                savePreviewModePreference(enabled);
+                setTabState((prev) => ({
+                  ...(prev ?? currentTabState),
+                  previewMode: enabled,
+                  previewTab: enabled ? (prev ?? currentTabState).previewTab : undefined,
+                }));
+              }}
+              onToggleGroupCollapsed={(groupId) => setTabState((prev) => toggleGroupCollapsed(prev ?? currentTabState, groupId))}
+              onGroupContextMenu={groupMenu}
+              onTabContextMenu={(event, key) => fileMenu(event, key, "tab")}
+              onNavigateTabBar={navigateTabBar}
+              onAutoGroupByFolder={() => setTabState((prev) => autoGroupTabsByFolder(prev ?? currentTabState, t("codeReview.tabs.rootFolder")))}
+              onAutoGroupByRole={() => setTabState((prev) => autoGroupTabsByRole(prev ?? currentTabState, {
+                source: t("codeReview.tabs.role.source"),
+                tests: t("codeReview.tabs.role.tests"),
+                styles: t("codeReview.tabs.role.styles"),
+                docs: t("codeReview.tabs.role.docs"),
+              }))}
+              onUngroupAll={() => setTabState((prev) => ungroupAllTabs(prev ?? currentTabState))}
+              onCloseReviewedAndStaged={() => closeTabs(reviewedOrStagedOpenTabs, false, { includePinned: false })}
+              hasReviewedOrStagedTabs={reviewedOrStagedOpenTabs.length > 0}
+              groupEditor={groupEditor}
+              onCloseGroupEditor={() => setGroupEditor(undefined)}
+              onSubmitGroupEditor={(name, color) => {
+                if (!groupEditor) return;
+                if (groupEditor.mode === "create") {
+                  setTabState((prev) => createTabGroup(prev ?? currentTabState, name, color, [groupEditor.targetPath]).nextState);
+                } else {
+                  setTabState((prev) => updateTabGroup(prev ?? currentTabState, groupEditor.group.id, { name, color }));
+                }
+                setGroupEditor(undefined);
+              }}
+            />
             {pythonApi && <IconButton icon="play" className="code-review-tool" label={t("codeReview.debug.title")}
               description={formatCommandShortcut(CODE_SHORTCUTS["debug-panel"])}
               data-review-dock-toggle="debug" aria-expanded={dock === "debug"} aria-controls={dock === "debug" ? dockId : undefined}
@@ -1532,7 +1692,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               setNotice("");
               setReadingMode(active, mode);
             }}
-            onSaved={() => setNoteRevision((current) => current + 1)} onRefresh={refreshProject} onCopy={copy}
+            onSaved={() => {
+              setNoteRevision((current) => current + 1);
+              if (active) setTabState((prev) => promotePreviewTab(prev ?? currentTabState, active));
+            }} onRefresh={refreshProject} onCopy={copy}
             arrival={arrival?.key === active ? arrival.destination : undefined} onArrival={(found) => {
               setArrival(undefined);
               if (found === false) setNotice(t("codeReview.contentStale"));
@@ -1631,7 +1794,7 @@ function navigateActivityBar(event: KeyboardEvent<HTMLElement>) {
 function navigateTabBar(event: KeyboardEvent<HTMLElement>) {
   const { key } = event;
   if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
-  const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".code-review-tab > button:first-child")];
+  const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".code-review-tab > button:first-child, .code-review-tab-group-pill")];
   const index = buttons.findIndex((button) => button === event.target);
   if (index < 0 || buttons.length < 2) return;
   const next = key === "Home" ? 0 : key === "End" ? buttons.length - 1

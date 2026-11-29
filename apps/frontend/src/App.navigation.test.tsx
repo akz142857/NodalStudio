@@ -530,7 +530,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       const documentSql = `SELECT 1;\n${selected}`;
       act(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: documentSql } }));
       fireEvent.click(within(workspace).getByRole("button", { name: /^Check SQL/ }));
-      expect(await screen.findByText(/Select one SQL statement/)).toBeVisible();
+      expect(await screen.findByText(/A batch can contain only read-only SELECT or WITH queries/)).toBeVisible();
       expect(query).not.toHaveBeenCalled();
       expect(ddl).not.toHaveBeenCalled();
 

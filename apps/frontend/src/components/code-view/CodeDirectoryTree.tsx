@@ -79,7 +79,7 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
   active?: string;
   focusedKey?: string;
   onFocusRow?: (key: string) => void;
-  onOpen: (path: string, mode: ReadingMode) => void;
+  onOpen: (path: string, mode: ReadingMode, options?: { preview?: boolean }) => void;
   onFileMenu: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string, source: "tree") => void;
   onFolderMenu?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => void;
   reveal?: { path: string };
@@ -156,7 +156,8 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
           aria-label={compacted ? names.join(" / ") : undefined}
           title={status ? `${tail} · ${status}` : tail} aria-description={status}
           aria-expanded={entry.directory ? isOpen : undefined}
-          onClick={() => entry.directory ? onToggle(paths) : onOpen(entry.path, onDisk ? "source" : "diff")}>
+          onClick={() => entry.directory ? onToggle(paths) : onOpen(entry.path, onDisk ? "source" : "diff", { preview: true })}
+          onDoubleClick={entry.directory ? undefined : () => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}>
           <span className="code-review-disclosure">{entry.directory && <ActionIcon name={isOpen ? "chevronDown" : "chevronRight"} />}</span>
           <ActionIcon className={entry.directory ? "code-review-folder-icon" : undefined} name={entry.directory ? "folder" : "document"} />
           {compacted ? <span className="code-review-compact-name" aria-hidden="true">

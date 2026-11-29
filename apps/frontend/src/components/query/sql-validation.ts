@@ -44,20 +44,12 @@ function* sqlTokens(start: SqlNode | null) {
   }
 }
 
-function sqlStatements(document: string, dialect: SqlDialect) {
-  return sqlLanguage(dialect).language.parser.parse(document).topNode.getChildren("Statement")
-    .filter((statement) => !sqlTokens(statement.firstChild).next().done);
-}
-
 const writeVerbs = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"]);
 
-/** Routes the editor action. The native query and DDL validators still decide what can execute. */
-export function classifySqlExecution(document: string, dialect: SqlDialect): "empty" | "query" | "ddl" | "multiple" | "unsupported" {
-  const [statement, next] = sqlStatements(document, dialect);
-  if (next) return "multiple";
-  if (!statement) return "empty";
+function statementKind(document: string, statement: SqlNode): "empty" | "query" | "ddl" | "unsupported" {
   const tokens = [...sqlTokens(statement.firstChild)];
   let opening: SqlNode | undefined = tokens[0];
+  if (!opening) return "empty";
   while (opening?.name === "Parens") {
     const inner = sqlTokens(opening.firstChild).next();
     opening = inner.done ? undefined : inner.value;
@@ -80,9 +72,38 @@ export function classifySqlExecution(document: string, dialect: SqlDialect): "em
   return "unsupported";
 }
 
+type SqlExecutionPlan = { kind: "query"; statements: string[] }
+  | { kind: "empty" | "ddl" | "multiple" | "unsupported" };
+
+/** Routes the editor action. Each query still passes through native validation. */
+export function planSqlExecution(document: string, dialect: SqlDialect): SqlExecutionPlan {
+  const nodes = sqlLanguage(dialect).language.parser.parse(document).topNode.getChildren("Statement");
+  const kinds = nodes.map((node) => statementKind(document, node));
+  const nonempty = kinds.filter((kind) => kind !== "empty");
+  const [first, second] = nonempty;
+  if (!first) return { kind: "empty" };
+  if (!second) return first === "query" ? { kind: "query", statements: [document] } : { kind: first };
+  if (nonempty.some((kind) => kind !== "query")) return { kind: "multiple" };
+
+  // Keep comments and any unparsed text between statements for native validation.
+  const statements: string[] = [];
+  let from = 0;
+  let prefix = "";
+  for (const [index, node] of nodes.entries()) {
+    prefix += document.slice(from, node.from);
+    from = node.to;
+    if (kinds[index] === "empty") continue;
+    statements.push(prefix + document.slice(node.from, node.to));
+    prefix = "";
+  }
+  statements[statements.length - 1] += prefix + document.slice(from);
+  return { kind: "query", statements: statements.map((statement) => statement.trim()) };
+}
+
 /** Use the source dialect's lexical boundaries for quoted names, literals and comments. */
 export function currentSqlStatement(document: string, position: number, dialect: SqlDialect): string {
-  const statements = sqlStatements(document, dialect);
+  const statements = sqlLanguage(dialect).language.parser.parse(document).topNode.getChildren("Statement")
+    .filter((statement) => !sqlTokens(statement.firstChild).next().done);
   const cursor = Math.max(0, Math.min(document.length, position));
   const statement = statements.find((item) => cursor < item.to) ?? statements.at(-1);
   if (!statement) return "";

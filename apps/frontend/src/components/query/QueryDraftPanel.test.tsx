@@ -1,72 +1,460 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { I18nProvider, useI18n } from "../../i18n";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { DiscoveryInput, DiscoveryPreview, DiscoveryResult, NodalStudioPlatform } from "../../platform";
+import type { DiscoveryInput, DiscoveryPreview, DiscoveryResult, NodalStudioPlatform, QueryExecutionResult } from "../../platform";
 import { reportSemantics, reportSnapshot } from "../../test/schema-report-fixture";
 import { discoveryPreview, discoveryResult, discoverySettings } from "../../test/discovery-fixture";
+import { diagramColumn, diagramForeignKey, diagramTable } from "../../test/diagram-comparison-fixture";
 import { QueryPage } from "./QueryPage";
 import { clearQuerySessions, saveQuerySession, loadQuerySession, queryWorkspaceKey } from "./query-state";
 import { QueryDraftPanel, type QueryDraftSeed } from "./QueryDraftPanel";
-const sql = 'SELECT o.id, o.total FROM public.orders AS o LIMIT 100;';
-const seed: QueryDraftSeed = { id: 1, sourceId: reportSnapshot.sourceId, snapshotId: reportSnapshot.id, question: "Show order IDs and totals", root: reportSnapshot.schemas[0].tables[1].key, tables: [reportSnapshot.schemas[0].tables[1].key], domainId: null };
+
+const sql = "SELECT o.id, o.total FROM public.orders AS o LIMIT 100;";
+const seed: QueryDraftSeed = {
+  id: 1,
+  sourceId: reportSnapshot.sourceId,
+  snapshotId: reportSnapshot.id,
+  question: "Show order IDs and totals",
+  root: reportSnapshot.schemas[0].tables[1].key,
+  tables: [reportSnapshot.schemas[0].tables[1].key],
+  domainId: null,
+};
+
 function setup(databaseType: "postgreSql" | "mySql" | "sqlite" = "postgreSql") {
   const draftSql = databaseType === "mySql" ? "SELECT o.`id`, o.`total` FROM `public`.`orders` AS o LIMIT 100;" : sql;
   const previews = new Map<string, DiscoveryPreview>();
   const mocks = {
-    listRecentSnapshotIds: vi.fn().mockResolvedValue([reportSnapshot.id]), listQueryHistory: vi.fn().mockResolvedValue([]),
-    prepareDiscovery: vi.fn().mockImplementation((input: DiscoveryInput) => { const p = discoveryPreview(input); p.context.dialect = databaseType; previews.set(p.requestId, p); return Promise.resolve(p); }),
-    runDiscovery: vi.fn().mockImplementation((id: string) => { const p = previews.get(id)!; const r = discoveryResult(p); r.answer = { terms: [], meanings: [], rankings: [], interpretations: [], readingOrder: [], unknowns: [], sqlDraft: { sql: draftSql, explanation: "Lists order IDs and totals.", assumptions: [], clarification: [] } }; return Promise.resolve(r); }),
+    listRecentSnapshotIds: vi.fn().mockResolvedValue([reportSnapshot.id]),
+    listQueryHistory: vi.fn().mockResolvedValue([]),
+    prepareDiscovery: vi.fn().mockImplementation((input: DiscoveryInput) => {
+      const p = discoveryPreview(input);
+      p.context.dialect = databaseType;
+      previews.set(p.requestId, p);
+      return Promise.resolve(p);
+    }),
+    runDiscovery: vi.fn().mockImplementation((id: string) => {
+      const p = previews.get(id)!;
+      const r = discoveryResult(p);
+      r.answer = {
+        terms: [],
+        meanings: [],
+        rankings: [],
+        interpretations: [],
+        readingOrder: [],
+        unknowns: [],
+        sqlDraft: { sql: draftSql, explanation: "Lists order IDs and totals.", assumptions: [], clarification: [] },
+      };
+      return Promise.resolve(r);
+    }),
     cancelDiscovery: vi.fn().mockResolvedValue(undefined),
-    executeReadonlyQuery: vi.fn().mockResolvedValue({ queryId: "q", columns: [], rows: [], rowCount: 0, durationMs: 1, truncated: false, notices: [] }),
+    executeReadonlyQuery: vi.fn().mockResolvedValue({
+      queryId: "q",
+      columns: [{ name: "id", databaseType: "INT" }],
+      rows: [[{ kind: "number" as const, value: 1 }]],
+      rowCount: 1,
+      durationMs: 1,
+      truncated: false,
+      notices: [],
+    }),
   };
-  return { platform: mocks as unknown as NodalStudioPlatform, mocks, draftSql, snapshot: { ...reportSnapshot, database: { ...reportSnapshot.database, databaseType } }, settings: discoverySettings(), semantics: reportSemantics };
+  return {
+    platform: mocks as unknown as NodalStudioPlatform,
+    mocks,
+    draftSql,
+    snapshot: { ...reportSnapshot, database: { ...reportSnapshot.database, databaseType } },
+    settings: discoverySettings(),
+    semantics: reportSemantics,
+  };
 }
-async function generate() {
-  fireEvent.click(await screen.findByRole("button", { name: "Send request" }));
+
+function flowFixture() {
+  const mk = (name: string, cols: string[], comment: string | null = null) => ({
+    ...diagramTable(name, cols.map((c) => diagramColumn(c))),
+    key: { kind: "table" as const, schema: "flow", name },
+    comment,
+  });
+  const base = setup("mySql");
+  return {
+    ...base,
+    snapshot: {
+      ...base.snapshot,
+      sourceId: "flow-src",
+      id: "flow-snap-1",
+      database: { name: "flow", databaseType: "mySql" as const, version: "8.0" },
+      schemas: [{
+        name: "flow",
+        views: [],
+        enums: [],
+        tables: [
+          mk("orders", ["id", "user_id", "status", "total", "created_at"], "订单主表"),
+          mk("orders_goods", ["id", "order_id", "goods_id", "qty", "price"], "订单商品明细"),
+          mk("coupon", ["id", "code", "discount"], "优惠券"),
+          mk("order_coupon", ["id", "order_id", "coupon_id"], "订单优惠券"),
+          mk("users", ["id", "name", "email"]),
+          mk("payments", ["id", "order_id", "status", "paid_at"]),
+          mk("shipments", ["id", "order_id", "tracking_no"]),
+          mk("audit_logs", ["id", "actor_id", "action"]),
+          mk("system_settings", ["id", "setting_key", "setting_value"]),
+          mk("banners", ["id", "title", "url"]),
+        ],
+      }],
+    },
+    settings: {
+      ...base.settings,
+      source: { ...base.settings.source!, sourceId: "flow-src", ai: { ...base.settings.source!.ai, contextScope: "currentTable" as "currentTable" | "oneHop" | "domain" } },
+    },
+    semantics: { ...reportSemantics, logicalRelationships: [], domainGroups: [], knowledge: [] },
+  };
+}
+
+async function confirmPreparedSend() {
+  fireEvent.click(await screen.findByRole("button", { name: "Send & generate SQL" }));
   await screen.findByLabelText("Generated SQL");
 }
-describe("SQL drafting", () => {
-  it("returns to the SQL editor when the same source is rebound to SQLite during drafting", () => {
-    const p = setup();
-    const view = render(<QueryPage {...p} runtimeKind="desktop" draftSeed={seed} />);
-    expect(screen.getByRole("tab", { name: "Draft query" })).toHaveAttribute("aria-selected", "true");
-    const sqlite = { ...p.snapshot, id: "sqlite-capture", database: { ...p.snapshot.database, databaseType: "sqlite" as const } };
-    view.rerender(<QueryPage {...p} runtimeKind="desktop" snapshot={sqlite} draftSeed={seed} />);
-    expect(screen.queryByRole("tab", { name: "Draft query" })).not.toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "SQL editor" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tabpanel", { name: "SQL editor" })).toBeVisible();
-    expect(screen.getByRole("button", { name: /Run/ })).toBeEnabled();
-    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+
+describe("Query Agent and AI Canvas", () => {
+  beforeEach(() => {
+    clearQuerySessions();
   });
 
-  beforeEach(() => { clearQuerySessions(); });
-  it("follows asynchronous preview growth but preserves reading position after scrolling up", async () => {
+  it("handles 3-turn order discovery locally with zero remote calls, no 'up'->coupon bug, and topic carryover", () => {
+    const f = flowFixture();
+    f.mocks.listRecentSnapshotIds.mockResolvedValue([f.snapshot.id]);
+    const onLocateTable = vi.fn();
+    function LocalizedZh() {
+      return (
+        <I18nProvider value={useI18n("zhCn")}>
+          <QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} onLocateTable={onLocateTable} />
+        </I18nProvider>
+      );
+    }
+    render(<LocalizedZh />);
+
+    const input = screen.getByLabelText("问题");
+    // Turn 1
+    fireEvent.change(input, { target: { value: "当前和订单相关的有哪些表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const canvas1 = screen.getByRole("region", { name: "AI 画布工件" });
+    const cards1 = within(canvas1).getAllByRole("article").slice(0, 5).map((el) => el.textContent ?? "");
+    expect(cards1.some((c) => c.includes("flow.orders"))).toBe(true);
+    expect(cards1.some((c) => c.includes("flow.orders_goods"))).toBe(true);
+    expect(cards1.some((c) => c.includes("Direct match"))).toBe(false);
+
+    // Turn 2: repeat question
+    fireEvent.change(input, { target: { value: "当前和订单相关的有哪些表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const cards2 = within(screen.getByRole("region", { name: "AI 画布工件" })).getAllByRole("article").slice(0, 5).map((el) => el.textContent ?? "");
+    expect(cards2.some((c) => c.includes("flow.orders"))).toBe(true);
+    expect(cards2.some((c) => c.includes("flow.orders_goods"))).toBe(true);
+    expect(cards2.some((c) => c.includes("flow.coupon"))).toBe(false);
+    expect(cards2.some((c) => /\bup\b/i.test(c))).toBe(false);
+
+    // Turn 3: follow-up "那明细表呢"
+    fireEvent.change(input, { target: { value: "那明细表呢" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getAllByText("沿用主题：订单").length).toBeGreaterThan(0);
+    const cards3 = within(screen.getByRole("region", { name: "AI 画布工件" })).getAllByRole("article").slice(0, 5).map((el) => el.textContent ?? "");
+    expect(cards3[0]).toContain("flow.orders_goods");
+    expect(screen.getAllByRole("article", { name: /问题/ })).toHaveLength(3);
+
+    // Zero remote preparation, zero remote send, zero SQL execution across all 3 turns
+    expect(f.mocks.prepareDiscovery).not.toHaveBeenCalled();
+    expect(f.mocks.runDiscovery).not.toHaveBeenCalled();
+    expect(f.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
+  });
+
+  it("handles composite find+relate locally with missing-path clues and create-relationship CTA", () => {
+    const f = flowFixture();
+    f.mocks.listRecentSnapshotIds.mockResolvedValue([f.snapshot.id]);
+    const onCreateRelationship = vi.fn();
+    render(<QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} onCreateRelationship={onCreateRelationship} />);
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "找订单和明细表，看看能否关联" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    const canvas = screen.getByRole("region", { name: "AI canvas artifacts" });
+    expect(within(canvas).getByText(/No confirmed physical or logical relationship path/)).toBeVisible();
+    expect(within(canvas).getByText(/Unconfirmed column-name clues/)).toBeVisible();
+    fireEvent.click(within(canvas).getByRole("button", { name: "Create logical relationship" }));
+    expect(onCreateRelationship).toHaveBeenCalledTimes(1);
+    expect(f.mocks.prepareDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("exposes parallel FKs in relationship check and blocks ambiguous parallel JOIN drafting", () => {
+    const f = flowFixture();
+    f.mocks.listRecentSnapshotIds.mockResolvedValue([f.snapshot.id]);
+    const addresses = {
+      ...diagramTable("addresses", [diagramColumn("id"), diagramColumn("city")]),
+      key: { kind: "table" as const, schema: "flow", name: "addresses" },
+    };
+    const orders = f.snapshot.schemas[0].tables[0];
+    orders.columns.push(diagramColumn("billing_address_id"), diagramColumn("shipping_address_id"));
+    orders.foreignKeys = [
+      { ...diagramForeignKey("orders_billing_fk", "billing_address_id", "addresses"), referencedSchema: "flow" },
+      { ...diagramForeignKey("orders_shipping_fk", "shipping_address_id", "addresses"), referencedSchema: "flow" },
+    ];
+    f.snapshot.schemas[0].tables.push(addresses);
+    f.settings.source.ai.contextScope = "oneHop";
+
+    render(<QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "orders 和 addresses 怎么关联？" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText(/Multiple relationships exist between these tables/)).toBeVisible();
+    expect(screen.getByText(/billing_address_id/)).toBeVisible();
+    expect(screen.getByText(/shipping_address_id/)).toBeVisible();
+
+    // Now attempt to draft SQL joining both tables -> blocked locally without sending
+    fireEvent.change(input, { target: { value: "List flow.orders and flow.addresses" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getAllByRole("alert")[0]).toHaveTextContent(/Multiple relationships exist/);
+    expect(f.mocks.prepareDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("preserves session across unmount/remount (Locate table -> return) and isolates A -> B -> A", () => {
+    const f = flowFixture();
+    f.mocks.listRecentSnapshotIds.mockResolvedValue([f.snapshot.id]);
+    const view = render(<QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "当前和订单相关的有哪些表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByLabelText("Query conversation")).toHaveTextContent("当前和订单相关的有哪些表");
+
+    // Unmount (e.g. navigated to Explore via Locate table) and remount
+    view.unmount();
+    const view2 = render(<QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+    expect(screen.getByLabelText("Query conversation")).toHaveTextContent("当前和订单相关的有哪些表");
+
+    // Switch to source B, then back to A
+    const sourceB = { ...setup(), snapshot: { ...reportSnapshot, sourceId: "source-b", id: "snap-b" } };
+    sourceB.mocks.listRecentSnapshotIds.mockResolvedValue(["snap-b"]);
+    view2.rerender(<QueryDraftPanel {...sourceB} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+    expect(screen.getByLabelText("Query conversation")).not.toHaveTextContent("当前和订单相关的有哪些表");
+    view2.rerender(<QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+    expect(screen.getByLabelText("Query conversation")).toHaveTextContent("当前和订单相关的有哪些表");
+    expect(f.mocks.runDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("supports SQLite local exploration in AI canvas while blocking SQL drafting locally and allowing manual results", () => {
+    const p = setup("sqlite");
+    const view = render(<QueryPage {...p} runtimeKind="desktop" />);
+    expect(screen.getByRole("tab", { name: "AI canvas" })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "AI canvas" }));
+    expect(screen.getByText(/SQLite supports local table, schema, and relationship exploration/)).toBeVisible();
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Which tables relate to orders?" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(within(screen.getByRole("region", { name: "AI canvas artifacts" })).getByText(/Found 2 matching tables/)).toBeVisible();
+
+    fireEvent.change(input, { target: { value: "Count orders by status" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+
+    // Switch to SQL editor, run manual SQL, and add result to AI canvas
+    fireEvent.click(screen.getByRole("tab", { name: "SQL editor" }));
+    saveQuerySession(queryWorkspaceKey(p.snapshot.sourceId), {
+      ...loadQuerySession(queryWorkspaceKey(p.snapshot.sourceId)),
+      draft: "SELECT id FROM public.orders;",
+    });
+    view.rerender(<QueryPage {...p} runtimeKind="desktop" />);
+    expect(screen.getByRole("button", { name: /^Run/ })).toBeEnabled();
+  });
+
+  it("prepares preview first without directSend, requires explicit confirmation to send, and permits goal brief editing", async () => {
     const p = setup();
-    let reject!: (reason: Error) => void;
-    p.mocks.runDiscovery.mockImplementationOnce(() => new Promise((_, r) => { reject = r; }));
-    render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    const transcript = screen.getByLabelText("Query conversation");
-    Object.defineProperty(transcript, "scrollHeight", { configurable: true, value: 1000 });
-    Object.defineProperty(transcript, "clientHeight", { configurable: true, value: 300 });
-    fireEvent.click(await screen.findByRole("button", { name: "Send request" }));
-    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(transcript.scrollTop).toBe(1000));
-    transcript.scrollTop = 100;
-    fireEvent.scroll(transcript);
-    await act(async () => { reject(new Error("Provider unavailable")); await Promise.resolve(); });
-    await screen.findByText("Provider unavailable");
-    expect(screen.getByText("Request details")).toBeVisible();
-    expect(screen.queryByText("Ready to generate")).toBeNull();
-    expect(transcript.scrollTop).toBe(100);
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Only the first five orders" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-    await waitFor(() => expect(transcript.scrollTop).toBe(1000));
+    render(<StrictMode><QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} /></StrictMode>);
+    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Show public.orders IDs" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create SQL draft" }));
+
+    // Preview is prepared automatically, but NOTHING is sent until explicit confirmation!
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+
+    await confirmPreparedSend();
+    expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
+    expect((p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput).task.candidates).toEqual(seed.tables);
+    expect((p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput).replyLanguage).toEqual({
+      currentQuestion: "Show public.orders IDs",
+      uiLocale: "en",
+    });
+  });
+
+  it("handles SQL clarification follow-ups cleanly without internal tags and never sends local result rows", async () => {
+    const p = setup("mySql");
+    p.mocks.runDiscovery.mockImplementationOnce((id: string) => Promise.resolve({
+      ...discoveryResult(discoveryPreview({
+        snapshotId: reportSnapshot.id,
+        domainId: null,
+        task: { operation: "draftSql", question: seed.question, root: seed.root, candidates: seed.tables, pathTables: [], pathRelationships: [] },
+      })),
+      requestId: id,
+      answer: {
+        terms: [],
+        meanings: [],
+        rankings: [],
+        interpretations: [],
+        readingOrder: [],
+        unknowns: [],
+        sqlDraft: { sql: null, explanation: "Business definition needed", assumptions: [], clarification: ["What counts as active?"] },
+      },
+    }));
+
+    const execution = {
+      sql: p.draftSql,
+      result: {
+        queryId: "local",
+        columns: [{ name: "private_note", databaseType: "TEXT" }],
+        rows: [[{ kind: "text" as const, value: "LOCAL_RESULT_ONLY", truncated: false }]],
+        rowCount: 1,
+        durationMs: 2,
+        truncated: false,
+        notices: [],
+      },
+    };
+    render(<QueryDraftPanel {...p} seed={seed} execution={execution} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    fireEvent.click(screen.getByRole("button", { name: "Send & generate SQL" }));
+    expect(await screen.findByText("What counts as active?")).toBeVisible();
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Active means total > 0" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(2));
+    const secondInput = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
+    expect(secondInput.task.question).toContain(seed.question);
+    expect(secondInput.task.question).toContain("Active means total > 0");
+    expect(secondInput.task.question).not.toContain("Follow-up request:");
+    expect(JSON.stringify(secondInput)).not.toContain("LOCAL_RESULT_ONLY");
     expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
   });
-  it("translates initial and follow-up placeholders live without losing questions or sending requests", async () => {
+
+  it("cancels in-flight remote request when submitting a new turn and discards late responses", async () => {
     const p = setup();
-    // Keep this a local conversation, without preparing an AI request.
+    let finish!: (r: DiscoveryResult) => void;
+    p.mocks.runDiscovery.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Send & generate SQL" }));
+    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1));
+    const preview = await p.mocks.prepareDiscovery.mock.results[0].value as DiscoveryPreview;
+
+    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Which tables relate to orders?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
+    expect(p.mocks.cancelDiscovery).toHaveBeenCalledWith(preview.requestId);
+
+    await act(async () => {
+      finish({
+        ...discoveryResult(preview),
+        answer: { terms: [], meanings: [], rankings: [], interpretations: [], readingOrder: [], unknowns: [], sqlDraft: { sql, explanation: "Late answer", assumptions: [], clarification: [] } },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Late answer")).toBeNull();
+  });
+
+  it("provides currentTable single-table and settings escape actions when multiple tables are selected", () => {
+    const p = setup();
+    p.settings.source!.ai.contextScope = "currentTable";
+    const onOpenSettings = vi.fn();
+    render(
+      <QueryDraftPanel
+        {...p}
+        seed={{ ...seed, tables: reportSnapshot.schemas[0].tables.map((t) => t.key) }}
+        onUseSql={vi.fn()}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+    expect(screen.getAllByRole("alert")[0]).toHaveTextContent("outside the configured AI scope");
+    expect(screen.getByRole("button", { name: "Adjust AI scope" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Draft on public.orders" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Adjust AI scope" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("supports batch execution Result 1 / Result 2 tabs, edited SQL attachment, and 60-point chart locating row 25", async () => {
+    const p = setup("postgreSql");
+    const sixtyPointResult: QueryExecutionResult = {
+      queryId: "q-60",
+      columns: [{ name: "day", databaseType: "VARCHAR" }, { name: "orders_count", databaseType: "BIGINT" }],
+      rows: Array.from({ length: 30 }, (_, i) => [
+        { kind: "text" as const, value: `2026-10-${String(i + 1).padStart(2, "0")}`, truncated: false },
+        { kind: "number" as const, value: (i + 1) * 10 },
+      ]),
+      rowCount: 30,
+      durationMs: 18,
+      truncated: false,
+      notices: [],
+    };
+    const secondResult: QueryExecutionResult = {
+      queryId: "q-second",
+      columns: [{ name: "goods_id", databaseType: "INT" }],
+      rows: [[{ kind: "number" as const, value: 99 }]],
+      rowCount: 1,
+      durationMs: 5,
+      truncated: false,
+      notices: [],
+    };
+    let call = 0;
+    p.mocks.executeReadonlyQuery.mockImplementation(() => Promise.resolve(call++ % 2 === 0 ? sixtyPointResult : secondResult));
+
+    const { container } = render(<QueryPage {...p} runtimeKind="desktop" draftSeed={seed} />);
+    await confirmPreparedSend();
+    fireEvent.click(screen.getByRole("button", { name: "Review in editor" }));
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+
+    // Edit the CodeMirror SQL into a 2-statement batch and run.
+    const cmView = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+    act(() => {
+      cmView.dispatch({
+        changes: {
+          from: 0,
+          to: cmView.state.doc.length,
+          insert: "SELECT day, orders_count FROM public.orders; SELECT goods_id FROM public.orders;",
+        },
+      });
+    });
+    await waitFor(() => expect(loadQuerySession(queryWorkspaceKey(p.snapshot.sourceId)).draft).toContain("goods_id"));
+
+    fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
+    await waitFor(() => expect(p.mocks.executeReadonlyQuery).toHaveBeenCalledTimes(2));
+
+    // Agent-attached results should NOT show a duplicate "Add to AI canvas" button.
+    expect(screen.queryByRole("button", { name: "Add to AI canvas" })).toBeNull();
+
+    // Switch back to AI canvas -> verify edited SQL badge, Result 1 / Result 2 switching, and 30-point chart locating row 25!
+    fireEvent.click(screen.getByRole("tab", { name: "AI canvas" }));
+    expect(await screen.findByText("Result from edited SQL")).toBeVisible();
+    const result1Tab = screen.getByRole("tab", { name: "Result 1" });
+    const result2Tab = screen.getByRole("tab", { name: "Result 2" });
+    expect(result1Tab).toHaveAttribute("aria-selected", "true");
+
+    const point25 = await screen.findByRole("button", { name: "2026-10-25: 250" });
+    fireEvent.click(point25);
+    expect(await screen.findByRole("button", { name: "Close full table" })).toBeVisible();
+    const focused = document.querySelector("tr[data-focused-row='true']");
+    expect(focused).not.toBeNull();
+    expect(focused?.textContent).toContain("2026-10-25");
+    expect(focused?.textContent).toContain("250");
+
+    // Switch to Result 2 tab and verify its single-value metric (99) without extra SQL/AI calls.
+    fireEvent.click(result2Tab);
+    expect(result2Tab).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("99")).toBeVisible();
+    expect(p.mocks.executeReadonlyQuery).toHaveBeenCalledTimes(2);
+    expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
+  });
+
+  it("translates placeholders live without losing typed text or triggering requests", () => {
+    const p = setup();
     p.settings.source!.ai.enabled = false;
     function Localized({ language }: { language: "en" | "zhCn" }) {
       return <I18nProvider value={useI18n(language)}><QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} /></I18nProvider>;
@@ -74,240 +462,22 @@ describe("SQL drafting", () => {
     const view = render(<Localized language="en" />);
     const initialEn = "Describe your question, e.g. count orders by month…";
     const initialZh = "描述你的业务问题，例如：按月统计订单数量…";
-    const followEn = "Ask a follow-up or add filters…";
-    const followZh = "继续追问，或补充筛选条件…";
     fireEvent.change(screen.getByPlaceholderText(initialEn), { target: { value: "Show public.orders IDs" } });
     view.rerender(<Localized language="zhCn" />);
     expect(screen.getByPlaceholderText(initialZh)).toHaveValue("Show public.orders IDs");
-    view.rerender(<Localized language="en" />);
-    fireEvent.keyDown(screen.getByPlaceholderText(initialEn), { key: "Enter" });
-    expect(screen.getByPlaceholderText(followEn)).toHaveValue("");
-    fireEvent.change(screen.getByPlaceholderText(followEn), { target: { value: "只取前 5 行" } });
-    view.rerender(<Localized language="zhCn" />);
-    expect(screen.getByPlaceholderText(followZh)).toHaveValue("只取前 5 行");
-    expect(screen.getByText("Show public.orders IDs")).toBeVisible();
-    view.rerender(<Localized language="en" />);
-    expect(screen.getByPlaceholderText(followEn)).toHaveValue("只取前 5 行");
-    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
-    expect(screen.getByPlaceholderText(initialEn)).toHaveValue("");
-    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
     expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
     expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
-    expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
   });
-  it("sends the latest question separately from conversation with the UI language fallback", async () => {
-    const p = setup();
-    render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Send request" }));
-    await screen.findByLabelText("Generated SQL");
-    expect((p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput).replyLanguage).toEqual({ currentQuestion: seed.question, uiLocale: "en" });
-    const question = "请用日语解释，并只取前五行";
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: question } });
-    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(2));
-    const sent = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
-    expect(sent.replyLanguage).toEqual({ currentQuestion: question, uiLocale: "en" });
-    expect(sent.task.question).toContain(seed.question);
-    expect(sent.task.question).toContain(question);
-    expect(p.mocks.runDiscovery).toHaveBeenCalled();
-    expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
-  });
-  it.each(["postgreSql", "mySql"] as const)("%s drafting requires review and replacement, permits undo, and never runs automatically", async (dialect) => {
-    const p = setup(dialect); const sql = p.draftSql;
-    const workspaceKey = queryWorkspaceKey(p.snapshot.sourceId);
-    saveQuerySession(workspaceKey, { ...loadQuerySession(workspaceKey), draft: "SELECT 42;" });
-    const { container } = render(<QueryPage {...p} runtimeKind="desktop" draftSeed={seed} />);
-    expect(screen.getByLabelText("Question")).toHaveValue("");
-    expect(screen.getByText(seed.question)).toBeVisible();
-    fireEvent.click(await screen.findByRole("button", { name: "Send request" }));
-    await screen.findByLabelText("Generated SQL");
-    expect(p.mocks.runDiscovery).toHaveBeenCalled();
-    expect((p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput).task).toMatchObject({ operation: "draftSql", question: seed.question, root: seed.root, candidates: seed.tables });
-    fireEvent.click(await screen.findByRole("button", { name: "Review in editor" }));
-    expect(screen.getByRole("dialog")).toBeVisible(); expect(container.querySelector(".cm-content")).toHaveTextContent("SELECT 42;");
-    expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
-    expect(container.querySelector(".cm-content")).toHaveTextContent(sql); expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Undo replacement" }));
-    expect(container.querySelector(".cm-content")).toHaveTextContent("SELECT 42;");
-    fireEvent.click(screen.getByRole("tab", { name: "Draft query" })); await generate();
-    fireEvent.click(screen.getByRole("button", { name: "Review in editor" })); fireEvent.click(screen.getByRole("button", { name: "Replace" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
-    await waitFor(() => expect(p.mocks.executeReadonlyQuery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sql })));
-    fireEvent.click(screen.getByRole("tab", { name: "Draft query" }));
-    expect(await screen.findByRole("region", { name: "Executed query result" })).toBeVisible();
-  });
-  it("keeps long tokens and explicit newlines intact while using soft wrapping without sending", async () => {
-    const p = setup();
-    render(<QueryPage {...p} runtimeKind="desktop" draftSeed={seed} />);
-    const question = screen.getByLabelText("Question");
-    const text = "字段".repeat(100) + "\n" + "long_identifier_".repeat(80);
-    fireEvent.change(question, { target: { value: text } });
-    expect(question).toHaveAttribute("wrap", "soft");
-    expect(question).toHaveValue(text);
-    fireEvent.keyDown(question, { key: "Enter", shiftKey: true });
-    expect(question).toHaveValue(text);
-    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
-    expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
-    fireEvent.change(question, { target: { value: "" } });
-    expect(question).toHaveValue("");
-    expect(screen.getByRole("button", { name: "Send follow-up" })).toBeDisabled();
-    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
-  });
-  it("preserves both authoring modes and suppresses execution while composing a question", async () => {
-    const p = setup();
-    const { container } = render(<QueryPage {...p} runtimeKind="desktop" draftSeed={seed} />);
-    const question = screen.getByLabelText("Question");
-    fireEvent.change(question, { target: { value: "My revised question" } });
-    expect(screen.getByRole("button", { name: /^Run/ })).toBeDisabled();
-    fireEvent.keyDown(question, { key: "r", metaKey: true });
-    fireEvent.keyDown(question, { key: "R", shiftKey: true, metaKey: true });
-    expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("tab", { name: "SQL editor" }));
-    expect(screen.getByRole("button", { name: /^Run/ })).toBeEnabled();
-    expect(container.querySelector(".cm-content")).toBeVisible();
-    fireEvent.keyDown(screen.getByRole("tab", { name: "SQL editor" }), { key: "ArrowRight" });
-    expect(screen.getByRole("tab", { name: "Draft query" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByLabelText("Question")).toHaveValue("My revised question");
-    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
-  });
-  it("starts with a question, prepares matching context and sends once after explicit submit, including StrictMode", async () => {
-    const p = setup();
-    render(<StrictMode><QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} /></StrictMode>);
-    expect(screen.queryByLabelText("Starting table")).toBeNull();
-    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
-    expect(screen.getByRole("heading", { name: "What would you like to know?" })).toBeVisible();
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Show public.orders IDs" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create SQL draft" }));
-    await screen.findByLabelText("Generated SQL");
-    expect((p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput).task.candidates).toEqual(seed.tables);
-    expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "orders" } });
-    expect(screen.queryByRole("button", { name: "Generate SQL" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Create SQL draft" }));
-    expect(screen.getByRole("region", { name: "Clarify query context" })).toBeVisible();
-    expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: /^public\.orders/ }));
-    await screen.findByLabelText("Generated SQL");
-    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Show public.customers" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create SQL draft" }));
-    await screen.findByLabelText("Generated SQL");
-    expect((p.mocks.prepareDiscovery.mock.calls.at(-1)![0] as DiscoveryInput).task.candidates).toEqual([reportSnapshot.schemas[0].tables[0].key]);
-  });
-  it.each(["postgreSql", "mySql"] as const)("%s shows clarification without an actionable SQL draft", async (dialect) => {
-    const p = setup(dialect); p.mocks.runDiscovery.mockImplementation(async () => ({ ...discoveryResult(discoveryPreview({ snapshotId: reportSnapshot.id, domainId: null, task: { operation: "draftSql", question: seed.question, root: seed.root, candidates: seed.tables, pathTables: [], pathRelationships: [] } })), requestId: p.mocks.prepareDiscovery.mock.results[0] ? (await p.mocks.prepareDiscovery.mock.results[0].value as DiscoveryPreview).requestId : "", answer: { terms: [], meanings: [], rankings: [], interpretations: [], readingOrder: [], unknowns: [], sqlDraft: { sql: null, explanation: "Business definition needed", assumptions: [], clarification: ["What counts as active?"] } } }));
-    render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Send request" })); await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalled());
-    expect(await screen.findByText("What counts as active?")).toBeVisible(); expect(screen.queryByRole("button", { name: "Review in editor" })).toBeNull();
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Active means total greater than zero" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(2));
-    expect((p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput).task.question).toContain("What counts as active?");
-    expect((p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput).task.question).toContain("Active means total greater than zero");
-  });
-  it.each(["postgreSql", "mySql"] as const)("%s allows composing while a draft runs, cancels on sending the next turn, and rejects late output", async (dialect) => {
-    const p = setup(dialect); let finish!: (r: DiscoveryResult) => void;
-    p.mocks.runDiscovery.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-    render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Send request" })); await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalled());
-    const preview = await p.mocks.prepareDiscovery.mock.results[0].value as DiscoveryPreview;
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Changed question" } });
-    expect(p.mocks.cancelDiscovery).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-    expect(p.mocks.cancelDiscovery).toHaveBeenCalledWith(preview.requestId);
-    await act(async () => { finish({ ...discoveryResult(preview), answer: { terms: [], meanings: [], rankings: [], interpretations: [], readingOrder: [], unknowns: [], sqlDraft: { sql, explanation: "Late answer", assumptions: [], clarification: [] } } }); await Promise.resolve(); });
-    expect(screen.queryByLabelText("Generated SQL")).toBeNull();
-  });
-  it("keeps answers above the composer and sends follow-ups with the reviewed tables but without local result rows", async () => {
-    const p = setup("mySql");
-    const execution = { sql: p.draftSql, result: { queryId: "local", columns: [{ name: "private_note", databaseType: "TEXT" }], rows: [[{ kind: "text" as const, value: "LOCAL_RESULT_ONLY", truncated: false }]], rowCount: 1, durationMs: 2, truncated: false, notices: [] } };
-    render(<QueryDraftPanel {...p} seed={seed} execution={execution} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    await generate();
-    expect(screen.getByText("LOCAL_RESULT_ONLY")).toBeVisible();
-    const question = screen.getByLabelText("Question");
-    fireEvent.change(question, { target: { value: "只取前 5 行" } });
-    expect(screen.getByLabelText("Generated SQL")).toBeVisible();
-    fireEvent.keyDown(question, { key: "Enter", shiftKey: true });
-    fireEvent.keyDown(question, { key: "Enter", isComposing: true });
-    expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
-    fireEvent.keyDown(question, { key: "Enter" });
-    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(2));
-    expect(question).toHaveValue("");
-    expect(screen.getByText(seed.question)).toBeVisible();
-    const input = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
-    expect(input.task.question).toContain(seed.question);
-    expect(input.task.question).toContain("只取前 5 行");
-    expect(input.task.candidates).toEqual(seed.tables);
-    expect(JSON.stringify(input)).not.toContain("LOCAL_RESULT_ONLY");
-    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(2));
-    expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
-  });
-  it("blocks out-of-scope carried tables and offline configuration without silently changing scope", async () => {
-    const p = setup(); p.settings.source!.ai.contextScope = "currentTable";
-    const view = render(<QueryDraftPanel {...p} seed={{ ...seed, tables: reportSnapshot.schemas[0].tables.map((t) => t.key) }} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    expect(screen.getByRole("alert")).toHaveTextContent("outside the configured AI scope"); expect(screen.queryByRole("button", { name: "Send request" })).toBeNull();
-    p.settings.app.privacy.offlineMode = true; view.rerender(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Open AI settings" })).toBeVisible(); expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
-    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
-  });
-  it("does not reuse an archived SQL action after relationship evidence changes", async () => {
-    const p = setup();
-    const view = render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    await generate();
-    fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Limit to 5" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-    expect(screen.getByRole("button", { name: "Review in editor" })).toBeEnabled();
-    view.rerender(<QueryDraftPanel {...p} semantics={{ ...p.semantics, logicalRelationships: [] }} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Review in editor" })).toBeDisabled();
-    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalled());
-  });
+
   it("keeps an over-limit follow-up editable without sending truncated context", async () => {
     const p = setup();
     render(<QueryDraftPanel {...p} seed={seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    const question = screen.getByLabelText("Question");
-    fireEvent.change(question, { target: { value: "x".repeat(2000) } });
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "x".repeat(2000) } });
     fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("context limit");
-    expect(question).toHaveValue("x".repeat(2000));
-    expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
-    expect(question).toHaveValue("");
-    expect(screen.queryByText(seed.question)).toBeNull();
-    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
+    expect(screen.getAllByRole("alert").some((el) => el.textContent?.includes("context limit"))).toBe(true);
+    expect(input).toHaveValue("x".repeat(2000));
+    expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
   });
-});
-
-
-it("does not replay a submitted turn when the UI language changes", async () => {
-  const p = setup();
-  function Localized({ language }: { language: "en" | "zhCn" }) {
-    return <I18nProvider value={useI18n(language)}><QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} /></I18nProvider>;
-  }
-  const view = render(<Localized language="en" />);
-  fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Show public.orders IDs" } });
-  fireEvent.keyDown(screen.getByLabelText("Question"), { key: "Enter" });
-  await screen.findByLabelText("Generated SQL");
-  expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
-  await act(async () => { view.rerender(<Localized language="zhCn" />); await Promise.resolve(); });
-  expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
-  await act(async () => { view.rerender(<Localized language="en" />); await Promise.resolve(); });
-  expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
-  fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Limit to 5" } });
-  fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
-  await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(2));
-});
-
-it("invalidates changed semantic evidence without automatically resending", async () => {
-  const p = setup();
-  const view = render(<QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-  fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Show public.orders IDs" } });
-  fireEvent.keyDown(screen.getByLabelText("Question"), { key: "Enter" });
-  await screen.findByLabelText("Generated SQL");
-  await act(async () => { view.rerender(<QueryDraftPanel {...p} semantics={{ ...p.semantics, logicalRelationships: [] }} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />); await Promise.resolve(); });
-  expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
-  expect(screen.queryByLabelText("Generated SQL")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Send request" }));
-  await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(2));
 });

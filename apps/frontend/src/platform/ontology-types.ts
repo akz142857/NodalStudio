@@ -43,10 +43,39 @@ export function ontologyRequiresReview(entry: ConfirmedDefinition) {
 export function matchingOntologyDefinitions(entries: readonly ConfirmedDefinition[], question: string) {
   const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase()
     .replace(/[?.!。！？]+$/u, "").replace(/\s+/g, " ").trim();
-  const requested = normalize(question).replace(/^(?:查看|列出|查一下|查询)\s*|^(?:show(?: me)?|list)\s+/u, "");
+  const normalized = normalize(question);
+  if (!normalized) return [];
+  // Do not treat definition inspection questions as deterministic query execution.
+  if (/(?:口径|定义是什么|怎么定义|什么是|解释.*定义|explain\s+the\s+definition|what\s+is\s+the\s+definition)/u.test(normalized)) {
+    return [];
+  }
+  // Do not hijack multi-month trend / grouping queries into the single-last-month recipe.
+  if (/(?:按月|按月份|每月|各月|趋势|近[一二三四五六七八九十\d]+个?月|最近[一二三四五六七八九十\d]+个?月|by\s+month|monthly|trend|last\s+\d+\s+months)/u.test(normalized)) {
+    return [];
+  }
+  const requested = normalized.replace(/^(?:查看|列出|查一下|查询|导出|获取|给我看|帮我查|帮我列出)\s*|^(?:show(?:\s+me)?|list|get)\s+/u, "");
+  const compact = (value: string) => value.replace(/的/gu, "").replace(/\s+/g, " ").trim();
+  const requestedCompact = compact(requested);
   return entries.filter(({ definition }) => {
     const name = normalize(definition.name);
-    return name && [name, `上月${name}`, `上个月${name}`, `上月的${name}`, `last month ${name}`, `${name} last month`].includes(requested);
+    if (!name) return false;
+    const variants = [
+      name,
+      `上月${name}`,
+      `上个月${name}`,
+      `上月的${name}`,
+      `上一个业务月${name}`,
+      `上一个业务月的${name}`,
+      `上个业务月${name}`,
+      `上个业务月的${name}`,
+      `last month ${name}`,
+      `${name} last month`,
+      `last business month ${name}`,
+      `${name} last business month`,
+      `previous business month ${name}`,
+      `${name} previous business month`,
+    ];
+    return variants.includes(requested) || variants.map(compact).includes(requestedCompact);
   });
 }
 

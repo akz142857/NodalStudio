@@ -28,7 +28,7 @@ type ColumnSort = {
   onChange: (sort?: TableSort) => void;
 };
 
-export function QueryResultGrid({ result, platform, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef }: {
+export function QueryResultGrid({ result, platform, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex }: {
   result?: QueryExecutionResult;
   platform?: NodalStudioPlatform;
   columnSort?: ColumnSort;
@@ -37,6 +37,7 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
   statementTable?: StatementTable;
   tablePage?: { rowOffset: number };
   scrollRef?: Ref<HTMLDivElement>;
+  focusRowIndex?: number;
 }) {
   const { t: bt } = useI18n();
   const scope = columnSort ? "table-preview" : result?.queryId;
@@ -44,7 +45,7 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
   if (!result) return <EmptyState className="query-empty-state" icon={<ActionIcon name="grid" />} title={bt("business.yourResultsAppearHere")} description={bt("business.runAQueryToInspectItsResult")} />;
   const queryWidths = layout.scope === scope ? layout.widths : {};
   return <ResultGrid key={scope} result={result} platform={platform} columnSort={columnSort} columnComments={columnComments} statementTable={statementTable} scrollRef={scrollRef}
-    tableRowOffset={tablePage?.rowOffset}
+    tableRowOffset={tablePage?.rowOffset} focusRowIndex={focusRowIndex}
     columnWidths={result.columns.map(({ name }, index) => tableColumnWidths ? tableColumnWidths.widths.get(name) : queryWidths[index])}
     resizeColumn={(index, width) => {
       if (tableColumnWidths) tableColumnWidths.resize(result.columns[index].name, width);
@@ -52,7 +53,7 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
     }}
     saveColumnWidth={tableColumnWidths && ((index, width) => tableColumnWidths.save(result.columns[index].name, width))} />;
 }
-function ResultGrid({ result, platform, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef }: {
+function ResultGrid({ result, platform, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex }: {
   result: QueryExecutionResult; platform?: NodalStudioPlatform; columnSort?: ColumnSort;
   columnComments?: ReadonlyMap<string, string | null>;
   columnWidths: (number | undefined)[]; resizeColumn: (column: number, width: number) => void;
@@ -60,6 +61,7 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
   statementTable?: StatementTable;
   tableRowOffset?: number;
   scrollRef?: Ref<HTMLDivElement>;
+  focusRowIndex?: number;
 }) {
   const { t: bt, formatNumber } = useI18n();
   const eventBt = useEventTranslator(bt);
@@ -88,16 +90,32 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
   function copyRows() {
     void rowCopy.copy(JSON.stringify({ columns: result.columns, rows: selected.map((i) => result.rows[i].map(resultCellText)) }, null, 2));
   }
-  const [gridState, setGridState] = useState<{ page: number; selectedRow: number | null }>({ page: 0, selectedRow: null });
+  const validFocus = focusRowIndex !== undefined && Number.isInteger(focusRowIndex) && focusRowIndex >= 0 && focusRowIndex < result.rows.length
+    ? focusRowIndex : undefined;
+  const [gridState, setGridState] = useState<{ page: number; selectedRow: number | null }>({
+    page: validFocus !== undefined ? Math.floor(validFocus / PAGE_SIZE) : 0,
+    selectedRow: validFocus ?? null,
+  });
+  const [lastFocusRow, setLastFocusRow] = useState<number | undefined>(validFocus);
   const [resultId, setResultId] = useState(result.queryId);
   if (resultId !== result.queryId) {
     setResultId(result.queryId);
-    setGridState({ page: 0, selectedRow: null });
-    setSelected([]);
+    setGridState({
+      page: validFocus !== undefined ? Math.floor(validFocus / PAGE_SIZE) : 0,
+      selectedRow: validFocus ?? null,
+    });
+    setLastFocusRow(validFocus);
+    setSelected(validFocus !== undefined ? [validFocus] : []);
     setProfiles(undefined);
     setProfileError("");
     setColumn(undefined);
     setExporting(false);
+  } else if (lastFocusRow !== validFocus) {
+    setLastFocusRow(validFocus);
+    if (validFocus !== undefined) {
+      setGridState({ page: Math.floor(validFocus / PAGE_SIZE), selectedRow: validFocus });
+      setSelected([validFocus]);
+    }
   }
   const page = gridState.page;
   const setPage = (update: (value: number) => number) => setGridState((current) => ({ ...current, page: update(current.page), selectedRow: null }));
@@ -162,7 +180,7 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
         <tbody>{visibleRows.map((row, rowIndex) => {
           const absoluteRowIndex = page * PAGE_SIZE + rowIndex;
           const rowNumber = (tableRowOffset ?? 0) + absoluteRowIndex + 1;
-          return <tr key={absoluteRowIndex} aria-selected={selected.includes(absoluteRowIndex)} data-selected={selected.includes(absoluteRowIndex) || undefined}
+          return <tr key={absoluteRowIndex} aria-selected={selected.includes(absoluteRowIndex)} data-selected={selected.includes(absoluteRowIndex) || undefined} data-focused-row={validFocus === absoluteRowIndex || undefined}
             aria-keyshortcuts="Shift+F10" onContextMenu={(event) => openCopyMenu(event, absoluteRowIndex)}
             tabIndex={absoluteRowIndex === (gridState.selectedRow ?? page * PAGE_SIZE) ? 0 : -1}
             onClick={(event) => selectRow(absoluteRowIndex, event.metaKey || event.ctrlKey, event.shiftKey)} onKeyDown={(event) => {
