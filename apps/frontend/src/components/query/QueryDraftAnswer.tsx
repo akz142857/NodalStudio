@@ -17,6 +17,7 @@ const { registry } = defineRegistry(queryAnswerCatalog, {
 export function QueryDraftAnswer({
   draft,
   result,
+  hasResult,
   disabled,
   onUseSql,
   onRunSql,
@@ -26,6 +27,7 @@ export function QueryDraftAnswer({
 }: {
   draft: SqlDraft;
   result?: QueryExecutionResult;
+  hasResult?: boolean;
   disabled?: boolean;
   onUseSql?: (sql: string) => void;
   onRunSql?: (sql: string) => void;
@@ -50,7 +52,7 @@ export function QueryDraftAnswer({
         {onUseSql ? (
           <button type="button" className={onRunSql ? undefined : "query-canvas-primary"} disabled={disabled} onClick={() => onUseSql(draft.sql!)}>{bt("business.reviewInEditor")}</button>
         ) : null}
-        <span>{running ? bt("agent.runningInCanvas") : result ? bt("business.runAgainFromSQLEditor") : bt("business.nothingHasRun")}</span>
+        <span>{running ? bt("agent.runningInCanvas") : (result || hasResult) ? bt("business.runAgainFromSQLEditor") : bt("business.nothingHasRun")}</span>
       </div>
     ) : null}
     {runError ? <p role="alert">{runError}</p> : null}

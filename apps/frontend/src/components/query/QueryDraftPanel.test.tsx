@@ -506,6 +506,12 @@ describe("Query Agent and AI Canvas", () => {
     fireEvent.click(screen.getByRole("button", { name: "Run & view result" }));
     await waitFor(() => expect(p.mocks.executeReadonlyQuery).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole("button", { name: "2026-11-18: 4" })).toBeVisible();
+    // Should no longer say "Nothing has run", and re-running replaces the result cleanly without duplicate tabs
+    expect(screen.queryByText("Nothing has run")).toBeNull();
+    p.mocks.executeReadonlyQuery.mockResolvedValueOnce({ ...growthResult, queryId: "q-growth-2" });
+    fireEvent.click(screen.getByRole("button", { name: "Run & view result" }));
+    await waitFor(() => expect(p.mocks.executeReadonlyQuery).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("tab", { name: "Result 2" })).toBeNull();
     // Still on AI canvas tab
     expect(screen.getByRole("tab", { name: "AI canvas" })).toHaveAttribute("aria-selected", "true");
 
@@ -536,5 +542,54 @@ describe("Query Agent and AI Canvas", () => {
     expect(input).toHaveAttribute("placeholder", expect.stringContaining("flow.orders"));
     expect(f.mocks.prepareDiscovery).not.toHaveBeenCalled();
     expect(f.mocks.runDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("shows no-match guidance on Turn 1 for table-less chart asks, and inherits previous table when asked as a follow-up", async () => {
+    const p = setup("postgreSql");
+    render(<QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    // Turn 1 with no table mentioned -> must show clear guidance + Adjust context CTA (never an empty card!)
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "画一张可视化的图表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const canvas = screen.getByRole("region", { name: "AI canvas artifacts" });
+    expect(within(canvas).getByText(/couldn’t find a clear match/i)).toBeVisible();
+    expect(within(canvas).getByRole("button", { name: "Adjust context" })).toBeVisible();
+    expect(document.querySelector(".query-topic-pill")).toBeNull();
+
+    // Now ask a concrete SQL draft on orders, choose public.orders, confirm once, then follow up with "画一张可视化的图表"
+    fireEvent.change(input, { target: { value: "按状态统计订单数量" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: /public\.orders/ }));
+    await confirmPreparedSend();
+
+    fireEvent.change(input, { target: { value: "画一张可视化的图表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(2));
+    const secondInput = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
+    expect(secondInput.task.candidates).toEqual([p.snapshot.schemas[0].tables[1].key]);
+    expect(secondInput.task.question).toContain("按状态统计订单数量");
+    expect(secondInput.task.question).toContain("画一张可视化的图表");
+  });
+
+  it("never renders empty cards for unmatched relationship queries and lets Turn 2 pivot after a 0-match draft", () => {
+    const p = setup("postgreSql");
+    render(<QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    const input = screen.getByLabelText("Question");
+    // Turn 1: 0-match draft
+    fireEvent.change(input, { target: { value: "画一张可视化的图表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    // Turn 2: pivot to find_tables -> must NOT be hijacked into draft_sql
+    fireEvent.change(input, { target: { value: "当前和订单相关的有哪些表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(within(screen.getByRole("region", { name: "AI canvas artifacts" })).getByText(/Found 2 matching tables/)).toBeVisible();
+
+    // Turn 3: relationship query matching 0 tables -> must show non-empty fallback notice
+    fireEvent.change(input, { target: { value: "火星表和月亮表怎么关联" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const canvas = screen.getByRole("region", { name: "AI canvas artifacts" });
+    expect(within(canvas).getByText(/No matching tables/i)).toBeVisible();
+    expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
   });
 });

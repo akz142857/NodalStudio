@@ -39,6 +39,7 @@ interface QueryCanvasPaneProps {
   onRunSql?: (sql: string, turnId: string) => void;
   runningTurnId?: string;
   onStopRun?: () => void;
+  onAdjustContext?: () => void;
   onOpenSettings: () => void;
   onOpenOntology?: (definitionId: string) => void;
   onReviewOntology?: (definitionId: string) => void;
@@ -63,7 +64,7 @@ function CanvasBody({
   platform, snapshot, settings, semantics, domainId, latest, configured, canDraftSql, semanticBinding, turn,
   onLocateTable, onLocateColumn, onCreateRelationship, onInspectTable, onCheckRelationships,
   onDraftWithTables, onChooseClarificationTable, onUpdateGoalBrief, onConfirmSend, onCancelRemote,
-  onRetryPrepare, onUseSql, onRunSql, runningTurnId, onStopRun, onOpenSettings, onOpenOntology, onReviewOntology,
+  onRetryPrepare, onUseSql, onRunSql, runningTurnId, onStopRun, onAdjustContext, onOpenSettings, onOpenOntology, onReviewOntology,
 }: QueryCanvasPaneProps) {
   const { t: bt, formatDate } = useI18n();
   useSyncExternalStore(queryResultStore.subscribe, queryResultStore.getVersion);
@@ -217,15 +218,15 @@ function CanvasBody({
             </div>
           </header>
           {inspectedTable.comment ? <p className="query-canvas-comment">{inspectedTable.comment}</p> : null}
-          <div className="query-answer-table-scroll">
+          <div className="query-schema-scroll">
             <table className="query-schema-table">
               <thead>
                 <tr>
-                  <th>{bt("agent.columnName")}</th>
-                  <th>{bt("agent.columnType")}</th>
-                  <th>{bt("agent.nullable")}</th>
-                  <th>{bt("agent.columnComment")}</th>
-                  {onLocateColumn ? <th /> : null}
+                  <th className="query-schema-col-name">{bt("agent.columnName")}</th>
+                  <th className="query-schema-col-type">{bt("agent.columnType")}</th>
+                  <th className="query-schema-col-null">{bt("agent.nullable")}</th>
+                  <th className="query-schema-col-comment">{bt("agent.columnComment")}</th>
+                  {onLocateColumn ? <th className="query-schema-col-action" /> : null}
                 </tr>
               </thead>
               <tbody>
@@ -234,16 +235,20 @@ function CanvasBody({
                   const isFk = inspectedTable.foreignKeys.some((fk) => fk.columns.includes(column.name));
                   return (
                     <tr key={column.name}>
-                      <td>
-                        <code>{column.name}</code>
-                        {isPk ? <span className="query-schema-badge">{bt("agent.primaryKey")}</span> : null}
-                        {isFk ? <span className="query-schema-badge">{bt("agent.foreignKey")}</span> : null}
+                      <td className="query-schema-col-name">
+                        <span className="query-schema-col-name-wrap">
+                          <code>{column.name}</code>
+                          {isPk ? <span className="query-schema-badge" data-kind="pk">{bt("agent.primaryKey")}</span> : null}
+                          {isFk ? <span className="query-schema-badge" data-kind="fk">{bt("agent.foreignKey")}</span> : null}
+                        </span>
                       </td>
-                      <td><code>{column.formattedType}</code></td>
-                      <td>{column.nullable ? bt("agent.nullable") : bt("agent.notNull")}</td>
-                      <td>{column.comment ?? "—"}</td>
+                      <td className="query-schema-col-type"><code>{column.formattedType}</code></td>
+                      <td className="query-schema-col-null">{column.nullable ? bt("agent.nullable") : bt("agent.notNull")}</td>
+                      <td className="query-schema-col-comment">
+                        {column.comment ? column.comment : <span className="query-schema-comment-empty">—</span>}
+                      </td>
                       {onLocateColumn ? (
-                        <td>
+                        <td className="query-schema-col-action">
                           <button type="button" onClick={() => onLocateColumn(inspectedTable, column.name)}>
                             {bt("agent.locateColumn")}
                           </button>
@@ -255,6 +260,10 @@ function CanvasBody({
               </tbody>
             </table>
           </div>
+        </section>
+      ) : turn.taskKind === "inspect_schema" ? (
+        <section className="query-canvas-card" aria-label={bt("agent.taskInspectSchema")}>
+          <p className="query-canvas-notice">{bt("agent.noMatchingTables")}</p>
         </section>
       ) : null}
 
@@ -316,6 +325,8 @@ function CanvasBody({
                 </div>
               ) : null}
             </>
+          ) : relPayload.selfRelationships.length === 0 ? (
+            <p className="query-canvas-notice">{bt("agent.noMatchingTables")}</p>
           ) : null}
           {relPayload.selfRelationships.length > 0 ? (
             <div className="query-canvas-self-rel">
@@ -361,7 +372,14 @@ function CanvasBody({
         </section>
       ) : null}
 
-      {turn.taskKind === "draft_sql" ? (
+      {turn.taskKind === "draft_sql" && (
+        turn.boundTables.length > 0
+        || Boolean(turn.blockedReason)
+        || Boolean(turn.clarificationMessage)
+        || Boolean(turn.clarificationChoices?.length)
+        || turn.remote.phase !== "idle"
+        || Boolean(turn.sqlDraft)
+      ) ? (
         <section className="query-canvas-card" aria-label={bt("agent.taskDraftSql")}>
           {turn.boundTables.length > 0 ? (
             <div className="query-context-chips">
@@ -395,17 +413,24 @@ function CanvasBody({
             </div>
           ) : null}
 
-          {turn.clarificationChoices && turn.clarificationChoices.length > 0 && !turn.draftContext ? (
+          {!turn.draftContext && (turn.clarificationMessage || (turn.clarificationChoices && turn.clarificationChoices.length > 0)) ? (
             <section className="query-context-response" aria-label={bt("business.clarifyQueryContext")}>
               <h3>{bt("business.aLittleMoreContext")}</h3>
-              <div className="query-context-choices">
-                {turn.clarificationChoices.map((choice) => (
-                  <button type="button" key={objectId(choice.key)} onClick={() => onChooseClarificationTable(turn.turnId, choice.key)}>
-                    <strong>{objectLabel(choice.key)}</strong>
-                    <span>{choice.reason}</span>
-                  </button>
-                ))}
-              </div>
+              {turn.clarificationMessage ? <p className="query-canvas-hint">{turn.clarificationMessage}</p> : null}
+              {turn.clarificationChoices && turn.clarificationChoices.length > 0 ? (
+                <div className="query-context-choices">
+                  {turn.clarificationChoices.map((choice) => (
+                    <button type="button" key={objectId(choice.key)} onClick={() => onChooseClarificationTable(turn.turnId, choice.key)}>
+                      <strong>{objectLabel(choice.key)}</strong>
+                      <span>{choice.reason}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : onAdjustContext ? (
+                <div className="query-canvas-actions">
+                  <button type="button" className="query-canvas-primary" onClick={onAdjustContext}>{bt("business.adjustContext")}</button>
+                </div>
+              ) : null}
             </section>
           ) : null}
 
@@ -490,6 +515,7 @@ function CanvasBody({
               ) : null}
               <QueryDraftAnswer
                 draft={turn.sqlDraft}
+                hasResult={turn.resultRefs.length > 0}
                 disabled={draftDisabled}
                 onUseSql={(sql) => onUseSql(sql, turn.turnId)}
                 onRunSql={onRunSql ? (sql) => onRunSql(sql, turn.turnId) : undefined}

@@ -1,7 +1,7 @@
 import type { QueryCell, QueryExecutionResult } from "../../platform";
 import { resultCellText } from "./result-profile";
 
-export interface ChartPoint { label: string; value: number; exact: string; order: number; rowIndex: number }
+export interface ChartPoint { label: string; shortLabel?: string; value: number; exact: string; order: number; rowIndex: number }
 export type ResultPresentation =
   | { kind: "table"; reason: string }
   | { kind: "metric"; title: string; value: string }
@@ -22,15 +22,17 @@ function numeric(cell: QueryCell | undefined): { value: number; exact: string } 
   return { value, exact };
 }
 
-function period(label: string): { kind: "month" | "day"; order: number } | undefined {
-  const match = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(label);
+function period(label: string): { kind: "month" | "day"; order: number; tz: string; shortLabel?: string } | undefined {
+  const match = /^(\d{4})-(\d{2})(?:-(\d{2})(?:[ T]00:00:00(?:\.0+)?(Z|[+-]\d{2}(?::?\d{2})?)?)?)?$/.exec(label);
   if (!match) return;
   const year = Number(match[1]); const month = Number(match[2]); const day = match[3] ? Number(match[3]) : undefined;
+  const tz = match[4] ?? "";
   if (year < 1000 || month < 1 || month > 12) return;
-  if (day === undefined) return { kind: "month", order: year * 12 + month - 1 };
+  if (day === undefined) return { kind: "month", order: year * 12 + month - 1, tz };
   const time = Date.UTC(year, month - 1, day);
   if (new Date(time).getUTCDate() !== day || day < 1) return;
-  return { kind: "day", order: time / 86_400_000 };
+  const shortLabel = label.length > 10 ? `${match[1]}-${match[2]}-${match[3]}` : undefined;
+  return { kind: "day", order: time / 86_400_000, tz, shortLabel };
 }
 
 /** A local presentation decision, never an AI calculation or an implicit aggregation. */
@@ -56,8 +58,15 @@ export function presentResult(result: QueryExecutionResult): ResultPresentation 
   }
   if (new Set(points.map((point) => point.label)).size !== points.length) return table("Repeated labels need an explicit grouping in SQL. Values have not been combined.");
   const periods = points.map((point) => period(point.label));
-  const temporal = periods.every((item) => item && item.kind === periods[0]?.kind);
+  const temporal = periods.every((item) => item && item.kind === periods[0]?.kind && item.tz === periods[0]?.tz)
+    && new Set(periods.map((item) => item?.order)).size === points.length;
   if (!temporal && points.length > 24) return table("More than 24 categories would crowd this chart. Narrow the query or use the table.");
-  if (temporal) { points.forEach((point, index) => { point.order = periods[index]!.order; }); points.sort((a, b) => a.order - b.order); }
+  if (temporal) {
+    points.forEach((point, index) => {
+      point.order = periods[index]!.order;
+      if (periods[index]!.shortLabel) point.shortLabel = periods[index]!.shortLabel;
+    });
+    points.sort((a, b) => a.order - b.order);
+  }
   return { kind: "chart", title: columnTitle(measure.column.name), dimension: columnTitle(result.columns[dimension].name), temporal, period: temporal ? periods[0]!.kind : "category", points };
 }

@@ -23,8 +23,9 @@ function ResultChart({ presentation, mode, onLocateRow }: { presentation: Extrac
   const min = Math.min(0, ...points.map((p) => p.value)); const max = Math.max(0, ...points.map((p) => p.value)) || (min === 0 ? 1 : 0);
   const range = max - min || 1;
   const y = (value: number) => top + (max - value) / range * height;
-  const position = (point: ChartPoint, index: number) => temporal ? (point.order - points[0].order) / (points.at(-1)!.order - points[0].order) : index / (points.length - 1);
-  const step = temporal ? width / (points.at(-1)!.order - points[0].order + 1) : width / points.length;
+  const orderSpan = (points.at(-1)!.order - points[0].order) || 1;
+  const position = (point: ChartPoint, index: number) => temporal ? (point.order - points[0].order) / orderSpan : index / (points.length - 1 || 1);
+  const step = temporal ? width / (orderSpan + 1) : width / points.length;
   const pad = Math.max(6, Math.min(28, step / 2));
   const x = (point: ChartPoint, index: number) => left + pad + position(point, index) * (width - pad * 2);
   const shown = selected ?? points.length - 1;
@@ -48,7 +49,10 @@ function ResultChart({ presentation, mode, onLocateRow }: { presentation: Extrac
         <rect fill="transparent" x={x(point, i) - Math.min(22, step / 2)} y={top} width={Math.min(44, step)} height={height} />
       </g>)}
       {mode === "bar" ? <circle className="query-chart-active-marker" cx={x(active, shown)} cy={Math.min(y(active.value), y(0)) - 7} r={2.5} aria-hidden="true" pointerEvents="none" /> : null}
-      {labelIndices.map((i) => <text key={i} className="query-chart-label" x={x(points[i], i)} y={H - 12} textAnchor="middle">{points[i].label.length > 16 ? `${points[i].label.slice(0, 14)}…` : points[i].label}</text>)}
+      {labelIndices.map((i) => {
+        const axisLabel = points[i].shortLabel ?? points[i].label;
+        return <text key={i} className="query-chart-label" x={x(points[i], i)} y={H - 12} textAnchor="middle">{axisLabel.length > 16 ? `${axisLabel.slice(0, 14)}…` : axisLabel}</text>;
+      })}
     </svg>
   </div>;
 }

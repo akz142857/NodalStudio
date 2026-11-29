@@ -300,7 +300,8 @@ export function QueryDraftPanel({
     const answeringClarification = !options?.explicitAction
       && !options?.explicitTables?.length
       && lastTurn?.taskKind === "draft_sql"
-      && lastTurn.status === "needs_clarification";
+      && lastTurn.status === "needs_clarification"
+      && Boolean(lastTurn.draftContext && lastTurn.sqlDraft?.clarification.length);
 
     const t0 = performance.now();
     const pinnedTables = options?.explicitTables ?? currentSession.pinnedContext?.tables ?? [];
@@ -540,6 +541,7 @@ export function QueryDraftPanel({
     let draftContext: DraftContext | undefined;
     let blockedReason: string | undefined;
     let blockedCode: AgentTurn["blockedCode"];
+    let clarificationMessage: string | undefined;
     let clarificationChoices: { key: ObjectKey; reason: string }[] | undefined;
 
     if (options?.explicitTables?.length) {
@@ -577,6 +579,7 @@ export function QueryDraftPanel({
       if (resolved.kind === "ready") {
         draftContext = resolved.context;
       } else if (resolved.kind === "clarify") {
+        clarificationMessage = resolved.message;
         clarificationChoices = resolved.choices.map((c) => ({ key: c.key, reason: c.reason }));
       } else {
         blockedReason = resolved.message;
@@ -584,7 +587,7 @@ export function QueryDraftPanel({
       }
     }
 
-    if (!blockedReason && !clarificationChoices && !configured) {
+    if (!blockedReason && !clarificationMessage && !clarificationChoices && !configured) {
       blockedReason = bt("business.useTheModelConfiguredForThisDatabaseToTurn");
       blockedCode = "aiNotConfigured";
     }
@@ -599,9 +602,10 @@ export function QueryDraftPanel({
       taskKind: "draft_sql",
       userText: trimmed,
       boundTables,
-      status: blockedReason ? "failed" : clarificationChoices ? "needs_clarification" : "awaiting_action",
+      status: blockedReason ? "failed" : (clarificationMessage || clarificationChoices) ? "needs_clarification" : "awaiting_action",
       draftContext,
       draftGoalBrief: baseGoal.brief,
+      clarificationMessage,
       clarificationChoices,
       blockedReason,
       blockedCode,
@@ -795,22 +799,35 @@ export function QueryDraftPanel({
                               : bt("agent.noMatchingTables")}
                           </p>
                         ) : null}
-                        {turn.inspectedTable ? <p>{objectLabel(turn.inspectedTable)}</p> : null}
-                        {turn.relationshipPayload?.sourceTable && turn.relationshipPayload?.targetTable ? (
-                          <p>
-                            {turn.relationshipPayload.paths.length > 0
-                              ? bt("agent.confirmedPathsTitle", { hops: turn.relationshipPayload.maxDepth })
-                              : bt("agent.noConfirmedPath", {
-                                source: objectLabel(turn.relationshipPayload.sourceTable),
-                                target: objectLabel(turn.relationshipPayload.targetTable),
-                                hops: turn.relationshipPayload.maxDepth,
-                              })}
-                          </p>
+                        {turn.inspectedTable ? <p>{objectLabel(turn.inspectedTable)}</p> : turn.taskKind === "inspect_schema" ? <p>{bt("agent.noMatchingTables")}</p> : null}
+                        {turn.relationshipPayload ? (
+                          turn.relationshipPayload.sourceTable && turn.relationshipPayload.targetTable ? (
+                            <p>
+                              {turn.relationshipPayload.paths.length > 0
+                                ? bt("agent.confirmedPathsTitle", { hops: turn.relationshipPayload.maxDepth })
+                                : bt("agent.noConfirmedPath", {
+                                  source: objectLabel(turn.relationshipPayload.sourceTable),
+                                  target: objectLabel(turn.relationshipPayload.targetTable),
+                                  hops: turn.relationshipPayload.maxDepth,
+                                })}
+                            </p>
+                          ) : turn.relationshipPayload.selfRelationships.length > 0 ? (
+                            <p>{bt("agent.selfRelationshipsTitle")}</p>
+                          ) : turn.taskKind === "find_relationships" ? (
+                            <p>{bt("agent.noMatchingTables")}</p>
+                          ) : null
                         ) : null}
                         {turn.ontologyMatches?.length ? <p>{bt("agent.ontologyMatchedSummary")}</p> : null}
                         {turn.sqlDraft ? <p>{turn.sqlDraft.explanation}</p> : null}
+                        {!turn.sqlDraft && turn.resultRefs.length > 0 ? <p>{bt("business.executedQueryResult")}</p> : null}
                         {turn.blockedReason ? <p role="alert">{turn.blockedReason}</p> : null}
+                        {!turn.draftContext && turn.clarificationMessage ? <p>{turn.clarificationMessage}</p> : null}
+                        {turn.remote.phase === "preparing" ? <p role="status">{bt("businessSupport.preparingPermittedContext")}</p> : null}
+                        {turn.remote.phase === "sending" ? <p role="status">{bt("businessSupport.waitingForTheModel")}</p> : null}
                         {turn.remote.phase === "preview_ready" ? <p>{bt("agent.previewPendingNotice")}</p> : null}
+                        {!turn.sqlDraft && turn.remote.phase === "expired" ? <p>{bt("agent.previewExpiredReopen")}</p> : null}
+                        {!turn.sqlDraft && turn.remote.phase === "cancelled" ? <p>{bt("businessSupport.cancelledARequestAlreadySentCannotBeRecalled")}</p> : null}
+                        {turn.remote.phase === "failed" && !turn.sqlDraft && turn.remote.errorMessage ? <p role="alert">{turn.remote.errorMessage}</p> : null}
                         <button
                           type="button"
                           className="query-turn-open-canvas"
@@ -1029,6 +1046,7 @@ export function QueryDraftPanel({
                 ...t,
                 draftContext: nextContext,
                 boundTables: [key],
+                clarificationMessage: undefined,
                 clarificationChoices: undefined,
                 blockedReason: undefined,
                 status: "awaiting_action",
@@ -1079,6 +1097,7 @@ export function QueryDraftPanel({
             onRunSql={onRunSql}
             runningTurnId={runningTurnId}
             onStopRun={onStopRun}
+            onAdjustContext={() => { setNarrowView("conversation"); setContextOpen(true); }}
             onOpenSettings={onOpenSettings}
             onOpenOntology={onOpenOntology}
             onReviewOntology={onReviewOntology}

@@ -78,6 +78,7 @@ export interface AgentTurn {
   /** SQL drafting context & preview/send state (managed in store so unmount does not lose preview). */
   draftContext?: DraftContext;
   draftGoalBrief?: string;
+  clarificationMessage?: string;
   clarificationChoices?: { key: ObjectKey; reason: string }[];
   blockedReason?: string;
   blockedCode?: "outOfScope" | "domainRequired" | "parallelRelationships" | "noKnownPath" | "invalidTables" | "sqliteUnsupported" | "historicalSnapshot" | "aiNotConfigured";
@@ -347,11 +348,9 @@ export class QueryAgentStore {
     if (!session || !refs.length) return;
     const turns = session.turns.map((turn) => {
       if (turn.turnId !== turnId) return turn;
-      const existingIds = new Set(turn.resultRefs.map((r) => r.resultId));
-      const added = refs.filter((r) => !existingIds.has(r.resultId));
       return {
         ...turn,
-        resultRefs: [...turn.resultRefs, ...added],
+        resultRefs: [...refs],
       };
     });
     this.sessions.set(sourceId, { ...session, turns, activeTurnId: turnId });

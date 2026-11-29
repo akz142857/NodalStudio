@@ -41,6 +41,16 @@ describe("local result presentation", () => {
   it("does not interpret invalid dates as time series or change timezone", () => {
     expect(presentResult(result([[text("2024-02-29"), number(1)], [text("2024-03-01"), number(2)]]))).toMatchObject({ kind: "chart", temporal: true, period: "day" });
     expect(presentResult(result([[text("2023-02-29"), number(1)], [text("2023-03-01"), number(2)]]))).toMatchObject({ kind: "chart", temporal: false });
+    expect(presentResult(result([[text("2026-11-18 00:00:00+00"), number(4)], [text("2026-11-12 00:00:00+00"), number(1)]]))).toMatchObject({
+      kind: "chart",
+      temporal: true,
+      period: "day",
+      points: [
+        { label: "2026-11-12 00:00:00+00", shortLabel: "2026-11-12", value: 1 },
+        { label: "2026-11-18 00:00:00+00", shortLabel: "2026-11-18", value: 4 },
+      ],
+    });
+    expect(presentResult(result([[text("2026-11-12 00:00:00+00"), number(1)], [text("2026-11-18 00:00:00+08"), number(4)]]))).toMatchObject({ kind: "chart", temporal: false });
   });
   it("falls back for empty, truncated cells and large result sets", () => {
     expect(presentResult(result([]))).toMatchObject({ kind: "table", reason: "No rows matched this query." });

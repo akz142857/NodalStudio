@@ -123,7 +123,16 @@ describe("local agent intent router and topic carryover", () => {
     expect(actionPrompt.nextTopic).not.toBe("起草");
 
     expect(isSqlDraftRefinement("只看最近30天")).toBe(true);
+    expect(isSqlDraftRefinement("画一张可视化的图表")).toBe(true);
     expect(isSqlDraftRefinement("做一个用户增长的图表")).toBe(false);
     expect(isSqlDraftRefinement("按月统计订单金额")).toBe(false);
+
+    const genericChart = routeAgentQuestion({ ...base, question: "画一张可视化的图表", activeTopic: "用户" });
+    expect(genericChart.taskKind).toBe("draft_sql");
+    expect(genericChart.nextTopic).toBe("用户");
+
+    expect(routeAgentQuestion({ ...base, question: "哪些客户最近没有订单？" }).taskKind).toBe("draft_sql");
+    expect(routeAgentQuestion({ ...base, question: "Which customers have no recent orders?" }).taskKind).toBe("draft_sql");
+    expect(routeAgentQuestion({ ...base, question: "当前和订单相关的有哪些表", answeringSqlClarification: true }).taskKind).toBe("find_tables");
   });
 });
