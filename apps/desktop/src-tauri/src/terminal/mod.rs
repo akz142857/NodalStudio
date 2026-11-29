@@ -572,6 +572,10 @@ mod tests {
             captured.contains("NODAL_PTY_OK"),
             "expected echoed token in PTY output, got: {captured:?}"
         );
+        assert!(
+            *exited.lock().expect("exit lock"),
+            "expected a PTY exit event"
+        );
         assert!(outcome.session.is_reaped());
         report("releasing the PTY");
         outcome.session.kill();

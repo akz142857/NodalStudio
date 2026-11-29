@@ -106,8 +106,8 @@ pub(crate) fn clamp_size(cols: u16, rows: u16) -> PtySize {
 }
 
 pub(crate) struct PtySession {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     initial_cwd: PathBuf,
@@ -174,7 +174,7 @@ impl PtySession {
             .slave
             .spawn_command(command)
             .map_err(|error| format!("Failed to spawn process `{shell_name}`: {error}"))?;
-        // Release the slave fd in the parent process so EOF is delivered when the process exits.
+        // Release the parent's slave handle so it cannot keep the console open.
         drop(pair.slave);
 
         let pid = child.process_id();
@@ -203,8 +203,8 @@ impl PtySession {
         let initial_cwd_str = cwd.to_string_lossy().into_owned();
 
         let session = Arc::new(Self {
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Some(writer)),
             killer: Mutex::new(killer),
             pid,
             initial_cwd: cwd,
@@ -214,6 +214,8 @@ impl PtySession {
             _askpass: askpass,
         });
 
+        #[cfg(windows)]
+        let (exit_sender, exit_receiver) = std::sync::mpsc::channel();
         let mut reader_killer = child.clone_killer();
         let thread_name = format!("nodal-pty-{}", &session_id.to_string()[..8]);
         let spawn_thread = std::thread::Builder::new()
@@ -224,22 +226,30 @@ impl PtySession {
                 let mut consumer_dropped = false;
 
                 loop {
-                    if !flow_for_reader.wait_for_capacity() {
+                    let forwarding = !consumer_dropped && flow_for_reader.wait_for_capacity();
+                    if !forwarding && !cfg!(windows) {
                         break;
                     }
+                    // ConPTY still needs a reader while the console is closing.
+                    // Drain its output even after the consumer cancels.
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
+                        Ok(_) if !forwarding => {}
                         Ok(count) => {
                             seq = seq.saturating_add(1);
                             let chunk = buffer[..count].to_vec();
                             flow_for_reader.record_sent(count);
                             if !emit(TerminalStreamEvent::Data { bytes: chunk, seq }) {
                                 consumer_dropped = true;
-                                break;
+                                if !flow_for_reader.closed.load(Ordering::Acquire) {
+                                    hangup_process_group(pid);
+                                    std::thread::sleep(SHUTDOWN_GRACE);
+                                    force_kill_process_group(pid, &mut reader_killer);
+                                }
                             }
                         }
                         Err(error) => {
-                            if !flow_for_reader.closed.load(Ordering::Acquire) {
+                            if forwarding && !flow_for_reader.closed.load(Ordering::Acquire) {
                                 let _ = emit(TerminalStreamEvent::Error {
                                     message: error.to_string(),
                                 });
@@ -249,20 +259,16 @@ impl PtySession {
                     }
                 }
 
-                // If the IPC consumer vanished before the child exited, terminate the process
-                // group so `child.wait()` does not block forever and leak an orphaned shell.
-                if consumer_dropped && !flow_for_reader.closed.load(Ordering::Acquire) {
-                    hangup_process_group(pid);
-                    std::thread::sleep(SHUTDOWN_GRACE);
-                    force_kill_process_group(pid, &mut reader_killer);
-                }
-
-                let (exit_code, signal) = match child.wait() {
-                    Ok(status) => (
+                #[cfg(not(windows))]
+                let status = child.wait().ok();
+                #[cfg(windows)]
+                let status = exit_receiver.recv().ok().flatten();
+                let (exit_code, signal) = match status {
+                    Some(status) => (
                         Some(status.exit_code()),
                         status.signal().map(ToOwned::to_owned),
                     ),
-                    Err(_) => (None, None),
+                    None => (None, None),
                 };
                 reaped_for_reader.store(true, Ordering::Release);
 
@@ -276,6 +282,24 @@ impl PtySession {
             session.kill();
             return Err(format!("Failed to start PTY reader thread: {error}"));
         }
+        #[cfg(windows)]
+        {
+            // The Windows output pipe can stay open after the child exits until
+            // the master is closed. Close it while the reader is still draining.
+            let session_for_waiter = Arc::clone(&session);
+            if let Err(error) = std::thread::Builder::new()
+                .name(format!("nodal-pty-wait-{}", &session_id.to_string()[..8]))
+                .spawn(move || {
+                    let status = child.wait().ok();
+                    session_for_waiter.close_console();
+                    let _ = exit_sender.send(status);
+                })
+            {
+                session.kill();
+                session.close_console();
+                return Err(format!("Failed to start PTY wait thread: {error}"));
+            }
+        }
 
         Ok(SpawnOutcome {
             session,
@@ -283,6 +307,14 @@ impl PtySession {
             initial_cwd: initial_cwd_str,
             pid,
         })
+    }
+
+    #[cfg(windows)]
+    fn close_console(&self) {
+        let writer = self.writer.lock().ok().and_then(|mut writer| writer.take());
+        drop(writer);
+        let master = self.master.lock().ok().and_then(|mut master| master.take());
+        drop(master);
     }
 
     pub(crate) fn is_reaped(&self) -> bool {
@@ -300,6 +332,9 @@ impl PtySession {
             .writer
             .lock()
             .map_err(|_| "Terminal writer lock was poisoned.".to_owned())?;
+        let writer = writer
+            .as_mut()
+            .ok_or_else(|| "Terminal session is closed.".to_owned())?;
         writer
             .write_all(data)
             .map_err(|error| format!("Failed to write to terminal: {error}"))?;
@@ -316,6 +351,9 @@ impl PtySession {
             .master
             .lock()
             .map_err(|_| "Terminal PTY lock was poisoned.".to_owned())?;
+        let Some(master) = master.as_ref() else {
+            return Ok(());
+        };
         master
             .resize(clamp_size(cols, rows))
             .map_err(|error| format!("Failed to resize terminal: {error}"))
