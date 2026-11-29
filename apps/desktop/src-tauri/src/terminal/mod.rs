@@ -459,6 +459,10 @@ mod tests {
 
     #[test]
     fn pty_session_spawns_echoes_resizes_and_exits() {
+        #[cfg(windows)]
+        let (shell, commands): (&str, &[u8]) = ("cmd", b"echo NODAL_PTY_^OK\rexit\r");
+        #[cfg(unix)]
+        let (shell, commands): (&str, &[u8]) = ("/bin/sh", b"printf 'NODAL_PTY_%s\\n' OK\nexit\n");
         let temp = tempfile::tempdir().expect("tempdir");
         let output = Arc::new(Mutex::new(Vec::<u8>::new()));
         let exited = Arc::new(Mutex::new(false));
@@ -468,10 +472,10 @@ mod tests {
         let outcome = PtySession::spawn(
             Uuid::new_v4(),
             temp.path().to_path_buf(),
-            Some("/bin/sh"),
+            Some(shell),
             80,
             24,
-            "1.7.3",
+            env!("CARGO_PKG_VERSION"),
             None,
             move |event| {
                 match event {
@@ -491,13 +495,10 @@ mod tests {
             },
             |_| {},
         )
-        .expect("spawn /bin/sh PTY");
+        .expect("spawn native shell PTY");
 
         outcome.session.resize(100, 30).expect("resize PTY");
-        outcome
-            .session
-            .write(b"echo NODAL_PTY_OK\nexit\n")
-            .expect("write to PTY");
+        outcome.session.write(commands).expect("write to PTY");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
