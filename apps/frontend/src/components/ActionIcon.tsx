@@ -80,6 +80,14 @@ const paths = {
   splitRight: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" /></>,
   splitDown: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 12h18" /></>,
   closeOthers: <><rect x="6" y="4" width="14" height="12" rx="2" /><path d="M4 8v10a2 2 0 0 0 2 2h10M10.5 7.5l5 5m0-5-5 5" /></>,
+  server: <><rect x="3.5" y="4" width="17" height="6.5" rx="1.75" /><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.75" /><circle cx="7.25" cy="7.25" r="0.85" fill="currentColor" stroke="none" /><circle cx="7.25" cy="16.75" r="0.85" fill="currentColor" stroke="none" /><path d="M11 7.25h5.5M11 16.75h5.5" /></>,
+  tunnel: <><path d="M4 9h14m-3.5-3.5L18 9l-3.5 3.5" /><path d="M20 15H6m3.5-3.5L6 15l3.5 3.5" /></>,
+  flask: <><path d="M9.5 3.5h5M10.5 3.5v5.2L5.3 17.8A1.8 1.8 0 0 0 6.9 20.5h10.2a1.8 1.8 0 0 0 1.6-2.7l-5.2-9.1V3.5" /><path d="M7.8 15h8.4" /></>,
+  rocket: <><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09Z" /><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2Z" /><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5" /></>,
+  flame: <path d="M12 3c.5 3-1.5 4.8-1.5 7 0 1.2.8 2 1.8 2 1.3 0 2.2-1.1 2.2-2.6 0-.7-.1-1.4-.4-2.1C16.8 9 18.5 11.4 18.5 14a6.5 6.5 0 1 1-13 0c0-3.2 2-5.6 4-7.5 1.1-1 2.1-2 2.5-3.5Z" />,
+  globe: <><circle cx="12" cy="12" r="9" /><path d="M3.5 9h17M3.5 15h17M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" /></>,
+  code: <path d="m8 8-4 4 4 4m8-8 4 4-4 4m-5.5 2 3-12" />,
+  bolt: <path d="M13 2.5 5 13.5h6l-1 8 9-11h-6l1-8Z" />,
 } satisfies Record<string, ReactNode>;
 
 export type ActionIconName = keyof typeof paths;

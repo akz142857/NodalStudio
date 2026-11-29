@@ -4,6 +4,7 @@ import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n } from "../../i18n";
 import { defaultAppSettings } from "../../platform/settings-defaults";
+import type { OpsPlatform } from "../../platform/ops";
 import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
@@ -11,6 +12,7 @@ import { TerminalPane, type TerminalHostActions } from "./TerminalPane";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
+import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import { collectPaneIds } from "./terminal-tree";
 import type {
@@ -18,11 +20,16 @@ import type {
   SplitSide,
   TerminalOpenRequest,
   TerminalPaneController,
+  TerminalTabColor,
   TerminalTabModel,
 } from "./terminal-types";
 
 export interface TerminalWorkspaceProps {
   api: TerminalPlatform;
+  opsApi?: OpsPlatform;
+  sidebarId?: string;
+  sidebarOpen?: boolean;
+  setSidebarOpen?: (open: boolean | ((prev: boolean) => boolean)) => void;
   visible: boolean;
   settings?: TerminalSettings;
   activeProjectName?: string;
@@ -34,6 +41,10 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = defaultAppSettings().termina
 
 export function TerminalWorkspace({
   api,
+  opsApi,
+  sidebarId = "terminal-ops-sidebar",
+  sidebarOpen = true,
+  setSidebarOpen,
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
   activeProjectName,
@@ -41,6 +52,9 @@ export function TerminalWorkspace({
   onConsumeOpenRequest,
 }: TerminalWorkspaceProps) {
   const { t } = useI18n();
+  const [internalSidebarOpen, setInternalSidebarOpen] = useState(sidebarOpen);
+  const resolvedSidebarOpen = setSidebarOpen ? sidebarOpen : internalSidebarOpen;
+  const resolvedSetSidebarOpen = setSidebarOpen ?? setInternalSidebarOpen;
   const [store] = useState(createTerminalStore);
   const tabs = useTerminalStore(store, (state) => state.tabs);
   const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
@@ -167,6 +181,39 @@ export function TerminalWorkspace({
   const handleCreateTab = useCallback(
     (shell?: string) => {
       store.getState().createTab({ shell });
+    },
+    [store],
+  );
+
+  const handleOpenSshTerminal = useCallback(
+    ({
+      hostId,
+      hostName,
+      color,
+      inSplit,
+    }: {
+      hostId: string;
+      hostName: string;
+      color: TerminalTabColor;
+      inSplit?: boolean;
+    }) => {
+      const state = store.getState();
+      if (inSplit && state.activeTabId) {
+        const activeTab = state.tabs.find((item) => item.id === state.activeTabId);
+        if (activeTab) {
+          state.splitPane(activeTab.id, activeTab.activePaneId, "right", {
+            sshHostId: hostId,
+            sshHostName: hostName,
+          });
+          return;
+        }
+      }
+      state.createTab({
+        sshHostId: hostId,
+        sshHostName: hostName,
+        customTitle: hostName,
+        color,
+      });
     },
     [store],
   );
@@ -337,12 +384,38 @@ export function TerminalWorkspace({
     menuTab && tabs.some((item) => item.id !== menuTab.id && !item.pinned),
   );
 
+  const sshHostSessions = useMemo(() => {
+    const counts: Record<string, { running: number; spawning: number }> = {};
+    for (const pane of Object.values(panes)) {
+      if (!pane.sshHostId) continue;
+      const entry = counts[pane.sshHostId] ?? { running: 0, spawning: 0 };
+      if (pane.status === "running") entry.running += 1;
+      else if (pane.status === "starting") entry.spawning += 1;
+      counts[pane.sshHostId] = entry;
+    }
+    return counts;
+  }, [panes]);
+
   return (
     <section
       className="terminal-workspace ds-surface"
+      data-has-ops={Boolean(opsApi) || undefined}
       aria-label={t("terminal.title")}
       hidden={!visible}
     >
+      {opsApi && (
+        <OpsSidebarRegion
+          api={opsApi}
+          sidebarId={sidebarId}
+          sidebarOpen={resolvedSidebarOpen}
+          setSidebarOpen={resolvedSetSidebarOpen}
+          sshHostSessions={sshHostSessions}
+          onOpenSshTerminal={handleOpenSshTerminal}
+          onNotify={showToast}
+        />
+      )}
+
+      <div className="terminal-main-column">
       <TerminalTabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -452,6 +525,7 @@ export function TerminalWorkspace({
             {toast}
           </div>
         )}
+      </div>
       </div>
 
       {tabMenu && menuTab && (

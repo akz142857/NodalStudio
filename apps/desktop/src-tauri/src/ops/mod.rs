@@ -1,0 +1,522 @@
+//! Ops SSH host & multi-tunnel management module (non-MAS desktop builds).
+pub(crate) mod catalog;
+pub(crate) mod credentials;
+pub(crate) mod ssh_config;
+pub(crate) mod tunnel;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use uuid::Uuid;
+
+use catalog::{OpsCatalog, OpsTag, SshHostProfile};
+use ssh_config::{SshConfigCandidate, scan_default_ssh_config};
+use tunnel::{
+    HostTunnelRuntime, OpsTunnelManager, SshTestResult, build_copyable_ssh_command,
+    test_ssh_connection,
+};
+
+const CATALOG_FILE_NAME: &str = "ops-ssh-catalog.json";
+
+#[derive(Default)]
+pub(crate) struct OpsState {
+    catalog_lock: Mutex<()>,
+    pub(crate) tunnels: OpsTunnelManager,
+}
+
+fn catalog_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join(CATALOG_FILE_NAME))
+        .map_err(|error| format!("Could not resolve Ops catalog path: {error}"))
+}
+
+fn load_catalog_hydrated(app: &AppHandle) -> Result<OpsCatalog, String> {
+    let path = catalog_path(app)?;
+    let mut catalog = OpsCatalog::load(&path)?;
+    for host in &mut catalog.hosts {
+        host.has_saved_secret = credentials::has_secret(host.id);
+    }
+    Ok(catalog)
+}
+
+pub(crate) fn load_host_and_all(
+    app: &AppHandle,
+    state: &OpsState,
+    host_id: Uuid,
+) -> Result<(SshHostProfile, Vec<SshHostProfile>), String> {
+    let _guard = state
+        .catalog_lock
+        .lock()
+        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+    let catalog = load_catalog_hydrated(app)?;
+    let target = catalog
+        .hosts
+        .iter()
+        .find(|item| item.id == host_id)
+        .cloned()
+        .ok_or_else(|| format!("SSH host not found: {host_id}"))?;
+    Ok((target, catalog.hosts))
+}
+
+pub(crate) fn close_on_exit(app: &AppHandle) {
+    if let Some(state) = app.try_state::<OpsState>() {
+        state.tunnels.disconnect_all(None);
+    }
+}
+
+pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
+    let Ok(catalog) = load_catalog_hydrated(app) else {
+        return;
+    };
+    let Some(state) = app.try_state::<OpsState>() else {
+        return;
+    };
+    let all_hosts = catalog.hosts.clone();
+    for host in &catalog.hosts {
+        if host.auto_connect_tunnels && host.tunnels.iter().any(|rule| rule.enabled) {
+            let _ = state.tunnels.connect(app.clone(), host, &all_hosts);
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpsCatalogSnapshot {
+    pub tags: Vec<OpsTag>,
+    pub hosts: Vec<SshHostProfile>,
+    pub runtimes: Vec<HostTunnelRuntime>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SaveSshHostInput {
+    pub profile: SshHostProfile,
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub clear_secret: bool,
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_get_catalog(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+) -> Result<OpsCatalogSnapshot, String> {
+    let _guard = state
+        .catalog_lock
+        .lock()
+        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+    let catalog = load_catalog_hydrated(&app)?;
+    Ok(OpsCatalogSnapshot {
+        tags: catalog.tags,
+        hosts: catalog.hosts,
+        runtimes: state.tunnels.list_statuses(),
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_save_host(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    input: SaveSshHostInput,
+) -> Result<SshHostProfile, String> {
+    let (saved, all_hosts, should_reconnect) = {
+        let _guard = state
+            .catalog_lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(&app)?;
+        let mut catalog = OpsCatalog::load(&path)?;
+        let mut profile = input.profile;
+
+        if input.clear_secret {
+            credentials::delete_secret(profile.id);
+        } else if let Some(secret) = input.secret.as_deref().filter(|value| !value.is_empty()) {
+            credentials::save_secret(profile.id, secret)?;
+        }
+
+        // Never persist credential presence in JSON; compute dynamically on read.
+        profile.has_saved_secret = false;
+        let mut saved = catalog.upsert_host(profile)?;
+        catalog.save(&path)?;
+        saved.has_saved_secret = credentials::has_secret(saved.id);
+        let was_active = state.tunnels.is_active(saved.id);
+        (saved, catalog.hosts, was_active)
+    };
+
+    if should_reconnect {
+        if saved.tunnels.iter().any(|rule| rule.enabled) {
+            let _ = state.tunnels.connect(app, &saved, &all_hosts);
+        } else {
+            state.tunnels.disconnect(&app, saved.id);
+        }
+    }
+
+    Ok(saved)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_delete_host(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    host_id: Uuid,
+) -> Result<bool, String> {
+    state.tunnels.disconnect(&app, host_id);
+    credentials::delete_secret(host_id);
+    let _guard = state
+        .catalog_lock
+        .lock()
+        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+    let path = catalog_path(&app)?;
+    let mut catalog = OpsCatalog::load(&path)?;
+    let removed = catalog.delete_host(host_id);
+    if removed {
+        catalog.save(&path)?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_duplicate_host(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    host_id: Uuid,
+) -> Result<SshHostProfile, String> {
+    let _guard = state
+        .catalog_lock
+        .lock()
+        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+    let path = catalog_path(&app)?;
+    let mut catalog = OpsCatalog::load(&path)?;
+    let source = catalog
+        .hosts
+        .iter()
+        .find(|item| item.id == host_id)
+        .cloned()
+        .ok_or_else(|| format!("SSH host not found: {host_id}"))?;
+
+    let mut copy = source;
+    copy.id = Uuid::new_v4();
+    copy.name = format!("{} (Copy)", copy.name);
+    copy.pinned = false;
+    copy.auto_connect_tunnels = false;
+    copy.has_saved_secret = false;
+    for rule in &mut copy.tunnels {
+        rule.id = Uuid::new_v4();
+    }
+
+    let saved = catalog.upsert_host(copy)?;
+    catalog.save(&path)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_save_tag(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    tag: OpsTag,
+) -> Result<OpsTag, String> {
+    let _guard = state
+        .catalog_lock
+        .lock()
+        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+    let path = catalog_path(&app)?;
+    let mut catalog = OpsCatalog::load(&path)?;
+    let saved = catalog.upsert_tag(tag)?;
+    catalog.save(&path)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_delete_tag(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    tag_id: Uuid,
+) -> Result<bool, String> {
+    let _guard = state
+        .catalog_lock
+        .lock()
+        .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+    let path = catalog_path(&app)?;
+    let mut catalog = OpsCatalog::load(&path)?;
+    let removed = catalog.delete_tag(tag_id);
+    if removed {
+        catalog.save(&path)?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub(crate) fn ops_scan_ssh_config() -> Vec<SshConfigCandidate> {
+    scan_default_ssh_config()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) async fn ops_pick_private_key(app: AppHandle) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_title("Choose SSH Private Key");
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME") {
+        let ssh_dir = PathBuf::from(home).join(".ssh");
+        if ssh_dir.is_dir() {
+            dialog = dialog.set_directory(ssh_dir);
+        }
+    }
+    dialog.pick_file(move |picked| {
+        let path = picked
+            .and_then(|file| file.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = tx.send(path);
+    });
+    rx.await.ok().flatten()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_connect_tunnel(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    host_id: Uuid,
+) -> Result<HostTunnelRuntime, String> {
+    let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
+    state.tunnels.connect(app, &host, &all_hosts)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_disconnect_tunnel(app: AppHandle, state: State<'_, OpsState>, host_id: Uuid) {
+    state.tunnels.disconnect(&app, host_id);
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_disconnect_all_tunnels(app: AppHandle, state: State<'_, OpsState>) {
+    state.tunnels.disconnect_all(Some(&app));
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_get_tunnel_statuses(state: State<'_, OpsState>) -> Vec<HostTunnelRuntime> {
+    state.tunnels.list_statuses()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn ops_build_ssh_command(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    host_id: Uuid,
+    include_tunnels: bool,
+) -> Result<String, String> {
+    let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
+    Ok(build_copyable_ssh_command(
+        &host,
+        &all_hosts,
+        include_tunnels,
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn ops_test_host(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    input: SaveSshHostInput,
+) -> Result<SshTestResult, String> {
+    let all_hosts = {
+        let _guard = state
+            .catalog_lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(&app)?;
+        OpsCatalog::load(&path)?.hosts
+    };
+
+    let secret = if let Some(typed) = input.secret.filter(|value| !value.is_empty()) {
+        Some(typed)
+    } else if input.clear_secret {
+        None
+    } else {
+        credentials::load_secret(input.profile.id)?
+    };
+
+    Ok(test_ssh_connection(&input.profile, &all_hosts, secret).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::catalog::{
+        OpsCatalog, OpsSshAuth, OpsTagColor, OpsTagIcon, PortForwardKind, PortForwardRule,
+        SshHostProfile,
+    };
+    use super::ssh_config::parse_ssh_config_text;
+    use super::tunnel::{
+        build_copyable_ssh_command, build_test_args, build_tunnel_args, preflight_local_ports,
+    };
+    use std::net::TcpListener;
+    use uuid::Uuid;
+
+    fn sample_host() -> SshHostProfile {
+        SshHostProfile {
+            id: Uuid::new_v4(),
+            name: "Dragonfly".to_owned(),
+            host: "64.23.157.26".to_owned(),
+            port: 22,
+            username: "root".to_owned(),
+            auth: OpsSshAuth::Agent,
+            private_key_path: None,
+            proxy_jump_host_id: None,
+            proxy_jump_raw: None,
+            tag_ids: Vec::new(),
+            pinned: false,
+            auto_connect_tunnels: false,
+            auto_reconnect: true,
+            notify_on_status_change: false,
+            tunnels: vec![
+                PortForwardRule {
+                    id: Uuid::new_v4(),
+                    name: "API".to_owned(),
+                    kind: PortForwardKind::Local,
+                    enabled: true,
+                    bind_host: "127.0.0.1".to_owned(),
+                    bind_port: 6002,
+                    target_host: Some("127.0.0.1".to_owned()),
+                    target_port: Some(6002),
+                },
+                PortForwardRule {
+                    id: Uuid::new_v4(),
+                    name: "SOCKS".to_owned(),
+                    kind: PortForwardKind::Dynamic,
+                    enabled: true,
+                    bind_host: "127.0.0.1".to_owned(),
+                    bind_port: 1080,
+                    target_host: None,
+                    target_port: None,
+                },
+            ],
+            has_saved_secret: false,
+        }
+    }
+
+    #[test]
+    fn catalog_saves_loads_and_rejects_duplicate_local_ports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ops-ssh-catalog.json");
+
+        let mut catalog = OpsCatalog::load(&path).expect("default catalog");
+        assert_eq!(catalog.tags.len(), 3);
+        assert_eq!(catalog.tags[0].icon, OpsTagIcon::Shield);
+        assert_eq!(catalog.tags[0].color, OpsTagColor::Red);
+
+        let host = sample_host();
+        catalog.upsert_host(host.clone()).expect("upsert valid");
+        catalog.save(&path).expect("save catalog");
+
+        let reloaded = OpsCatalog::load(&path).expect("reload catalog");
+        assert_eq!(reloaded.hosts.len(), 1);
+        assert_eq!(reloaded.hosts[0].name, "Dragonfly");
+        assert_eq!(reloaded.hosts[0].tunnels.len(), 2);
+
+        let mut dup = host;
+        dup.tunnels.push(PortForwardRule {
+            id: Uuid::new_v4(),
+            name: "Conflict".to_owned(),
+            kind: PortForwardKind::Local,
+            enabled: true,
+            bind_host: "127.0.0.1".to_owned(),
+            bind_port: 6002,
+            target_host: Some("127.0.0.1".to_owned()),
+            target_port: Some(5432),
+        });
+        assert!(catalog.upsert_host(dup).is_err());
+    }
+
+    #[test]
+    fn ssh_config_parser_extracts_hosts_keys_jumps_and_forwards() {
+        let config = r"
+# Comment line
+Host *
+  ServerAliveInterval 60
+
+Host prod-api
+  HostName 64.23.157.26
+  User root
+  Port 2222
+  IdentityFile ~/.ssh/id_ed25519
+  ProxyJump bastion@10.0.0.1
+  LocalForward 127.0.0.1:6002 127.0.0.1:6002
+  RemoteForward 8080 localhost:3000
+  DynamicForward 1080
+";
+        let parsed = parse_ssh_config_text(config);
+        assert_eq!(parsed.len(), 1);
+        let item = &parsed[0];
+        assert_eq!(item.alias, "prod-api");
+        assert_eq!(item.host, "64.23.157.26");
+        assert_eq!(item.username, "root");
+        assert_eq!(item.port, 2222);
+        assert_eq!(item.auth, OpsSshAuth::PrivateKey);
+        assert_eq!(item.private_key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(item.proxy_jump_raw.as_deref(), Some("bastion@10.0.0.1"));
+        assert_eq!(item.tunnels.len(), 3);
+        assert_eq!(item.tunnels[0].kind, PortForwardKind::Local);
+        assert_eq!(item.tunnels[1].kind, PortForwardKind::Remote);
+        assert_eq!(item.tunnels[2].kind, PortForwardKind::Dynamic);
+    }
+
+    #[test]
+    fn tunnel_args_and_copyable_command_format_cleanly() {
+        let host = sample_host();
+        let (args, rule_ids) = build_tunnel_args(&host, std::slice::from_ref(&host)).expect("args");
+        assert_eq!(rule_ids.len(), 2);
+        assert!(args.contains(&"-N".to_owned()));
+        assert!(args.contains(&"-L".to_owned()));
+        assert!(args.contains(&"127.0.0.1:6002:127.0.0.1:6002".to_owned()));
+        assert!(args.contains(&"-D".to_owned()));
+        assert!(args.contains(&"127.0.0.1:1080".to_owned()));
+
+        let cmd = build_copyable_ssh_command(&host, std::slice::from_ref(&host), true);
+        assert!(cmd.contains(
+            "ssh -N -L 127.0.0.1:6002:127.0.0.1:6002 -D 127.0.0.1:1080 root@64.23.157.26"
+        ));
+    }
+
+    #[test]
+    fn preflight_detects_occupied_local_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let occupied_port = listener.local_addr().expect("addr").port();
+        let rules = vec![PortForwardRule {
+            id: Uuid::new_v4(),
+            name: "Occupied".to_owned(),
+            kind: PortForwardKind::Local,
+            enabled: true,
+            bind_host: "127.0.0.1".to_owned(),
+            bind_port: occupied_port,
+            target_host: Some("127.0.0.1".to_owned()),
+            target_port: Some(80),
+        }];
+        assert!(preflight_local_ports(&rules).is_err());
+        drop(listener);
+    }
+
+    #[test]
+    fn test_args_enable_batch_mode_only_without_secret() {
+        let host = sample_host();
+        let no_secret = build_test_args(&host, std::slice::from_ref(&host), false);
+        assert!(no_secret.contains(&"BatchMode=yes".to_owned()));
+        assert!(no_secret.contains(&"-T".to_owned()));
+        assert!(no_secret.contains(&"root@64.23.157.26".to_owned()));
+
+        let with_secret = build_test_args(&host, std::slice::from_ref(&host), true);
+        assert!(!with_secret.contains(&"BatchMode=yes".to_owned()));
+    }
+}

@@ -29,6 +29,8 @@ export interface CreateTabOptions {
   cwd?: string;
   relativePath?: string;
   shell?: string;
+  sshHostId?: string;
+  sshHostName?: string;
   customTitle?: string;
   color?: TerminalTabColor;
 }
@@ -46,7 +48,7 @@ export interface TerminalWorkspaceState {
     tabId: string,
     targetPaneId: string,
     side: SplitSide,
-    options?: { cwd?: string; shell?: string },
+    options?: { cwd?: string; shell?: string; sshHostId?: string; sshHostName?: string },
   ) => string | undefined;
   closePane: (tabId: string, paneId: string) => string[];
   closeTab: (tabId: string, options?: { includePinned?: boolean }) => string[];
@@ -88,7 +90,9 @@ export function createTerminalStore() {
         requestedCwd: options?.cwd,
         requestedRelativePath: options?.relativePath,
         requestedShell: options?.shell,
-        shellName: options?.shell ?? "shell",
+        sshHostId: options?.sshHostId,
+        sshHostName: options?.sshHostName,
+        shellName: options?.sshHostName ?? options?.shell ?? "shell",
         status: "starting",
         restartNonce: 0,
       };
@@ -150,11 +154,15 @@ export function createTerminalStore() {
 
       const inheritedCwd = options?.cwd ?? sourcePane?.cwd ?? sourcePane?.requestedCwd;
       const inheritedShell = options?.shell ?? sourcePane?.requestedShell;
+      const inheritedSshHostId = options?.sshHostId ?? sourcePane?.sshHostId;
+      const inheritedSshHostName = options?.sshHostName ?? sourcePane?.sshHostName;
       const newPane: TerminalPaneModel = {
         paneId: newPaneId,
-        requestedCwd: inheritedCwd,
-        requestedShell: inheritedShell,
-        shellName: inheritedShell ?? sourcePane?.shellName ?? "shell",
+        requestedCwd: inheritedSshHostId ? undefined : inheritedCwd,
+        requestedShell: inheritedSshHostId ? undefined : inheritedShell,
+        sshHostId: inheritedSshHostId,
+        sshHostName: inheritedSshHostName,
+        shellName: inheritedSshHostName ?? inheritedShell ?? sourcePane?.shellName ?? "shell",
         status: "starting",
         restartNonce: 0,
       };

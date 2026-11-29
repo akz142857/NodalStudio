@@ -1,4 +1,5 @@
 import type { CodeReviewPlatform } from "./code-review";
+import type { HostTunnelRuntime, OpsPlatform } from "./ops";
 import type { TerminalPlatform, TerminalStreamEvent } from "./terminal";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -165,6 +166,28 @@ export class TauriPlatform implements NodalStudioPlatform {
     kill: (sessionId) => invoke("terminal_kill", { sessionId }),
     getCwd: (sessionId) => invoke("terminal_get_cwd", { sessionId }),
     openUrl: (url) => invoke("terminal_open_url", { url }),
+  };
+
+  readonly ops: OpsPlatform = {
+    getCatalog: () => invoke("ops_get_catalog"),
+    saveHost: (input) => invoke("ops_save_host", { input }),
+    deleteHost: (hostId) => invoke("ops_delete_host", { hostId }),
+    duplicateHost: (hostId) => invoke("ops_duplicate_host", { hostId }),
+    saveTag: (tag) => invoke("ops_save_tag", { tag }),
+    deleteTag: (tagId) => invoke("ops_delete_tag", { tagId }),
+    scanSshConfig: () => invoke("ops_scan_ssh_config"),
+    pickPrivateKey: () => invoke("ops_pick_private_key"),
+    connectTunnel: (hostId) => invoke("ops_connect_tunnel", { hostId }),
+    disconnectTunnel: (hostId) => invoke("ops_disconnect_tunnel", { hostId }),
+    disconnectAllTunnels: () => invoke("ops_disconnect_all_tunnels"),
+    getTunnelStatuses: () => invoke("ops_get_tunnel_statuses"),
+    buildSshCommand: (hostId, includeTunnels) =>
+      invoke("ops_build_ssh_command", { hostId, includeTunnels }),
+    testHost: (input) => invoke("ops_test_host", { input }),
+    onTunnelStatus: (callback) =>
+      listen<HostTunnelRuntime>("nodalstudio-ops-tunnel-status", (event) =>
+        callback(event.payload),
+      ),
   };
 
   listOntology(scope: import("./ontology-types").OntologyScope): Promise<import("./ontology-types").ConfirmedDefinition[]> { return invoke("list_ontology", { scope }); }

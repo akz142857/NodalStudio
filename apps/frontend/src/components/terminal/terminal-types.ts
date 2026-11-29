@@ -32,6 +32,8 @@ export interface TerminalPaneModel {
   requestedCwd?: string;
   requestedRelativePath?: string;
   requestedShell?: string;
+  sshHostId?: string;
+  sshHostName?: string;
   cwd?: string;
   oscTitle?: string;
   oscColor?: string;

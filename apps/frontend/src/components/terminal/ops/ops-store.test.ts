@@ -1,0 +1,184 @@
+import { describe, expect, it } from "vitest";
+import type { HostTunnelRuntime, OpsTag, SshHostProfile } from "../../../platform/ops";
+import { createOpsStore, filterOpsHosts, isTunnelActive, resolveHostColor } from "./ops-store";
+
+const prodTag: OpsTag = {
+  id: "tag-prod",
+  name: "Prod",
+  icon: "shield",
+  color: "red",
+};
+
+const testTag: OpsTag = {
+  id: "tag-test",
+  name: "Test",
+  icon: "flask",
+  color: "teal",
+};
+
+const devTag: OpsTag = {
+  id: "tag-dev",
+  name: "Dev",
+  icon: "code",
+  color: "blue",
+};
+
+const makeHost = (overrides: Partial<SshHostProfile> = {}): SshHostProfile => ({
+  id: "host-1",
+  name: "Dragonfly Prod",
+  host: "64.23.157.26",
+  port: 22,
+  username: "root",
+  auth: "agent",
+  privateKeyPath: null,
+  proxyJumpHostId: null,
+  proxyJumpRaw: null,
+  tagIds: ["tag-prod"],
+  pinned: false,
+  autoConnectTunnels: false,
+  autoReconnect: true,
+  notifyOnStatusChange: false,
+  tunnels: [
+    {
+      id: "rule-1",
+      name: "Dashboard",
+      kind: "local",
+      bindHost: "127.0.0.1",
+      bindPort: 6002,
+      targetHost: "127.0.0.1",
+      targetPort: 6001,
+      enabled: true,
+    },
+  ],
+  hasSavedSecret: false,
+  ...overrides,
+});
+
+describe("ops-store helpers", () => {
+  it("resolves host color from the first colored tag", () => {
+    const tags = [prodTag, testTag, devTag];
+    expect(resolveHostColor(makeHost({ tagIds: ["tag-prod"] }), tags)).toBe("red");
+    expect(resolveHostColor(makeHost({ tagIds: ["tag-test", "tag-prod"] }), tags)).toBe("teal");
+    expect(resolveHostColor(makeHost({ tagIds: [] }), tags)).toBe("none");
+  });
+
+  it("identifies active tunnel states", () => {
+    expect(isTunnelActive(undefined)).toBe(false);
+    expect(isTunnelActive({ hostId: "h", state: "disconnected", activeRuleIds: [], recentLogs: [] })).toBe(
+      false,
+    );
+    expect(isTunnelActive({ hostId: "h", state: "error", activeRuleIds: [], recentLogs: [] })).toBe(
+      false,
+    );
+    expect(isTunnelActive({ hostId: "h", state: "connecting", activeRuleIds: ["r1"], recentLogs: [] })).toBe(
+      true,
+    );
+    expect(
+      isTunnelActive({ hostId: "h", state: "reconnecting", activeRuleIds: ["r1"], recentLogs: [] }),
+    ).toBe(true);
+    expect(isTunnelActive({ hostId: "h", state: "connected", activeRuleIds: ["r1"], recentLogs: [] })).toBe(
+      true,
+    );
+  });
+
+  it("filters hosts by all, active tunnel, tag, and multi-term search (name/IP/tag/ports)", () => {
+    const prodHost = makeHost();
+    const testHost = makeHost({
+      id: "host-2",
+      name: "Staging API",
+      host: "100.100.15.20",
+      username: "deploy",
+      tagIds: ["tag-test"],
+      tunnels: [
+        {
+          id: "rule-2",
+          name: "Postgres",
+          kind: "local",
+          bindHost: "127.0.0.1",
+          bindPort: 15432,
+          targetHost: "10.0.0.5",
+          targetPort: 5432,
+          enabled: true,
+        },
+      ],
+    });
+    const tags = [prodTag, testTag, devTag];
+    const runtimes: Record<string, HostTunnelRuntime> = {
+      "host-1": { hostId: "host-1", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [] },
+      "host-2": { hostId: "host-2", state: "disconnected", activeRuleIds: [], recentLogs: [] },
+    };
+
+    expect(filterOpsHosts([prodHost, testHost], tags, runtimes, { kind: "all" }, "")).toHaveLength(
+      2,
+    );
+    expect(
+      filterOpsHosts([prodHost, testHost], tags, runtimes, { kind: "active" }, "").map(
+        (h) => h.id,
+      ),
+    ).toEqual(["host-1"]);
+    expect(
+      filterOpsHosts([prodHost, testHost], tags, runtimes, { kind: "tag", tagId: "tag-test" }, "")
+        .map((h) => h.id),
+    ).toEqual(["host-2"]);
+    // Search by forwarded port number
+    expect(
+      filterOpsHosts([prodHost, testHost], tags, runtimes, { kind: "all" }, "6002").map(
+        (h) => h.id,
+      ),
+    ).toEqual(["host-1"]);
+    // Multi-term search combining tag name and target port
+    expect(
+      filterOpsHosts([prodHost, testHost], tags, runtimes, { kind: "all" }, "test 5432").map(
+        (h) => h.id,
+      ),
+    ).toEqual(["host-2"]);
+  });
+});
+
+describe("createOpsStore", () => {
+  it("hydrates snapshot, updates hosts/tags, clears stale proxyJump refs, and resets deleted tag filter", () => {
+    const store = createOpsStore();
+    const bastion = makeHost({ id: "bastion", name: "Bastion", tagIds: ["tag-prod"] });
+    const app = makeHost({
+      id: "app",
+      name: "App",
+      proxyJumpHostId: "bastion",
+      tagIds: ["tag-prod"],
+    });
+
+    store.getState().hydrate({
+      tags: [prodTag, testTag],
+      hosts: [bastion, app],
+      runtimes: [
+        { hostId: "bastion", state: "connected", activeRuleIds: ["rule-1"], recentLogs: ["connected"] },
+      ],
+    });
+
+    expect(store.getState().loaded).toBe(true);
+    expect(store.getState().runtimes["bastion"]?.state).toBe("connected");
+
+    // Removing bastion clears proxyJumpHostId on dependent host and removes runtime
+    store.getState().removeHost("bastion");
+    expect(store.getState().hosts.map((h) => h.id)).toEqual(["app"]);
+    expect(store.getState().hosts[0]?.proxyJumpHostId).toBeNull();
+    expect(store.getState().runtimes["bastion"]).toBeUndefined();
+
+    // Selecting tag filter then deleting tag resets filter to "all" and strips tagId from hosts
+    store.getState().setFilter({ kind: "tag", tagId: "tag-prod" });
+    store.getState().removeTag("tag-prod");
+    expect(store.getState().filter).toEqual({ kind: "all" });
+    expect(store.getState().hosts[0]?.tagIds).toEqual([]);
+
+    // Sidebar width clamps to [216, 420]
+    store.getState().setSidebarWidth(100);
+    expect(store.getState().sidebarWidth).toBe(216);
+    store.getState().setSidebarWidth(999);
+    expect(store.getState().sidebarWidth).toBe(420);
+
+    // Toggle host expanded state
+    store.getState().toggleHostExpanded("app");
+    expect(store.getState().expandedHostIds["app"]).toBe(true);
+    store.getState().toggleHostExpanded("app");
+    expect(store.getState().expandedHostIds["app"]).toBe(false);
+  });
+});

@@ -328,8 +328,8 @@ export function TerminalPane({
           if (key === "v") {
             return true;
           }
-          // Let workspace shortcuts Mod+1..6 and settings Mod+, bubble up to App
-          if (/^[1-6,]$/.test(key)) return false;
+          // Let workspace shortcuts Mod+1..6, Mod+B (sidebar), and settings Mod+, bubble up to App
+          if (/^[1-6,b]$/.test(key)) return false;
         }
         return true;
       }
@@ -430,9 +430,10 @@ export function TerminalPane({
     void api
       .spawn(
         {
-          cwd: pane.requestedCwd,
-          relativePath: pane.requestedRelativePath,
-          shell: requestedShell,
+          cwd: pane.sshHostId ? undefined : pane.requestedCwd,
+          relativePath: pane.sshHostId ? undefined : pane.requestedRelativePath,
+          shell: pane.sshHostId ? undefined : requestedShell,
+          sshHostId: pane.sshHostId,
           cols: initialCols,
           rows: initialRows,
         },
@@ -511,7 +512,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, registerController]);
+  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, registerController]);
 
   // Live settings & theme synchronization without restarting the PTY
   useEffect(() => {

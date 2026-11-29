@@ -111,6 +111,7 @@ pub(crate) struct PtySession {
     initial_cwd: PathBuf,
     flow: Arc<FlowControl>,
     closed: AtomicBool,
+    _askpass: Option<crate::connection_security::OpsAskpass>,
 }
 
 pub(crate) struct SpawnOutcome {
@@ -138,18 +139,39 @@ impl PtySession {
         C: FnOnce(Uuid) + Send + 'static,
     {
         let (program, args, shell_name) = resolve_shell(requested_shell)?;
+        let command = build_command(&program, &args, &cwd, app_version, extra_env);
+        Self::spawn_command(
+            session_id, cwd, shell_name, command, cols, rows, None, emit, on_finish,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_command<F, C>(
+        session_id: Uuid,
+        cwd: PathBuf,
+        shell_name: String,
+        command: portable_pty::CommandBuilder,
+        cols: u16,
+        rows: u16,
+        askpass: Option<crate::connection_security::OpsAskpass>,
+        emit: F,
+        on_finish: C,
+    ) -> Result<SpawnOutcome, String>
+    where
+        F: Fn(TerminalStreamEvent) -> bool + Send + 'static,
+        C: FnOnce(Uuid) + Send + 'static,
+    {
         let size = clamp_size(cols, rows);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(size)
             .map_err(|error| format!("Failed to open PTY: {error}"))?;
 
-        let command = build_command(&program, &args, &cwd, app_version, extra_env);
         let mut child = pair
             .slave
             .spawn_command(command)
-            .map_err(|error| format!("Failed to spawn shell `{program}`: {error}"))?;
-        // Release the slave fd in the parent process so EOF is delivered when the shell exits.
+            .map_err(|error| format!("Failed to spawn process `{shell_name}`: {error}"))?;
+        // Release the slave fd in the parent process so EOF is delivered when the process exits.
         drop(pair.slave);
 
         let pid = child.process_id();
@@ -175,6 +197,7 @@ impl PtySession {
             initial_cwd: cwd,
             flow,
             closed: AtomicBool::new(false),
+            _askpass: askpass,
         });
 
         let thread_name = format!("nodal-pty-{}", &session_id.to_string()[..8]);

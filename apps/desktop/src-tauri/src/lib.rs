@@ -68,6 +68,8 @@ mod connection_credentials;
 mod connection_diagnostics;
 mod connection_tests;
 #[cfg(not(feature = "mac-app-store"))]
+mod ops;
+#[cfg(not(feature = "mac-app-store"))]
 mod terminal;
 use connection_diagnostics::ConnectionFailure;
 mod connection_security;
@@ -2378,6 +2380,7 @@ pub fn run() {
     #[cfg(not(feature = "mac-app-store"))]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(ops::OpsState::default())
         .manage(terminal::TerminalState::default());
     builder
         .manage(purchase::PurchaseState::default())
@@ -2427,6 +2430,8 @@ pub fn run() {
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
             connection_sync::folder::start(app.handle().clone());
+            #[cfg(not(feature = "mac-app-store"))]
+            ops::start_autoconnect_tunnels(app.handle());
             #[cfg(not(mobile))]
             startup_window::show_main_window(app)?;
             Ok(())
@@ -2720,7 +2725,35 @@ pub fn run() {
                 #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_get_cwd,
                 #[cfg(not(feature = "mac-app-store"))]
-                terminal::terminal_open_url
+                terminal::terminal_open_url,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_get_catalog,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_save_host,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_delete_host,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_duplicate_host,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_save_tag,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_delete_tag,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_scan_ssh_config,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_pick_private_key,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_connect_tunnel,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_disconnect_tunnel,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_disconnect_all_tunnels,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_get_tunnel_statuses,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_build_ssh_command,
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::ops_test_host
             ];
             handler(invoke)
         })
@@ -2729,6 +2762,8 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 code_view::review::close_on_exit(app);
+                #[cfg(not(feature = "mac-app-store"))]
+                ops::close_on_exit(app);
                 #[cfg(not(feature = "mac-app-store"))]
                 terminal::close_on_exit(app);
             }

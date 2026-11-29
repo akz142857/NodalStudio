@@ -1,0 +1,120 @@
+import type { TerminalTabColor } from "../components/terminal/terminal-types";
+
+export const OPS_TAG_ICONS = [
+  "shield",
+  "server",
+  "flask",
+  "rocket",
+  "code",
+  "database",
+  "cloud",
+  "flame",
+  "globe",
+  "terminal",
+] as const;
+
+export type OpsTagIcon = (typeof OPS_TAG_ICONS)[number];
+
+export interface OpsTag {
+  id: string;
+  name: string;
+  icon: OpsTagIcon;
+  color: TerminalTabColor;
+}
+
+export type OpsSshAuth = "agent" | "privateKey" | "password";
+export type PortForwardKind = "local" | "remote" | "dynamic";
+
+export interface PortForwardRule {
+  id: string;
+  name: string;
+  kind: PortForwardKind;
+  enabled: boolean;
+  bindHost: string;
+  bindPort: number;
+  targetHost?: string | null;
+  targetPort?: number | null;
+}
+
+export interface SshHostProfile {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  auth: OpsSshAuth;
+  privateKeyPath?: string | null;
+  proxyJumpHostId?: string | null;
+  proxyJumpRaw?: string | null;
+  tagIds: string[];
+  pinned: boolean;
+  autoConnectTunnels: boolean;
+  autoReconnect: boolean;
+  notifyOnStatusChange: boolean;
+  tunnels: PortForwardRule[];
+  hasSavedSecret?: boolean;
+}
+
+export type TunnelConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "error";
+
+export interface HostTunnelRuntime {
+  hostId: string;
+  state: TunnelConnectionState;
+  activeRuleIds: string[];
+  connectedAt?: number | null;
+  lastError?: string | null;
+  recentLogs: string[];
+}
+
+export interface OpsCatalogSnapshot {
+  tags: OpsTag[];
+  hosts: SshHostProfile[];
+  runtimes: HostTunnelRuntime[];
+}
+
+export interface SaveSshHostInput {
+  profile: SshHostProfile;
+  secret?: string;
+  clearSecret?: boolean;
+}
+
+export interface SshTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  remoteInfo?: string | null;
+}
+
+export interface SshConfigCandidate {
+  alias: string;
+  host: string;
+  port: number;
+  username: string;
+  auth: OpsSshAuth;
+  privateKeyPath?: string | null;
+  proxyJumpRaw?: string | null;
+  tunnels: PortForwardRule[];
+}
+
+export interface OpsPlatform {
+  getCatalog(): Promise<OpsCatalogSnapshot>;
+  saveHost(input: SaveSshHostInput): Promise<SshHostProfile>;
+  deleteHost(hostId: string): Promise<boolean>;
+  duplicateHost(hostId: string): Promise<SshHostProfile>;
+  saveTag(tag: OpsTag): Promise<OpsTag>;
+  deleteTag(tagId: string): Promise<boolean>;
+  scanSshConfig(): Promise<SshConfigCandidate[]>;
+  pickPrivateKey(): Promise<string | null>;
+  connectTunnel(hostId: string): Promise<HostTunnelRuntime>;
+  disconnectTunnel(hostId: string): Promise<void>;
+  disconnectAllTunnels(): Promise<void>;
+  getTunnelStatuses(): Promise<HostTunnelRuntime[]>;
+  buildSshCommand(hostId: string, includeTunnels: boolean): Promise<string>;
+  testHost(input: SaveSshHostInput): Promise<SshTestResult>;
+  onTunnelStatus(callback: (runtime: HostTunnelRuntime) => void): Promise<() => void>;
+}

@@ -1,0 +1,567 @@
+import { useState, type KeyboardEvent, type MouseEvent } from "react";
+import { Button } from "../../../design-system/Button";
+import { EmptyState } from "../../../design-system/EmptyState";
+import { useI18n } from "../../../i18n";
+import type {
+  HostTunnelRuntime,
+  OpsTag,
+  PortForwardRule,
+  SshHostProfile,
+} from "../../../platform/ops";
+import { ActionIcon } from "../../ActionIcon";
+import { IconButton } from "../../IconButton";
+import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../../SchemaObjectMenu";
+import {
+  filterOpsHosts,
+  isTunnelActive,
+  resolveHostColor,
+  type OpsFilter,
+} from "./ops-store";
+
+export interface OpsSshSidebarProps {
+  id: string;
+  open: boolean;
+  width: number;
+  tags: OpsTag[];
+  hosts: SshHostProfile[];
+  runtimes: Record<string, HostTunnelRuntime>;
+  sshHostSessions?: Record<string, { running: number; spawning: number }>;
+  filter: OpsFilter;
+  search: string;
+  expandedHostIds: Record<string, boolean>;
+  onSearchChange: (search: string) => void;
+  onToggleExpandHost: (hostId: string) => void;
+  onOpenSsh: (host: SshHostProfile, inSplit?: boolean) => void;
+  onToggleTunnel: (host: SshHostProfile) => void;
+  onToggleRuleEnabled: (host: SshHostProfile, ruleId: string) => void;
+  onCopyText: (text: string, label: string) => void;
+  onCopySshCommand: (host: SshHostProfile, includeTunnels: boolean) => void;
+  onCreateHost: () => void;
+  onEditHost: (host: SshHostProfile, initialTab?: "config" | "details") => void;
+  onDuplicateHost: (host: SshHostProfile) => void;
+  onTogglePinHost: (host: SshHostProfile) => void;
+  onDeleteHost: (host: SshHostProfile) => void;
+  onImportSshConfig: () => void;
+  onCreateTag: () => void;
+  onEditTag: (tag: OpsTag) => void;
+  onDisconnectAll: () => void;
+}
+
+function formatRuleShort(rule: PortForwardRule): { kindBadge: string; localEndpoint: string; remoteEndpoint?: string } {
+  if (rule.kind === "dynamic") {
+    return { kindBadge: "D", localEndpoint: `${rule.bindHost}:${rule.bindPort}` };
+  }
+  const target = `${rule.targetHost ?? "127.0.0.1"}:${rule.targetPort ?? ""}`;
+  if (rule.kind === "remote") {
+    return {
+      kindBadge: "R",
+      localEndpoint: target,
+      remoteEndpoint: `${rule.bindHost}:${rule.bindPort}`,
+    };
+  }
+  return {
+    kindBadge: "L",
+    localEndpoint: `${rule.bindHost}:${rule.bindPort}`,
+    remoteEndpoint: target,
+  };
+}
+
+export function OpsSshSidebar({
+  id,
+  open,
+  width,
+  tags,
+  hosts,
+  runtimes,
+  sshHostSessions,
+  filter,
+  search,
+  expandedHostIds,
+  onSearchChange,
+  onToggleExpandHost,
+  onOpenSsh,
+  onToggleTunnel,
+  onToggleRuleEnabled,
+  onCopyText,
+  onCopySshCommand,
+  onCreateHost,
+  onEditHost,
+  onDuplicateHost,
+  onTogglePinHost,
+  onDeleteHost,
+  onImportSshConfig,
+  onCreateTag,
+  onEditTag,
+  onDisconnectAll,
+}: OpsSshSidebarProps) {
+  const { t } = useI18n();
+  const [menu, setMenu] = useState<{
+    x?: number;
+    y?: number;
+    anchor?: HTMLElement;
+    title: string;
+    actions: SchemaObjectMenuAction[];
+  } | null>(null);
+
+  if (!open) return null;
+
+  const activeTag = filter.kind === "tag" ? tags.find((tag) => tag.id === filter.tagId) : undefined;
+  const headerTitle =
+    filter.kind === "active"
+      ? t("ops.activeTunnels")
+      : activeTag
+        ? activeTag.name
+        : t("ops.allHosts");
+
+  const anyTunnelRunning = hosts.some((host) => isTunnelActive(runtimes[host.id]));
+  const visibleHosts = filterOpsHosts(hosts, tags, runtimes, filter, search);
+  const pinnedHosts = visibleHosts.filter((host) => host.pinned);
+  const regularHosts = visibleHosts.filter((host) => !host.pinned);
+
+  const panelMenuActions: SchemaObjectMenuAction[] = [
+    { label: t("ops.addHost"), run: onCreateHost },
+    { label: t("ops.importSshConfig"), run: onImportSshConfig },
+    { label: t("ops.newTag"), separatorBefore: true, run: onCreateTag },
+    ...(activeTag
+      ? [{ label: t("ops.editCurrentTag", { value0: activeTag.name }), run: () => onEditTag(activeTag) }]
+      : []),
+    ...(anyTunnelRunning
+      ? [{ label: t("ops.disconnectAllTunnels"), separatorBefore: true, run: onDisconnectAll }]
+      : []),
+  ];
+
+  function buildHostMenuActions(host: SshHostProfile): SchemaObjectMenuAction[] {
+    const runtime = runtimes[host.id];
+    const running = isTunnelActive(runtime);
+    const hasEnabledTunnels = host.tunnels.some((rule) => rule.enabled);
+    return [
+      { label: t("ops.menu.openSsh"), run: () => onOpenSsh(host, false) },
+      { label: t("ops.menu.openSshSplit"), run: () => onOpenSsh(host, true) },
+      ...(host.tunnels.length > 0
+        ? [
+            {
+              label: t(running ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels"),
+              separatorBefore: true,
+              disabled: !running && !hasEnabledTunnels,
+              run: () => onToggleTunnel(host),
+            },
+            {
+              label: t("ops.menu.detailsAndLogs"),
+              run: () => onEditHost(host, "details"),
+            },
+          ]
+        : []),
+      {
+        label: t("ops.menu.editHost"),
+        separatorBefore: host.tunnels.length === 0,
+        run: () => onEditHost(host, "config"),
+      },
+      { label: t("ops.menu.duplicateHost"), run: () => onDuplicateHost(host) },
+      {
+        label: t(host.pinned ? "ops.menu.unpinHost" : "ops.menu.pinHost"),
+        run: () => onTogglePinHost(host),
+      },
+      {
+        label: t("ops.menu.copySshCommand"),
+        separatorBefore: true,
+        run: () => onCopySshCommand(host, false),
+      },
+      ...(hasEnabledTunnels
+        ? [
+            {
+              label: t("ops.menu.copyTunnelCommand"),
+              run: () => onCopySshCommand(host, true),
+            },
+          ]
+        : []),
+      {
+        label: t("ops.menu.deleteHost"),
+        separatorBefore: true,
+        run: () => onDeleteHost(host),
+      },
+    ];
+  }
+
+  function showHostContextMenu(
+    event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>,
+    host: SshHostProfile,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    const isMouse =
+      event.type === "contextmenu" &&
+      "clientX" in event &&
+      (event.clientX !== 0 || event.clientY !== 0);
+    if (isMouse) {
+      setMenu({
+        x: event.clientX,
+        y: event.clientY,
+        title: host.name,
+        actions: buildHostMenuActions(host),
+      });
+    } else {
+      setMenu({
+        anchor: event.currentTarget,
+        title: host.name,
+        actions: buildHostMenuActions(host),
+      });
+    }
+  }
+
+  function renderHostCard(host: SshHostProfile) {
+    const runtime = runtimes[host.id];
+    const tunnelState = runtime?.state ?? "disconnected";
+    const sshSession = sshHostSessions?.[host.id];
+    const hasRunningSsh = Boolean(sshSession && sshSession.running > 0);
+    const hasSpawningSsh = Boolean(sshSession && sshSession.spawning > 0);
+    const state =
+      tunnelState === "error"
+        ? "error"
+        : tunnelState === "connected" || hasRunningSsh
+          ? "connected"
+          : tunnelState === "connecting" || tunnelState === "reconnecting" || hasSpawningSsh
+            ? "connecting"
+            : "disconnected";
+    const running = isTunnelActive(runtime);
+    const enabledTunnels = host.tunnels.filter((rule) => rule.enabled);
+    const expanded = Boolean(expandedHostIds[host.id]);
+    const envColor = resolveHostColor(host, tags);
+    const endpoint = `${host.username}@${host.host}${host.port !== 22 ? `:${host.port}` : ""}`;
+    const stateLabel = t(`ops.status.${state}`);
+
+    return (
+      <li
+        key={host.id}
+        className="ops-host-card"
+        data-state={state}
+        data-color={envColor !== "none" ? envColor : undefined}
+      >
+        <div
+          className="ops-host-row"
+          role="button"
+          tabIndex={0}
+          aria-label={`${host.name} (${endpoint})`}
+          title={runtime?.lastError ? `${stateLabel}: ${runtime.lastError}` : `${endpoint} · ${stateLabel}`}
+          onDoubleClick={() => onOpenSsh(host, false)}
+          onContextMenu={(event) => showHostContextMenu(event, host)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              onOpenSsh(host, false);
+            } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+              showHostContextMenu(event, host);
+            }
+          }}
+        >
+          <span
+            className="ops-host-status-dot"
+            data-state={state}
+            aria-label={stateLabel}
+          />
+
+          <div className="ops-host-meta">
+            <div className="ops-host-title-line">
+              <strong className="ops-host-name">{host.name}</strong>
+              {host.tagIds.length > 0 && (
+                <span className="ops-host-tag-dots" aria-hidden="true">
+                  {host.tagIds.slice(0, 3).map((tagId) => {
+                    const tag = tags.find((item) => item.id === tagId);
+                    if (!tag || tag.color === "none") return null;
+                    return (
+                      <span
+                        key={tag.id}
+                        className="ops-host-tag-dot"
+                        data-color={tag.color}
+                        title={tag.name}
+                      />
+                    );
+                  })}
+                </span>
+              )}
+            </div>
+            <span className="ops-host-endpoint">{endpoint}</span>
+          </div>
+
+          <div className="ops-host-actions" onClick={(event) => event.stopPropagation()}>
+            <button
+              type="button"
+              className="ops-host-action-btn"
+              title={t("ops.menu.openSsh")}
+              aria-label={t("ops.openSshFor", { value0: host.name })}
+              onClick={() => onOpenSsh(host, false)}
+            >
+              <ActionIcon name="terminal" />
+            </button>
+
+            {host.tunnels.length > 0 && (
+              <button
+                type="button"
+                className="ops-host-action-btn ops-tunnel-toggle-btn"
+                data-active={running || undefined}
+                disabled={!running && enabledTunnels.length === 0}
+                title={t(running ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels")}
+                aria-label={t(
+                  running ? "ops.disconnectTunnelsFor" : "ops.connectTunnelsFor",
+                  { value0: host.name },
+                )}
+                aria-pressed={running}
+                onClick={() => onToggleTunnel(host)}
+              >
+                <ActionIcon name="bolt" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="ops-host-action-btn"
+              title={t("ops.hostActions")}
+              aria-label={t("ops.hostActionsFor", { value0: host.name })}
+              aria-haspopup="menu"
+              onClick={(event) =>
+                setMenu({
+                  anchor: event.currentTarget,
+                  title: host.name,
+                  actions: buildHostMenuActions(host),
+                })
+              }
+            >
+              <ActionIcon name="more" />
+            </button>
+          </div>
+        </div>
+
+        {state === "error" && runtime?.lastError && (
+          <button
+            type="button"
+            className="ops-host-error-line"
+            onClick={() => onEditHost(host, "details")}
+          >
+            <ActionIcon name="warning" />
+            <span>{runtime.lastError}</span>
+          </button>
+        )}
+
+        {host.tunnels.length > 0 && (
+          <div className="ops-host-tunnels-wrap">
+            <button
+              type="button"
+              className="ops-host-tunnels-summary"
+              aria-expanded={expanded}
+              onClick={() => onToggleExpandHost(host.id)}
+            >
+              <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
+              <span>
+                {running
+                  ? t("ops.tunnelsSummaryActive", {
+                      value0: runtime?.activeRuleIds.length ?? enabledTunnels.length,
+                      value1: host.tunnels.length,
+                    })
+                  : t("ops.tunnelsSummaryCount", { value0: host.tunnels.length })}
+              </span>
+            </button>
+
+            {expanded && (
+              <ul className="ops-tunnel-chip-list">
+                {host.tunnels.map((rule) => {
+                  const formatted = formatRuleShort(rule);
+                  const ruleActive = Boolean(
+                    running && runtime?.activeRuleIds.includes(rule.id),
+                  );
+                  return (
+                    <li
+                      key={rule.id}
+                      className="ops-tunnel-chip"
+                      data-active={ruleActive || undefined}
+                      data-disabled={!rule.enabled || undefined}
+                    >
+                      <input
+                        type="checkbox"
+                        className="ops-tunnel-chip-check"
+                        checked={rule.enabled}
+                        aria-label={t("ops.toggleTunnelRule", {
+                          value0: rule.name || formatted.localEndpoint,
+                        })}
+                        onChange={() => onToggleRuleEnabled(host, rule.id)}
+                      />
+                      <span className="ops-tunnel-kind-badge" data-kind={rule.kind}>
+                        {formatted.kindBadge}
+                      </span>
+                      <button
+                        type="button"
+                        className="ops-tunnel-endpoint-btn"
+                        title={t("ops.clickToCopyLocal", { value0: formatted.localEndpoint })}
+                        onClick={() =>
+                          onCopyText(
+                            formatted.localEndpoint,
+                            t("ops.copiedEndpoint", { value0: formatted.localEndpoint }),
+                          )
+                        }
+                      >
+                        {rule.name ? (
+                          <span className="ops-tunnel-rule-name">{rule.name}</span>
+                        ) : null}
+                        <span className="ops-tunnel-rule-map">
+                          {formatted.remoteEndpoint
+                            ? `${formatted.localEndpoint} → ${formatted.remoteEndpoint}`
+                            : formatted.localEndpoint}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <aside
+      id={id}
+      className="ops-ssh-sidebar"
+      style={{ width: `${width}px` }}
+      aria-label={t("ops.sidebarLabel")}
+    >
+      <header className="ops-sidebar-header">
+        <div className="ops-sidebar-title">
+          {activeTag && activeTag.color !== "none" && (
+            <span className="ops-host-tag-dot" data-color={activeTag.color} aria-hidden="true" />
+          )}
+          <h2>{headerTitle}</h2>
+        </div>
+        <div className="ops-sidebar-header-actions">
+          <IconButton
+            className="ops-sidebar-tool"
+            icon="add"
+            label={t("ops.addHost")}
+            onClick={onCreateHost}
+          />
+          <IconButton
+            className="ops-sidebar-tool"
+            icon="more"
+            label={t("ops.sidebarActions")}
+            aria-haspopup="menu"
+            onClick={(event) =>
+              setMenu({
+                anchor: event.currentTarget,
+                title: headerTitle,
+                actions: panelMenuActions,
+              })
+            }
+          />
+        </div>
+      </header>
+
+      <div className="ops-sidebar-search-wrap">
+        <ActionIcon name="search" />
+        <input
+          type="search"
+          className="ops-sidebar-search"
+          placeholder={t("ops.searchPlaceholder")}
+          aria-label={t("ops.searchPlaceholder")}
+          value={search}
+          onChange={(event) => onSearchChange(event.target.value)}
+        />
+      </div>
+
+      <div className="ops-sidebar-list">
+        {visibleHosts.length === 0 ? (
+          <div className="ops-sidebar-empty">
+            <EmptyState
+              compact
+              icon={
+                <ActionIcon
+                  name={
+                    filter.kind === "active"
+                      ? "tunnel"
+                      : activeTag
+                        ? activeTag.icon
+                        : "server"
+                  }
+                />
+              }
+              title={t(
+                filter.kind === "active"
+                  ? "ops.emptyActiveTitle"
+                  : search.trim()
+                    ? "ops.emptyFilterTitle"
+                    : hosts.length === 0
+                      ? "ops.emptyTitle"
+                      : "ops.emptyFilterTitle",
+              )}
+              description={t(
+                filter.kind === "active"
+                  ? "ops.emptyActiveDescription"
+                  : search.trim()
+                    ? "ops.emptyFilterDescription"
+                    : hosts.length === 0
+                      ? "ops.emptyDescription"
+                      : "ops.emptyFilterDescription",
+              )}
+              actions={
+                filter.kind === "active" ? (
+                  hosts.length === 0 ? (
+                    <Button type="button" size="small" variant="secondary" onClick={onCreateHost}>
+                      <ActionIcon name="add" />
+                      {t("ops.addHost")}
+                    </Button>
+                  ) : undefined
+                ) : search.trim() ? undefined : hosts.length === 0 ? (
+                  <>
+                    <Button type="button" size="small" variant="primary" onClick={onCreateHost}>
+                      <ActionIcon name="add" />
+                      {t("ops.addHost")}
+                    </Button>
+                    <Button type="button" size="small" onClick={onImportSshConfig}>
+                      {t("ops.importSshConfigShort")}
+                    </Button>
+                  </>
+                ) : activeTag ? (
+                  <Button type="button" size="small" variant="secondary" onClick={onCreateHost}>
+                    <ActionIcon name="add" />
+                    {t("ops.addHost")}
+                  </Button>
+                ) : undefined
+              }
+            />
+          </div>
+        ) : (
+          <>
+            {pinnedHosts.length > 0 && (
+              <section className="ops-host-section" aria-label={t("ops.pinnedSection")}>
+                <h3>{t("ops.pinnedSection")}</h3>
+                <ul className="ops-host-list">{pinnedHosts.map(renderHostCard)}</ul>
+              </section>
+            )}
+            {regularHosts.length > 0 && (
+              <section className="ops-host-section" aria-label={t("ops.savedHostsSection")}>
+                {pinnedHosts.length > 0 && <h3>{t("ops.savedHostsSection")}</h3>}
+                <ul className="ops-host-list">{regularHosts.map(renderHostCard)}</ul>
+              </section>
+            )}
+          </>
+        )}
+      </div>
+
+      {menu &&
+        (menu.anchor ? (
+          <SchemaObjectMenu
+            anchor={menu.anchor}
+            name={menu.title}
+            actions={menu.actions}
+            onClose={() => setMenu(null)}
+          />
+        ) : (
+          <SchemaObjectMenu
+            x={menu.x ?? 0}
+            y={menu.y ?? 0}
+            name={menu.title}
+            actions={menu.actions}
+            onClose={() => setMenu(null)}
+          />
+        ))}
+    </aside>
+  );
+}

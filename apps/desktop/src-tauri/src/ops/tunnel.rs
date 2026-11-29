@@ -1,0 +1,860 @@
+//! Multi-tunnel OpenSSH manager with port conflict preflight, live status events, and auto-reconnect.
+use std::collections::{HashMap, VecDeque};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::catalog::{OpsSshAuth, PortForwardKind, PortForwardRule, SshHostProfile};
+use super::credentials;
+
+pub(crate) const TUNNEL_STATUS_EVENT: &str = "nodalstudio-ops-tunnel-status";
+const MAX_LOG_LINES: usize = 120;
+const BACKOFF_SECONDS: &[u64] = &[1, 2, 5, 10, 15];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TunnelConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostTunnelRuntime {
+    pub host_id: Uuid,
+    pub state: TunnelConnectionState,
+    pub active_rule_ids: Vec<Uuid>,
+    pub connected_at: Option<u64>,
+    pub last_error: Option<String>,
+    pub recent_logs: Vec<String>,
+}
+
+impl HostTunnelRuntime {
+    pub(crate) fn disconnected(host_id: Uuid) -> Self {
+        Self {
+            host_id,
+            state: TunnelConnectionState::Disconnected,
+            active_rule_ids: Vec::new(),
+            connected_at: None,
+            last_error: None,
+            recent_logs: Vec::new(),
+        }
+    }
+}
+
+struct RunningTunnel {
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+pub(crate) struct OpsTunnelManager {
+    running: Mutex<HashMap<Uuid, RunningTunnel>>,
+    statuses: Arc<Mutex<HashMap<Uuid, HostTunnelRuntime>>>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn expand_key_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    if let Some(home_dir) = home {
+        if raw == "~" {
+            return home_dir;
+        }
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+            return home_dir.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_proxy_jump(host: &SshHostProfile, all_hosts: &[SshHostProfile]) -> Option<String> {
+    if let Some(jump_id) = host.proxy_jump_host_id
+        && let Some(jump) = all_hosts.iter().find(|item| item.id == jump_id)
+    {
+        return Some(format!("{}@{}:{}", jump.username, jump.host, jump.port));
+    }
+    host.proxy_jump_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) fn build_ssh_base_args(
+    host: &SshHostProfile,
+    all_hosts: &[SshHostProfile],
+    non_interactive: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_owned(),
+        host.port.to_string(),
+        "-o".to_owned(),
+        "ServerAliveInterval=15".to_owned(),
+        "-o".to_owned(),
+        "ServerAliveCountMax=3".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=15".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=accept-new".to_owned(),
+    ];
+
+    if non_interactive {
+        args.push("-N".to_owned());
+        args.push("-v".to_owned());
+        args.push("-o".to_owned());
+        args.push("ExitOnForwardFailure=yes".to_owned());
+    } else {
+        args.push("-t".to_owned());
+    }
+
+    match host.auth {
+        OpsSshAuth::Agent => {
+            if non_interactive {
+                args.push("-o".to_owned());
+                args.push("BatchMode=yes".to_owned());
+            }
+        }
+        OpsSshAuth::PrivateKey => {
+            if let Some(key_path) = host.private_key_path.as_deref() {
+                let expanded = expand_key_path(key_path);
+                args.push("-i".to_owned());
+                args.push(expanded.to_string_lossy().into_owned());
+                args.push("-o".to_owned());
+                args.push("IdentitiesOnly=yes".to_owned());
+            }
+        }
+        OpsSshAuth::Password => {
+            args.push("-o".to_owned());
+            args.push("PubkeyAuthentication=no".to_owned());
+            args.push("-o".to_owned());
+            args.push("PreferredAuthentications=password,keyboard-interactive".to_owned());
+        }
+    }
+
+    if let Some(jump) = resolve_proxy_jump(host, all_hosts) {
+        args.push("-J".to_owned());
+        args.push(jump);
+    }
+
+    args
+}
+
+pub(crate) fn format_forward_flag(rule: &PortForwardRule) -> Option<(String, String)> {
+    match rule.kind {
+        PortForwardKind::Local => {
+            let target_host = rule.target_host.as_deref().unwrap_or("127.0.0.1");
+            let target_port = rule.target_port?;
+            Some((
+                "-L".to_owned(),
+                format!(
+                    "{}:{}:{}:{}",
+                    rule.bind_host, rule.bind_port, target_host, target_port
+                ),
+            ))
+        }
+        PortForwardKind::Remote => {
+            let target_host = rule.target_host.as_deref().unwrap_or("127.0.0.1");
+            let target_port = rule.target_port?;
+            Some((
+                "-R".to_owned(),
+                format!(
+                    "{}:{}:{}:{}",
+                    rule.bind_host, rule.bind_port, target_host, target_port
+                ),
+            ))
+        }
+        PortForwardKind::Dynamic => Some((
+            "-D".to_owned(),
+            format!("{}:{}", rule.bind_host, rule.bind_port),
+        )),
+    }
+}
+
+pub(crate) fn build_tunnel_args(
+    host: &SshHostProfile,
+    all_hosts: &[SshHostProfile],
+) -> Result<(Vec<String>, Vec<Uuid>), String> {
+    let enabled: Vec<&PortForwardRule> = host.tunnels.iter().filter(|rule| rule.enabled).collect();
+    if enabled.is_empty() {
+        return Err("Enable at least one port forwarding rule before starting tunnels.".to_owned());
+    }
+
+    let mut args = build_ssh_base_args(host, all_hosts, true);
+    let mut rule_ids = Vec::with_capacity(enabled.len());
+    for rule in enabled {
+        if let Some((flag, spec)) = format_forward_flag(rule) {
+            args.push(flag);
+            args.push(spec);
+            rule_ids.push(rule.id);
+        }
+    }
+    args.push(format!("{}@{}", host.username, host.host));
+    Ok((args, rule_ids))
+}
+
+pub(crate) fn build_copyable_ssh_command(
+    host: &SshHostProfile,
+    all_hosts: &[SshHostProfile],
+    include_tunnels: bool,
+) -> String {
+    let mut parts = vec!["ssh".to_owned()];
+    if host.port != 22 {
+        parts.push("-p".to_owned());
+        parts.push(host.port.to_string());
+    }
+    if host.auth == OpsSshAuth::PrivateKey
+        && let Some(key) = host.private_key_path.as_deref()
+    {
+        parts.push("-i".to_owned());
+        parts.push(shell_quote(key));
+    }
+    if let Some(jump) = resolve_proxy_jump(host, all_hosts) {
+        parts.push("-J".to_owned());
+        parts.push(shell_quote(&jump));
+    }
+    if include_tunnels {
+        let enabled: Vec<&PortForwardRule> =
+            host.tunnels.iter().filter(|rule| rule.enabled).collect();
+        if !enabled.is_empty() {
+            parts.push("-N".to_owned());
+            for rule in enabled {
+                if let Some((flag, spec)) = format_forward_flag(rule) {
+                    parts.push(flag);
+                    parts.push(spec);
+                }
+            }
+        }
+    }
+    parts.push(format!("{}@{}", host.username, host.host));
+    parts.join(" ")
+}
+
+fn shell_quote(raw: &str) -> String {
+    if raw
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "/._-~:@".contains(ch))
+    {
+        raw.to_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+pub(crate) fn preflight_local_ports(rules: &[PortForwardRule]) -> Result<(), String> {
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        if !matches!(rule.kind, PortForwardKind::Local | PortForwardKind::Dynamic) {
+            continue;
+        }
+        let bind_addr = format!("{}:{}", rule.bind_host, rule.bind_port);
+        if let Err(error) = TcpListener::bind(&bind_addr) {
+            return Err(format!(
+                "Local port {bind_addr} is already in use or unavailable ({error})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ssh_binary() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "/usr/bin/ssh"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ssh"
+    }
+}
+
+fn update_and_emit(
+    app: &AppHandle,
+    statuses: &Arc<Mutex<HashMap<Uuid, HostTunnelRuntime>>>,
+    runtime: HostTunnelRuntime,
+) {
+    if let Ok(mut guard) = statuses.lock() {
+        guard.insert(runtime.host_id, runtime.clone());
+    }
+    let _ = app.emit(TUNNEL_STATUS_EVENT, runtime);
+}
+
+fn is_ready_log_line(line: &str) -> bool {
+    line.contains("Entering interactive session")
+        || line.contains("Local forwarding listening on")
+        || line.contains("Allocated port")
+        || line.contains("forwarding success")
+}
+
+fn summarize_error_line(lines: &VecDeque<String>) -> Option<String> {
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("debug1:") || trimmed.starts_with("debug2:") {
+            continue;
+        }
+        return Some(trimmed.to_owned());
+    }
+    lines.back().cloned()
+}
+
+impl OpsTunnelManager {
+    pub(crate) fn list_statuses(&self) -> Vec<HostTunnelRuntime> {
+        self.statuses
+            .lock()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_active(&self, host_id: Uuid) -> bool {
+        self.running
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(&host_id))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn connect(
+        &self,
+        app: AppHandle,
+        host: &SshHostProfile,
+        all_hosts: &[SshHostProfile],
+    ) -> Result<HostTunnelRuntime, String> {
+        let (args, active_rule_ids) = build_tunnel_args(host, all_hosts)?;
+        let secret = match host.auth {
+            OpsSshAuth::Agent => None,
+            OpsSshAuth::PrivateKey | OpsSshAuth::Password => credentials::load_secret(host.id)?,
+        };
+        if host.auth == OpsSshAuth::Password && secret.is_none() {
+            return Err("Save the SSH password before starting tunnels for this host.".to_owned());
+        }
+
+        // Stop any existing runner before checking ports so we don't collide with ourselves.
+        self.disconnect_internal(host.id);
+        preflight_local_ports(&host.tunnels)?;
+
+        let cancel = CancellationToken::new();
+        let child_cancel = cancel.clone();
+        if let Ok(mut guard) = self.running.lock() {
+            guard.insert(host.id, RunningTunnel { cancel });
+        }
+
+        let initial = HostTunnelRuntime {
+            host_id: host.id,
+            state: TunnelConnectionState::Connecting,
+            active_rule_ids: active_rule_ids.clone(),
+            connected_at: None,
+            last_error: None,
+            recent_logs: vec![format!(
+                "Starting {} tunnel(s) via {}@{}:{}…",
+                active_rule_ids.len(),
+                host.username,
+                host.host,
+                host.port
+            )],
+        };
+        update_and_emit(&app, &self.statuses, initial.clone());
+
+        let statuses = Arc::clone(&self.statuses);
+        let host_id = host.id;
+        let auto_reconnect = host.auto_reconnect;
+        let rules_for_preflight = host.tunnels.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let mut attempt: usize = 0;
+            let mut logs: VecDeque<String> = VecDeque::with_capacity(MAX_LOG_LINES);
+
+            loop {
+                if child_cancel.is_cancelled() {
+                    break;
+                }
+
+                if attempt > 0 {
+                    let wait_secs = BACKOFF_SECONDS
+                        .get(attempt.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(15);
+                    push_log(&mut logs, format!("Reconnecting in {wait_secs}s…"));
+                    update_and_emit(
+                        &app,
+                        &statuses,
+                        HostTunnelRuntime {
+                            host_id,
+                            state: TunnelConnectionState::Reconnecting,
+                            active_rule_ids: active_rule_ids.clone(),
+                            connected_at: None,
+                            last_error: summarize_error_line(&logs),
+                            recent_logs: logs.iter().cloned().collect(),
+                        },
+                    );
+                    tokio::select! {
+                        () = child_cancel.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    }
+                    if child_cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Err(port_err) = preflight_local_ports(&rules_for_preflight) {
+                        push_log(&mut logs, port_err.clone());
+                        update_and_emit(
+                            &app,
+                            &statuses,
+                            HostTunnelRuntime {
+                                host_id,
+                                state: TunnelConnectionState::Error,
+                                active_rule_ids: Vec::new(),
+                                connected_at: None,
+                                last_error: Some(port_err),
+                                recent_logs: logs.iter().cloned().collect(),
+                            },
+                        );
+                        break;
+                    }
+                }
+
+                let askpass = match secret.as_deref() {
+                    Some(value) => match crate::connection_security::start_ops_askpass(value) {
+                        Ok(helper) => Some(helper),
+                        Err(error) => {
+                            push_log(&mut logs, error.clone());
+                            update_and_emit(
+                                &app,
+                                &statuses,
+                                HostTunnelRuntime {
+                                    host_id,
+                                    state: TunnelConnectionState::Error,
+                                    active_rule_ids: Vec::new(),
+                                    connected_at: None,
+                                    last_error: Some(error),
+                                    recent_logs: logs.iter().cloned().collect(),
+                                },
+                            );
+                            break;
+                        }
+                    },
+                    None => None,
+                };
+
+                let mut cmd = Command::new(ssh_binary());
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+
+                if let Some(helper) = &askpass {
+                    cmd.env("SSH_ASKPASS", &helper.executable)
+                        .env("SSH_ASKPASS_REQUIRE", "force")
+                        .env("DISPLAY", "nodalstudio:0")
+                        .env("NODAL_SSH_ASKPASS", "1")
+                        .env("NODAL_SSH_ASKPASS_SOCKET", &helper.socket)
+                        .env("NODAL_SSH_ASKPASS_TOKEN", &helper.token);
+                }
+
+                let mut child = match cmd.spawn() {
+                    Ok(proc) => proc,
+                    Err(error) => {
+                        let msg = format!("Could not launch ssh: {error}");
+                        push_log(&mut logs, msg.clone());
+                        update_and_emit(
+                            &app,
+                            &statuses,
+                            HostTunnelRuntime {
+                                host_id,
+                                state: TunnelConnectionState::Error,
+                                active_rule_ids: Vec::new(),
+                                connected_at: None,
+                                last_error: Some(msg),
+                                recent_logs: logs.iter().cloned().collect(),
+                            },
+                        );
+                        break;
+                    }
+                };
+
+                let mut stderr_lines = child.stderr.take().map(|err| BufReader::new(err).lines());
+                let mut marked_connected = false;
+                let ready_timer = tokio::time::sleep(Duration::from_secs(2));
+                tokio::pin!(ready_timer);
+
+                let exit_status = loop {
+                    tokio::select! {
+                        () = child_cancel.cancelled() => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            break None;
+                        }
+                        () = &mut ready_timer, if !marked_connected => {
+                            marked_connected = true;
+                            attempt = 0;
+                            update_and_emit(
+                                &app,
+                                &statuses,
+                                HostTunnelRuntime {
+                                    host_id,
+                                    state: TunnelConnectionState::Connected,
+                                    active_rule_ids: active_rule_ids.clone(),
+                                    connected_at: Some(now_epoch_ms()),
+                                    last_error: None,
+                                    recent_logs: logs.iter().cloned().collect(),
+                                },
+                            );
+                        }
+                        line = async {
+                            match &mut stderr_lines {
+                                Some(reader) => reader.next_line().await.ok().flatten(),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(text) = line {
+                                let ready = is_ready_log_line(&text);
+                                push_log(&mut logs, text);
+                                if ready && !marked_connected {
+                                    marked_connected = true;
+                                    attempt = 0;
+                                    update_and_emit(
+                                        &app,
+                                        &statuses,
+                                        HostTunnelRuntime {
+                                            host_id,
+                                            state: TunnelConnectionState::Connected,
+                                            active_rule_ids: active_rule_ids.clone(),
+                                            connected_at: Some(now_epoch_ms()),
+                                            last_error: None,
+                                            recent_logs: logs.iter().cloned().collect(),
+                                        },
+                                    );
+                                }
+                            } else {
+                                stderr_lines = None;
+                            }
+                        }
+                        status = child.wait() => {
+                            break Some(status);
+                        }
+                    }
+                };
+
+                drop(askpass);
+
+                if child_cancel.is_cancelled() {
+                    update_and_emit(&app, &statuses, HostTunnelRuntime::disconnected(host_id));
+                    break;
+                }
+
+                let reason = match exit_status {
+                    Some(Ok(code)) => summarize_error_line(&logs)
+                        .unwrap_or_else(|| format!("SSH tunnel exited ({code}).")),
+                    Some(Err(err)) => format!("SSH tunnel wait error: {err}"),
+                    None => "SSH tunnel disconnected.".to_owned(),
+                };
+                push_log(&mut logs, reason.clone());
+
+                if !auto_reconnect || !marked_connected {
+                    update_and_emit(
+                        &app,
+                        &statuses,
+                        HostTunnelRuntime {
+                            host_id,
+                            state: TunnelConnectionState::Error,
+                            active_rule_ids: Vec::new(),
+                            connected_at: None,
+                            last_error: Some(reason),
+                            recent_logs: logs.iter().cloned().collect(),
+                        },
+                    );
+                    break;
+                }
+
+                attempt = attempt.saturating_add(1);
+            }
+        });
+
+        Ok(initial)
+    }
+
+    fn disconnect_internal(&self, host_id: Uuid) {
+        if let Ok(mut guard) = self.running.lock()
+            && let Some(entry) = guard.remove(&host_id)
+        {
+            entry.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn disconnect(&self, app: &AppHandle, host_id: Uuid) {
+        self.disconnect_internal(host_id);
+        update_and_emit(
+            app,
+            &self.statuses,
+            HostTunnelRuntime::disconnected(host_id),
+        );
+    }
+
+    pub(crate) fn disconnect_all(&self, app: Option<&AppHandle>) {
+        let ids: Vec<Uuid> = self
+            .running
+            .lock()
+            .map(|mut guard| {
+                guard
+                    .drain()
+                    .map(|(id, runner)| {
+                        runner.cancel.cancel();
+                        id
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(handle) = app {
+            for id in ids {
+                update_and_emit(handle, &self.statuses, HostTunnelRuntime::disconnected(id));
+            }
+        }
+    }
+}
+
+fn push_log(logs: &mut VecDeque<String>, line: String) {
+    if logs.len() >= MAX_LOG_LINES {
+        logs.pop_front();
+    }
+    logs.push_back(line);
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    pub remote_info: Option<String>,
+}
+
+pub(crate) fn build_test_args(
+    host: &SshHostProfile,
+    all_hosts: &[SshHostProfile],
+    has_secret: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_owned(),
+        host.port.to_string(),
+        "-T".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=8".to_owned(),
+        "-o".to_owned(),
+        "ConnectionAttempts=1".to_owned(),
+        "-o".to_owned(),
+        "NumberOfPasswordPrompts=1".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=accept-new".to_owned(),
+    ];
+
+    if !has_secret {
+        args.push("-o".to_owned());
+        args.push("BatchMode=yes".to_owned());
+    }
+
+    match host.auth {
+        OpsSshAuth::Agent => {}
+        OpsSshAuth::PrivateKey => {
+            if let Some(key_path) = host.private_key_path.as_deref() {
+                let expanded = expand_key_path(key_path);
+                args.push("-i".to_owned());
+                args.push(expanded.to_string_lossy().into_owned());
+                args.push("-o".to_owned());
+                args.push("IdentitiesOnly=yes".to_owned());
+            }
+        }
+        OpsSshAuth::Password => {
+            args.push("-o".to_owned());
+            args.push("PubkeyAuthentication=no".to_owned());
+            args.push("-o".to_owned());
+            args.push("PreferredAuthentications=password,keyboard-interactive".to_owned());
+        }
+    }
+
+    if let Some(jump) = resolve_proxy_jump(host, all_hosts) {
+        args.push("-J".to_owned());
+        args.push(jump);
+    }
+
+    args.push(format!("{}@{}", host.username.trim(), host.host.trim()));
+    args.push("uname -sm 2>/dev/null || echo ok".to_owned());
+    args
+}
+
+fn validate_test_input(host: &SshHostProfile, secret: Option<&str>) -> Option<String> {
+    if host.host.trim().is_empty() {
+        return Some("Host / IP address is required.".to_owned());
+    }
+    if host.username.trim().is_empty() {
+        return Some("Username is required.".to_owned());
+    }
+    if host.port == 0 {
+        return Some("Port must be between 1 and 65535.".to_owned());
+    }
+    if host.auth == OpsSshAuth::PrivateKey {
+        let Some(raw_path) = host
+            .private_key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Some("Select a private key file before testing.".to_owned());
+        };
+        let expanded = expand_key_path(raw_path);
+        if !expanded.is_file() {
+            return Some(format!(
+                "Private key file not found: {}",
+                expanded.display()
+            ));
+        }
+    }
+    if host.auth == OpsSshAuth::Password && secret.is_none_or(str::is_empty) {
+        return Some(
+            "Enter a password or keep the saved keychain password before testing.".to_owned(),
+        );
+    }
+    None
+}
+
+pub(crate) async fn test_ssh_connection(
+    host: &SshHostProfile,
+    all_hosts: &[SshHostProfile],
+    secret: Option<String>,
+) -> SshTestResult {
+    let started = Instant::now();
+    let elapsed_ms = |start: Instant| u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+
+    if let Some(message) = validate_test_input(host, secret.as_deref()) {
+        return SshTestResult {
+            ok: false,
+            latency_ms: 0,
+            message,
+            remote_info: None,
+        };
+    }
+
+    let secret_value = secret.filter(|value| !value.is_empty());
+    let askpass = match secret_value.as_deref() {
+        Some(value) => match crate::connection_security::start_ops_askpass(value) {
+            Ok(helper) => Some(helper),
+            Err(error) => {
+                return SshTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    message: error,
+                    remote_info: None,
+                };
+            }
+        },
+        None => None,
+    };
+
+    let args = build_test_args(host, all_hosts, askpass.is_some());
+    let mut cmd = Command::new(ssh_binary());
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if let Some(helper) = &askpass {
+        cmd.env("SSH_ASKPASS", &helper.executable)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "nodalstudio:0")
+            .env("NODAL_SSH_ASKPASS", "1")
+            .env("NODAL_SSH_ASKPASS_SOCKET", &helper.socket)
+            .env("NODAL_SSH_ASKPASS_TOKEN", &helper.token);
+    }
+
+    let child = match cmd.spawn() {
+        Ok(proc) => proc,
+        Err(error) => {
+            return SshTestResult {
+                ok: false,
+                latency_ms: elapsed_ms(started),
+                message: format!("Could not launch ssh: {error}"),
+                remote_info: None,
+            };
+        }
+    };
+
+    let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()).await;
+    drop(askpass);
+    interpret_test_output(output, elapsed_ms(started))
+}
+
+fn interpret_test_output(
+    output: Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
+    latency_ms: u64,
+) -> SshTestResult {
+    match output {
+        Ok(Ok(result)) if result.status.success() => {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let remote_info = stdout
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("ok"))
+                .map(|line| line.chars().take(80).collect());
+            SshTestResult {
+                ok: true,
+                latency_ms,
+                message: "SSH connection succeeded.".to_owned(),
+                remote_info,
+            }
+        }
+        Ok(Ok(result)) => {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let lines: VecDeque<String> = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let message = summarize_error_line(&lines)
+                .or_else(|| lines.back().cloned())
+                .unwrap_or_else(|| format!("SSH exited with status {}.", result.status));
+            SshTestResult {
+                ok: false,
+                latency_ms,
+                message,
+                remote_info: None,
+            }
+        }
+        Ok(Err(error)) => SshTestResult {
+            ok: false,
+            latency_ms,
+            message: format!("SSH connection test failed: {error}"),
+            remote_info: None,
+        },
+        Err(_) => SshTestResult {
+            ok: false,
+            latency_ms,
+            message: "Connection timed out after 12s.".to_owned(),
+            remote_info: None,
+        },
+    }
+}

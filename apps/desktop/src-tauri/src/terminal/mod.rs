@@ -12,8 +12,12 @@ use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::code_view::review::ReviewState;
+use crate::ops::{
+    OpsState, catalog::OpsSshAuth, credentials as ops_credentials, load_host_and_all,
+    tunnel::build_ssh_base_args,
+};
 use session::{PtySession, TerminalStreamEvent};
-use shell::{ShellProfile, list_profiles, resolve_initial_cwd};
+use shell::{ShellProfile, build_command, list_profiles, resolve_home_dir, resolve_initial_cwd};
 
 const MAX_SESSIONS: usize = 32;
 
@@ -79,6 +83,7 @@ pub(crate) struct TerminalSpawnInput {
     pub cwd: Option<String>,
     pub relative_path: Option<String>,
     pub shell: Option<String>,
+    pub ssh_host_id: Option<Uuid>,
     pub cols: u16,
     pub rows: u16,
     pub env: Option<HashMap<String, String>>,
@@ -104,6 +109,7 @@ pub(crate) fn terminal_spawn(
     app: AppHandle,
     state: State<'_, TerminalState>,
     review: State<'_, ReviewState>,
+    ops: State<'_, OpsState>,
     input: TerminalSpawnInput,
     events: Channel<TerminalStreamEvent>,
 ) -> Result<TerminalSpawnResult, String> {
@@ -120,30 +126,84 @@ pub(crate) fn terminal_spawn(
     }
 
     let session_id = Uuid::new_v4();
-    let active_project_root = review.active_project_root();
-    let cwd = resolve_initial_cwd(
-        input.cwd.as_deref(),
-        input.relative_path.as_deref(),
-        active_project_root,
-    );
     let version = app.package_info().version.to_string();
     let sessions_ref = Arc::clone(&state.sessions);
 
-    let outcome = PtySession::spawn(
-        session_id,
-        cwd,
-        input.shell.as_deref(),
-        input.cols,
-        input.rows,
-        &version,
-        input.env.as_ref(),
-        move |event| events.send(event).is_ok(),
-        move |finished_id| {
-            if let Ok(mut guard) = sessions_ref.lock() {
-                guard.remove(&finished_id);
-            }
-        },
-    )?;
+    let outcome = if let Some(ssh_host_id) = input.ssh_host_id {
+        let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
+        let mut args = build_ssh_base_args(&host, &all_hosts, false);
+        args.push(format!("{}@{}", host.username, host.host));
+
+        let secret = match host.auth {
+            OpsSshAuth::Agent => None,
+            OpsSshAuth::PrivateKey | OpsSshAuth::Password => ops_credentials::load_secret(host.id)?,
+        };
+        let askpass = match secret.as_deref() {
+            Some(value) => Some(crate::connection_security::start_ops_askpass(value)?),
+            None => None,
+        };
+
+        let mut env_map = input.env.unwrap_or_default();
+        if let Some(helper) = &askpass {
+            env_map.insert(
+                "SSH_ASKPASS".to_owned(),
+                helper.executable.to_string_lossy().into_owned(),
+            );
+            env_map.insert("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned());
+            env_map.insert("DISPLAY".to_owned(), "nodalstudio:0".to_owned());
+            env_map.insert("NODAL_SSH_ASKPASS".to_owned(), "1".to_owned());
+            env_map.insert(
+                "NODAL_SSH_ASKPASS_SOCKET".to_owned(),
+                helper.socket.to_string_lossy().into_owned(),
+            );
+            env_map.insert("NODAL_SSH_ASKPASS_TOKEN".to_owned(), helper.token.clone());
+        }
+
+        #[cfg(target_os = "macos")]
+        let ssh_program = "/usr/bin/ssh";
+        #[cfg(not(target_os = "macos"))]
+        let ssh_program = "ssh";
+
+        let cwd = resolve_home_dir();
+        let command = build_command(ssh_program, &args, &cwd, &version, Some(&env_map));
+        PtySession::spawn_command(
+            session_id,
+            cwd,
+            host.name,
+            command,
+            input.cols,
+            input.rows,
+            askpass,
+            move |event| events.send(event).is_ok(),
+            move |finished_id| {
+                if let Ok(mut guard) = sessions_ref.lock() {
+                    guard.remove(&finished_id);
+                }
+            },
+        )?
+    } else {
+        let active_project_root = review.active_project_root();
+        let cwd = resolve_initial_cwd(
+            input.cwd.as_deref(),
+            input.relative_path.as_deref(),
+            active_project_root,
+        );
+        PtySession::spawn(
+            session_id,
+            cwd,
+            input.shell.as_deref(),
+            input.cols,
+            input.rows,
+            &version,
+            input.env.as_ref(),
+            move |event| events.send(event).is_ok(),
+            move |finished_id| {
+                if let Ok(mut guard) = sessions_ref.lock() {
+                    guard.remove(&finished_id);
+                }
+            },
+        )?
+    };
 
     if let Err(error) = state.insert(session_id, Arc::clone(&outcome.session)) {
         outcome.session.kill();

@@ -73,3 +73,4 @@ export { defaultAppSettings, defaultDataSourceSettings, defaultEffectiveSettings
 export type * from "./knowledge-types";
 export type * from "./code-review";
 export type * from "./terminal";
+export type * from "./ops";

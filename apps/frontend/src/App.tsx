@@ -194,6 +194,8 @@ export function App() {
   const codeSidebarId = useId();
   const [codeOutlineExpanded, setCodeOutlineExpanded] = useState(false);
   const codeOutlineId = useId();
+  const [terminalSidebarExpanded, setTerminalSidebarExpanded] = useState(true);
+  const terminalSidebarId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
   const terminalRequestSeq = useRef(0);
@@ -1314,6 +1316,10 @@ export function App() {
           setCodeSidebarExpanded((expanded) => !expanded);
           return;
         }
+        if (mode === "terminal") {
+          setTerminalSidebarExpanded((expanded) => !expanded);
+          return;
+        }
         return toggleLeftSidebar();
       case "toggle-right": return toggleRightInspector();
       case "fit": window.dispatchEvent(new Event("nodalstudio:fit-canvas")); return;
@@ -1397,6 +1403,11 @@ export function App() {
         return;
       }
       if (inTerminal) {
+        if (matchesCodeShortcut(event, "Mod+B", appleKeyboard)) {
+          event.preventDefault();
+          if (!event.repeat) setTerminalSidebarExpanded((expanded) => !expanded);
+          return;
+        }
         const settingsBinding = appShortcut(bindings.openSettings);
         if (settingsBinding && matchesShortcut(event, settingsBinding)) {
           event.preventDefault();
@@ -1423,7 +1434,7 @@ export function App() {
         if (!event.repeat) runWorkspaceCommand(action[0]);
         return;
       }
-      if (mode === "code" && matchesCodeShortcut(event, "Mod+B", appleKeyboard)) {
+      if ((mode === "code" || mode === "terminal") && matchesCodeShortcut(event, "Mod+B", appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) runWorkspaceCommand("toggle-left");
         return;
@@ -1462,17 +1473,24 @@ export function App() {
     <I18nProvider value={i18n}>
     <main inert={ddlPreviewOpen || undefined} aria-hidden={ddlPreviewOpen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`}>
       <header className="topbar" data-code-workspace={mode === "code" || mode === "terminal" || undefined} data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}>
-        {mode !== "terminal" && <HeaderSidebarToggle
+        <HeaderSidebarToggle
           side="left"
           buttonRef={leftSidebarToggle}
-          expanded={mode === "code" ? codeSidebarExpanded : leftPanel.expanded}
-          controls={mode === "code" ? codeSidebarId : undefined}
-          label={mode === "code" ? t(codeSidebarExpanded ? "codeReview.hideSidebar" : "codeReview.showSidebar") : undefined}
+          expanded={mode === "code" ? codeSidebarExpanded : mode === "terminal" ? terminalSidebarExpanded : leftPanel.expanded}
+          controls={mode === "code" ? codeSidebarId : mode === "terminal" ? terminalSidebarId : undefined}
+          label={
+            mode === "code"
+              ? t(codeSidebarExpanded ? "codeReview.hideSidebar" : "codeReview.showSidebar")
+              : mode === "terminal"
+                ? t(terminalSidebarExpanded ? "ops.hideSidebar" : "ops.showSidebar")
+                : undefined
+          }
           onToggle={() => {
             if (mode === "code") setCodeSidebarExpanded((expanded) => !expanded);
+            else if (mode === "terminal") setTerminalSidebarExpanded((expanded) => !expanded);
             else setLeftPanel((current) => ({ ...current, expanded: !current.expanded }));
           }}
-        />}
+        />
         <span className="visually-hidden" data-testid="runtime-badge"
           title={runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}>
           {runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}
@@ -1683,6 +1701,10 @@ export function App() {
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <TerminalWorkspace
                 api={platform.terminal}
+                opsApi={platform.ops}
+                sidebarId={terminalSidebarId}
+                sidebarOpen={terminalSidebarExpanded}
+                setSidebarOpen={setTerminalSidebarExpanded}
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
                 activeProjectName={activeCodeProject.data?.name}

@@ -10,6 +10,7 @@ export interface TerminalSpawnInput {
   cwd?: string;
   relativePath?: string;
   shell?: string;
+  sshHostId?: string;
   cols: number;
   rows: number;
   env?: Record<string, string>;

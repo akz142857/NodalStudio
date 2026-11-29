@@ -296,7 +296,7 @@ export function TerminalTabBar({
         }}
       >
         <span className="terminal-tab-icon" aria-hidden="true">
-          <ActionIcon name="terminal" />
+          <ActionIcon name={activePane?.sshHostId ? "server" : "terminal"} />
         </span>
 
         {(oscColor || tab.color !== "none") && (

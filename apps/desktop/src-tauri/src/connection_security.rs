@@ -163,6 +163,40 @@ impl Askpass {
     }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) struct OpsAskpass {
+    _directory: tempfile::TempDir,
+    _askpass: Askpass,
+    pub(crate) executable: PathBuf,
+    pub(crate) socket: PathBuf,
+    pub(crate) token: String,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn start_ops_askpass(secret: &str) -> Result<OpsAskpass, String> {
+    let directory = tempfile::Builder::new()
+        .prefix("nodal-ops-ssh-")
+        .tempdir()
+        .map_err(|_| "Unable to create private directory for SSH authentication.".to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| "Unable to secure private SSH authentication directory.".to_owned())?;
+    }
+    let executable = askpass_executable()?;
+    let askpass = Askpass::start(directory.path(), secret)?;
+    let socket = askpass.socket.clone();
+    let token = askpass.token.clone();
+    Ok(OpsAskpass {
+        _directory: directory,
+        _askpass: askpass,
+        executable,
+        socket,
+        token,
+    })
+}
+
 /// Returns before Tauri initializes when launched by OpenSSH for credential input.
 pub fn run_askpass_helper() -> bool {
     if std::env::var("NODAL_SSH_ASKPASS").as_deref() != Ok("1") {
