@@ -210,10 +210,7 @@ pub(crate) async fn factory_reset(
         delete_secret(CLOUD_REFRESH_KEYRING_SERVICE, profile.id)?;
     }
     code_view::review::reset_local_data(&app, &review).await;
-    #[cfg(all(
-        target_os = "macos",
-        any(feature = "code-extensions", feature = "code-syntax-only")
-    ))]
+    #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
     let affected = state
         .store

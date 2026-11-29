@@ -116,7 +116,7 @@ pub(super) struct Project {
     pub(super) eslint: super::eslint::EslintSession,
     #[cfg(all(
         target_os = "macos",
-        feature = "code-extensions",
+        not(feature = "code-syntax-only"),
         not(feature = "mac-app-store")
     ))]
     pub(super) debugger: super::python_debug::DebugSession,
@@ -465,7 +465,7 @@ impl ReviewSession {
             old.eslint.close();
             #[cfg(all(
                 target_os = "macos",
-                feature = "code-extensions",
+                not(feature = "code-syntax-only"),
                 not(feature = "mac-app-store")
             ))]
             old.debugger.close();
@@ -482,10 +482,7 @@ impl Drop for Project {
 }
 
 impl Project {
-    #[cfg(all(
-        target_os = "macos",
-        any(feature = "code-extensions", feature = "code-syntax-only")
-    ))]
+    #[cfg(target_os = "macos")]
     pub(super) fn key(&self) -> &str {
         &self.info.key
     }
@@ -539,7 +536,7 @@ impl Project {
             eslint: super::eslint::EslintSession::default(),
             #[cfg(all(
                 target_os = "macos",
-                feature = "code-extensions",
+                not(feature = "code-syntax-only"),
                 not(feature = "mac-app-store")
             ))]
             debugger: super::python_debug::DebugSession::default(),

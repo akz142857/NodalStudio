@@ -857,7 +857,7 @@ fn get_runtime_info(app: tauri::AppHandle) -> RuntimeInfo {
         terminal_available: cfg!(not(feature = "mac-app-store")),
         code_extensions: if cfg!(all(target_os = "macos", feature = "code-syntax-only")) {
             CodeExtensions::Syntax
-        } else if cfg!(all(target_os = "macos", feature = "code-extensions")) {
+        } else if cfg!(target_os = "macos") {
             CodeExtensions::Full
         } else {
             CodeExtensions::Disabled
@@ -2501,76 +2501,61 @@ pub fn run() {
                 code_view::review::read_code_review_file,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::python_debug::prepare_python_debug,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::python_debug::start_python_debug,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::python_debug::control_python_debug,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::python_debug::stop_python_debug,
-                #[cfg(all(
-                    target_os = "macos",
-                    any(feature = "code-extensions", feature = "code-syntax-only")
-                ))]
+                #[cfg(target_os = "macos")]
                 code_view::extensions::list_code_extensions,
-                #[cfg(all(target_os = "macos", feature = "code-extensions"))]
+                #[cfg(all(target_os = "macos", not(feature = "code-syntax-only")))]
                 code_view::extensions::install_code_extension,
-                #[cfg(all(
-                    target_os = "macos",
-                    any(feature = "code-extensions", feature = "code-syntax-only")
-                ))]
+                #[cfg(target_os = "macos")]
                 code_view::extensions::syntax_catalog::list_code_syntax_catalog,
-                #[cfg(all(
-                    target_os = "macos",
-                    any(feature = "code-extensions", feature = "code-syntax-only")
-                ))]
+                #[cfg(target_os = "macos")]
                 code_view::extensions::syntax_catalog::enable_bundled_code_syntax,
-                #[cfg(all(
-                    target_os = "macos",
-                    any(feature = "code-extensions", feature = "code-syntax-only")
-                ))]
+                #[cfg(target_os = "macos")]
                 code_view::extensions::change_code_extension,
-                #[cfg(all(
-                    target_os = "macos",
-                    any(feature = "code-extensions", feature = "code-syntax-only")
-                ))]
+                #[cfg(target_os = "macos")]
                 code_view::extensions::prepare_code_extension,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::extensions::open_vsx::search_code_open_vsx,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::extensions::open_vsx::detail_code_open_vsx,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::extensions::open_vsx::check_code_open_vsx_updates,
                 #[cfg(all(
                     target_os = "macos",
-                    feature = "code-extensions",
+                    not(feature = "code-syntax-only"),
                     not(feature = "mac-app-store")
                 ))]
                 code_view::extensions::open_vsx::install_code_open_vsx,

@@ -1,5 +1,5 @@
 //! Extension storage and capability checks for the macOS Code workspace.
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 pub(crate) mod open_vsx;
 pub(crate) mod syntax_catalog;
 
@@ -10,25 +10,25 @@ use std::{
     sync::RwLock,
 };
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 use {
     std::{fs::OpenOptions, io::Write},
     zip::ZipArchive,
 };
 
 use super::review::ReviewState;
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 use crate::file_access::{SelectionKind, pick_workspace_path_from};
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 use crate::{AppState, effective_settings};
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const OFFLINE: &str = "openVsxOffline";
 const INVALID: &str = "extensionInvalid";
 const LIMIT: &str = "extensionLimit";
@@ -36,39 +36,39 @@ const STORAGE: &str = "extensionStorage";
 const DISABLED: &str = "extensionDisabled";
 const UNSUPPORTED: &str = "extensionUnsupported";
 const CHANGED: &str = "extensionChanged";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const MAX_ARCHIVE: u64 = 32 * 1024 * 1024;
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY: u64 = 2 * 1024 * 1024;
 const MAX_INSTALLED: usize = 32;
 static STORAGE_LOCK: RwLock<()> = RwLock::new(());
 #[cfg(feature = "code-syntax-only")]
 const STORAGE_DIRECTORY: &str = "code-syntax-extensions";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const STORAGE_DIRECTORY: &str = "code-extensions-preview";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const ESLINT_ID: &str = "dbaeumer.vscode-eslint";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const ESLINT_VERSION: &str = "3.0.34";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const ESLINT_ARCHIVE_SHA256: &str =
     "ca5334d46f6a39079e751ef4601bfc9f86bc3a46483e87291ec609239d161308";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const ESLINT_SERVER: &str = "server/out/eslintServer.js";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const ESLINT_SERVER_SHA256: &str =
     "baf39a57d3e04d63140a1d606b76042ccca304309846b2b0374c60d1caacbdb2";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const PYTHON_DEBUGGER_ID: &str = "ms-python.debugpy";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const PYTHON_DEBUGGER_VERSION: &str = "2026.6.0";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const PYTHON_DEBUGGER_SHA256: &str =
     "a5b8169877cbc836b997d7066e8dac164484c976df1c76cd6c0b0ef66a0163a2";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const PYTHON_DEBUGGER_ARCHIVE: &str = "debugpy.vsix";
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 const PYTHON_ADAPTER: &str = "extension/bundled/libs/debugpy/adapter";
 
 #[derive(Deserialize)]
@@ -130,11 +130,11 @@ struct Grammar {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Capability {
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     Diagnostics,
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     Eslint,
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     PythonDebugger,
     Syntax,
     Unsupported,
@@ -154,7 +154,7 @@ struct Receipt {
 enum PackageSource {
     #[default]
     Local,
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     OpenVsx,
     #[cfg(feature = "code-syntax-only")]
     OpenVsxSyntax,
@@ -187,7 +187,7 @@ pub(crate) struct GrammarDependency {
 #[derive(Serialize)]
 #[serde(tag = "capability", rename_all = "camelCase")]
 pub(crate) enum Prepared {
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     Diagnostics { script: String },
     #[serde(rename_all = "camelCase")]
     Syntax {
@@ -300,7 +300,7 @@ fn usable_grammar<'a>(
 }
 
 fn capabilities(manifest: &Manifest, root: Option<&Path>) -> (Capability, Vec<Language>) {
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     if manifest.version == PYTHON_DEBUGGER_VERSION
         && package_id(&manifest.publisher, &manifest.name).is_ok_and(|id| id == PYTHON_DEBUGGER_ID)
         && manifest
@@ -333,14 +333,14 @@ fn capabilities(manifest: &Manifest, root: Option<&Path>) -> (Capability, Vec<La
         Some(path) => package_asset(path, file, suffixes).is_some(),
         None => asset_path(file, suffixes).is_some(),
     };
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     if manifest.version == ESLINT_VERSION
         && package_id(&manifest.publisher, &manifest.name).is_ok_and(|id| id == ESLINT_ID)
         && asset_exists(ESLINT_SERVER, &["js"])
     {
         return (Capability::Eslint, Vec::new());
     }
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     if manifest
         .browser
         .as_deref()
@@ -378,7 +378,7 @@ fn installation(path: &Path, project_key: &str) -> Result<Extension, String> {
     let receipt: Receipt =
         serde_json::from_slice(&bounded_file(&path.join("installation.json"), 16 * 1024)?)
             .map_err(|_| STORAGE)?;
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     let capability = match capability {
         Capability::Eslint if receipt.sha256 != ESLINT_ARCHIVE_SHA256 => Capability::Unsupported,
         Capability::PythonDebugger
@@ -405,12 +405,12 @@ fn installation(path: &Path, project_key: &str) -> Result<Extension, String> {
     })
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn unpack(source: &[u8], target: &Path) -> Result<(), String> {
     unpack_prefix(source, target, Path::new("extension"))
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn unpack_prefix(source: &[u8], target: &Path, prefix: &Path) -> Result<(), String> {
     let mut archive = ZipArchive::new(io::Cursor::new(source)).map_err(|_| INVALID)?;
     if archive.len() > 2048 {
@@ -452,7 +452,7 @@ fn unpack_prefix(source: &[u8], target: &Path, prefix: &Path) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 pub(super) fn python_adapter(app: &AppHandle, key: &str, target: &Path) -> Result<PathBuf, String> {
     let archive = {
         let _lock = STORAGE_LOCK.read().map_err(|_| STORAGE)?;
@@ -501,14 +501,14 @@ pub(crate) async fn remove_all_storage(app: &AppHandle) {
     .await;
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 pub(super) struct EslintServer {
     pub(super) entry: PathBuf,
     pub(super) script: Vec<u8>,
     pub(super) version: String,
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 pub(super) fn eslint_server(
     app: &AppHandle,
     key: &str,
@@ -549,7 +549,7 @@ fn installed_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn install(root: &Path, archive_path: &Path, project_key: &str) -> Result<Extension, String> {
     if archive_path
         .extension()
@@ -575,7 +575,7 @@ fn install(root: &Path, archive_path: &Path, project_key: &str) -> Result<Extens
     Ok(extension)
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn stage_package(
     root: &Path,
     source: &[u8],
@@ -625,7 +625,7 @@ fn install_staged(
     Ok(extension)
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn newer(version: &str, previous: &str) -> bool {
     let (Ok(version), Ok(previous)) = (
         semver::Version::parse(version),
@@ -636,13 +636,13 @@ fn newer(version: &str, previous: &str) -> bool {
     version.cmp_precedence(&previous).is_gt()
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn compatible_update(current: Capability, incoming: Capability) -> bool {
     incoming != Capability::Unsupported
         && (current == Capability::Unsupported || current == incoming)
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 fn replace_staged(
     stage: &Path,
     destination: &Path,
@@ -726,7 +726,7 @@ pub(crate) async fn list_code_extensions(
     .await
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 #[tauri::command]
 pub(crate) async fn install_code_extension(
     app: AppHandle,
@@ -760,18 +760,18 @@ pub(crate) async fn change_code_extension(
     if !has_valid_id(&id) {
         return Err(INVALID.into());
     }
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     let project = state.project(project_id)?;
     with_storage_write(app, &state, project_id, move |root, key| {
         let path = root.join(&id);
         if matches!(action, ExtensionAction::Uninstall) {
-            #[cfg(feature = "code-extensions")]
+            #[cfg(not(feature = "code-syntax-only"))]
             let parsed = installation(&path, key).ok();
             if path.exists() {
                 let temp = tempfile::tempdir_in(root).map_err(|_| STORAGE)?;
                 fs::rename(&path, temp.path().join("removed")).map_err(|_| STORAGE)?;
             }
-            #[cfg(feature = "code-extensions")]
+            #[cfg(not(feature = "code-syntax-only"))]
             if id == ESLINT_ID
                 || parsed
                     .as_ref()
@@ -779,7 +779,7 @@ pub(crate) async fn change_code_extension(
             {
                 project.eslint.revoke_extension();
             }
-            #[cfg(feature = "code-extensions")]
+            #[cfg(not(feature = "code-syntax-only"))]
             if id == PYTHON_DEBUGGER_ID {
                 project.debugger.stop(None);
             }
@@ -801,11 +801,11 @@ pub(crate) async fn change_code_extension(
                 {
                     return Err(STORAGE.into());
                 }
-                #[cfg(feature = "code-extensions")]
+                #[cfg(not(feature = "code-syntax-only"))]
                 if item.capability == Capability::Eslint {
                     project.eslint.revoke_extension();
                 }
-                #[cfg(feature = "code-extensions")]
+                #[cfg(not(feature = "code-syntax-only"))]
                 if item.capability == Capability::PythonDebugger {
                     project.debugger.stop(None);
                 }
@@ -844,7 +844,7 @@ pub(crate) async fn prepare_code_extension(
             String::from_utf8(bounded_file(path, MAX_ENTRY)?).map_err(|_| INVALID.to_owned())
         };
         match item.capability {
-            #[cfg(feature = "code-extensions")]
+            #[cfg(not(feature = "code-syntax-only"))]
             Capability::Diagnostics if language == "markdown" => {
                 let entry = manifest
                     .browser
@@ -886,7 +886,7 @@ pub(crate) async fn prepare_code_extension(
     .await
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 async fn online(app: &AppState) -> Result<(), String> {
     if effective_settings(&app.store, None)
         .await?
@@ -900,7 +900,7 @@ async fn online(app: &AppState) -> Result<(), String> {
     }
 }
 
-#[cfg(feature = "code-extensions")]
+#[cfg(not(feature = "code-syntax-only"))]
 async fn while_online<T>(
     app: &AppState,
     request: impl std::future::Future<Output = Result<T, String>>,
@@ -921,7 +921,7 @@ async fn while_online<T>(
     }
 }
 
-#[cfg(all(test, feature = "code-extensions"))]
+#[cfg(all(test, not(feature = "code-syntax-only")))]
 mod tests {
     use super::*;
 
@@ -950,7 +950,7 @@ mod tests {
         archive.finish().unwrap().into_inner()
     }
 
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     fn syntax_package(root: &Path, version: &str, sha256: &str) -> (tempfile::TempDir, Extension) {
         stage_package(
             root,
@@ -984,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     fn update_rechecks_the_installed_package_and_preserves_project_enablement() {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("example.sample");
@@ -1032,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "code-extensions")]
+    #[cfg(not(feature = "code-syntax-only"))]
     fn python_debugger_capability_requires_pinned_version_source_and_digest() {
         let mut archive = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();

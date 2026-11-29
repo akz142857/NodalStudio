@@ -2,10 +2,7 @@ mod analysis;
 mod definition;
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 pub(crate) mod eslint;
-#[cfg(all(
-    target_os = "macos",
-    any(feature = "code-extensions", feature = "code-syntax-only")
-))]
+#[cfg(target_os = "macos")]
 pub(crate) mod extensions;
 #[allow(
     dead_code,
@@ -23,7 +20,7 @@ mod legacy_sql;
 mod projects;
 #[cfg(all(
     target_os = "macos",
-    feature = "code-extensions",
+    not(feature = "code-syntax-only"),
     not(feature = "mac-app-store")
 ))]
 pub(crate) mod python_debug;
