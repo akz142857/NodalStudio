@@ -103,9 +103,13 @@ describe("source settings during recent workspace persistence", () => {
     localStorage.clear();
     window.history.replaceState(null, "", "/");
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
 
   it("keeps source AI configuration and project/managed policy after an app-only save", async () => {
+    vi.stubEnv("VITE_ENABLE_TEAM_CLOUD_SYNC", "true");
     const pending = mount();
     await screen.findByText("Settings test runtime");
     await loadSource("A");

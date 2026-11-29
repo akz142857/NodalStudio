@@ -8,13 +8,17 @@ import { reportSnapshot, reportSemantics } from './test/schema-report-fixture';
 import { discoverySettings } from './test/discovery-fixture';
 const target = reportSnapshot.schemas[0].tables[1];
 const relation: SaveLogicalRelationshipInput = { id: 'relation', sourceId: reportSnapshot.sourceId, name: 'customer', source: {schema: 'public', table: 'orders', columns: ['customer_id']}, target: {schema: 'public', table: 'customers', columns: ['id']}, cardinality: 'manyToOne' };
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 vi.mock('./components/ConnectionPanel',()=>({ConnectionPanel:({onSnapshot}:{onSnapshot:(r:CaptureSnapshotResult)=>void})=><button onClick={()=>onSnapshot({snapshot:reportSnapshot,stored:true,changeSet:null})}>Load review source</button>}));
 vi.mock('./components/SchemaCanvas',()=>({SchemaCanvas:(props:SchemaCanvasProps)=><><button onClick={()=>props.onSelectTable(target)}>Select review table</button>
 <button onClick={()=>void props.onCreateLogicalRelationship?.(relation)}>Create relationship</button>
 <button onClick={()=>void props.onUpdateLogicalRelationship?.(relation)}>Update relationship</button>
 <button onClick={()=>void props.onDeleteLogicalRelationship?.('relation')}>Delete relationship</button></>}));
 it.each(['manual', 'domain-race', 'create', 'update', 'delete', 'delete-missing', 'git', 'git-settings-error', 'cloud', 'portable', 'history', 'semantics'] as const)('stops confirmed-note recall after %s mutation', async(kind)=>{
+  if (kind === 'cloud') vi.stubEnv('VITE_ENABLE_TEAM_CLOUD_SYNC', 'true');
   localStorage.clear(); window.history.replaceState(null, '', '/'); const platform=getPlatform(); const key=target.key;
   let bundle: SemanticBundle={...reportSemantics,annotations:[{sourceId:reportSnapshot.sourceId,objectKey:key,description:'quasarzephyr',tags:[],owner:null,isCore:false,updatedAt:'old'}],knowledge:[{sourceId:reportSnapshot.sourceId,objectKey:key,status:'confirmed',reason:'Confirmed locally',confirmation:{id:'proof',sourceId:reportSnapshot.sourceId,objectKey:key,finalText:'quasarzephyr',descriptionDigest:'old-digest',snapshotId:reportSnapshot.id,fingerprint:reportSnapshot.fingerprint,confirmedAt:'old',basis:{tables:[[key,'table-hash']],relationships:[],notes:[]},origin:{kind:'manualReview',requestId:null,provider:null,model:null,generatedAt:null,evidence:{}}}}]};
   vi.spyOn(platform,'getRuntimeInfo').mockResolvedValue({kind:'desktop',label:'Reuse review',version:'test'});
