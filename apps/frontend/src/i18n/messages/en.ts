@@ -3854,6 +3854,13 @@ export const en = {
   "agent.staleTurnNotice": "Captured on an earlier snapshot or setting. Re-validate before navigating or drafting.",
   "agent.selectTableForDraft": "Select {table} for SQL draft",
   "agent.batchResultTab": "Result {number}",
+  "agent.runInCanvas": "Run & view result",
+  "agent.runningInCanvas": "Running read-only query…",
+  "agent.stopRunInCanvas": "Stop",
+  "agent.autoSendSession": "Auto-send follow-ups in this session",
+  "agent.autoSendOn": "Auto-send",
+  "agent.clearPinnedTables": "Clear selected tables",
+  "agent.pinnedTablePromptHint": "Selected {tables} — describe what to query or chart…",
 
   "codeReview.tabs.scrollLeft": "Scroll tabs left",
   "codeReview.tabs.scrollRight": "Scroll tabs right",

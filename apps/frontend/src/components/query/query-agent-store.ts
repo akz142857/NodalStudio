@@ -93,6 +93,7 @@ export interface AgentTurn {
   semanticBinding: string;
   canvasSpec?: CanvasSpecV1;
   resultRefs: ExecutionResultRef[];
+  runError?: string;
   trace: TurnDiagnosticStep[];
 }
 
@@ -104,6 +105,7 @@ export interface AgentSession {
   activeTopic?: string;
   pinnedContext?: DraftContext;
   domainId: string;
+  autoSendApproved?: boolean;
   activeTurnId?: string;
   turns: AgentTurn[];
 }
@@ -214,6 +216,7 @@ export class QueryAgentStore {
       ...session,
       generation: nextGeneration,
       bindingKey,
+      autoSendApproved: false,
       turns: updatedTurns,
     };
     this.sessions.set(sourceId, next);
@@ -313,7 +316,14 @@ export class QueryAgentStore {
   setDomainId(sourceId: string, domainId: string, platform?: Pick<NodalStudioPlatform, "cancelDiscovery">) {
     this.cancelActiveRemote(sourceId, platform, "domain_changed");
     const session = this.getOrCreateSession(sourceId);
-    this.sessions.set(sourceId, { ...session, domainId, generation: session.generation + 1 });
+    this.sessions.set(sourceId, { ...session, domainId, autoSendApproved: false, generation: session.generation + 1 });
+    this.notify();
+  }
+
+  setAutoSendApproved(sourceId: string, autoSendApproved: boolean) {
+    const session = this.getOrCreateSession(sourceId);
+    if (Boolean(session.autoSendApproved) === autoSendApproved) return;
+    this.sessions.set(sourceId, { ...session, autoSendApproved });
     this.notify();
   }
 
@@ -326,6 +336,7 @@ export class QueryAgentStore {
       generation: (existing?.generation ?? 0) + 1,
       bindingKey: existing?.bindingKey ?? "",
       domainId: existing?.domainId ?? "",
+      autoSendApproved: false,
       turns: [],
     });
     this.notify();
@@ -355,8 +366,9 @@ export class QueryAgentStore {
     sourceId: string;
     turnId: string;
     input: DiscoveryInput;
+    autoSend?: boolean;
   }): Promise<DiscoveryPreview | undefined> {
-    const { platform, snapshot, settings, sourceId, turnId, input } = params;
+    const { platform, snapshot, settings, sourceId, turnId, input, autoSend = false } = params;
     const session = this.sessions.get(sourceId);
     const turn = session?.turns.find((t) => t.turnId === turnId);
     if (!session || !turn) return undefined;
@@ -417,6 +429,9 @@ export class QueryAgentStore {
         remote: { phase: "preview_ready", requestId: preview.requestId, preview },
         trace: [...current.trace, { stage: "prepare_remote", count: preview.context.tables.length, durationMs, reasonCode: "preview_ready" }],
       }));
+      if (autoSend) {
+        void this.confirmAndSendPreview({ platform, snapshot, sourceId, turnId });
+      }
       return preview;
     } catch (reason) {
       if (!isStillCurrent()) return undefined;

@@ -14,12 +14,45 @@ const { registry } = defineRegistry(queryAnswerCatalog, {
   },
 });
 
-export function QueryDraftAnswer({ draft, result, disabled, onUseSql }: { draft: SqlDraft; result?: QueryExecutionResult; disabled?: boolean; onUseSql?: (sql: string) => void }) {
+export function QueryDraftAnswer({
+  draft,
+  result,
+  disabled,
+  onUseSql,
+  onRunSql,
+  running,
+  onStopRun,
+  runError,
+}: {
+  draft: SqlDraft;
+  result?: QueryExecutionResult;
+  disabled?: boolean;
+  onUseSql?: (sql: string) => void;
+  onRunSql?: (sql: string) => void;
+  running?: boolean;
+  onStopRun?: () => void;
+  runError?: string;
+}) {
   const { t: bt } = useI18n();
   const spec = queryAnswerSpec(draft, result, bt);
   const valid = queryAnswerCatalog.validate(spec);
   return <div className="query-generated-draft">
     {valid.success ? <JSONUIProvider registry={registry}><Renderer spec={spec} registry={registry} /></JSONUIProvider> : <p role="alert">{bt("business.unableToDisplayThisAnswerPleaseGenerateANew")}</p>}
-    {valid.success && draft.sql && onUseSql ? <div className="query-answer-actions"><button type="button" disabled={disabled} onClick={() => onUseSql(draft.sql!)}>{bt("business.reviewInEditor")}</button><span>{result ? bt("business.runAgainFromSQLEditor") : bt("business.nothingHasRun")}</span></div> : null}
+    {valid.success && draft.sql && (onRunSql || onUseSql) ? (
+      <div className="query-answer-actions">
+        {onRunSql ? (
+          running ? (
+            <button type="button" onClick={() => onStopRun?.()}>{bt("agent.stopRunInCanvas")}</button>
+          ) : (
+            <button type="button" className="query-canvas-primary" disabled={disabled} onClick={() => onRunSql(draft.sql!)}>{bt("agent.runInCanvas")}</button>
+          )
+        ) : null}
+        {onUseSql ? (
+          <button type="button" className={onRunSql ? undefined : "query-canvas-primary"} disabled={disabled} onClick={() => onUseSql(draft.sql!)}>{bt("business.reviewInEditor")}</button>
+        ) : null}
+        <span>{running ? bt("agent.runningInCanvas") : result ? bt("business.runAgainFromSQLEditor") : bt("business.nothingHasRun")}</span>
+      </div>
+    ) : null}
+    {runError ? <p role="alert">{runError}</p> : null}
   </div>;
 }

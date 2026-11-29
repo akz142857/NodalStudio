@@ -32,10 +32,13 @@ interface QueryCanvasPaneProps {
   onDraftWithTables: (tables: ObjectKey[], question?: string) => void;
   onChooseClarificationTable: (turnId: string, key: ObjectKey) => void;
   onUpdateGoalBrief: (turnId: string, nextBrief: string) => void;
-  onConfirmSend: (turnId: string) => void;
+  onConfirmSend: (turnId: string, rememberSession?: boolean) => void;
   onCancelRemote: (turnId: string) => void;
   onRetryPrepare: (turnId: string) => void;
   onUseSql: (sql: string, turnId: string) => void;
+  onRunSql?: (sql: string, turnId: string) => void;
+  runningTurnId?: string;
+  onStopRun?: () => void;
   onOpenSettings: () => void;
   onOpenOntology?: (definitionId: string) => void;
   onReviewOntology?: (definitionId: string) => void;
@@ -60,7 +63,7 @@ function CanvasBody({
   platform, snapshot, settings, semantics, domainId, latest, configured, canDraftSql, semanticBinding, turn,
   onLocateTable, onLocateColumn, onCreateRelationship, onInspectTable, onCheckRelationships,
   onDraftWithTables, onChooseClarificationTable, onUpdateGoalBrief, onConfirmSend, onCancelRemote,
-  onRetryPrepare, onUseSql, onOpenSettings, onOpenOntology, onReviewOntology,
+  onRetryPrepare, onUseSql, onRunSql, runningTurnId, onStopRun, onOpenSettings, onOpenOntology, onReviewOntology,
 }: QueryCanvasPaneProps) {
   const { t: bt, formatDate } = useI18n();
   useSyncExternalStore(queryResultStore.subscribe, queryResultStore.getVersion);
@@ -68,6 +71,7 @@ function CanvasBody({
   const [visibleLimit, setVisibleLimit] = useState(5);
   const [selectedTableIds, setSelectedTableIds] = useState<string[]>([]);
   const [editableBrief, setEditableBrief] = useState(turn?.draftGoalBrief ?? turn?.userText ?? "");
+  const [rememberSession, setRememberSession] = useState(true);
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [fullTable, setFullTable] = useState<{ resultId: string; focusRowIndex?: number }>();
 
@@ -141,7 +145,7 @@ function CanvasBody({
                   </button>
                 ) : null}
                 {canDraftSql ? (
-                  <button type="button" className="query-canvas-primary" onClick={() => onDraftWithTables(selectedTables.map((t) => t.key))}>
+                  <button type="button" className="query-canvas-primary" onClick={() => onDraftWithTables(selectedTables.map((t) => t.key), turn.ambiguousFallback ? turn.userText : undefined)}>
                     {bt("agent.draftSqlWithSelected", { count: selectedTables.length })}
                   </button>
                 ) : null}
@@ -185,7 +189,7 @@ function CanvasBody({
                       <button type="button" onClick={() => onInspectTable(liveTable.key)}>{bt("agent.inspectColumns")}</button>
                     ) : null}
                     {canDraftSql && liveTable ? (
-                      <button type="button" onClick={() => onDraftWithTables([liveTable.key])}>{bt("agent.draftSqlForTable")}</button>
+                      <button type="button" onClick={() => onDraftWithTables([liveTable.key], turn.ambiguousFallback ? turn.userText : undefined)}>{bt("agent.draftSqlForTable")}</button>
                     ) : null}
                   </div>
                 </article>
@@ -428,11 +432,19 @@ function CanvasBody({
                 </div>
                 <div className="query-canvas-actions">
                   <button type="button" onClick={() => onCancelRemote(turn.turnId)}>{bt("businessSupport.cancelAIStep")}</button>
-                  <button type="button" className="query-canvas-primary" disabled={!configured || !latest || briefDirty} onClick={() => onConfirmSend(turn.turnId)}>
+                  <button type="button" className="query-canvas-primary" disabled={!configured || !latest || briefDirty} onClick={() => onConfirmSend(turn.turnId, rememberSession)}>
                     {bt("agent.confirmSendRequest")}
                   </button>
                 </div>
               </div>
+              <label className="query-autosend-toggle">
+                <input
+                  type="checkbox"
+                  checked={rememberSession}
+                  onChange={(e) => setRememberSession(e.target.checked)}
+                />
+                <span>{bt("agent.autoSendSession")}</span>
+              </label>
               <p className="query-canvas-hint" role="status">{bt("agent.previewPendingNotice")}</p>
               <label className="query-goal-brief-editor">
                 <span>{bt("agent.goalBriefLabel")}</span>
@@ -480,6 +492,10 @@ function CanvasBody({
                 draft={turn.sqlDraft}
                 disabled={draftDisabled}
                 onUseSql={(sql) => onUseSql(sql, turn.turnId)}
+                onRunSql={onRunSql ? (sql) => onRunSql(sql, turn.turnId) : undefined}
+                running={runningTurnId === turn.turnId}
+                onStopRun={onStopRun}
+                runError={turn.runError}
               />
             </div>
           ) : null}

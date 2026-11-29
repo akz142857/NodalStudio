@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import { reportSemantics, reportSnapshot } from "../../test/schema-report-fixture";
 import { diagramColumn, diagramTable } from "../../test/diagram-comparison-fixture";
-import { buildDraftGoalBrief, routeAgentQuestion } from "./query-agent-router";
+import { buildDraftGoalBrief, isSqlDraftRefinement, routeAgentQuestion } from "./query-agent-router";
 
 function makeFlowSnapshot() {
   const mk = (name: string, cols: string[]) => ({
@@ -108,5 +108,22 @@ describe("local agent intent router and topic carryover", () => {
 
     const tooLong = buildDraftGoalBrief("a".repeat(1500), ["b".repeat(600)]);
     expect(tooLong.overLimit).toBe(true);
+  });
+
+  it("routes growth/chart questions directly to draft_sql without polluting activeTopic with action words", () => {
+    const chart = routeAgentQuestion({ ...base, question: "做一个用户增长的图表" });
+    expect(chart.taskKind).toBe("draft_sql");
+    expect(chart.nextTopic).toBe("用户");
+
+    const regChart = routeAgentQuestion({ ...base, question: "按注册时间生成用户增长的图表" });
+    expect(regChart.taskKind).toBe("draft_sql");
+    expect(regChart.nextTopic).toBe("用户");
+
+    const actionPrompt = routeAgentQuestion({ ...base, question: "起草 SQL: flow.orders", explicitAction: "draft_sql" });
+    expect(actionPrompt.nextTopic).not.toBe("起草");
+
+    expect(isSqlDraftRefinement("只看最近30天")).toBe(true);
+    expect(isSqlDraftRefinement("做一个用户增长的图表")).toBe(false);
+    expect(isSqlDraftRefinement("按月统计订单金额")).toBe(false);
   });
 });

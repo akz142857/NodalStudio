@@ -24,7 +24,7 @@ import {
 } from "../../graph/business-discovery";
 import { ActionIcon } from "../ActionIcon";
 import { resolveDraftContext, validateDraftContext, type DraftContext } from "./query-context";
-import { buildDraftGoalBrief, routeAgentQuestion, type AgentTaskKind } from "./query-agent-router";
+import { buildDraftGoalBrief, isSqlDraftRefinement, routeAgentQuestion, type AgentTaskKind } from "./query-agent-router";
 import {
   computeSemanticBinding,
   computeSessionBindingKey,
@@ -58,6 +58,9 @@ interface Props {
   initialTable?: TableDefinition;
   canDraftSql?: boolean;
   onUseSql: (sql: string, turnId?: string) => void;
+  onRunSql?: (sql: string, turnId: string) => void;
+  runningTurnId?: string;
+  onStopRun?: () => void;
   onOpenSettings: () => void;
   onLocateTable?: (table: TableDefinition) => void;
   onLocateColumn?: (table: TableDefinition, columnName: string) => void;
@@ -90,6 +93,9 @@ export function QueryDraftPanel({
   initialTable,
   canDraftSql: canDraftSqlProp,
   onUseSql,
+  onRunSql,
+  runningTurnId,
+  onStopRun,
   onOpenSettings,
   onLocateTable,
   onLocateColumn,
@@ -502,7 +508,28 @@ export function QueryDraftPanel({
     }
 
     // Compose clean goal brief (preserving SQL goal + user's clarification answers, zero internal labels/model prose).
-    const baseGoal = answeringClarification || (lastTurn?.taskKind === "draft_sql" && !options?.explicitTables?.length && !options?.explicitAction && lastTurn.draftGoalBrief)
+    const hasDifferentTable = Boolean(
+      route.resolvedTables.length > 0
+      && lastTurn?.draftContext
+      && !route.resolvedTables.some((t) => lastTurn.draftContext!.tables.some((prev) => objectId(prev) === objectId(t.key))),
+    );
+    const hasDifferentTopic = Boolean(
+      route.nextTopic
+      && currentSession.activeTopic
+      && route.nextTopic !== currentSession.activeTopic,
+    );
+    const canContinueLastDraft = Boolean(
+      lastTurn?.taskKind === "draft_sql"
+      && !options?.explicitTables?.length
+      && !options?.explicitAction
+      && !hasDifferentTable
+      && (
+        answeringClarification
+        || lastTurn.status === "awaiting_action"
+        || (lastTurn.status === "answered" && !hasDifferentTopic && isSqlDraftRefinement(trimmed))
+      ),
+    );
+    const baseGoal = canContinueLastDraft && lastTurn?.draftGoalBrief
       ? buildDraftGoalBrief(lastTurn.draftGoalBrief ?? lastTurn.userText, [trimmed])
       : buildDraftGoalBrief(trimmed, []);
     if (baseGoal.overLimit) {
@@ -538,7 +565,7 @@ export function QueryDraftPanel({
       } else {
         draftContext = currentSession.pinnedContext;
       }
-    } else if ((answeringClarification || (lastTurn?.taskKind === "draft_sql" && lastTurn.draftContext)) && lastTurn?.draftContext) {
+    } else if (canContinueLastDraft && lastTurn?.draftContext) {
       const problem = validateDraftContext(snapshot, semantics, settings, lastTurn.draftContext, activeDomain, bt);
       if (!problem) draftContext = lastTurn.draftContext;
       else {
@@ -593,6 +620,7 @@ export function QueryDraftPanel({
         sourceId,
         turnId: created.turnId,
         input: buildDiscoveryInput(trimmed, baseGoal.brief, draftContext, activeDomain),
+        autoSend: Boolean(currentSession.autoSendApproved),
       });
     }
     return {};
@@ -751,7 +779,15 @@ export function QueryDraftPanel({
                           <span className="query-topic-tag">{bt("agent.inheritedTopic", { topic: turn.inheritedTopic })}</span>
                         ) : null}
                       </div>
-                      <div className="query-turn-summary-card">
+                      <div
+                        className="query-turn-summary-card"
+                        onClick={(event) => {
+                          if (selected) return;
+                          if ((event.target as HTMLElement).closest("button, a")) return;
+                          queryAgentStore.selectTurn(sourceId, turn.turnId);
+                          setNarrowView("canvas");
+                        }}
+                      >
                         {turn.tableCandidates ? (
                           <p>
                             {turn.tableCandidates.length
@@ -812,7 +848,25 @@ export function QueryDraftPanel({
 
               <div className="query-context-tools">
                 <div className="query-context-pills">
-                  <span>{manual ? bt("business.customContext") : bt("business.automaticContext")}</span>
+                  {manual?.tables.length ? (
+                    manual.tables.map((key) => (
+                      <span className="query-pinned-pill" key={objectId(key)}>
+                        {objectLabel(key)}
+                        <button
+                          type="button"
+                          aria-label={bt("agent.clearPinnedTables")}
+                          onClick={() => {
+                            const next = manual.tables.filter((item) => objectId(item) !== objectId(key));
+                            queryAgentStore.setPinnedContext(sourceId, next.length ? { root: next[0], tables: next } : undefined);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))
+                  ) : (
+                    <span>{bt("business.automaticContext")}</span>
+                  )}
                   {session.activeTopic ? (
                     <span className="query-topic-pill">
                       {bt("agent.inheritedTopic", { topic: session.activeTopic })}
@@ -826,9 +880,21 @@ export function QueryDraftPanel({
                     </span>
                   ) : null}
                 </div>
-                <button type="button" aria-expanded={contextOpen} aria-controls={contextId} onClick={() => setContextOpen(!contextOpen)}>
-                  {bt("business.adjustContext")}
-                </button>
+                <div className="query-toolbar-right">
+                  {configured && canDraftSql ? (
+                    <label className="query-autosend-toggle">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(session.autoSendApproved)}
+                        onChange={(e) => queryAgentStore.setAutoSendApproved(sourceId, e.target.checked)}
+                      />
+                      <span>{bt("agent.autoSendOn")}</span>
+                    </label>
+                  ) : null}
+                  <button type="button" aria-expanded={contextOpen} aria-controls={contextId} onClick={() => setContextOpen(!contextOpen)}>
+                    {bt("business.adjustContext")}
+                  </button>
+                </div>
                 {contextOpen ? (
                   <section
                     id={contextId}
@@ -887,7 +953,9 @@ export function QueryDraftPanel({
                   wrap="soft"
                   rows={2}
                   maxLength={2000}
-                  placeholder={bt(session.turns.length ? "business.followUpQuestionPlaceholder" : "business.initialQuestionPlaceholder")}
+                  placeholder={manual?.tables.length
+                    ? bt("agent.pinnedTablePromptHint", { tables: manual.tables.map(objectLabel).join(", ") })
+                    : bt(session.turns.length ? "business.followUpQuestionPlaceholder" : "business.initialQuestionPlaceholder")}
                   onChange={(e) => { setQuestion(e.target.value); setComposerError(""); }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -937,8 +1005,16 @@ export function QueryDraftPanel({
             onInspectTable={(key) => executeTurn(objectLabel(key), { explicitAction: "inspect_schema", explicitTables: [key] })}
             onCheckRelationships={(keys) => executeTurn(keys.map(objectLabel).join(" ↔ "), { explicitAction: "find_relationships", explicitTables: keys })}
             onDraftWithTables={(keys, customQuestion) => {
-              const prompt = customQuestion?.trim() || `${bt("agent.draftSqlForTable")}: ${keys.map(objectLabel).join(", ")}`;
-              executeTurn(prompt, { explicitAction: "draft_sql", explicitTables: keys, autoPrepare: true });
+              const prompt = customQuestion?.trim();
+              if (prompt) {
+                executeTurn(prompt, { explicitAction: "draft_sql", explicitTables: keys, autoPrepare: true });
+                return;
+              }
+              if (keys.length) {
+                queryAgentStore.setPinnedContext(sourceId, { root: keys[0], tables: keys });
+                setNarrowView("conversation");
+                composer.current?.focus();
+              }
             }}
             onChooseClarificationTable={(turnId, key) => {
               const targetTurn = session.turns.find((t) => t.turnId === turnId);
@@ -965,6 +1041,7 @@ export function QueryDraftPanel({
                   sourceId,
                   turnId,
                   input: buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, nextContext, domainId),
+                  autoSend: Boolean(session.autoSendApproved),
                 });
               }
             }}
@@ -981,7 +1058,8 @@ export function QueryDraftPanel({
                 input: buildDiscoveryInput(targetTurn.userText, nextBrief, targetTurn.draftContext, domainId),
               });
             }}
-            onConfirmSend={(turnId) => {
+            onConfirmSend={(turnId, rememberSession) => {
+              if (rememberSession) queryAgentStore.setAutoSendApproved(sourceId, true);
               void queryAgentStore.confirmAndSendPreview({ platform, snapshot, sourceId, turnId });
             }}
             onCancelRemote={(turnId) => queryAgentStore.cancelTurnRemote(sourceId, turnId, platform)}
@@ -998,6 +1076,9 @@ export function QueryDraftPanel({
               });
             }}
             onUseSql={(sql, turnId) => onUseSql(sql, turnId)}
+            onRunSql={onRunSql}
+            runningTurnId={runningTurnId}
+            onStopRun={onStopRun}
             onOpenSettings={onOpenSettings}
             onOpenOntology={onOpenOntology}
             onReviewOntology={onReviewOntology}

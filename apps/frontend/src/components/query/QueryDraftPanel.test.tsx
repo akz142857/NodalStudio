@@ -480,4 +480,61 @@ describe("Query Agent and AI Canvas", () => {
     expect(input).toHaveValue("x".repeat(2000));
     expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
   });
+
+  it("runs read-only SQL directly in AI canvas without tab switching and auto-sends subsequent turns after session approval", async () => {
+    const p = setup("postgreSql");
+    const growthResult: QueryExecutionResult = {
+      queryId: "q-growth",
+      columns: [{ name: "day", databaseType: "VARCHAR" }, { name: "user_count", databaseType: "BIGINT" }],
+      rows: [
+        [{ kind: "text", value: "2026-11-12", truncated: false }, { kind: "number", value: 2 }],
+        [{ kind: "text", value: "2026-11-18", truncated: false }, { kind: "number", value: 4 }],
+      ],
+      rowCount: 2,
+      durationMs: 12,
+      truncated: false,
+      notices: [],
+    };
+    p.mocks.executeReadonlyQuery.mockResolvedValue(growthResult);
+
+    render(<QueryPage {...p} runtimeKind="desktop" draftSeed={seed} />);
+    // Turn 1: confirm once (remember-session checkbox is checked by default)
+    await confirmPreparedSend();
+    expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
+
+    // Click "Run & view result" right inside the AI canvas (no Replace modal, no SQL editor switch!)
+    fireEvent.click(screen.getByRole("button", { name: "Run & view result" }));
+    await waitFor(() => expect(p.mocks.executeReadonlyQuery).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("button", { name: "2026-11-18: 4" })).toBeVisible();
+    // Still on AI canvas tab
+    expect(screen.getByRole("tab", { name: "AI canvas" })).toHaveAttribute("aria-selected", "true");
+
+    // Turn 2: standalone new SQL question auto-sends without another confirmation click and does not glue Turn 1's question
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Count orders by status" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(2));
+    const secondInput = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
+    expect(secondInput.task.question).toBe("Count orders by status");
+  });
+
+  it("pins the selected table into composer instead of sending a bare 'Draft SQL: table' prompt from find_tables", () => {
+    const f = flowFixture();
+    f.mocks.listRecentSnapshotIds.mockResolvedValue([f.snapshot.id]);
+    render(<QueryDraftPanel {...f} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "当前和订单相关的有哪些表" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    const canvas = screen.getByRole("region", { name: "AI canvas artifacts" });
+    const ordersCard = within(canvas).getAllByRole("article").find((el) => within(el).queryByText("flow.orders"))!;
+    fireEvent.click(within(ordersCard).getByRole("button", { name: "Draft SQL" }));
+
+    // Pinned table chip appears above composer, focus returns to composer, and ZERO bogus remote preview is prepared!
+    expect(screen.getByText("flow.orders", { selector: ".query-pinned-pill" })).toBeVisible();
+    expect(input).toHaveAttribute("placeholder", expect.stringContaining("flow.orders"));
+    expect(f.mocks.prepareDiscovery).not.toHaveBeenCalled();
+    expect(f.mocks.runDiscovery).not.toHaveBeenCalled();
+  });
 });

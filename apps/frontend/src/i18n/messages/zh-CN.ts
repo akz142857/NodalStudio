@@ -3856,6 +3856,13 @@ export const zhCN = {
   "agent.staleTurnNotice": "该轮次基于旧快照或旧设置，继续操作前将在当前上下文重新核验。",
   "agent.selectTableForDraft": "选择 {table} 用于起草 SQL",
   "agent.batchResultTab": "结果 {number}",
+  "agent.runInCanvas": "运行并查看结果",
+  "agent.runningInCanvas": "正在运行只读查询…",
+  "agent.stopRunInCanvas": "停止运行",
+  "agent.autoSendSession": "本会话自动发送后续请求",
+  "agent.autoSendOn": "自动发送",
+  "agent.clearPinnedTables": "清除已选表",
+  "agent.pinnedTablePromptHint": "已选定 {tables}，请输入想查询或统计的内容…",
 
   "codeReview.tabs.scrollLeft": "向左滚动标签",
   "codeReview.tabs.scrollRight": "向右滚动标签",

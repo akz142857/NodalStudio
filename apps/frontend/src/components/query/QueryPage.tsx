@@ -82,6 +82,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const [appliedDraft, setAppliedDraft] = useState<{ sourceId: string; snapshotId: string; previous: string; previousOrigin?: DraftOrigin; sql: string; turnId?: string }>();
   const [draftExecution, setDraftExecution] = useState<{ sourceId: string; snapshotId: string; sql: string; result: QueryExecutionResult }>();
   const [lastExecutionRefs, setLastExecutionRefs] = useState<{ sourceId: string; refs: ExecutionResultRef[] }>();
+  const [runningCanvasTurnId, setRunningCanvasTurnId] = useState<string>();
   const [ontologyChoice, setOntologyChoice] = useState<{ scopeKey: string; matches?: string[] }>();
   const ontologyScopeKey = ontology && snapshot ? JSON.stringify([snapshot.sourceId, snapshot.id]) : undefined;
   const choice = ontologyChoice?.scopeKey === ontologyScopeKey ? ontologyChoice : undefined;
@@ -171,6 +172,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     setSaveName(undefined);
     setSaveFeedback(undefined);
     setExecuting(false);
+    setRunningCanvasTurnId(undefined);
     setFocusOutput(false);
     setAppliedDraft(undefined);
     setDraftExecution(undefined);
@@ -320,6 +322,81 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         }));
         activeQuery.current = undefined;
         setExecuting(false);
+        const entries = await platform.listQueryHistory(sourceId).catch(() => []);
+        if (sourceRevision.current === revision && !activeQuery.current) setHistoryRecord({ sourceId, entries });
+      }
+    }
+  }
+
+  async function runCanvasSql(sqlText: string, turnId: string) {
+    if (!snapshot || !desktopReady || executing || activeQuery.current || ddlInFlight.current || activeDdlPreview || pendingOpen || choice) return;
+    const plan = planSqlExecution(sqlText, dialect);
+    if (plan.kind !== "query") {
+      const message = plan.kind === "multiple" ? bt("queryExecution.multipleStatements")
+        : plan.kind === "ddl" ? bt("queryExecution.ddlUnavailable")
+        : plan.kind === "unsupported" ? bt("queryExecution.unsupported")
+        : bt("queryExecution.enterQuery");
+      queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, runError: message }));
+      return;
+    }
+    queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, runError: undefined }));
+    const execution: ActiveQueryRun = { stopped: false };
+    const revision = sourceRevision.current;
+    activeQuery.current = execution;
+    const rowLimit = session.rowLimit;
+    const { statements } = plan;
+    setExecuting(true);
+    setRunningCanvasTurnId(turnId);
+    setElapsedMs(0);
+    const storedRefs: ExecutionResultRef[] = [];
+    let statementNumber = 0;
+    let runError: string | undefined;
+    try {
+      for (const sql of statements) {
+        statementNumber += 1;
+        if (execution.stopped) {
+          runError = bt("queryExecution.stoppedBeforeStatement", { number: statementNumber });
+          break;
+        }
+        const queryId = crypto.randomUUID();
+        execution.queryId = queryId;
+        const input = { queryId, sourceId, sql, rowLimit, timeoutMs: 30_000 };
+        const result = await platform.executeReadonlyQuery(input, () => {
+          if (execution.stopped && execution.queryId === queryId) void platform.cancelQuery(queryId).catch(() => {});
+        });
+        execution.queryId = undefined;
+        if (sourceRevision.current !== revision) return;
+        const ref: ExecutionResultRef = {
+          resultId: `${result.queryId}:${statementNumber - 1}`,
+          queryId: result.queryId,
+          statementIndex: statementNumber - 1,
+          sourceId,
+          snapshotId: snapshot.id,
+          connectionRevision,
+          origin: "agentDraft",
+          turnId,
+          executedSql: sql,
+          executedAt: new Date().toISOString(),
+        };
+        queryResultStore.store(ref, result);
+        storedRefs.push(ref);
+      }
+    } catch (error) {
+      if (sourceRevision.current !== revision) return;
+      const normalized = normalizeQueryError(bt, error);
+      runError = `${bt(queryErrorMessages[normalized.kind])}: ${normalized.message}`;
+    } finally {
+      execution.queryId = undefined;
+      if (sourceRevision.current === revision) {
+        if (storedRefs.length) {
+          queryAgentStore.attachResultsToTurn(sourceId, turnId, storedRefs);
+        }
+        if (runError) {
+          queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, runError }));
+        }
+        activeQuery.current = undefined;
+        setExecuting(false);
+        setRunningCanvasTurnId(undefined);
         const entries = await platform.listQueryHistory(sourceId).catch(() => []);
         if (sourceRevision.current === revision && !activeQuery.current) setHistoryRecord({ sourceId, entries });
       }
@@ -589,7 +666,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
           onSelectionChange={(selection) => setExecutionSelection(selection ? { ...selection, sessionKey } : undefined)}
           onRun={(sqlText) => void run(sqlText)} executing={executing} disabled={!desktopReady || editorBlocked} ddlEngine={ddlEngine} onStop={stopQuery} />
       </div>
-      {canOpenCanvas && snapshot && settings && semantics ? <div className="query-draft-pane" role="tabpanel" id={`${editorId}-draft-panel`} aria-labelledby={`${editorId}-draft`} hidden={!drafting}><QueryDraftPanel platform={platform} snapshot={snapshot} settings={settings} semantics={semantics} seed={draftSeed} initialTable={selectedTable} canDraftSql={canDraftSql} execution={draftExecution?.sourceId === sourceId && draftExecution.snapshotId === snapshot.id ? draftExecution : undefined} onOpenSettings={() => onOpenAiSettings?.()} onLocateTable={onLocateTable} onLocateColumn={onLocateColumn} onCreateRelationship={onCreateRelationship} ontologyEntries={ontology?.entries} onOpenOntology={(id) => { if (ontologyScopeKey) setOntologyChoice({ scopeKey: ontologyScopeKey, matches: [id] }); }} onReviewOntology={(id) => ontology?.review(id)} onResolveOntology={openMatchingOntology} ontologyLoading={ontology?.loading} onUseSql={(sql, turnId) => setGeneratedRequest({ sourceId, snapshotId: snapshot.id, sql, binding: draftBinding, turnId })} /></div> : null}
+      {canOpenCanvas && snapshot && settings && semantics ? <div className="query-draft-pane" role="tabpanel" id={`${editorId}-draft-panel`} aria-labelledby={`${editorId}-draft`} hidden={!drafting}><QueryDraftPanel platform={platform} snapshot={snapshot} settings={settings} semantics={semantics} seed={draftSeed} initialTable={selectedTable} canDraftSql={canDraftSql} execution={draftExecution?.sourceId === sourceId && draftExecution.snapshotId === snapshot.id ? draftExecution : undefined} onOpenSettings={() => onOpenAiSettings?.()} onLocateTable={onLocateTable} onLocateColumn={onLocateColumn} onCreateRelationship={onCreateRelationship} ontologyEntries={ontology?.entries} onOpenOntology={(id) => { if (ontologyScopeKey) setOntologyChoice({ scopeKey: ontologyScopeKey, matches: [id] }); }} onReviewOntology={(id) => ontology?.review(id)} onResolveOntology={openMatchingOntology} ontologyLoading={ontology?.loading} onUseSql={(sql, turnId) => setGeneratedRequest({ sourceId, snapshotId: snapshot.id, sql, binding: draftBinding, turnId })} onRunSql={desktopReady ? (sql, turnId) => void runCanvasSql(sql, turnId) : undefined} runningTurnId={runningCanvasTurnId} onStopRun={stopQuery} /></div> : null}
     </div>
     <div className="query-result-resizer" hidden={drafting} role="separator" aria-label={bt("business.resizeQueryResults")} aria-orientation="horizontal" aria-valuemin={120} aria-valuemax={650} aria-valuenow={session.resultHeight} tabIndex={0} onMouseDown={beginResultResize} onKeyDown={(event) => {
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
