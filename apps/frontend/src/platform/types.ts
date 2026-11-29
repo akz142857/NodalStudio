@@ -206,9 +206,35 @@ export type PortableConnection = Pick<DataSourceProfile, "displayName" | "databa
   ssh: Pick<NonNullable<ConnectionSecurity["ssh"]>, "host" | "port" | "username" | "authentication"> | null;
 };
 
+export type ConnectionSyncExtraKind = "sshHost" | "modelView" | "modelRelationship";
+
+export interface ConnectionSyncExtraRow {
+  kind: ConnectionSyncExtraKind;
+  title: string;
+  detail: string;
+  action: "add" | "update" | "unchanged" | "conflict";
+}
+
+export type ConnectionSyncConflictStrategy = "keepBoth" | "keepLocal" | "keepRemote";
+
+export interface ConnectionSyncScope {
+  connections: boolean;
+  sshHosts: boolean;
+  modelViews: boolean;
+  modelRelationships: boolean;
+}
+
+export interface ConnectionSyncLocalCounts {
+  connections: number;
+  sshHosts: number;
+  modelViews: number;
+  modelRelationships: number;
+}
+
 export interface ConnectionSyncPreview {
   token: string;
   rows: { connection: PortableConnection; action: "add" | "update" | "unchanged" | "conflict"; existing: PortableConnection | null }[];
+  extraRows?: ConnectionSyncExtraRow[];
 }
 
 export interface ConnectionSyncExportReceipt {
@@ -224,6 +250,8 @@ export interface ConnectionFolderSetup {
   provider: ConnectionFolderProvider;
   library: string | null;
   passphrase: string;
+  scope?: ConnectionSyncScope;
+  conflictStrategy?: ConnectionSyncConflictStrategy;
 }
 
 export interface ConnectionFolderPreview extends ConnectionSyncPreview {
@@ -243,6 +271,9 @@ export interface ConnectionFolderStatus {
   lastWrite: string | null;
   lastCheck: string | null;
   problem: string | null;
+  scope?: ConnectionSyncScope;
+  conflictStrategy?: ConnectionSyncConflictStrategy;
+  localCounts?: ConnectionSyncLocalCounts;
 }
 
 export interface CaptureSnapshotResult {
@@ -667,6 +698,8 @@ export interface NodalStudioPlatform {
   getConnectionFolderStatus(): Promise<ConnectionFolderStatus>;
   checkConnectionFolder(): Promise<ConnectionFolderStatus>;
   setConnectionFolderPaused(paused: boolean): Promise<ConnectionFolderStatus>;
+  setConnectionFolderScope(scope: ConnectionSyncScope): Promise<ConnectionFolderStatus>;
+  setConnectionFolderConflictStrategy(strategy: ConnectionSyncConflictStrategy): Promise<ConnectionFolderStatus>;
   previewConnectionFolderUpdates(): Promise<ConnectionFolderPreview>;
   applyConnectionFolderUpdates(token: string): Promise<ConnectionFolderStatus>;
   pickConnectionFile(): Promise<string | null>;

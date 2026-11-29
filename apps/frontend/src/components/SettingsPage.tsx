@@ -155,6 +155,7 @@ function SettingsContent({
   const currentConnection = connections.find((profile) => profile.id === (activeConnectionId ?? activeProfile?.serverSourceId ?? activeProfile?.id));
 
   const isMas = runtime?.distribution === "macAppStore";
+  const showTeamCloudSync = !isMas && import.meta.env.VITE_ENABLE_TEAM_CLOUD_SYNC === "true";
   const commandLabels: Record<string, string> = { openSettings: t("settings.command.openSettings"), focusSearch: t("settings.command.focusSearch"), refreshSchema: t("settings.command.refreshSchema"), toggleLeftSidebar: t("settings.command.toggleLeftSidebar"), toggleRightInspector: t("settings.command.toggleRightInspector"), fitCanvas: t("settings.command.fitCanvas"), focusSelectedTable: t("settings.command.focusSelectedTable"), relayoutCanvas: t("settings.command.relayoutCanvas"), largeModelVirtualization: t("settings.command.largeModelVirtualization"), relationshipInferenceV2: t("settings.command.relationshipInferenceV2"), environmentDrift: t("settings.command.environmentDrift"), migrationProvenance: t("settings.command.migrationProvenance"), codeLineage: t("settings.command.codeLineage") };
   const commandLabel = (key: string) => {
     const workspace = WORKSPACE_SHORTCUTS.find(([label]) => label === key);
@@ -639,11 +640,13 @@ function SettingsContent({
 
           {visibleCategory === "cloud" && runtime?.kind === "desktop" ? (
             <ConnectionFolderSettings platform={platform} status={connectionFolderStatus} offline={app.privacy.offlineMode}
+              showSshSync={!isMas}
               mergeError={connectionFolderMergeError} onMergeError={onConnectionFolderMergeError}
-              onStatus={(status) => onConnectionFolderStatus?.(status)} onDataSourcesChanged={onDataSourcesChanged} />
+              onStatus={(status) => onConnectionFolderStatus?.(status)} onDataSourcesChanged={onDataSourcesChanged}
+              onReload={onReload} />
           ) : null}
 
-          {visibleCategory === "cloud" && !isMas ? (
+          {visibleCategory === "cloud" && showTeamCloudSync ? (
             <SettingsSection title={t("connectionFolder.teamProjects")} description={t("settings.optionalMetadataCollaborationWithAnExplicitSyncAllowlist")}>
               <details className="settings-disclosure"><summary>{t("settings.howSharedDescriptionsAreReviewed")}</summary><p>{t("settings.sharedDescriptionsContainTextOnlyWithoutPerObject")}</p></details>
               <StatusCard status={app.privacy.offlineMode ? t("settings.offline") : source?.cloud.enabled ? t("settings.configured") : t("settings.off")} label={t("settings.cloudSyncIsDisabledByDefault")} />
@@ -697,7 +700,7 @@ function SettingsContent({
               <SelectRow label={t("settings.logLevel")} value={app.privacy.logLevel} onChange={(logLevel) => void saveApp({ ...app, privacy: { ...app.privacy, logLevel: logLevel as AppSettings["privacy"]["logLevel"] } })} options={[['error',t("settings.error")],['warn',t("settings.warning")],['info',t("settings.info")],['debug',t("settings.debug")]]} />
               <NumberRow label={t("settings.logRetention")} value={app.privacy.logRetentionDays} min={1} max={365} unit={t("settings.days")} onChange={(logRetentionDays) => void saveApp({ ...app, privacy: { ...app.privacy, logRetentionDays } })} />
               </SettingsGroup>
-              <ExternalCapabilities isMas={isMas} app={app} source={source} access={externalAccess} dateTimeFormat={app.general.dateTimeFormat} />
+              <ExternalCapabilities isMas={isMas} showTeamCloudSync={showTeamCloudSync} app={app} source={source} access={externalAccess} dateTimeFormat={app.general.dateTimeFormat} />
               <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => { setSecurityStatus(await platform.getSecurityStatus(activeSourceId)); setExternalAccess(await platform.listExternalAccess()); })}>{t("settings.runLocalSecurityAudit")}</Button></div>
               {securityStatus ? <SecurityStatusCard status={securityStatus} /> : null}
               <Button type="button" variant="danger" className="danger-setting-action" disabled={!activeSourceId || runtime?.kind === "web"} onClick={() => void runOperation(async () => { if (!activeSourceId || !window.confirm(t("settings.removeDatabaseSSHAIAndCloudCredentialsFor"))) return; await platform.clearCredentials(activeSourceId, { database: true, ai: true, cloud: true }); await onReload(); setSecurityStatus(await platform.getSecurityStatus(activeSourceId)); })}>{t("settings.removeAllSavedCredentials")}</Button>
@@ -709,7 +712,7 @@ function SettingsContent({
               <SettingsGroup title={t("settings.events")}>
               <SelectRow label={t("settings.schemaChanges")} value={app.notifications.schemaChanges} onChange={(schemaChanges) => void saveApp({ ...app, notifications: { ...app.notifications, schemaChanges: schemaChanges as AppSettings["notifications"]["schemaChanges"] } })} options={[['all',t("settings.allChanges")],['highRisk',t("settings.highRiskOnly")],['off',t("settings.off")]]} />
               <ToggleRow label={t("settings.gitFingerprintAndConflicts")} checked={app.notifications.gitConflicts} onChange={(gitConflicts) => void saveApp({ ...app, notifications: { ...app.notifications, gitConflicts } })} />
-              {!isMas ? <ToggleRow label={t("settings.cloudSyncFailures")} checked={app.notifications.cloudFailures} onChange={(cloudFailures) => void saveApp({ ...app, notifications: { ...app.notifications, cloudFailures } })} /> : null}
+              {showTeamCloudSync ? <ToggleRow label={t("settings.cloudSyncFailures")} checked={app.notifications.cloudFailures} onChange={(cloudFailures) => void saveApp({ ...app, notifications: { ...app.notifications, cloudFailures } })} /> : null}
               <ToggleRow label={t("settings.storageWarnings")} checked={app.notifications.storageWarnings} onChange={(storageWarnings) => void saveApp({ ...app, notifications: { ...app.notifications, storageWarnings } })} />
               <ToggleRow label={t("settings.updateAvailable")} checked={app.notifications.updateAvailable} onChange={(updateAvailable) => void saveApp({ ...app, notifications: { ...app.notifications, updateAvailable } })} />
               </SettingsGroup>
@@ -811,7 +814,7 @@ function SettingsContent({
             </SettingsSection>
           ) : null}
         </main>
-      {source && cloud && visibleCategory === "cloud" ? <SettingsSaveBar label={t("settings.saveCloudConfiguration")}
+      {showTeamCloudSync && source && cloud && visibleCategory === "cloud" ? <SettingsSaveBar label={t("settings.saveCloudConfiguration")}
         description={cloudDirty ? t("settings.unsavedCloudChanges") : ""} disabled={!cloudDirty || saveState === "saving"}
         onCancel={() => { setCloudDraft(source.cloud); setSaveError(undefined); setSaveState("idle"); }}
         onSave={() => void saveSource({ ...source, cloud: { ...cloud, enabled: source.cloud.enabled, credentialConfigured: source.cloud.credentialConfigured, baseVersion: source.cloud.baseVersion, lastSuccessAt: source.cloud.lastSuccessAt } })} />
@@ -849,9 +852,9 @@ function DataBoundary() {
 function AiRequestBoundary({ ai }: { ai: DataSourceSettings["ai"] }) {
   const { t } = useI18n();
  return <div className="data-boundary"><h3>{t("settings.requestPreviewPolicy")}</h3><p><b>{t("settings.selected")}</b> {t("settings.ai.contextDescription", { scope: ai.contextScope === "currentTable" ? t("settings.currentTableOnly") : ai.contextScope === "oneHop" ? t("settings.currentTableAndOneRelationshipHop") : t("settings.currentBusinessDomainDetail"), comments: ai.includeComments ? t("settings.databaseComments") : "", semantics: ai.includeConfirmedSemantics ? t("settings.confirmedSemantics") : "" })}</p><p><b>{t("settings.neverSent")}</b> {t("settings.passwordsConnectionStringsBusinessRowDataUnrelatedSchemas")}</p><p>{t("settings.everyGeneratedExplanationRecordsTheProviderModelGeneration")}</p></div>; }
-function ExternalCapabilities({ app, source, access, dateTimeFormat, isMas }: { isMas: boolean; app: AppSettings; source: DataSourceSettings | null; access: ExternalAccessRecord[]; dateTimeFormat: AppSettings["general"]["dateTimeFormat"] }) {
+function ExternalCapabilities({ app, source, access, dateTimeFormat, isMas, showTeamCloudSync }: { isMas: boolean; showTeamCloudSync: boolean; app: AppSettings; source: DataSourceSettings | null; access: ExternalAccessRecord[]; dateTimeFormat: AppSettings["general"]["dateTimeFormat"] }) {
   const { t, locale } = useI18n();
- const items = [["AI", "ai", source?.ai.enabled], [t("settings.cloudSync"), "cloud", !isMas && source?.cloud.enabled], [t("settings.updateChecks"), "updates", !isMas && app.updates.automaticChecks], [t("settings.diagnostics"), "diagnostics", false]] as const; return <div className="external-capabilities"><h3>{t("settings.externalCapabilities")}</h3>{items.filter(([, capability]) => !isMas || capability !== "cloud").map(([name, capability, enabled]) => { const last = access.find((item) => item.capability === capability); return <div key={name}><span>{name}{last ? <small>{t("settings.lastAccess")}{" "}{formatSettingsDate(last.lastAccessAt, dateTimeFormat, locale)}</small> : <small>{t("settings.neverAccessedByThisInstallation")}</small>}</span><b>{isMas && capability === "updates" ? "App Store" : app.privacy.offlineMode ? t("settings.blockedByOfflineMode") : enabled ? t("settings.enabled") : t("settings.off")}</b></div>; })}</div>; }
+ const items = [["AI", "ai", source?.ai.enabled], [t("settings.cloudSync"), "cloud", showTeamCloudSync && source?.cloud.enabled], [t("settings.updateChecks"), "updates", !isMas && app.updates.automaticChecks], [t("settings.diagnostics"), "diagnostics", false]] as const; return <div className="external-capabilities"><h3>{t("settings.externalCapabilities")}</h3>{items.filter(([, capability]) => showTeamCloudSync || capability !== "cloud").map(([name, capability, enabled]) => { const last = access.find((item) => item.capability === capability); return <div key={name}><span>{name}{last ? <small>{t("settings.lastAccess")}{" "}{formatSettingsDate(last.lastAccessAt, dateTimeFormat, locale)}</small> : <small>{t("settings.neverAccessedByThisInstallation")}</small>}</span><b>{isMas && capability === "updates" ? "App Store" : app.privacy.offlineMode ? t("settings.blockedByOfflineMode") : enabled ? t("settings.enabled") : t("settings.off")}</b></div>; })}</div>; }
 function StorageUsageCard({ usage }: { usage: StorageUsage }) {
   const { t } = useI18n();
  const rows = [[t("settings.snapshots"), usage.snapshotBytes], [t("settings.semantics"), usage.semanticBytes], [t("settings.layouts"), usage.layoutBytes], [t("settings.syncQueue"), usage.syncQueueBytes], [t("settings.settings"), usage.settingsBytes]] as const; return <div className="external-capabilities"><h3>{t("settings.storage.count", { count: usage.snapshotCount })}</h3>{rows.map(([name, bytes]) => <div key={name}><span>{name}</span><b>{formatBytes(bytes)}</b></div>)}</div>; }

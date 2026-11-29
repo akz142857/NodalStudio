@@ -94,12 +94,20 @@ export function OpsSidebarRegion({
   // Initial load + live tunnel status event subscription
   useEffect(() => {
     let active = true;
-    void api
-      .getCatalog()
-      .then((snapshot) => {
-        if (active) store.getState().hydrate(snapshot);
-      })
-      .catch(() => {});
+    const loadCatalog = () => {
+      void api
+        .getCatalog()
+        .then((snapshot) => {
+          if (active) store.getState().hydrate(snapshot);
+        })
+        .catch(() => {});
+    };
+    loadCatalog();
+
+    const handleSyncUpdated = () => {
+      loadCatalog();
+    };
+    window.addEventListener("nodalstudio:ops-sync-updated", handleSyncUpdated);
 
     const unlistenPromise = api.onTunnelStatus((runtime) => {
       if (!active) return;
@@ -121,6 +129,7 @@ export function OpsSidebarRegion({
 
     return () => {
       active = false;
+      window.removeEventListener("nodalstudio:ops-sync-updated", handleSyncUpdated);
       void unlistenPromise.then((dispose) => dispose(), () => {});
     };
   }, [api, store, t]);

@@ -2584,6 +2584,8 @@ pub fn run() {
                 connection_sync::folder::get_connection_folder_status,
                 connection_sync::folder::check_connection_folder,
                 connection_sync::folder::set_connection_folder_paused,
+                connection_sync::folder::set_connection_folder_scope,
+                connection_sync::folder::set_connection_folder_conflict_strategy,
                 connection_sync::folder::preview_connection_folder_updates,
                 connection_sync::folder::apply_connection_folder_updates,
                 verify_and_refresh_data_source,

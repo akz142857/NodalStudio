@@ -22,8 +22,10 @@ import type {
   ConnectionTestResult,
   ConnectionTestOptions,
   ConnectionTestProgress,
+  ConnectionSyncConflictStrategy,
   ConnectionSyncExportReceipt,
   ConnectionSyncPreview,
+  ConnectionSyncScope,
   ConnectionFolderPreview,
   ConnectionFolderSetup,
   ConnectionFolderStatus,
@@ -281,6 +283,12 @@ export class TauriPlatform implements NodalStudioPlatform {
   }
   setConnectionFolderPaused(paused: boolean): Promise<ConnectionFolderStatus> {
     return invoke("set_connection_folder_paused", { paused });
+  }
+  setConnectionFolderScope(scope: ConnectionSyncScope): Promise<ConnectionFolderStatus> {
+    return invoke("set_connection_folder_scope", { scope });
+  }
+  setConnectionFolderConflictStrategy(strategy: ConnectionSyncConflictStrategy): Promise<ConnectionFolderStatus> {
+    return invoke("set_connection_folder_conflict_strategy", { strategy });
   }
   previewConnectionFolderUpdates(): Promise<ConnectionFolderPreview> {
     return invoke("preview_connection_folder_updates");

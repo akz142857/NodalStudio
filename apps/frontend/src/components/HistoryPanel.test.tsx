@@ -60,6 +60,8 @@ function platformMock(compareSnapshots: NodalStudioPlatform["compareSnapshots"])
     getConnectionFolderStatus: vi.fn(),
     checkConnectionFolder: vi.fn(),
     setConnectionFolderPaused: vi.fn(),
+    setConnectionFolderScope: vi.fn(),
+    setConnectionFolderConflictStrategy: vi.fn(),
     previewConnectionFolderUpdates: vi.fn(),
     applyConnectionFolderUpdates: vi.fn(),
     pickConnectionFile: vi.fn(),

@@ -1,4 +1,5 @@
 //! Encrypted, credential-free snapshots for manual transfer between installations.
+pub mod extras;
 pub mod folder;
 use std::{
     collections::HashSet,
@@ -19,7 +20,7 @@ use schema_model::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::State;
+use tauri::{AppHandle, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -28,9 +29,16 @@ use crate::{
     file_access::{SelectionKind, connection_sync_access},
 };
 
+use extras::{
+    ExtraMerge, ExtraPreviewRow, PortableModelRelationship, PortableModelView, PortableOpsTag,
+    PortableSshHost, SyncConflictStrategy, SyncScope, apply_extra_merge, load_local_extras,
+    merge_model_relationships, merge_model_views, merge_ssh_items, resolve_target,
+};
+
 const MAGIC: &[u8] = b"NODAL-CONNECTIONS";
 const VERSION: u8 = 1;
 const SERVER_CONNECTIONS_VERSION: u8 = 2;
+const BUNDLE_VERSION: u8 = 3;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 #[cfg(test)]
@@ -190,6 +198,73 @@ impl SyncEntry {
     }
 }
 
+fn apply_remote_to_existing(existing: &DataSourceProfile, entry: &SyncEntry) -> DataSourceProfile {
+    let incoming = &entry.connection;
+    let sqlite = incoming.database_type == DatabaseType::Sqlite;
+    let existing_sqlite_name = existing
+        .database
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let same_endpoint = if sqlite {
+        existing.database_type == DatabaseType::Sqlite
+            && existing_sqlite_name.eq_ignore_ascii_case(&incoming.database)
+    } else {
+        existing.database_type == incoming.database_type
+            && existing.host.eq_ignore_ascii_case(&incoming.host)
+            && existing.port == incoming.port
+            && existing.username == incoming.username
+    };
+    let same_ssh_endpoint = match (&existing.security.ssh, &incoming.ssh) {
+        (Some(local_ssh), Some(remote_ssh)) => {
+            local_ssh.host.eq_ignore_ascii_case(&remote_ssh.host)
+                && local_ssh.port == remote_ssh.port
+                && local_ssh.username == remote_ssh.username
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    let keep_local_credentials = same_endpoint && same_ssh_endpoint;
+    let mut updated = existing.clone();
+    updated.display_name.clone_from(&incoming.display_name);
+    updated.database_type = incoming.database_type;
+    if !sqlite || !same_endpoint {
+        updated.database.clone_from(&incoming.database);
+    }
+    updated.host.clone_from(&incoming.host);
+    updated.port = incoming.port;
+    updated.username.clone_from(&incoming.username);
+    updated.ssl_mode = incoming.ssl_mode;
+    if !sqlite || !same_endpoint {
+        updated.sqlite = None;
+    }
+    if keep_local_credentials {
+        if let (Some(local_ssh), Some(remote_ssh)) = (&mut updated.security.ssh, &incoming.ssh) {
+            local_ssh.authentication = remote_ssh.authentication;
+        }
+    } else {
+        // Endpoint changed: require local credential re-verification so existing saved secrets
+        // are never sent to a different host or SSH bastion.
+        updated.connection_sync = Some(ConnectionSyncIdentity {
+            origin_id: entry.origin_id,
+            pending: true,
+        });
+        updated.security = ConnectionSecurity {
+            tls: TlsConfig::default(),
+            ssh: incoming.ssh.as_ref().map(|ssh| SshConfig {
+                host: ssh.host.clone(),
+                port: ssh.port,
+                username: ssh.username.clone(),
+                authentication: ssh.authentication,
+                private_key: None,
+                known_hosts: None,
+            }),
+        };
+    }
+    updated.updated_at = Utc::now();
+    updated
+}
+
 fn valid_host(host: &str) -> bool {
     !host.is_empty() && !host.contains(['/', '\\', '@']) && !host.chars().any(char::is_whitespace)
 }
@@ -331,7 +406,7 @@ fn open_password<T: serde::de::DeserializeOwned>(
     }
     match file.get(magic.len()) {
         Some(&VERSION) => {}
-        Some(&SERVER_CONNECTIONS_VERSION) if magic == MAGIC => {}
+        Some(&SERVER_CONNECTIONS_VERSION | &BUNDLE_VERSION) if magic == MAGIC => {}
         Some(_) => return Err(SyncError::UnsupportedVersion),
         None => return Err(SyncError::InvalidFile),
     }
@@ -362,9 +437,91 @@ fn open_payload<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(plaintext).map_err(|_| SyncError::InvalidFile)
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SyncBundle {
+    #[serde(default)]
+    connections: Vec<SyncEntry>,
+    #[serde(default)]
+    ssh_tags: Vec<PortableOpsTag>,
+    #[serde(default)]
+    ssh_hosts: Vec<PortableSshHost>,
+    #[serde(default)]
+    model_views: Vec<PortableModelView>,
+    #[serde(default)]
+    model_relationships: Vec<PortableModelRelationship>,
+}
+
+impl SyncBundle {
+    fn is_empty(&self) -> bool {
+        self.connections.is_empty()
+            && self.ssh_hosts.is_empty()
+            && self.model_views.is_empty()
+            && self.model_relationships.is_empty()
+    }
+
+    fn has_extras(&self) -> bool {
+        !self.ssh_hosts.is_empty()
+            || !self.model_views.is_empty()
+            || !self.model_relationships.is_empty()
+    }
+
+    fn total_count(&self) -> usize {
+        self.connections.len()
+            + self.ssh_hosts.len()
+            + self.model_views.len()
+            + self.model_relationships.len()
+    }
+}
+
+fn encrypt_bundle(bundle: &SyncBundle, passphrase: &str) -> Result<Vec<u8>, SyncError> {
+    validate_passphrase(passphrase)?;
+    if bundle.is_empty() {
+        return Err(SyncError::NoConnections);
+    }
+    if !bundle.has_extras() {
+        return encrypt(&bundle.connections, passphrase);
+    }
+    if bundle.connections.len() > MAX_PROFILES {
+        return Err(SyncError::TooLarge);
+    }
+    seal_password(MAGIC, BUNDLE_VERSION, bundle, passphrase)
+}
+
+fn decrypt_bundle(file: &[u8], passphrase: &str) -> Result<SyncBundle, SyncError> {
+    validate_passphrase(passphrase)?;
+    if !file.starts_with(MAGIC) {
+        return Err(SyncError::InvalidFile);
+    }
+    match file.get(MAGIC.len()) {
+        Some(&VERSION | &SERVER_CONNECTIONS_VERSION) => Ok(SyncBundle {
+            connections: decrypt(file, passphrase)?,
+            ..SyncBundle::default()
+        }),
+        Some(&BUNDLE_VERSION) => {
+            let bundle: SyncBundle = open_password(MAGIC, file, passphrase)?;
+            if bundle.is_empty()
+                || bundle.connections.len() > MAX_PROFILES
+                || bundle
+                    .connections
+                    .iter()
+                    .any(|entry| entry.origin_id.is_nil() || !entry.connection.is_valid())
+                || bundle.ssh_hosts.iter().any(|h| !h.is_valid())
+                || bundle.model_views.iter().any(|v| !v.is_valid())
+                || bundle.model_relationships.iter().any(|r| !r.is_valid())
+            {
+                return Err(SyncError::InvalidFile);
+            }
+            Ok(bundle)
+        }
+        Some(_) => Err(SyncError::UnsupportedVersion),
+        None => Err(SyncError::InvalidFile),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum MergeAction {
+pub enum MergeAction {
     Add,
     Update,
     Unchanged,
@@ -384,6 +541,8 @@ struct PreviewRow {
 pub struct SyncPreview {
     token: String,
     rows: Vec<PreviewRow>,
+    #[serde(default)]
+    extra_rows: Vec<ExtraPreviewRow>,
 }
 
 fn workspace_sync_origins(
@@ -401,53 +560,87 @@ fn workspace_sync_origins(
         .collect()
 }
 
+#[cfg(test)]
 fn merge(
     entries: Vec<SyncEntry>,
     local: &[DataSourceProfile],
 ) -> (Vec<PreviewRow>, Vec<DataSourceProfile>) {
+    let (rows, added, _) = merge_with_strategy(entries, local, SyncConflictStrategy::KeepBoth);
+    (rows, added)
+}
+
+fn merge_with_strategy(
+    entries: Vec<SyncEntry>,
+    local: &[DataSourceProfile],
+    conflict_strategy: SyncConflictStrategy,
+) -> (
+    Vec<PreviewRow>,
+    Vec<DataSourceProfile>,
+    Vec<DataSourceProfile>,
+) {
     let workspace_origins = workspace_sync_origins(local, |_| None);
-    let mut candidates: Vec<SyncEntry> = local
+    let mut candidates: Vec<DataSourceProfile> = local
         .iter()
         .filter(|profile| profile.server_source_id.is_none())
-        .map(SyncEntry::from_profile)
+        .cloned()
         .collect();
     let mut rows = Vec::with_capacity(entries.len());
     let mut added = Vec::new();
+    let mut updated: Vec<DataSourceProfile> = Vec::new();
     for entry in entries {
-        let same_name = |candidate: &SyncEntry| {
-            candidate.connection.display_name.to_lowercase()
-                == entry.connection.display_name.to_lowercase()
+        let same_name = |candidate: &DataSourceProfile| {
+            candidate.display_name.to_lowercase() == entry.connection.display_name.to_lowercase()
         };
         let existing = candidates
             .iter()
-            .find(|candidate| candidate.origin_id == entry.origin_id)
-            .or_else(|| candidates.iter().find(|candidate| same_name(candidate)));
-        let (action, existing) = if workspace_origins.contains(&entry.origin_id)
+            .find(|candidate| SyncEntry::from_profile(candidate).origin_id == entry.origin_id)
+            .or_else(|| candidates.iter().find(|candidate| same_name(candidate)))
+            .cloned();
+        let existing_conn = existing
+            .as_ref()
+            .map(|profile| SyncEntry::from_profile(profile).connection);
+        let identical = workspace_origins.contains(&entry.origin_id)
             || candidates
                 .iter()
-                .any(|candidate| candidate.connection == entry.connection)
-        {
+                .any(|candidate| SyncEntry::from_profile(candidate).connection == entry.connection);
+        let connection = entry.connection.clone();
+        let (action, matched_preview) = if identical {
             (MergeAction::Unchanged, None)
-        } else if let Some(existing) = existing {
-            (MergeAction::Conflict, Some(existing.connection.clone()))
+        } else if let Some(existing_profile) = existing {
+            match conflict_strategy {
+                SyncConflictStrategy::KeepLocal => (MergeAction::Unchanged, existing_conn),
+                SyncConflictStrategy::KeepRemote => {
+                    let next = apply_remote_to_existing(&existing_profile, &entry);
+                    if let Some(slot) = candidates.iter_mut().find(|c| c.id == next.id) {
+                        *slot = next.clone();
+                    }
+                    if let Some(slot) = updated.iter_mut().find(|c| c.id == next.id) {
+                        *slot = next;
+                    } else {
+                        updated.push(next);
+                    }
+                    (MergeAction::Update, existing_conn)
+                }
+                SyncConflictStrategy::KeepBoth => {
+                    let profile = entry.into_pending_profile();
+                    candidates.push(profile.clone());
+                    added.push(profile);
+                    (MergeAction::Conflict, existing_conn)
+                }
+            }
         } else {
+            let profile = entry.into_pending_profile();
+            candidates.push(profile.clone());
+            added.push(profile);
             (MergeAction::Add, None)
         };
-        let connection = entry.connection.clone();
-        if action != MergeAction::Unchanged {
-            candidates.push(SyncEntry {
-                origin_id: entry.origin_id,
-                connection: connection.clone(),
-            });
-            added.push(entry.into_pending_profile());
-        }
         rows.push(PreviewRow {
             connection,
             action,
-            existing,
+            existing: matched_preview,
         });
     }
-    (rows, added)
+    (rows, added, updated)
 }
 
 fn write_file(folder: &Path, encrypted: &[u8]) -> Result<String, SyncError> {
@@ -511,28 +704,78 @@ pub struct SyncExportReceipt {
 pub async fn export_connection_sync(
     folder: String,
     passphrase: String,
+    scope: Option<SyncScope>,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
+    runtime: State<'_, folder::FolderRuntime>,
 ) -> Result<SyncExportReceipt, SyncError> {
     let passphrase = Zeroizing::new(passphrase);
+    let active_scope = match scope {
+        Some(value) => value,
+        None => folder::effective_scope(&state.store, &runtime).await?,
+    };
     let profiles = state
         .store
         .list_data_sources()
         .await
         .map_err(|_| SyncError::Unavailable)?;
+    let local_extras =
+        load_local_extras(&state.store, Some(&app_handle), &profiles, &|_| None).await?;
     tokio::task::spawn_blocking(move || {
         let folder = Path::new(&folder);
         let _scope = connection_sync_access(folder, SelectionKind::ConnectionSyncFolder)
             .map_err(|_| SyncError::InvalidSelection)?;
-        let entries: Vec<_> = profiles.iter().filter_map(SyncEntry::for_export).collect();
-        let encrypted = encrypt(&entries, &passphrase)?;
-        Ok(SyncExportReceipt {
-            file_name: write_file(folder, &encrypted)?,
-            count: entries.len(),
-            skipped: profiles
+        let entries: Vec<_> = if active_scope.connections {
+            profiles.iter().filter_map(SyncEntry::for_export).collect()
+        } else {
+            Vec::new()
+        };
+        let skipped = if active_scope.connections {
+            profiles
                 .iter()
                 .filter(|profile| profile.server_source_id.is_none())
                 .count()
-                - entries.len(),
+                - entries.len()
+        } else {
+            0
+        };
+        let bundle = SyncBundle {
+            connections: entries,
+            ssh_tags: if active_scope.ssh_hosts {
+                local_extras.ssh_tags
+            } else {
+                Vec::new()
+            },
+            ssh_hosts: if active_scope.ssh_hosts {
+                local_extras.ssh_hosts
+            } else {
+                Vec::new()
+            },
+            model_views: if active_scope.model_views {
+                local_extras
+                    .views_by_target
+                    .into_values()
+                    .flat_map(|(_, views)| views)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            model_relationships: if active_scope.model_relationships {
+                local_extras
+                    .relationships_by_target
+                    .into_values()
+                    .flat_map(|(_, rels)| rels)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
+        let count = bundle.total_count();
+        let encrypted = encrypt_bundle(&bundle, &passphrase)?;
+        Ok(SyncExportReceipt {
+            file_name: write_file(folder, &encrypted)?,
+            count,
+            skipped,
         })
     })
     .await
@@ -543,19 +786,24 @@ struct ImportPlan {
     preview: SyncPreview,
     local: Vec<DataSourceProfile>,
     added: Vec<DataSourceProfile>,
+    updated: Vec<DataSourceProfile>,
+    extra_merge: ExtraMerge,
 }
 
 async fn plan_import(
     path: String,
     passphrase: Zeroizing<String>,
+    scope: SyncScope,
+    conflict_strategy: SyncConflictStrategy,
+    app_handle: Option<&AppHandle>,
     state: &AppState,
 ) -> Result<ImportPlan, SyncError> {
-    let (entries, file_digest) = tokio::task::spawn_blocking(move || {
+    let (bundle, file_digest) = tokio::task::spawn_blocking(move || {
         let path = Path::new(&path);
         let _scope = connection_sync_access(path, SelectionKind::OpenConnectionSync)
             .map_err(|_| SyncError::InvalidSelection)?;
         let bytes = read_file(path)?;
-        Ok((decrypt(&bytes, &passphrase)?, Sha256::digest(&bytes)))
+        Ok((decrypt_bundle(&bytes, &passphrase)?, Sha256::digest(&bytes)))
     })
     .await
     .map_err(|_| SyncError::Unavailable)??;
@@ -564,16 +812,74 @@ async fn plan_import(
         .list_data_sources()
         .await
         .map_err(|_| SyncError::Unavailable)?;
+    let local_extras = load_local_extras(&state.store, app_handle, &local, &|_| None).await?;
     let mut digest = Sha256::new();
     digest.update(file_digest);
-    // Include the full local state so concurrent edits or setup changes invalidate the preview.
-    serde_json::to_writer(&mut digest, &local).map_err(|_| SyncError::Unavailable)?;
+    // Include the full local state, scope, and conflict strategy so changes invalidate the preview.
+    serde_json::to_writer(
+        &mut digest,
+        &(&local, &scope, &conflict_strategy, &local_extras.ssh_hosts),
+    )
+    .map_err(|_| SyncError::Unavailable)?;
     let token = format!("{:x}", digest.finalize());
-    let (rows, added) = merge(entries, &local);
+    let (rows, added, updated) = if scope.connections {
+        merge_with_strategy(bundle.connections, &local, conflict_strategy)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let mut all_profiles = local.clone();
+    for profile in &updated {
+        if let Some(slot) = all_profiles.iter_mut().find(|item| item.id == profile.id) {
+            *slot = profile.clone();
+        }
+    }
+    all_profiles.extend(added.iter().cloned());
+    let mut extra_merge = ExtraMerge::default();
+    if scope.ssh_hosts && !bundle.ssh_hosts.is_empty() {
+        merge_ssh_items(
+            &bundle.ssh_tags,
+            &bundle.ssh_hosts,
+            &local_extras,
+            conflict_strategy,
+            &mut extra_merge,
+        );
+    }
+    if scope.model_views {
+        for view in &bundle.model_views {
+            if let Some(source_id) = resolve_target(&view.target, &all_profiles, &|_| None) {
+                merge_model_views(
+                    source_id,
+                    std::slice::from_ref(view),
+                    &local_extras,
+                    conflict_strategy,
+                    &mut extra_merge,
+                );
+            }
+        }
+    }
+    if scope.model_relationships {
+        for rel in &bundle.model_relationships {
+            if let Some(source_id) = resolve_target(&rel.target, &all_profiles, &|_| None) {
+                merge_model_relationships(
+                    source_id,
+                    std::slice::from_ref(rel),
+                    &local_extras,
+                    conflict_strategy,
+                    &mut extra_merge,
+                );
+            }
+        }
+    }
     Ok(ImportPlan {
-        preview: SyncPreview { token, rows },
+        preview: SyncPreview {
+            token,
+            rows,
+            extra_rows: extra_merge.rows.clone(),
+        },
         local,
         added,
+        updated,
+        extra_merge,
     })
 }
 
@@ -581,11 +887,26 @@ async fn plan_import(
 pub async fn preview_connection_sync(
     path: String,
     passphrase: String,
+    scope: Option<SyncScope>,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
+    runtime: State<'_, folder::FolderRuntime>,
 ) -> Result<SyncPreview, SyncError> {
-    Ok(plan_import(path, Zeroizing::new(passphrase), &state)
-        .await?
-        .preview)
+    let active_scope = match scope {
+        Some(value) => value,
+        None => folder::effective_scope(&state.store, &runtime).await?,
+    };
+    let conflict_strategy = folder::effective_conflict_strategy(&state.store, &runtime).await?;
+    Ok(plan_import(
+        path,
+        Zeroizing::new(passphrase),
+        active_scope,
+        conflict_strategy,
+        Some(&app_handle),
+        &state,
+    )
+    .await?
+    .preview)
 }
 
 #[tauri::command]
@@ -593,9 +914,25 @@ pub async fn import_connection_sync(
     path: String,
     passphrase: String,
     token: String,
+    scope: Option<SyncScope>,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
+    runtime: State<'_, folder::FolderRuntime>,
 ) -> Result<Vec<DataSourceProfile>, SyncError> {
-    let plan = plan_import(path, Zeroizing::new(passphrase), &state).await?;
+    let active_scope = match scope {
+        Some(value) => value,
+        None => folder::effective_scope(&state.store, &runtime).await?,
+    };
+    let conflict_strategy = folder::effective_conflict_strategy(&state.store, &runtime).await?;
+    let plan = plan_import(
+        path,
+        Zeroizing::new(passphrase),
+        active_scope,
+        conflict_strategy,
+        Some(&app_handle),
+        &state,
+    )
+    .await?;
     if plan.preview.token != token
         || !state
             .store
@@ -605,7 +942,17 @@ pub async fn import_connection_sync(
     {
         return Err(SyncError::StalePreview);
     }
-    Ok(plan.added)
+    for profile in &plan.updated {
+        state
+            .store
+            .save_data_source(profile)
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
+    }
+    apply_extra_merge(&state.store, Some(&app_handle), &plan.extra_merge).await?;
+    let mut changed = plan.added;
+    changed.extend(plan.updated);
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -712,7 +1059,7 @@ mod tests {
             decrypt(&bytes, PASSPHRASE).unwrap_err(),
             SyncError::CannotDecrypt
         );
-        bytes[MAGIC.len()] = SERVER_CONNECTIONS_VERSION + 1;
+        bytes[MAGIC.len()] = BUNDLE_VERSION + 1;
         assert_eq!(
             decrypt(&bytes, PASSPHRASE).unwrap_err(),
             SyncError::UnsupportedVersion
@@ -858,5 +1205,107 @@ mod tests {
         assert_eq!(rows[0].action, MergeAction::Conflict);
         assert_eq!(added[0].port, 5433);
         assert_eq!(added[0].connection_sync.unwrap().origin_id, other.id);
+    }
+
+    #[test]
+    fn encrypts_v3_bundle_with_ssh_views_and_relationships_without_secrets() {
+        use extras::{
+            PortableModelRelationship, PortableModelTarget, PortableModelView, PortableOpsTag,
+            PortablePortForwardRule, PortableSshHost,
+        };
+        use schema_model::{
+            LogicalRelationshipOrigin, LogicalRelationshipStatus, ObjectKey,
+            RelationshipCardinality, RelationshipEndpoint,
+        };
+
+        let profile = network();
+        let target = PortableModelTarget {
+            source_origin_id: Some(profile.id),
+            database_type: profile.database_type,
+            host: profile.host.clone(),
+            port: profile.port,
+            database: profile.database.clone(),
+            display_name: profile.display_name.clone(),
+        };
+        let tag_id = Uuid::new_v4();
+        let bundle = SyncBundle {
+            connections: vec![SyncEntry::from_profile(&profile)],
+            ssh_tags: vec![PortableOpsTag {
+                id: tag_id,
+                name: "Prod".into(),
+                icon: "server".into(),
+                color: "#2563eb".into(),
+            }],
+            ssh_hosts: vec![PortableSshHost {
+                id: Uuid::new_v4(),
+                name: "bastion-prod".into(),
+                host: "bastion.internal".into(),
+                port: 2222,
+                username: "deploy".into(),
+                auth: "privateKey".into(),
+                proxy_jump_host_id: None,
+                proxy_jump_raw: None,
+                tag_ids: vec![tag_id],
+                pinned: true,
+                auto_connect_tunnels: true,
+                auto_reconnect: true,
+                notify_on_status_change: false,
+                tunnels: vec![PortablePortForwardRule {
+                    id: Uuid::new_v4(),
+                    name: "pg".into(),
+                    kind: "local".into(),
+                    enabled: true,
+                    bind_host: "127.0.0.1".into(),
+                    bind_port: 15432,
+                    target_host: Some("10.0.0.5".into()),
+                    target_port: Some(5432),
+                }],
+            }],
+            model_views: vec![PortableModelView {
+                id: Uuid::new_v4(),
+                target: target.clone(),
+                name: "Core Orders".into(),
+                root_table_keys: vec![ObjectKey::table("public", "orders")],
+                relationship_depth: 2,
+            }],
+            model_relationships: vec![PortableModelRelationship {
+                id: Uuid::new_v4(),
+                target,
+                name: "orders_to_users".into(),
+                source: RelationshipEndpoint {
+                    schema: "public".into(),
+                    table: "orders".into(),
+                    columns: vec!["user_id".into()],
+                },
+                target_endpoint: RelationshipEndpoint {
+                    schema: "public".into(),
+                    table: "users".into(),
+                    columns: vec!["id".into()],
+                },
+                cardinality: RelationshipCardinality::ManyToOne,
+                status: LogicalRelationshipStatus::Active,
+                origin: LogicalRelationshipOrigin::Manual,
+                note: Some("Logical FK".into()),
+                evidence: Vec::new(),
+            }],
+        };
+
+        let encrypted = encrypt_bundle(&bundle, PASSPHRASE).unwrap();
+        assert_eq!(encrypted[MAGIC.len()], BUNDLE_VERSION);
+        assert!(
+            !encrypted
+                .windows(b"bastion.internal".len())
+                .any(|w| w == b"bastion.internal")
+        );
+        let decrypted = decrypt_bundle(&encrypted, PASSPHRASE).unwrap();
+        assert_eq!(decrypted.connections.len(), 1);
+        assert_eq!(decrypted.ssh_tags, bundle.ssh_tags);
+        assert_eq!(decrypted.ssh_hosts, bundle.ssh_hosts);
+        assert_eq!(decrypted.model_views, bundle.model_views);
+        assert_eq!(decrypted.model_relationships, bundle.model_relationships);
+
+        let serialized = serde_json::to_string(&decrypted).unwrap();
+        assert!(!serialized.contains("privateKeyPath"));
+        assert!(!serialized.contains("hasSavedSecret"));
     }
 }

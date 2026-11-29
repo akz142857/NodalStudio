@@ -7,29 +7,53 @@ import type {
   ConnectionFolderProvider,
   ConnectionFolderSetup,
   ConnectionFolderStatus,
+  ConnectionSyncConflictStrategy,
+  ConnectionSyncScope,
 } from "../../platform/types";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
-import { ConnectionMergeRows } from "../ConnectionSync";
+import { ConnectionMergeRows, ExtraMergeRows } from "../ConnectionSync";
 import { connectionSyncError, isValidSyncPassphrase, type ConnectionSyncErrorMessage } from "../connection-sync-messages";
-import { SelectRow, SettingsGroup, SettingsSection } from "./SettingsControls";
+import { SelectRow, SettingsGroup, SettingsSection, ToggleRow } from "./SettingsControls";
 
 const providers = { iCloud: "iCloud Drive", googleDrive: "Google Drive" } as const;
 const providerOptions = Object.entries(providers);
+const defaultScope: ConnectionSyncScope = {
+  connections: true,
+  sshHosts: true,
+  modelViews: true,
+  modelRelationships: true,
+};
 
-export function ConnectionFolderSettings({ platform, status, offline, onStatus, mergeError, onMergeError, onDataSourcesChanged }: {
+export function ConnectionFolderSettings({
+  platform,
+  status,
+  offline,
+  showSshSync = true,
+  onStatus,
+  mergeError,
+  onMergeError,
+  onDataSourcesChanged,
+  onReload,
+}: {
   platform: NodalStudioPlatform;
   status?: ConnectionFolderStatus;
   offline: boolean;
+  showSshSync?: boolean;
   onStatus: (status: ConnectionFolderStatus) => void;
   mergeError?: ConnectionSyncErrorMessage;
   onMergeError?: (error: ConnectionSyncErrorMessage | undefined) => void;
   onDataSourcesChanged: () => Promise<void>;
+  onReload?: () => Promise<void>;
 }) {
   const { t, formatDate } = useI18n();
   const passphraseHintId = useId();
   const [providerChoice, setProvider] = useState<ConnectionFolderProvider>();
   const provider = providerChoice ?? status?.provider ?? "iCloud";
+  const [scopeChoice, setScopeChoice] = useState<ConnectionSyncScope>();
+  const scope = scopeChoice ?? status?.scope ?? defaultScope;
+  const [conflictChoice, setConflictChoice] = useState<ConnectionSyncConflictStrategy>();
+  const conflictStrategy = conflictChoice ?? status?.conflictStrategy ?? "keepBoth";
   const [folder, setFolder] = useState<string>();
   const [libraries, setLibraries] = useState<string[]>();
   const [library, setLibrary] = useState<string | null>(null);
@@ -96,18 +120,49 @@ export function ConnectionFolderSettings({ platform, status, offline, onStatus, 
   }
 
   function setupInput(): ConnectionFolderSetup | undefined {
-    return folder ? { folder, provider, library, passphrase } : undefined;
+    if (!folder) return undefined;
+    const base: ConnectionFolderSetup = { folder, provider, library, passphrase };
+    if (scopeChoice) base.scope = scopeChoice;
+    if (conflictChoice) base.conflictStrategy = conflictChoice;
+    return base;
+  }
+
+  function updateScope(key: keyof ConnectionSyncScope, checked: boolean) {
+    const next: ConnectionSyncScope = { ...scope, [key]: checked };
+    setScopeChoice(next);
+    if (typeof platform.setConnectionFolderScope !== "function") return;
+    void run(async () => {
+      const updated = await platform.setConnectionFolderScope(next);
+      onStatus(updated);
+      setScopeChoice(undefined);
+    });
+  }
+
+  function updateConflictStrategy(next: ConnectionSyncConflictStrategy) {
+    setConflictChoice(next);
+    if (typeof platform.setConnectionFolderConflictStrategy !== "function") return;
+    void run(async () => {
+      const updated = await platform.setConnectionFolderConflictStrategy(next);
+      onStatus(updated);
+      setConflictChoice(undefined);
+    });
+  }
+
+  function scopeDescription(descriptionKey: Parameters<typeof t>[0], count?: number): string {
+    const base = t(descriptionKey);
+    return count === undefined ? base : `${base} · ${t("connectionFolder.localCount", { count })}`;
   }
 
   function confirm() {
     if (!preview) return;
     const input = setupInput();
+    const extraCount = preview.extraRows?.length ?? 0;
     void run(async () => {
       const operation = input
         ? platform.enableConnectionFolder(input, preview.token)
         : platform.applyConnectionFolderUpdates(preview.token);
       const result = await operation.catch((reason: unknown) => {
-        if (!input || preview.rows.length > 0) onMergeError?.(connectionSyncError(reason));
+        if (!input || preview.rows.length > 0 || extraCount > 0) onMergeError?.(connectionSyncError(reason));
         throw reason;
       });
       onMergeError?.(undefined);
@@ -115,6 +170,8 @@ export function ConnectionFolderSettings({ platform, status, offline, onStatus, 
       resetSetup();
       setMessage(t(input ? "connectionFolder.enabled" : "connectionFolder.merged"));
       await onDataSourcesChanged();
+      await onReload?.();
+      window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
     });
   }
 
@@ -163,6 +220,48 @@ export function ConnectionFolderSettings({ platform, status, offline, onStatus, 
           {t("connectionFolder.review")}
         </Button> : null}
       </div>
+    </SettingsGroup> : null}
+    {!folder && !preview ? <SettingsGroup title={t("connectionFolder.syncScope")}>
+      <ToggleRow
+        label={t("connectionFolder.scopeConnections")}
+        description={scopeDescription("connectionFolder.scopeConnectionsDescription", status?.localCounts?.connections)}
+        checked={scope.connections}
+        disabled={busy}
+        onChange={(checked) => updateScope("connections", checked)}
+      />
+      {showSshSync ? <ToggleRow
+        label={t("connectionFolder.scopeSshHosts")}
+        description={scopeDescription("connectionFolder.scopeSshHostsDescription", status?.localCounts?.sshHosts)}
+        checked={scope.sshHosts}
+        disabled={busy}
+        onChange={(checked) => updateScope("sshHosts", checked)}
+      /> : null}
+      <ToggleRow
+        label={t("connectionFolder.scopeModelViews")}
+        description={scopeDescription("connectionFolder.scopeModelViewsDescription", status?.localCounts?.modelViews)}
+        checked={scope.modelViews}
+        disabled={busy}
+        onChange={(checked) => updateScope("modelViews", checked)}
+      />
+      <ToggleRow
+        label={t("connectionFolder.scopeModelRelationships")}
+        description={scopeDescription("connectionFolder.scopeModelRelationshipsDescription", status?.localCounts?.modelRelationships)}
+        checked={scope.modelRelationships}
+        disabled={busy}
+        onChange={(checked) => updateScope("modelRelationships", checked)}
+      />
+      <SelectRow
+        label={t("connectionFolder.conflictStrategy")}
+        description={t("connectionFolder.conflictStrategyDescription")}
+        value={conflictStrategy}
+        disabled={busy}
+        options={[
+          ["keepBoth", t("connectionFolder.conflictKeepBoth")],
+          ["keepLocal", t("connectionFolder.conflictKeepLocal")],
+          ["keepRemote", t("connectionFolder.conflictKeepRemote")],
+        ]}
+        onChange={(value) => updateConflictStrategy(value as ConnectionSyncConflictStrategy)}
+      />
     </SettingsGroup> : null}
     {!folder && !preview ? <SettingsGroup title={t("connectionFolder.syncFolder")}>
       <SelectRow label={t("connectionFolder.provider")} value={provider} options={providerOptions} disabled={uiLocked}
@@ -228,13 +327,17 @@ export function ConnectionFolderSettings({ platform, status, offline, onStatus, 
         {preview.createsLibrary ? <p className="setting-inline-note">{t("connectionFolder.createsLibrary")}</p> : null}
         <p className="setting-inline-note">{preview.deferredIncoming
           ? t("connectionFolder.deferredIncoming", { outgoing: preview.outgoing })
-          : t("connectionFolder.previewCounts", { incoming: preview.rows.length, outgoing: preview.outgoing })}</p>
+          : t("connectionFolder.previewCounts", {
+            incoming: preview.rows.length + (preview.extraRows?.length ?? 0),
+            outgoing: preview.outgoing,
+          })}</p>
         {hasConflicts ? <p className="setting-inline-note">{t("connectionSync.conflictNote")}</p> : null}
         {preview.rows.length > 0 ? <ConnectionMergeRows rows={preview.rows} /> : null}
+        {preview.extraRows?.length ? <ExtraMergeRows rows={preview.extraRows} /> : null}
       </div>
       <div className="setting-action-row connection-folder-actions">
         <Button disabled={busy} onClick={() => { setPreview(undefined); setError(""); }}>{t("connectionSync.back")}</Button>
-        <Button variant="primary" disabled={uiLocked || (!folder && preview.rows.length === 0)} onClick={confirm}>{t(folder ? "connectionFolder.enable" : "connectionFolder.merge")}</Button>
+        <Button variant="primary" disabled={uiLocked || (!folder && preview.rows.length === 0 && (preview.extraRows?.length ?? 0) === 0)} onClick={confirm}>{t(folder ? "connectionFolder.enable" : "connectionFolder.merge")}</Button>
       </div>
     </SettingsGroup> : null}
     {errorMessage ? <p className="settings-operation-error" role="alert">{errorMessage}</p> : null}

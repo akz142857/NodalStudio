@@ -183,7 +183,7 @@ describe("SettingsPage", () => {
 
 describe("Mac App Store submission boundaries", () => {
   const runtime = { ...baseProps.runtime, distribution: "macAppStore" } as const;
-  it("shows personal folder sync and keeps team projects limited to community builds", () => {
+  it("shows personal folder sync and keeps unhosted team projects hidden by default", () => {
     const props = { ...baseProps, settings: defaultEffectiveSettings("source"), initialCategory: "cloud" as const };
     const { rerender } = render(<SettingsPage {...props} runtime={runtime} />);
     expect(screen.getByRole("button", { name: "Cloud Sync" })).toBeVisible();
@@ -191,7 +191,8 @@ describe("Mac App Store submission boundaries", () => {
     expect(screen.queryByRole("heading", { name: "Team Projects" })).not.toBeInTheDocument();
     expect(screen.queryByText("Create cloud account and team")).not.toBeInTheDocument();
     rerender(<SettingsPage {...props} />);
-    expect(screen.getByRole("heading", { name: "Team Projects" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Personal Connection Sync" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Team Projects" })).not.toBeInTheDocument();
   });
   it("offers a readable offline policy and accurate App Store update status", () => {
     render(<SettingsPage {...baseProps} runtime={runtime} settings={defaultEffectiveSettings()} initialCategory="privacy" />);
@@ -348,5 +349,72 @@ describe("personal connection sync", () => {
     await screen.findByText("Reviewed connection updates were merged.");
     expect(applyConnectionFolderUpdates).toHaveBeenCalledWith("reviewed");
     expect(onDataSourcesChanged).toHaveBeenCalledOnce();
+  });
+
+  it("shows configurable sync categories with local counts and merges extra updates", async () => {
+    const initialScope = { connections: true, sshHosts: true, modelViews: true, modelRelationships: true };
+    const updatedScope = { ...initialScope, modelViews: false };
+    const setConnectionFolderScope = vi.fn().mockResolvedValue({ ...status, scope: updatedScope });
+    const setConnectionFolderConflictStrategy = vi.fn().mockResolvedValue({ ...status, scope: updatedScope, conflictStrategy: "keepLocal" });
+    const previewConnectionFolderUpdates = vi.fn().mockResolvedValue({
+      token: "extra-token",
+      rows: [],
+      extraRows: [
+        { kind: "sshHost", title: "bastion-prod", detail: "deploy@bastion.internal:22", action: "add" },
+        { kind: "modelView", title: "Orders View", detail: "Warehouse · 3 tables", action: "add" },
+        { kind: "modelRelationship", title: "orders_to_users", detail: "Warehouse", action: "add" },
+      ],
+      outgoing: 0,
+      createsLibrary: false,
+      deferredIncoming: false,
+    });
+    const applyConnectionFolderUpdates = vi.fn().mockResolvedValue(status);
+    const onDataSourcesChanged = vi.fn().mockResolvedValue(undefined);
+    const onReload = vi.fn().mockResolvedValue(undefined);
+    const platform = {
+      setConnectionFolderScope,
+      setConnectionFolderConflictStrategy,
+      previewConnectionFolderUpdates,
+      applyConnectionFolderUpdates,
+    } as unknown as NodalStudioPlatform;
+
+    render(<SettingsPage {...baseProps} platform={platform} settings={defaultEffectiveSettings()} initialCategory="cloud"
+      connectionFolderStatus={{
+        ...status,
+        pending: 3,
+        pendingId: "extra-pending",
+        scope: initialScope,
+        conflictStrategy: "keepBoth",
+        localCounts: { connections: 2, sshHosts: 4, modelViews: 3, modelRelationships: 5 },
+      }}
+      onDataSourcesChanged={onDataSourcesChanged}
+      onReload={onReload} />);
+
+    const scopeGroup = within(screen.getByRole("group", { name: "What to sync" }));
+    expect(scopeGroup.getByText(/2 on this device/)).toBeVisible();
+    expect(scopeGroup.getByText(/4 on this device/)).toBeVisible();
+    expect(scopeGroup.getByText(/3 on this device/)).toBeVisible();
+    expect(scopeGroup.getByText(/5 on this device/)).toBeVisible();
+
+    const viewsToggle = scopeGroup.getByRole("checkbox", { name: /Model views/i });
+    expect(viewsToggle).toBeChecked();
+    fireEvent.click(viewsToggle);
+    await waitFor(() => expect(setConnectionFolderScope).toHaveBeenCalledWith(updatedScope));
+
+    const conflictSelect = scopeGroup.getByRole("combobox", { name: /Conflict strategy/i });
+    expect(conflictSelect).toHaveValue("keepBoth");
+    fireEvent.change(conflictSelect, { target: { value: "keepLocal" } });
+    await waitFor(() => expect(setConnectionFolderConflictStrategy).toHaveBeenCalledWith("keepLocal"));
+
+    const syncStatus = within(screen.getByRole("group", { name: "Sync status" }));
+    fireEvent.click(syncStatus.getByRole("button", { name: "Preview Updates" }));
+    await screen.findByText("bastion-prod");
+    expect(screen.getByText("Orders View")).toBeVisible();
+    expect(screen.getByText("orders_to_users")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Merge" }));
+    await screen.findByText("Reviewed connection updates were merged.");
+    expect(applyConnectionFolderUpdates).toHaveBeenCalledWith("extra-token");
+    expect(onDataSourcesChanged).toHaveBeenCalledOnce();
+    expect(onReload).toHaveBeenCalledOnce();
   });
 });

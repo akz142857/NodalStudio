@@ -195,6 +195,13 @@ fn valid_username(user: &str) -> bool {
 }
 
 pub(crate) fn validate_host_profile(profile: &mut SshHostProfile) -> Result<(), String> {
+    validate_host_profile_inner(profile, true)
+}
+
+fn validate_host_profile_inner(
+    profile: &mut SshHostProfile,
+    require_private_key: bool,
+) -> Result<(), String> {
     profile.name = profile.name.trim().to_owned();
     profile.host = profile.host.trim().to_owned();
     profile.username = profile.username.trim().to_owned();
@@ -221,7 +228,10 @@ pub(crate) fn validate_host_profile(profile: &mut SshHostProfile) -> Result<(), 
     if !valid_username(&profile.username) {
         return Err("Enter a valid SSH username.".to_owned());
     }
-    if profile.auth == OpsSshAuth::PrivateKey && profile.private_key_path.is_none() {
+    if require_private_key
+        && profile.auth == OpsSshAuth::PrivateKey
+        && profile.private_key_path.is_none()
+    {
         return Err("Choose an SSH private key file.".to_owned());
     }
     if let Some(raw_jump) = &profile.proxy_jump_raw
@@ -329,6 +339,29 @@ impl OpsCatalog {
     ) -> Result<SshHostProfile, String> {
         validate_host_profile(&mut profile)?;
         // Drop any tag IDs that no longer exist.
+        let valid_tags: HashSet<Uuid> = self.tags.iter().map(|tag| tag.id).collect();
+        profile.tag_ids.retain(|id| valid_tags.contains(id));
+
+        if let Some(existing) = self.hosts.iter_mut().find(|item| item.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            self.hosts.push(profile.clone());
+        }
+        Ok(profile)
+    }
+
+    pub(crate) fn upsert_synced_host(
+        &mut self,
+        mut profile: SshHostProfile,
+    ) -> Result<SshHostProfile, String> {
+        let local_key_path = self
+            .hosts
+            .iter()
+            .find(|item| item.id == profile.id)
+            .and_then(|item| item.private_key_path.clone());
+        profile.private_key_path = local_key_path;
+        profile.has_saved_secret = false;
+        validate_host_profile_inner(&mut profile, false)?;
         let valid_tags: HashSet<Uuid> = self.tags.iter().map(|tag| tag.id).collect();
         profile.tag_ids.retain(|id| valid_tags.contains(id));
 

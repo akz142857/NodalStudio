@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../design-system/Button";
 import { useI18n } from "../i18n";
 import type { DataSourceProfile, NodalStudioPlatform } from "../platform";
-import type { ConnectionSyncPreview, PortableConnection } from "../platform/types";
+import type { ConnectionSyncExtraRow, ConnectionSyncPreview, PortableConnection } from "../platform/types";
 import { isServerConnection } from "../platform/database-server";
 import { connectionSyncError, isValidSyncPassphrase } from "./connection-sync-messages";
 
@@ -55,6 +55,35 @@ export function ConnectionMergeRows({ rows }: { rows: ConnectionSyncPreview["row
   </ul>;
 }
 
+const extraKindLabels = {
+  sshHost: "connectionSync.extraSshHost",
+  modelView: "connectionSync.extraModelView",
+  modelRelationship: "connectionSync.extraModelRelationship",
+} as const;
+
+const extraActionLabels = {
+  add: "connectionSync.extraAdd",
+  update: "connectionSync.extraUpdate",
+  unchanged: "connectionSync.unchanged",
+  conflict: "connectionSync.keepBoth",
+} as const;
+
+export function ExtraMergeRows({ rows }: { rows: ConnectionSyncExtraRow[] }) {
+  const { t } = useI18n();
+  if (rows.length === 0) return null;
+  return <ul className="connection-sync-preview">
+    {rows.map((row, index) => <li key={`${row.kind}-${row.title}-${index}`}>
+      <div className="connection-sync-preview-heading">
+        {t(extraKindLabels[row.kind])} · {t(extraActionLabels[row.action])}
+      </div>
+      <div className="connection-sync-details">
+        <strong>{row.title}</strong>
+        <span>{row.detail}</span>
+      </div>
+    </li>)}
+  </ul>;
+}
+
 function fileName(path: string): string {
   return path.split(/[/\\]/).at(-1) ?? "";
 }
@@ -81,6 +110,7 @@ export function ConnectionSync({ platform, hasProfiles, startWithImport, busy, o
   const addCount = preview?.rows.filter(({ action }) => action === "add").length ?? 0;
   const conflictCount = preview?.rows.filter(({ action }) => action === "conflict").length ?? 0;
   const unchangedCount = preview?.rows.filter(({ action }) => action === "unchanged").length ?? 0;
+  const extraChangeCount = preview?.extraRows?.filter(({ action }) => action !== "unchanged").length ?? 0;
 
   useEffect(() => { title.current?.focus(); }, [preview]);
 
@@ -141,6 +171,7 @@ export function ConnectionSync({ platform, hasProfiles, startWithImport, busy, o
       setPath("");
       setPreview(undefined);
       onImported(profiles);
+      window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
       setReceipt(profiles.length === 1 ? t("connectionSync.importedOne") : t("connectionSync.imported", { count: profiles.length }));
     });
   }
@@ -150,11 +181,12 @@ export function ConnectionSync({ platform, hasProfiles, startWithImport, busy, o
     {preview ? <>
       <p className="connection-sync-summary">{t("connectionSync.previewSummary", { addCount, conflictCount, unchangedCount })}</p>
       {conflictCount ? <p className="connection-sync-note">{t("connectionSync.conflictNote")}</p> : null}
-      <ConnectionMergeRows rows={preview.rows} />
+      {preview.rows.length > 0 ? <ConnectionMergeRows rows={preview.rows} /> : null}
+      {preview.extraRows?.length ? <ExtraMergeRows rows={preview.extraRows} /> : null}
       {error ? <p className="connection-manager-error" role="alert">{error}</p> : null}
       <footer>
         <Button disabled={busy} onClick={() => setPreview(undefined)}>{t("connectionSync.back")}</Button>
-        {addCount + conflictCount > 0
+        {addCount + conflictCount + extraChangeCount > 0
           ? <Button disabled={busy} onClick={importConnections}>{t("connectionSync.confirmImport")}</Button>
           : <Button disabled={busy} onClick={onBack}>{t("business.done")}</Button>}
       </footer>

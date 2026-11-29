@@ -43,6 +43,45 @@ fn load_catalog_hydrated(app: &AppHandle) -> Result<OpsCatalog, String> {
     Ok(catalog)
 }
 
+pub(crate) fn load_catalog_for_sync(app: &AppHandle) -> Result<OpsCatalog, String> {
+    if let Some(state) = app.try_state::<OpsState>() {
+        let _guard = state
+            .catalog_lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        let path = catalog_path(app)?;
+        return OpsCatalog::load(&path);
+    }
+    let path = catalog_path(app)?;
+    OpsCatalog::load(&path)
+}
+
+pub(crate) fn merge_synced_catalog(
+    app: &AppHandle,
+    tags: &[OpsTag],
+    hosts: &[SshHostProfile],
+) -> Result<(), String> {
+    let apply = || -> Result<(), String> {
+        let path = catalog_path(app)?;
+        let mut catalog = OpsCatalog::load(&path)?;
+        for tag in tags {
+            let _ = catalog.upsert_tag(tag.clone());
+        }
+        for host in hosts {
+            catalog.upsert_synced_host(host.clone())?;
+        }
+        catalog.save(&path)
+    };
+    if let Some(state) = app.try_state::<OpsState>() {
+        let _guard = state
+            .catalog_lock
+            .lock()
+            .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
+        return apply();
+    }
+    apply()
+}
+
 pub(crate) fn load_host_and_all(
     app: &AppHandle,
     state: &OpsState,
