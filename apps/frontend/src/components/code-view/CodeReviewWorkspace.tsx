@@ -47,6 +47,7 @@ import {
   createInitialTabState,
   createTabGroup,
   loadPreviewModePreference,
+  moveTabInState,
   openTabInState,
   promotePreviewTab,
   savePreviewModePreference,
@@ -1622,6 +1623,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               onPromoteTab={(key) => setTabState((prev) => promotePreviewTab(prev ?? currentTabState, key))}
               onCloseTabs={(keys, options) => closeTabs(keys, false, options)}
               onTogglePin={(key) => setTabState((prev) => togglePinTab(prev ?? currentTabState, key))}
+              onMoveTab={(draggedKey, target) => setTabState((prev) => moveTabInState(prev ?? currentTabState, draggedKey, target))}
               onTogglePreviewMode={(enabled) => {
                 savePreviewModePreference(enabled);
                 setTabState((prev) => ({

@@ -10,6 +10,7 @@ import {
   createInitialTabState,
   createTabGroup,
   disambiguateTabLabels,
+  moveTabInState,
   openTabInState,
   promotePreviewTab,
   toggleGroupCollapsed,
@@ -133,6 +134,56 @@ describe("code-review-tabs model", () => {
     ]);
     expect(ungroupAllTabs(byRole).groups).toHaveLength(0);
   });
+
+  it("reorders tabs horizontally and drags tabs into and out of groups", () => {
+    let state = createInitialTabState(["a.ts", "b.ts", "c.ts", "d.ts"], true);
+
+    // Reorder ungrouped tabs left/right.
+    state = moveTabInState(state, "c.ts", { kind: "tab", targetPath: "a.ts", position: "before" });
+    expect(visualTabOrder(state)).toEqual(["c.ts", "a.ts", "b.ts", "d.ts"]);
+
+    // Create a group containing a.ts and b.ts, collapse it, then drag d.ts onto the group pill.
+    const created = createTabGroup(state, "Core", "blue", ["a.ts", "b.ts"]);
+    state = toggleGroupCollapsed(created.nextState, created.group!.id);
+    const groupId = created.group!.id;
+
+    state = moveTabInState(state, "d.ts", { kind: "group-pill", groupId });
+    expect(state.groups[0].collapsed).toBe(false);
+    expect(state.tabGroupByPath["d.ts"]).toBe(groupId);
+    const afterPillDrop = buildTabBarLayout(state).segments;
+    expect(afterPillDrop).toHaveLength(2);
+    expect(afterPillDrop[0]).toEqual({ kind: "tab", path: "c.ts" });
+    expect(afterPillDrop[1]).toMatchObject({ kind: "group", group: { id: groupId }, paths: ["d.ts", "a.ts", "b.ts"] });
+
+    // Reorder inside the group without shifting the group's position in the bar.
+    state = moveTabInState(state, "d.ts", { kind: "tab", targetPath: "b.ts", position: "after", groupId });
+    const afterInnerReorder = buildTabBarLayout(state).segments;
+    expect(afterInnerReorder).toHaveLength(2);
+    expect(afterInnerReorder[0]).toEqual({ kind: "tab", path: "c.ts" });
+    expect(afterInnerReorder[1]).toMatchObject({ kind: "group", group: { id: groupId }, paths: ["a.ts", "b.ts", "d.ts"] });
+
+    // Drag a tab out of the group onto an ungrouped tab.
+    state = moveTabInState(state, "b.ts", { kind: "tab", targetPath: "c.ts", position: "before" });
+    expect(state.tabGroupByPath["b.ts"]).toBeUndefined();
+    expect(visualTabOrder(state)).toEqual(["b.ts", "c.ts", "a.ts", "d.ts"]);
+
+    // Drag remaining tabs out of the group to rail-end and group-edge; empty group is pruned.
+    state = moveTabInState(state, "a.ts", { kind: "rail-end" });
+    expect(state.tabGroupByPath["a.ts"]).toBeUndefined();
+    expect(visualTabOrder(state)).toEqual(["b.ts", "c.ts", "d.ts", "a.ts"]);
+
+    state = moveTabInState(state, "d.ts", { kind: "group-edge", groupId, position: "before" });
+    expect(state.groups).toHaveLength(0);
+    expect(visualTabOrder(state)).toEqual(["b.ts", "c.ts", "d.ts", "a.ts"]);
+
+    // Drag into pinned rail pins the tab; dragging pinned tab out unpins it.
+    state = togglePinTab(state, "b.ts");
+    state = moveTabInState(state, "a.ts", { kind: "pinned", targetPath: "b.ts", position: "before" });
+    expect(state.pinned).toEqual(["a.ts", "b.ts"]);
+    state = moveTabInState(state, "a.ts", { kind: "rail-end" });
+    expect(state.pinned).toEqual(["b.ts"]);
+    expect(visualTabOrder(state)).toEqual(["b.ts", "c.ts", "d.ts", "a.ts"]);
+  });
 });
 
 describe("CodeTabBar interactions", () => {
@@ -166,6 +217,7 @@ describe("CodeTabBar interactions", () => {
         onPromoteTab={vi.fn()}
         onCloseTabs={onCloseTabs}
         onTogglePin={vi.fn()}
+        onMoveTab={vi.fn()}
         onTogglePreviewMode={vi.fn()}
         onToggleGroupCollapsed={onToggleGroupCollapsed}
         onGroupContextMenu={vi.fn()}
@@ -231,6 +283,7 @@ describe("CodeTabBar interactions", () => {
         onPromoteTab={onPromoteTab}
         onCloseTabs={onCloseTabs}
         onTogglePin={vi.fn()}
+        onMoveTab={vi.fn()}
         onTogglePreviewMode={vi.fn()}
         onToggleGroupCollapsed={vi.fn()}
         onGroupContextMenu={vi.fn()}
@@ -252,5 +305,106 @@ describe("CodeTabBar interactions", () => {
 
     fireEvent(previewButton.closest(".code-review-tab")!, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     expect(onCloseTabs).toHaveBeenCalledWith(["b.ts"], { includePinned: true });
+  });
+
+  it("supports Chrome-style attach/detach pointer drag with ui-scale alignment and preserved left/right drop indicators", () => {
+    const created = createTabGroup(createInitialTabState(["a.ts", "b.ts", "c.ts"], true), "Core", "blue", ["a.ts"]);
+    const groupId = created.group!.id;
+    const onMoveTab = vi.fn();
+    document.documentElement.style.setProperty("--ui-scale", "1.1");
+
+    try {
+      const { container } = render(
+        <CodeTabBar
+          tabState={created.nextState}
+          active="b.ts"
+          displayPathFor={(key) => key}
+          statusFor={() => undefined}
+          onSelectTab={vi.fn()}
+          onPromoteTab={vi.fn()}
+          onCloseTabs={vi.fn()}
+          onTogglePin={vi.fn()}
+          onMoveTab={onMoveTab}
+          onTogglePreviewMode={vi.fn()}
+          onToggleGroupCollapsed={vi.fn()}
+          onGroupContextMenu={vi.fn()}
+          onTabContextMenu={vi.fn()}
+          onNavigateTabBar={vi.fn()}
+          onAutoGroupByFolder={vi.fn()}
+          onAutoGroupByRole={vi.fn()}
+          onUngroupAll={vi.fn()}
+          onCloseReviewedAndStaged={vi.fn()}
+          hasReviewedOrStagedTabs={false}
+          onCloseGroupEditor={vi.fn()}
+          onSubmitGroupEditor={vi.fn()}
+        />,
+      );
+
+      const rect = (left: number, right: number, top = 44, height = 28.6): DOMRect =>
+        ({ left, right, top, bottom: top + height, width: right - left, height, x: left, y: top, toJSON: () => ({}) });
+
+      const nav = container.querySelector<HTMLElement>(".code-review-tabs")!;
+      const scroller = container.querySelector<HTMLElement>(".code-review-tabs-scroll")!;
+      const groupEl = container.querySelector<HTMLElement>(`[data-group-id="${groupId}"]`)!;
+      const pillEl = container.querySelector<HTMLElement>(`[data-group-pill-id="${groupId}"]`)!;
+      const tabA = container.querySelector<HTMLElement>('[data-tab-key="a.ts"]')!;
+      const tabB = container.querySelector<HTMLElement>('[data-tab-key="b.ts"]')!;
+      const tabC = container.querySelector<HTMLElement>('[data-tab-key="c.ts"]')!;
+
+      vi.spyOn(nav, "getBoundingClientRect").mockReturnValue(rect(220, 770, 44, 37.4));
+      vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(rect(220, 770, 44, 37.4));
+      vi.spyOn(groupEl, "getBoundingClientRect").mockReturnValue(rect(220, 385, 44, 30.8));
+      vi.spyOn(pillEl, "getBoundingClientRect").mockReturnValue(rect(224, 286, 46, 24.2));
+      vi.spyOn(tabA, "getBoundingClientRect").mockReturnValue(rect(290, 380, 46, 26.4));
+      vi.spyOn(tabB, "getBoundingClientRect").mockReturnValue(rect(396, 506, 44, 28.6));
+      vi.spyOn(tabC, "getBoundingClientRect").mockReturnValue(rect(510, 620, 44, 28.6));
+
+      // Drag b.ts to right half of c.ts -> preserves left/right drop indicator & compensates 1.1x UI scale.
+      fireEvent.pointerDown(tabB, { button: 0, clientX: 440, clientY: 58 });
+      fireEvent.pointerMove(window, { clientX: 594, clientY: 60 });
+      expect(tabC.dataset.dropPosition).toBe("after");
+      const ghost = document.body.querySelector<HTMLElement>(".code-review-tab-drag-ghost");
+      expect(ghost).not.toBeNull();
+      expect(ghost?.parentElement).toBe(document.body);
+      expect(ghost?.dataset.detached).toBeUndefined();
+      // 44 / 1.1 = 40px, (594 - 44) / 1.1 = 500px, 110 / 1.1 = 100px
+      expect(Number.parseFloat(ghost!.style.top)).toBeCloseTo(40, 2);
+      expect(Number.parseFloat(ghost!.style.left)).toBeCloseTo(500, 2);
+      expect(Number.parseFloat(ghost!.style.width)).toBeCloseTo(100, 2);
+
+      // Pull down past Chrome detach threshold (> 32 * 1.1 = 35.2px) -> detaches and tracks cursor in 2D.
+      fireEvent.pointerMove(window, { clientX: 594, clientY: 120 });
+      expect(ghost?.dataset.detached).toBe("true");
+      expect(Number.parseFloat(ghost!.style.top)).toBeCloseTo((120 - 14) / 1.1, 2);
+
+      // Bring back to tab rail and release -> commits reorder after c.ts.
+      fireEvent.pointerMove(window, { clientX: 594, clientY: 58 });
+      expect(ghost?.dataset.detached).toBeUndefined();
+      fireEvent.pointerUp(window, { clientX: 594, clientY: 58 });
+      expect(onMoveTab).toHaveBeenLastCalledWith("b.ts", { kind: "tab", targetPath: "c.ts", position: "after", groupId: undefined });
+
+      // Drag b.ts onto group pill -> highlights group capsule and drops into group.
+      fireEvent.pointerDown(tabB, { button: 0, clientX: 440, clientY: 58 });
+      fireEvent.pointerMove(window, { clientX: 260, clientY: 58 });
+      expect(groupEl.dataset.dropGroup).toBe("true");
+      fireEvent.pointerUp(window, { clientX: 260, clientY: 58 });
+      expect(onMoveTab).toHaveBeenLastCalledWith("b.ts", { kind: "group-pill", groupId });
+
+      // Drag grouped a.ts onto empty rail right of c.ts -> moves out of group to rail-end.
+      fireEvent.pointerDown(tabA, { button: 0, clientX: 330, clientY: 58 });
+      fireEvent.pointerMove(window, { clientX: 680, clientY: 58 });
+      fireEvent.pointerUp(window, { clientX: 680, clientY: 58 });
+      expect(onMoveTab).toHaveBeenLastCalledWith("a.ts", { kind: "rail-end" });
+
+      // Escape cancels drag without invoking onMoveTab.
+      onMoveTab.mockClear();
+      fireEvent.pointerDown(tabB, { button: 0, clientX: 440, clientY: 58 });
+      fireEvent.pointerMove(window, { clientX: 594, clientY: 58 });
+      fireEvent.keyDown(window, { key: "Escape" });
+      fireEvent.pointerUp(window, { clientX: 594, clientY: 58 });
+      expect(onMoveTab).not.toHaveBeenCalled();
+    } finally {
+      document.documentElement.style.removeProperty("--ui-scale");
+    }
   });
 });

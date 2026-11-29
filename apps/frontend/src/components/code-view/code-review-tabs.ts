@@ -42,6 +42,14 @@ export interface TabBarLayout {
   segments: TabBarSegment[];
 }
 
+export type TabDropTarget =
+  | { kind: "pinned"; targetPath: string; position: "before" | "after" }
+  | { kind: "tab"; targetPath: string; position: "before" | "after"; groupId?: string }
+  | { kind: "group-pill"; groupId: string }
+  | { kind: "group-edge"; groupId: string; position: "before" | "after" }
+  | { kind: "rail-start" }
+  | { kind: "rail-end" };
+
 export const PREVIEW_MODE_STORAGE_KEY = "nodalstudio:code-review:preview-tab";
 
 export function loadPreviewModePreference(): boolean {
@@ -426,4 +434,154 @@ export function visualTabOrder(state: CodeTabState): string[] {
     else ordered.push(...segment.paths);
   }
   return ordered;
+}
+
+/**
+ * Moves a tab via drag-and-drop: supports horizontal reordering, pinning/unpinning,
+ * dragging into a group (onto the group pill or beside a grouped tab), and dragging out of a group.
+ */
+export function moveTabInState(
+  state: CodeTabState,
+  draggedPath: string,
+  target: TabDropTarget,
+): CodeTabState {
+  if (!state.tabs.includes(draggedPath)) return state;
+  if (target.kind === "pinned" && target.targetPath === draggedPath) return state;
+  if (
+    target.kind === "tab"
+    && target.targetPath === draggedPath
+    && !state.pinned.includes(draggedPath)
+    && (state.tabGroupByPath[draggedPath] ?? undefined) === target.groupId
+  ) {
+    return state;
+  }
+
+  const layout = buildTabBarLayout(state);
+  const pinned = [...layout.pinnedPaths];
+  type MutableSegment =
+    | { kind: "tab"; path: string }
+    | { kind: "group"; group: CodeTabGroup; paths: string[] };
+  const segments: MutableSegment[] = layout.segments.map((segment) =>
+    segment.kind === "tab"
+      ? { kind: "tab", path: segment.path }
+      : { kind: "group", group: { ...segment.group }, paths: [...segment.paths] },
+  );
+
+  // Remove draggedPath from its current slot (keep empty groups until after insertion so group-edge/group-pill stay resolvable).
+  const pinnedIndex = pinned.indexOf(draggedPath);
+  if (pinnedIndex !== -1) {
+    pinned.splice(pinnedIndex, 1);
+  } else {
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i];
+      if (segment.kind === "tab" && segment.path === draggedPath) {
+        segments.splice(i, 1);
+        break;
+      }
+      if (segment.kind === "group") {
+        const memberIdx = segment.paths.indexOf(draggedPath);
+        if (memberIdx !== -1) {
+          segment.paths.splice(memberIdx, 1);
+          break;
+        }
+      }
+    }
+  }
+
+  let previewTab = state.previewTab;
+
+  if (target.kind === "pinned") {
+    const idx = pinned.indexOf(target.targetPath);
+    if (idx === -1) {
+      pinned.push(draggedPath);
+    } else {
+      pinned.splice(target.position === "before" ? idx : idx + 1, 0, draggedPath);
+    }
+    if (previewTab === draggedPath) previewTab = undefined;
+  } else if (target.kind === "group-pill") {
+    const groupSeg = segments.find((seg): seg is Extract<MutableSegment, { kind: "group" }> =>
+      seg.kind === "group" && seg.group.id === target.groupId);
+    if (!groupSeg) return state;
+    groupSeg.group.collapsed = false;
+    groupSeg.paths.unshift(draggedPath);
+    if (previewTab === draggedPath) previewTab = undefined;
+  } else if (target.kind === "group-edge") {
+    const idx = segments.findIndex((seg) => seg.kind === "group" && seg.group.id === target.groupId);
+    if (idx === -1) {
+      segments.push({ kind: "tab", path: draggedPath });
+    } else {
+      segments.splice(target.position === "before" ? idx : idx + 1, 0, { kind: "tab", path: draggedPath });
+    }
+  } else if (target.kind === "tab") {
+    if (target.groupId) {
+      const groupSeg = segments.find((seg): seg is Extract<MutableSegment, { kind: "group" }> =>
+        seg.kind === "group" && seg.group.id === target.groupId);
+      if (groupSeg) {
+        groupSeg.group.collapsed = false;
+        const memberIdx = groupSeg.paths.indexOf(target.targetPath);
+        if (memberIdx === -1) {
+          groupSeg.paths.push(draggedPath);
+        } else {
+          groupSeg.paths.splice(target.position === "before" ? memberIdx : memberIdx + 1, 0, draggedPath);
+        }
+        if (previewTab === draggedPath) previewTab = undefined;
+      } else {
+        segments.push({ kind: "tab", path: draggedPath });
+      }
+    } else {
+      const idx = segments.findIndex((seg) => seg.kind === "tab" && seg.path === target.targetPath);
+      if (idx === -1) {
+        segments.push({ kind: "tab", path: draggedPath });
+      } else {
+        segments.splice(target.position === "before" ? idx : idx + 1, 0, { kind: "tab", path: draggedPath });
+      }
+    }
+  } else if (target.kind === "rail-start") {
+    segments.unshift({ kind: "tab", path: draggedPath });
+  } else {
+    segments.push({ kind: "tab", path: draggedPath });
+  }
+
+  const nextTabs: string[] = [...pinned];
+  const nextTabGroupByPath: Record<string, string> = {};
+  const updatedGroupMap = new Map<string, CodeTabGroup>();
+
+  for (const segment of segments) {
+    if (segment.kind === "tab") {
+      nextTabs.push(segment.path);
+    } else if (segment.paths.length > 0) {
+      updatedGroupMap.set(segment.group.id, segment.group);
+      for (const member of segment.paths) {
+        nextTabs.push(member);
+        nextTabGroupByPath[member] = segment.group.id;
+      }
+    }
+  }
+
+  const nextGroups = state.groups
+    .map((group) => updatedGroupMap.get(group.id))
+    .filter((group): group is CodeTabGroup => Boolean(group));
+
+  const candidate = pruneGroups({
+    ...state,
+    tabs: nextTabs,
+    pinned,
+    groups: nextGroups,
+    tabGroupByPath: nextTabGroupByPath,
+    previewTab,
+  });
+
+  const unchanged =
+    candidate.previewTab === state.previewTab
+    && candidate.tabs.length === state.tabs.length
+    && candidate.tabs.every((item, index) => item === state.tabs[index])
+    && candidate.pinned.length === state.pinned.length
+    && candidate.pinned.every((item, index) => item === state.pinned[index])
+    && candidate.groups.length === state.groups.length
+    && candidate.groups.every((group, index) =>
+      group.id === state.groups[index].id && group.collapsed === state.groups[index].collapsed)
+    && Object.keys(candidate.tabGroupByPath).length === Object.keys(state.tabGroupByPath).length
+    && Object.entries(candidate.tabGroupByPath).every(([key, value]) => state.tabGroupByPath[key] === value);
+
+  return unchanged ? state : candidate;
 }

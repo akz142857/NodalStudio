@@ -1,4 +1,16 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type WheelEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent,
+} from "react";
+import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
@@ -12,6 +24,7 @@ import {
   normalizePath,
   type CodeTabGroup,
   type CodeTabState,
+  type TabDropTarget,
   type TabGroupColor,
   type TabReviewStatusInfo,
 } from "./code-review-tabs";
@@ -29,6 +42,7 @@ interface CodeTabBarProps {
   onPromoteTab: (key: string) => void;
   onCloseTabs: (keys: readonly string[], options?: { includePinned?: boolean }) => void;
   onTogglePin: (key: string) => void;
+  onMoveTab: (draggedKey: string, target: TabDropTarget) => void;
   onTogglePreviewMode: (enabled: boolean) => void;
   onToggleGroupCollapsed: (groupId: string) => void;
   onGroupContextMenu: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, group: CodeTabGroup) => void;
@@ -59,6 +73,23 @@ function folderHint(displayPath: string): string {
   return slash > 0 ? clean.slice(0, slash) : "";
 }
 
+function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.reduceMotion === "true") {
+    return true;
+  }
+  return typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+interface TabFlipSnapshot {
+  uiScale: number;
+  droppedKey: string;
+  droppedFrom?: { left: number; top: number };
+  tabPositions: Map<string, number>;
+  pillPositions: Map<string, number>;
+}
+
 export function CodeTabBar({
   tabState,
   active,
@@ -68,6 +99,7 @@ export function CodeTabBar({
   onPromoteTab,
   onCloseTabs,
   onTogglePin,
+  onMoveTab,
   onTogglePreviewMode,
   onToggleGroupCollapsed,
   onGroupContextMenu,
@@ -83,13 +115,123 @@ export function CodeTabBar({
   onSubmitGroupEditor,
 }: CodeTabBarProps) {
   const { t } = useI18n();
+  const navRef = useRef<HTMLElement>(null);
+  const pinnedRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const overviewWrapRef = useRef<HTMLDivElement>(null);
   const groupWrapRef = useRef<HTMLDivElement>(null);
+  const onMoveTabRef = useRef(onMoveTab);
+  const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
+  const flipSnapshotRef = useRef<TabFlipSnapshot | undefined>(undefined);
+  const flipCleanupsRef = useRef<(() => void)[]>([]);
+  const suppressClickRef = useRef(false);
   const overviewId = useId();
   const [overflow, setOverflow] = useState({ left: false, right: false });
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [overviewFilter, setOverviewFilter] = useState("");
+  const [dragState, setDragState] = useState<{
+    key: string;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    detached: boolean;
+    target?: TabDropTarget;
+  } | undefined>(undefined);
+
+  useEffect(() => {
+    onMoveTabRef.current = onMoveTab;
+  }, [onMoveTab]);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+    for (const cleanup of flipCleanupsRef.current) cleanup();
+    flipCleanupsRef.current = [];
+  }, []);
+
+  // FLIP animation: smoothly glide sibling tabs and the settled dropped tab into their new slots after drag confirmation.
+  useLayoutEffect(() => {
+    const snapshot = flipSnapshotRef.current;
+    flipSnapshotRef.current = undefined;
+    const nav = navRef.current;
+    if (!snapshot || !nav || prefersReducedMotion()) return;
+
+    for (const cleanup of flipCleanupsRef.current) cleanup();
+    flipCleanupsRef.current = [];
+
+    const moved: { el: HTMLElement; dx: number; dy: number; isDropped: boolean }[] = [];
+    const { uiScale, droppedKey, droppedFrom, tabPositions, pillPositions } = snapshot;
+
+    for (const el of nav.querySelectorAll<HTMLElement>("[data-tab-key]")) {
+      const tabKey = el.dataset.tabKey;
+      if (!tabKey) continue;
+      const rect = el.getBoundingClientRect();
+      if (tabKey === droppedKey && droppedFrom) {
+        const dx = (droppedFrom.left - rect.left) / uiScale;
+        const rawDy = (droppedFrom.top - rect.top) / uiScale;
+        const dy = Math.max(-40, Math.min(40, rawDy));
+        if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+          moved.push({ el, dx, dy, isDropped: true });
+        }
+      } else {
+        const prevLeft = tabPositions.get(tabKey);
+        if (prevLeft !== undefined) {
+          const dx = (prevLeft - rect.left) / uiScale;
+          if (Math.abs(dx) >= 1) {
+            moved.push({ el, dx, dy: 0, isDropped: false });
+          }
+        }
+      }
+    }
+
+    for (const el of nav.querySelectorAll<HTMLElement>("[data-group-pill-id]")) {
+      const groupId = el.dataset.groupPillId;
+      if (!groupId) continue;
+      const prevLeft = pillPositions.get(groupId);
+      if (prevLeft === undefined) continue;
+      const dx = (prevLeft - el.getBoundingClientRect().left) / uiScale;
+      if (Math.abs(dx) >= 1) {
+        moved.push({ el, dx, dy: 0, isDropped: false });
+      }
+    }
+
+    if (!moved.length) return;
+
+    for (const { el, dx, dy, isDropped } of moved) {
+      el.style.transition = "none";
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+      if (isDropped) el.style.zIndex = "3";
+    }
+
+    // Single batched layout read commits inverted positions before playing the glide transition.
+    void nav.offsetWidth;
+
+    const cleanups: (() => void)[] = [];
+    for (const { el, isDropped } of moved) {
+      el.style.transition = isDropped
+        ? "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)"
+        : "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transform = "";
+
+      let done = false;
+      const clear = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        el.removeEventListener("transitionend", onEnd);
+        el.style.transition = "";
+        el.style.transform = "";
+        if (isDropped) el.style.zIndex = "";
+      };
+      const onEnd = (event: TransitionEvent) => {
+        if (event.target === el && event.propertyName === "transform") clear();
+      };
+      const timer = window.setTimeout(clear, 260);
+      el.addEventListener("transitionend", onEnd);
+      cleanups.push(clear);
+    }
+    flipCleanupsRef.current = cleanups;
+  }, [tabState.tabs, tabState.pinned, tabState.groups, tabState.tabGroupByPath]);
 
   const layout = useMemo(() => buildTabBarLayout(tabState), [tabState]);
   const labels = useMemo(
@@ -178,22 +320,307 @@ export function CodeTabBar({
     }
   };
 
-  const renderTabItem = (key: string, pinned: boolean, groupColor?: TabGroupColor) => {
+  const computeDropTarget = (draggedKey: string, clientX: number, clientY: number): TabDropTarget | undefined => {
+    const nav = navRef.current;
+    const scroll = scrollRef.current;
+    if (!nav || !scroll) return undefined;
+    const navRect = nav.getBoundingClientRect();
+    if (clientY < navRect.top - 96 || clientY > navRect.bottom + 96) return undefined;
+
+    const pinnedNode = pinnedRef.current;
+    if (pinnedNode) {
+      const pinnedRect = pinnedNode.getBoundingClientRect();
+      if (clientX <= pinnedRect.right) {
+        const pinnedTabs = Array.from(pinnedNode.querySelectorAll<HTMLElement>("[data-tab-key]"));
+        for (const el of pinnedTabs) {
+          const rect = el.getBoundingClientRect();
+          const targetPath = el.dataset.tabKey;
+          if (!targetPath) continue;
+          if (clientX >= rect.left && clientX <= rect.right && targetPath === draggedKey) {
+            return undefined;
+          }
+          if (clientX < rect.left + rect.width / 2) {
+            return targetPath === draggedKey ? undefined : { kind: "pinned", targetPath, position: "before" };
+          }
+        }
+        const lastPinned = pinnedTabs.at(-1)?.dataset.tabKey;
+        if (lastPinned && lastPinned !== draggedKey) {
+          return { kind: "pinned", targetPath: lastPinned, position: "after" };
+        }
+        return undefined;
+      }
+    }
+
+    const pills = Array.from(scroll.querySelectorAll<HTMLElement>("[data-group-pill-id]"));
+    for (const pill of pills) {
+      const rect = pill.getBoundingClientRect();
+      const groupId = pill.dataset.groupPillId;
+      if (!groupId) continue;
+      if (clientX >= rect.left && clientX <= rect.right) {
+        if (clientX <= rect.left + 5) {
+          return { kind: "group-edge", groupId, position: "before" };
+        }
+        return { kind: "group-pill", groupId };
+      }
+    }
+
+    const scrollTabs = Array.from(scroll.querySelectorAll<HTMLElement>("[data-tab-key]"));
+    for (const tabEl of scrollTabs) {
+      const rect = tabEl.getBoundingClientRect();
+      const targetPath = tabEl.dataset.tabKey;
+      if (!targetPath) continue;
+      if (clientX >= rect.left && clientX <= rect.right) {
+        if (targetPath === draggedKey) return undefined;
+        return {
+          kind: "tab",
+          targetPath,
+          position: clientX < rect.left + rect.width / 2 ? "before" : "after",
+          groupId: tabEl.dataset.tabGroupId || undefined,
+        };
+      }
+    }
+
+    const topItems = Array.from(scroll.children).filter(
+      (child): child is HTMLElement =>
+        child instanceof HTMLElement && (Boolean(child.dataset.tabKey) || Boolean(child.dataset.groupId)),
+    );
+    if (!topItems.length) return { kind: "rail-end" };
+
+    const firstRect = topItems[0].getBoundingClientRect();
+    if (clientX < firstRect.left) return { kind: "rail-start" };
+
+    const lastRect = topItems[topItems.length - 1].getBoundingClientRect();
+    if (clientX > lastRect.right) return { kind: "rail-end" };
+
+    for (const item of topItems) {
+      const rect = item.getBoundingClientRect();
+      if (item.dataset.groupId && clientX >= rect.left && clientX <= rect.right) {
+        const groupId = item.dataset.groupId;
+        const memberTabs = Array.from(item.querySelectorAll<HTMLElement>("[data-tab-key]"));
+        if (!memberTabs.length) return { kind: "group-pill", groupId };
+        const firstTab = memberTabs[0];
+        if (clientX < firstTab.getBoundingClientRect().left) {
+          return { kind: "group-pill", groupId };
+        }
+        for (const member of memberTabs) {
+          const mRect = member.getBoundingClientRect();
+          const targetPath = member.dataset.tabKey;
+          if (!targetPath) continue;
+          if (clientX < mRect.left + mRect.width / 2) {
+            return targetPath === draggedKey ? undefined : { kind: "tab", targetPath, position: "before", groupId };
+          }
+        }
+        const lastMember = memberTabs[memberTabs.length - 1].dataset.tabKey;
+        if (lastMember === draggedKey) return undefined;
+        return lastMember
+          ? { kind: "tab", targetPath: lastMember, position: "after", groupId }
+          : { kind: "group-pill", groupId };
+      }
+    }
+
+    // Pointer is in a gap between two top-level items: place outside any adjacent group.
+    for (let index = 0; index < topItems.length - 1; index++) {
+      const current = topItems[index];
+      const next = topItems[index + 1];
+      if (clientX > current.getBoundingClientRect().right && clientX < next.getBoundingClientRect().left) {
+        if (current.dataset.groupId) {
+          return { kind: "group-edge", groupId: current.dataset.groupId, position: "after" };
+        }
+        if (current.dataset.tabKey && current.dataset.tabKey !== draggedKey) {
+          return { kind: "tab", targetPath: current.dataset.tabKey, position: "after" };
+        }
+      }
+    }
+
+    return undefined;
+  };
+
+  const handleTabPointerDown = (event: ReactPointerEvent<HTMLDivElement>, key: string) => {
+    if (event.button !== 0) return;
+    const rawTarget = event.target as HTMLElement | null;
+    if (rawTarget?.closest(".code-review-tab-close, .code-review-tab-pin-badge")) return;
+
+    cleanupDragRef.current?.();
+    const tabEl = event.currentTarget;
+    const tabRect = tabEl.getBoundingClientRect();
+    const measuredScale = tabEl.offsetWidth > 0 ? tabRect.width / tabEl.offsetWidth : 0;
+    const cssScale = Number.parseFloat(window.getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"));
+    const uiScale = measuredScale > 0 && Number.isFinite(measuredScale)
+      ? measuredScale
+      : (Number.isFinite(cssScale) && cssScale > 0 ? cssScale : 1);
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const grabOffsetX = startX - tabRect.left;
+    const grabOffsetY = startY - tabRect.top;
+    const tabWidthViewport = Math.max(tabRect.width, 60 * uiScale);
+    const tabWidth = tabWidthViewport / uiScale;
+    const tabHeight = (tabRect.height || 26 * uiScale) / uiScale;
+    const railTopViewport = tabRect.top;
+    const railCenterY = tabRect.top + (tabRect.height || 26 * uiScale) / 2;
+    const detachThreshold = 32 * uiScale;
+
+    let activeDrag = false;
+    let latestTarget: TabDropTarget | undefined;
+    let latestGhostPos: { left: number; top: number } | undefined;
+    let autoScrollRaf: number | undefined;
+    let autoScrollVelocity = 0;
+
+    const stepAutoScroll = () => {
+      const scroll = scrollRef.current;
+      if (scroll && autoScrollVelocity !== 0) {
+        scroll.scrollLeft += autoScrollVelocity;
+        autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+      } else {
+        autoScrollRaf = undefined;
+      }
+    };
+
+    const stopAutoScroll = () => {
+      autoScrollVelocity = 0;
+      if (autoScrollRaf !== undefined) {
+        window.cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = undefined;
+      }
+    };
+
+    const finish = (commit: boolean) => {
+      stopAutoScroll();
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.body.style.userSelect = "";
+      cleanupDragRef.current = undefined;
+      if (activeDrag) {
+        if (commit && latestTarget) {
+          const nav = navRef.current;
+          if (nav && !prefersReducedMotion()) {
+            const tabPositions = new Map<string, number>();
+            for (const el of nav.querySelectorAll<HTMLElement>("[data-tab-key]")) {
+              if (el.dataset.tabKey) tabPositions.set(el.dataset.tabKey, el.getBoundingClientRect().left);
+            }
+            const pillPositions = new Map<string, number>();
+            for (const el of nav.querySelectorAll<HTMLElement>("[data-group-pill-id]")) {
+              if (el.dataset.groupPillId) pillPositions.set(el.dataset.groupPillId, el.getBoundingClientRect().left);
+            }
+            const capturedSnapshot: TabFlipSnapshot = {
+              uiScale,
+              droppedKey: key,
+              droppedFrom: latestGhostPos,
+              tabPositions,
+              pillPositions,
+            };
+            flipSnapshotRef.current = capturedSnapshot;
+            window.requestAnimationFrame(() => {
+              if (flipSnapshotRef.current === capturedSnapshot) {
+                flipSnapshotRef.current = undefined;
+              }
+            });
+          }
+          onMoveTabRef.current(key, latestTarget);
+        }
+        suppressClickRef.current = true;
+        window.requestAnimationFrame(() => {
+          suppressClickRef.current = false;
+        });
+        setDragState(undefined);
+      }
+    };
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!activeDrag) {
+        if (Math.hypot(dx, dy) < 5) return;
+        activeDrag = true;
+        document.body.style.userSelect = "none";
+      }
+
+      // Chrome-like attach/detach behavior: magnetically ride the horizontal tab track while
+      // within the strip band, and smoothly detach into free 2D cursor tracking when pulled away.
+      const detached = Math.abs(moveEvent.clientY - railCenterY) > detachThreshold;
+      const navRect = navRef.current?.getBoundingClientRect();
+      const rawLeftViewport = moveEvent.clientX - grabOffsetX;
+      const leftViewport = !detached && navRect && navRect.width > 0
+        ? Math.min(Math.max(rawLeftViewport, navRect.left), Math.max(navRect.left, navRect.right - tabWidthViewport))
+        : rawLeftViewport;
+      const topViewport = detached ? moveEvent.clientY - grabOffsetY : railTopViewport;
+
+      const nextTarget = computeDropTarget(key, moveEvent.clientX, moveEvent.clientY);
+      latestTarget = nextTarget;
+      latestGhostPos = { left: leftViewport, top: topViewport };
+
+      setDragState({
+        key,
+        left: leftViewport / uiScale,
+        top: topViewport / uiScale,
+        width: tabWidth,
+        height: tabHeight,
+        detached,
+        target: nextTarget,
+      });
+
+      const scroll = scrollRef.current;
+      if (!detached && scroll && scroll.scrollWidth > scroll.clientWidth) {
+        const rect = scroll.getBoundingClientRect();
+        if (moveEvent.clientX > rect.left && moveEvent.clientX < rect.left + 28 * uiScale) {
+          autoScrollVelocity = -8;
+          if (autoScrollRaf === undefined) autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+        } else if (moveEvent.clientX < rect.right && moveEvent.clientX > rect.right - 28 * uiScale) {
+          autoScrollVelocity = 8;
+          if (autoScrollRaf === undefined) autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+        } else {
+          stopAutoScroll();
+        }
+      } else {
+        stopAutoScroll();
+      }
+    };
+
+    const onPointerUp = () => finish(true);
+    const onPointerCancel = () => finish(false);
+    const onKeyDown = (keyEvent: globalThis.KeyboardEvent) => {
+      if (keyEvent.key === "Escape") {
+        keyEvent.stopPropagation();
+        finish(false);
+      }
+    };
+
+    cleanupDragRef.current = () => finish(false);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("keydown", onKeyDown, true);
+  };
+
+  const renderTabItem = (key: string, pinned: boolean, group?: CodeTabGroup) => {
     const path = displayPathFor(key);
     const label = labels.get(key) ?? { basename: path };
     const isActive = key === active;
     const isPreview = !pinned && tabState.previewTab === key;
     const tone = statusTone(statusFor(key));
     const tooltip = isPreview ? `${path} · ${t("codeReview.tabs.previewHint")}` : path;
+    const dropPos = dragState?.target && (
+      (dragState.target.kind === "pinned" && pinned && dragState.target.targetPath === key)
+      || (dragState.target.kind === "tab" && !pinned && dragState.target.targetPath === key)
+    ) && dragState.key !== key
+      ? dragState.target.position
+      : undefined;
 
     return (
       <div
         className="code-review-tab"
         key={key}
+        data-tab-key={key}
+        data-tab-group-id={group?.id}
         data-active={isActive ? "true" : undefined}
         data-pinned={pinned ? "true" : undefined}
         data-preview={isPreview ? "true" : undefined}
-        data-group-color={groupColor}
+        data-group-color={group?.color}
+        data-dragging={dragState?.key === key ? "true" : undefined}
+        data-drop-position={dropPos}
+        onPointerDown={(event) => handleTabPointerDown(event, key)}
         onContextMenu={(event) => onTabContextMenu(event, key)}
         onKeyDown={(event) => { if (isCodeContextMenuKey(event)) onTabContextMenu(event, key); }}
         onAuxClick={(event) => {
@@ -210,7 +637,10 @@ export function CodeTabBar({
           aria-current={isActive ? "true" : undefined}
           aria-haspopup="menu"
           aria-keyshortcuts="Shift+F10"
-          onClick={() => onSelectTab(key)}
+          onClick={() => {
+            if (suppressClickRef.current) return;
+            onSelectTab(key);
+          }}
           onDoubleClick={() => { if (isPreview) onPromoteTab(key); }}
         >
           <CodeFileIcon path={path} />
@@ -307,11 +737,30 @@ export function CodeTabBar({
     );
   };
 
+  const dragGhostColor = useMemo(() => {
+    if (!dragState) return undefined;
+    const hoveredGroupId = dragState.target?.kind === "group-pill"
+      ? dragState.target.groupId
+      : dragState.target?.kind === "tab"
+        ? dragState.target.groupId
+        : undefined;
+    const effectiveGroupId = hoveredGroupId ?? (dragState.target ? undefined : tabState.tabGroupByPath[dragState.key]);
+    return effectiveGroupId ? tabState.groups.find((g) => g.id === effectiveGroupId)?.color : undefined;
+  }, [dragState, tabState.groups, tabState.tabGroupByPath]);
+
+  const dragGhostLabel = dragState ? (labels.get(dragState.key) ?? { basename: displayPathFor(dragState.key) }) : undefined;
+
   return (
     <>
-      <nav className="code-review-tabs" aria-label={t("codeReview.openFiles")} onKeyDown={onNavigateTabBar}>
+      <nav
+        ref={navRef}
+        className="code-review-tabs"
+        data-tab-dragging={dragState ? "true" : undefined}
+        aria-label={t("codeReview.openFiles")}
+        onKeyDown={onNavigateTabBar}
+      >
         {layout.pinnedPaths.length > 0 ? (
-          <div className="code-review-tabs-pinned" aria-label={t("codeReview.tabs.pinnedSection")}>
+          <div ref={pinnedRef} className="code-review-tabs-pinned" aria-label={t("codeReview.tabs.pinnedSection")}>
             {layout.pinnedPaths.map((key) => renderTabItem(key, true))}
           </div>
         ) : null}
@@ -332,21 +781,32 @@ export function CodeTabBar({
           data-overflow-right={overflow.right ? "true" : undefined}
           onWheel={handleWheel}
         >
+          {dragState?.target?.kind === "rail-start" ? (
+            <span className="code-review-tab-drop-tail" aria-hidden="true" />
+          ) : null}
           {layout.segments.map((segment) => {
             if (segment.kind === "tab") {
               return renderTabItem(segment.path, false);
             }
             const { group, paths } = segment;
+            const dropIntoGroup = dragState?.target?.kind === "group-pill" && dragState.target.groupId === group.id;
+            const dropGroupEdge = dragState?.target?.kind === "group-edge" && dragState.target.groupId === group.id
+              ? dragState.target.position
+              : undefined;
             return (
               <div
                 key={group.id}
                 className="code-review-tab-group"
+                data-group-id={group.id}
                 data-group-color={group.color}
                 data-collapsed={group.collapsed ? "true" : undefined}
+                data-drop-group={dropIntoGroup ? "true" : undefined}
+                data-drop-edge={dropGroupEdge}
               >
                 <button
                   type="button"
                   className="code-review-tab-group-pill"
+                  data-group-pill-id={group.id}
                   aria-expanded={!group.collapsed}
                   aria-label={t(group.collapsed ? "codeReview.tabs.expandGroup" : "codeReview.tabs.collapseGroup", { name: group.name })}
                   onClick={() => onToggleGroupCollapsed(group.id)}
@@ -360,10 +820,13 @@ export function CodeTabBar({
                     <ActionIcon name={group.collapsed ? "chevronRight" : "chevronDown"} />
                   </span>
                 </button>
-                {!group.collapsed ? paths.map((key) => renderTabItem(key, false, group.color)) : null}
+                {!group.collapsed ? paths.map((key) => renderTabItem(key, false, group)) : null}
               </div>
             );
           })}
+          {dragState?.target?.kind === "rail-end" ? (
+            <span className="code-review-tab-drop-tail" aria-hidden="true" />
+          ) : null}
         </div>
 
         {overflow.right ? (
@@ -375,6 +838,28 @@ export function CodeTabBar({
           />
         ) : null}
       </nav>
+
+      {dragState && typeof document !== "undefined" ? createPortal(
+        <div
+          className="code-review-tab-drag-ghost ds-surface"
+          style={{
+            left: `${dragState.left}px`,
+            top: `${dragState.top}px`,
+            width: `${dragState.width}px`,
+            height: `${dragState.height}px`,
+          }}
+          data-detached={dragState.detached ? "true" : undefined}
+          data-group-color={dragGhostColor}
+          aria-hidden="true"
+        >
+          <CodeFileIcon path={displayPathFor(dragState.key)} />
+          <span className="code-review-tab-name">{dragGhostLabel?.basename}</span>
+          {dragGhostLabel?.disambiguator ? (
+            <span className="code-review-tab-dir">{dragGhostLabel.disambiguator}</span>
+          ) : null}
+        </div>,
+        document.body,
+      ) : null}
 
       <div className="code-tab-overview-anchor" ref={overviewWrapRef}>
         <button
