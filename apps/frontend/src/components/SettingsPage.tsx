@@ -194,7 +194,7 @@ function SettingsContent({
   const [aiDraft, setAiDraft] = useState(settings.source?.ai);
   const [cloudDraft, setCloudDraft] = useState(settings.source?.cloud);
   const [shortcutQuery, setShortcutQuery] = useState("");
-  const terminalAvailable = runtime?.kind === "desktop" && !isMas && runtime?.terminalAvailable !== false && Boolean(platform.terminal);
+  const terminalAvailable = runtime?.kind === "desktop" && (runtime.terminalAvailable ?? !isMas) && Boolean(platform.terminal);
   const filteredCategories = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return categories.filter(([id, name, keywords]) => {

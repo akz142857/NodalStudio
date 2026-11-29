@@ -1,5 +1,7 @@
 //! Cross-platform shell profile discovery, working directory resolution, and environment setup.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(any(windows, all(unix, not(feature = "mac-app-store"))))]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use portable_pty::CommandBuilder;
@@ -15,6 +17,7 @@ pub(crate) struct ShellProfile {
     pub is_default: bool,
 }
 
+#[cfg(any(not(feature = "mac-app-store"), test))]
 pub(crate) fn resolve_home_dir() -> PathBuf {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE")
@@ -28,6 +31,7 @@ pub(crate) fn resolve_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+#[cfg(any(not(feature = "mac-app-store"), test))]
 pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     if raw == "~" {
         return home.to_path_buf();
@@ -38,6 +42,7 @@ pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+#[cfg(any(not(feature = "mac-app-store"), test))]
 pub(crate) fn resolve_initial_cwd(
     requested: Option<&str>,
     relative_path: Option<&str>,
@@ -92,14 +97,14 @@ pub(crate) fn shell_display_name(program: &str) -> String {
         .map_or_else(|| program.to_owned(), ToOwned::to_owned)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 fn unix_shell_args(path: &str) -> Vec<String> {
     match shell_display_name(path).as_str() {
         "zsh" | "bash" | "fish" => vec!["-l".to_owned()],
@@ -107,7 +112,7 @@ fn unix_shell_args(path: &str) -> Vec<String> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 fn unix_shell_label(path: &str) -> String {
     match shell_display_name(path).as_str() {
         "zsh" => "Zsh".to_owned(),
@@ -118,7 +123,7 @@ fn unix_shell_label(path: &str) -> String {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 pub(crate) fn list_profiles() -> Vec<ShellProfile> {
     let mut profiles = Vec::new();
     let mut seen = HashSet::new();
@@ -174,6 +179,48 @@ pub(crate) fn list_profiles() -> Vec<ShellProfile> {
     }
 
     profiles
+}
+
+#[cfg(all(unix, feature = "mac-app-store"))]
+pub(crate) fn list_profiles() -> Vec<ShellProfile> {
+    [
+        ("zsh", "Zsh", "/bin/zsh", &["-f"][..]),
+        ("bash", "Bash", "/bin/bash", &["--noprofile", "--norc"][..]),
+        ("sh", "sh", "/bin/sh", &[][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, label, path, args))| ShellProfile {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        path: path.to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        is_default: index == 0,
+    })
+    .collect()
+}
+
+#[cfg(feature = "mac-app-store")]
+pub(crate) fn sandbox_terminal_context(
+    home: &Path,
+    requested: Option<&str>,
+) -> Result<(PathBuf, Option<HashMap<String, String>>), String> {
+    std::fs::create_dir_all(home)
+        .map_err(|error| format!("Unable to create the terminal folder: {error}"))?;
+    let home = home
+        .canonicalize()
+        .map_err(|error| format!("Unable to open the terminal folder: {error}"))?;
+    let cwd = requested
+        .and_then(|path| Path::new(path).canonicalize().ok())
+        .filter(|path| path.starts_with(&home) && path.is_dir())
+        .unwrap_or_else(|| home.clone());
+    Ok((
+        cwd,
+        Some(HashMap::from([(
+            "HOME".to_owned(),
+            home.to_string_lossy().into_owned(),
+        )])),
+    ))
 }
 
 #[cfg(windows)]
@@ -258,20 +305,22 @@ pub(crate) fn resolve_shell(
             ));
         }
 
-        let explicit = Path::new(trimmed);
-        #[cfg(unix)]
-        let valid = explicit.is_absolute() && is_executable_file(explicit);
-        #[cfg(windows)]
-        let valid = explicit.is_file() || find_in_path(trimmed).is_some();
-
-        if valid {
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let explicit = Path::new(trimmed);
             #[cfg(unix)]
-            let args = unix_shell_args(trimmed);
+            let valid = explicit.is_absolute() && is_executable_file(explicit);
             #[cfg(windows)]
-            let args = Vec::new();
-            return Ok((trimmed.to_owned(), args, shell_display_name(trimmed)));
-        }
+            let valid = explicit.is_file() || find_in_path(trimmed).is_some();
 
+            if valid {
+                #[cfg(unix)]
+                let args = unix_shell_args(trimmed);
+                #[cfg(windows)]
+                let args = Vec::new();
+                return Ok((trimmed.to_owned(), args, shell_display_name(trimmed)));
+            }
+        }
         return Err(format!("Requested shell is unavailable: {trimmed}"));
     }
 
@@ -310,6 +359,15 @@ pub(crate) fn build_command(
     trusted_env: Option<&HashMap<String, String>>,
 ) -> CommandBuilder {
     let mut command = CommandBuilder::new(program);
+    #[cfg(feature = "mac-app-store")]
+    {
+        command.env_clear();
+        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        command.env("LANG", "en_US.UTF-8");
+        command.env("SHELL", program);
+        // App Sandbox permits PTY I/O but denies TIOCSCTTY on the slave.
+        command.set_controlling_tty(false);
+    }
     for arg in args {
         command.arg(arg);
     }
@@ -319,7 +377,7 @@ pub(crate) fn build_command(
     command.env("TERM_PROGRAM", "NodalStudio");
     command.env("TERM_PROGRAM_VERSION", app_version);
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "mac-app-store")))]
     {
         let lang_missing = std::env::var("LANG").map_or(true, |value| {
             value.trim().is_empty() || value.eq_ignore_ascii_case("C")

@@ -183,6 +183,14 @@ describe("SettingsPage", () => {
 
 describe("Mac App Store submission boundaries", () => {
   const runtime = { ...baseProps.runtime, distribution: "macAppStore" } as const;
+  it("shows terminal preferences when the App Store runtime enables the local terminal", () => {
+    const platform = { terminal: {} } as unknown as NodalStudioPlatform;
+    const props = { ...baseProps, platform, settings: defaultEffectiveSettings(), initialCategory: "terminal" as const };
+    const { rerender } = render(<SettingsPage {...props} runtime={{ ...runtime, terminalAvailable: true }} />);
+    expect(screen.getByRole("textbox", { name: "Default shell path or profile" })).toBeVisible();
+    rerender(<SettingsPage {...props} runtime={{ ...runtime, terminalAvailable: false }} />);
+    expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+  });
   it("shows personal folder sync and keeps unhosted team projects hidden by default", () => {
     const props = { ...baseProps, settings: defaultEffectiveSettings("source"), initialCategory: "cloud" as const };
     const { rerender } = render(<SettingsPage {...props} runtime={runtime} />);

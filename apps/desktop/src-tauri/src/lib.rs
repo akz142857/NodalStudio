@@ -69,7 +69,6 @@ mod connection_diagnostics;
 mod connection_tests;
 #[cfg(not(feature = "mac-app-store"))]
 mod ops;
-#[cfg(not(feature = "mac-app-store"))]
 mod terminal;
 use connection_diagnostics::ConnectionFailure;
 mod connection_security;
@@ -854,7 +853,7 @@ fn get_runtime_info(app: tauri::AppHandle) -> RuntimeInfo {
         local_eslint: cfg!(all(target_os = "macos", not(feature = "mac-app-store"))),
         code_finder_actions: cfg!(all(target_os = "macos", not(feature = "mac-app-store"))),
         code_finder_reveal: cfg!(target_os = "macos"),
-        terminal_available: cfg!(not(feature = "mac-app-store")),
+        terminal_available: true,
         code_extensions: if cfg!(all(target_os = "macos", feature = "code-syntax-only")) {
             CodeExtensions::Syntax
         } else if cfg!(target_os = "macos") {
@@ -2380,9 +2379,9 @@ pub fn run() {
     #[cfg(not(feature = "mac-app-store"))]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(ops::OpsState::default())
-        .manage(terminal::TerminalState::default());
+        .manage(ops::OpsState::default());
     builder
+        .manage(terminal::TerminalState::default())
         .manage(purchase::PurchaseState::default())
         .manage(connection_tests::ConnectionTests::default())
         .manage(connection_sync::folder::FolderRuntime::default())
@@ -2697,21 +2696,13 @@ pub fn run() {
                 discovery::cancel_discovery,
                 test_ai_provider,
                 sync_project,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_list_profiles,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_spawn,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_write,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_resize,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_ack,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_kill,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_get_cwd,
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::terminal_open_url,
                 #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_get_catalog,
@@ -2751,7 +2742,6 @@ pub fn run() {
                 code_view::review::close_on_exit(app);
                 #[cfg(not(feature = "mac-app-store"))]
                 ops::close_on_exit(app);
-                #[cfg(not(feature = "mac-app-store"))]
                 terminal::close_on_exit(app);
             }
             database_export::handle_app_event(app, event);

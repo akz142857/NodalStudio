@@ -17,6 +17,8 @@ No separate Nodal Studio account is required. This is a paid-download app using 
 
 The Mac App Store edition has no cloud account creation or cloud collaboration. App updates are managed by the Mac App Store. Git integration exchanges files in a user-selected directory; it does not automatically commit or push. File access uses system pickers. SSH requires an explicitly configured private key or password and a trusted known_hosts file; SSH agent mode is unavailable in this edition.
 
+The Terminal workspace starts a system shell in the app container and inherits App Sandbox restrictions. The PTY supports interactive input and output, with shell job control disabled by the sandbox. Open Terminal and type pwd or printf to exercise it. Closing the workspace sessions or quitting the app closes the local shell processes.
+
 Core schema and review features do not require an AI account. Optional remote AI uses a user-configured compatible endpoint and API credentials. The user previews the content before sending. Provider fees may apply. Metadata capture does not automatically send business rows to AI; explicit SQL queries do read rows from the selected database.
 
 Review resources: [FILL: tested attachment names and access instructions].
@@ -36,6 +38,8 @@ Nodal Studio 用于理解 PostgreSQL/MySQL 数据库结构，并在结构依据�
 无需单独注册 Nodal Studio 账号。应用采用付费下载及 Apple StoreKit 购买校验，不使用应用内订阅或独立许可证服务器。设置中提供“重新验证 App Store 购买”入口（英文为 Reverify App Store purchase）。不提供生产购买账号凭据。
 
 MAS 版本无云账号创建或云协作，软件更新由 Mac App Store 管理。Git 功能在用户选定的目录交换文件，不自动提交或推送。文件访问使用系统选择器。SSH 使用显式配置的私钥或密码与可信 known_hosts；本版本不支持 SSH agent 模式。
+
+终端工作区在应用容器内启动系统 Shell，子进程继承 App Sandbox 权限。PTY 支持交互输入和输出，Shell 作业控制受沙盒限制。打开「终端」后输入 pwd 或 printf 即可验证。关闭终端会话或退出应用时会清理对应的本地 Shell 进程。
 
 结构浏览与变化复核无需 AI 账号。可选远程 AI 需配置兼容服务与 API 凭据，用户先预览再发送；服务商可能另行收费。结构采集不会自动向 AI 发送业务数据行；用户主动执行 SQL 时会读取所选数据库的数据行。
 

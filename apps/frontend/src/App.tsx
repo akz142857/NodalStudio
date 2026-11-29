@@ -1218,10 +1218,11 @@ export function App() {
   }, [codeOutlineId, mode, preflightOpen, setRightPanel]);
   const hasCodeWorkspace = Boolean(platform.codeReview && runtime.data?.kind === "desktop");
   const hasTerminalWorkspace = Boolean(platform.terminal && runtime.data?.kind === "desktop" && runtime.data?.terminalAvailable);
+  const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.distribution !== "macAppStore";
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
-    enabled: hasCodeWorkspace && mode === "terminal",
+    enabled: hasCodeWorkspace && canOpenProjectTerminal && mode === "terminal",
     staleTime: 5_000,
   });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
@@ -1701,7 +1702,7 @@ export function App() {
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <TerminalWorkspace
                 api={platform.terminal}
-                opsApi={platform.ops}
+                opsApi={runtime.data?.distribution === "macAppStore" ? undefined : platform.ops}
                 sidebarId={terminalSidebarId}
                 sidebarOpen={terminalSidebarExpanded}
                 setSidebarOpen={setTerminalSidebarExpanded}
@@ -1781,7 +1782,7 @@ export function App() {
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 extensionsOffline={settings.app.privacy.offlineMode}
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
-                onOpenInTerminal={hasTerminalWorkspace ? openTerminalAt : undefined} />
+                onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined} />
             </Suspense> : null
           ) : mode === "ontology" ? (
             ontologySnapshot && !ontologyRequiresNewerMySql ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><OntologyWorkspace key={ontologySnapshot.sourceId} platform={platform} snapshot={ontologySnapshot}

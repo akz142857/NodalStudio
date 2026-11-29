@@ -1,4 +1,4 @@
-//! Integrated PTY terminal manager and Tauri IPC commands (non-MAS desktop builds).
+//! Integrated PTY terminal manager and Tauri IPC commands.
 mod process;
 mod session;
 mod shell;
@@ -11,14 +11,18 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
+#[cfg(not(feature = "mac-app-store"))]
 use crate::code_view::review::ReviewState;
+#[cfg(not(feature = "mac-app-store"))]
 use crate::ops::{
     OpsState, catalog::OpsSshAuth, credentials as ops_credentials, load_host_and_all,
     tunnel::build_ssh_base_args,
 };
 use process::SHUTDOWN_GRACE;
 use session::{PtySession, TerminalStreamEvent};
-use shell::{ShellProfile, build_command, list_profiles, resolve_home_dir, resolve_initial_cwd};
+use shell::{ShellProfile, list_profiles};
+#[cfg(not(feature = "mac-app-store"))]
+use shell::{build_command, resolve_home_dir, resolve_initial_cwd};
 
 const MAX_SESSIONS: usize = 32;
 
@@ -108,11 +112,13 @@ fn send_stream_event(events: &Channel<InvokeResponseBody>, event: TerminalStream
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalSpawnInput {
     pub cwd: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
     pub relative_path: Option<String>,
     pub shell: Option<String>,
     pub ssh_host_id: Option<Uuid>,
     pub cols: u16,
     pub rows: u16,
+    #[cfg(not(feature = "mac-app-store"))]
     pub env: Option<HashMap<String, String>>,
 }
 
@@ -137,8 +143,6 @@ pub(crate) async fn terminal_list_profiles() -> Result<Vec<ShellProfile>, String
 pub(crate) async fn terminal_spawn(
     app: AppHandle,
     state: State<'_, TerminalState>,
-    review: State<'_, ReviewState>,
-    ops: State<'_, OpsState>,
     input: TerminalSpawnInput,
     events: Channel<InvokeResponseBody>,
 ) -> Result<TerminalSpawnResult, String> {
@@ -158,107 +162,130 @@ pub(crate) async fn terminal_spawn(
     let version = app.package_info().version.to_string();
     let sessions_ref = Arc::clone(&state.sessions);
 
-    let outcome = if let Some(ssh_host_id) = input.ssh_host_id {
-        let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
-        let mut args = build_ssh_base_args(&host, &all_hosts, false);
-        args.push("--".to_owned());
-        args.push(format!("{}@{}", host.username, host.host));
+    let outcome = match input.ssh_host_id {
+        #[cfg(feature = "mac-app-store")]
+        Some(_) => return Err("SSH terminal sessions are unavailable in this edition.".to_owned()),
+        #[cfg(not(feature = "mac-app-store"))]
+        Some(ssh_host_id) => {
+            let ops = app.state::<OpsState>();
+            let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
+            let mut args = build_ssh_base_args(&host, &all_hosts, false);
+            args.push("--".to_owned());
+            args.push(format!("{}@{}", host.username, host.host));
 
-        let host_id = host.id;
-        let auth = host.auth;
-        let secret = match auth {
-            OpsSshAuth::Agent => None,
-            OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
-                tauri::async_runtime::spawn_blocking(move || ops_credentials::load_secret(host_id))
+            let host_id = host.id;
+            let auth = host.auth;
+            let secret = match auth {
+                OpsSshAuth::Agent => None,
+                OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        ops_credentials::load_secret(host_id)
+                    })
                     .await
                     .map_err(|error| format!("Failed to load SSH credential: {error}"))??
+                }
+            };
+            let askpass = match secret.as_deref() {
+                Some(value) => Some(crate::connection_security::start_ops_askpass(value)?),
+                None => None,
+            };
+
+            let mut trusted_env = HashMap::new();
+            if let Some(helper) = &askpass {
+                trusted_env.insert(
+                    "SSH_ASKPASS".to_owned(),
+                    helper.executable.to_string_lossy().into_owned(),
+                );
+                trusted_env.insert("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned());
+                trusted_env.insert("DISPLAY".to_owned(), "nodalstudio:0".to_owned());
+                trusted_env.insert("NODAL_SSH_ASKPASS".to_owned(), "1".to_owned());
+                trusted_env.insert(
+                    "NODAL_SSH_ASKPASS_SOCKET".to_owned(),
+                    helper.socket.to_string_lossy().into_owned(),
+                );
+                trusted_env.insert("NODAL_SSH_ASKPASS_TOKEN".to_owned(), helper.token.clone());
             }
-        };
-        let askpass = match secret.as_deref() {
-            Some(value) => Some(crate::connection_security::start_ops_askpass(value)?),
-            None => None,
-        };
 
-        let mut trusted_env = HashMap::new();
-        if let Some(helper) = &askpass {
-            trusted_env.insert(
-                "SSH_ASKPASS".to_owned(),
-                helper.executable.to_string_lossy().into_owned(),
-            );
-            trusted_env.insert("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned());
-            trusted_env.insert("DISPLAY".to_owned(), "nodalstudio:0".to_owned());
-            trusted_env.insert("NODAL_SSH_ASKPASS".to_owned(), "1".to_owned());
-            trusted_env.insert(
-                "NODAL_SSH_ASKPASS_SOCKET".to_owned(),
-                helper.socket.to_string_lossy().into_owned(),
-            );
-            trusted_env.insert("NODAL_SSH_ASKPASS_TOKEN".to_owned(), helper.token.clone());
+            #[cfg(target_os = "macos")]
+            let ssh_program = "/usr/bin/ssh";
+            #[cfg(not(target_os = "macos"))]
+            let ssh_program = "ssh";
+
+            let host_name = host.name;
+            let extra_env = input.env;
+            let cols = input.cols;
+            let rows = input.rows;
+
+            tauri::async_runtime::spawn_blocking(move || {
+                let cwd = resolve_home_dir();
+                let command = build_command(
+                    ssh_program,
+                    &args,
+                    &cwd,
+                    &version,
+                    extra_env.as_ref(),
+                    Some(&trusted_env),
+                );
+                PtySession::spawn_command(
+                    session_id,
+                    cwd,
+                    host_name,
+                    command,
+                    cols,
+                    rows,
+                    askpass,
+                    move |event| send_stream_event(&events, event),
+                    move |finished_id| {
+                        if let Ok(mut guard) = sessions_ref.lock() {
+                            guard.remove(&finished_id);
+                        }
+                    },
+                )
+            })
+            .await
+            .map_err(|error| format!("Failed to spawn SSH terminal: {error}"))??
         }
-
-        #[cfg(target_os = "macos")]
-        let ssh_program = "/usr/bin/ssh";
-        #[cfg(not(target_os = "macos"))]
-        let ssh_program = "ssh";
-
-        let host_name = host.name;
-        let extra_env = input.env;
-        let cols = input.cols;
-        let rows = input.rows;
-
-        tauri::async_runtime::spawn_blocking(move || {
-            let cwd = resolve_home_dir();
-            let command = build_command(
-                ssh_program,
-                &args,
-                &cwd,
-                &version,
-                extra_env.as_ref(),
-                Some(&trusted_env),
-            );
-            PtySession::spawn_command(
-                session_id,
-                cwd,
-                host_name,
-                command,
-                cols,
-                rows,
-                askpass,
-                move |event| send_stream_event(&events, event),
-                move |finished_id| {
-                    if let Ok(mut guard) = sessions_ref.lock() {
-                        guard.remove(&finished_id);
-                    }
-                },
-            )
-        })
-        .await
-        .map_err(|error| format!("Failed to spawn SSH terminal: {error}"))??
-    } else {
-        let active_project_root = review.active_project_root();
-        tauri::async_runtime::spawn_blocking(move || {
-            let cwd = resolve_initial_cwd(
-                input.cwd.as_deref(),
-                input.relative_path.as_deref(),
-                active_project_root,
-            );
-            PtySession::spawn(
-                session_id,
-                cwd,
-                input.shell.as_deref(),
-                input.cols,
-                input.rows,
-                &version,
-                input.env.as_ref(),
-                move |event| send_stream_event(&events, event),
-                move |finished_id| {
-                    if let Ok(mut guard) = sessions_ref.lock() {
-                        guard.remove(&finished_id);
-                    }
-                },
-            )
-        })
-        .await
-        .map_err(|error| format!("Failed to spawn terminal: {error}"))??
+        None => {
+            #[cfg(not(feature = "mac-app-store"))]
+            let active_project_root = app.state::<ReviewState>().active_project_root();
+            #[cfg(feature = "mac-app-store")]
+            let terminal_home = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| error.to_string())?
+                .join("terminal");
+            tauri::async_runtime::spawn_blocking(move || {
+                #[cfg(not(feature = "mac-app-store"))]
+                let (cwd, environment) = (
+                    resolve_initial_cwd(
+                        input.cwd.as_deref(),
+                        input.relative_path.as_deref(),
+                        active_project_root,
+                    ),
+                    input.env,
+                );
+                #[cfg(feature = "mac-app-store")]
+                let (cwd, environment) =
+                    shell::sandbox_terminal_context(&terminal_home, input.cwd.as_deref())?;
+                PtySession::spawn(
+                    session_id,
+                    cwd,
+                    input.shell.as_deref(),
+                    input.cols,
+                    input.rows,
+                    &version,
+                    environment.as_ref(),
+                    move |event| send_stream_event(&events, event),
+                    move |finished_id| {
+                        if let Ok(mut guard) = sessions_ref.lock() {
+                            guard.remove(&finished_id);
+                        }
+                    },
+                )
+            })
+            .await
+            .map_err(|error| format!("Failed to spawn terminal: {error}"))??
+        }
     };
 
     if let Err(error) = state.insert(session_id, Arc::clone(&outcome.session)) {
@@ -442,6 +469,34 @@ mod tests {
         assert!(parse_external_url(&huge).is_err());
     }
 
+    #[cfg(all(unix, feature = "mac-app-store"))]
+    #[test]
+    fn store_terminal_uses_system_shells_and_resolves_folders_in_its_workspace() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let home = fixture.path().join("terminal");
+        let project = home.join("project");
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let link = home.join("external");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+        let (cwd, environment) =
+            super::shell::sandbox_terminal_context(&home, project.to_str()).expect("local project");
+        assert_eq!(cwd, project.canonicalize().expect("project path"));
+        assert_eq!(
+            environment.expect("environment")["HOME"],
+            home.canonicalize().expect("workspace").to_string_lossy()
+        );
+        let (cwd, _) =
+            super::shell::sandbox_terminal_context(&home, link.to_str()).expect("fallback");
+        assert_eq!(cwd, home.canonicalize().expect("workspace"));
+        let (program, args, _) = super::shell::resolve_shell(None).expect("default shell");
+        assert_eq!(program, "/bin/zsh");
+        assert_eq!(args, ["-f"]);
+        assert!(super::shell::resolve_shell(outside.join("bash").to_str()).is_err());
+    }
+
     #[test]
     fn flow_control_tracks_watermarks_and_wakes_on_ack() {
         let flow = Arc::new(FlowControl::new());
@@ -489,15 +544,21 @@ mod tests {
         let output_sink = Arc::clone(&output);
         let exited_sink = Arc::clone(&exited);
 
+        #[cfg(not(feature = "mac-app-store"))]
+        let (cwd, environment) = (temp.path().to_path_buf(), None);
+        #[cfg(feature = "mac-app-store")]
+        let (cwd, environment) =
+            super::shell::sandbox_terminal_context(temp.path(), None).expect("terminal workspace");
+
         report("spawning the shell");
         let outcome = PtySession::spawn(
             Uuid::new_v4(),
-            temp.path().to_path_buf(),
+            cwd,
             Some(shell),
             80,
             24,
             env!("CARGO_PKG_VERSION"),
-            None,
+            environment.as_ref(),
             move |event| {
                 match event {
                     TerminalStreamEvent::Data { bytes, .. } => {
