@@ -215,7 +215,8 @@ impl PtySession {
         });
 
         #[cfg(windows)]
-        let (exit_sender, exit_receiver) = std::sync::mpsc::channel();
+        let (exit_sender, exit_receiver) =
+            std::sync::mpsc::channel::<Option<portable_pty::ExitStatus>>();
         let mut reader_killer = child.clone_killer();
         let thread_name = format!("nodal-pty-{}", &session_id.to_string()[..8]);
         let spawn_thread = std::thread::Builder::new()
