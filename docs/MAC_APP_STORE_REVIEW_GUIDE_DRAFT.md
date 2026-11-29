@@ -17,7 +17,7 @@ No separate Nodal Studio account is required. This is a paid-download app using 
 
 The Mac App Store edition has no cloud account creation or cloud collaboration. App updates are managed by the Mac App Store. Git integration exchanges files in a user-selected directory; it does not automatically commit or push. File access uses system pickers. SSH requires an explicitly configured private key or password and a trusted known_hosts file; SSH agent mode is unavailable in this edition.
 
-The Terminal workspace starts a system shell in the app container and inherits App Sandbox restrictions. The PTY supports interactive input and output, with shell job control disabled by the sandbox. Open Terminal and type pwd or printf to exercise it. Closing the workspace sessions or quitting the app closes the local shell processes.
+The Terminal workspace starts a system shell in the app container and inherits App Sandbox restrictions. The PTY supports interactive input and output, with shell job control disabled by the sandbox. Open Terminal and type pwd or printf to exercise it. Closing a terminal session terminates its shell. The SSH sidebar manages profiles and interactive remote shells using a user-selected trusted known_hosts file and a private key or password. Users can enable local, remote, and dynamic forwards. Incoming networking lets OpenSSH listen for connections for configured local and dynamic forwards. Quitting the app closes its shells and tunnels.
 
 Core schema and review features do not require an AI account. Optional remote AI uses a user-configured compatible endpoint and API credentials. The user previews the content before sending. Provider fees may apply. Metadata capture does not automatically send business rows to AI; explicit SQL queries do read rows from the selected database.
 
@@ -39,7 +39,7 @@ Nodal Studio 用于理解 PostgreSQL/MySQL 数据库结构，并在结构依据�
 
 MAS 版本无云账号创建或云协作，软件更新由 Mac App Store 管理。Git 功能在用户选定的目录交换文件，不自动提交或推送。文件访问使用系统选择器。SSH 使用显式配置的私钥或密码与可信 known_hosts；本版本不支持 SSH agent 模式。
 
-终端工作区在应用容器内启动系统 Shell，子进程继承 App Sandbox 权限。PTY 支持交互输入和输出，Shell 作业控制受沙盒限制。打开「终端」后输入 pwd 或 printf 即可验证。关闭终端会话或退出应用时会清理对应的本地 Shell 进程。
+终端工作区在应用容器内启动系统 Shell，子进程继承 App Sandbox 权限。PTY 支持交互输入和输出，Shell 作业控制受沙盒限制。打开「终端」后输入 pwd 或 printf 即可验证。关闭终端会话时会终止对应的 Shell。SSH 侧栏可管理主机并打开交互式远程 Shell，使用用户选定的可信 known_hosts 文件及私钥或密码认证。用户可配置本地、远程及动态转发。入站网络权限用于 OpenSSH 监听已配置的本地和动态转发端口。退出应用时会关闭 Shell 和隧道。
 
 结构浏览与变化复核无需 AI 账号。可选远程 AI 需配置兼容服务与 API 凭据，用户先预览再发送；服务商可能另行收费。结构采集不会自动向 AI 发送业务数据行；用户主动执行 SQL 时会读取所选数据库的数据行。
 

@@ -67,7 +67,6 @@ mod ai_chat;
 mod connection_credentials;
 mod connection_diagnostics;
 mod connection_tests;
-#[cfg(not(feature = "mac-app-store"))]
 mod ops;
 mod terminal;
 use connection_diagnostics::ConnectionFailure;
@@ -209,6 +208,8 @@ struct RuntimeInfo {
     code_finder_actions: bool,
     code_finder_reveal: bool,
     terminal_available: bool,
+    terminal_project_cwd: bool,
+    ops_ssh: ops::SshMode,
     distribution: &'static str,
     kind: &'static str,
     label: &'static str,
@@ -854,6 +855,8 @@ fn get_runtime_info(app: tauri::AppHandle) -> RuntimeInfo {
         code_finder_actions: cfg!(all(target_os = "macos", not(feature = "mac-app-store"))),
         code_finder_reveal: cfg!(target_os = "macos"),
         terminal_available: true,
+        terminal_project_cwd: !purchase::IS_MAS,
+        ops_ssh: ops::SSH_MODE,
         code_extensions: if cfg!(all(target_os = "macos", feature = "code-syntax-only")) {
             CodeExtensions::Syntax
         } else if cfg!(target_os = "macos") {
@@ -2377,11 +2380,10 @@ pub fn run() {
         .menu(desktop_menu::menu)
         .on_menu_event(|app, event| desktop_menu::on_menu_event(app, &event));
     #[cfg(not(feature = "mac-app-store"))]
-    let builder = builder
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(ops::OpsState::default());
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .manage(terminal::TerminalState::default())
+        .manage(ops::OpsState::default())
         .manage(purchase::PurchaseState::default())
         .manage(connection_tests::ConnectionTests::default())
         .manage(connection_sync::folder::FolderRuntime::default())
@@ -2429,7 +2431,6 @@ pub fn run() {
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
             connection_sync::folder::start(app.handle().clone());
-            #[cfg(not(feature = "mac-app-store"))]
             ops::start_autoconnect_tunnels(app.handle());
             #[cfg(not(mobile))]
             startup_window::show_main_window(app)?;
@@ -2704,33 +2705,20 @@ pub fn run() {
                 terminal::terminal_kill,
                 terminal::terminal_get_cwd,
                 terminal::terminal_open_url,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_get_catalog,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_save_host,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_delete_host,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_duplicate_host,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_save_tag,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_delete_tag,
-                #[cfg(not(feature = "mac-app-store"))]
+                #[cfg(not(feature = "sandboxed-ops-ssh"))]
                 ops::ops_scan_ssh_config,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_pick_private_key,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_connect_tunnel,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_disconnect_tunnel,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_disconnect_all_tunnels,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_get_tunnel_statuses,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_build_ssh_command,
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::ops_test_host
             ];
             handler(invoke)
@@ -2740,7 +2728,6 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 code_view::review::close_on_exit(app);
-                #[cfg(not(feature = "mac-app-store"))]
                 ops::close_on_exit(app);
                 terminal::close_on_exit(app);
             }

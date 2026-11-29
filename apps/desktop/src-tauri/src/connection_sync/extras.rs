@@ -583,6 +583,7 @@ fn portable_to_ops_host(host: &PortableSshHost) -> Option<crate::ops::catalog::S
         username: host.username.clone(),
         auth,
         private_key_path: None,
+        known_hosts_path: None,
         proxy_jump_host_id: host.proxy_jump_host_id,
         proxy_jump_raw: host.proxy_jump_raw.clone(),
         tag_ids: host.tag_ids.clone(),

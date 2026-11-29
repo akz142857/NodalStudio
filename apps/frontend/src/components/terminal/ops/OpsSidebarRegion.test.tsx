@@ -207,11 +207,13 @@ type OpenSshHandler = (target: {
 
 function Harness({
   api,
+  sandboxed = false,
   sshHostSessions,
   onOpenSshTerminal = vi.fn<OpenSshHandler>(),
   onNotify = vi.fn<(message: string) => void>(),
 }: {
   api: OpsPlatform;
+  sandboxed?: boolean;
   sshHostSessions?: Record<string, { running: number; spawning: number }>;
   onOpenSshTerminal?: OpenSshHandler;
   onNotify?: (message: string) => void;
@@ -223,6 +225,7 @@ function Harness({
       <div className="ds-surface">
         <OpsSidebarRegion
           api={api}
+          sandboxed={sandboxed}
           sidebarId="test-ops-sidebar"
           sidebarOpen={sidebarOpen}
           setSidebarOpen={setSidebarOpen}
@@ -363,6 +366,19 @@ describe("OpsSidebarRegion", () => {
     expect(qaCard?.getAttribute("data-state")).toBe("connected");
     const dot = qaCard?.querySelector(".ops-host-status-dot");
     expect(dot?.getAttribute("data-state")).toBe("connected");
+  });
+
+  it("uses explicit SSH files and omits system SSH settings in the sandbox", async () => {
+    const { api } = createMockOpsApi();
+    render(<Harness api={api} sandboxed />);
+
+    expect(await screen.findByText("Dragonfly Prod")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Ops sidebar actions" }));
+    expect(screen.queryByRole("menuitem", { name: /Import from/i })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "New SSH Host" }));
+    expect(screen.getByRole("button", { name: "Choose known_hosts" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /agent/i })).toBeNull();
+    expect(screen.queryByLabelText(/proxyjump/i)).toBeNull();
   });
 
   it("scans and imports hosts from ~/.ssh/config", async () => {

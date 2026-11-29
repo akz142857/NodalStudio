@@ -1,4 +1,5 @@
 //! Read-only parser for ~/.ssh/config to offer one-click SSH host & tunnel import.
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -30,6 +31,7 @@ struct RawBlock {
     tunnels: Vec<PortForwardRule>,
 }
 
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 fn default_ssh_config_path() -> Option<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
@@ -190,6 +192,7 @@ pub(crate) fn parse_ssh_config_text(contents: &str) -> Vec<SshConfigCandidate> {
         .collect()
 }
 
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 pub(crate) fn scan_default_ssh_config() -> Vec<SshConfigCandidate> {
     let Some(path) = default_ssh_config_path() else {
         return Vec::new();
@@ -197,8 +200,10 @@ pub(crate) fn scan_default_ssh_config() -> Vec<SshConfigCandidate> {
     scan_ssh_config_file(&path)
 }
 
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 const MAX_SSH_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 pub(crate) fn scan_ssh_config_file(path: &Path) -> Vec<SshConfigCandidate> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();

@@ -20,6 +20,7 @@ export type OpsHostEditorTab = "connection" | "tunnels" | "behavior" | "details"
 
 export interface OpsHostEditorModalProps {
   initialHost?: SshHostProfile;
+  sandboxed?: boolean;
   initialTab?: OpsHostEditorTab | "config";
   defaultTagId?: string;
   tags: OpsTag[];
@@ -42,14 +43,14 @@ function makeUuid(): string {
   return "00000000-0000-4000-8000-" + Math.random().toString(16).slice(2, 14).padEnd(12, "0");
 }
 
-function emptyHost(defaultTagId?: string): SshHostProfile {
+function emptyHost(sandboxed: boolean, defaultTagId?: string): SshHostProfile {
   return {
     id: makeUuid(),
     name: "",
     host: "",
     port: 22,
     username: "root",
-    auth: "agent",
+    auth: sandboxed ? "privateKey" : "agent",
     privateKeyPath: "",
     proxyJumpHostId: null,
     proxyJumpRaw: "",
@@ -129,6 +130,7 @@ function resolveInitialTab(
 
 export function OpsHostEditorModal({
   initialHost,
+  sandboxed = false,
   initialTab = "connection",
   defaultTagId,
   tags,
@@ -147,7 +149,7 @@ export function OpsHostEditorModal({
     resolveInitialTab(initialTab, isEditing),
   );
   const [draft, setDraft] = useState<SshHostProfile>(() =>
-    initialHost ? structuredClone(initialHost) : emptyHost(defaultTagId),
+    initialHost ? structuredClone(initialHost) : emptyHost(sandboxed, defaultTagId),
   );
   const [portText, setPortText] = useState(() => String(initialHost?.port ?? 22));
   const [useCustomProxy, setUseCustomProxy] = useState(
@@ -191,6 +193,9 @@ export function OpsHostEditorModal({
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       return { validationError: t("ops.editor.portInvalid"), targetTab: "connection" };
     }
+    if (sandboxed && !draft.knownHostsPath) {
+      return { validationError: t("ops.editor.knownHostsRequired"), targetTab: "connection" };
+    }
     const trimmedName = draft.name.trim() || `${trimmedUser}@${trimmedHost}`;
     const profile: SshHostProfile = {
       ...draft,
@@ -199,9 +204,9 @@ export function OpsHostEditorModal({
       port: parsedPort,
       username: trimmedUser,
       privateKeyPath: draft.auth === "privateKey" ? (draft.privateKeyPath?.trim() || null) : null,
-      proxyJumpHostId: draft.proxyJumpHostId || null,
+      proxyJumpHostId: sandboxed ? null : (draft.proxyJumpHostId || null),
       proxyJumpRaw:
-        !draft.proxyJumpHostId && useCustomProxy ? (draft.proxyJumpRaw?.trim() || null) : null,
+        !sandboxed && !draft.proxyJumpHostId && useCustomProxy ? (draft.proxyJumpRaw?.trim() || null) : null,
       tunnels: draft.tunnels.map((rule) => ({
         ...rule,
         name: rule.name.trim(),
@@ -215,6 +220,18 @@ export function OpsHostEditorModal({
       secret: secret || undefined,
       clearSecret,
     };
+  }
+
+  async function pickSshFile(field: "privateKeyPath" | "knownHostsPath") {
+    try {
+      const path = await onPickPrivateKey();
+      if (path) {
+        updateDraft({ [field]: path }, true);
+        setError(undefined);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function handleTestConnection() {
@@ -574,7 +591,7 @@ export function OpsHostEditorModal({
                             updateDraft({ auth: event.target.value as OpsSshAuth }, true)
                           }
                         >
-                          <option value="agent">{t("ops.editor.authAgent")}</option>
+                          {!sandboxed && <option value="agent">{t("ops.editor.authAgent")}</option>}
                           <option value="privateKey">{t("ops.editor.authPrivateKey")}</option>
                           <option value="password">{t("ops.editor.authPassword")}</option>
                         </select>
@@ -588,6 +605,7 @@ export function OpsHostEditorModal({
                           <input
                             type="text"
                             placeholder="~/.ssh/id_ed25519"
+                            readOnly={sandboxed}
                             value={draft.privateKeyPath ?? ""}
                             onChange={(event) =>
                               updateDraft({ privateKeyPath: event.target.value }, true)
@@ -596,13 +614,21 @@ export function OpsHostEditorModal({
                         </label>
                         <Button
                           type="button"
-                          onClick={() => {
-                            void onPickPrivateKey().then((picked) => {
-                              if (picked) updateDraft({ privateKeyPath: picked }, true);
-                            });
-                          }}
+                          onClick={() => void pickSshFile("privateKeyPath")}
                         >
                           {t("ops.editor.chooseKey")}
+                        </Button>
+                      </div>
+                    )}
+
+                    {sandboxed && (
+                      <div className="ops-key-row">
+                        <label className="ops-field ops-field-grow">
+                          <span>{t("ops.editor.knownHosts")}</span>
+                          <input type="text" readOnly value={draft.knownHostsPath ?? ""} />
+                        </label>
+                        <Button type="button" onClick={() => void pickSshFile("knownHostsPath")}>
+                          {t("ops.editor.chooseKnownHosts")}
                         </Button>
                       </div>
                     )}
@@ -649,52 +675,54 @@ export function OpsHostEditorModal({
                       </div>
                     )}
 
-                    <div className={useCustomProxy ? "ops-form-grid" : "ops-proxy-single-row"}>
-                      <label className="ops-field">
-                        <span>{t("ops.editor.proxyJump")}</span>
-                        <select
-                          className="ds-select"
-                          value={proxySelectValue}
-                          onChange={(event) => {
-                            const val = event.target.value;
-                            if (val === CUSTOM_PROXY_VALUE) {
-                              setUseCustomProxy(true);
-                              updateDraft({ proxyJumpHostId: null }, true);
-                            } else if (val === "") {
-                              setUseCustomProxy(false);
-                              updateDraft({ proxyJumpHostId: null, proxyJumpRaw: "" }, true);
-                            } else {
-                              setUseCustomProxy(false);
-                              updateDraft({ proxyJumpHostId: val, proxyJumpRaw: "" }, true);
-                            }
-                          }}
-                        >
-                          <option value="">{t("ops.editor.proxyJumpNone")}</option>
-                          {jumpCandidates.map((candidate) => (
-                            <option key={candidate.id} value={candidate.id}>
-                              {`${candidate.name} (${candidate.username}@${candidate.host})`}
-                            </option>
-                          ))}
-                          <option value={CUSTOM_PROXY_VALUE}>
-                            {t("ops.editor.proxyJumpCustom")}
-                          </option>
-                        </select>
-                      </label>
-
-                      {useCustomProxy && (
+                    {!sandboxed && (
+                      <div className={useCustomProxy ? "ops-form-grid" : "ops-proxy-single-row"}>
                         <label className="ops-field">
-                          <span>{t("ops.editor.proxyJumpRaw")}</span>
-                          <input
-                            type="text"
-                            placeholder="bastion@10.0.0.1:22"
-                            value={draft.proxyJumpRaw ?? ""}
-                            onChange={(event) =>
-                              updateDraft({ proxyJumpRaw: event.target.value }, true)
-                            }
-                          />
+                          <span>{t("ops.editor.proxyJump")}</span>
+                          <select
+                            className="ds-select"
+                            value={proxySelectValue}
+                            onChange={(event) => {
+                              const val = event.target.value;
+                              if (val === CUSTOM_PROXY_VALUE) {
+                                setUseCustomProxy(true);
+                                updateDraft({ proxyJumpHostId: null }, true);
+                              } else if (val === "") {
+                                setUseCustomProxy(false);
+                                updateDraft({ proxyJumpHostId: null, proxyJumpRaw: "" }, true);
+                              } else {
+                                setUseCustomProxy(false);
+                                updateDraft({ proxyJumpHostId: val, proxyJumpRaw: "" }, true);
+                              }
+                            }}
+                          >
+                            <option value="">{t("ops.editor.proxyJumpNone")}</option>
+                            {jumpCandidates.map((candidate) => (
+                              <option key={candidate.id} value={candidate.id}>
+                                {`${candidate.name} (${candidate.username}@${candidate.host})`}
+                              </option>
+                            ))}
+                            <option value={CUSTOM_PROXY_VALUE}>
+                              {t("ops.editor.proxyJumpCustom")}
+                            </option>
+                          </select>
                         </label>
-                      )}
-                    </div>
+
+                        {useCustomProxy && (
+                          <label className="ops-field">
+                            <span>{t("ops.editor.proxyJumpRaw")}</span>
+                            <input
+                              type="text"
+                              placeholder="bastion@10.0.0.1:22"
+                              value={draft.proxyJumpRaw ?? ""}
+                              onChange={(event) =>
+                                updateDraft({ proxyJumpRaw: event.target.value }, true)
+                              }
+                            />
+                          </label>
+                        )}
+                      </div>
+                    )}
 
                     {tags.length > 0 && (
                       <div className="ops-tag-picker-block">

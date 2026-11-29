@@ -41,7 +41,7 @@ export interface OpsSshSidebarProps {
   onDuplicateHost: (host: SshHostProfile) => void;
   onTogglePinHost: (host: SshHostProfile) => void;
   onDeleteHost: (host: SshHostProfile) => void;
-  onImportSshConfig: () => void;
+  onImportSshConfig?: () => void;
   onCreateTag: () => void;
   onEditTag: (tag: OpsTag) => void;
   onDisconnectAll: () => void;
@@ -120,7 +120,7 @@ export function OpsSshSidebar({
 
   const panelMenuActions: SchemaObjectMenuAction[] = [
     { label: t("ops.addHost"), run: onCreateHost },
-    { label: t("ops.importSshConfig"), run: onImportSshConfig },
+    ...(onImportSshConfig ? [{ label: t("ops.importSshConfig"), run: onImportSshConfig }] : []),
     { label: t("ops.newTag"), separatorBefore: true, run: onCreateTag },
     ...(activeTag
       ? [{ label: t("ops.editCurrentTag", { value0: activeTag.name }), run: () => onEditTag(activeTag) }]
@@ -514,9 +514,11 @@ export function OpsSshSidebar({
                       <ActionIcon name="add" />
                       {t("ops.addHost")}
                     </Button>
-                    <Button type="button" size="small" onClick={onImportSshConfig}>
-                      {t("ops.importSshConfigShort")}
-                    </Button>
+                    {onImportSshConfig && (
+                      <Button type="button" size="small" onClick={onImportSshConfig}>
+                        {t("ops.importSshConfigShort")}
+                      </Button>
+                    )}
                   </>
                 ) : activeTag ? (
                   <Button type="button" size="small" variant="secondary" onClick={onCreateHost}>

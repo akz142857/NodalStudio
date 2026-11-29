@@ -163,7 +163,6 @@ impl Askpass {
     }
 }
 
-#[cfg(not(feature = "mac-app-store"))]
 pub(crate) struct OpsAskpass {
     _directory: tempfile::TempDir,
     _askpass: Askpass,
@@ -172,10 +171,9 @@ pub(crate) struct OpsAskpass {
     pub(crate) token: String,
 }
 
-#[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn start_ops_askpass(secret: &str) -> Result<OpsAskpass, String> {
     let directory = tempfile::Builder::new()
-        .prefix("nodal-ops-ssh-")
+        .prefix("ns")
         .tempdir()
         .map_err(|_| "Unable to create private directory for SSH authentication.".to_owned())?;
     #[cfg(unix)]

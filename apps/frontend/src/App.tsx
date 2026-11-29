@@ -1218,7 +1218,8 @@ export function App() {
   }, [codeOutlineId, mode, preflightOpen, setRightPanel]);
   const hasCodeWorkspace = Boolean(platform.codeReview && runtime.data?.kind === "desktop");
   const hasTerminalWorkspace = Boolean(platform.terminal && runtime.data?.kind === "desktop" && runtime.data?.terminalAvailable);
-  const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.distribution !== "macAppStore";
+  const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
+  const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
@@ -1474,24 +1475,26 @@ export function App() {
     <I18nProvider value={i18n}>
     <main inert={ddlPreviewOpen || undefined} aria-hidden={ddlPreviewOpen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`}>
       <header className="topbar" data-code-workspace={mode === "code" || mode === "terminal" || undefined} data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}>
-        <HeaderSidebarToggle
-          side="left"
-          buttonRef={leftSidebarToggle}
-          expanded={mode === "code" ? codeSidebarExpanded : mode === "terminal" ? terminalSidebarExpanded : leftPanel.expanded}
-          controls={mode === "code" ? codeSidebarId : mode === "terminal" ? terminalSidebarId : undefined}
-          label={
-            mode === "code"
-              ? t(codeSidebarExpanded ? "codeReview.hideSidebar" : "codeReview.showSidebar")
-              : mode === "terminal"
-                ? t(terminalSidebarExpanded ? "ops.hideSidebar" : "ops.showSidebar")
-                : undefined
-          }
-          onToggle={() => {
-            if (mode === "code") setCodeSidebarExpanded((expanded) => !expanded);
-            else if (mode === "terminal") setTerminalSidebarExpanded((expanded) => !expanded);
-            else setLeftPanel((current) => ({ ...current, expanded: !current.expanded }));
-          }}
-        />
+        {(mode !== "terminal" || terminalOps) && (
+          <HeaderSidebarToggle
+            side="left"
+            buttonRef={leftSidebarToggle}
+            expanded={mode === "code" ? codeSidebarExpanded : mode === "terminal" ? terminalSidebarExpanded : leftPanel.expanded}
+            controls={mode === "code" ? codeSidebarId : mode === "terminal" ? terminalSidebarId : undefined}
+            label={
+              mode === "code"
+                ? t(codeSidebarExpanded ? "codeReview.hideSidebar" : "codeReview.showSidebar")
+                : mode === "terminal"
+                  ? t(terminalSidebarExpanded ? "ops.hideSidebar" : "ops.showSidebar")
+                  : undefined
+            }
+            onToggle={() => {
+              if (mode === "code") setCodeSidebarExpanded((expanded) => !expanded);
+              else if (mode === "terminal") setTerminalSidebarExpanded((expanded) => !expanded);
+              else setLeftPanel((current) => ({ ...current, expanded: !current.expanded }));
+            }}
+          />
+        )}
         <span className="visually-hidden" data-testid="runtime-badge"
           title={runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}>
           {runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}
@@ -1702,7 +1705,8 @@ export function App() {
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <TerminalWorkspace
                 api={platform.terminal}
-                opsApi={runtime.data?.distribution === "macAppStore" ? undefined : platform.ops}
+                opsApi={terminalOps}
+                opsMode={runtime.data?.opsSsh}
                 sidebarId={terminalSidebarId}
                 sidebarOpen={terminalSidebarExpanded}
                 setSidebarOpen={setTerminalSidebarExpanded}

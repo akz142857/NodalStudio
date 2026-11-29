@@ -31,6 +31,7 @@ export interface SshHostSessionCount {
 
 export interface OpsSidebarRegionProps {
   api: OpsPlatform;
+  sandboxed?: boolean;
   sidebarId: string;
   sidebarOpen: boolean;
   setSidebarOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
@@ -53,6 +54,7 @@ function makeUuid(): string {
 
 export function OpsSidebarRegion({
   api,
+  sandboxed = false,
   sidebarId,
   sidebarOpen,
   setSidebarOpen,
@@ -358,7 +360,7 @@ export function OpsSidebarRegion({
         onDuplicateHost={(host) => void handleDuplicateHost(host)}
         onTogglePinHost={(host) => void handleTogglePinHost(host)}
         onDeleteHost={(host) => void handleDeleteHost(host)}
-        onImportSshConfig={() => setImportOpen(true)}
+        onImportSshConfig={sandboxed ? undefined : () => setImportOpen(true)}
         onCreateTag={() => setTagModal({})}
         onEditTag={(tag) => setTagModal({ tag })}
         onDisconnectAll={() => {
@@ -415,6 +417,7 @@ export function OpsSidebarRegion({
       {hostModal && (
         <OpsHostEditorModal
           initialHost={hostModal.host}
+          sandboxed={sandboxed}
           initialTab={hostModal.initialTab}
           defaultTagId={filter.kind === "tag" ? filter.tagId : undefined}
           tags={tags}
@@ -446,7 +449,7 @@ export function OpsSidebarRegion({
         />
       )}
 
-      {importOpen && (
+      {!sandboxed && importOpen && (
         <OpsSshImportModal
           existingHosts={hosts}
           onScan={() => api.scanSshConfig()}

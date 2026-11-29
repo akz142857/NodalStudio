@@ -112,6 +112,8 @@ pub(crate) struct SshHostProfile {
     pub auth: OpsSshAuth,
     #[serde(default)]
     pub private_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_hosts_path: Option<String>,
     #[serde(default)]
     pub proxy_jump_host_id: Option<Uuid>,
     #[serde(default)]
@@ -367,6 +369,7 @@ impl OpsCatalog {
         Ok(profile)
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
     pub(crate) fn upsert_synced_host(
         &mut self,
         mut profile: SshHostProfile,

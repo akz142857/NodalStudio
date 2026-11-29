@@ -21,6 +21,137 @@ use super::catalog::{
 };
 use super::credentials;
 
+pub(crate) struct PreparedSshHost {
+    pub(crate) profile: SshHostProfile,
+    #[cfg(feature = "sandboxed-ops-ssh")]
+    _files: tempfile::TempDir,
+}
+
+impl PreparedSshHost {
+    #[cfg_attr(not(feature = "sandboxed-ops-ssh"), allow(clippy::unnecessary_wraps))]
+    pub(crate) fn new(host: &SshHostProfile) -> Result<Self, String> {
+        #[cfg(feature = "sandboxed-ops-ssh")]
+        {
+            validate_sandbox_host(host)?;
+            let files = tempfile::Builder::new()
+                .prefix("ns")
+                .tempdir()
+                .map_err(|e| format!("Could not create the private SSH directory: {e}"))?;
+            let mut profile = host.clone();
+            profile.known_hosts_path = copy_authorized_file(
+                host.known_hosts_path.as_deref(),
+                &files.path().join("known_hosts"),
+            )?;
+            if host.auth == OpsSshAuth::PrivateKey {
+                profile.private_key_path = copy_authorized_file(
+                    host.private_key_path.as_deref(),
+                    &files.path().join("identity"),
+                )?;
+            }
+            Ok(Self {
+                profile,
+                _files: files,
+            })
+        }
+        #[cfg(not(feature = "sandboxed-ops-ssh"))]
+        Ok(Self {
+            profile: host.clone(),
+        })
+    }
+}
+
+pub(crate) async fn prepare_ssh_host(host: &SshHostProfile) -> Result<PreparedSshHost, String> {
+    let host = host.clone();
+    tauri::async_runtime::spawn_blocking(move || PreparedSshHost::new(&host))
+        .await
+        .map_err(|error| format!("Could not prepare SSH authentication: {error}"))?
+}
+
+#[cfg(feature = "sandboxed-ops-ssh")]
+pub(crate) fn validate_sandbox_host(host: &SshHostProfile) -> Result<(), String> {
+    use std::path::Path;
+
+    if host.auth == OpsSshAuth::Agent {
+        return Err("Select an SSH private key or password in the App Store edition.".to_owned());
+    }
+    if host.proxy_jump_host_id.is_some()
+        || host
+            .proxy_jump_raw
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err("ProxyJump is unavailable in the App Store edition.".to_owned());
+    }
+    let absolute_file = |path: Option<&str>| path.is_some_and(|path| Path::new(path).is_absolute());
+    if !absolute_file(host.known_hosts_path.as_deref()) {
+        return Err(crate::connection_security::MAS_KNOWN_HOSTS_REQUIRED.to_owned());
+    }
+    if host.auth == OpsSshAuth::PrivateKey && !absolute_file(host.private_key_path.as_deref()) {
+        return Err("Choose and authorize an SSH private key file.".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sandboxed-ops-ssh")]
+fn copy_authorized_file(
+    source: Option<&str>,
+    destination: &std::path::Path,
+) -> Result<Option<String>, String> {
+    use std::{
+        fs::{File, OpenOptions},
+        io,
+        os::unix::fs::OpenOptionsExt,
+        path::Path,
+    };
+
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let source = Path::new(source);
+    let _access = crate::file_access::access(source)?;
+    if !source.is_file() {
+        return Err("Choose a readable SSH file in the system picker.".to_owned());
+    }
+    let mut original =
+        File::open(source).map_err(|e| format!("Could not open the selected SSH file: {e}"))?;
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|e| format!("Could not prepare the selected SSH file: {e}"))?;
+    io::copy(&mut original, &mut copy)
+        .map_err(|e| format!("Could not prepare the selected SSH file: {e}"))?;
+    Ok(Some(destination.to_string_lossy().into_owned()))
+}
+
+#[cfg(feature = "sandboxed-ops-ssh")]
+fn sandbox_ssh_options(host: &SshHostProfile) -> Vec<String> {
+    let known_hosts = host.known_hosts_path.as_deref().unwrap_or("/dev/null");
+    let quoted = known_hosts
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    vec![
+        "-F".to_owned(),
+        "/dev/null".to_owned(),
+        "-o".to_owned(),
+        "IdentityAgent=none".to_owned(),
+        "-o".to_owned(),
+        "ForwardAgent=no".to_owned(),
+        "-o".to_owned(),
+        "KbdInteractiveAuthentication=no".to_owned(),
+        "-o".to_owned(),
+        "GlobalKnownHostsFile=none".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=yes".to_owned(),
+        "-o".to_owned(),
+        format!("UserKnownHostsFile=\"{quoted}\""),
+        "-o".to_owned(),
+        "NumberOfPasswordPrompts=1".to_owned(),
+    ]
+}
+
 pub(crate) const TUNNEL_STATUS_EVENT: &str = "nodalstudio-ops-tunnel-status";
 const MAX_LOG_LINES: usize = 120;
 const MAX_LOG_LINE_CHARS: usize = 1024;
@@ -129,9 +260,14 @@ pub(crate) fn build_ssh_base_args(
         "ServerAliveCountMax=3".to_owned(),
         "-o".to_owned(),
         "ConnectTimeout=15".to_owned(),
+    ];
+    #[cfg(feature = "sandboxed-ops-ssh")]
+    args.extend(sandbox_ssh_options(host));
+    #[cfg(not(feature = "sandboxed-ops-ssh"))]
+    args.extend([
         "-o".to_owned(),
         "StrictHostKeyChecking=accept-new".to_owned(),
-    ];
+    ]);
 
     if non_interactive {
         args.push("-N".to_owned());
@@ -139,7 +275,14 @@ pub(crate) fn build_ssh_base_args(
         args.push("-o".to_owned());
         args.push("ExitOnForwardFailure=yes".to_owned());
     } else {
-        args.push("-t".to_owned());
+        args.push(
+            if cfg!(feature = "sandboxed-ops-ssh") {
+                "-tt"
+            } else {
+                "-t"
+            }
+            .to_owned(),
+        );
     }
 
     match host.auth {
@@ -234,6 +377,12 @@ pub(crate) fn build_copyable_ssh_command(
     include_tunnels: bool,
 ) -> String {
     let mut parts = vec!["ssh".to_owned()];
+    #[cfg(feature = "sandboxed-ops-ssh")]
+    parts.extend(
+        sandbox_ssh_options(host)
+            .iter()
+            .map(|value| shell_quote(value)),
+    );
     if host.port != 22 {
         parts.push("-p".to_owned());
         parts.push(host.port.to_string());
@@ -397,7 +546,8 @@ impl OpsTunnelManager {
         host: &SshHostProfile,
         all_hosts: &[SshHostProfile],
     ) -> Result<HostTunnelRuntime, String> {
-        let (args, active_rule_ids) = build_tunnel_args(host, all_hosts)?;
+        let prepared = prepare_ssh_host(host).await?;
+        let (args, active_rule_ids) = build_tunnel_args(&prepared.profile, all_hosts)?;
         let host_id = host.id;
         let auth = host.auth;
         let secret = match auth {
@@ -462,6 +612,8 @@ impl OpsTunnelManager {
         let rules_for_preflight = host.tunnels.clone();
 
         tauri::async_runtime::spawn(async move {
+            #[cfg(feature = "sandboxed-ops-ssh")]
+            let _prepared = prepared;
             let mut attempt: usize = 0;
             let mut logs: VecDeque<String> = VecDeque::with_capacity(MAX_LOG_LINES);
 
@@ -548,6 +700,10 @@ impl OpsTunnelManager {
                 };
 
                 let mut cmd = Command::new(ssh_binary());
+                #[cfg(feature = "sandboxed-ops-ssh")]
+                if askpass.is_none() {
+                    cmd.args(["-o", "BatchMode=yes"]);
+                }
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -781,9 +937,14 @@ pub(crate) fn build_test_args(
         "ConnectionAttempts=1".to_owned(),
         "-o".to_owned(),
         "NumberOfPasswordPrompts=1".to_owned(),
+    ];
+    #[cfg(feature = "sandboxed-ops-ssh")]
+    args.extend(sandbox_ssh_options(host));
+    #[cfg(not(feature = "sandboxed-ops-ssh"))]
+    args.extend([
         "-o".to_owned(),
         "StrictHostKeyChecking=accept-new".to_owned(),
-    ];
+    ]);
 
     if !has_secret {
         args.push("-o".to_owned());
@@ -875,6 +1036,18 @@ pub(crate) async fn test_ssh_connection(
     let started = Instant::now();
     let elapsed_ms = |start: Instant| u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
 
+    let prepared = match prepare_ssh_host(host).await {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            return SshTestResult {
+                ok: false,
+                latency_ms: 0,
+                message,
+                remote_info: None,
+            };
+        }
+    };
+    let host = &prepared.profile;
     if let Some(message) = validate_test_input(host, secret.as_deref()) {
         return SshTestResult {
             ok: false,

@@ -27,6 +27,7 @@ import type {
 export interface TerminalWorkspaceProps {
   api: TerminalPlatform;
   opsApi?: OpsPlatform;
+  opsMode?: "full" | "sandboxed";
   sidebarId?: string;
   sidebarOpen?: boolean;
   setSidebarOpen?: (open: boolean | ((prev: boolean) => boolean)) => void;
@@ -42,6 +43,7 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = defaultAppSettings().termina
 export function TerminalWorkspace({
   api,
   opsApi,
+  opsMode,
   sidebarId = "terminal-ops-sidebar",
   sidebarOpen = true,
   setSidebarOpen,
@@ -410,6 +412,7 @@ export function TerminalWorkspace({
       {opsApi && (
         <OpsSidebarRegion
           api={opsApi}
+          sandboxed={opsMode === "sandboxed"}
           sidebarId={sidebarId}
           sidebarOpen={resolvedSidebarOpen}
           setSidebarOpen={resolvedSetSidebarOpen}

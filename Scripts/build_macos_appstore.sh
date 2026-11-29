@@ -329,6 +329,7 @@ validate_project_configuration() {
     const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     const mac = config.bundle?.macOS;
     if (config.bundle?.category !== "DeveloperTool" ||
+        !config.build?.features?.includes("mac-app-store") ||
         mac?.entitlements !== "./Entitlements.appstore.plist" ||
         mac?.infoPlist !== "./Info.appstore.plist" ||
         mac?.files?.["embedded.provisionprofile"] !== "./.appstore/embedded.provisionprofile") {
@@ -338,7 +339,7 @@ validate_project_configuration() {
     fail "App Store Tauri config is invalid"
   plutil -lint "$ENTITLEMENTS_FILE" "$INFO_PLIST_FILE" >/dev/null
 
-  local configured_bundle configured_team configured_app_id sandbox network files
+  local configured_bundle configured_team configured_app_id sandbox network network_server files
   configured_bundle="$(node -p "({...require('$TAURI_CONFIG'), ...require('$TAURI_DIRECTORY/tauri.appstore.conf.json')}).identifier")"
   configured_team="$(/usr/libexec/PlistBuddy -c \
     'Print :com.apple.developer.team-identifier' "$ENTITLEMENTS_FILE")"
@@ -348,6 +349,8 @@ validate_project_configuration() {
     'Print :com.apple.security.app-sandbox' "$ENTITLEMENTS_FILE")"
   network="$(/usr/libexec/PlistBuddy -c \
     'Print :com.apple.security.network.client' "$ENTITLEMENTS_FILE")"
+  network_server="$(/usr/libexec/PlistBuddy -c \
+    'Print :com.apple.security.network.server' "$ENTITLEMENTS_FILE")"
   files="$(/usr/libexec/PlistBuddy -c \
     'Print :com.apple.security.files.user-selected.read-write' "$ENTITLEMENTS_FILE")"
 
@@ -357,8 +360,8 @@ validate_project_configuration() {
     fail "Entitlements Team ID is $configured_team; expected $APPLE_TEAM_ID"
   [[ "$configured_app_id" == "$APPLE_TEAM_ID.$APP_BUNDLE_ID" ]] ||
     fail "Entitlements application identifier is $configured_app_id"
-  [[ "$sandbox" == "true" && "$network" == "true" && "$files" == "true" ]] ||
-    fail "App Store sandbox, network client, and user-selected read/write entitlements must be enabled"
+  [[ "$sandbox" == "true" && "$network" == "true" && "$network_server" == "true" && "$files" == "true" ]] ||
+    fail "App Store sandbox, inbound and outbound networking, and user-selected read/write entitlements must be enabled"
   python3 "$SCRIPT_DIR/check_mas_compliance.py"
   info "Export classification is pending: complete the App Store Connect encryption questionnaire before distribution."
   validate_icns_has_1024 "$SOURCE_ICNS_FILE" "Source"
@@ -525,14 +528,22 @@ python3 "$SCRIPT_DIR/check_mas_compliance.py" --app "$APP_PATH" --expected-build
   fail "Provisioning profile was not embedded in the app"
 
 info "Verifying app signature, identifier, Sandbox, build number, and payload permissions"
-codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+codesign --verify --deep --strict --all-architectures --verbose=2 "$APP_PATH"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Contents/Info.plist")" == \
       "$APP_BUNDLE_ID" ]] || fail "Built app has the wrong bundle identifier"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Contents/Info.plist")" == \
       "$APP_BUILD_NUMBER" ]] || fail "Built app has the wrong CFBundleVersion"
-codesign -d --entitlements - "$APP_PATH" 2>&1 |
-  grep -F 'com.apple.security.app-sandbox' >/dev/null ||
-  fail "Built app signature does not contain the App Sandbox entitlement"
+APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Contents/Info.plist")"
+for architecture in $(lipo -archs "$APP_PATH/Contents/MacOS/$APP_EXECUTABLE"); do
+  codesign -d --arch "$architecture" --entitlements - --xml "$APP_PATH" |
+    python3 -c '
+import plistlib
+import sys
+entitlements = plistlib.loads(sys.stdin.buffer.read())
+required = ("app-sandbox", "network.client", "network.server")
+sys.exit(any(entitlements.get(f"com.apple.security.{key}") is not True for key in required))
+' || fail "The signed $architecture executable is missing App Sandbox or SSH networking entitlements"
+done
 
 UNREADABLE_FILE="$(find "$APP_PATH" -type f ! -perm -004 -print -quit)"
 [[ -z "$UNREADABLE_FILE" ]] ||

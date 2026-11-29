@@ -7,14 +7,20 @@ import type { CaptureSnapshotResult } from "./platform";
 import type { ConnectionFolderStatus, RuntimeInfo } from "./platform/types";
 import { reportSnapshot } from "./test/schema-report-fixture";
 import type { SchemaCanvasProps } from "./components/SchemaCanvas";
+import type { TerminalWorkspaceProps } from "./components/terminal/TerminalWorkspace";
 vi.mock("./components/ConnectionPanel", () => ({ ConnectionPanel: ({ onSnapshot }: { onSnapshot: (result: CaptureSnapshotResult) => void }) => <>
   <button type="button" onClick={() => onSnapshot({ snapshot: reportSnapshot, stored: true, changeSet: null })}>Load PostgreSQL fixture</button>
   <button type="button" onClick={() => onSnapshot({ snapshot: { ...reportSnapshot, id: "mysql", sourceId: "mysql", database: { ...reportSnapshot.database, databaseType: "mySql", version: "8.4" } }, stored: true, changeSet: null })}>Load MySQL fixture</button>
 </> }));
 vi.mock("./components/SchemaCanvas", () => ({ SchemaCanvas: ({ snapshot, onOpenQuery }: SchemaCanvasProps) => <button type="button" disabled={!onOpenQuery} onClick={() => onOpenQuery?.(snapshot.schemas[0].tables[0])}>Canvas query shortcut</button> }));
-async function mount(kind: "desktop" | "web", distribution?: RuntimeInfo["distribution"]) {
+vi.mock("./components/terminal/TerminalWorkspace", () => ({
+  TerminalWorkspace: ({ opsApi, opsMode }: TerminalWorkspaceProps) => (
+    <output aria-label="Terminal capability">{opsApi ? opsMode : "local shell"}</output>
+  ),
+}));
+async function mount(kind: "desktop" | "web", distribution?: RuntimeInfo["distribution"], capabilities?: Partial<RuntimeInfo>) {
   const platform = getPlatform();
-  vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind, distribution, label: `${kind} capability test`, version: "test" });
+  vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind, distribution, label: `${kind} capability test`, version: "test", ...capabilities });
   vi.spyOn(platform, "loadSharedBundle").mockResolvedValue(null);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
@@ -35,6 +41,23 @@ describe("App capability integration", () => {
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
     expect(navigation.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(navigation.queryByRole("button", { name: "Changes" })).not.toBeInTheDocument();
+  });
+  it.each([
+    { distribution: "macAppStore", mode: "sandboxed" },
+    { distribution: "community", mode: "full" },
+  ] as const)("opens the SSH sidebar from the terminal on $distribution", async ({ distribution, mode }) => {
+    const platform = getPlatform();
+    Object.defineProperty(platform, "terminal", { configurable: true, value: {} });
+    Object.defineProperty(platform, "ops", { configurable: true, value: {} });
+    try {
+      await mount("desktop", distribution, { terminalAvailable: true, opsSsh: mode });
+      fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+      expect(await screen.findByLabelText("Terminal capability")).toHaveTextContent(mode);
+      expect(screen.getByRole("button", { name: "Hide Ops SSH sidebar" })).toBeVisible();
+    } finally {
+      Reflect.deleteProperty(platform, "terminal");
+      Reflect.deleteProperty(platform, "ops");
+    }
   });
   it("opens Code from the desktop navigation without a database and selects a project", async () => {
     const platform = getPlatform();

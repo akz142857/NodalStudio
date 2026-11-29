@@ -114,8 +114,7 @@ pub(crate) struct PtySession {
     flow: Arc<FlowControl>,
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
-    #[cfg(not(feature = "mac-app-store"))]
-    _askpass: Option<crate::connection_security::OpsAskpass>,
+    _ssh_resources: Option<super::SshTerminalResources>,
 }
 
 pub(crate) struct SpawnOutcome {
@@ -145,16 +144,7 @@ impl PtySession {
         let (program, args, shell_name) = resolve_shell(requested_shell)?;
         let command = build_command(&program, &args, &cwd, app_version, extra_env, None);
         Self::spawn_command(
-            session_id,
-            cwd,
-            shell_name,
-            command,
-            cols,
-            rows,
-            #[cfg(not(feature = "mac-app-store"))]
-            None,
-            emit,
-            on_finish,
+            session_id, cwd, shell_name, command, cols, rows, None, emit, on_finish,
         )
     }
 
@@ -166,9 +156,7 @@ impl PtySession {
         command: portable_pty::CommandBuilder,
         cols: u16,
         rows: u16,
-        #[cfg(not(feature = "mac-app-store"))] askpass: Option<
-            crate::connection_security::OpsAskpass,
-        >,
+        ssh_resources: Option<super::SshTerminalResources>,
         emit: F,
         on_finish: C,
     ) -> Result<SpawnOutcome, String>
@@ -223,8 +211,7 @@ impl PtySession {
             flow,
             closed: AtomicBool::new(false),
             reaped,
-            #[cfg(not(feature = "mac-app-store"))]
-            _askpass: askpass,
+            _ssh_resources: ssh_resources,
         });
 
         #[cfg(windows)]

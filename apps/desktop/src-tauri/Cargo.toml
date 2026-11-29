@@ -72,7 +72,8 @@ zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2
 workspace = true
 
 [features]
-mac-app-store = ["dep:storekit-bridge", "code-syntax-only"]
+mac-app-store = ["dep:storekit-bridge", "code-syntax-only", "sandboxed-ops-ssh"]
+sandboxed-ops-ssh = []
 code-syntax-only = []
 code-extensions = ["zip/deflate-flate2"]
 code-extensions-preview = ["code-extensions"]

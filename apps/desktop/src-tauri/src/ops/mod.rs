@@ -1,6 +1,7 @@
-//! Ops SSH host & multi-tunnel management module (non-MAS desktop builds).
+//! Ops SSH host and tunnel management.
 pub(crate) mod catalog;
 pub(crate) mod credentials;
+#[cfg(any(test, not(feature = "sandboxed-ops-ssh")))]
 pub(crate) mod ssh_config;
 pub(crate) mod tunnel;
 
@@ -9,10 +10,12 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 use catalog::{OpsCatalog, OpsTag, SshHostProfile};
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 use ssh_config::{SshConfigCandidate, scan_default_ssh_config};
 use tunnel::{
     HostTunnelRuntime, OpsTunnelManager, SshTestResult, build_copyable_ssh_command,
@@ -20,6 +23,20 @@ use tunnel::{
 };
 
 const CATALOG_FILE_NAME: &str = "ops-ssh-catalog.json";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SshMode {
+    #[cfg(not(feature = "sandboxed-ops-ssh"))]
+    Full,
+    #[cfg(feature = "sandboxed-ops-ssh")]
+    Sandboxed,
+}
+
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
+pub(crate) const SSH_MODE: SshMode = SshMode::Full;
+#[cfg(feature = "sandboxed-ops-ssh")]
+pub(crate) const SSH_MODE: SshMode = SshMode::Sandboxed;
 
 #[derive(Default)]
 pub(crate) struct OpsState {
@@ -43,6 +60,7 @@ fn load_catalog_hydrated(app: &AppHandle) -> Result<OpsCatalog, String> {
     Ok(catalog)
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn load_catalog_for_sync(app: &AppHandle) -> Result<OpsCatalog, String> {
     if let Some(state) = app.try_state::<OpsState>() {
         let _guard = state
@@ -56,6 +74,7 @@ pub(crate) fn load_catalog_for_sync(app: &AppHandle) -> Result<OpsCatalog, Strin
     OpsCatalog::load(&path)
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn merge_synced_catalog(
     app: &AppHandle,
     tags: &[OpsTag],
@@ -190,6 +209,8 @@ pub(crate) async fn ops_save_host(
         let path = catalog_path(&app_clone)?;
         let mut catalog = OpsCatalog::load(&path)?;
         let mut profile = input.profile;
+        #[cfg(feature = "sandboxed-ops-ssh")]
+        tunnel::validate_sandbox_host(&profile)?;
 
         if input.clear_secret {
             credentials::delete_secret(profile.id);
@@ -333,6 +354,7 @@ pub(crate) async fn ops_delete_tag(
     .map_err(|error| format!("Could not delete tag: {error}"))?
 }
 
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
 #[tauri::command]
 pub(crate) async fn ops_scan_ssh_config() -> Result<Vec<SshConfigCandidate>, String> {
     tauri::async_runtime::spawn_blocking(scan_default_ssh_config)
@@ -342,7 +364,15 @@ pub(crate) async fn ops_scan_ssh_config() -> Result<Vec<SshConfigCandidate>, Str
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) async fn ops_pick_private_key(app: AppHandle) -> Option<String> {
+pub(crate) async fn ops_pick_private_key(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(feature = "sandboxed-ops-ssh")]
+    return crate::connection_security::pick_connection_file(app).await;
+    #[cfg(not(feature = "sandboxed-ops-ssh"))]
+    pick_private_key(app).await
+}
+
+#[cfg(not(feature = "sandboxed-ops-ssh"))]
+async fn pick_private_key(app: AppHandle) -> Result<Option<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let dialog = app.dialog().file().set_title("Choose SSH Private Key");
     #[cfg(unix)]
@@ -359,7 +389,7 @@ pub(crate) async fn ops_pick_private_key(app: AppHandle) -> Option<String> {
             .map(|p| p.to_string_lossy().into_owned());
         let _ = tx.send(path);
     });
-    rx.await.ok().flatten()
+    Ok(rx.await.ok().flatten())
 }
 
 #[tauri::command]
@@ -459,6 +489,7 @@ mod tests {
             username: "root".to_owned(),
             auth: OpsSshAuth::Agent,
             private_key_path: None,
+            known_hosts_path: None,
             proxy_jump_host_id: None,
             proxy_jump_raw: None,
             tag_ids: Vec::new(),
@@ -570,9 +601,18 @@ Host prod-api
         assert!(args.contains(&"127.0.0.1:1080".to_owned()));
 
         let cmd = build_copyable_ssh_command(&host, std::slice::from_ref(&host), true);
-        assert!(cmd.contains(
-            "ssh -N -L 127.0.0.1:6002:127.0.0.1:6002 -D 127.0.0.1:1080 root@64.23.157.26"
-        ));
+        assert!(cmd.starts_with("ssh "));
+        assert!(
+            cmd.ends_with(
+                "-N -L 127.0.0.1:6002:127.0.0.1:6002 -D 127.0.0.1:1080 root@64.23.157.26"
+            )
+        );
+        #[cfg(feature = "sandboxed-ops-ssh")]
+        {
+            assert!(cmd.contains("-F /dev/null"));
+            assert!(cmd.contains("StrictHostKeyChecking=yes"));
+            assert!(cmd.contains("IdentityAgent=none"));
+        }
     }
 
     #[test]

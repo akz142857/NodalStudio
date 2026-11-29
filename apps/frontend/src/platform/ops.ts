@@ -44,6 +44,7 @@ export interface SshHostProfile {
   username: string;
   auth: OpsSshAuth;
   privateKeyPath?: string | null;
+  knownHostsPath?: string | null;
   proxyJumpHostId?: string | null;
   proxyJumpRaw?: string | null;
   tagIds: string[];

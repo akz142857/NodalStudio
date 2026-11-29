@@ -22,6 +22,8 @@ export interface RuntimeInfo {
   codeFinderActions?: boolean;
   codeFinderReveal?: boolean;
   terminalAvailable?: boolean;
+  terminalProjectCwd?: boolean;
+  opsSsh?: "full" | "sandboxed";
   distribution?: "community" | "macAppStore";
   kind: "desktop" | "web";
   label: string;
