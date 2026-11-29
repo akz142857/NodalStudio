@@ -459,6 +459,26 @@ mod tests {
 
     #[test]
     fn pty_session_spawns_echoes_resizes_and_exits() {
+        let (progress, phases) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            check_native_shell_pty(|phase| {
+                let _ = progress.send(phase);
+            });
+        });
+        let mut phase = "starting the test";
+        loop {
+            match phases.recv_timeout(Duration::from_secs(15)) {
+                Ok(next) => phase = next,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("Native PTY test timed out while {phase}");
+                }
+            }
+        }
+        worker.join().expect("native PTY smoke test");
+    }
+
+    fn check_native_shell_pty(report: impl Fn(&'static str)) {
         #[cfg(windows)]
         let (shell, commands): (&str, &[u8]) = ("cmd", b"echo NODAL_PTY_^OK\rexit\r");
         #[cfg(unix)]
@@ -469,6 +489,7 @@ mod tests {
         let output_sink = Arc::clone(&output);
         let exited_sink = Arc::clone(&exited);
 
+        report("spawning the shell");
         let outcome = PtySession::spawn(
             Uuid::new_v4(),
             temp.path().to_path_buf(),
@@ -497,9 +518,46 @@ mod tests {
         )
         .expect("spawn native shell PTY");
 
+        #[cfg(windows)]
+        {
+            // ConPTY can query the terminal's cursor before processing a resize.
+            // The WebView terminal normally replies. Emulate that exchange here.
+            report("handling the ConPTY cursor query");
+            let cursor_query = b"\x1b[6n";
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let (requested, prompt_ready) = {
+                    let output = output.lock().expect("output lock");
+                    (
+                        output
+                            .windows(cursor_query.len())
+                            .any(|bytes| bytes == cursor_query),
+                        output.contains(&b'>'),
+                    )
+                };
+                if requested {
+                    outcome
+                        .session
+                        .write(b"\x1b[1;1R")
+                        .expect("reply to ConPTY cursor query");
+                    break;
+                }
+                if prompt_ready {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "ConPTY did not request a cursor position or show a prompt"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        report("resizing the PTY");
         outcome.session.resize(100, 30).expect("resize PTY");
+        report("writing to the shell");
         outcome.session.write(commands).expect("write to PTY");
 
+        report("waiting for shell output and exit");
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let done = exited.lock().is_ok_and(|g| *g);
@@ -515,6 +573,7 @@ mod tests {
             "expected echoed token in PTY output, got: {captured:?}"
         );
         assert!(outcome.session.is_reaped());
+        report("releasing the PTY");
         outcome.session.kill();
     }
 }
