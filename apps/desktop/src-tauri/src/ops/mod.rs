@@ -344,14 +344,15 @@ pub(crate) async fn ops_scan_ssh_config() -> Result<Vec<SshConfigCandidate>, Str
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn ops_pick_private_key(app: AppHandle) -> Option<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file().set_title("Choose SSH Private Key");
+    let dialog = app.dialog().file().set_title("Choose SSH Private Key");
     #[cfg(unix)]
-    if let Some(home) = std::env::var_os("HOME") {
-        let ssh_dir = PathBuf::from(home).join(".ssh");
-        if ssh_dir.is_dir() {
-            dialog = dialog.set_directory(ssh_dir);
-        }
-    }
+    let dialog = match std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".ssh"))
+        .filter(|path| path.is_dir())
+    {
+        Some(ssh_dir) => dialog.set_directory(ssh_dir),
+        None => dialog,
+    };
     dialog.pick_file(move |picked| {
         let path = picked
             .and_then(|file| file.into_path().ok())

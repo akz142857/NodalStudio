@@ -4,6 +4,7 @@ import { useStoreApi, type NodeProps } from "@xyflow/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { TableNode } from "../graph/schema-graph";
 import { defaultAppSettings } from "../platform";
+import { animationFrames, diagramExportFrameBudget } from "../test/animation-frames";
 import { reportSnapshot } from "../test/schema-report-fixture";
 import { diagramColumn, diagramTable } from "../test/diagram-comparison-fixture";
 import { SchemaCanvas } from "./SchemaCanvas";
@@ -29,6 +30,7 @@ vi.mock("../graph/elk-layout", async (load) => ({ ...await load<typeof import(".
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); probe.store = undefined; probe.renders.clear(); probe.panels = 0; });
 
 it("keeps 1,000 tables in the model while culling offscreen DOM, avoiding unrelated renders, and restoring all tables for export", async () => {
+  const frames = animationFrames(16);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal("DOMMatrixReadOnly", class { m22 = 1; });
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
@@ -37,7 +39,8 @@ it("keeps 1,000 tables in the model while culling offscreen DOM, avoiding unrela
   const saveDiagramExport = vi.fn().mockResolvedValue({ path: "/tmp/full.svg" });
   const platform = { saveDiagramExport } as unknown as import("../platform").NodalStudioPlatform;
   const { container } = render(<div style={{ width: 1200, height: 700 }}><SchemaCanvas snapshot={snapshot} query="" canvasSettings={defaultAppSettings().canvas} onSelectTable={() => {}} selectedTable={snapshot.schemas[0].tables[0]} platform={platform} runtimeKind="web" /></div>);
-  await waitFor(() => expect(screen.getByRole("button", { name: "Export SVG" })).toBeEnabled());
+  const exportButton = screen.getByRole("button", { name: "Export SVG" });
+  await frames.until(() => expect(exportButton).toBeEnabled());
   const store = probe.store!;
   act(() => {
     // JSDOM has no layout engine; supply the measurement/handle cache that
@@ -48,7 +51,7 @@ it("keeps 1,000 tables in the model while culling offscreen DOM, avoiding unrela
     }
     store.setState({ width: 1200, height: 700, transform: [0, 0, 1], nodeLookup: new Map(store.getState().nodeLookup) });
   });
-  await waitFor(() => expect(container.querySelectorAll(".table-node").length).toBeLessThan(10));
+  await frames.until(() => expect(container.querySelectorAll(".table-node").length).toBeLessThan(10));
   expect(store.getState().nodes).toHaveLength(1000);
   fireEvent.click(container.querySelector('.react-flow__node[data-id="public.table_0"]')!);
   const panels = probe.panels;
@@ -58,11 +61,11 @@ it("keeps 1,000 tables in the model while culling offscreen DOM, avoiding unrela
   expect(probe.renders.get("public.table_0")).toBe(renders);
   act(() => { store.getState().triggerNodeChanges([{ type: "position", id: "public.table_0", position: { x: 10, y: 5 }, dragging: true }]); });
   expect(probe.renders.get("public.table_0")).toBe(renders);
-  expect(screen.getByRole("button", { name: "Export SVG" })).toBeDisabled();
+  expect(exportButton).toBeDisabled();
   act(() => { store.getState().triggerNodeChanges([{ type: "position", id: "public.table_0", position: { x: 10, y: 5 }, dragging: false }]); });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Export SVG" })).toBeEnabled());
+  await frames.until(() => expect(exportButton).toBeEnabled());
   act(() => { store.setState({ transform: [-319000, 0, 1] }); });
-  await waitFor(() => expect(container.querySelector('.react-flow__node[data-id="public.table_999"]')).not.toBeNull());
+  await frames.until(() => expect(container.querySelector('.react-flow__node[data-id="public.table_999"]')).not.toBeNull());
   const captured = new Set<string>();
   const beforeExportTransform = [...store.getState().transform];
   const beforeExportNodes = store.getState().nodes.map(({ id, position, selected, hidden }) => ({ id, position, selected, hidden }));
@@ -97,12 +100,13 @@ it("keeps 1,000 tables in the model while culling offscreen DOM, avoiding unrela
     expect(container.querySelectorAll(".table-node").length).toBeLessThan(10);
     return { appendEdges: vi.fn(), appendTables: append, finish: () => { expect(captured.size).toBe(1000); return { svg: "<svg/>", width: 160000, height: 1000 }; } };
   });
-  fireEvent.click(screen.getByRole("button", { name: "Export SVG" }));
-  await waitFor(() => expect(capture).toHaveBeenCalledOnce());
-  await waitFor(() => expect(saveDiagramExport).toHaveBeenCalledOnce(), { timeout: 10000 });
+  fireEvent.click(exportButton);
+  await frames.until(() => expect(capture).toHaveBeenCalledOnce());
+  await frames.until(() => expect(saveDiagramExport).toHaveBeenCalledOnce(),
+    diagramExportFrameBudget({ edgeCount: 0, tableCount: store.getState().nodes.length }));
   // Runtime work can reduce the next batch; all objects must still be read once.
   expect(append.mock.calls.reduce((sum, [batch]) => sum + batch.length, 0)).toBe(1000);
-  await waitFor(() => expect(container.querySelectorAll(".table-node").length).toBeLessThan(10));
+  await frames.until(() => expect(container.querySelectorAll(".table-node").length).toBeLessThan(10));
   observer.disconnect();
   expect(peakExportTables).toBe(16);
   for (const [id, count] of liveRenders) expect(probe.renders.get(id)).toBe(count);
