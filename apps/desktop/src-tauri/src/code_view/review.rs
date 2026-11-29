@@ -52,6 +52,16 @@ const LANGUAGE_OFFLINE: &str = "codeReviewLanguageOffline";
 #[derive(Default)]
 pub(crate) struct ReviewState(Mutex<ReviewSession>);
 
+#[cfg(not(feature = "mac-app-store"))]
+impl ReviewState {
+    pub(crate) fn active_project_root(&self) -> Option<PathBuf> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|session| session.project.as_ref().map(|project| project.root.clone()))
+    }
+}
+
 static CATALOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn close_on_exit(app: &AppHandle) {

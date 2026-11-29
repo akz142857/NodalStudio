@@ -133,6 +133,36 @@
   --ds-relation-deleted: #ff979b;
   --ds-relation-accessible-blue: #56b4e9;
   --ds-relation-accessible-orange: #e69f00;
+  --ds-terminal-bg: #15181e;
+  --ds-terminal-fg: #e6e9ef;
+  --ds-terminal-cursor: #e6e9ef;
+  --ds-terminal-cursor-accent: #15181e;
+  --ds-terminal-selection: #334e73;
+  --ds-terminal-ansi-black: #1e222a;
+  --ds-terminal-ansi-red: #f7768e;
+  --ds-terminal-ansi-green: #73daca;
+  --ds-terminal-ansi-yellow: #e0af68;
+  --ds-terminal-ansi-blue: #7aa2f7;
+  --ds-terminal-ansi-magenta: #bb9af7;
+  --ds-terminal-ansi-cyan: #7dcfff;
+  --ds-terminal-ansi-white: #c0caf5;
+  --ds-terminal-ansi-bright-black: #565f89;
+  --ds-terminal-ansi-bright-red: #ff899d;
+  --ds-terminal-ansi-bright-green: #9ece6a;
+  --ds-terminal-ansi-bright-yellow: #f0c674;
+  --ds-terminal-ansi-bright-blue: #8db5ff;
+  --ds-terminal-ansi-bright-magenta: #d2b4ff;
+  --ds-terminal-ansi-bright-cyan: #94e2d5;
+  --ds-terminal-ansi-bright-white: #f0f1f4;
+  --ds-terminal-tab-blue: #3b82f6;
+  --ds-terminal-tab-purple: #a855f7;
+  --ds-terminal-tab-pink: #ec4899;
+  --ds-terminal-tab-red: #ef4444;
+  --ds-terminal-tab-orange: #f97316;
+  --ds-terminal-tab-yellow: #eab308;
+  --ds-terminal-tab-green: #22c55e;
+  --ds-terminal-tab-teal: #14b8a6;
+  --ds-terminal-tab-gray: #9ca3af;
 }
 :root[data-theme="light"] {
   --ds-color-scheme: light;
@@ -194,6 +224,36 @@
   --ds-project-group-orange: #b85614;
   --ds-project-group-yellow: #8f6d00;
   --ds-project-group-purple: #6e3ec4;
+  --ds-terminal-bg: #fafbfd;
+  --ds-terminal-fg: #1f232b;
+  --ds-terminal-cursor: #1f232b;
+  --ds-terminal-cursor-accent: #fafbfd;
+  --ds-terminal-selection: #c9e1ff;
+  --ds-terminal-ansi-black: #1f232b;
+  --ds-terminal-ansi-red: #c4314b;
+  --ds-terminal-ansi-green: #16794c;
+  --ds-terminal-ansi-yellow: #946200;
+  --ds-terminal-ansi-blue: #1d5fd1;
+  --ds-terminal-ansi-magenta: #7c3aed;
+  --ds-terminal-ansi-cyan: #0e7490;
+  --ds-terminal-ansi-white: #5e6673;
+  --ds-terminal-ansi-bright-black: #6e7685;
+  --ds-terminal-ansi-bright-red: #dc2626;
+  --ds-terminal-ansi-bright-green: #15803d;
+  --ds-terminal-ansi-bright-yellow: #a16207;
+  --ds-terminal-ansi-bright-blue: #2563eb;
+  --ds-terminal-ansi-bright-magenta: #9333ea;
+  --ds-terminal-ansi-bright-cyan: #0891b2;
+  --ds-terminal-ansi-bright-white: #111318;
+  --ds-terminal-tab-blue: #2563eb;
+  --ds-terminal-tab-purple: #9333ea;
+  --ds-terminal-tab-pink: #db2777;
+  --ds-terminal-tab-red: #dc2626;
+  --ds-terminal-tab-orange: #ea580c;
+  --ds-terminal-tab-yellow: #ca8a04;
+  --ds-terminal-tab-green: #16a34a;
+  --ds-terminal-tab-teal: #0d9488;
+  --ds-terminal-tab-gray: #6b7280;
 }
 @media (prefers-color-scheme: light) {
   :root[data-theme="system"], :root:not([data-theme]) {
@@ -256,6 +316,36 @@
     --ds-project-group-orange: #b85614;
     --ds-project-group-yellow: #8f6d00;
     --ds-project-group-purple: #6e3ec4;
+    --ds-terminal-bg: #fafbfd;
+    --ds-terminal-fg: #1f232b;
+    --ds-terminal-cursor: #1f232b;
+    --ds-terminal-cursor-accent: #fafbfd;
+    --ds-terminal-selection: #c9e1ff;
+    --ds-terminal-ansi-black: #1f232b;
+    --ds-terminal-ansi-red: #c4314b;
+    --ds-terminal-ansi-green: #16794c;
+    --ds-terminal-ansi-yellow: #946200;
+    --ds-terminal-ansi-blue: #1d5fd1;
+    --ds-terminal-ansi-magenta: #7c3aed;
+    --ds-terminal-ansi-cyan: #0e7490;
+    --ds-terminal-ansi-white: #5e6673;
+    --ds-terminal-ansi-bright-black: #6e7685;
+    --ds-terminal-ansi-bright-red: #dc2626;
+    --ds-terminal-ansi-bright-green: #15803d;
+    --ds-terminal-ansi-bright-yellow: #a16207;
+    --ds-terminal-ansi-bright-blue: #2563eb;
+    --ds-terminal-ansi-bright-magenta: #9333ea;
+    --ds-terminal-ansi-bright-cyan: #0891b2;
+    --ds-terminal-ansi-bright-white: #111318;
+    --ds-terminal-tab-blue: #2563eb;
+    --ds-terminal-tab-purple: #9333ea;
+    --ds-terminal-tab-pink: #db2777;
+    --ds-terminal-tab-red: #dc2626;
+    --ds-terminal-tab-orange: #ea580c;
+    --ds-terminal-tab-yellow: #ca8a04;
+    --ds-terminal-tab-green: #16a34a;
+    --ds-terminal-tab-teal: #0d9488;
+    --ds-terminal-tab-gray: #6b7280;
   }
 }
 :root[data-density="compact"] { --ds-row-height: 44px; }

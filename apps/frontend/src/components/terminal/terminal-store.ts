@@ -1,0 +1,449 @@
+import { createStore } from "zustand/vanilla";
+import { useStore } from "zustand";
+import {
+  collectPaneIds,
+  findAdjacentPane,
+  removePaneFromTree,
+  splitPaneInTree,
+  updateSplitRatioInTree,
+} from "./terminal-tree";
+import type {
+  FocusDirection,
+  SplitSide,
+  TerminalPaneModel,
+  TerminalTabColor,
+  TerminalTabModel,
+} from "./terminal-types";
+
+let idCounter = 0;
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  idCounter += 1;
+  return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}`;
+}
+
+export interface CreateTabOptions {
+  cwd?: string;
+  relativePath?: string;
+  shell?: string;
+  customTitle?: string;
+  color?: TerminalTabColor;
+}
+
+export interface TerminalWorkspaceState {
+  tabs: TerminalTabModel[];
+  activeTabId: string | undefined;
+  panes: Record<string, TerminalPaneModel>;
+  renamingTabId: string | undefined;
+  searchPaneId: string | undefined;
+  createTab: (options?: CreateTabOptions) => { tabId: string; paneId: string };
+  selectTab: (tabId: string) => void;
+  cycleTab: (delta: 1 | -1) => void;
+  splitPane: (
+    tabId: string,
+    targetPaneId: string,
+    side: SplitSide,
+    options?: { cwd?: string; shell?: string },
+  ) => string | undefined;
+  closePane: (tabId: string, paneId: string) => string[];
+  closeTab: (tabId: string, options?: { includePinned?: boolean }) => string[];
+  closeOtherTabs: (keepTabId: string) => string[];
+  togglePinTab: (tabId: string) => void;
+  setTabColor: (tabId: string, color: TerminalTabColor) => void;
+  setTabAttention: (tabId: string, attention: boolean) => void;
+  setTabCustomTitle: (tabId: string, title: string) => void;
+  reorderTab: (draggedTabId: string, targetTabId: string, position: "before" | "after") => void;
+  setActivePane: (tabId: string, paneId: string) => void;
+  focusAdjacentPane: (direction: FocusDirection) => string | undefined;
+  toggleZoomPane: (tabId: string, paneId: string) => void;
+  setSplitRatio: (tabId: string, splitId: string, ratio: number) => void;
+  updatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
+  restartPane: (paneId: string) => string | undefined;
+  setRenamingTabId: (tabId: string | undefined) => void;
+  setSearchPaneId: (paneId: string | undefined) => void;
+}
+
+function sortPinnedFirst(tabs: TerminalTabModel[]): TerminalTabModel[] {
+  const pinned = tabs.filter((tab) => tab.pinned);
+  const unpinned = tabs.filter((tab) => !tab.pinned);
+  return [...pinned, ...unpinned];
+}
+
+export function createTerminalStore() {
+  return createStore<TerminalWorkspaceState>((set, get) => ({
+    tabs: [],
+    activeTabId: undefined,
+    panes: {},
+    renamingTabId: undefined,
+    searchPaneId: undefined,
+
+    createTab(options) {
+      const tabId = makeId("term");
+      const paneId = makeId("pane");
+      const pane: TerminalPaneModel = {
+        paneId,
+        requestedCwd: options?.cwd,
+        requestedRelativePath: options?.relativePath,
+        requestedShell: options?.shell,
+        shellName: options?.shell ?? "shell",
+        status: "starting",
+        restartNonce: 0,
+      };
+      const tab: TerminalTabModel = {
+        id: tabId,
+        customTitle: options?.customTitle?.trim() || undefined,
+        pinned: false,
+        color: options?.color ?? "none",
+        root: { kind: "pane", paneId },
+        activePaneId: paneId,
+        createdAt: Date.now(),
+      };
+      set((state) => ({
+        tabs: [...state.tabs, tab],
+        activeTabId: tabId,
+        panes: { ...state.panes, [paneId]: pane },
+        renamingTabId: undefined,
+      }));
+      return { tabId, paneId };
+    },
+
+    selectTab(tabId) {
+      set((state) => {
+        if (!state.tabs.some((tab) => tab.id === tabId)) return state;
+        return {
+          tabs: state.tabs.map((tab) =>
+            tab.id === tabId && tab.attention ? { ...tab, attention: false } : tab,
+          ),
+          activeTabId: tabId,
+          searchPaneId: undefined,
+        };
+      });
+    },
+
+    cycleTab(delta) {
+      const { tabs, activeTabId } = get();
+      if (tabs.length <= 1) return;
+      const index = tabs.findIndex((tab) => tab.id === activeTabId);
+      const nextIndex = ((index < 0 ? 0 : index) + delta + tabs.length) % tabs.length;
+      const nextTabId = tabs[nextIndex]?.id;
+      set({
+        tabs: tabs.map((tab) =>
+          tab.id === nextTabId && tab.attention ? { ...tab, attention: false } : tab,
+        ),
+        activeTabId: nextTabId,
+        searchPaneId: undefined,
+      });
+    },
+
+    splitPane(tabId, targetPaneId, side, options) {
+      const state = get();
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (!tab) return undefined;
+      const sourcePane = state.panes[targetPaneId];
+      const newPaneId = makeId("pane");
+      const splitId = makeId("split");
+      const nextRoot = splitPaneInTree(tab.root, targetPaneId, newPaneId, side, splitId);
+      if (nextRoot === tab.root) return undefined;
+
+      const inheritedCwd = options?.cwd ?? sourcePane?.cwd ?? sourcePane?.requestedCwd;
+      const inheritedShell = options?.shell ?? sourcePane?.requestedShell;
+      const newPane: TerminalPaneModel = {
+        paneId: newPaneId,
+        requestedCwd: inheritedCwd,
+        requestedShell: inheritedShell,
+        shellName: inheritedShell ?? sourcePane?.shellName ?? "shell",
+        status: "starting",
+        restartNonce: 0,
+      };
+
+      set((current) => ({
+        panes: { ...current.panes, [newPaneId]: newPane },
+        tabs: current.tabs.map((item) =>
+          item.id === tabId
+            ? { ...item, root: nextRoot, activePaneId: newPaneId, zoomedPaneId: undefined }
+            : item,
+        ),
+        activeTabId: tabId,
+      }));
+      return newPaneId;
+    },
+
+    closePane(tabId, paneId) {
+      const state = get();
+      const tabIndex = state.tabs.findIndex((item) => item.id === tabId);
+      if (tabIndex < 0) return [];
+      const tab = state.tabs[tabIndex];
+      const pane = state.panes[paneId];
+      const sessionIds = pane?.sessionId ? [pane.sessionId] : [];
+      const removed = removePaneFromTree(tab.root, paneId);
+
+      if (!removed.nextRoot) {
+        // Removing the sole pane closes the tab (unless pinned? Explicit pane close closes it).
+        const nextTabs = state.tabs.filter((item) => item.id !== tabId);
+        const nextPanes = { ...state.panes };
+        delete nextPanes[paneId];
+        const nextActiveTabId =
+          state.activeTabId === tabId
+            ? nextTabs[Math.min(tabIndex, nextTabs.length - 1)]?.id
+            : state.activeTabId;
+        set({
+          tabs: nextTabs,
+          panes: nextPanes,
+          activeTabId: nextActiveTabId,
+          renamingTabId: state.renamingTabId === tabId ? undefined : state.renamingTabId,
+          searchPaneId: state.searchPaneId === paneId ? undefined : state.searchPaneId,
+        });
+        return sessionIds;
+      }
+
+      const nextPanes = { ...state.panes };
+      delete nextPanes[paneId];
+      const nextActivePaneId =
+        tab.activePaneId === paneId
+          ? (removed.fallbackPaneId ?? collectPaneIds(removed.nextRoot)[0])
+          : tab.activePaneId;
+      const nextZoomed = tab.zoomedPaneId === paneId ? undefined : tab.zoomedPaneId;
+
+      set({
+        panes: nextPanes,
+        tabs: state.tabs.map((item) =>
+          item.id === tabId
+            ? {
+                ...item,
+                root: removed.nextRoot!,
+                activePaneId: nextActivePaneId,
+                zoomedPaneId: nextZoomed,
+              }
+            : item,
+        ),
+        searchPaneId: state.searchPaneId === paneId ? undefined : state.searchPaneId,
+      });
+      return sessionIds;
+    },
+
+    closeTab(tabId, options) {
+      const state = get();
+      const tabIndex = state.tabs.findIndex((item) => item.id === tabId);
+      if (tabIndex < 0) return [];
+      const tab = state.tabs[tabIndex];
+      if (tab.pinned && !options?.includePinned) return [];
+
+      const paneIds = collectPaneIds(tab.root);
+      const sessionIds: string[] = [];
+      const nextPanes = { ...state.panes };
+      for (const paneId of paneIds) {
+        const sessionId = nextPanes[paneId]?.sessionId;
+        if (sessionId) sessionIds.push(sessionId);
+        delete nextPanes[paneId];
+      }
+
+      const nextTabs = state.tabs.filter((item) => item.id !== tabId);
+      const nextActiveTabId =
+        state.activeTabId === tabId
+          ? nextTabs[Math.min(tabIndex, nextTabs.length - 1)]?.id
+          : state.activeTabId;
+
+      set({
+        tabs: nextTabs,
+        panes: nextPanes,
+        activeTabId: nextActiveTabId,
+        renamingTabId: state.renamingTabId === tabId ? undefined : state.renamingTabId,
+        searchPaneId:
+          state.searchPaneId && paneIds.includes(state.searchPaneId)
+            ? undefined
+            : state.searchPaneId,
+      });
+      return sessionIds;
+    },
+
+    closeOtherTabs(keepTabId) {
+      const state = get();
+      const keep = state.tabs.find((item) => item.id === keepTabId);
+      if (!keep) return [];
+
+      const sessionIds: string[] = [];
+      const nextPanes = { ...state.panes };
+      const removedPaneIds = new Set<string>();
+      const nextTabs: TerminalTabModel[] = [];
+
+      for (const tab of state.tabs) {
+        if (tab.id === keepTabId || tab.pinned) {
+          nextTabs.push(tab);
+          continue;
+        }
+        for (const paneId of collectPaneIds(tab.root)) {
+          removedPaneIds.add(paneId);
+          const sessionId = nextPanes[paneId]?.sessionId;
+          if (sessionId) sessionIds.push(sessionId);
+          delete nextPanes[paneId];
+        }
+      }
+
+      set({
+        tabs: nextTabs,
+        panes: nextPanes,
+        activeTabId: keepTabId,
+        renamingTabId:
+          state.renamingTabId && nextTabs.some((t) => t.id === state.renamingTabId)
+            ? state.renamingTabId
+            : undefined,
+        searchPaneId:
+          state.searchPaneId && removedPaneIds.has(state.searchPaneId)
+            ? undefined
+            : state.searchPaneId,
+      });
+      return sessionIds;
+    },
+
+    togglePinTab(tabId) {
+      set((state) => {
+        const updated = state.tabs.map((tab) =>
+          tab.id === tabId ? { ...tab, pinned: !tab.pinned } : tab,
+        );
+        return { tabs: sortPinnedFirst(updated) };
+      });
+    },
+
+    setTabColor(tabId, color) {
+      set((state) => ({
+        tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, color } : tab)),
+      }));
+    },
+
+    setTabAttention(tabId, attention) {
+      set((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.id === tabId && Boolean(tab.attention) !== attention ? { ...tab, attention } : tab,
+        ),
+      }));
+    },
+
+    setTabCustomTitle(tabId, title) {
+      const trimmed = title.trim();
+      set((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.id === tabId ? { ...tab, customTitle: trimmed || undefined } : tab,
+        ),
+        renamingTabId: state.renamingTabId === tabId ? undefined : state.renamingTabId,
+      }));
+    },
+
+    reorderTab(draggedTabId, targetTabId, position) {
+      if (draggedTabId === targetTabId) return;
+      set((state) => {
+        const dragged = state.tabs.find((tab) => tab.id === draggedTabId);
+        const target = state.tabs.find((tab) => tab.id === targetTabId);
+        if (!dragged || !target || dragged.pinned !== target.pinned) return state;
+
+        const remaining = state.tabs.filter((tab) => tab.id !== draggedTabId);
+        const targetIndex = remaining.findIndex((tab) => tab.id === targetTabId);
+        if (targetIndex < 0) return state;
+        const insertIndex = position === "after" ? targetIndex + 1 : targetIndex;
+        remaining.splice(insertIndex, 0, dragged);
+        return { tabs: sortPinnedFirst(remaining) };
+      });
+    },
+
+    setActivePane(tabId, paneId) {
+      set((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.id === tabId && tab.activePaneId !== paneId
+            ? { ...tab, activePaneId: paneId }
+            : tab,
+        ),
+      }));
+    },
+
+    focusAdjacentPane(direction) {
+      const state = get();
+      const tab = state.tabs.find((item) => item.id === state.activeTabId);
+      if (!tab || tab.zoomedPaneId) return undefined;
+      const nextPaneId = findAdjacentPane(tab.root, tab.activePaneId, direction);
+      if (!nextPaneId) return undefined;
+      set({
+        tabs: state.tabs.map((item) =>
+          item.id === tab.id ? { ...item, activePaneId: nextPaneId } : item,
+        ),
+      });
+      return nextPaneId;
+    },
+
+    toggleZoomPane(tabId, paneId) {
+      set((state) => ({
+        tabs: state.tabs.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          if (collectPaneIds(tab.root).length <= 1) return { ...tab, zoomedPaneId: undefined };
+          return {
+            ...tab,
+            activePaneId: paneId,
+            zoomedPaneId: tab.zoomedPaneId === paneId ? undefined : paneId,
+          };
+        }),
+      }));
+    },
+
+    setSplitRatio(tabId, splitId, ratio) {
+      set((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.id === tabId
+            ? { ...tab, root: updateSplitRatioInTree(tab.root, splitId, ratio) }
+            : tab,
+        ),
+      }));
+    },
+
+    updatePane(paneId, patch) {
+      set((state) => {
+        const existing = state.panes[paneId];
+        if (!existing) return state;
+        return {
+          panes: {
+            ...state.panes,
+            [paneId]: { ...existing, ...patch },
+          },
+        };
+      });
+    },
+
+    restartPane(paneId) {
+      const existing = get().panes[paneId];
+      if (!existing) return undefined;
+      const oldSessionId = existing.sessionId;
+      set((state) => ({
+        panes: {
+          ...state.panes,
+          [paneId]: {
+            ...existing,
+            sessionId: undefined,
+            status: "starting",
+            exitCode: undefined,
+            errorMessage: undefined,
+            requestedCwd: existing.cwd ?? existing.requestedCwd,
+            restartNonce: existing.restartNonce + 1,
+          },
+        },
+      }));
+      return oldSessionId;
+    },
+
+    setRenamingTabId(tabId) {
+      set({ renamingTabId: tabId });
+    },
+
+    setSearchPaneId(paneId) {
+      set({ searchPaneId: paneId });
+    },
+  }));
+}
+
+export type TerminalStore = ReturnType<typeof createTerminalStore>;
+
+export function useTerminalStore<T>(
+  store: TerminalStore,
+  selector: (state: TerminalWorkspaceState) => T,
+): T {
+  return useStore(store, selector);
+}

@@ -1,0 +1,809 @@
+import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { Button } from "../../design-system/Button";
+import { useI18n } from "../../i18n";
+import type { TerminalSettings } from "../../platform/settings-types";
+import type { TerminalPlatform } from "../../platform/terminal";
+import { ActionIcon } from "../ActionIcon";
+import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
+import { usesAppleKeyboard } from "../command-shortcuts";
+import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
+import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
+import { parseOsc7Path } from "./terminal-tree";
+import type {
+  FocusDirection,
+  SplitSide,
+  TerminalPaneController,
+  TerminalPaneModel,
+} from "./terminal-types";
+
+export interface TerminalHostActions {
+  onNewTab: () => void;
+  onCloseActive: () => void;
+  onSplit: (paneId: string, side: SplitSide) => void;
+  onRenameActiveTab: () => void;
+  onCycleTab: (delta: 1 | -1) => void;
+  onFocusAdjacent: (direction: FocusDirection) => void;
+  onToggleZoom: (paneId: string) => void;
+}
+
+export interface TerminalPaneProps {
+  api: TerminalPlatform;
+  pane: TerminalPaneModel;
+  settings: TerminalSettings;
+  themeRevision: number;
+  visible: boolean;
+  isActive: boolean;
+  isSplit: boolean;
+  isZoomed: boolean;
+  searchOpen: boolean;
+  hostActions: TerminalHostActions;
+  registerController: (paneId: string, controller: TerminalPaneController | null) => void;
+  onFocusPane: (paneId: string) => void;
+  onUpdatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
+  onPaneAttention: (paneId: string) => void;
+  onPaneExit: (paneId: string, exitCode: number | null, livedMs: number) => void;
+  onClosePane: (paneId: string) => void;
+  onRestartPane: (paneId: string) => void;
+  onSearchOpenChange: (paneId: string, open: boolean) => void;
+}
+
+export function TerminalPane({
+  api,
+  pane,
+  settings,
+  themeRevision,
+  visible,
+  isActive,
+  isSplit,
+  isZoomed,
+  searchOpen,
+  hostActions,
+  registerController,
+  onFocusPane,
+  onUpdatePane,
+  onPaneAttention,
+  onPaneExit,
+  onClosePane,
+  onRestartPane,
+  onSearchOpenChange,
+}: TerminalPaneProps) {
+  const { t } = useI18n();
+  const hostRef = useRef<HTMLDivElement>(null);
+  const terminalRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const sessionIdRef = useRef<string | undefined>(undefined);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
+  const [matchStatus, setMatchStatus] = useState<{ index: number; count: number } | null>(null);
+  const [paneMenu, setPaneMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
+
+  const hostActionsRef = useRef(hostActions);
+  const settingsRef = useRef(settings);
+  const onUpdatePaneRef = useRef(onUpdatePane);
+  const onPaneAttentionRef = useRef(onPaneAttention);
+  const onPaneExitRef = useRef(onPaneExit);
+  const onFocusPaneRef = useRef(onFocusPane);
+  const onSearchOpenChangeRef = useRef(onSearchOpenChange);
+  const paneIdRef = useRef(pane.paneId);
+
+  useEffect(() => {
+    hostActionsRef.current = hostActions;
+    settingsRef.current = settings;
+    onUpdatePaneRef.current = onUpdatePane;
+    onPaneAttentionRef.current = onPaneAttention;
+    onPaneExitRef.current = onPaneExit;
+    onFocusPaneRef.current = onFocusPane;
+    onSearchOpenChangeRef.current = onSearchOpenChange;
+    paneIdRef.current = pane.paneId;
+  }, [hostActions, settings, onUpdatePane, onPaneAttention, onPaneExit, onFocusPane, onSearchOpenChange, pane.paneId]);
+
+  useEffect(() => {
+    const container = hostRef.current;
+    if (!container) return;
+
+    const apple = usesAppleKeyboard();
+    const initialSettings = settingsRef.current;
+    const term = new Terminal({
+      allowProposedApi: true,
+      cursorStyle: initialSettings.cursorStyle,
+      cursorBlink: initialSettings.cursorBlink,
+      fontFamily: readTerminalFontFamily(initialSettings.fontFamily),
+      fontSize: initialSettings.fontSize,
+      lineHeight: 1.25,
+      scrollback: initialSettings.scrollback,
+      macOptionIsMeta: false,
+      macOptionClickForcesSelection: true,
+      theme: readTerminalTheme(),
+    });
+
+    const fitAddon = new FitAddon();
+    const searchAddon = new SearchAddon();
+    const unicodeAddon = new Unicode11Addon();
+    const webLinksAddon = new WebLinksAddon((event, uri) => {
+      const modifierPressed = apple ? event.metaKey : event.ctrlKey;
+      if (!modifierPressed) return;
+      void api.openUrl(uri).catch(() => {});
+    });
+
+    term.loadAddon(fitAddon);
+    term.loadAddon(searchAddon);
+    term.loadAddon(unicodeAddon);
+    term.loadAddon(webLinksAddon);
+    term.unicode.activeVersion = "11";
+
+    let webglAddon: WebglAddon | undefined;
+    try {
+      term.open(container);
+      // Use WebGL when available and automatically fall back to default renderer on context loss.
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl.dispose();
+        });
+        term.loadAddon(webgl);
+        webglAddon = webgl;
+      } catch {
+        // Fallback to xterm's standard renderer (e.g. jsdom or WebGL context limit)
+      }
+      try {
+        fitAddon.fit();
+      } catch {
+        // Container may have zero size before becoming visible
+      }
+    } catch {
+      // jsdom or headless environment without full canvas APIs
+    }
+
+    terminalRef.current = term;
+    fitRef.current = fitAddon;
+    searchRef.current = searchAddon;
+
+    const disposables: { dispose: () => void }[] = [];
+
+    disposables.push(
+      term.onTitleChange((title) => {
+        onUpdatePaneRef.current(paneIdRef.current, { oscTitle: title.trim() || undefined });
+      }),
+    );
+
+    // OSC 1: iTerm2 / xterm tab icon title
+    disposables.push(
+      term.parser.registerOscHandler(1, (payload) => {
+        onUpdatePaneRef.current(paneIdRef.current, { oscTitle: payload.trim() || undefined });
+        return true;
+      }),
+    );
+
+    // OSC 6: iTerm2 dynamic tab color
+    let osc6State: Osc6RgbState = {};
+    disposables.push(
+      term.parser.registerOscHandler(6, (payload) => {
+        const result = applyOsc6(payload, osc6State);
+        if (!result) return false;
+        osc6State = result.next;
+        if (result.color !== undefined) {
+          onUpdatePaneRef.current(paneIdRef.current, {
+            oscColor: result.color ?? undefined,
+          });
+        }
+        return true;
+      }),
+    );
+
+    // OSC 7: standard working directory reporting
+    disposables.push(
+      term.parser.registerOscHandler(7, (payload) => {
+        const parsed = parseOsc7Path(payload);
+        if (parsed) {
+          onUpdatePaneRef.current(paneIdRef.current, { cwd: parsed });
+        }
+        return true;
+      }),
+    );
+
+    // OSC 9: ConEmu / Ghostty / iTerm2 / Windows Terminal progress bar (9;4) & notifications (9;msg)
+    disposables.push(
+      term.parser.registerOscHandler(9, (payload) => {
+        const action = parseOsc9(payload);
+        if (!action) return false;
+        if (action.kind === "progress") {
+          onUpdatePaneRef.current(paneIdRef.current, { progress: action.progress });
+        } else {
+          onPaneAttentionRef.current(paneIdRef.current);
+        }
+        return true;
+      }),
+    );
+
+    // OSC 777: rxvt / Ghostty / Claude Code notifications
+    disposables.push(
+      term.parser.registerOscHandler(777, (payload) => {
+        if (!parseOsc777(payload)) return false;
+        onPaneAttentionRef.current(paneIdRef.current);
+        return true;
+      }),
+    );
+
+    // BEL (\x07): mark background tab as needing attention
+    if (typeof term.onBell === "function") {
+      disposables.push(
+        term.onBell(() => {
+          onPaneAttentionRef.current(paneIdRef.current);
+        }),
+      );
+    }
+
+    disposables.push(
+      term.onData((data) => {
+        const sid = sessionIdRef.current;
+        if (!sid) return;
+        void api.write(sid, data).catch(() => {});
+      }),
+    );
+
+    disposables.push(
+      term.onBinary((data) => {
+        const sid = sessionIdRef.current;
+        if (!sid) return;
+        const bytes = new Uint8Array(data.length);
+        for (let i = 0; i < data.length; i += 1) {
+          bytes[i] = data.charCodeAt(i) & 0xff;
+        }
+        void api.write(sid, bytes).catch(() => {});
+      }),
+    );
+
+    disposables.push(
+      term.onSelectionChange(() => {
+        if (!settingsRef.current.copyOnSelect) return;
+        const selected = term.getSelection();
+        if (selected && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selected).catch(() => {});
+        }
+      }),
+    );
+
+    disposables.push(
+      searchAddon.onDidChangeResults((results) => {
+        if (!results) {
+          setMatchStatus(null);
+          return;
+        }
+        setMatchStatus({ index: results.resultIndex, count: results.resultCount });
+      }),
+    );
+
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const key = event.key.toLowerCase();
+      const actions = hostActionsRef.current;
+
+      // Cycle tabs with Ctrl+Tab / Ctrl+Shift+Tab on all platforms
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
+        event.preventDefault();
+        actions.onCycleTab(event.shiftKey ? -1 : 1);
+        return false;
+      }
+
+      if (apple) {
+        if (!event.metaKey) return true;
+        // Let Shell handle plain Ctrl sequences; handle explicit Cmd shortcuts here.
+        if (event.altKey && !event.shiftKey) {
+          if (event.key === "ArrowLeft") { event.preventDefault(); actions.onFocusAdjacent("left"); return false; }
+          if (event.key === "ArrowRight") { event.preventDefault(); actions.onFocusAdjacent("right"); return false; }
+          if (event.key === "ArrowUp") { event.preventDefault(); actions.onFocusAdjacent("up"); return false; }
+          if (event.key === "ArrowDown") { event.preventDefault(); actions.onFocusAdjacent("down"); return false; }
+        }
+        if (event.shiftKey && !event.altKey && !event.ctrlKey) {
+          if (key === "d") { event.preventDefault(); actions.onSplit(paneIdRef.current, "down"); return false; }
+          if (event.key === "[") { event.preventDefault(); actions.onCycleTab(-1); return false; }
+          if (event.key === "]") { event.preventDefault(); actions.onCycleTab(1); return false; }
+          if (event.key === "Enter") { event.preventDefault(); actions.onToggleZoom(paneIdRef.current); return false; }
+        }
+        if (!event.shiftKey && !event.altKey && !event.ctrlKey) {
+          if (key === "t") { event.preventDefault(); actions.onNewTab(); return false; }
+          if (key === "w") { event.preventDefault(); actions.onCloseActive(); return false; }
+          if (key === "d") { event.preventDefault(); actions.onSplit(paneIdRef.current, "right"); return false; }
+          if (key === "r") { event.preventDefault(); actions.onRenameActiveTab(); return false; }
+          if (key === "k") { event.preventDefault(); term.clear(); return false; }
+          if (key === "f") { event.preventDefault(); onSearchOpenChangeRef.current(paneIdRef.current, true); return false; }
+          if (key === "c" && term.hasSelection()) {
+            const selection = term.getSelection();
+            if (selection && navigator.clipboard?.writeText) {
+              event.preventDefault();
+              void navigator.clipboard.writeText(selection).catch(() => {});
+              return false;
+            }
+          }
+          if (key === "v") {
+            return true;
+          }
+          // Let workspace shortcuts Mod+1..6 and settings Mod+, bubble up to App
+          if (/^[1-6,]$/.test(key)) return false;
+        }
+        return true;
+      }
+
+      // Windows / Linux: Ctrl+Shift+* for terminal host shortcuts; plain Ctrl+* always goes to shell.
+      if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+        if (key === "t") { event.preventDefault(); actions.onNewTab(); return false; }
+        if (key === "w") { event.preventDefault(); actions.onCloseActive(); return false; }
+        if (key === "d") { event.preventDefault(); actions.onSplit(paneIdRef.current, "right"); return false; }
+        if (key === "e") { event.preventDefault(); actions.onSplit(paneIdRef.current, "down"); return false; }
+        if (key === "r") { event.preventDefault(); actions.onRenameActiveTab(); return false; }
+        if (key === "k") { event.preventDefault(); term.clear(); return false; }
+        if (key === "f") { event.preventDefault(); onSearchOpenChangeRef.current(paneIdRef.current, true); return false; }
+        if (event.key === "Enter") { event.preventDefault(); actions.onToggleZoom(paneIdRef.current); return false; }
+        if (key === "c" && term.hasSelection()) {
+          const selection = term.getSelection();
+          if (selection && navigator.clipboard?.writeText) {
+            event.preventDefault();
+            void navigator.clipboard.writeText(selection).catch(() => {});
+            return false;
+          }
+        }
+        if (key === "v") {
+          event.preventDefault();
+          if (navigator.clipboard?.readText) {
+            void navigator.clipboard.readText().then((text) => {
+              if (text) term.paste(text);
+            }).catch(() => {});
+          }
+          return false;
+        }
+      }
+      if (event.ctrlKey && event.altKey && !event.shiftKey) {
+        if (event.key === "ArrowLeft") { event.preventDefault(); actions.onFocusAdjacent("left"); return false; }
+        if (event.key === "ArrowRight") { event.preventDefault(); actions.onFocusAdjacent("right"); return false; }
+        if (event.key === "ArrowUp") { event.preventDefault(); actions.onFocusAdjacent("up"); return false; }
+        if (event.key === "ArrowDown") { event.preventDefault(); actions.onFocusAdjacent("down"); return false; }
+      }
+      return true;
+    });
+
+    const controller: TerminalPaneController = {
+      focus: () => term.focus(),
+      fit: () => {
+        try {
+          fitAddon.fit();
+          const sid = sessionIdRef.current;
+          if (sid && term.cols > 1 && term.rows > 1) {
+            void api.resize(sid, term.cols, term.rows).catch(() => {});
+          }
+        } catch {
+          // ignore fit while hidden
+        }
+      },
+      clear: () => term.clear(),
+      copySelection: () => {
+        if (!term.hasSelection()) return false;
+        const text = term.getSelection();
+        if (!text) return false;
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).catch(() => {});
+        }
+        return true;
+      },
+      pasteText: (text: string) => term.paste(text),
+      selectAll: () => term.selectAll(),
+      openSearch: () => onSearchOpenChangeRef.current(paneIdRef.current, true),
+    };
+    registerController(pane.paneId, controller);
+
+    let resizeFrame = 0;
+    const resizeObserver = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+          if (resizeFrame) cancelAnimationFrame(resizeFrame);
+          resizeFrame = requestAnimationFrame(() => {
+            resizeFrame = 0;
+            if (!container.offsetWidth || !container.offsetHeight) return;
+            try {
+              fitAddon.fit();
+              const sid = sessionIdRef.current;
+              if (sid && term.cols > 1 && term.rows > 1) {
+                void api.resize(sid, term.cols, term.rows).catch(() => {});
+              }
+            } catch {
+              // ignore transient zero-size layout frames
+            }
+          });
+        })
+      : undefined;
+    resizeObserver?.observe(container);
+
+    let cancelled = false;
+    const spawnedAt = Date.now();
+    const initialCols = Math.max(20, term.cols || 80);
+    const initialRows = Math.max(6, term.rows || 24);
+    const requestedShell = pane.requestedShell || initialSettings.defaultShell || undefined;
+
+    void api
+      .spawn(
+        {
+          cwd: pane.requestedCwd,
+          relativePath: pane.requestedRelativePath,
+          shell: requestedShell,
+          cols: initialCols,
+          rows: initialRows,
+        },
+        (event) => {
+          if (cancelled) return;
+          if (event.kind === "data") {
+            const bytes = new Uint8Array(event.bytes);
+            const sid = sessionIdRef.current;
+            term.write(bytes, () => {
+              if (sid && !cancelled) {
+                void api.ack(sid, bytes.length).catch(() => {});
+              }
+            });
+          } else if (event.kind === "exit") {
+            onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
+          } else if (event.kind === "error") {
+            onUpdatePaneRef.current(paneIdRef.current, {
+              status: "error",
+              errorMessage: event.message,
+            });
+          }
+        },
+      )
+      .then((result) => {
+        if (cancelled) {
+          void api.kill(result.sessionId).catch(() => {});
+          return;
+        }
+        sessionIdRef.current = result.sessionId;
+        onUpdatePaneRef.current(paneIdRef.current, {
+          sessionId: result.sessionId,
+          shellName: result.shellName,
+          cwd: result.initialCwd,
+          status: "running",
+          exitCode: undefined,
+          errorMessage: undefined,
+        });
+        // Sync final fitted dimensions after spawn settles
+        requestAnimationFrame(() => {
+          if (cancelled || !container.offsetWidth || !container.offsetHeight) return;
+          try {
+            fitAddon.fit();
+            if (term.cols > 1 && term.rows > 1) {
+              void api.resize(result.sessionId, term.cols, term.rows).catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        });
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        const message = error instanceof Error ? error.message : String(error);
+        onUpdatePaneRef.current(paneIdRef.current, {
+          status: "error",
+          errorMessage: message,
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
+      resizeObserver?.disconnect();
+      registerController(pane.paneId, null);
+      const sid = sessionIdRef.current;
+      sessionIdRef.current = undefined;
+      if (sid) {
+        void api.kill(sid).catch(() => {});
+      }
+      for (const disposable of disposables) {
+        disposable.dispose();
+      }
+      webglAddon?.dispose();
+      term.dispose();
+      terminalRef.current = null;
+      fitRef.current = null;
+      searchRef.current = null;
+    };
+  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, registerController]);
+
+  // Live settings & theme synchronization without restarting the PTY
+  useEffect(() => {
+    const term = terminalRef.current;
+    if (!term) return;
+    term.options.fontFamily = readTerminalFontFamily(settings.fontFamily);
+    term.options.fontSize = settings.fontSize;
+    term.options.cursorStyle = settings.cursorStyle;
+    term.options.cursorBlink = settings.cursorBlink;
+    term.options.scrollback = settings.scrollback;
+    term.options.theme = readTerminalTheme();
+    if (visible && hostRef.current?.offsetWidth) {
+      try {
+        fitRef.current?.fit();
+        const sid = sessionIdRef.current;
+        if (sid && term.cols > 1 && term.rows > 1) {
+          void api.resize(sid, term.cols, term.rows).catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [
+    api,
+    settings.fontFamily,
+    settings.fontSize,
+    settings.cursorStyle,
+    settings.cursorBlink,
+    settings.scrollback,
+    themeRevision,
+    visible,
+  ]);
+
+  // Refit and focus when returning to Terminal mode or switching tabs/panes
+  useEffect(() => {
+    if (!visible) return;
+    const frame = requestAnimationFrame(() => {
+      if (!hostRef.current?.offsetWidth) return;
+      try {
+        fitRef.current?.fit();
+        const term = terminalRef.current;
+        const sid = sessionIdRef.current;
+        if (sid && term && term.cols > 1 && term.rows > 1) {
+          void api.resize(sid, term.cols, term.rows).catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+      if (isActive && !searchOpen) {
+        terminalRef.current?.focus();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [api, visible, isActive, isZoomed, searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen) {
+      searchRef.current?.clearDecorations();
+      return;
+    }
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [searchOpen]);
+
+  function runFind(direction: "next" | "previous", query = searchQuery) {
+    const addon = searchRef.current;
+    if (!addon) return;
+    if (!query) {
+      addon.clearDecorations();
+      setMatchStatus(null);
+      return;
+    }
+    const opts = { caseSensitive, regex: useRegex, incremental: direction === "next" };
+    if (direction === "next") {
+      addon.findNext(query, opts);
+    } else {
+      addon.findPrevious(query, opts);
+    }
+  }
+
+  function handlePaneContextMenu(event: MouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    onFocusPane(pane.paneId);
+    setPaneMenu({
+      x: event.clientX,
+      y: event.clientY,
+      hasSelection: Boolean(terminalRef.current?.hasSelection()),
+    });
+  }
+
+  const paneMenuActions: SchemaObjectMenuAction[] = [
+    {
+      label: t("terminal.paneMenu.copy"),
+      disabled: !paneMenu?.hasSelection,
+      run: () => {
+        const text = terminalRef.current?.getSelection();
+        if (text && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).catch(() => {});
+        }
+      },
+    },
+    {
+      label: t("terminal.paneMenu.paste"),
+      run: () => {
+        if (navigator.clipboard?.readText) {
+          void navigator.clipboard.readText().then((text) => {
+            if (text) terminalRef.current?.paste(text);
+          }).catch(() => {});
+        }
+      },
+    },
+    {
+      label: t("terminal.paneMenu.selectAll"),
+      run: () => terminalRef.current?.selectAll(),
+    },
+    {
+      label: t("terminal.find"),
+      separatorBefore: true,
+      run: () => onSearchOpenChange(pane.paneId, true),
+    },
+    {
+      label: t("terminal.paneMenu.clear"),
+      run: () => terminalRef.current?.clear(),
+    },
+    {
+      label: t("terminal.menu.splitRight"),
+      separatorBefore: true,
+      run: () => hostActions.onSplit(pane.paneId, "right"),
+    },
+    {
+      label: t("terminal.menu.splitDown"),
+      run: () => hostActions.onSplit(pane.paneId, "down"),
+    },
+    ...(isSplit
+      ? [
+          {
+            label: t(isZoomed ? "terminal.paneMenu.restorePane" : "terminal.paneMenu.maximizePane"),
+            run: () => hostActions.onToggleZoom(pane.paneId),
+          },
+        ]
+      : []),
+    {
+      label: t("terminal.paneMenu.closePane"),
+      separatorBefore: true,
+      run: () => onClosePane(pane.paneId),
+    },
+  ];
+
+  return (
+    <div
+      className="terminal-pane"
+      data-active={isActive || undefined}
+      data-split={isSplit || undefined}
+      onMouseDown={() => onFocusPane(pane.paneId)}
+      onContextMenu={handlePaneContextMenu}
+    >
+      {searchOpen && (
+        <div
+          className="terminal-find-bar"
+          role="search"
+          aria-label={t("terminal.find")}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              onSearchOpenChange(pane.paneId, false);
+              terminalRef.current?.focus();
+            }
+          }}
+        >
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="terminal-find-input"
+            placeholder={t("terminal.findPlaceholder")}
+            value={searchQuery}
+            onChange={(event) => {
+              const next = event.target.value;
+              setSearchQuery(next);
+              runFind("next", next);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                runFind(event.shiftKey ? "previous" : "next");
+              }
+            }}
+          />
+          {matchStatus && searchQuery && (
+            <span className="terminal-find-count">
+              {matchStatus.count > 0
+                ? `${matchStatus.index + 1}/${matchStatus.count}`
+                : t("terminal.findNoMatches")}
+            </span>
+          )}
+          <button
+            type="button"
+            className="terminal-find-toggle"
+            aria-pressed={caseSensitive}
+            title={t("terminal.findCaseSensitive")}
+            onClick={() => {
+              const next = !caseSensitive;
+              setCaseSensitive(next);
+              if (searchQuery) {
+                searchRef.current?.findNext(searchQuery, { caseSensitive: next, regex: useRegex });
+              }
+            }}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            className="terminal-find-toggle"
+            aria-pressed={useRegex}
+            title={t("terminal.findRegex")}
+            onClick={() => {
+              const next = !useRegex;
+              setUseRegex(next);
+              if (searchQuery) {
+                searchRef.current?.findNext(searchQuery, { caseSensitive, regex: next });
+              }
+            }}
+          >
+            .*
+          </button>
+          <button
+            type="button"
+            className="terminal-find-btn"
+            aria-label={t("terminal.findPrevious")}
+            onClick={() => runFind("previous")}
+          >
+            <ActionIcon name="chevronUp" />
+          </button>
+          <button
+            type="button"
+            className="terminal-find-btn"
+            aria-label={t("terminal.findNext")}
+            onClick={() => runFind("next")}
+          >
+            <ActionIcon name="chevronDown" />
+          </button>
+          <button
+            type="button"
+            className="terminal-find-btn"
+            aria-label={t("terminal.findClose")}
+            onClick={() => {
+              onSearchOpenChange(pane.paneId, false);
+              terminalRef.current?.focus();
+            }}
+          >
+            <ActionIcon name="close" />
+          </button>
+        </div>
+      )}
+
+      <div ref={hostRef} className="terminal-xterm-host" />
+
+      {(pane.status === "exited" || pane.status === "error") && (
+        <div className="terminal-pane-status-banner" role="status">
+          <span>
+            {pane.status === "error"
+              ? t("terminal.errorBanner", { value0: pane.errorMessage ?? "" })
+              : pane.exitCode === null || pane.exitCode === undefined
+                ? t("terminal.exitedBanner")
+                : t("terminal.exitedWithCode", { value0: pane.exitCode })}
+          </span>
+          <div className="terminal-pane-status-actions">
+            <Button type="button" size="small" onClick={() => onRestartPane(pane.paneId)}>
+              {t("terminal.restart")}
+            </Button>
+            <Button type="button" size="small" variant="ghost" onClick={() => onClosePane(pane.paneId)}>
+              {t("terminal.menu.close")}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {paneMenu && (
+        <SchemaObjectMenu
+          x={paneMenu.x}
+          y={paneMenu.y}
+          name={t("terminal.title")}
+          showName={false}
+          actions={paneMenuActions}
+          onClose={() => {
+            setPaneMenu(null);
+            terminalRef.current?.focus();
+          }}
+        />
+      )}
+    </div>
+  );
+}

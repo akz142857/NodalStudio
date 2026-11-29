@@ -141,7 +141,7 @@ function CodeWorkspaceFrame({ layoutStore, sidebarOpen, setSidebarOpen, children
 }
 
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", onOpenInTerminal, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -149,6 +149,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   allowFinderReveal?: boolean;
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
+  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
@@ -253,15 +254,39 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
     }
   };
   const revealInFinder: RevealInFinder | undefined = finderReveal ? (target) => { void runFinder(target, "reveal"); } : undefined;
-  const hasFinderMenu = Boolean(finder || finderReveal);
-  const finderMenu: FinderMenu = (target, intoParent) => [
-    ...(finderReveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: () => void runFinder(target, "reveal") }] : []),
-    ...(finder ? [
-      { label: t("codeReview.files.copyItem"), run: () => void runFinder(target, "copy") },
-      { label: t(intoParent ? "codeReview.files.pasteIntoFolder" : "codeReview.files.pasteItem"), run: () => void runFinder(target, "paste") },
-    ] : []),
-  ];
   const catalogEntries = projects.data?.projects;
+  const canOpenTargetInTerminal = (target: CodeFinderTarget) => {
+    if (!onOpenInTerminal) return false;
+    if (target.kind === "project") return Boolean(catalogEntries?.some((entry) => entry.id === target.id));
+    return target.kind === "entry" || target.kind === "worktree";
+  };
+  const openTargetInTerminal = (target: CodeFinderTarget) => {
+    if (!onOpenInTerminal) return;
+    if (target.kind === "project") {
+      const saved = catalogEntries?.find((entry) => entry.id === target.id);
+      if (saved) onOpenInTerminal({ cwd: saved.path });
+      return;
+    }
+    if (target.kind === "entry") {
+      onOpenInTerminal({ relativePath: target.path });
+      return;
+    }
+    if (target.kind === "worktree") {
+      onOpenInTerminal({ cwd: target.path });
+    }
+  };
+  const hasFinderMenu = Boolean(finder || finderReveal || onOpenInTerminal);
+  const finderMenu: FinderMenu = (target, intoParent) => {
+    const showTerminal = canOpenTargetInTerminal(target);
+    return [
+      ...(finderReveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: () => void runFinder(target, "reveal") }] : []),
+      ...(showTerminal ? [{ label: t("codeReview.files.openInTerminal"), separatorBefore: !finderReveal, run: () => openTargetInTerminal(target) }] : []),
+      ...(finder ? [
+        { label: t("codeReview.files.copyItem"), run: () => void runFinder(target, "copy") },
+        { label: t(intoParent ? "codeReview.files.pasteIntoFolder" : "codeReview.files.pasteItem"), run: () => void runFinder(target, "paste") },
+      ] : []),
+    ];
+  };
   const savedProjects = useMemo(() => {
     if (!catalogEntries) return undefined;
     const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });

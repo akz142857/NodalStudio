@@ -75,6 +75,11 @@ const paths = {
   warning: <><path d="M10.3 4.8a2 2 0 0 1 3.4 0l7.8 13A2 2 0 0 1 19.8 21H4.2a2 2 0 0 1-1.7-3.2Z" /><path d="M12 9v4m0 4h.01" /></>,
   grid: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></>,
   sliders: <><path d="M4 6h5m6 0h5M4 12h10m6 0h0M4 18h2m6 0h8" /><circle cx="12" cy="6" r="3" /><circle cx="17" cy="12" r="3" /><circle cx="9" cy="18" r="3" /></>,
+  terminal: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" /></>,
+  pin: <path d="M15 4.5 19.5 9l-2 2-1.5-.5-3.5 3.5.5 3.5-1.5 1.5-3.25-3.25L4 20l4.25-4.25L5 12.5 6.5 11l3.5.5 3.5-3.5-.5-1.5Z" />,
+  splitRight: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" /></>,
+  splitDown: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 12h18" /></>,
+  closeOthers: <><rect x="6" y="4" width="14" height="12" rx="2" /><path d="M4 8v10a2 2 0 0 0 2 2h10M10.5 7.5l5 5m0-5-5 5" /></>,
 } satisfies Record<string, ReactNode>;
 
 export type ActionIconName = keyof typeof paths;

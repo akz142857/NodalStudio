@@ -1,4 +1,6 @@
 import { useOntologyDefinitions } from "./components/ontology/use-ontology-definitions";
+import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
+import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { capabilityMessages } from "./i18n/capabilities";
@@ -79,9 +81,10 @@ const QueryPage = lazy(() => import("./components/query/QueryPage").then((module
 const ChangeReviewWorkspace = lazy(() => import("./components/change-review/ChangeReviewWorkspace").then((module) => ({ default: module.ChangeReviewWorkspace })));
 const OntologyWorkspace = lazy(() => import("./components/ontology/OntologyWorkspace").then((module) => ({ default: module.OntologyWorkspace })));
 const CodeReviewWorkspace = lazy(() => import("./components/code-view/CodeReviewWorkspace").then((module) => ({ default: module.CodeReviewWorkspace })));
+const TerminalWorkspace = lazy(() => import("./components/terminal/TerminalWorkspace").then((module) => ({ default: module.TerminalWorkspace })));
 const DdlImportPanel = lazy(() => import("./components/DdlImportPanel").then((module) => ({ default: module.DdlImportPanel })));
 
-type ViewMode = "explore" | "ontology" | "database" | "query" | "changes" | "code";
+type ViewMode = "explore" | "ontology" | "database" | "query" | "changes" | "code" | "terminal";
 type OpenSqliteTable = { target: SqliteTableTarget; binding: string; key: string; retain?: boolean };
 type AppNotice = { id: string; title: string; message: string; createdAt: string; settingsCategory?: SettingsCategory };
 
@@ -191,6 +194,9 @@ export function App() {
   const codeSidebarId = useId();
   const [codeOutlineExpanded, setCodeOutlineExpanded] = useState(false);
   const codeOutlineId = useId();
+  const [terminalMounted, setTerminalMounted] = useState(false);
+  const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
+  const terminalRequestSeq = useRef(0);
   const leftSidebarToggle = useRef<HTMLButtonElement>(null);
   const rightSidebarToggle = useRef<HTMLButtonElement>(null);
   const [rightPanel, restoreRightPanel] = useState(RIGHT_PANEL_DEFAULT);
@@ -343,7 +349,7 @@ export function App() {
     && !browsableTable.sqlite?.virtualTable && !browsableTable.sqlite?.columnsUnavailable
     ? sqliteEditors.find((editor) => editor.target.sourceId === snapshot?.sourceId
       && editor.binding === sqliteBinding && editor.target.table === browsableTable.key.name) : undefined;
-  const modelInspectorVisible = mode !== "database" && mode !== "ontology" && mode !== "code";
+  const modelInspectorVisible = mode !== "database" && mode !== "ontology" && mode !== "code" && mode !== "terminal";
   const ontologySnapshot = runtime.data?.kind === "desktop" && !historyPreview ? snapshot : undefined;
   const ontologyRequiresNewerMySql = ontologySnapshot && requiresNewerMySqlForOntology(ontologySnapshot.database);
   const queryOntologyScope = mode === "query" && ontologySnapshot && !ontologyRequiresNewerMySql
@@ -792,7 +798,7 @@ export function App() {
 
   useEffect(() => {
     if (!settingsLoaded || runtime.data?.kind !== "desktop" || !snapshot) return;
-    const lastViewMode = viewMode === "ontology" || viewMode === "code" ? "explore" : viewMode;
+    const lastViewMode = viewMode === "ontology" || viewMode === "code" || viewMode === "terminal" ? "explore" : viewMode;
     if (
       settings.app.general.lastSourceId === snapshot.sourceId &&
       settings.app.general.lastViewMode === lastViewMode
@@ -1209,6 +1215,13 @@ export function App() {
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
   }, [codeOutlineId, mode, preflightOpen, setRightPanel]);
   const hasCodeWorkspace = Boolean(platform.codeReview && runtime.data?.kind === "desktop");
+  const hasTerminalWorkspace = Boolean(platform.terminal && runtime.data?.kind === "desktop" && runtime.data?.terminalAvailable);
+  const activeCodeProject = useQuery({
+    queryKey: codeReviewKeys.current,
+    queryFn: () => platform.codeReview!.current(),
+    enabled: hasCodeWorkspace && mode === "terminal",
+    staleTime: 5_000,
+  });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
     && runtime.data?.distribution !== "macAppStore";
   const codeInspectorLabel = codeOutlineExpanded ? "codeReview.hideInspector" : "codeReview.showInspector";
@@ -1217,6 +1230,20 @@ export function App() {
     if (!hasCodeWorkspace) return;
     setToolsOpen(false);
     switchWorkspace("code");
+  }
+  function openTerminal() {
+    if (!hasTerminalWorkspace) return;
+    setToolsOpen(false);
+    setTerminalMounted(true);
+    switchWorkspace("terminal");
+  }
+  function openTerminalAt(target: { cwd?: string; relativePath?: string; title?: string }) {
+    if (!hasTerminalWorkspace) return;
+    terminalRequestSeq.current += 1;
+    setTerminalOpenRequest({ id: terminalRequestSeq.current, ...target });
+    setToolsOpen(false);
+    setTerminalMounted(true);
+    switchWorkspace("terminal");
   }
 
   const commands: AppCommand<WorkspaceCommandId>[] = [
@@ -1229,6 +1256,7 @@ export function App() {
     { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows 浏览数据", shortcut: databaseShortcut },
     { id: "open-query", group: "view", icon: "viewer", label: t(queryLabel), keywords: "SQL editor 编辑器", available: !queryUnavailable, shortcut: queryShortcut },
     { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅", available: hasCodeWorkspace },
+    { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行", available: hasTerminalWorkspace },
     { id: "toggle-left", group: "view", icon: "list", label: t("navigation.toggleLeftSidebar"), keywords: "collapse expand sidebar 展开 收起 导航",
       shortcut: appShortcut(bindings.toggleLeftSidebar) },
     { id: "toggle-right", group: "view", icon: codeInspectorAvailable ? "sidebarRight" : "split", label: t(codeInspectorAvailable
@@ -1276,6 +1304,7 @@ export function App() {
       case "open-database": return switchWorkspace("database");
       case "open-query": return switchWorkspace("query");
       case "open-code": return openCodeReview();
+      case "open-terminal": return openTerminal();
       case "search":
         if (mode === "code") { window.dispatchEvent(new Event("nodalstudio:code-find")); return; }
         return openSchemaSearch();
@@ -1313,6 +1342,12 @@ export function App() {
     dispatchCodeShortcut(all ? "close-all-tabs" : "close-tab");
   }
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
+    if (mode === "terminal") {
+      if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
+        window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      }
+      return;
+    }
     if (mode !== "code") {
       closeWindow();
     } else if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
@@ -1330,6 +1365,7 @@ export function App() {
       if (ddlPreviewOpen || commandPaletteOpen || event.defaultPrevented || event.isComposing) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
+      const inTerminal = mode === "terminal" && Boolean(target?.closest(".xterm"));
       if (mode === "code" && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) closeCodeTabs();
@@ -1337,6 +1373,7 @@ export function App() {
       }
       if (mode === "code" && !["Meta", "Control", "Shift", "Alt"].includes(event.key)) codeChord.current = 0;
       if (!event.metaKey && !event.ctrlKey) {
+        if (inTerminal) return;
         const codeWhileEditing = mode === "code" && (/^F\d+$/.test(event.key) || matchesCodeShortcut(event, CODE_SHORTCUTS["word-wrap"], appleKeyboard));
         if (!codeWhileEditing
           && target?.closest("input, textarea, select, [contenteditable='true']")) return;
@@ -1357,6 +1394,14 @@ export function App() {
       if (workspaceAction) {
         event.preventDefault();
         if (!event.repeat) runWorkspaceCommand(workspaceAction[0]);
+        return;
+      }
+      if (inTerminal) {
+        const settingsBinding = appShortcut(bindings.openSettings);
+        if (settingsBinding && matchesShortcut(event, settingsBinding)) {
+          event.preventDefault();
+          if (!event.repeat) runWorkspaceCommand("settings");
+        }
         return;
       }
       const bindingsByCommand: [WorkspaceCommandId, string | undefined][] = [
@@ -1416,8 +1461,8 @@ export function App() {
   return (
     <I18nProvider value={i18n}>
     <main inert={ddlPreviewOpen || undefined} aria-hidden={ddlPreviewOpen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`}>
-      <header className="topbar" data-code-workspace={mode === "code" || undefined} data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}>
-        <HeaderSidebarToggle
+      <header className="topbar" data-code-workspace={mode === "code" || mode === "terminal" || undefined} data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}>
+        {mode !== "terminal" && <HeaderSidebarToggle
           side="left"
           buttonRef={leftSidebarToggle}
           expanded={mode === "code" ? codeSidebarExpanded : leftPanel.expanded}
@@ -1427,7 +1472,7 @@ export function App() {
             if (mode === "code") setCodeSidebarExpanded((expanded) => !expanded);
             else setLeftPanel((current) => ({ ...current, expanded: !current.expanded }));
           }}
-        />
+        />}
         <span className="visually-hidden" data-testid="runtime-badge"
           title={runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}>
           {runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}
@@ -1435,7 +1480,7 @@ export function App() {
         <Segmented
           label={t("navigation.viewMode")}
           value={viewMode}
-          onChange={(next) => next === "code" ? openCodeReview() : switchWorkspace(next)}
+          onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
           options={[
             { value: "explore", label: t("navigation.model"), ...workspaceShortcutHint(t(modelLabel), modelShortcut) },
             ...(ontologySnapshot ? [{ value: "ontology" as const, label: t("ontology.title"), ...workspaceShortcutHint(t(ontologyLabel), ontologyShortcut) }] : []),
@@ -1448,9 +1493,10 @@ export function App() {
               ...workspaceShortcutHint(t(queryLabel), queryShortcut),
             },
             ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title") }] : []),
+            ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title") }] : []),
           ]}
         />
-        {mode === "code" ? platform.codeReview?.paths && <div className="global-search">
+        {mode === "terminal" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search">
           <ActionIcon name="search" />
           <button ref={codeSearchAnchor} type="button" className="code-toolbar-search" aria-haspopup="dialog"
             aria-keyshortcuts={`${appleKeyboard ? "Meta" : "Control"}+P`}
@@ -1463,7 +1509,7 @@ export function App() {
           canOpenInQuery={Boolean(querySupported && snapshot && recentSnapshots.data?.[0] === snapshot.id)}
           onLocate={locateSearchResult} onShowRelated={showRelatedTables} onOpenInQuery={openSearchResultInQuery} />}
         <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")}>
-          {mode !== "code" && <div className="workspace-tools" ref={workspaceTools} data-open={toolsOpen || undefined}
+          {mode !== "code" && mode !== "terminal" && <div className="workspace-tools" ref={workspaceTools} data-open={toolsOpen || undefined}
             onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setToolsOpen(false); }}
             onKeyDown={(event) => {
               if (event.key !== "Escape" || !toolsOpen) return;
@@ -1485,8 +1531,8 @@ export function App() {
           {snapshot ? <SchemaReportExportAction key={snapshot.id} snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform} /> : null}
           </div>
           </div>}
-          {mode !== "code" && refreshOperation.state?.phase === "error" ? <div className="refresh-operation-result"><OperationFeedback label={t("navigation.snapshotRefresh")} state={refreshOperation.state} onRetry={() => void refreshActive()} retryLabel={t("navigation.retrySnapshotRefresh")} onDismiss={refreshOperation.dismiss} /></div> : null}
-          {mode !== "code" && snapshot && runtime.data?.kind === "desktop" ? (
+          {mode !== "code" && mode !== "terminal" && refreshOperation.state?.phase === "error" ? <div className="refresh-operation-result"><OperationFeedback label={t("navigation.snapshotRefresh")} state={refreshOperation.state} onRetry={() => void refreshActive()} retryLabel={t("navigation.retrySnapshotRefresh")} onDismiss={refreshOperation.dismiss} /></div> : null}
+          {mode !== "code" && mode !== "terminal" && snapshot && runtime.data?.kind === "desktop" ? (
             <div className="refresh-tool">
               <IconButton
                 icon="refresh"
@@ -1540,16 +1586,16 @@ export function App() {
 
       <section
         className="workspace"
-        data-code-workspace={mode === "code" || undefined}
+        data-code-workspace={mode === "code" || mode === "terminal" || undefined}
         aria-label={t("navigation.nodalStudioWorkspace")}
         style={
           {
-            "--left-sidebar-width": `${mode !== "code" && leftPanel.expanded ? leftPanel.width : 0}px`,
+            "--left-sidebar-width": `${mode !== "code" && mode !== "terminal" && leftPanel.expanded ? leftPanel.width : 0}px`,
             "--right-sidebar-width": `${modelInspectorVisible && (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded) ? rightPanel.width : 0}px`,
           } as CSSProperties
         }
       >
-        <aside className="sidebar" hidden={!leftPanel.expanded || mode === "code"}>
+        <aside className="sidebar" hidden={!leftPanel.expanded || mode === "code" || mode === "terminal"}>
           <ConnectionPanel
             key={`${settings.app.connectionDefaults.databaseEngine}:${settings.app.connectionDefaults.sslMode}`}
             enabled={runtime.data?.kind === "desktop"}
@@ -1619,7 +1665,7 @@ export function App() {
           <TableDdlDialog platform={platform} profile={countProfile} table={browsableTable} onClose={() => setShowTableDdl(undefined)} />
         )}
 
-        {mode !== "code" && <SidebarRail
+        {mode !== "code" && mode !== "terminal" && <SidebarRail
           side="left"
           expanded={leftPanel.expanded}
           width={leftPanel.width}
@@ -1633,7 +1679,21 @@ export function App() {
 
         <section className={`canvas-placeholder${(snapshot && mode === "explore") || mode === "database" ? " database-workspace" : ""}${mode === "changes" ? " changes-workspace" : ""}`}>
           <div className="canvas-workspace-content" inert={Boolean(activeRelationshipSearch)}>
-          {snapshot && quickQueryRelation && <QuickQueryDock
+          {terminalMounted && hasTerminalWorkspace && platform.terminal ? (
+            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+              <TerminalWorkspace
+                api={platform.terminal}
+                visible={mode === "terminal"}
+                settings={settings.app.terminal}
+                activeProjectName={activeCodeProject.data?.name}
+                openRequest={terminalOpenRequest}
+                onConsumeOpenRequest={(id) =>
+                  setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
+                }
+              />
+            </Suspense>
+          ) : null}
+          {snapshot && quickQueryRelation && mode !== "terminal" && <QuickQueryDock
             key={JSON.stringify([snapshot.sourceId, activeProfile?.updatedAt])}
             platform={platform} snapshot={snapshot} relation={quickQueryRelation} reset={quickQueryView.reset}
             onResult={(result, sql) => setQuickQueryView((current) => current.scope === quickQueryScope && current.reset === quickQueryView.reset
@@ -1687,7 +1747,7 @@ export function App() {
               if (table) locateSearchResult({ schema: table.key.schema, table, matchingColumns: [] });
               return Boolean(table);
             }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
-          ) : mode === "code" ? (
+          ) : mode === "terminal" ? null : mode === "code" ? (
             hasCodeWorkspace && platform.codeReview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <CodeReviewWorkspace api={platform.codeReview} sidebarId={codeSidebarId} searchAnchor={codeSearchAnchor}
                 sidebarOpen={codeSidebarExpanded} setSidebarOpen={setCodeSidebarExpanded}
@@ -1698,7 +1758,8 @@ export function App() {
                 allowFinder={runtime.data?.codeFinderActions === true}
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 extensionsOffline={settings.app.privacy.offlineMode}
-                allowDefinitions={runtime.data?.distribution !== "macAppStore"} />
+                allowDefinitions={runtime.data?.distribution !== "macAppStore"}
+                onOpenInTerminal={hasTerminalWorkspace ? openTerminalAt : undefined} />
             </Suspense> : null
           ) : mode === "ontology" ? (
             ontologySnapshot && !ontologyRequiresNewerMySql ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><OntologyWorkspace key={ontologySnapshot.sourceId} platform={platform} snapshot={ontologySnapshot}
@@ -1993,7 +2054,7 @@ export function App() {
   );
 }
 
-type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-query" | "open-code" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
+type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-query" | "open-code" | "open-terminal" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
   | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities";
 
 const COMMAND_PALETTE_SHORTCUT = "Mod+Shift+P";

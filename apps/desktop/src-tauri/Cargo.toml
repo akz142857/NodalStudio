@@ -27,6 +27,7 @@ git2 = { version = "0.21", default-features = false, features = ["vendored-libgi
 keyring.workspace = true
 sqlite-adapter = { path = "../../../crates/sqlite-adapter" }
 mysql-adapter = { path = "../../../crates/mysql-adapter" }
+portable-pty = "0.9.0"
 postgres-adapter = { path = "../../../crates/postgres-adapter" }
 query-engine = { path = "../../../crates/query-engine" }
 regex = "1.12"

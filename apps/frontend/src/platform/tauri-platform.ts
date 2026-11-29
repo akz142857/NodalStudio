@@ -1,4 +1,5 @@
 import type { CodeReviewPlatform } from "./code-review";
+import type { TerminalPlatform, TerminalStreamEvent } from "./terminal";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -144,6 +145,26 @@ export class TauriPlatform implements NodalStudioPlatform {
       enable: (projectId) => invoke("enable_code_language_services", { projectId }),
     },
     definitionSource: (projectId, sourceId) => invoke("read_code_definition_source", { projectId, sourceId }),
+  };
+
+  readonly terminal: TerminalPlatform = {
+    listProfiles: () => invoke("terminal_list_profiles"),
+    spawn: (input, onEvent) => {
+      const events = new Channel<TerminalStreamEvent>();
+      events.onmessage = onEvent;
+      return invoke("terminal_spawn", { input, events });
+    },
+    write: (sessionId, data) => {
+      const bytes = typeof data === "string"
+        ? Array.from(new TextEncoder().encode(data))
+        : Array.from(data);
+      return invoke("terminal_write", { sessionId, data: bytes });
+    },
+    resize: (sessionId, cols, rows) => invoke("terminal_resize", { sessionId, cols, rows }),
+    ack: (sessionId, bytes) => invoke("terminal_ack", { sessionId, bytes }),
+    kill: (sessionId) => invoke("terminal_kill", { sessionId }),
+    getCwd: (sessionId) => invoke("terminal_get_cwd", { sessionId }),
+    openUrl: (url) => invoke("terminal_open_url", { url }),
   };
 
   listOntology(scope: import("./ontology-types").OntologyScope): Promise<import("./ontology-types").ConfirmedDefinition[]> { return invoke("list_ontology", { scope }); }

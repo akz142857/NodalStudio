@@ -43,6 +43,7 @@ const categories = [
   ["general", "General", "language theme startup date time"],
   ["appearance", "Appearance", "density font sidebar inspector motion contrast"],
   ["canvas", "Canvas & ER", "field foreign key index relation layout comment"],
+  ["terminal", "Terminal", "shell console zsh bash powershell font cursor scrollback"],
   ["data-sources", "Data Sources", "database refresh timeout ssl connection"],
   ["history", "History & Storage", "snapshot retention backup cache disk"],
   ["git", "Git", "repository merge driver conflict fingerprint"],
@@ -59,11 +60,11 @@ const categories = [
 export type SettingsCategory = (typeof categories)[number][0];
 
 const categoryIcons: Record<SettingsCategory, ActionIconName> = {
-  general: "settings", appearance: "appearance", canvas: "canvas", "data-sources": "database",
+  general: "settings", appearance: "appearance", canvas: "canvas", terminal: "terminal", "data-sources": "database",
   history: "history", git: "git", ai: "ai", cloud: "cloud", privacy: "shield",
   notifications: "bell", shortcuts: "keyboard", updates: "info", capabilities: "grid", advanced: "sliders",
 };
-const categoryMessages = {"general":"settings.category.general","appearance":"settings.category.appearance","canvas":"settings.category.canvas","data-sources":"settings.category.data-sources","history":"settings.category.history","git":"settings.category.git","ai":"settings.category.ai","cloud":"settings.category.cloud","privacy":"settings.category.privacy","notifications":"settings.category.notifications","shortcuts":"settings.category.shortcuts","updates":"settings.category.updates","capabilities":"settings.category.capabilities","advanced":"settings.category.advanced"} as const;
+const categoryMessages = {"general":"settings.category.general","appearance":"settings.category.appearance","canvas":"settings.category.canvas","terminal":"settings.category.terminal","data-sources":"settings.category.data-sources","history":"settings.category.history","git":"settings.category.git","ai":"settings.category.ai","cloud":"settings.category.cloud","privacy":"settings.category.privacy","notifications":"settings.category.notifications","shortcuts":"settings.category.shortcuts","updates":"settings.category.updates","capabilities":"settings.category.capabilities","advanced":"settings.category.advanced"} as const;
 const codeShortcutRows = [
   ["codeReview.menu.close", CODE_SHORTCUTS["close-tab"]],
   ["codeReview.menu.closeAll", CODE_SHORTCUTS["close-all-tabs"]],
@@ -91,11 +92,11 @@ const debugShortcutRows = [
   ["codeReview.debug.stepOut", CODE_SHORTCUTS["debug-step-out"]],
   ["settings.codeShortcut.stopDebug", CODE_SHORTCUTS["debug-stop"]],
 ] as const;
-const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
+const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
 const navigationGroups = [
-  { title: "settings.group.workspace", items: categories.slice(0, 5) },
-  { title: "settings.group.services", items: categories.slice(5, 8) },
-  { title: "settings.group.application", items: categories.slice(8) },
+  { title: "settings.group.workspace", items: categories.slice(0, 6) },
+  { title: "settings.group.services", items: categories.slice(6, 9) },
+  { title: "settings.group.application", items: categories.slice(9) },
 ] as const;
 
 type SettingsPageProps = {
@@ -192,13 +193,15 @@ function SettingsContent({
   const [aiDraft, setAiDraft] = useState(settings.source?.ai);
   const [cloudDraft, setCloudDraft] = useState(settings.source?.cloud);
   const [shortcutQuery, setShortcutQuery] = useState("");
+  const terminalAvailable = runtime?.kind === "desktop" && !isMas && runtime?.terminalAvailable !== false && Boolean(platform.terminal);
   const filteredCategories = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return categories.filter(([id, name, keywords]) => {
+      if (id === "terminal" && !terminalAvailable) return false;
       const searchable = `${name} ${keywords} ${t(categoryMessages[id])} ${categoryAliases[id]}`.toLowerCase();
       return normalized.split(/\s+/).every((term) => searchable.includes(term));
     });
-  }, [query, t]);
+  }, [query, t, terminalAvailable]);
   const visibleCategory = filteredCategories.some(([id]) => id === category)
     ? category
     : filteredCategories[0]?.[0];
@@ -513,6 +516,28 @@ function SettingsContent({
             </SettingsSection>
           ) : null}
 
+          {visibleCategory === "terminal" && terminalAvailable ? (() => {
+            const term = app.terminal ?? defaultAppSettings().terminal!;
+            const saveTerminal = (patch: Partial<NonNullable<AppSettings["terminal"]>>) =>
+              void saveApp({ ...app, terminal: { ...term, ...patch } });
+            return (
+              <SettingsSection title={t("settings.terminal.title")} description={t("settings.terminal.description")}>
+                <SettingsGroup title={t("settings.terminal.appearanceGroup")}>
+                  <TextRow label={t("settings.terminal.fontFamily")} value={term.fontFamily} placeholder={t("settings.terminal.fontFamilyPlaceholder")} onChange={(fontFamily) => saveTerminal({ fontFamily })} />
+                  <RangeRow label={t("settings.terminal.fontSize")} value={term.fontSize} min={10} max={28} unit=" px" onChange={(fontSize) => saveTerminal({ fontSize })} />
+                  <SelectRow label={t("settings.terminal.cursorStyle")} value={term.cursorStyle} onChange={(cursorStyle) => saveTerminal({ cursorStyle: cursorStyle as NonNullable<AppSettings["terminal"]>["cursorStyle"] })} options={[["block", t("settings.terminal.cursorBlock")], ["bar", t("settings.terminal.cursorBar")], ["underline", t("settings.terminal.cursorUnderline")]]} />
+                  <ToggleRow label={t("settings.terminal.cursorBlink")} checked={term.cursorBlink} onChange={(cursorBlink) => saveTerminal({ cursorBlink })} />
+                </SettingsGroup>
+                <SettingsGroup title={t("settings.terminal.behaviorGroup")}>
+                  <NumberRow label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => saveTerminal({ scrollback })} />
+                  <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => saveTerminal({ defaultShell })} />
+                  <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => saveTerminal({ copyOnSelect })} />
+                </SettingsGroup>
+                <Button type="button" className="secondary-setting-action" onClick={() => void saveApp({ ...app, terminal: defaultAppSettings().terminal })}>{t("settings.terminal.reset")}</Button>
+              </SettingsSection>
+            );
+          })() : null}
+
           {visibleCategory === "data-sources" ? (
             <SettingsSection title={t("settings.dataSources")} description={t("settings.connectionBehaviorAndSchemaRefreshPolicy")}>
               <StatusCard status={currentConnection ? t("settings.configured") : t("settings.noActiveSource")} label={t(plural(connections.length) === "one" ? "settings.sources.count.one" : "settings.sources.count.other", { count: connections.length })} />
@@ -725,6 +750,21 @@ function SettingsContent({
                 ].filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
                   .map(([label, ...keys]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
                     <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
+                  </div>)}
+              </SettingsGroup>}
+              {terminalAvailable && <SettingsGroup title={t("settings.terminalShortcuts")}>
+                {([
+                  ["settings.terminalShortcut.newTab", usesAppleKeyboard() ? "Mod+T" : "Ctrl+Shift+T"],
+                  ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
+                  ["settings.terminalShortcut.splitRight", usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D"],
+                  ["settings.terminalShortcut.splitDown", usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E"],
+                  ["settings.terminalShortcut.renameTab", usesAppleKeyboard() ? "Mod+R" : "Ctrl+Shift+R"],
+                  ["settings.terminalShortcut.clear", usesAppleKeyboard() ? "Mod+K" : "Ctrl+Shift+K"],
+                  ["settings.terminalShortcut.find", usesAppleKeyboard() ? "Mod+F" : "Ctrl+Shift+F"],
+                  ["settings.terminalShortcut.zoomPane", usesAppleKeyboard() ? "Mod+Shift+Enter" : "Ctrl+Shift+Enter"],
+                ] as const).filter(([label, key]) => `${t(label)} ${key}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
+                  .map(([label, key]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
+                    <span>{t(label)}</span><kbd>{formatCommandShortcut(key)}</kbd>
                   </div>)}
               </SettingsGroup>}
               <Button type="button" className="secondary-setting-action" onClick={() => void saveApp({ ...app, shortcuts: defaultAppSettings().shortcuts })}>{t("settings.resetShortcuts")}</Button>

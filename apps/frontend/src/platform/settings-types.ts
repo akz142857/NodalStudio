@@ -11,6 +11,16 @@ export type RetentionPolicy = "forever" | "count" | "days";
 export type LogLevel = "error" | "warn" | "info" | "debug";
 export type ChangeNotificationLevel = "all" | "highRisk" | "off";
 export type UpdateChannel = "stable" | "beta";
+export type TerminalCursorStyle = "block" | "bar" | "underline";
+export interface TerminalSettings {
+  fontFamily: string;
+  fontSize: number;
+  cursorStyle: TerminalCursorStyle;
+  cursorBlink: boolean;
+  scrollback: number;
+  defaultShell: string;
+  copyOnSelect: boolean;
+}
 export type AiProviderKind = "offline" | "openAiCompatible";
 export interface AiReplyPreferences {
   language: "interface" | "english" | "chinese";
@@ -109,6 +119,7 @@ export interface AppSettings {
     channel: UpdateChannel;
     customFeedUrl: string | null;
   };
+  terminal?: TerminalSettings;
   advanced: {
     performanceMetrics: boolean;
     layoutWorkerTimeoutMs: number;

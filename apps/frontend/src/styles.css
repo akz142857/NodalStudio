@@ -11,4 +11,5 @@
 @import "./styles/relationships.css";
 @import "./styles/inspector-panels.css";
 @import "./styles/changes.css";
+@import "./styles/terminal.css";
 @import "./styles/late-overrides.css";

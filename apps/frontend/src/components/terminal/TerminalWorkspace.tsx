@@ -1,0 +1,491 @@
+import "@xterm/xterm/css/xterm.css";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { Button } from "../../design-system/Button";
+import { EmptyState } from "../../design-system/EmptyState";
+import { useI18n } from "../../i18n";
+import { defaultAppSettings } from "../../platform/settings-defaults";
+import type { TerminalSettings } from "../../platform/settings-types";
+import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
+import { ActionIcon } from "../ActionIcon";
+import { TerminalPane, type TerminalHostActions } from "./TerminalPane";
+import { TerminalSplitTree } from "./TerminalSplitTree";
+import { TerminalTabBar } from "./TerminalTabBar";
+import { TerminalTabMenu } from "./TerminalTabMenu";
+import { createTerminalStore, useTerminalStore } from "./terminal-store";
+import { collectPaneIds } from "./terminal-tree";
+import type {
+  FocusDirection,
+  SplitSide,
+  TerminalOpenRequest,
+  TerminalPaneController,
+  TerminalTabModel,
+} from "./terminal-types";
+
+export interface TerminalWorkspaceProps {
+  api: TerminalPlatform;
+  visible: boolean;
+  settings?: TerminalSettings;
+  activeProjectName?: string;
+  openRequest?: TerminalOpenRequest;
+  onConsumeOpenRequest?: (id: number) => void;
+}
+
+const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = defaultAppSettings().terminal!;
+
+export function TerminalWorkspace({
+  api,
+  visible,
+  settings = DEFAULT_TERMINAL_SETTINGS,
+  activeProjectName,
+  openRequest,
+  onConsumeOpenRequest,
+}: TerminalWorkspaceProps) {
+  const { t } = useI18n();
+  const [store] = useState(createTerminalStore);
+  const tabs = useTerminalStore(store, (state) => state.tabs);
+  const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
+  const panes = useTerminalStore(store, (state) => state.panes);
+  const renamingTabId = useTerminalStore(store, (state) => state.renamingTabId);
+  const searchPaneId = useTerminalStore(store, (state) => state.searchPaneId);
+
+  const [profiles, setProfiles] = useState<TerminalShellProfile[]>([]);
+  const [themeRevision, setThemeRevision] = useState(0);
+  const [toast, setToast] = useState<string | undefined>(undefined);
+  const [tabMenu, setTabMenu] = useState<{
+    x: number;
+    y: number;
+    tabId: string;
+    trigger: HTMLElement;
+  } | null>(null);
+
+  const initializedRef = useRef(false);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const controllersRef = useRef(new Map<string, TerminalPaneController>());
+
+  const showToast = useCallback((message: string) => {
+    window.clearTimeout(toastTimerRef.current);
+    setToast(message);
+    toastTimerRef.current = window.setTimeout(() => setToast(undefined), 2000);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
+
+  const registerController = useCallback(
+    (paneId: string, controller: TerminalPaneController | null) => {
+      if (controller) {
+        controllersRef.current.set(paneId, controller);
+      } else {
+        controllersRef.current.delete(paneId);
+      }
+    },
+    [],
+  );
+
+  // Load shell profiles once when Terminal becomes visible
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    void api
+      .listProfiles()
+      .then((list) => {
+        if (active) setProfiles(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [api, visible]);
+
+  // Consume explicit Open-in-Terminal requests from Code mode (directory tree / saved projects)
+  const consumedRequestIdRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
+    consumedRequestIdRef.current = openRequest.id;
+    initializedRef.current = true;
+    store.getState().createTab({
+      cwd: openRequest.cwd,
+      relativePath: openRequest.relativePath,
+      customTitle: openRequest.title,
+    });
+    onConsumeOpenRequest?.(openRequest.id);
+  }, [openRequest, onConsumeOpenRequest, store]);
+
+  // Clear attention badge when returning to Terminal mode on the active tab
+  useEffect(() => {
+    if (!visible || !activeTabId) return;
+    store.getState().setTabAttention(activeTabId, false);
+  }, [visible, activeTabId, store]);
+
+  const handlePaneAttention = useCallback(
+    (tabId: string) => {
+      const state = store.getState();
+      if (visible && state.activeTabId === tabId) return;
+      state.setTabAttention(tabId, true);
+    },
+    [store, visible],
+  );
+
+  // Spawn the first tab lazily on first visit to Terminal mode
+  useEffect(() => {
+    if (!visible || initializedRef.current || openRequest) return;
+    initializedRef.current = true;
+    if (store.getState().tabs.length === 0) {
+      store.getState().createTab();
+    }
+  }, [visible, store, openRequest]);
+
+  // Watch OS and app theme changes to sync xterm palette live
+  useEffect(() => {
+    const bump = () => setThemeRevision((rev) => rev + 1);
+    const observer =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(bump)
+        : undefined;
+    observer?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-density"],
+    });
+    const media = typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: light)")
+      : undefined;
+    media?.addEventListener?.("change", bump);
+    return () => {
+      observer?.disconnect();
+      media?.removeEventListener?.("change", bump);
+    };
+  }, []);
+
+  const killSessions = useCallback(
+    (sessionIds: string[]) => {
+      for (const sessionId of sessionIds) {
+        void api.kill(sessionId).catch(() => {});
+      }
+    },
+    [api],
+  );
+
+  const handleCreateTab = useCallback(
+    (shell?: string) => {
+      store.getState().createTab({ shell });
+    },
+    [store],
+  );
+
+  const handleSplitPane = useCallback(
+    async (tabId: string, targetPaneId: string, side: SplitSide) => {
+      const state = store.getState();
+      const sourcePane = state.panes[targetPaneId];
+      let liveCwd = sourcePane?.cwd;
+      if (sourcePane?.sessionId) {
+        try {
+          const queried = await api.getCwd(sourcePane.sessionId);
+          if (queried) liveCwd = queried;
+        } catch {
+          // fallback to tracked CWD
+        }
+      }
+      store.getState().splitPane(tabId, targetPaneId, side, {
+        cwd: liveCwd ?? sourcePane?.requestedCwd,
+        shell: sourcePane?.requestedShell,
+      });
+    },
+    [api, store],
+  );
+
+  const handleClosePane = useCallback(
+    (tabId: string, paneId: string) => {
+      const state = store.getState();
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (!tab) return;
+      const paneIds = collectPaneIds(tab.root);
+      if (paneIds.length === 1 && tab.pinned) {
+        showToast(t("terminal.pinnedCloseGuard"));
+        return;
+      }
+      const toKill = store.getState().closePane(tabId, paneId);
+      killSessions(toKill);
+    },
+    [killSessions, showToast, store, t],
+  );
+
+  const handleCloseTab = useCallback(
+    (tabId: string, includePinned = false) => {
+      const tab = store.getState().tabs.find((item) => item.id === tabId);
+      if (!tab) return;
+      if (tab.pinned && !includePinned) {
+        showToast(t("terminal.pinnedCloseGuard"));
+        return;
+      }
+      const toKill = store.getState().closeTab(tabId, { includePinned });
+      killSessions(toKill);
+    },
+    [killSessions, showToast, store, t],
+  );
+
+  const handleCloseActive = useCallback(() => {
+    const state = store.getState();
+    const tab = state.tabs.find((item) => item.id === state.activeTabId);
+    if (!tab) return;
+    handleClosePane(tab.id, tab.activePaneId);
+  }, [handleClosePane, store]);
+
+  const handlePaneExit = useCallback(
+    (tabId: string, paneId: string, exitCode: number | null, livedMs: number) => {
+      const state = store.getState();
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (!tab) return;
+      const isSolePane = collectPaneIds(tab.root).length === 1;
+      // Keep the pane open only for pinned single-pane tabs or immediate startup crashes
+      // (non-zero exit within 1.5s of spawn). Interactive `exit` / Ctrl+D closes immediately
+      // even when the shell inherits a non-zero `$?` from the previous command.
+      const immediateCrash = exitCode !== 0 && exitCode !== null && livedMs < 1500;
+      if (!immediateCrash && !(isSolePane && tab.pinned)) {
+        const toKill = store.getState().closePane(tabId, paneId);
+        killSessions(toKill);
+        return;
+      }
+      store.getState().updatePane(paneId, {
+        status: "exited",
+        exitCode,
+      });
+    },
+    [killSessions, store],
+  );
+
+  const handleRestartPane = useCallback(
+    (paneId: string) => {
+      const oldSessionId = store.getState().restartPane(paneId);
+      if (oldSessionId) {
+        void api.kill(oldSessionId).catch(() => {});
+      }
+    },
+    [api, store],
+  );
+
+  // Listen for Cmd+W routed from App.tsx / desktop_menu.rs and external open-at-cwd requests
+  useEffect(() => {
+    const onCloseEvent = () => {
+      if (!visible) return;
+      handleCloseActive();
+    };
+    const onOpenAtEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ cwd?: string; title?: string }>).detail;
+      initializedRef.current = true;
+      store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
+    };
+    window.addEventListener("nodalstudio:terminal-close", onCloseEvent);
+    window.addEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
+    return () => {
+      window.removeEventListener("nodalstudio:terminal-close", onCloseEvent);
+      window.removeEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
+    };
+  }, [handleCloseActive, store, visible]);
+
+  const hostActions = useMemo<TerminalHostActions>(
+    () => ({
+      onNewTab: () => handleCreateTab(),
+      onCloseActive: () => handleCloseActive(),
+      onSplit: (paneId, side) => {
+        const state = store.getState();
+        const tab = state.tabs.find((item) => collectPaneIds(item.root).includes(paneId));
+        if (!tab) return;
+        void handleSplitPane(tab.id, paneId, side);
+      },
+      onRenameActiveTab: () => {
+        const currentTabId = store.getState().activeTabId;
+        if (currentTabId) store.getState().setRenamingTabId(currentTabId);
+      },
+      onCycleTab: (delta) => store.getState().cycleTab(delta),
+      onFocusAdjacent: (direction: FocusDirection) => {
+        const nextPaneId = store.getState().focusAdjacentPane(direction);
+        if (nextPaneId) {
+          requestAnimationFrame(() => controllersRef.current.get(nextPaneId)?.focus());
+        }
+      },
+      onToggleZoom: (paneId) => {
+        const state = store.getState();
+        const tab = state.tabs.find((item) => collectPaneIds(item.root).includes(paneId));
+        if (!tab) return;
+        store.getState().toggleZoomPane(tab.id, paneId);
+      },
+    }),
+    [handleCloseActive, handleCreateTab, handleSplitPane, store],
+  );
+
+  const openTabMenu = useCallback(
+    (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, tab: TerminalTabModel) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const trigger = event.currentTarget;
+      const rect = trigger.getBoundingClientRect();
+      const isMouse =
+        event.type === "contextmenu" &&
+        "clientX" in event &&
+        (event.clientX !== 0 || event.clientY !== 0);
+      setTabMenu({
+        x: isMouse ? event.clientX : rect.left,
+        y: isMouse ? event.clientY : rect.bottom + 4,
+        tabId: tab.id,
+        trigger,
+      });
+    },
+    [],
+  );
+
+  const menuTab = tabMenu ? tabs.find((item) => item.id === tabMenu.tabId) : undefined;
+  const canCloseOthers = Boolean(
+    menuTab && tabs.some((item) => item.id !== menuTab.id && !item.pinned),
+  );
+
+  return (
+    <section
+      className="terminal-workspace ds-surface"
+      aria-label={t("terminal.title")}
+      hidden={!visible}
+    >
+      <TerminalTabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        panes={panes}
+        profiles={profiles}
+        renamingTabId={renamingTabId}
+        activeProjectName={activeProjectName}
+        onSelectTab={(tabId) => store.getState().selectTab(tabId)}
+        onCreateTab={handleCreateTab}
+        onCloseTab={(tabId) => handleCloseTab(tabId)}
+        onOpenTabMenu={openTabMenu}
+        onStartRename={(tabId) => store.getState().setRenamingTabId(tabId)}
+        onCommitRename={(tabId, title) => store.getState().setTabCustomTitle(tabId, title)}
+        onCancelRename={() => store.getState().setRenamingTabId(undefined)}
+        onReorderTab={(dragged, target, position) =>
+          store.getState().reorderTab(dragged, target, position)
+        }
+        onSplitRight={() => {
+          const tab = store.getState().tabs.find((item) => item.id === activeTabId);
+          if (tab) void handleSplitPane(tab.id, tab.activePaneId, "right");
+        }}
+        onSplitDown={() => {
+          const tab = store.getState().tabs.find((item) => item.id === activeTabId);
+          if (tab) void handleSplitPane(tab.id, tab.activePaneId, "down");
+        }}
+        onOpenSearch={() => {
+          const tab = store.getState().tabs.find((item) => item.id === activeTabId);
+          if (tab) store.getState().setSearchPaneId(tab.activePaneId);
+        }}
+      />
+
+      <div className="terminal-stage">
+        {tabs.length === 0 ? (
+          <div className="terminal-empty-wrap">
+            <EmptyState
+              icon={<ActionIcon name="terminal" />}
+              title={t("terminal.emptyTitle")}
+              description={t("terminal.emptyDescription")}
+              actions={
+                <Button
+                  type="button"
+                  variant="primary"
+                  className="terminal-empty-primary-action"
+                  onClick={() => handleCreateTab()}
+                >
+                  <ActionIcon name="add" />
+                  {t("terminal.newTab")}
+                </Button>
+              }
+            />
+          </div>
+        ) : (
+          tabs.map((tab) => {
+            const tabVisible = visible && tab.id === activeTabId;
+            const paneIds = collectPaneIds(tab.root);
+            const isSplit = paneIds.length > 1;
+            return (
+              <div
+                key={tab.id}
+                role="tabpanel"
+                className="terminal-tab-panel"
+                hidden={tab.id !== activeTabId}
+              >
+                <TerminalSplitTree
+                  node={tab.root}
+                  zoomedPaneId={tab.zoomedPaneId}
+                  onRatioChange={(splitId, ratio) =>
+                    store.getState().setSplitRatio(tab.id, splitId, ratio)
+                  }
+                  renderPane={(paneId) => {
+                    const pane = panes[paneId];
+                    if (!pane) return null;
+                    return (
+                      <TerminalPane
+                        key={pane.paneId}
+                        api={api}
+                        pane={pane}
+                        settings={settings}
+                        themeRevision={themeRevision}
+                        visible={tabVisible}
+                        isActive={tab.activePaneId === pane.paneId}
+                        isSplit={isSplit}
+                        isZoomed={tab.zoomedPaneId === pane.paneId}
+                        searchOpen={searchPaneId === pane.paneId}
+                        hostActions={hostActions}
+                        registerController={registerController}
+                        onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
+                        onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
+                        onPaneAttention={() => handlePaneAttention(tab.id)}
+                        onPaneExit={(id, exitCode, livedMs) => handlePaneExit(tab.id, id, exitCode, livedMs)}
+                        onClosePane={(id) => handleClosePane(tab.id, id)}
+                        onRestartPane={handleRestartPane}
+                        onSearchOpenChange={(id, open) =>
+                          store.getState().setSearchPaneId(open ? id : undefined)
+                        }
+                      />
+                    );
+                  }}
+                />
+              </div>
+            );
+          })
+        )}
+
+        {toast && (
+          <div className="terminal-toast" role="status" aria-live="polite">
+            {toast}
+          </div>
+        )}
+      </div>
+
+      {tabMenu && menuTab && (
+        <TerminalTabMenu
+          x={tabMenu.x}
+          y={tabMenu.y}
+          tab={menuTab}
+          canCloseOthers={canCloseOthers}
+          onSplit={(side) => {
+            void handleSplitPane(menuTab.id, menuTab.activePaneId, side);
+          }}
+          onTogglePin={() => store.getState().togglePinTab(menuTab.id)}
+          onCopyTabId={() => {
+            if (navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(menuTab.id).catch(() => {});
+            }
+            showToast(t("terminal.copiedTabId", { value0: menuTab.id }));
+          }}
+          onClose={() => handleCloseTab(menuTab.id, true)}
+          onCloseOthers={() => {
+            const toKill = store.getState().closeOtherTabs(menuTab.id);
+            killSessions(toKill);
+          }}
+          onChangeTitle={() => store.getState().setRenamingTabId(menuTab.id)}
+          onSelectColor={(color) => store.getState().setTabColor(menuTab.id, color)}
+          onDismiss={(restoreFocus) => {
+            const trigger = tabMenu.trigger;
+            setTabMenu(null);
+            if (restoreFocus && trigger.isConnected) {
+              trigger.focus({ preventScroll: true });
+            }
+          }}
+        />
+      )}
+    </section>
+  );
+}

@@ -24,6 +24,8 @@ pub struct AppSettings {
     pub notifications: NotificationSettings,
     pub shortcuts: ShortcutSettings,
     pub updates: UpdateSettings,
+    #[serde(default)]
+    pub terminal: TerminalSettings,
     pub advanced: AdvancedSettings,
 }
 
@@ -41,7 +43,42 @@ impl Default for AppSettings {
             notifications: NotificationSettings::default(),
             shortcuts: ShortcutSettings::default(),
             updates: UpdateSettings::default(),
+            terminal: TerminalSettings::default(),
             advanced: AdvancedSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalCursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSettings {
+    pub font_family: String,
+    pub font_size: u16,
+    pub cursor_style: TerminalCursorStyle,
+    pub cursor_blink: bool,
+    pub scrollback: u32,
+    pub default_shell: String,
+    pub copy_on_select: bool,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            font_family: String::new(),
+            font_size: 13,
+            cursor_style: TerminalCursorStyle::Block,
+            cursor_blink: true,
+            scrollback: 5_000,
+            default_shell: String::new(),
+            copy_on_select: false,
         }
     }
 }
