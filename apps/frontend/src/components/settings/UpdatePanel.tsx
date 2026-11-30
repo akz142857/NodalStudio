@@ -2,6 +2,7 @@ import { useI18n } from "../../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AppSettings, NodalStudioPlatform, RuntimeInfo, UpdateStatus } from "../../platform";
+import { UpdateOperationsBusyError } from "../../platform/desktop-invoke";
 import { assertUpdateCanRestart } from "../../platform/update-guard";
 import { Button } from "../../design-system/Button";
 import { ActionIcon } from "../ActionIcon";
@@ -164,7 +165,7 @@ function InstallConfirmation({ version, onCancel, onInstall }: { version: string
     if (pending.current) return;
     pending.current = true; setBusy(true); setError("");
     try { await onInstall(); }
-    catch (e) { setError(reason(e)); setBusy(false); pending.current = false; }
+    catch (e) { setError(e instanceof UpdateOperationsBusyError ? t("updates.activeOperations") : reason(e)); setBusy(false); pending.current = false; }
   }
   return createPortal(<dialog ref={dialog} className="ds-surface update-confirmation" aria-labelledby="update-install-title" aria-describedby="update-install-description" aria-busy={busy} onKeyDown={(e) => e.stopPropagation()} onCancel={(e) => { e.preventDefault(); if (!pending.current) onCancel(); }}>
     <h2 id="update-install-title">{t("updates.installNodalStudio")}{" "}{version}?</h2>

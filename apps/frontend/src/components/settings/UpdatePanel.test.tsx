@@ -1,8 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider, useI18n } from "../../i18n";
 import { UpdatePanel } from "./UpdatePanel";
 import { defaultAppSettings, type NodalStudioPlatform, type UpdateStatus } from "../../platform";
+import { UpdateOperationsBusyError } from "../../platform/desktop-invoke";
 import { useUpdateBlocker } from "../../platform/update-guard";
 let status: UpdateStatus;
 const platform = { getUpdateStatus: vi.fn(() => Promise.resolve({ ...status })), openUpdateReleases: vi.fn(), checkForUpdates: vi.fn(), downloadUpdate: vi.fn(), cancelUpdateDownload: vi.fn(), installUpdate: vi.fn() };
@@ -87,6 +89,19 @@ describe("software update flow", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Signature");
     expect(screen.queryByRole("button", { name: "Install and Restart…" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Download update" })).toBeEnabled();
+  });
+  it("localizes the busy-install message in the Chinese confirmation dialog", async () => {
+    status = { ...status, phase: "ready", availableVersion: "0.1.1", canInstall: true };
+    platform.installUpdate.mockRejectedValueOnce(new UpdateOperationsBusyError());
+    function ChinesePanel() {
+      const i18n = useI18n("zhCn");
+      return <I18nProvider value={i18n}><UpdatePanel platform={platform as unknown as NodalStudioPlatform}
+        runtime={{ kind: "desktop", version: "0.1.0", label: "Test" }} app={defaultAppSettings()} onSave={vi.fn()} /></I18nProvider>;
+    }
+    render(<ChinesePanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "安装并重启…" }));
+    fireEvent.click(screen.getByRole("button", { name: "安装并重启" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请等待正在运行的任务结束，再重试安装更新。");
   });
   it("shows real progress and cancels without enabling install", async () => {
     status = { ...status, phase: "downloading", downloadedBytes: 5242880, totalBytes: 10485760 };

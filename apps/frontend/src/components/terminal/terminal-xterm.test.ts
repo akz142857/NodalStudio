@@ -526,6 +526,51 @@ describe("Terminal IME input", () => {
     }
   });
 
+  it("clears helper textarea after WebKit composition settles without dropping consecutive commits", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "zhong wen");
+      textarea.value = "zhong wen";
+      composition(textarea, "compositionend", "中文");
+      textarea.value = "中文";
+      await vi.waitFor(() => expect(textarea.value).toBe(""));
+
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "shu ru");
+      textarea.value = "shu ru";
+      composition(textarea, "compositionend", "输入");
+      expect(data).toEqual(["中文", "输入"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("avoids redundant composition layout measurements on unrelated render frames", async () => {
+    const { term, textarea } = await openTerminal(true);
+    try {
+      const compositionView = term.element!.querySelector<HTMLElement>(".composition-view")!;
+      const measureSpy = vi.spyOn(compositionView, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 48, 16));
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      const callsAfterUpdate = measureSpy.mock.calls.length;
+      expect(callsAfterUpdate).toBe(1);
+
+      // Unrelated terminal render frames while composing must not re-measure layout.
+      term.refresh(0, term.rows - 1);
+      term.refresh(0, term.rows - 1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(measureSpy.mock.calls.length).toBe(callsAfterUpdate);
+
+      // Updating the composition text measures again once.
+      composition(textarea, "compositionupdate", "ren wu yi");
+      expect(measureSpy.mock.calls.length).toBe(callsAfterUpdate + 1);
+      composition(textarea, "compositionend", "任务一");
+    } finally {
+      term.dispose();
+    }
+  });
+
   it("sends each WebKit direct IME insertion once when 229 keydowns overlap", async () => {
     const { term, data, textarea } = await openTerminal(true);
     try {

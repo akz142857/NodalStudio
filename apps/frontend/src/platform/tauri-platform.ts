@@ -172,9 +172,11 @@ export class TauriPlatform implements NodalStudioPlatform {
     },
     write: (sessionId, data) => {
       const bytes = typeof data === "string"
-        ? Array.from(terminalTextEncoder.encode(data))
-        : Array.from(data);
-      return invoke("terminal_write", { sessionId, data: bytes });
+        ? terminalTextEncoder.encode(data)
+        : data;
+      return invoke("terminal_write", bytes, {
+        headers: { "x-nodal-session-id": sessionId },
+      });
     },
     resize: (sessionId, cols, rows) => invoke("terminal_resize", { sessionId, cols, rows }),
     ack: (sessionId, bytes) => invoke("terminal_ack", { sessionId, bytes }),

@@ -59,6 +59,17 @@ pub enum TerminalCursorStyle {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum TerminalCursorInactiveStyle {
+    #[default]
+    Outline,
+    Block,
+    Bar,
+    Underline,
+    None,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TerminalPalette {
     #[default]
     Application,
@@ -68,6 +79,13 @@ pub enum TerminalPalette {
 
 const fn default_terminal_cursor_width() -> u16 {
     1
+}
+
+fn is_optional_hex_color(value: &str) -> bool {
+    value.is_empty()
+        || (value.len() == 7
+            && value.starts_with('#')
+            && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,10 +98,18 @@ pub struct TerminalSettings {
     pub cursor_width: u16,
     pub cursor_blink: bool,
     #[serde(default)]
+    pub cursor_inactive_style: TerminalCursorInactiveStyle,
+    #[serde(default)]
+    pub cursor_color: String,
+    #[serde(default)]
+    pub cursor_text_color: String,
+    #[serde(default)]
     pub palette: TerminalPalette,
     pub scrollback: u32,
     pub default_shell: String,
     pub copy_on_select: bool,
+    #[serde(default)]
+    pub option_as_meta: bool,
     #[serde(default)]
     pub default_cwd: String,
     #[serde(default)]
@@ -100,10 +126,14 @@ impl Default for TerminalSettings {
             cursor_style: TerminalCursorStyle::Block,
             cursor_width: default_terminal_cursor_width(),
             cursor_blink: true,
+            cursor_inactive_style: TerminalCursorInactiveStyle::default(),
+            cursor_color: String::new(),
+            cursor_text_color: String::new(),
             palette: TerminalPalette::default(),
             scrollback: 5_000,
             default_shell: String::new(),
             copy_on_select: false,
+            option_as_meta: false,
             default_cwd: String::new(),
             custom_home_dir: String::new(),
             use_user_shell_config: false,
@@ -899,6 +929,8 @@ pub enum SettingsValidationError {
     InvalidSidebarWidth,
     #[error("terminal cursor width must be between 1 and 5 pixels")]
     InvalidTerminalCursorWidth,
+    #[error("terminal cursor color must be empty or a 6-digit hex color")]
+    InvalidTerminalCursorColor,
     #[error("refresh interval must be off or at least 30 seconds")]
     InvalidRefreshInterval,
     #[error("timeout values must be greater than zero")]
@@ -936,6 +968,11 @@ impl AppSettings {
         }
         if !(1..=5).contains(&self.terminal.cursor_width) {
             return Err(SettingsValidationError::InvalidTerminalCursorWidth);
+        }
+        if !is_optional_hex_color(&self.terminal.cursor_color)
+            || !is_optional_hex_color(&self.terminal.cursor_text_color)
+        {
+            return Err(SettingsValidationError::InvalidTerminalCursorColor);
         }
         Ok(())
     }
@@ -1077,17 +1114,39 @@ mod tests {
         let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
         let terminal = legacy["terminal"].as_object_mut().unwrap();
         terminal.remove("cursorWidth");
+        terminal.remove("cursorInactiveStyle");
+        terminal.remove("cursorColor");
+        terminal.remove("cursorTextColor");
+        terminal.remove("optionAsMeta");
         terminal.remove("palette");
         let mut app: AppSettings = serde_json::from_value(legacy).unwrap();
         assert_eq!(app.terminal.cursor_width, 1);
+        assert_eq!(
+            app.terminal.cursor_inactive_style,
+            TerminalCursorInactiveStyle::Outline
+        );
+        assert!(app.terminal.cursor_color.is_empty());
+        assert!(app.terminal.cursor_text_color.is_empty());
+        assert!(!app.terminal.option_as_meta);
         assert_eq!(app.terminal.palette, TerminalPalette::Application);
 
         app.terminal.cursor_width = 4;
+        app.terminal.cursor_inactive_style = TerminalCursorInactiveStyle::None;
+        app.terminal.cursor_color = "#007aff".to_owned();
+        app.terminal.cursor_text_color = "#ffffff".to_owned();
+        app.terminal.option_as_meta = true;
         app.terminal.palette = TerminalPalette::Nord;
         let restored: AppSettings =
             serde_json::from_value(serde_json::to_value(&app).unwrap()).unwrap();
         assert_eq!(restored, app);
         assert!(restored.validate().is_ok());
+
+        app.terminal.cursor_color = "not-a-color".to_owned();
+        assert_eq!(
+            app.validate(),
+            Err(SettingsValidationError::InvalidTerminalCursorColor)
+        );
+        app.terminal.cursor_color = "#007aff".to_owned();
 
         app.terminal.cursor_width = 0;
         assert_eq!(

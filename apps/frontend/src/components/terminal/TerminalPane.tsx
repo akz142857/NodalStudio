@@ -16,6 +16,7 @@ import { formatCommandShortcut, matchesCodeShortcut, terminalNewTabShortcut, use
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
+import { attachTerminalInputPerf } from "./terminal-input-perf";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
@@ -95,6 +96,7 @@ export function TerminalPane({
   const sessionIdRef = useRef<string | undefined>(undefined);
   const sessionKindRef = useRef<TerminalSessionKind | undefined>(pane.sessionKind);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
+  const fontSizeDeltaRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const selectingFindMatchRef = useRef(false);
 
@@ -187,15 +189,19 @@ export function TerminalPane({
       cursorStyle: initialSettings.cursorStyle,
       cursorWidth: initialSettings.cursorWidth ?? 1,
       cursorBlink: initialSettings.cursorBlink,
+      cursorInactiveStyle: initialSettings.cursorInactiveStyle ?? "outline",
       fontFamily: readTerminalFontFamily(initialSettings.fontFamily),
-      fontSize: initialSettings.fontSize,
+      fontSize: Math.min(28, Math.max(10, initialSettings.fontSize + fontSizeDeltaRef.current)),
       lineHeight: 1.25,
       scrollback: initialSettings.scrollback,
-      macOptionIsMeta: false,
+      macOptionIsMeta: Boolean(initialSettings.optionAsMeta),
       macOptionClickForcesSelection: true,
       // Apply to ANSI and true-color foregrounds against each cell's background.
       minimumContrastRatio: 4.5,
-      theme: readTerminalTheme(initialSettings.palette),
+      theme: readTerminalTheme(initialSettings.palette, {
+        cursorColor: initialSettings.cursorColor,
+        cursorTextColor: initialSettings.cursorTextColor,
+      }),
       linkHandler: {
         activate: openLinkWithModifier,
       },
@@ -369,9 +375,14 @@ export function TerminalPane({
       );
     }
 
+    const inputPerf = attachTerminalInputPerf(term.textarea);
+    disposables.push(inputPerf);
+
     const inputWriter = createTerminalInputWriter((bytes) => {
       const sessionId = sessionIdRef.current;
-      return sessionId ? api.write(sessionId, bytes) : Promise.resolve();
+      if (!sessionId) return Promise.resolve();
+      const commitStartedAt = inputPerf.markWriteStart();
+      return api.write(sessionId, bytes).finally(() => inputPerf.markWriteDone(commitStartedAt));
     });
 
     disposables.push(
@@ -412,6 +423,20 @@ export function TerminalPane({
       }),
     );
 
+    const adjustFontSize = (change: number | "reset") => {
+      const base = settingsRef.current.fontSize;
+      const nextSize = change === "reset" ? base : Math.min(28, Math.max(10, base + fontSizeDeltaRef.current + change));
+      fontSizeDeltaRef.current = nextSize - base;
+      if (term.options.fontSize === nextSize) return;
+      term.options.fontSize = nextSize;
+      try {
+        fitAddon.fit();
+        sendResizeIfChanged(sessionIdRef.current, term.cols, term.rows);
+      } catch {
+        // ignore fit while hidden
+      }
+    };
+
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown" || event.isComposing || event.keyCode === 229) return true;
       // Let the workspace receive the shortcut from any focus target, including xterm.
@@ -423,6 +448,13 @@ export function TerminalPane({
         if (!event.repeat) action();
         return false;
       };
+      const sendEditingSequence = (sequence: string) => {
+        if (term.buffer.active.type !== "normal") return true;
+        event.preventDefault();
+        if (term.buffer.active.viewportY !== term.buffer.active.baseY) term.scrollToBottom();
+        if (sessionIdRef.current) inputWriter.write(sequence);
+        return false;
+      };
 
       // Cycle tabs with Ctrl+Tab / Ctrl+Shift+Tab on all platforms
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
@@ -432,6 +464,13 @@ export function TerminalPane({
       }
 
       if (apple) {
+        // iTerm2 Natural Text Editing: Option+Left/Right/Delete jump/delete words in normal shell.
+        if (event.altKey && !event.metaKey && !event.shiftKey && !event.ctrlKey) {
+          if (event.key === "ArrowLeft") return sendEditingSequence("\x1bb");
+          if (event.key === "ArrowRight") return sendEditingSequence("\x1bf");
+          if (event.key === "Delete") return sendEditingSequence("\x1bd");
+          return true;
+        }
         if (!event.metaKey) return true;
         // Let Shell handle plain Ctrl sequences; handle explicit Cmd shortcuts here.
         if (event.altKey && !event.shiftKey && !event.ctrlKey) {
@@ -442,22 +481,37 @@ export function TerminalPane({
         }
         if (event.shiftKey && !event.altKey && !event.ctrlKey) {
           if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
+          if (event.key === "ArrowUp") { event.preventDefault(); commandHistoryRef.current?.navigate(-1); return false; }
+          if (event.key === "ArrowDown") { event.preventDefault(); commandHistoryRef.current?.navigate(1); return false; }
           if (key === "[" || key === "{") { event.preventDefault(); actions.onCycleTab(-1); return false; }
           if (key === "]" || key === "}") { event.preventDefault(); actions.onCycleTab(1); return false; }
+          if (event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
         }
         if (!event.shiftKey && !event.altKey && !event.ctrlKey) {
+          // iTerm2 Natural Text Editing: Cmd+Left/Right/Backspace for line navigation and kill-to-start.
+          if (event.key === "ArrowLeft") return sendEditingSequence("\x01");
+          if (event.key === "ArrowRight") return sendEditingSequence("\x05");
+          if (event.key === "Backspace") return sendEditingSequence("\x15");
+          if (event.key === "ArrowUp" && term.buffer.active.type === "normal") { event.preventDefault(); term.scrollToTop(); return false; }
+          if (event.key === "ArrowDown" && term.buffer.active.type === "normal") { event.preventDefault(); term.scrollToBottom(); return false; }
           if (key === "w") return runOnce(actions.onCloseActive);
           if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
           if (key === "r") return runOnce(actions.onRenameActiveTab);
           if (key === "k") return runOnce(clearTerminal);
           if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
-          if (key === "c" && term.hasSelection()) {
-            const selection = term.getSelection();
-            if (selection && navigator.clipboard?.writeText) {
-              event.preventDefault();
-              void navigator.clipboard.writeText(selection).catch(() => {});
-              return false;
+          if (key === "a") { event.preventDefault(); term.selectAll(); return false; }
+          if (event.key === "=" || event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
+          if (event.key === "-" || event.code === "Minus") { event.preventDefault(); adjustFontSize(-1); return false; }
+          if (key === "0") { event.preventDefault(); adjustFontSize("reset"); return false; }
+          if (key === "c") {
+            event.preventDefault();
+            if (term.hasSelection()) {
+              const selection = term.getSelection();
+              if (selection && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(selection).catch(() => {});
+              }
             }
+            return false;
           }
           if (key === "v") {
             return true;
@@ -477,6 +531,11 @@ export function TerminalPane({
         if (key === "k") return runOnce(clearTerminal);
         if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
         if (key === "enter") return runOnce(() => actions.onToggleZoom(paneIdRef.current));
+        if (event.key === "ArrowUp") { event.preventDefault(); commandHistoryRef.current?.navigate(-1); return false; }
+        if (event.key === "ArrowDown") { event.preventDefault(); commandHistoryRef.current?.navigate(1); return false; }
+        if (event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
+        if (event.key === "_" || event.key === "-" || event.code === "Minus") { event.preventDefault(); adjustFontSize(-1); return false; }
+        if (event.code === "Digit0") { event.preventDefault(); adjustFontSize("reset"); return false; }
         if (key === "c" && term.hasSelection()) {
           const selection = term.getSelection();
           if (selection && navigator.clipboard?.writeText) {
@@ -546,10 +605,14 @@ export function TerminalPane({
 
     let cancelled = false;
     let pendingAckBytes = 0;
-    let ackFlushScheduled = false;
+    let ackFlushTimer: ReturnType<typeof setTimeout> | undefined;
     const ACK_BATCH_THRESHOLD = 16 * 1024;
+    const ACK_BATCH_DELAY_MS = 80;
     const flushPendingAck = () => {
-      ackFlushScheduled = false;
+      if (ackFlushTimer !== undefined) {
+        clearTimeout(ackFlushTimer);
+        ackFlushTimer = undefined;
+      }
       if (cancelled || pendingAckBytes <= 0) return;
       const sid = sessionIdRef.current;
       if (!sid) return;
@@ -563,9 +626,8 @@ export function TerminalPane({
       if (!sessionIdRef.current) return;
       if (pendingAckBytes >= ACK_BATCH_THRESHOLD) {
         flushPendingAck();
-      } else if (!ackFlushScheduled) {
-        ackFlushScheduled = true;
-        queueMicrotask(flushPendingAck);
+      } else if (ackFlushTimer === undefined) {
+        ackFlushTimer = setTimeout(flushPendingAck, ACK_BATCH_DELAY_MS);
       }
     };
 
@@ -581,7 +643,10 @@ export function TerminalPane({
     const handleStreamEvent = (event: TerminalStreamEvent) => {
       if (event.kind === "data") {
         const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
-        term.write(bytes, () => queueAck(bytes.length));
+        term.write(bytes, () => {
+          inputPerf.markEchoRendered();
+          queueAck(bytes.length);
+        });
       } else if (event.kind === "exit") {
         onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
       } else if (event.kind === "error") {
@@ -660,6 +725,10 @@ export function TerminalPane({
 
     return () => {
       cancelled = true;
+      if (ackFlushTimer !== undefined) {
+        clearTimeout(ackFlushTimer);
+        ackFlushTimer = undefined;
+      }
       inputWriter.dispose();
       startupEvents.length = 0;
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
@@ -691,18 +760,32 @@ export function TerminalPane({
   // terminal colors via OSC, and font changes and refits must preserve them.
   useEffect(() => {
     const term = terminalRef.current;
-    if (term) term.options.theme = readTerminalTheme(settings.palette);
-  }, [settings.palette, colorMode]);
+    if (term) {
+      term.options.theme = readTerminalTheme(settings.palette, {
+        cursorColor: settings.cursorColor,
+        cursorTextColor: settings.cursorTextColor,
+      });
+    }
+  }, [settings.palette, settings.cursorColor, settings.cursorTextColor, colorMode]);
+
+  useEffect(() => {
+    fontSizeDeltaRef.current = 0;
+  }, [settings.fontSize]);
 
   useEffect(() => {
     const term = terminalRef.current;
     if (!term) return;
     term.options.fontFamily = readTerminalFontFamily(settings.fontFamily);
-    term.options.fontSize = settings.fontSize;
+    term.options.fontSize = Math.min(28, Math.max(10, settings.fontSize + fontSizeDeltaRef.current));
     term.options.cursorStyle = settings.cursorStyle;
     term.options.cursorWidth = settings.cursorWidth ?? 1;
     term.options.cursorBlink = settings.cursorBlink;
+    term.options.cursorInactiveStyle = settings.cursorInactiveStyle ?? "outline";
+    term.options.macOptionIsMeta = Boolean(settings.optionAsMeta);
     term.options.scrollback = settings.scrollback;
+    if (typeof term.refresh === "function" && term.rows > 0) {
+      term.refresh(0, term.rows - 1);
+    }
     if (visible && hostRef.current?.offsetWidth) {
       try {
         fitRef.current?.fit();
@@ -718,6 +801,8 @@ export function TerminalPane({
     settings.cursorStyle,
     settings.cursorWidth,
     settings.cursorBlink,
+    settings.cursorInactiveStyle,
+    settings.optionAsMeta,
     settings.scrollback,
     visible,
     sendResizeIfChanged,
@@ -772,7 +857,12 @@ export function TerminalPane({
     };
   }, [isActive, stopCopyMode, visible]);
 
-  function runFind(direction: "next" | "previous", query = searchQuery, options = { caseSensitive, regex: useRegex }) {
+  function runFind(
+    direction: "next" | "previous",
+    query = searchQuery,
+    options = { caseSensitive, regex: useRegex },
+    incremental = false,
+  ) {
     const addon = searchRef.current;
     if (!addon) return;
     if (!query) {
@@ -781,7 +871,7 @@ export function TerminalPane({
       setFindMatch(undefined);
       return;
     }
-    const opts = { ...options, incremental: direction === "next" };
+    const opts = { ...options, incremental };
     selectingFindMatchRef.current = true;
     try {
       const found = direction === "next" ? addon.findNext(query, opts) : addon.findPrevious(query, opts);
@@ -1058,7 +1148,7 @@ export function TerminalPane({
             onChange={(event) => {
               const next = event.target.value;
               setSearchQuery(next);
-              runFind("next", next);
+              runFind("next", next, { caseSensitive, regex: useRegex }, true);
             }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;

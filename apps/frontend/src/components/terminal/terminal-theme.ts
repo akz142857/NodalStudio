@@ -28,20 +28,36 @@ function readToken(styles: CSSStyleDeclaration, name: string, fallback: string):
   return value || fallback;
 }
 
-export function readTerminalTheme(palette?: TerminalPalette): ITheme {
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function applyCursorOverrides(theme: ITheme, overrides?: { cursorColor?: string; cursorTextColor?: string }): ITheme {
+  const cursor = overrides?.cursorColor && HEX_COLOR.test(overrides.cursorColor) ? overrides.cursorColor : undefined;
+  const cursorAccent = overrides?.cursorTextColor && HEX_COLOR.test(overrides.cursorTextColor) ? overrides.cursorTextColor : undefined;
+  if (!cursor && !cursorAccent) return theme;
+  return {
+    ...theme,
+    ...(cursor ? { cursor } : {}),
+    ...(cursorAccent ? { cursorAccent } : {}),
+  };
+}
+
+export function readTerminalTheme(
+  palette?: TerminalPalette,
+  overrides?: { cursorColor?: string; cursorTextColor?: string },
+): ITheme {
   const preset = terminalPresetTheme(palette);
-  if (preset) return preset;
+  if (preset) return applyCursorOverrides(preset, overrides);
   if (typeof window === "undefined") {
-    return {
+    return applyCursorOverrides({
       background: "#15181e",
       foreground: "#e6e9ef",
       cursor: "#e6e9ef",
       cursorAccent: "#15181e",
       selectionBackground: "#334e73",
-    };
+    }, overrides);
   }
   const styles = getComputedStyle(document.documentElement);
-  return {
+  return applyCursorOverrides({
     background: readToken(styles, "--ds-terminal-bg", "#15181e"),
     foreground: readToken(styles, "--ds-terminal-fg", "#e6e9ef"),
     cursor: readToken(styles, "--ds-terminal-cursor", "#e6e9ef"),
@@ -63,7 +79,7 @@ export function readTerminalTheme(palette?: TerminalPalette): ITheme {
     brightMagenta: readToken(styles, "--ds-terminal-ansi-bright-magenta", "#d2b4ff"),
     brightCyan: readToken(styles, "--ds-terminal-ansi-bright-cyan", "#94e2d5"),
     brightWhite: readToken(styles, "--ds-terminal-ansi-bright-white", "#f0f1f4"),
-  };
+  }, overrides);
 }
 
 export function readTerminalFontFamily(customFamily?: string): string {

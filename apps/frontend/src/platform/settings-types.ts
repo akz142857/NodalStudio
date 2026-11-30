@@ -12,6 +12,7 @@ export type LogLevel = "error" | "warn" | "info" | "debug";
 export type ChangeNotificationLevel = "all" | "highRisk" | "off";
 export type UpdateChannel = "stable" | "beta";
 export type TerminalCursorStyle = "block" | "bar" | "underline";
+export type TerminalCursorInactiveStyle = "outline" | "block" | "bar" | "underline" | "none";
 export type TerminalPalette = "application" | "nord" | "solarizedLight";
 export interface TerminalSettings {
   fontFamily: string;
@@ -19,10 +20,14 @@ export interface TerminalSettings {
   cursorStyle: TerminalCursorStyle;
   cursorWidth?: number;
   cursorBlink: boolean;
+  cursorInactiveStyle?: TerminalCursorInactiveStyle;
+  cursorColor?: string;
+  cursorTextColor?: string;
   palette?: TerminalPalette;
   scrollback: number;
   defaultShell: string;
   copyOnSelect: boolean;
+  optionAsMeta?: boolean;
   defaultCwd?: string;
   customHomeDir?: string;
   useUserShellConfig?: boolean;

@@ -806,9 +806,14 @@
   pointer-events: none;
 }
 
+.terminal-xterm-host .xterm .xterm-helpers {
+  left: 0;
+}
+
 .terminal-xterm-host .xterm .composition-view {
   color: var(--ds-terminal-fg);
   background: var(--ds-terminal-bg);
+  border-bottom: 1px solid currentColor;
 }
 
 /* Find Bar */

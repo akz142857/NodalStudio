@@ -555,11 +555,71 @@ function SettingsContent({
                     onChange={(cursorWidth) => void saveTerminal({ cursorWidth: Number(cursorWidth) })}
                     options={[1, 2, 3, 4, 5].map((width) => [String(width), `${width} px`])} />
                   <ToggleRow label={t("settings.terminal.cursorBlink")} checked={term.cursorBlink} onChange={(cursorBlink) => void saveTerminal({ cursorBlink })} />
+                  <SelectRow
+                    label={t("settings.terminal.cursorInactiveStyle")}
+                    description={t("settings.terminal.cursorInactiveStyleHint")}
+                    value={term.cursorInactiveStyle ?? "outline"}
+                    onChange={(cursorInactiveStyle) => void saveTerminal({ cursorInactiveStyle: cursorInactiveStyle as NonNullable<AppSettings["terminal"]>["cursorInactiveStyle"] })}
+                    options={[
+                      ["outline", t("settings.terminal.cursorInactiveOutline")],
+                      ["none", t("settings.terminal.cursorInactiveNone")],
+                      ["block", t("settings.terminal.cursorBlock")],
+                      ["bar", t("settings.terminal.cursorBar")],
+                      ["underline", t("settings.terminal.cursorUnderline")],
+                    ]}
+                  />
+                  <div className="setting-row">
+                    <span>
+                      <strong>{t("settings.terminal.cursorColor")}</strong>
+                      <small>{t("settings.terminal.cursorColorHint")}</small>
+                    </span>
+                    <span className="terminal-color-control">
+                      <input
+                        type="color"
+                        aria-label={t("settings.terminal.cursorColor")}
+                        value={term.cursorColor || "#007aff"}
+                        onChange={(event) => void saveTerminal({ cursorColor: event.target.value })}
+                      />
+                      <code>{term.cursorColor || t("settings.terminal.colorThemeDefault")}</code>
+                      {term.cursorColor ? (
+                        <Button type="button" size="small" onClick={() => void saveTerminal({ cursorColor: "" })}>
+                          {t("settings.terminal.resetColor")}
+                        </Button>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="setting-row">
+                    <span>
+                      <strong>{t("settings.terminal.cursorTextColor")}</strong>
+                      <small>{t("settings.terminal.cursorTextColorHint")}</small>
+                    </span>
+                    <span className="terminal-color-control">
+                      <input
+                        type="color"
+                        aria-label={t("settings.terminal.cursorTextColor")}
+                        disabled={term.cursorStyle !== "block"}
+                        value={term.cursorTextColor || "#ffffff"}
+                        onChange={(event) => void saveTerminal({ cursorTextColor: event.target.value })}
+                      />
+                      <code>{term.cursorTextColor || t("settings.terminal.colorThemeDefault")}</code>
+                      {term.cursorTextColor ? (
+                        <Button type="button" size="small" onClick={() => void saveTerminal({ cursorTextColor: "" })}>
+                          {t("settings.terminal.resetColor")}
+                        </Button>
+                      ) : null}
+                    </span>
+                  </div>
                 </SettingsGroup>
                 <SettingsGroup title={t("settings.terminal.behaviorGroup")}>
                   <NumberRow label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => void saveTerminal({ scrollback })} />
                   <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => void saveTerminal({ defaultShell })} />
                   <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => void saveTerminal({ copyOnSelect })} />
+                  <ToggleRow
+                    label={t("settings.terminal.optionAsMeta")}
+                    description={t("settings.terminal.optionAsMetaHint")}
+                    checked={Boolean(term.optionAsMeta)}
+                    onChange={(optionAsMeta) => void saveTerminal({ optionAsMeta })}
+                  />
                 </SettingsGroup>
                 {isMas ? (
                   <SettingsGroup title={t("settings.terminal.sandboxGroup")}>
