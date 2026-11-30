@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { ActionIcon } from "./ActionIcon";
 import { ControlButton, Controls, useReactFlow, useStore, useStoreApi } from "@xyflow/react";
 import { MINIMAP_HEIGHT, MINIMAP_WIDTH } from "./DiagramMiniMap";
+import { appUiScale } from "./popup-layout";
 import "./canvas-toolbar.css";
 
 const canvasInset = 16;
@@ -15,7 +16,7 @@ function measureDock(dock: HTMLDivElement | null) {
   if (!dock || !surface?.classList.contains("schema-canvas-surface")) return;
   const canvas = surface.getBoundingClientRect();
   const rect = dock.getBoundingClientRect();
-  const scale = (surface.offsetWidth && canvas.width / surface.offsetWidth) || 1;
+  const scale = appUiScale();
   return { surface, canvas, rect, scale, inset: canvasInset * scale };
 }
 

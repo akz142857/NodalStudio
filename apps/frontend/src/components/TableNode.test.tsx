@@ -14,6 +14,29 @@ import { CanvasSettingsProvider } from "./CanvasSettingsContext";
 import { defaultAppSettings } from "../platform";
 
 describe("TableNode", () => {
+  it("opens table actions outside the clipped card and dismisses them when the canvas moves", () => {
+    const node = buildSchemaGraph(diagramAfter).nodes.find((item) => item.id === "public.orders")!;
+    const onOpenQuery = vi.fn();
+    const props = { ...node, data: { ...node.data, onOpenQuery }, dragging: false, zIndex: 0, isConnectable: false,
+      positionAbsoluteX: 0, positionAbsoluteY: 0 } as NodeProps<TableNodeType>;
+    const view = (zoom: number, viewportRevision = 0) => <ReactFlowProvider>
+      <TestZoom key={viewportRevision} zoom={zoom} /><TableNode {...props} />
+    </ReactFlowProvider>;
+    const { rerender } = render(view(1));
+    const card = screen.getByRole("article");
+    const trigger = screen.getByRole("button", { name: "Query orders" });
+    fireEvent.click(trigger);
+    expect(card).not.toContainElement(screen.getByRole("menu"));
+    rerender(view(1, 1));
+    expect(screen.getByRole("menu")).toBeVisible();
+    rerender(view(0.8, 1));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in Query" }));
+    expect(onOpenQuery).toHaveBeenCalledExactlyOnceWith(node.data.table);
+  });
+
   it("shows changed and historical fields beyond the ordinary column cap with explicit labels", () => {
     const graph = buildSchemaGraph(diagramAfter, { beforeSnapshot: diagramBefore, changeSet: diagramChangeSet, maxInitialColumns: 1 });
     const node = graph.nodes.find((item) => item.id === "public.orders")!;

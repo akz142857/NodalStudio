@@ -237,32 +237,6 @@
   cursor: pointer;
 }
 
-.table-node-actions [role="menu"] {
-  position: absolute;
-  z-index: 30;
-  top: 22px;
-  right: -4px;
-  width: max-content;
-  padding: 4px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-control);
-  background: var(--ds-surface);
-  box-shadow: 0 8px 24px rgb(32 40 52 / 18%);
-}
-
-.table-node-actions [role="menu"] button {
-  display: block;
-  width: 100%;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: var(--ds-radius-control);
-  color: var(--ds-text);
-  background: transparent;
-  cursor: pointer;
-}
-
-.table-node-actions [role="menu"] button:hover { background: var(--ds-selection); }
-
 .inspector-query-button {
   width: 100%;
   margin: 0 0 14px;

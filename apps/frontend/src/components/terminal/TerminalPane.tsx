@@ -846,9 +846,9 @@ export function TerminalPane({
           name={t("terminal.title")}
           showName={false}
           actions={paneMenuActions}
-          onClose={() => {
+          onClose={(restoreFocus) => {
             setPaneMenu(null);
-            terminalRef.current?.focus();
+            if (restoreFocus) terminalRef.current?.focus();
           }}
         />
       )}

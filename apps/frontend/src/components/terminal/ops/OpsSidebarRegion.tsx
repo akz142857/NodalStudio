@@ -82,6 +82,7 @@ export function OpsSidebarRegion({
     x?: number;
     y?: number;
     anchor?: HTMLElement;
+    origin?: HTMLElement;
     tag: OpsTag;
   } | null>(null);
 
@@ -308,7 +309,7 @@ export function OpsSidebarRegion({
         (event.clientX !== 0 || event.clientY !== 0);
       setTagMenu(
         isMouse
-          ? { x: event.clientX, y: event.clientY, tag }
+          ? { x: event.clientX, y: event.clientY, origin: event.currentTarget, tag }
           : { anchor: event.currentTarget, tag },
       );
     },
@@ -483,12 +484,13 @@ export function OpsSidebarRegion({
                 },
               },
             ]}
-            onClose={() => setTagMenu(null)}
+            onClose={(restoreFocus) => { setTagMenu(null); if (restoreFocus) tagMenu.anchor?.focus({ preventScroll: true }); }}
           />
         ) : (
           <SchemaObjectMenu
             x={tagMenu.x ?? 0}
             y={tagMenu.y ?? 0}
+            origin={tagMenu.origin}
             name={tagMenu.tag.name}
             actions={[
               {
@@ -510,7 +512,7 @@ export function OpsSidebarRegion({
                 },
               },
             ]}
-            onClose={() => setTagMenu(null)}
+            onClose={(restoreFocus) => { setTagMenu(null); if (restoreFocus) tagMenu.origin?.focus({ preventScroll: true }); }}
           />
         ))}
     </>

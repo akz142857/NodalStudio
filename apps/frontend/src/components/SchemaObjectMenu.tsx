@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "./popup-layout";
 
 type MenuItem = {
   id?: string;
@@ -10,6 +11,7 @@ type MenuItem = {
   separatorBefore?: boolean;
   checked?: boolean;
   leading?: ReactNode;
+  trailing?: ReactNode;
   checkbox?: boolean;
   run: () => void;
 };
@@ -30,49 +32,46 @@ function items(menu: HTMLElement | null) {
   ) ?? []);
 }
 
-function place(menu: HTMLElement, x: number, y: number, alignRight = false, anchorTop?: number) {
-  const scale = menu.offsetWidth ? menu.getBoundingClientRect().width / menu.offsetWidth || 1 : 1;
-  const left = x / scale - (alignRight ? menu.offsetWidth : 0);
-  menu.style.maxHeight = `${window.innerHeight / scale - 12}px`;
-  menu.style.left = `${Math.max(6, Math.min(left, window.innerWidth / scale - menu.offsetWidth - 6))}px`;
-  const bottom = window.innerHeight / scale - menu.offsetHeight - 6;
-  const above = anchorTop === undefined ? -1 : anchorTop / scale - menu.offsetHeight - 4;
-  const top = y / scale > bottom && above >= 6 ? above : y / scale;
-  menu.style.top = `${Math.max(6, Math.min(top, bottom))}px`;
-}
-
 /** Object actions live outside the scrolling sidebar; all coordinates respect UI zoom. */
-export function SchemaObjectMenu({ x = 0, y = 0, anchor, name, actions, onClose, showName = true, className, align = "end", portalHost }: MenuPosition & {
+export function SchemaObjectMenu({ x = 0, y = 0, anchor, origin, name, actions, onClose, showName = true, className, align = "end", portalHost }: MenuPosition & {
   name: string; actions: SchemaObjectMenuAction[]; onClose: (restoreFocus: boolean) => void;
   showName?: boolean; className?: string; align?: "start" | "end";
   portalHost?: HTMLElement;
+  origin?: HTMLElement;
 }) {
   const { t: bt } = useI18n();
   const surface = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const sub = useRef<HTMLDivElement>(null);
+  const originBounds = useRef<DOMRect>(undefined);
+  const submenuBounds = useRef<DOMRect>(undefined);
   const closeTimer = useRef<number>(undefined);
   const [submenu, setSubmenu] = useState<{ label: string; trigger: HTMLButtonElement; focus: boolean }>();
   const current = actions.find((action) => action.label === submenu?.label);
   useLayoutEffect(() => {
     const menu = root.current;
     if (!menu) return;
-    if (anchor) {
-      const rect = anchor.getBoundingClientRect();
+    const scale = appUiScale();
+    const rect = (anchor ?? origin)?.getBoundingClientRect();
+    originBounds.current = rect;
+    if (anchor && rect) {
+      const gap = 4 * scale;
       const alignRight = (align === "end") === (getComputedStyle(anchor).direction !== "rtl");
-      place(menu, alignRight ? rect.right : rect.left, rect.bottom + 4, alignRight, rect.top);
-    } else place(menu, x, y);
-    (items(menu)[0] ?? menu).focus();
-  }, [align, anchor, name, x, y]);
+      placeViewportMenu(menu, { x: alignRight ? rect.right : rect.left, y: rect.bottom + gap, inset: 6,
+        alignRight, above: rect.top - gap }, scale);
+    } else placeViewportMenu(menu, { x, y, inset: 6 }, scale);
+    focusMenuItem(menu, items(menu)[0] ?? menu);
+  }, [align, anchor, name, origin, x, y]);
   useLayoutEffect(() => {
     const menu = sub.current;
     if (!menu || !submenu || !root.current) return;
     const trigger = submenu.trigger.getBoundingClientRect();
+    submenuBounds.current = trigger;
     const parent = root.current.getBoundingClientRect();
     const bounds = menu.getBoundingClientRect();
     const entries = items(menu);
     const first = entries[0]?.getBoundingClientRect();
-    const scale = menu.offsetWidth ? bounds.width / menu.offsetWidth || 1 : 1;
+    const scale = appUiScale();
     const spaceRight = window.innerWidth - parent.right;
     const spaceLeft = parent.left;
     const needed = bounds.width + 5 * scale;
@@ -81,10 +80,10 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, name, actions, onClose,
       : spaceRight < needed && spaceLeft > spaceRight;
     // Align the first choice with the parent row and keep the menu edges connected.
     const top = first ? trigger.top + (trigger.height - first.height) / 2 - (first.top - bounds.top) : trigger.top;
-    place(menu, openLeft ? parent.left + scale : parent.right - scale, top, openLeft);
+    placeViewportMenu(menu, { x: openLeft ? parent.left + scale : parent.right - scale, y: top, alignRight: openLeft, inset: 6 }, scale);
     if (submenu.focus) {
       const selected = entries.find((entry) => entry.getAttribute("aria-checked") === "true");
-      (selected ?? entries[0] ?? menu).focus();
+      focusMenuItem(menu, selected ?? entries[0] ?? menu);
     }
   }, [submenu]);
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
@@ -94,12 +93,22 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, name, actions, onClose,
       if (!contains(event.target) && !(event.target instanceof Node && anchor?.contains(event.target))) onClose(false);
     };
     const dismiss = () => onClose(false);
-    const scroll = (event: Event) => { if (!contains(event.target)) dismiss(); };
+    const scroll = (event: Event) => {
+      if (contains(event.target)) {
+        if (event.target === root.current && submenu && submenuBounds.current && anchorMoved(submenu.trigger, submenuBounds.current)) {
+          if (sub.current?.contains(document.activeElement)) root.current?.focus({ preventScroll: true });
+          setSubmenu(undefined);
+        }
+        return;
+      }
+      const invoker = anchor ?? origin;
+      if (!invoker || (originBounds.current && anchorMoved(invoker, originBounds.current))) dismiss();
+    };
     document.addEventListener("pointerdown", outside);
     window.addEventListener("resize", dismiss);
     window.addEventListener("scroll", scroll, true);
     return () => { document.removeEventListener("pointerdown", outside); window.removeEventListener("resize", dismiss); window.removeEventListener("scroll", scroll, true); };
-  }, [anchor, onClose]);
+  }, [anchor, onClose, origin, submenu]);
   function navigate(event: KeyboardEvent<HTMLDivElement>, inSubmenu = false) {
     const enabled = items(event.currentTarget);
     const index = enabled.indexOf(document.activeElement as HTMLButtonElement);
@@ -116,7 +125,7 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, name, actions, onClose,
     const backKey = rtl ? "ArrowRight" : "ArrowLeft";
     window.clearTimeout(closeTimer.current);
     if (inSubmenu && (key === "Escape" || key === backKey)) {
-      submenu?.trigger.focus();
+      focusMenuItem(root.current, submenu?.trigger);
       setSubmenu(undefined);
     } else if (key === "Escape") {
       onClose(true);
@@ -127,7 +136,7 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, name, actions, onClose,
     } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) {
       const next = key === "Home" ? 0 : key === "End" ? enabled.length - 1
         : (index + (key === "ArrowDown" ? 1 : -1) + enabled.length) % enabled.length;
-      enabled[next]?.focus();
+      focusMenuItem(event.currentTarget, enabled[next]);
       if (!inSubmenu) setSubmenu(undefined);
     } else return;
     event.preventDefault();
@@ -160,11 +169,12 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, name, actions, onClose,
           {action.checked !== undefined && <span className="schema-menu-check" aria-hidden="true">{action.checked ? "✓" : ""}</span>}
           {action.leading && <span className="schema-menu-leading" aria-hidden="true">{action.leading}</span>}
           <span className="schema-menu-label">{action.label}</span>
+          {action.trailing}
         </button>}
     </Fragment>);
   }
 
-  return createPortal(<div ref={surface} className="schema-menu-surface" onContextMenu={(event) => event.preventDefault()}>
+  return createPortal(<div ref={surface} className="schema-menu-surface" onClick={(event) => event.stopPropagation()} onContextMenu={(event) => event.preventDefault()}>
     <div ref={root} className={className ? `schema-object-menu ${className}` : "schema-object-menu"} role="menu" tabIndex={-1} aria-label={bt("business.actionsForDetail", { value0: name })}
       style={{ left: x, top: y }} onKeyDown={(event) => navigate(event)}>
       {showName && <p>{name}</p>}{renderActions(actions)}

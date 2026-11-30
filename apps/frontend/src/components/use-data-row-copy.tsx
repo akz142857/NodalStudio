@@ -71,7 +71,7 @@ export function useDataRowCopy(scope: object | string | undefined) {
     statementAction(t("tableData.copyInsert"), visible.statements.insert),
     statementAction(t("tableData.copyUpdate"), visible.statements.update),
   ] : [];
-  const overlay = visible && <SchemaObjectMenu name={visible.name} x={visible.x} y={visible.y} showName={false}
+  const overlay = visible && <SchemaObjectMenu name={visible.name} x={visible.x} y={visible.y} origin={visible.row} showName={false}
     onClose={(restoreFocus) => {
       setMenu(undefined);
       if (restoreFocus && visible.row.isConnected) visible.row.focus({ preventScroll: true });

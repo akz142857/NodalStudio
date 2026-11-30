@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import type { TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { collectPaneIds, formatTabTitle } from "./terminal-tree";
 import type { TerminalPaneModel, TerminalTabModel } from "./terminal-types";
 
@@ -109,10 +110,9 @@ export function TerminalTabBar({
   onOpenSearch,
 }: TerminalTabBarProps) {
   const { t } = useI18n();
-  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [profileMenuAnchor, setProfileMenuAnchor] = useState<HTMLButtonElement>();
   const [dragGhost, setDragGhost] = useState<DragGhostState | undefined>(undefined);
   const barRef = useRef<HTMLDivElement>(null);
-  const profileWrapRef = useRef<HTMLDivElement>(null);
   const onReorderTabRef = useRef(onReorderTab);
   const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
   const suppressClickRef = useRef(false);
@@ -122,23 +122,6 @@ export function TerminalTabBar({
   }, [onReorderTab]);
 
   useEffect(() => () => cleanupDragRef.current?.(), []);
-
-  useEffect(() => {
-    if (!profileMenuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (profileWrapRef.current?.contains(event.target as Node | null)) return;
-      setProfileMenuOpen(false);
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setProfileMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [profileMenuOpen]);
 
   function startTabDrag(event: ReactPointerEvent<HTMLDivElement>, tab: TerminalTabModel, title: string) {
     if (event.button !== 0 || event.isPrimary === false) return;
@@ -380,7 +363,7 @@ export function TerminalTabBar({
       </div>
 
       <div className="terminal-tabbar-actions">
-        <div className="terminal-new-tab-group" ref={profileWrapRef}>
+        <div className="terminal-new-tab-group">
           <button
             type="button"
             className="terminal-bar-button"
@@ -402,36 +385,35 @@ export function TerminalTabBar({
                 className="terminal-bar-button terminal-profile-toggle"
                 aria-label={t("terminal.chooseShellProfile")}
                 aria-haspopup="menu"
-                aria-expanded={profileMenuOpen}
+                aria-expanded={Boolean(profileMenuAnchor)}
                 title={t("terminal.chooseShellProfile")}
-                onClick={() => setProfileMenuOpen((open) => !open)}
+                onClick={(event) => {
+                  const anchor = event.currentTarget;
+                  setProfileMenuAnchor((current) => current ? undefined : anchor);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowDown") return;
+                  event.preventDefault();
+                  setProfileMenuAnchor(event.currentTarget);
+                }}
               >
                 <ActionIcon name="chevronDown" />
               </button>
 
-              {profileMenuOpen && (
-                <div className="terminal-profile-popover" role="menu" aria-label={t("terminal.chooseShellProfile")}>
-                  {profiles.map((profile) => (
-                    <button
-                      key={profile.id}
-                      type="button"
-                      className="terminal-menu-item"
-                      role="menuitem"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        onCreateTab(profile.path);
-                      }}
-                    >
-                      <span className="terminal-menu-leading">
-                        <ActionIcon name="terminal" />
-                      </span>
-                      <span className="terminal-menu-label">{profile.label}</span>
-                      {profile.isDefault && (
-                        <span className="terminal-profile-default">{t("terminal.defaultBadge")}</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+              {profileMenuAnchor && (
+                <SchemaObjectMenu anchor={profileMenuAnchor} name={t("terminal.chooseShellProfile")} showName={false}
+                  className="terminal-profile-popover"
+                  actions={profiles.map((profile) => ({
+                    id: profile.id,
+                    label: profile.label,
+                    leading: <ActionIcon name="terminal" />,
+                    trailing: profile.isDefault ? <span className="terminal-profile-default">{t("terminal.defaultBadge")}</span> : undefined,
+                    run: () => onCreateTab(profile.path),
+                  }))}
+                  onClose={(restoreFocus) => {
+                    setProfileMenuAnchor(undefined);
+                    if (restoreFocus) profileMenuAnchor.focus({ preventScroll: true });
+                  }} />
               )}
             </>
           )}

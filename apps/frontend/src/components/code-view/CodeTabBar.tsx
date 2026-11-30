@@ -15,6 +15,7 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
+import { appUiScale } from "../popup-layout";
 import { CodeFileIcon } from "./CodeReviewReader";
 import { isCodeContextMenuKey } from "./use-code-context-menu";
 import {
@@ -266,9 +267,13 @@ export function CodeTabBar({
     const node = scrollRef.current;
     if (!node) return;
     const target = node.querySelector<HTMLElement>(".code-review-tab[data-active='true']");
-    if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-    }
+    if (!target) return;
+    const scale = appUiScale();
+    const left = node.getBoundingClientRect().left + node.clientLeft * scale;
+    const right = left + node.clientWidth * scale;
+    const bounds = target.getBoundingClientRect();
+    if (bounds.left < left || bounds.width > right - left) node.scrollBy?.({ left: (bounds.left - left) / scale, behavior: "smooth" });
+    else if (bounds.right > right) node.scrollBy?.({ left: (bounds.right - right) / scale, behavior: "smooth" });
   }, [active]);
 
   // Dismiss popovers on outside pointer-down or Escape.

@@ -74,6 +74,7 @@ import {
   inferredRelationshipRuleKey,
 } from "../graph/schema-graph";
 import { TableNode } from "./TableNode";
+import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { useFieldRowConnection } from "./use-field-row-connection";
 import { CanvasNavigationControls, CanvasToolbar } from "./CanvasToolbar";
 import { DiagramMiniMap } from "./DiagramMiniMap";
@@ -271,7 +272,7 @@ function SchemaCanvasInner({
   const [relationshipActionError, setRelationshipActionError] = useState("");
   const [connectionDragSource, setConnectionDragSource] = useState<RelationshipEndpoint>();
   const [selectedEdgeAnchor, setSelectedEdgeAnchor] = useState<{ edgeId: string; x: number; y: number }>();
-  const [columnContextMenu, setColumnContextMenu] = useState<{ x: number; y: number; source: RelationshipEndpoint }>();
+  const [columnContextMenu, setColumnContextMenu] = useState<{ x: number; y: number; origin: HTMLElement; source: RelationshipEndpoint }>();
   const relationshipsEditable = !readOnlyPreview && !changeSet && Boolean(onValidateLogicalRelationship && onCreateLogicalRelationship);
   const fieldConnection = useFieldRowConnection({
     enabled: relationshipsEditable && !spacePanMode && !boxSelectMode && !exportRendering && !interactionPaused && !relationshipDraft && !relationshipPickSource && !relationshipRebindSourceSelection,
@@ -1155,12 +1156,13 @@ function SchemaCanvasInner({
             ? event.target.closest<HTMLElement>("[data-column-name]")
             : null;
           const column = element?.dataset.columnName;
-          if (!column) return;
+          if (!element || !column) return;
           event.preventDefault();
           event.stopPropagation();
           setColumnContextMenu({
             x: event.clientX,
             y: event.clientY,
+            origin: element,
             source: { schema: node.data.schema, table: node.data.table.key.name, columns: [column] },
           });
         }}
@@ -1187,7 +1189,10 @@ function SchemaCanvasInner({
         onNodeDragStop={finishNodeDrag}
         onSelectionDragStart={() => { beginGeometryGesture("Move tables"); draggingRef.current = true; }}
         onSelectionDragStop={finishNodeDrag}
-        onMoveStart={(event) => { if (event) viewportGestureScope.current = layoutScope; }}
+        onMoveStart={(event) => {
+          setColumnContextMenu(undefined);
+          if (event) viewportGestureScope.current = layoutScope;
+        }}
         onMoveEnd={(_event, viewport) => {
           if (viewportGestureScope.current === layoutScope && layoutReady && !exportRendering) saveLayout(getNodes(), viewport);
           viewportGestureScope.current = undefined;
@@ -1205,21 +1210,20 @@ function SchemaCanvasInner({
       {renderCanvasToolbar()}
       <DiagramExportSurface ref={exportSurface} />
       {columnContextMenu ? (
-        <div className="relationship-context-menu" role="menu" style={{ left: columnContextMenu.x, top: columnContextMenu.y }}>
-          <button type="button" role="menuitem" onClick={() => {
+        <SchemaObjectMenu x={columnContextMenu.x} y={columnContextMenu.y} origin={columnContextMenu.origin}
+          name={columnContextMenu.source.columns[0]} showName={false} onClose={() => setColumnContextMenu(undefined)} actions={[
+          { label: bt("business.createLogicalRelationship"), run: () => {
             setRelationshipPickSource(columnContextMenu.source);
             setRelationshipPickExisting(undefined);
-            setColumnContextMenu(undefined);
-          }}>{bt("business.createLogicalRelationship")}</button>
-          <button type="button" role="menuitem" onClick={() => {
+          } },
+          { label: bt("business.showRelationships"), run: () => {
             const id = `${columnContextMenu.source.schema}.${columnContextMenu.source.table}`;
-            setColumnContextMenu(undefined);
             const related = edges.find((edge) =>
               (edge.source === id && edge.data?.sourceColumn === columnContextMenu.source.columns[0])
               || (edge.target === id && edge.data?.targetColumn === columnContextMenu.source.columns[0]));
             if (related) setSelectedEdgeId(related.id);
-          }}>{bt("business.showRelationships")}</button>
-        </div>
+          } },
+        ]} />
       ) : null}
       {relationshipRebindSourceSelection ? <div className="relationship-pick-hint">{bt("business.selectANewSourceFieldFor")} {relationshipRebindSourceSelection.name} <button type="button" onClick={() => setRelationshipRebindSourceSelection(undefined)}>{bt("business.cancel")}</button></div> : null}
       {relationshipPickSource ? <RelationshipTargetPicker snapshot={snapshot} source={relationshipPickSource} onSelect={chooseRelationshipTarget} onCancel={() => { setRelationshipPickSource(undefined); setRelationshipPickExisting(undefined); }} /> : null}

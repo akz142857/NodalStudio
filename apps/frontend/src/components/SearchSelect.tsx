@@ -2,6 +2,8 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { ActionIcon } from "./ActionIcon";
+import { anchorMoved, appUiScale, revealListItem } from "./popup-layout";
+import { usePopupPointerFocus } from "./use-popup-pointer-focus";
 import "./search-select.css";
 
 export interface SearchChoice {
@@ -64,6 +66,7 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState<number>();
   const open = Boolean(host && !disabled && !busy);
+  const pointerInPopup = usePopupPointerFocus(open, inputRef, listRef);
   const search = open ? query : "";
   const matches = useMemo(() => matchingChoices(options, search), [options, search]);
   const selected = options.find((option) => option.value === value);
@@ -94,11 +97,14 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
   useLayoutEffect(() => {
     const input = inputRef.current;
     const popup = popupRef.current;
-    const list = listRef.current;
-    if (!open || !input || !popup || !list) return;
+    if (!open || !input || !popup) return;
+    let anchorBounds: DOMRect;
     const update = () => {
-      const scale = popup.offsetWidth ? popup.getBoundingClientRect().width / popup.offsetWidth || 1 : 1;
+      // The app applies UI zoom to body. Measuring the popup itself feeds its
+      // rounded layout width back into the next position calculation.
+      const scale = appUiScale();
       const bounds = input.getBoundingClientRect();
+      anchorBounds = bounds;
       const viewportWidth = window.innerWidth / scale;
       const viewportHeight = window.innerHeight / scale;
       const top = bounds.top / scale;
@@ -108,8 +114,8 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
       popup.style.left = `${Math.max(viewportInset, Math.min(bounds.left / scale, viewportWidth - width - viewportInset))}px`;
       const above = top - viewportInset - popupGap;
       const below = viewportHeight - bottom - viewportInset - popupGap;
-      const contentHeight = popup.offsetHeight + list.scrollHeight - list.clientHeight;
-      const upward = below < Math.min(popupHeight, contentHeight) && above > below;
+      // Keep the same side of the input as results are filtered or loaded.
+      const upward = below < popupHeight && above > below;
       popup.style.maxHeight = `${Math.max(0, Math.min(popupHeight, upward ? above : below))}px`;
       popup.style.top = upward ? "auto" : `${bottom + popupGap}px`;
       popup.style.bottom = upward ? `${viewportHeight - top + popupGap}px` : "auto";
@@ -117,24 +123,30 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
     update();
     const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(update);
     resize?.observe(input);
-    resize?.observe(popup);
-    const dismissOutside = (event: Event) => {
+    resize?.observe(document.body);
+    const dismissOutside = (event: PointerEvent) => {
       if (event.target instanceof Node && event.target !== input && !popup.contains(event.target)) setHost(undefined);
     };
+    const dismissOnScroll = (event: Event) => {
+      if (event.target instanceof Node && popup.contains(event.target)) return;
+      // A scroll into view can dispatch after the click that opens the popup.
+      if (anchorMoved(input, anchorBounds)) setHost(undefined);
+    };
     window.addEventListener("resize", update);
-    window.addEventListener("scroll", dismissOutside, true);
-    document.addEventListener("pointerdown", dismissOutside);
+    window.addEventListener("scroll", dismissOnScroll, true);
+    document.addEventListener("pointerdown", dismissOutside, true);
     return () => {
       resize?.disconnect();
       window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", dismissOutside, true);
-      document.removeEventListener("pointerdown", dismissOutside);
+      window.removeEventListener("scroll", dismissOnScroll, true);
+      document.removeEventListener("pointerdown", dismissOutside, true);
     };
   }, [open, variant]);
 
   useLayoutEffect(() => {
-    if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: "nearest" });
-  }, [activeId, search]);
+    const list = listRef.current;
+    if (open) revealListItem(list, list?.children[active]);
+  }, [active, open, search]);
 
   return <div className="search-select" data-variant={variant}>
     {labelAction ? <div className="search-select-heading"><label htmlFor={id}>{label}</label>{labelAction}</div> : <label htmlFor={id}>{label}</label>}
@@ -146,9 +158,12 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
         aria-busy={busy || undefined} aria-disabled={busy || undefined} readOnly={busy}
         placeholder={open ? prompt : placeholder ?? prompt} value={open ? query : selectedLabel}
         title={open ? undefined : selectedLabel || undefined}
-        onFocus={(event) => expand(event.currentTarget)}
+        onFocus={(event) => { if (!open) expand(event.currentTarget); }}
         onClick={(event) => { if (!open) expand(event.currentTarget); }}
-        onBlur={() => setHost(undefined)}
+        onBlur={() => {
+          // The native scrollbar can take focus while its thumb is dragged.
+          if (!pointerInPopup.current) setHost(undefined);
+        }}
         onChange={(event) => {
           if (!open) expand(event.currentTarget);
           setQuery(event.target.value);

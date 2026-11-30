@@ -4,6 +4,7 @@ import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent as Re
 import { createPortal } from "react-dom";
 import type { LogicalRelationship } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
+import { appUiScale } from "../popup-layout";
 import { RelationshipEndpoints } from "./RelationshipPresentation";
 import { relationshipCardinalityLabel, relationshipStatusLabels } from "./relationship-labels";
 import "./relationships.css";
@@ -47,8 +48,7 @@ export function RelationshipInspector({
   const measurePanel = useCallback(() => {
     const inspector = inspectorRef.current;
     if (!inspector) return;
-    // The app scales document.body with CSS zoom; pointer coordinates are unscaled viewport pixels.
-    const scale = Number.parseFloat(getComputedStyle(document.body).zoom) || 1;
+    const scale = appUiScale();
     inspector.style.maxWidth = `${Math.max(0, window.innerWidth - 24) / scale}px`;
     inspector.style.maxHeight = `${Math.max(0, window.innerHeight - 24) / scale}px`;
     const bounds = inspector.getBoundingClientRect();

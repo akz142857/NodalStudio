@@ -7,6 +7,8 @@ import type { CodeDefinitionPosition, CodeReviewPlatform, CodeSearchMatch } from
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { Segmented } from "../Segmented";
+import { appUiScale, revealListItem } from "../popup-layout";
+import { usePopupPointerFocus } from "../use-popup-pointer-focus";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 
@@ -82,7 +84,10 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
 }) {
   const { t } = useI18n();
   const listId = useId();
+  const localField = useRef<HTMLInputElement>(null);
+  const input = fieldRef ?? localField;
   const results = useRef<HTMLDivElement>(null);
+  usePopupPointerFocus(true, input, results);
   const contextMenu = useCodeContextMenu();
   const [submitted, setSubmitted] = useState(query);
   const [selectedHit, setSelectedHit] = useState(0);
@@ -115,8 +120,9 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   const activeHit = Math.min(selectedHit, hits.length - 1);
 
   useLayoutEffect(() => {
-    results.current?.querySelector("[aria-selected=true]")?.scrollIntoView?.({ block: "nearest" });
-  }, [activeHit, inPopup]);
+    const list = results.current;
+    if (activeHit >= 0) revealListItem(list, list?.querySelector("[aria-selected=true]"));
+  }, [activeHit, inPopup, hits]);
 
   const refreshContent = () => {
     if (!query.trim()) return;
@@ -167,7 +173,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   const body = <>
     <div className="code-quick-open-field">
       <ActionIcon name="search" />
-      <input ref={fieldRef} data-modal-focus={autoFocus || undefined} data-code-content-field role="combobox"
+      <input ref={input} data-modal-focus={autoFocus || undefined} data-code-content-field role="combobox"
         aria-expanded={hits.length > 0} aria-autocomplete="list" aria-controls={listId}
         aria-activedescendant={activeHit < 0 ? undefined : `${listId}-${activeHit}`}
         maxLength={128} aria-label={t("codeReview.projectContent")} placeholder={t("codeReview.contentPlaceholder")} value={query}
@@ -222,11 +228,13 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
   const listId = useId();
   const field = useRef<HTMLInputElement>(null);
   const popup = useRef<HTMLDivElement>(null);
+  const fileResults = useRef<HTMLUListElement>(null);
   const contextMenu = useCodeContextMenu();
   const [mode, setMode] = useState<"files" | "content">("files");
   const [fileQuery, setFileQuery] = useState("");
   const [selectedFile, setSelectedFile] = useState(0);
   const searchingContent = mode === "content";
+  usePopupPointerFocus(visible && !searchingContent, field, fileResults);
 
   useLayoutEffect(() => {
     if (visible) field.current?.focus({ preventScroll: true });
@@ -238,13 +246,14 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
     const trigger = anchor?.current;
     if (!visible || !panel || !overlay || !trigger) return;
     const update = () => {
-      if (!overlay.clientWidth) return;
       const rect = trigger.getBoundingClientRect();
       const viewport = overlay.getBoundingClientRect();
-      const scale = viewport.width / overlay.clientWidth || 1;
+      const scale = appUiScale();
+      const viewportWidth = viewport.width / scale;
       const gutter = 12;
-      const width = Math.min(Math.max(rect.width / scale, 480), 720, overlay.clientWidth - gutter * 2);
-      const left = Math.max(gutter, Math.min((rect.left - viewport.left) / scale, overlay.clientWidth - width - gutter));
+      if (viewportWidth <= gutter * 2) return;
+      const width = Math.min(Math.max(rect.width / scale, 480), 720, viewportWidth - gutter * 2);
+      const left = Math.max(gutter, Math.min((rect.left - viewport.left) / scale, viewportWidth - width - gutter));
       panel.style.setProperty("--code-quick-open-top", `${Math.max(4, (rect.top - viewport.top) / scale - 7)}px`);
       panel.style.setProperty("--code-quick-open-width", `${width}px`);
       panel.style.setProperty("--code-quick-open-left", `${left}px`);
@@ -298,6 +307,11 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
   const activeFile = Math.min(selectedFile, matches.length - 1);
   const fileListId = `${listId}-files`;
 
+  useLayoutEffect(() => {
+    const list = fileResults.current;
+    if (visible && !searchingContent && activeFile >= 0) revealListItem(list, list?.children[activeFile]);
+  }, [activeFile, matches, searchingContent, visible]);
+
   const closePopup = () => {
     contextMenu.close();
     setFileQuery("");
@@ -324,8 +338,6 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
       default: return;
     }
     event.preventDefault();
-    if (event.key !== "Enter") requestAnimationFrame(() =>
-      document.getElementById(fileListId)?.querySelector("[aria-selected=true]")?.scrollIntoView?.({ block: "nearest" }));
   }
 
   if (!visible) return null;
@@ -350,7 +362,7 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
           {api.searchContent && <Segmented className="code-quick-open-scope" label={t("codeReview.searchScope")} value={mode}
             options={[{ value: "files", label: t("codeReview.searchFilesScope") }, { value: "content", label: t("codeReview.projectContent") }]}
             onChange={setMode} />}
-          <ul id={fileListId} role="listbox" aria-label={t("codeReview.searchFilesScope")}>
+          <ul ref={fileResults} id={fileListId} role="listbox" aria-label={t("codeReview.searchFilesScope")}>
             {matches.map((path, position) => <li key={path} id={`${fileListId}-${position}`} role="option" aria-selected={position === activeFile}
               tabIndex={onRevealInFinder ? -1 : undefined}
               onContextMenu={onRevealInFinder ? (event) => contextMenu.showFinder(event, path, () => onRevealInFinder(path)) : undefined}

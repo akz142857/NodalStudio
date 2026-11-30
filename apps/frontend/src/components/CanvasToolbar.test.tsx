@@ -20,11 +20,9 @@ describe("canvas toolbar", () => {
   it.each([0.8, 1, 1.5])("clears the toolbar when its width changes at %s UI scale", (scale) => {
     let resize = () => {}; const observed: Element[] = [];
     vi.stubGlobal("ResizeObserver", class { constructor(callback: () => void) { resize = callback; } observe(element: Element) { observed.push(element); } disconnect() {} });
+    document.body.style.zoom = String(scale);
     let wide = false;
     const bounds = (x: number, y: number, width: number, height: number) => new DOMRect(x * scale, y * scale, width * scale, height * scale);
-    const offset = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
-      return this.classList.contains("schema-canvas-surface") ? 900 : 0;
-    });
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains("schema-canvas-surface")) return bounds(0, 0, 900, 700);
       if (this.classList.contains("canvas-command-dock") && this.querySelector(".canvas-command-bar")) return bounds(300, 640, wide ? 500 : 300, 44);
@@ -40,7 +38,7 @@ describe("canvas toolbar", () => {
       wide = false; fireEvent.click(screen.getByRole("button", { name: "Collapse canvas toolbar" }));
       expect(parseFloat(surface.style.getPropertyValue("--canvas-minimap-bottom"))).toBeCloseTo(16);
       unmount();
-    } finally { rect.mockRestore(); offset.mockRestore(); vi.unstubAllGlobals(); }
+    } finally { rect.mockRestore(); document.body.style.removeProperty("zoom"); vi.unstubAllGlobals(); }
   });
   it("slides the minimap clear of an open panel when there is no room above it", () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
@@ -67,6 +65,7 @@ describe("canvas toolbar", () => {
   });
   it("drags and clamps the dock at the app scale, keeps its place when collapsed and resets by keyboard", () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    document.body.style.zoom = "2";
     try {
       render(<div className="schema-canvas-surface"><Fixture /></div>);
       const grip = screen.getByRole("group", { name: "Move canvas toolbar" });
@@ -74,7 +73,6 @@ describe("canvas toolbar", () => {
       const area = dock.parentElement!;
       const capture = vi.fn();
       Object.defineProperty(grip, "setPointerCapture", { value: capture });
-      Object.defineProperty(area, "offsetWidth", { value: 600 });
       vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 100, 1200, 800));
       vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(new DOMRect(500, 788, 400, 80));
       expect(dock.style.getPropertyValue("--canvas-dock-y")).toBe("1");
@@ -95,7 +93,7 @@ describe("canvas toolbar", () => {
       fireEvent.keyDown(screen.getByRole("group", { name: "Move canvas toolbar" }), { key: "Home" });
       expect(dock.style.getPropertyValue("--canvas-dock-x")).toBe("0.5");
       expect(dock.style.getPropertyValue("--canvas-dock-y")).toBe("1");
-    } finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+    } finally { vi.restoreAllMocks(); document.body.style.removeProperty("zoom"); vi.unstubAllGlobals(); }
   });
   it("collapses the entire dock without changing selection, and restores access to every action", () => {
     render(<Fixture />);

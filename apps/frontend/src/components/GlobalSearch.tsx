@@ -1,9 +1,11 @@
-import { useEffect, useId, useMemo, type RefObject } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import type { DatabaseSnapshot, TableDefinition } from "../platform";
 import { searchSchema, type SchemaSearchResult, type SearchContext } from "../graph/schema-search";
 import type { Translate } from "../i18n";
 import { ActionIcon } from "./ActionIcon";
 import { useSchemaSearch, type SchemaSearchStore } from "./schema-search-store";
+import { revealListItem } from "./popup-layout";
+import { usePopupPointerFocus } from "./use-popup-pointer-focus";
 
 export interface GlobalSearchProps {
   store: SchemaSearchStore;
@@ -25,19 +27,22 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   const active = useSchemaSearch(store, (state) => state.active);
   const { setQuery, setOpen, setActive } = store.getState();
   const searchListId = useId();
+  const results = useRef<HTMLDivElement>(null);
+  const pointerSelection = useRef(false);
   const schemaSearchResults = useMemo(() => searchSchema(snapshot, query, 10, context), [context, query, snapshot]);
   const showSearchResults = open && Boolean(query.trim());
+  const pointerInResults = usePopupPointerFocus(showSearchResults, inputRef, results);
   const searchIndex = Math.min(active, Math.max(0, schemaSearchResults.length - 1));
   const selectedSearchResult = schemaSearchResults[searchIndex];
   const searchMatch = selectedSearchResult?.match;
   const activeSearchOption = showSearchResults && selectedSearchResult ? `${searchListId}-${searchIndex}` : undefined;
-  useEffect(() => {
-    if (activeSearchOption) document.getElementById(activeSearchOption)?.scrollIntoView?.({ block: "nearest" });
-  }, [activeSearchOption, query]);
+  useLayoutEffect(() => {
+    if (activeSearchOption && !pointerSelection.current) revealListItem(results.current, results.current?.children[searchIndex]);
+  }, [activeSearchOption, query, searchIndex]);
 
   return (
     <div className="global-search" onBlur={(event) => {
-      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      if (!pointerInResults.current && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
     }} onKeyDown={(event) => {
       if (event.key !== "Escape" || !showSearchResults || event.target === inputRef.current) return;
       event.preventDefault();
@@ -57,8 +62,9 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         aria-activedescendant={activeSearchOption}
         placeholder={t("navigation.searchTableFieldOrTerm")}
         value={query}
-        onFocus={() => setOpen(true)}
+        onFocus={() => { pointerSelection.current = false; setOpen(true); }}
         onChange={(event) => {
+          pointerSelection.current = false;
           setQuery(event.target.value);
           setActive(0);
           setOpen(true);
@@ -72,10 +78,12 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
             setQuery("");
           } else if (event.key === "ArrowDown" && schemaSearchResults.length) {
             event.preventDefault();
+            pointerSelection.current = false;
             setActive(showSearchResults ? (searchIndex + 1) % schemaSearchResults.length : 0);
             setOpen(true);
           } else if (event.key === "ArrowUp" && schemaSearchResults.length) {
             event.preventDefault();
+            pointerSelection.current = false;
             setActive(showSearchResults ? (searchIndex - 1 + schemaSearchResults.length) % schemaSearchResults.length : schemaSearchResults.length - 1);
             setOpen(true);
           } else if (event.key === "Enter" && showSearchResults && selectedSearchResult) {
@@ -87,7 +95,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
       />
       {showSearchResults ? <div className="global-search-panel ds-surface">
         {snapshot ? <div className="global-search-scope">{t("navigation.searchInDatabase", { value0: snapshot.database.name })}</div> : null}
-        <div className="global-search-results" id={searchListId} role={schemaSearchResults.length ? "listbox" : "status"} aria-label={t("navigation.schemaSearchResults")}>
+        <div ref={results} className="global-search-results" id={searchListId} role={schemaSearchResults.length ? "listbox" : "status"} aria-label={t("navigation.schemaSearchResults")}>
         {schemaSearchResults.length ? schemaSearchResults.map((result, index) => <button
           type="button"
           role="option"
@@ -95,7 +103,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
           tabIndex={-1}
           aria-selected={index === searchIndex}
           key={`${result.schema}.${result.table.key.name}`}
-          onPointerEnter={() => setActive(index)}
+          onPointerMove={() => { pointerSelection.current = true; setActive(index); }}
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => onLocate(result)}
         >

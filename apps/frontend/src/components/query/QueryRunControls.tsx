@@ -2,6 +2,7 @@ import { useI18n } from "../../i18n";
 import { useEffect, useId, useRef, useState } from "react";
 import { queryKeys, queryMenuKeys } from "./query-shortcuts";
 import { ActionIcon } from "../ActionIcon";
+import { focusMenuItem } from "../popup-layout";
 
 const actionLabels = {
   query: "queryExecution.runQuery",
@@ -35,16 +36,16 @@ export function QueryRunControls(props: Actions) {
   const id = useId();
   useEffect(() => {
     if (!open) return;
-    menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    focusMenuItem(menu.current, menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? undefined);
     const outside = (event: PointerEvent) => { if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false); };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
   }, [open]);
-  function perform(action: () => void) { setOpen(false); trigger.current?.focus(); action(); }
+  function perform(action: () => void) { setOpen(false); trigger.current?.focus({ preventScroll: true }); action(); }
   return <div className="query-execution-controls" role="group" aria-label={bt("business.queryExecution")} ref={root}
     data-executing={props.executing || undefined} data-unavailable={props.disabled && !props.executing || undefined}
     onBlur={(event) => { if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(false); }} onKeyDown={(event) => {
-    if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus(); }
+    if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus({ preventScroll: true }); }
   }}>
     {props.executing ? <button type="button" className="query-cancel" title={bt("business.stopDetail", { value0: queryKeys.stop })} onClick={props.onStop}><ActionIcon name="stop" />{bt("business.stop")} <kbd>{queryKeys.stop}</kbd></button>
       : <button type="button" className="query-run" disabled={props.disabled} aria-haspopup={props.action === "ddl" ? "dialog" : undefined}

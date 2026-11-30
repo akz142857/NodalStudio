@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "./CommandPalette";
 import { formatCommandShortcut } from "./command-shortcuts";
@@ -43,6 +43,31 @@ describe("CommandPalette", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+  });
+
+  it("reveals a keyboard selection inside the results without scrolling for pointer highlights", () => {
+    render(<CommandPalette commands={[
+      { ...settingsCommand, id: "first", label: "First command", keywords: "" },
+      { ...settingsCommand, id: "second", label: "Second command", keywords: "" },
+    ]} onRun={vi.fn()} onClose={vi.fn()} />);
+    const input = screen.getByRole("combobox");
+    const list = screen.getByRole("listbox");
+    const second = screen.getByRole("option", { name: "Second command" });
+    Object.defineProperty(list, "clientHeight", { value: 40 });
+    const rect = vi.spyOn(second, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 40, 100, 20));
+    try {
+      fireEvent.pointerMove(second);
+      expect(input).toHaveAttribute("aria-activedescendant", second.id);
+      expect(list.scrollTop).toBe(0);
+      fireEvent.keyDown(input, { key: "Home" });
+      fireEvent.keyDown(input, { key: "End" });
+      expect(input).toHaveAttribute("aria-activedescendant", second.id);
+      expect(list.scrollTop).toBe(20);
+      fireEvent.pointerDown(list);
+      act(() => screen.getByRole("dialog").focus());
+      fireEvent.pointerUp(window);
+      expect(input).toHaveFocus();
+    } finally { rect.mockRestore(); }
   });
 
   it("formats shortcuts for the active operating system", () => {

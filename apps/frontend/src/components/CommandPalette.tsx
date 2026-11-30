@@ -1,8 +1,10 @@
 import { useI18n } from "../i18n";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { formatCommandShortcut } from "./command-shortcuts";
+import { revealListItem } from "./popup-layout";
+import { usePopupPointerFocus } from "./use-popup-pointer-focus";
 
 const groups = ["view", "structure", "settings"] as const;
 
@@ -22,6 +24,10 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const listId = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
+  usePopupPointerFocus(true, input, results);
+  const pointerSelection = useRef(false);
   const sections = useMemo(() => {
     const terms = query.trim().toLowerCase().split(/\s+/);
     return groups.map((group) => ({
@@ -33,9 +39,9 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
   const filtered = sections.flatMap((section) => section.commands);
   const selected = filtered[Math.min(index, filtered.length - 1)];
   const selectedId = selected && `${listId}-${selected.id}`;
-  useEffect(() => {
-    if (selectedId) document.getElementById(selectedId)?.scrollIntoView?.({ block: "nearest" });
-  }, [selectedId]);
+  useLayoutEffect(() => {
+    if (selectedId && !pointerSelection.current) revealListItem(results.current, document.getElementById(selectedId));
+  }, [query, selectedId]);
 
   function activate(command: AppCommand<Id>) {
     onClose();
@@ -50,18 +56,20 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
       <section className="command-palette ds-surface">
         <div className="command-search">
           <ActionIcon name="search" />
-          <input data-modal-focus type="search" role="combobox" aria-label={t("navigation.findACommand")}
+          <input ref={input} data-modal-focus type="search" role="combobox" aria-label={t("navigation.findACommand")}
             value={query} aria-autocomplete="list" autoComplete="off"
             aria-expanded={filtered.length > 0} aria-controls={filtered.length ? listId : undefined} aria-activedescendant={selectedId}
-            onChange={(event) => { setQuery(event.target.value); setIndex(0); }} placeholder={t("navigation.typeACommand")} onKeyDown={(event) => {
+            onChange={(event) => { pointerSelection.current = false; setQuery(event.target.value); setIndex(0); }} placeholder={t("navigation.typeACommand")} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || !filtered.length) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
+              pointerSelection.current = false;
               const step = event.key === "ArrowDown" ? 1 : -1;
               setIndex((previous) => (Math.min(previous, filtered.length - 1) + step + filtered.length) % filtered.length);
             } else if (event.key === "Home" || event.key === "End") {
               if (query) return;
               event.preventDefault();
+              pointerSelection.current = false;
               setIndex(event.key === "Home" ? 0 : filtered.length - 1);
             } else if (event.key === "Enter" && selected) {
               event.preventDefault();
@@ -72,7 +80,7 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
             <ActionIcon name="close" />
           </button>
         </div>
-        <div className="command-results" id={listId} role={filtered.length ? "listbox" : "status"} aria-label={t("navigation.commandPalette")}>
+        <div ref={results} className="command-results" id={listId} role={filtered.length ? "listbox" : "status"} aria-label={t("navigation.commandPalette")}>
           {sections.map(({ group, commands: sectionCommands }) => {
             const groupId = `${listId}-${group}`;
             return <div className="command-group" role="group" aria-labelledby={groupId} key={group}>
@@ -81,7 +89,7 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
                 const id = `${listId}-${command.id}`;
                 return <button type="button" role="option" tabIndex={-1} id={id} aria-label={command.label}
                   aria-describedby={command.shortcut ? `${id}-shortcut` : undefined} aria-selected={command === selected}
-                  key={command.id} onPointerMove={() => setIndex(filtered.indexOf(command))}
+                  key={command.id} onPointerMove={() => { pointerSelection.current = true; setIndex(filtered.indexOf(command)); }}
                   onMouseDown={(event) => event.preventDefault()} onClick={() => activate(command)}>
                   <ActionIcon name={command.icon} /><span>{command.label}</span>
                   {command.shortcut ? <kbd id={`${id}-shortcut`}>{formatCommandShortcut(command.shortcut)}</kbd> : null}

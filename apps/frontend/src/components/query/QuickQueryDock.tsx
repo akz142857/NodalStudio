@@ -116,7 +116,7 @@ function QuickQueryEditor({ platform, sourceId, sql, onChange, onResult, positio
   const [expanded, setExpanded] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [dockTarget, setDockTarget] = useState(false);
-  const [positionMenu, setPositionMenu] = useState<{ x: number; y: number }>();
+  const [positionMenu, setPositionMenu] = useState<HTMLButtonElement>();
   const [output, setOutput] = useState<Output>();
   const busy = output?.kind === "running" || output?.kind === "stopping";
 
@@ -274,9 +274,9 @@ function QuickQueryEditor({ platform, sourceId, sql, onChange, onResult, positio
         <button ref={positionButton} type="button" className="ds-button quick-query-position" data-variant="ghost"
           title={t("tableData.quickQueryPosition")} aria-label={t("tableData.quickQueryPosition")}
           aria-haspopup="menu" aria-expanded={Boolean(positionMenu)}
-          onPointerDown={(event) => { if (positionMenu) event.stopPropagation(); }} onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect();
-            setPositionMenu((current) => current ? undefined : { x: rect.left, y: rect.bottom });
+          onClick={(event) => {
+            const button = event.currentTarget;
+            setPositionMenu((current) => current ? undefined : button);
           }}><ActionIcon name="more" /></button>
       </div>
       <div id={panelId} className="quick-query-panel" hidden={!expanded}>
@@ -312,7 +312,7 @@ function QuickQueryEditor({ platform, sourceId, sql, onChange, onResult, positio
       {expanded && !docked && corners.map((corner) => <span key={corner} aria-hidden="true" className="quick-query-resize" data-corner={corner}
         title={t("tableData.quickQueryResize")} onPointerDown={(event) => startResize(event, corner)} onPointerMove={resizePanel}
         onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={endResize} />)}
-      {positionMenu && <SchemaObjectMenu {...positionMenu} name={t("tableData.quickQueryPosition")} showName={false}
+      {positionMenu && <SchemaObjectMenu anchor={positionMenu} align="start" name={t("tableData.quickQueryPosition")} showName={false}
         actions={[
           { label: t(docked ? "tableData.quickQueryFloat" : "tableData.quickQueryDockTop"), run: () => onDockChange(!docked) },
           ...positions.map(({ label, x, y }, index) => ({

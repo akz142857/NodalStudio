@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "../popup-layout";
 import {
   TERMINAL_TAB_COLORS,
   type SplitSide,
@@ -13,6 +14,7 @@ import {
 export interface TerminalTabMenuProps {
   x: number;
   y: number;
+  origin: HTMLElement;
   tab: TerminalTabModel;
   canCloseOthers: boolean;
   onSplit: (side: SplitSide) => void;
@@ -25,18 +27,10 @@ export interface TerminalTabMenuProps {
   onDismiss: (restoreFocus: boolean) => void;
 }
 
-function clampPosition(menu: HTMLElement, x: number, y: number) {
-  const rect = menu.getBoundingClientRect();
-  const scale = menu.offsetWidth ? rect.width / menu.offsetWidth || 1 : 1;
-  const maxX = Math.max(8, window.innerWidth / scale - menu.offsetWidth - 8);
-  const maxY = Math.max(8, window.innerHeight / scale - menu.offsetHeight - 8);
-  menu.style.left = `${Math.max(8, Math.min(x / scale, maxX))}px`;
-  menu.style.top = `${Math.max(8, Math.min(y / scale, maxY))}px`;
-}
-
 export function TerminalTabMenu({
   x,
   y,
+  origin,
   tab,
   canCloseOthers,
   onSplit,
@@ -53,26 +47,33 @@ export function TerminalTabMenu({
   const rootRef = useRef<HTMLDivElement>(null);
   const subRef = useRef<HTMLDivElement>(null);
   const splitTriggerRef = useRef<HTMLButtonElement>(null);
+  const originBounds = useRef<DOMRect>(undefined);
+  const splitBounds = useRef<DOMRect>(undefined);
   const closeSubTimer = useRef<number | undefined>(undefined);
   const [splitSubOpen, setSplitSubOpen] = useState(false);
 
   useLayoutEffect(() => {
     const menu = rootRef.current;
     if (!menu) return;
-    clampPosition(menu, x, y);
+    originBounds.current = origin.getBoundingClientRect();
+    placeViewportMenu(menu, { x, y, inset: 8 });
     const first = menu.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
-    (first ?? menu).focus();
-  }, [x, y]);
+    focusMenuItem(menu, first ?? menu);
+  }, [origin, x, y]);
 
   useLayoutEffect(() => {
     if (!splitSubOpen || !subRef.current || !rootRef.current || !splitTriggerRef.current) return;
     const sub = subRef.current;
     const parentRect = rootRef.current.getBoundingClientRect();
     const triggerRect = splitTriggerRef.current.getBoundingClientRect();
+    splitBounds.current = triggerRect;
     const subRect = sub.getBoundingClientRect();
-    const openLeft = window.innerWidth - parentRect.right < subRect.width + 12 && parentRect.left > subRect.width + 12;
-    const left = openLeft ? parentRect.left - subRect.width - 4 : parentRect.right + 4;
-    clampPosition(sub, left, triggerRect.top - 4);
+    const scale = appUiScale();
+    const spaceRight = window.innerWidth - parentRect.right;
+    const spaceLeft = parentRect.left;
+    const openLeft = spaceRight < subRect.width + 8 * scale && spaceLeft > spaceRight;
+    const x = openLeft ? parentRect.left + scale : parentRect.right - scale;
+    placeViewportMenu(sub, { x, y: triggerRect.top - 4 * scale, alignRight: openLeft, inset: 8 }, scale);
   }, [splitSubOpen]);
 
   useEffect(() => () => window.clearTimeout(closeSubTimer.current), []);
@@ -84,13 +85,25 @@ export function TerminalTabMenu({
       onDismiss(false);
     };
     const onWindowDismiss = () => onDismiss(false);
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && (rootRef.current?.contains(target) || subRef.current?.contains(target))) {
+        const trigger = splitTriggerRef.current;
+        if (target === rootRef.current && trigger && splitBounds.current && anchorMoved(trigger, splitBounds.current)) {
+          if (subRef.current?.contains(document.activeElement)) rootRef.current?.focus({ preventScroll: true });
+          setSplitSubOpen(false);
+        }
+      } else if (originBounds.current && anchorMoved(origin, originBounds.current)) onDismiss(false);
+    };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("resize", onWindowDismiss);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("resize", onWindowDismiss);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [onDismiss]);
+  }, [onDismiss, origin]);
 
   function openSubmenu() {
     window.clearTimeout(closeSubTimer.current);
@@ -103,11 +116,17 @@ export function TerminalTabMenu({
   }
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "Tab") {
+      onDismiss(true);
+      event.stopPropagation();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       if (splitSubOpen) {
         setSplitSubOpen(false);
-        splitTriggerRef.current?.focus();
+        focusMenuItem(rootRef.current, splitTriggerRef.current ?? undefined);
       } else {
         onDismiss(true);
       }
@@ -118,23 +137,24 @@ export function TerminalTabMenu({
     );
     if (!items.length) return;
     const index = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      items[(index + 1) % items.length]?.focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      items[(index - 1 + items.length) % items.length]?.focus();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = index < 0 ? (step === 1 ? 0 : items.length - 1) : (index + step + items.length) % items.length;
+      focusMenuItem(event.currentTarget, items[next]);
     } else if (event.key === "ArrowRight" && document.activeElement === splitTriggerRef.current) {
       event.preventDefault();
       setSplitSubOpen(true);
       requestAnimationFrame(() => {
-        subRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+        const sub = subRef.current;
+        if (sub) focusMenuItem(sub, sub.querySelector<HTMLButtonElement>('[role="menuitem"]') ?? undefined);
       });
     } else if (event.key === "ArrowLeft" && splitSubOpen && event.currentTarget === subRef.current) {
       event.preventDefault();
       setSplitSubOpen(false);
-      splitTriggerRef.current?.focus();
-    }
+      focusMenuItem(rootRef.current, splitTriggerRef.current ?? undefined);
+    } else return;
+    event.stopPropagation();
   }
 
   const closeShortcut = formatCommandShortcut(apple ? "Mod+W" : "Ctrl+Shift+W", apple);

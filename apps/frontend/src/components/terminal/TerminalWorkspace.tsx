@@ -539,6 +539,7 @@ export function TerminalWorkspace({
         <TerminalTabMenu
           x={tabMenu.x}
           y={tabMenu.y}
+          origin={tabMenu.trigger}
           tab={menuTab}
           canCloseOthers={canCloseOthers}
           onSplit={(side) => {

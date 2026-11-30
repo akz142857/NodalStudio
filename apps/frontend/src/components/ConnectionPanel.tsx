@@ -649,7 +649,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
           </Button>
         </div>
       </div> : null}
-      {visibleMenu ? <SchemaObjectMenu x={visibleMenu.x} y={visibleMenu.y}
+      {visibleMenu ? <SchemaObjectMenu x={visibleMenu.x} y={visibleMenu.y} origin={visibleMenu.trigger}
         name={menuProfile?.displayName ?? bt("serverConnection.connections")}
         actions={[
           { label: bt("business.newConnection"), disabled: !enabled || pending, run: openCreateDialog },
@@ -657,7 +657,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
           { label: bt("business.refreshSchema"), separatorBefore: true, disabled: !activeProfile || !onRefresh || refreshDisabled || pending, run: () => onRefresh?.() },
         ]} onClose={(restoreFocus) => {
           setMenu(undefined);
-          if (restoreFocus) (visibleMenu.trigger.isConnected ? visibleMenu.trigger : navigation.current)?.focus();
+          if (restoreFocus) (visibleMenu.trigger.isConnected ? visibleMenu.trigger : navigation.current)?.focus({ preventScroll: true });
         }} /> : null}
       {managerOpen ? <ConnectionManager profiles={connections} activeConnectionId={activeConnection?.id} pending={pending} platform={platform}
         startWithImport={managerOpen === "import"} onClose={() => setManagerOpen(undefined)}

@@ -4,6 +4,7 @@ import {
   NodeResizer,
   Position,
   useStore,
+  useStoreApi,
   type NodeProps,
 } from "@xyflow/react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ComponentProps } from "react";
@@ -13,6 +14,7 @@ import { startCanvasWork } from "../graph/canvas-work";
 import { useCanvasInteraction, useExportTableDetail } from "./CanvasInteractionContext";
 import { useBatchedNodeInternals } from "./use-batched-node-internals";
 import { useCanvasSettings } from "./CanvasSettingsContext";
+import { SchemaObjectMenu } from "./SchemaObjectMenu";
 
 function TableNodeComponent({ id, data, selected, width, height, exportIndexesExpanded }: NodeProps<TableNodeType> & { exportIndexesExpanded?: boolean }) {
   const { t: bt } = useI18n();
@@ -25,7 +27,14 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
   // The bounded export surface reuses card slots across different table ids.
   // Visible interactive cards retain their own local expansion state.
   const showIndexes = exportReplica ? exportIndexesExpanded ?? settings.indexes === "expanded" : indexesExpanded;
-  const [actionsOpen, setActionsOpen] = useState(false);
+  const [actionsAnchor, setActionsAnchor] = useState<HTMLButtonElement>();
+  const flow = useStoreApi();
+  useEffect(() => {
+    if (!actionsAnchor) return;
+    return flow.subscribe((next, previous) => {
+      if (next.transform.some((value, axis) => value !== previous.transform[axis])) setActionsAnchor(undefined);
+    });
+  }, [actionsAnchor, flow]);
   const [hoveredColumn, setHoveredColumn] = useState<string>();
   const [columnCenters, setColumnCenters] = useState<Record<string, number>>(data.initialColumnCenters ?? {});
   const [measuredLayout, setMeasuredLayout] = useState<string>();
@@ -164,8 +173,19 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
           {changeMarker(tableChange)} {bt("modelChanges.deleted")}
         </em> : null}
         {data.onOpenQuery ? <div className="table-node-actions nodrag nopan">
-          <button type="button" aria-label={bt("business.query", { value0: data.table.key.name })} aria-expanded={actionsOpen} onClick={(event) => { event.stopPropagation(); setActionsOpen((value) => !value); }}>•••</button>
-          {actionsOpen ? <div role="menu"><button type="button" role="menuitem" onClick={(event) => { event.stopPropagation(); setActionsOpen(false); data.onOpenQuery?.(data.table); }}>{bt("business.previewRows")}</button><button type="button" role="menuitem" onClick={(event) => { event.stopPropagation(); setActionsOpen(false); data.onOpenQuery?.(data.table); }}>{bt("business.openInQuery")}</button></div> : null}
+          <button type="button" aria-label={bt("business.query", { value0: data.table.key.name })} aria-haspopup="menu"
+            aria-expanded={Boolean(actionsAnchor)} onClick={(event) => {
+              event.stopPropagation();
+              const anchor = event.currentTarget;
+              setActionsAnchor((current) => current ? undefined : anchor);
+            }}>•••</button>
+          {actionsAnchor && <SchemaObjectMenu anchor={actionsAnchor} name={data.table.key.name} showName={false} actions={[
+            { label: bt("business.previewRows"), run: () => data.onOpenQuery?.(data.table) },
+            { label: bt("business.openInQuery"), run: () => data.onOpenQuery?.(data.table) },
+          ]} onClose={(restoreFocus) => {
+            setActionsAnchor(undefined);
+            if (restoreFocus) actionsAnchor.focus({ preventScroll: true });
+          }} />}
         </div> : null}
       </header>
       {compact ? <p className="table-overview-summary">{data.table.columns.length} {bt("business.fieldsZoomInForDetails")}{data.columnChanges ? bt("business.changed", { value0: Object.keys(data.columnChanges).length }) : ""}</p> : null}

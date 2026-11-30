@@ -53,25 +53,9 @@
 .relationship-dialog footer { justify-content: flex-end; }
 .relationship-dialog footer button,
 .relationship-actions button,
-.relationship-context-menu button,
 .relationship-pick-hint button { padding: 7px 10px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-control); color: var(--ds-text); background: var(--ds-control); }
 .relationship-dialog footer button[type="submit"] { border-color: var(--ds-logical-fill); color: var(--ds-on-accent); background: var(--ds-logical-fill); }
 .relationship-dialog footer button:disabled { opacity: .45; }
-
-.relationship-context-menu {
-  position: fixed;
-  z-index: 75;
-  display: grid;
-  min-width: 210px;
-  padding: 5px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-menu);
-  background: var(--ds-sidebar);
-  box-shadow: 0 14px 36px rgb(0 0 0 / 34%);
-}
-
-.relationship-context-menu button { border-color: transparent; text-align: left; background: transparent; }
-.relationship-context-menu button:hover { background: var(--ds-hover); }
 
 .relationship-pick-hint {
   position: absolute;

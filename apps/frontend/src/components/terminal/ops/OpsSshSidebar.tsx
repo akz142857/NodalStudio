@@ -99,6 +99,7 @@ export function OpsSshSidebar({
     x?: number;
     y?: number;
     anchor?: HTMLElement;
+    origin?: HTMLElement;
     title: string;
     actions: SchemaObjectMenuAction[];
   } | null>(null);
@@ -196,6 +197,7 @@ export function OpsSshSidebar({
       setMenu({
         x: event.clientX,
         y: event.clientY,
+        origin: event.currentTarget,
         title: host.name,
         actions: buildHostMenuActions(host),
       });
@@ -553,15 +555,16 @@ export function OpsSshSidebar({
             anchor={menu.anchor}
             name={menu.title}
             actions={menu.actions}
-            onClose={() => setMenu(null)}
+            onClose={(restoreFocus) => { setMenu(null); if (restoreFocus) menu.anchor?.focus({ preventScroll: true }); }}
           />
         ) : (
           <SchemaObjectMenu
             x={menu.x ?? 0}
             y={menu.y ?? 0}
+            origin={menu.origin}
             name={menu.title}
             actions={menu.actions}
-            onClose={() => setMenu(null)}
+            onClose={(restoreFocus) => { setMenu(null); if (restoreFocus) menu.origin?.focus({ preventScroll: true }); }}
           />
         ))}
     </aside>

@@ -23,7 +23,7 @@ export function useCodeContextMenu() {
   const showFinder = (event: MenuEvent, name: string, reveal: () => void) => show(event, name, [{
     label: t("codeReview.files.revealFinder"), run: reveal,
   }]);
-  return { show, showFinder, close: () => setMenu(undefined), trigger: menu?.trigger, surface: menu && <SchemaObjectMenu {...menu}
+  return { show, showFinder, close: () => setMenu(undefined), trigger: menu?.trigger, surface: menu && <SchemaObjectMenu {...menu} origin={menu.trigger}
     portalHost={menu.trigger.closest<HTMLElement>("dialog[open]") ?? undefined} onClose={(restoreFocus) => {
     setMenu(undefined);
     if (restoreFocus && menu.trigger.isConnected) menu.trigger.focus({ preventScroll: true });

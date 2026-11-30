@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import type { DataSourceProfile } from "../platform";
 import { isServerConnection } from "../platform/database-server";
 import { ActionIcon } from "./ActionIcon";
+import { anchorMoved, appUiScale, focusMenuItem } from "./popup-layout";
 
 type InitialFocus = "selected" | "first" | "last";
 
@@ -15,16 +16,6 @@ function address(profile: DataSourceProfile) {
   if (profile.databaseType === "sqlite") return profile.sqlite?.path ?? profile.database;
   const host = profile.host.includes(":") && !profile.host.startsWith("[") ? `[${profile.host}]` : profile.host;
   return `${host}:${profile.port}`;
-}
-
-function focusMenuItem(item: HTMLButtonElement | undefined, list: HTMLDivElement | null) {
-  if (!item) return;
-  item.focus({ preventScroll: true });
-  if (!list?.contains(item)) return;
-  const top = item.offsetTop;
-  const bottom = top + item.offsetHeight;
-  if (top < list.scrollTop || item.offsetHeight > list.clientHeight) list.scrollTop = top;
-  else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
 }
 
 export function DataSourcePicker({ profiles, activeProfile, disabled, onSelect, onEdit, onManage, onContextMenu }: {
@@ -45,7 +36,7 @@ export function DataSourcePicker({ profiles, activeProfile, disabled, onSelect, 
   const open = Boolean(opening && !disabled && opening.sourceId === activeSourceId);
   const close = useCallback((restoreFocus: boolean) => {
     setOpening(undefined);
-    if (restoreFocus) trigger.current?.focus();
+    if (restoreFocus) trigger.current?.focus({ preventScroll: true });
   }, []);
   function openContextMenu(event: MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>) {
     if (disabled || !activeProfile || !onContextMenu) return;
@@ -95,36 +86,36 @@ function DataSourceMenu({ id, trigger, profiles, activeSourceId, initialFocus, o
   const { t: bt } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const sources = useRef<HTMLDivElement>(null);
+  const anchorBounds = useRef<DOMRect>(undefined);
   const typeahead = useRef({ text: "", time: 0 });
   useLayoutEffect(() => {
     const menu = root.current;
     const list = sources.current;
     const anchor = trigger.current;
-    if (!menu || !list || !anchor) return;
-    function position() {
-      if (!menu || !list || !anchor) return;
-      // Portal coordinates, dimensions and viewport bounds share the app's UI zoom.
-      const scale = menu.offsetWidth ? menu.getBoundingClientRect().width / menu.offsetWidth || 1 : 1;
+    if (!menu || !anchor) return;
+    const position = () => {
+      const scale = appUiScale();
       const bounds = anchor.getBoundingClientRect();
+      anchorBounds.current = bounds;
       const viewportWidth = window.innerWidth / scale, viewportHeight = window.innerHeight / scale;
       const width = Math.min(Math.max(bounds.width / scale, 300), viewportWidth - 16);
       menu.style.width = `${width}px`;
       menu.style.left = `${Math.max(8, Math.min(bounds.left / scale, viewportWidth - width - 8))}px`;
       const below = viewportHeight - bounds.bottom / scale - 14;
       const above = bounds.top / scale - 14;
-      const fullHeight = menu.offsetHeight + Math.max(0, list.scrollHeight - list.clientHeight);
-      const upward = below < Math.min(fullHeight, 280) && above > below;
+      const upward = below < 280 && above > below;
       menu.style.maxHeight = `${Math.max(0, Math.min(380, upward ? above : below))}px`;
-      menu.style.top = `${upward ? Math.max(8, bounds.top / scale - menu.offsetHeight - 6) : bounds.bottom / scale + 6}px`;
-    }
+      menu.style.top = upward ? "auto" : `${bounds.bottom / scale + 6}px`;
+      menu.style.bottom = upward ? `${viewportHeight - bounds.top / scale + 6}px` : "auto";
+    };
     position();
     const items = menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="menuitem"]');
     const selected = menu.querySelector<HTMLButtonElement>('[aria-checked="true"]');
     const first = initialFocus === "last" ? items[items.length - 1] : initialFocus === "selected" ? selected : items[0];
-    focusMenuItem(first ?? items[0], list);
+    focusMenuItem(list, first ?? items[0]);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
     observer?.observe(anchor);
-    observer?.observe(menu);
+    observer?.observe(document.body);
     return () => observer?.disconnect();
   }, [initialFocus, trigger]);
   useEffect(() => {
@@ -132,7 +123,11 @@ function DataSourceMenu({ id, trigger, profiles, activeSourceId, initialFocus, o
       if (event.target instanceof Node && !root.current?.contains(event.target) && !trigger.current?.contains(event.target)) onClose(false);
     }
     const dismiss = () => onClose(false);
-    const scroll = (event: Event) => { if (!(event.target instanceof Node) || !root.current?.contains(event.target)) dismiss(); };
+    const scroll = (event: Event) => {
+      if (event.target instanceof Node && root.current?.contains(event.target)) return;
+      const anchor = trigger.current;
+      if (anchor && anchorBounds.current && anchorMoved(anchor, anchorBounds.current)) dismiss();
+    };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("focusin", outside);
     window.addEventListener("resize", dismiss);
@@ -158,14 +153,14 @@ function DataSourceMenu({ id, trigger, profiles, activeSourceId, initialFocus, o
         event.preventDefault();
         const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
           : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-        focusMenuItem(items[next], sources.current);
+        focusMenuItem(sources.current, items[next]);
       } else if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         const now = Date.now();
         const text = (now - typeahead.current.time < 700 ? typeahead.current.text : "") + event.key.toLowerCase();
         typeahead.current = { text, time: now };
         const next = profiles.findIndex((profile) => profile.database.toLowerCase().startsWith(text) || profile.displayName.toLowerCase().startsWith(text));
-        focusMenuItem(items[next], sources.current);
+        focusMenuItem(sources.current, items[next]);
       }
     }}>
     <div className="data-source-menu-heading" aria-hidden="true">{bt("serverConnection.switchConnection")}</div>

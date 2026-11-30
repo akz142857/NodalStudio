@@ -51,7 +51,8 @@ const OBJECT_TYPE_ICONS: Record<ObjectType, ActionIconName> = {
 };
 type SchemaObject = TableDefinition | ViewDefinition | EnumDefinition | ProgramDefinition;
 type MenuObject = string | SchemaObject;
-type MenuTarget = { object: MenuObject; trigger: HTMLButtonElement; x: number; y: number; scope: string };
+type MenuTarget = { object: MenuObject; trigger: HTMLButtonElement; scope: string }
+  & ({ x: number; y: number; anchor?: never } | { anchor: HTMLButtonElement; x?: never; y?: never });
 type RowEvent = MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>;
 type ObjectGroup = { type: ObjectType; objects: readonly SchemaObject[] };
 
@@ -209,13 +210,19 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
 
   const closeMenu = useCallback((restoreFocus: boolean) => {
     setContext(undefined);
-    if (restoreFocus && context?.trigger.isConnected) context.trigger.focus();
+    if (restoreFocus && context?.trigger.isConnected) context.trigger.focus({ preventScroll: true });
   }, [context]);
   const showMenu = useCallback((event: RowEvent, object: MenuObject) => {
     event.preventDefault(); event.stopPropagation();
-    const rect = event.currentTarget.getBoundingClientRect();
+    const trigger = event.currentTarget;
+    if (event.type === "click") {
+      setContext((previous) => previous?.scope === menuScope && previous.trigger === trigger
+        ? undefined : { object, trigger, anchor: trigger, scope: menuScope });
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
     const pointer = "clientX" in event && (event.clientX !== 0 || event.clientY !== 0);
-    setContext({ object, trigger: event.currentTarget, scope: menuScope,
+    setContext({ object, trigger, scope: menuScope,
       x: pointer ? event.clientX : rect.left + 16, y: pointer ? event.clientY : rect.bottom });
   }, [menuScope]);
   const chooseTable = useCallback((table: TableDefinition) => { setPreviewKey(undefined); onSelectTable(table); }, [onSelectTable]);
@@ -327,6 +334,6 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
     })}
     {!queriesBeforeObjects && savedQuerySection}
     {activeMenu && menuName && actions.length > 0 ? <SchemaObjectMenu key={JSON.stringify(typeof menuObject === "string" ? menuObject : menuObject?.key)}
-      x={activeMenu.x} y={activeMenu.y} name={menuName} actions={actions} onClose={closeMenu} /> : null}
+      {...activeMenu} name={menuName} actions={actions} onClose={closeMenu} origin={activeMenu.trigger} /> : null}
   </section>;
 }
