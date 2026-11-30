@@ -2499,6 +2499,7 @@ pub fn run() {
                 code_view::review::create_code_review_entry,
                 code_view::review::list_code_review_paths,
                 code_view::search::search_code_review_content,
+                code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
                 #[cfg(all(
                     target_os = "macos",

@@ -432,6 +432,7 @@ export function createTerminalStore() {
             errorMessage: undefined,
             requestedCwd: existing.cwd ?? existing.requestedCwd,
             restartNonce: existing.restartNonce + 1,
+            lastCommandExitCode: undefined,
           },
         },
       }));

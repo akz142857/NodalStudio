@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -6,7 +6,7 @@ import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type {
   CodeChangeComparison, CodeDefinitionRequest, CodeDefinitionTarget, CodeExtension, CodeExtensionPlatform, CodeIndexChange,
-  CodeFinderAction, CodeFinderTarget, CodeLanguageStatus, CodeNewEntryKind, CodePasteResult, CodeReviewChange, CodeReviewChanges,
+  CodeFileOpenRequest, CodeFinderAction, CodeFinderTarget, CodeLanguageStatus, CodeNewEntryKind, CodePasteResult, CodeReviewChange, CodeReviewChanges,
   CodeRestoreChanges, CodeReviewPlatform, CodeReviewProject, CodeSearchMatch,
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
@@ -142,8 +142,13 @@ function CodeWorkspaceFrame({ layoutStore, sidebarOpen, setSidebarOpen, children
   </div>;
 }
 
+interface CodeFileOpenProps {
+  fileOpenRequest?: CodeFileOpenRequest;
+  onConsumeFileOpenRequest?: (request: CodeFileOpenRequest) => void;
+}
+
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", onOpenInTerminal, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", onOpenInTerminal, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -152,7 +157,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
-} & CodeSidebarProps & CodeOutlineProps & CodeSearchProps) {
+} & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
   const [layoutStore] = useState(createCodeReviewStore);
@@ -359,6 +364,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         projectsPanel={panel} showProjects={showProjects} setShowProjects={setShowProjects}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
+        fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
       : panel ? <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}>
         {(rail) => <>
@@ -413,7 +419,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree }: ProjectProps & CodeSidebarProps & CodeSearchProps & {
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
   choose: React.ReactNode;
   layoutStore: CodeReviewStore;
   refreshRef: RefObject<(() => void) | undefined>;
@@ -970,6 +976,19 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (!path.startsWith("\0")) setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
     setNotice("");
   };
+  const openRequestedFile = useEffectEvent((request: CodeFileOpenRequest) => {
+    if (request.projectId === project.id) {
+      setArrival(request.position ? { key: request.path, destination: { position: request.position } } : undefined);
+      if (!request.position) pendingFocus.current = "tab";
+      open(request.path, "source");
+    }
+    onConsumeFileOpenRequest?.(request);
+  });
+  useEffect(() => {
+    if (!fileOpenRequest) return;
+    const frame = requestAnimationFrame(() => openRequestedFile(fileOpenRequest));
+    return () => cancelAnimationFrame(frame);
+  }, [fileOpenRequest]);
   useLayoutEffect(() => {
     openPausedFrame.current = (frame) => {
       setArrival({ key: frame.path, destination: { position: { line: frame.line - 1, character: 0 } } });

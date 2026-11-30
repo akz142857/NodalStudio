@@ -1,6 +1,8 @@
 import { useOntologyDefinitions } from "./components/ontology/use-ontology-definitions";
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
+import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
+import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { capabilityMessages } from "./i18n/capabilities";
@@ -200,6 +202,7 @@ export function App() {
   const terminalDetailsId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
+  const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
   const terminalRequestSeq = useRef(0);
   const leftSidebarToggle = useRef<HTMLButtonElement>(null);
   const rightSidebarToggle = useRef<HTMLButtonElement>(null);
@@ -1235,7 +1238,7 @@ export function App() {
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
-    enabled: hasCodeWorkspace && canOpenProjectTerminal && mode === "terminal",
+    enabled: hasCodeWorkspace && mode === "terminal",
     staleTime: 5_000,
   });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
@@ -1267,6 +1270,23 @@ export function App() {
     setTerminalMounted(true);
     switchWorkspace("terminal");
   }
+  const codeProjectId = activeCodeProject.data?.id;
+  const resolveCodeFile = platform.codeReview?.resolveFilePath;
+  const terminalCodeNavigation: TerminalCodeNavigation | undefined = mode === "terminal" && hasCodeWorkspace && codeProjectId && resolveCodeFile
+    ? {
+        resolve: async (target, cwd) => {
+          const path = await resolveCodeFile(codeProjectId, target.path, cwd);
+          if (!path) return;
+          const position = target.line === undefined ? undefined : { line: target.line - 1, character: (target.column ?? 1) - 1 };
+          return { projectId: codeProjectId, path, position };
+        },
+        open: (target) => {
+          if (queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)?.id !== target.projectId) return;
+          setCodeFileOpenRequest(target);
+          openCodeReview();
+        },
+      }
+    : undefined;
 
   const commands: AppCommand<WorkspaceCommandId>[] = [
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
@@ -1317,6 +1337,7 @@ export function App() {
     setRelationshipSearch(undefined);
     setLocateRequest(undefined);
     setSearchOpen(false);
+    if (next !== "code") setCodeFileOpenRequest(undefined);
     if (next === "ontology") setOntologySelection(undefined);
     setMode(next);
   }
@@ -1756,6 +1777,7 @@ export function App() {
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
                 activeProjectName={activeCodeProject.data?.name}
+                codeNavigation={terminalCodeNavigation}
                 openRequest={terminalOpenRequest}
                 onConsumeOpenRequest={(id) =>
                   setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
@@ -1829,6 +1851,8 @@ export function App() {
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 extensionsOffline={settings.app.privacy.offlineMode}
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
+                fileOpenRequest={codeFileOpenRequest}
+                onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined} />
             </Suspense> : null
           ) : mode === "ontology" ? (

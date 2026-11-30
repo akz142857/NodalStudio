@@ -1,0 +1,547 @@
+import { SearchAddon } from "@xterm/addon-search";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTerminalCommandHistory } from "./terminal-command-history";
+import { createTerminalCopyMode } from "./terminal-copy-mode";
+import { listenForTerminalInput } from "./terminal-input";
+import { terminalPathAtPoint, terminalPathAtText } from "./terminal-paths";
+import { parseOsc7Path } from "./terminal-tree";
+
+function key(target: HTMLTextAreaElement, type: "keydown" | "keypress" | "keyup", key: string, keyCode: number, modifiers?: KeyboardEventInit) {
+  const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true, ...modifiers });
+  Object.defineProperty(event, "keyCode", { value: keyCode });
+  target.dispatchEvent(event);
+}
+
+function didInput(target: HTMLTextAreaElement, inputType: string, data: string | null, isComposing = false) {
+  target.dispatchEvent(new InputEvent("input", {
+    inputType, data, isComposing, bubbles: true, cancelable: true, composed: true,
+  }));
+}
+
+function commitText(target: HTMLTextAreaElement, data: string) {
+  target.value += data;
+  didInput(target, "insertText", data);
+}
+
+function composition(target: HTMLTextAreaElement, type: string, data = "") {
+  target.dispatchEvent(new CompositionEvent(type, { data, bubbles: true, composed: true }));
+}
+
+async function openTerminal(apple = false) {
+  if (apple) {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    // The default WKWebView user agent has no Safari token.
+    vi.spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)");
+  }
+  // jsdom has no canvas. xterm uses a single pixel canvas to validate theme colors.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+    fillStyle: "",
+    fillRect() {},
+    clearRect() {},
+    getImageData: () => ({ data: new Uint8ClampedArray([0, 0, 0, 255]) }),
+  }) as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  // Exercise the ESM bundle Vite embeds in the desktop app.
+  // @ts-expect-error xterm publishes its types at the package root only.
+  const { Terminal } = await import("@xterm/xterm/lib/xterm.mjs") as typeof import("@xterm/xterm");
+  const host = document.createElement("div");
+  document.body.append(host);
+  const term = new Terminal({ allowProposedApi: true });
+  term.open(host);
+  const data: string[] = [];
+  listenForTerminalInput(term, apple, (text) => data.push(text));
+  return { term, data, textarea: term.textarea! };
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it.each([0.85, 1, 1.1, 1.25, 1.5])("selects and copies the exact terminal path at %s× zoom", async (scale) => {
+  // Supply layout dimensions for xterm's DOM renderer, then expose a scaled viewport rect.
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 320 : Number.parseFloat(this.style.width) || 0;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 16 : Number.parseFloat(this.style.height) || 0;
+  });
+  const { term, textarea, data } = await openTerminal(true);
+  try {
+    const path = "/Users/tester/Code/workspace/project-ui";
+    const pathRow = 15;
+    const prefix = "cwd: ";
+    const lines = Array.from({ length: 21 }, (_, row) => row === pathRow ? prefix + path : `sentinel row ${row}`);
+    await new Promise<void>((resolve) => term.write(lines.join("\r\n"), resolve));
+    const screen = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
+    const bounds = new DOMRect(24, 40, screen.offsetWidth * scale, screen.offsetHeight * scale);
+    vi.spyOn(screen, "getBoundingClientRect").mockReturnValue(bounds);
+    const pointer = (type: string, column: number, options: MouseEventInit) => {
+      screen.dispatchEvent(new MouseEvent(type, {
+        clientX: bounds.left + (column + 0.2) * bounds.width / term.cols,
+        clientY: bounds.top + (pathRow + 0.5) * bounds.height / term.rows,
+        bubbles: true,
+        cancelable: true,
+        ...options,
+      }));
+    };
+
+    const start = prefix.length;
+    const end = start + path.length;
+    for (const [first, last] of [[start, end], [end, start]]) {
+      pointer("mousedown", first, { detail: 1, button: 0, buttons: 1 });
+      pointer("mousemove", last, { buttons: 1 });
+      pointer("mouseup", last, { button: 0 });
+      expect(term.getSelection()).toBe(path);
+    }
+
+    term.clearSelection();
+    pointer("mousedown", start + 12, { detail: 2, button: 0, buttons: 1 });
+    pointer("mouseup", start + 12, { button: 0 });
+    expect(term.getSelection()).toBe(path);
+
+    term.clearSelection();
+    term.options.rightClickSelectsWord = true;
+    pointer("contextmenu", start + 12, { button: 2 });
+    expect(term.getSelection()).toBe(path);
+    const setData = vi.fn();
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, "clipboardData", { value: { setData } });
+    textarea.dispatchEvent(copy);
+    expect(setData).toHaveBeenCalledWith("text/plain", path);
+
+    // Full-screen CLI apps receive the same coordinates when terminal mouse tracking is on.
+    await new Promise<void>((resolve) => term.write("\x1b[?1000h\x1b[?1006h", resolve));
+    pointer("mousedown", start + 12, { button: 0, buttons: 1 });
+    pointer("mouseup", start + 12, { button: 0 });
+    expect(data).toEqual(["\x1b[<0;18;16M", "\x1b[<0;18;16m"]);
+  } finally {
+    term.dispose();
+  }
+});
+
+it.each([
+  ['"/tmp/My Project/main.ts":42:7', "/tmp/My Project/main.ts", true, 42, 7],
+  [String.raw`'/tmp/My Project/O'\''Brien.ts':42:7`, "/tmp/My Project/O'Brien.ts", true, 42, 7],
+  ["./My\\ Project/main.ts:9", "./My Project/main.ts", false, 9, undefined],
+  ["src/main.ts:42:7:", "src/main.ts", false, 42, 7],
+  ["src/main.ts:", "src/main.ts", false, undefined, undefined],
+  ["/Users/tester/project:", "/Users/tester/project", true, undefined, undefined],
+  ["'源 代码/main.ts'", "源 代码/main.ts", false, undefined, undefined],
+  ["main.ts:42", "main.ts", false, 42, undefined],
+  [String.raw`C:\Project\src\main.ts:42:7`, String.raw`C:\Project\src\main.ts`, true, 42, 7],
+  [String.raw`C:\src\(third-party)\main.ts:42:7`, String.raw`C:\src\(third-party)\main.ts`, true, 42, 7],
+])("recognizes file locations in %s", (text, path, absolute, line, column) => {
+  const match = terminalPathAtText(`error (${text})`, 7 + Math.floor(text.length / 2));
+  expect(match).toMatchObject({ path, absolute, line, column });
+});
+
+it.each(["https://example.com/other/file.ts", "https://example.com/(nested/path)", "file:///tmp/file", "task completed"])(
+  "leaves URLs and ordinary text to xterm in %s", (text) => {
+    expect(terminalPathAtText(text, 12)).toBeUndefined();
+  },
+);
+
+it("selects the exact soft-wrapped location when clicking the second cell of a wide glyph", async () => {
+  const { term } = await openTerminal(true);
+  try {
+    term.resize(12, 5);
+    const path = "/abc/里/file.ts";
+    const position = `${path}:42:7`;
+    await new Promise<void>((resolve) => term.write(`中文: ${position}\r\n`, resolve));
+    const screen = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
+    vi.spyOn(screen, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 30, 120, 100));
+    const hit = terminalPathAtPoint(term, screen, { clientX: 35, clientY: 60 });
+    expect(hit?.path).toEqual({ path, absolute: true, line: 42, column: 7 });
+    term.select(hit!.column, hit!.row, hit!.length);
+    expect(term.getSelection()).toBe(position);
+    await new Promise<void>((resolve) => term.write("\x1b[?1000h", resolve));
+    expect(terminalPathAtPoint(term, screen, { clientX: 35, clientY: 60 })).toBeUndefined();
+  } finally {
+    term.dispose();
+  }
+});
+
+it("expands a real search result across Chinese wide characters in either direction", async () => {
+  const { term, data } = await openTerminal(true);
+  try {
+    const search = new SearchAddon();
+    term.loadAddon(search);
+    await new Promise<void>((resolve) => term.write("前猫后", resolve));
+    expect(search.findNext("猫")).toBe(true);
+    const toLeft = createTerminalCopyMode(term, true)!;
+    expect(toLeft.selectedText()).toBe("猫");
+    toLeft.move("ArrowLeft", true);
+    expect(toLeft.selectedText()).toBe("前猫");
+    toLeft.move("ArrowRight", true);
+    expect(toLeft.selectedText()).toBe("猫");
+    toLeft.dispose();
+
+    term.select(2, 0, 2);
+    const toRight = createTerminalCopyMode(term, true)!;
+    toRight.move("ArrowRight", true);
+    expect(toRight.selectedText()).toBe("猫后");
+    toRight.dispose();
+    expect(data).toEqual([]);
+  } finally { term.dispose(); }
+});
+
+it("moves across a wrapped line without adding a line break and rejects stale selections after trim or reflow", async () => {
+  const { term } = await openTerminal(true);
+  try {
+    term.resize(6, 4);
+    term.options.scrollback = 2;
+    const write = (text: string) => new Promise<void>((resolve) => term.write(text, resolve));
+    await write("ab猫cdEF\r\nnext");
+    term.select(4, 0, 2);
+    const wrapped = createTerminalCopyMode(term, true)!;
+    wrapped.move("ArrowRight", true);
+    expect(wrapped.selectedText()).toBe("cdE");
+    wrapped.move("ArrowDown", true);
+    expect(wrapped.selectedText()).toBe("cdEF\nn");
+    await write("\r\ntrim".repeat(12));
+    expect(wrapped.isValid()).toBe(false);
+    expect(wrapped.selectedText()).toBe("");
+    wrapped.dispose();
+
+    const resized = createTerminalCopyMode(term, false)!;
+    term.resize(6, 5);
+    expect(resized.isValid()).toBe(false);
+    resized.dispose();
+    await write("\x1b[?1049h");
+    expect(createTerminalCopyMode(term, false)).toBeUndefined();
+  } finally { term.dispose(); }
+});
+
+it("programmatic ranges do not inherit rectangular mouse selection", async () => {
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 320 : Number.parseFloat(this.style.width) || 0;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 16 : Number.parseFloat(this.style.height) || 0;
+  });
+  const { term } = await openTerminal(true);
+  try {
+    term.resize(10, 4);
+    await new Promise<void>((resolve) => term.write("abcdefghij\r\nklmnopqrst", resolve));
+    const screen = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
+    const bounds = new DOMRect(0, 0, screen.offsetWidth, screen.offsetHeight);
+    vi.spyOn(screen, "getBoundingClientRect").mockReturnValue(bounds);
+    const mouse = (type: string, column: number, row: number, buttons: number) => {
+      screen.dispatchEvent(new MouseEvent(type, { button: 0, buttons, detail: 1, altKey: true, bubbles: true, cancelable: true,
+        clientX: bounds.width * (column + 0.2) / term.cols, clientY: bounds.height * (row + 0.5) / term.rows }));
+    };
+    mouse("mousedown", 2, 0, 1);
+    mouse("mousemove", 3, 1, 1);
+    mouse("mouseup", 3, 1, 0);
+    expect(term.getSelection()).toBe("c\nm");
+    const copyMode = createTerminalCopyMode(term, true)!;
+    expect(copyMode.selectedText()).toBe("c\nm");
+    copyMode.dispose();
+    term.select(2, 0, 11);
+    expect(term.getSelection()).toBe("cdefghij\nklm");
+  } finally { term.dispose(); }
+});
+
+const osc133 = (marker: string) => `\x1b]133;${marker}\x07`;
+const osc7 = (uri: string) => `\x1b]7;file://${uri}\x07`;
+
+async function openHistory() {
+  const { term } = await openTerminal(true);
+  const onExit = vi.fn();
+  const history = createTerminalCommandHistory(term, onExit);
+  term.parser.registerOscHandler(133, (payload) => { history.accept(payload); return true; });
+  term.parser.registerOscHandler(7, (payload) => { history.reportDirectory(parseOsc7Path(payload, true)); return true; });
+  term.parser.registerEscHandler({ final: "c" }, () => { history.clear(); return false; });
+  term.buffer.onBufferChange(history.changeBuffer);
+  term.onResize(({ cols }) => history.resize(cols));
+  const write = (text: string) => new Promise<void>((resolve) => term.write(text, resolve));
+  return { history, onExit, term, write };
+}
+
+it("uses the command directory for historical locations and skips remote or changed directories", async () => {
+  const { history, onExit, term, write } = await openHistory();
+  try {
+    const diagnostic = "src/main.ts:42:7";
+    await write(`${osc133("A")}shell> test\r\n${osc7("localhost/project/A%20space%23")}${osc133("C")}${diagnostic}\r\n${osc133("D;0")}`);
+    await write(`${osc133("A")}shell> cd B && test\r\n${osc7("localhost/project/A%20space%23")}${osc133("C")}${osc7("localhost/project/B")}${diagnostic}\r\n${osc133("D;1")}`);
+    await write(`${osc133("A;aid=42")}shell> nested remote\r\n${osc7("remote.example/project/A")}${osc133("C;aid=42")}${diagnostic}\r\n${osc133("D;5;aid=41")}${osc133("D;130;aid=42")}`);
+    await write(`${osc133("A")}shell> cd -q B && test\r\n${osc7("localhost/project/A%20space%23")}${osc133("C")}${diagnostic}\r\n${osc7("localhost/project/B")}${osc133("D;2")}`);
+    expect(history.cwdAt(1, 0, diagnostic.length)).toBe("/project/A space#");
+    expect(history.cwdAt(0, 0, 6)).toBeUndefined();
+    expect(history.cwdAt(3, 0, diagnostic.length)).toBeUndefined();
+    expect(history.cwdAt(5, 0, diagnostic.length)).toBeUndefined();
+    expect(history.cwdAt(7, 0, diagnostic.length)).toBeUndefined();
+    expect(onExit.mock.calls).toEqual([[0], [1], [130], [2]]);
+  } finally { term.dispose(); }
+});
+
+it("copies long, wrapped and unterminated output without including commands or the following prompt", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    term.resize(30, 12);
+    const line = "01234567890123456789012345678里-after-wrap";
+    const output = Array.from({ length: 301 }, (_, index) => `${index} ${line}`);
+    await write(`${osc133("A")}shell> run\r\n${osc133("C")}${output.join("\r\n")}${osc133("D;0")}${osc133("A")}shell> `);
+    expect(history.copyLastOutput()).toBe(output.join("\n"));
+    // Write the next command on a different row so xterm can reflow the old cursor row.
+    await write("\r\n");
+    term.resize(18, 12);
+    expect(history.copyLastOutput()).toBe(output.join("\n"));
+    term.resize(64, 12);
+    expect(history.copyLastOutput()).toBe(output.join("\n"));
+
+    // Preserve spaces that fall at a soft-wrap boundary.
+    term.resize(10, 12);
+    await write(`${osc133("A")}shell> echo\r\n${osc133("C")}hello     world\r\n${osc133("D;0")}${osc133("A")}shell> `);
+    expect(history.copyLastOutput()).toBe("hello     world\n");
+
+    await write(`${osc133("C")}${osc133("D;0")}${osc133("A")}shell> `);
+    expect(history.canCopy()).toBe(false);
+    expect(history.copyLastOutput()).toBeUndefined();
+  } finally { term.dispose(); }
+});
+
+it("does not copy prompt fragments after a resize of an unreflowed cursor line", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    term.resize(30, 12);
+    const output = "a".repeat(33);
+    await write(`${osc133("A")}> go\r\n${osc133("C")}${output}${osc133("D;0")}${osc133("A")}> `);
+    expect(history.copyLastOutput()).toBe(output);
+    term.resize(18, 12);
+    expect(history.copyLastOutput()).toBeUndefined();
+    expect(history.canNavigate(-1)).toBe(true);
+  } finally { term.dispose(); }
+});
+
+it("does not associate unmarked text with command history after a full terminal reset", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    await write(`${osc133("A")}> run\r\n${osc7("localhost/project/old")}${osc133("C")}src/old\r\n${osc133("D;0")}`);
+    expect(history.cwdAt(1, 0, 7)).toBe("/project/old");
+    await write("\x1bcnew text\r\nsrc/new\r\n");
+    expect(history.cwdAt(1, 0, 7)).toBeUndefined();
+    expect(history.copyLastOutput()).toBeUndefined();
+    expect(history.canNavigate(-1)).toBe(false);
+  } finally { term.dispose(); }
+});
+
+it("navigates primary command marks and tracks the exit of an alternate-screen program", async () => {
+  const { history, onExit, term, write } = await openHistory();
+  try {
+    await write(`${osc133("A;aid=1")}> first\r\n${osc133("A;k=s;aid=1")}> continuation\r\n${osc133("C;aid=1")}first\r\n${osc133("D;0;aid=1")}`);
+    await write(`${osc133("A")}> second\r\n${osc133("C")}second\r\n${osc133("D;0")}`);
+    const scroll = vi.spyOn(term, "scrollToLine");
+    history.navigate(-1);
+    history.navigate(-1);
+    expect(scroll.mock.calls).toEqual([[3], [0]]);
+    expect(history.canNavigate(-1)).toBe(false);
+    history.navigate(1);
+    expect(scroll).toHaveBeenLastCalledWith(3);
+    expect(history.canNavigate(1)).toBe(false);
+    await write(`${osc133("A;aid=3")}> tui\r\n${osc133("C;aid=3")}\x1b[?1049h${osc133("A")}${osc133("C")}alt${osc133("D;5")}\x1b[?1049l${osc133("D;9;aid=3")}`);
+    expect(history.canCopy()).toBe(false);
+    expect(history.copyLastOutput()).toBeUndefined();
+    expect(onExit.mock.calls).toEqual([[0], [0], [9]]);
+
+    term.options.scrollback = 2;
+    await write("trim\r\n".repeat(60));
+    expect(history.canNavigate(-1)).toBe(false);
+    expect(history.canCopy()).toBe(false);
+  } finally { term.dispose(); }
+});
+
+it("encodes modified Return distinctly while xterm continues to send Return and Ctrl+C normally", async () => {
+  const { term, data, textarea } = await openTerminal(true);
+  try {
+    key(textarea, "keydown", "Enter", 13);
+    key(textarea, "keyup", "Enter", 13);
+    key(textarea, "keydown", "Enter", 13, { shiftKey: true });
+    key(textarea, "keyup", "Enter", 13, { shiftKey: true });
+    key(textarea, "keydown", "Enter", 13, { metaKey: true, shiftKey: true });
+    key(textarea, "keyup", "Enter", 13, { metaKey: true, shiftKey: true });
+    key(textarea, "keydown", "Enter", 13, { altKey: true });
+    key(textarea, "keyup", "Enter", 13, { altKey: true });
+    key(textarea, "keydown", "c", 67, { ctrlKey: true });
+    expect(data).toEqual(["\r", "\x1b\r", "\x1b\r", "\x1b\r", "\x03"]);
+    await new Promise<void>((resolve) => term.write("\x1b[?2004h", resolve));
+    term.paste("系统\nnext");
+    expect(data.at(-1)).toBe("\x1b[200~系统\rnext\x1b[201~");
+  } finally {
+    term.dispose();
+  }
+});
+
+describe("Terminal IME input", () => {
+  it("sends a just-committed Chinese candidate before modified Return", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+      textarea.value = "xitong";
+      textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "xitong" }));
+      // The user is choosing a candidate while the composition range is already present.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      textarea.value = "系统";
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "系统" }));
+      key(textarea, "keydown", "Enter", 13, { metaKey: true, shiftKey: true });
+      key(textarea, "keyup", "Enter", 13, { metaKey: true, shiftKey: true });
+
+      await vi.waitFor(() => expect(data).toEqual(["系统", "\x1b\r"]));
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("accepts the first shifted punctuation when WebKit commits it before the character keydown", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      key(textarea, "keydown", "Shift", 16);
+      commitText(textarea, "？");
+      key(textarea, "keydown", "？", 229);
+      key(textarea, "keyup", "？", 191);
+      await vi.waitFor(() => expect(data).toEqual(["？"]));
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("keeps ordinary key input deduplicated when a modifier is pressed before input", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      key(textarea, "keydown", "a", 65);
+      key(textarea, "keydown", "Shift", 16);
+      commitText(textarea, "a");
+      expect(data).toEqual(["a"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("commits the selected Chinese candidate before the next symbol", async () => {
+    const { term, data, textarea } = await openTerminal();
+    try {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+      textarea.value = "xitong";
+      textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "xitong" }));
+      textarea.value = "系统";
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "系统" }));
+      await vi.waitFor(() => expect(data).toEqual(["系统"]));
+      key(textarea, "keydown", "Shift", 16);
+      commitText(textarea, "！");
+      expect(data).toEqual(["系统", "！"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("keeps marked pinyin out of the PTY even if candidate keys look like ordinary keys", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value = "ren wu";
+      didInput(textarea, "insertCompositionText", "ren wu", true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      key(textarea, "keydown", "Meta", 91, { metaKey: true });
+      key(textarea, "keyup", "Meta", 91);
+      key(textarea, "keydown", " ", 32);
+      key(textarea, "keypress", " ", 32, { charCode: 32 });
+      expect(data).toEqual([]);
+
+      textarea.value = "";
+      didInput(textarea, "deleteCompositionText", null, true);
+      textarea.value = "任务";
+      didInput(textarea, "insertFromComposition", "任务", true);
+      composition(textarea, "compositionend", "任务");
+      key(textarea, "keydown", "Enter", 13);
+      expect(data).toEqual(["任务", "\r"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("commits event data before Return even if the helper textarea still contains pinyin", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value = "ren wu";
+      composition(textarea, "compositionend", "任务");
+      key(textarea, "keydown", "Enter", 13);
+      expect(data).toEqual(["任务", "\r"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("ignores a late WebKit replacement and accepts the next identical insertion", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      textarea.value = "previous ";
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value += "ren wu";
+      composition(textarea, "compositionend", "任务");
+      key(textarea, "keydown", "Meta", 91, { metaKey: true });
+      textarea.value = "previous 任务";
+      didInput(textarea, "insertText", "任务");
+      key(textarea, "keyup", "Meta", 91);
+      expect(data).toEqual(["任务"]);
+
+      commitText(textarea, "任务");
+      expect(data).toEqual(["任务", "任务"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("drops cancelled composition and keeps consecutive identical commits", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value = "ren wu";
+      composition(textarea, "compositionend");
+      expect(data).toEqual([]);
+
+      for (let index = 0; index < 2; index += 1) {
+        composition(textarea, "compositionstart");
+        composition(textarea, "compositionupdate", "ren wu");
+        composition(textarea, "compositionend", "任务");
+      }
+      expect(data).toEqual(["任务", "任务"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("sends each WebKit direct IME insertion once when 229 keydowns overlap", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      commitText(textarea, "j");
+      key(textarea, "keydown", "j", 229);
+      commitText(textarea, "k");
+      key(textarea, "keydown", "k", 229);
+      key(textarea, "keyup", "j", 74);
+      key(textarea, "keyup", "k", 75);
+      key(textarea, "keydown", "Backspace", 229);
+      textarea.value = "j";
+      didInput(textarea, "deleteContentBackward", null);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(data).toEqual(["j", "k", "\x7f"]);
+    } finally {
+      term.dispose();
+    }
+  });
+});

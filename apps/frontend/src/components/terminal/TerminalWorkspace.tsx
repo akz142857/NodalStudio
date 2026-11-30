@@ -10,7 +10,7 @@ import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
-import { TerminalPane, type TerminalHostActions } from "./TerminalPane";
+import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
@@ -40,6 +40,7 @@ export interface TerminalWorkspaceProps {
   visible: boolean;
   settings?: TerminalSettings;
   activeProjectName?: string;
+  codeNavigation?: TerminalCodeNavigation;
   openRequest?: TerminalOpenRequest;
   onConsumeOpenRequest?: (id: number) => void;
 }
@@ -59,6 +60,7 @@ export function TerminalWorkspace({
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
   activeProjectName,
+  codeNavigation,
   openRequest,
   onConsumeOpenRequest,
 }: TerminalWorkspaceProps) {
@@ -523,6 +525,7 @@ export function TerminalWorkspace({
                         isSplit={isSplit}
                         isZoomed={tab.zoomedPaneId === pane.paneId}
                         searchOpen={searchPaneId === pane.paneId}
+                        codeNavigation={codeNavigation}
                         hostActions={hostActions}
                         registerController={registerController}
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
@@ -562,6 +565,10 @@ export function TerminalWorkspace({
           <dd>{t(`terminal.detailsStatus.${activePane.status}`)}</dd>
           <dt>{t(remotePane ? "terminal.detailsSshHost" : "terminal.detailsShell")}</dt>
           <dd>{remotePane ? (activePane.sshHostName || activePane.shellName || "SSH") : activePane.shellName || t("terminal.detailsLocalShell")}</dd>
+          {activePane.lastCommandExitCode !== undefined && <>
+            <dt>{t("terminal.detailsCommandExitCode")}</dt>
+            <dd><code>{activePane.lastCommandExitCode}</code></dd>
+          </>}
           {!remotePane && activePane.cwd && <>
             <dt>{t("terminal.detailsDirectory")}</dt>
             <dd><code>{activePane.cwd}</code></dd>

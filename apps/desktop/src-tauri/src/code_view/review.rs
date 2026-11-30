@@ -2231,6 +2231,92 @@ pub(crate) async fn list_code_review_paths(
 }
 
 #[tauri::command]
+pub(crate) async fn resolve_code_review_file_path(
+    project_id: Uuid,
+    path: String,
+    cwd: Option<String>,
+    state: State<'_, ReviewState>,
+) -> Result<Option<String>, String> {
+    let project = state.project(project_id)?;
+    let relative = tokio::task::spawn_blocking(move || {
+        resolve_review_file_path(&project, Path::new(&path), cwd.as_deref().map(Path::new))
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    state.project(project_id)?;
+    relative
+}
+
+fn resolve_review_file_path(
+    project: &Project,
+    path: &Path,
+    cwd: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let directory = project.directory()?;
+    let canonical_root = project.root.canonicalize().map_err(|_| UNAVAILABLE)?;
+    let within_project = |absolute: &Path| {
+        absolute
+            .strip_prefix(&project.root)
+            .or_else(|_| absolute.strip_prefix(&canonical_root))
+            .ok()
+            .map(Path::to_path_buf)
+    };
+    let relative = if path.is_absolute() {
+        within_project(path)
+            .and_then(|rel| resolve_historical_relative_path(&directory.dir, Path::new(""), &rel))
+    } else {
+        cwd.and_then(within_project)
+            .and_then(|base| resolve_historical_relative_path(&directory.dir, &base, path))
+    };
+    let Some(relative) = relative.as_deref().and_then(Path::to_str) else {
+        return Ok(None);
+    };
+    let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
+    let Ok(path) = review_relative_path(&relative, false) else {
+        return Ok(None);
+    };
+    let parent = path.parent().ok_or(UNAVAILABLE)?;
+    let name = path.file_name().ok_or(UNAVAILABLE)?;
+    let file = open_nested_directory(&directory.dir, parent)
+        .and_then(|parent| parent.symlink_metadata(name));
+    Ok(file
+        .is_ok_and(|metadata| metadata.is_file())
+        .then_some(relative))
+}
+
+fn resolve_historical_relative_path(root: &Dir, base: &Path, path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let normalize = |value: &Path| {
+        value
+            .to_str()
+            .map(|raw| raw.replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+    let mut relative = review_relative_path(&normalize(base)?, true).ok()?;
+    open_nested_directory(root, &relative).ok()?;
+    let raw = normalize(path)?;
+    if raw.is_empty() || raw.starts_with('~') || raw.ends_with('/') || raw.len() > 2048 {
+        return None;
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => {
+                relative.push(review_relative_path(name.to_str()?, false).ok()?);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Do not lexically jump back over a symlink or a missing parent.
+                open_nested_directory(root, &relative).ok()?;
+                if !relative.pop() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(relative)
+}
+
+#[tauri::command]
 pub(crate) async fn read_code_review_file(
     project_id: Uuid,
     path: String,
@@ -2396,6 +2482,89 @@ pub(crate) async fn read_code_definition_source(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn resolves_only_files_within_the_active_review_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("project");
+        let sibling = temporary.path().join("project-other");
+        fs::create_dir_all(root.join("source files")).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(root.join("source files/main.ts"), "const example = 1;\n").unwrap();
+        fs::write(sibling.join("outside.ts"), "\n").unwrap();
+        let project = Project::open(root.clone()).unwrap();
+
+        assert_eq!(
+            resolve_review_file_path(&project, &root.join("source files/main.ts"), None).unwrap(),
+            Some("source files/main.ts".into())
+        );
+        assert_eq!(
+            resolve_review_file_path(
+                &project,
+                &root.join("source files/../source files/./main.ts"),
+                None
+            )
+            .unwrap(),
+            Some("source files/main.ts".into())
+        );
+        for path in [
+            PathBuf::from("source files/main.ts"),
+            root.join("source files"),
+            root.join("missing.ts"),
+            root.join("../project-other/outside.ts"),
+            sibling.join("outside.ts"),
+        ] {
+            assert_eq!(
+                resolve_review_file_path(&project, &path, None).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            resolve_review_file_path(&project, Path::new("./source files/main.ts"), Some(&root))
+                .unwrap(),
+            Some("source files/main.ts".into())
+        );
+        assert_eq!(
+            resolve_review_file_path(
+                &project,
+                Path::new("../source files/main.ts"),
+                Some(&root.join("source files"))
+            )
+            .unwrap(),
+            Some("source files/main.ts".into())
+        );
+        for (path, cwd) in [
+            ("../project-other/outside.ts", root.as_path()),
+            ("../project/source files/main.ts", sibling.as_path()),
+            ("missing/../source files/main.ts", root.as_path()),
+            ("~/source files/main.ts", root.as_path()),
+        ] {
+            assert_eq!(
+                resolve_review_file_path(&project, Path::new(path), Some(cwd)).unwrap(),
+                None
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, root.join("linked")).unwrap();
+            std::os::unix::fs::symlink(sibling.join("outside.ts"), root.join("link.ts")).unwrap();
+            for path in [root.join("linked/outside.ts"), root.join("link.ts")] {
+                assert_eq!(
+                    resolve_review_file_path(&project, &path, None).unwrap(),
+                    None
+                );
+            }
+            assert_eq!(
+                resolve_review_file_path(
+                    &project,
+                    Path::new("linked/../source files/main.ts"),
+                    Some(&root)
+                )
+                .unwrap(),
+                None
+            );
+        }
+    }
 
     #[tokio::test]
     async fn switching_projects_cancels_languages_and_preserves_grants() {

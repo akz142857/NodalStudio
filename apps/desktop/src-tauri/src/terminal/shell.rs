@@ -214,6 +214,40 @@ pub(crate) fn list_profiles() -> Vec<ShellProfile> {
     .collect()
 }
 
+#[cfg(unix)]
+const ZSH_INTEGRATION: &str = include_str!("shell-integration.zsh");
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+const ZSH_STARTUP: &str = r#"
+if (( ${+NODAL_ORIGINAL_ZDOTDIR} )); then
+  builtin export ZDOTDIR="$NODAL_ORIGINAL_ZDOTDIR"
+else
+  builtin unset ZDOTDIR
+fi
+builtin unset NODAL_ORIGINAL_ZDOTDIR
+if [[ -f "${ZDOTDIR:-$HOME}/.zshenv" && -r "${ZDOTDIR:-$HOME}/.zshenv" ]]; then
+  builtin source -- "${ZDOTDIR:-$HOME}/.zshenv"
+fi
+"#;
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+pub(crate) fn install_zsh_integration(
+    command: &mut CommandBuilder,
+) -> std::io::Result<tempfile::TempDir> {
+    let startup = tempfile::Builder::new().prefix("nodal-zsh-").tempdir()?;
+    std::fs::write(
+        startup.path().join(".zshenv"),
+        [ZSH_STARTUP, ZSH_INTEGRATION].concat(),
+    )?;
+    if let Some(original) = command.get_env("ZDOTDIR").map(std::ffi::OsStr::to_owned) {
+        command.env("NODAL_ORIGINAL_ZDOTDIR", original);
+    } else {
+        command.env_remove("NODAL_ORIGINAL_ZDOTDIR");
+    }
+    command.env("ZDOTDIR", startup.path().as_os_str());
+    Ok(startup)
+}
+
 #[cfg(feature = "mac-app-store")]
 const BUILTIN_ZSHRC_BASE: &str = r#"# Nodal Studio App Store sandbox base zsh configuration (managed automatically).
 export CLICOLOR=1
@@ -231,15 +265,6 @@ setopt APPEND_HISTORY SHARE_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE
 
 autoload -Uz compinit
 compinit -C -d "${NODAL_TERMINAL_DATA:-$HOME}/.zcompdump" 2>/dev/null || true
-
-__nodal_osc7() {
-  local encoded="${PWD// /%20}"
-  printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$encoded"
-}
-autoload -Uz add-zsh-hook
-add-zsh-hook precmd __nodal_osc7
-add-zsh-hook chpwd __nodal_osc7
-__nodal_osc7
 "#;
 
 #[cfg(feature = "mac-app-store")]
@@ -266,10 +291,18 @@ pub(crate) fn ensure_builtin_zdotdir(
     if use_user_shell_config {
         contents.push_str(BUILTIN_ZSHRC_USER_HOOK);
     }
+    contents.push_str(ZSH_INTEGRATION);
     let zshrc_path = zdotdir.join(".zshrc");
     let needs_write = std::fs::read_to_string(&zshrc_path).ok().as_deref() != Some(&contents);
     if needs_write {
-        std::fs::write(&zshrc_path, contents)
+        use std::io::Write;
+        let write_config = || -> std::io::Result<()> {
+            let mut config = tempfile::NamedTempFile::new_in(&zdotdir)?;
+            config.write_all(contents.as_bytes())?;
+            config.persist(&zshrc_path)?;
+            Ok(())
+        };
+        write_config()
             .map_err(|error| format!("Unable to write built-in zsh configuration: {error}"))?;
     }
     Ok(zdotdir)

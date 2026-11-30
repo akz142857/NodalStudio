@@ -41,6 +41,7 @@ export interface TerminalPaneModel {
   sshHostId?: string;
   sshHostName?: string;
   cwd?: string;
+  lastCommandExitCode?: number;
   oscTitle?: string;
   oscColor?: string;
   progress?: TerminalProgress;

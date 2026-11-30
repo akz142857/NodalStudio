@@ -123,6 +123,8 @@ pub(crate) struct PtySession {
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
     _ssh_resources: Option<super::SshTerminalResources>,
+    #[cfg(all(unix, not(feature = "mac-app-store")))]
+    _zsh_startup: Option<tempfile::TempDir>,
 }
 
 pub(crate) struct SessionMetadata {
@@ -196,6 +198,15 @@ impl PtySession {
             .openpty(size)
             .map_err(|error| format!("Failed to open PTY: {error}"))?;
 
+        #[cfg(all(unix, not(feature = "mac-app-store")))]
+        let (command, zsh_startup) = {
+            let mut command = command;
+            let startup = (metadata.session_kind == TerminalSessionKind::Local
+                && shell_name == "zsh")
+                .then(|| super::shell::install_zsh_integration(&mut command).ok())
+                .flatten();
+            (command, startup)
+        };
         let mut child = pair
             .slave
             .spawn_command(command)
@@ -251,6 +262,8 @@ impl PtySession {
             closed: AtomicBool::new(false),
             reaped,
             _ssh_resources: ssh_resources,
+            #[cfg(all(unix, not(feature = "mac-app-store")))]
+            _zsh_startup: zsh_startup,
         });
         let session_for_cleanup = Arc::downgrade(&session);
 

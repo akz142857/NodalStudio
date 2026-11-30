@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -7,13 +7,17 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
+import type { CodeFileOpenRequest } from "../../platform/code-review";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { matchesCodeShortcut, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { formatCommandShortcut, matchesCodeShortcut, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { createTerminalCommandHistory } from "./terminal-command-history";
+import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
+import { terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
 import { parseOsc7Path } from "./terminal-tree";
 import type {
@@ -32,6 +36,11 @@ export interface TerminalHostActions {
   onToggleZoom: (paneId: string) => void;
 }
 
+export interface TerminalCodeNavigation {
+  resolve: (path: TerminalPath, cwd?: string) => Promise<CodeFileOpenRequest | undefined>;
+  open: (target: CodeFileOpenRequest) => void;
+}
+
 export interface TerminalPaneProps {
   api: TerminalPlatform;
   pane: TerminalPaneModel;
@@ -42,6 +51,7 @@ export interface TerminalPaneProps {
   isSplit: boolean;
   isZoomed: boolean;
   searchOpen: boolean;
+  codeNavigation?: TerminalCodeNavigation;
   hostActions: TerminalHostActions;
   registerController: (paneId: string, controller: TerminalPaneController | null) => void;
   onFocusPane: (paneId: string) => void;
@@ -63,6 +73,7 @@ export function TerminalPane({
   isSplit,
   isZoomed,
   searchOpen,
+  codeNavigation,
   hostActions,
   registerController,
   onFocusPane,
@@ -78,10 +89,14 @@ export function TerminalPane({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
+  const commandHistoryRef = useRef<ReturnType<typeof createTerminalCommandHistory> | null>(null);
+  const copyModeRef = useRef<ReturnType<typeof createTerminalCopyMode>>(undefined);
+  const copyBarRef = useRef<HTMLDivElement>(null);
   const sessionIdRef = useRef<string | undefined>(undefined);
   const sessionKindRef = useRef<TerminalSessionKind | undefined>(pane.sessionKind);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const selectingFindMatchRef = useRef(false);
 
   const pasteFromClipboard = useCallback(() => {
     const term = terminalRef.current;
@@ -111,7 +126,14 @@ export function TerminalPane({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const [matchStatus, setMatchStatus] = useState<{ index: number; count: number } | null>(null);
-  const [paneMenu, setPaneMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
+  const [findMatch, setFindMatch] = useState<string>();
+  const [copyModeActive, setCopyModeActive] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<"copied" | "failed" | "empty">();
+  const [paneMenu, setPaneMenu] = useState<{
+    x: number; y: number; selection: string; path?: TerminalPath; canResolveCodeFile: boolean; codeFile?: CodeFileOpenRequest;
+    canStartCopyMode: boolean;
+    commandActions?: { previous: boolean; next: boolean; copy: boolean };
+  } | null>(null);
 
   const hostActionsRef = useRef(hostActions);
   const settingsRef = useRef(settings);
@@ -121,6 +143,21 @@ export function TerminalPane({
   const onFocusPaneRef = useRef(onFocusPane);
   const onSearchOpenChangeRef = useRef(onSearchOpenChange);
   const paneIdRef = useRef(pane.paneId);
+  const stopCopyMode = useCallback((restoreFocus: boolean) => {
+    const copyMode = copyModeRef.current;
+    if (!copyMode) return;
+    const returnToTerminal = restoreFocus && copyBarRef.current?.contains(document.activeElement);
+    copyModeRef.current = undefined;
+    copyMode.dispose();
+    setCopyModeActive(false);
+    if (returnToTerminal) terminalRef.current?.focus();
+  }, []);
+  const clearTerminal = useCallback(() => {
+    stopCopyMode(false);
+    commandHistoryRef.current?.clear();
+    terminalRef.current?.clear();
+    onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode: undefined });
+  }, [stopCopyMode]);
 
   useEffect(() => {
     hostActionsRef.current = hostActions;
@@ -206,6 +243,36 @@ export function TerminalPane({
     searchRef.current = searchAddon;
 
     const disposables: { dispose: () => void }[] = [];
+    const history = createTerminalCommandHistory(term, (lastCommandExitCode) => {
+      onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode });
+    });
+    commandHistoryRef.current = history;
+    function validateCopyMode() {
+      if (copyModeRef.current && !copyModeRef.current.isValid()) stopCopyMode(true);
+    }
+    disposables.push(term.buffer.onBufferChange(() => {
+      history.changeBuffer();
+      stopCopyMode(true);
+    }));
+    disposables.push(term.onResize(({ cols }) => {
+      history.resize(cols);
+      setFindMatch(undefined);
+      validateCopyMode();
+    }));
+    disposables.push(term.onScroll(validateCopyMode));
+    disposables.push(term.onWriteParsed(validateCopyMode));
+    disposables.push(term.parser.registerOscHandler(133, (payload) => {
+      history.accept(payload);
+      return true;
+    }));
+    disposables.push(term.parser.registerEscHandler({ final: "c" }, () => {
+      stopCopyMode(true);
+      setFindMatch(undefined);
+      setPaneMenu(null);
+      history.clear();
+      onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode: undefined });
+      return false;
+    }));
 
     disposables.push(
       term.onTitleChange((title) => {
@@ -238,21 +305,26 @@ export function TerminalPane({
     );
 
     // OSC 7: standard working directory reporting
+    let lastCwdReport: { path: string } | undefined;
     disposables.push(
       term.parser.registerOscHandler(7, (payload) => {
         const parsed = parseOsc7Path(payload);
-        if (parsed) {
+        const kind = sessionKindRef.current;
+        if (kind === "local" || kind === "sandboxLocal") history.reportDirectory(parseOsc7Path(payload, true));
+        if (parsed && parsed !== lastCwdReport?.path) {
           const sid = sessionIdRef.current;
           if (sid && api.reportCwd) {
-            if (sessionKindRef.current === "sandboxLocal") {
+            const report = { path: parsed };
+            lastCwdReport = report;
+            if (kind === "sandboxLocal") {
               void api
                 .reportCwd(sid, parsed)
                 .then((validated) => {
-                  if (validated) {
-                    onUpdatePaneRef.current(paneIdRef.current, { cwd: validated });
-                  }
+                  if (lastCwdReport !== report || sessionIdRef.current !== sid) return;
+                  if (validated) onUpdatePaneRef.current(paneIdRef.current, { cwd: validated });
+                  else lastCwdReport = undefined;
                 })
-                .catch(() => {});
+                .catch(() => { if (lastCwdReport === report) lastCwdReport = undefined; });
             } else {
               onUpdatePaneRef.current(paneIdRef.current, { cwd: parsed });
               void api.reportCwd(sid, parsed).catch(() => {});
@@ -321,7 +393,8 @@ export function TerminalPane({
 
     disposables.push(
       term.onSelectionChange(() => {
-        if (!settingsRef.current.copyOnSelect) return;
+        if (!selectingFindMatchRef.current && !copyModeRef.current) setFindMatch(undefined);
+        if (copyModeRef.current || !settingsRef.current.copyOnSelect) return;
         const selected = term.getSelection();
         if (selected && navigator.clipboard?.writeText) {
           void navigator.clipboard.writeText(selected).catch(() => {});
@@ -376,7 +449,7 @@ export function TerminalPane({
           if (key === "w") return runOnce(actions.onCloseActive);
           if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
           if (key === "r") return runOnce(actions.onRenameActiveTab);
-          if (key === "k") return runOnce(() => term.clear());
+          if (key === "k") return runOnce(clearTerminal);
           if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
           if (key === "c" && term.hasSelection()) {
             const selection = term.getSelection();
@@ -401,7 +474,7 @@ export function TerminalPane({
         if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
         if (key === "e") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
         if (key === "r") return runOnce(actions.onRenameActiveTab);
-        if (key === "k") return runOnce(() => term.clear());
+        if (key === "k") return runOnce(clearTerminal);
         if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
         if (key === "enter") return runOnce(() => actions.onToggleZoom(paneIdRef.current));
         if (key === "c" && term.hasSelection()) {
@@ -437,7 +510,7 @@ export function TerminalPane({
           // ignore fit while hidden
         }
       },
-      clear: () => term.clear(),
+      clear: clearTerminal,
       copySelection: () => {
         if (!term.hasSelection()) return false;
         const text = term.getSelection();
@@ -558,6 +631,7 @@ export function TerminalPane({
           jobControl: result.jobControl,
           status: "running",
           exitCode: undefined,
+          lastCommandExitCode: undefined,
           errorCode: undefined,
           errorMessage: undefined,
         });
@@ -601,13 +675,17 @@ export function TerminalPane({
       for (const disposable of disposables) {
         disposable.dispose();
       }
+      stopCopyMode(false);
+      setPaneMenu(null);
+      history.clear();
+      commandHistoryRef.current = null;
       webglAddon?.dispose();
       term.dispose();
       terminalRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, pasteFromClipboard, registerController, sendResizeIfChanged]);
+  }, [api, clearTerminal, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
 
   // Only reapply default colors when the theme changes. TUIs can set their own
   // terminal colors via OSC, and font changes and refits must preserve them.
@@ -659,13 +737,16 @@ export function TerminalPane({
       } catch {
         // ignore
       }
-      if (isActive && !searchOpen) {
+      if (isActive && !searchOpen && !copyModeRef.current) {
         terminalRef.current?.focus();
       }
     });
     return () => cancelAnimationFrame(frame);
   }, [api, visible, isActive, isZoomed, searchOpen, sendResizeIfChanged]);
 
+  const refreshOpenFind = useEffectEvent(() => {
+    if (searchQuery) runFind("next");
+  });
   useEffect(() => {
     if (!searchOpen) {
       searchRef.current?.clearDecorations();
@@ -674,39 +755,150 @@ export function TerminalPane({
     const frame = requestAnimationFrame(() => {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
+      refreshOpenFind();
     });
     return () => cancelAnimationFrame(frame);
   }, [searchOpen]);
 
-  function runFind(direction: "next" | "previous", query = searchQuery) {
+  useLayoutEffect(() => {
+    if (copyModeActive && visible && isActive) copyBarRef.current?.focus({ preventScroll: true });
+  }, [copyModeActive, visible, isActive]);
+
+  useLayoutEffect(() => {
+    if (!visible || !isActive) return;
+    return () => {
+      stopCopyMode(false);
+      setPaneMenu(null);
+    };
+  }, [isActive, stopCopyMode, visible]);
+
+  function runFind(direction: "next" | "previous", query = searchQuery, options = { caseSensitive, regex: useRegex }) {
     const addon = searchRef.current;
     if (!addon) return;
     if (!query) {
       addon.clearDecorations();
       setMatchStatus(null);
+      setFindMatch(undefined);
       return;
     }
-    const opts = { caseSensitive, regex: useRegex, incremental: direction === "next" };
+    const opts = { ...options, incremental: direction === "next" };
+    selectingFindMatchRef.current = true;
     try {
-      if (direction === "next") {
-        addon.findNext(query, opts);
-      } else {
-        addon.findPrevious(query, opts);
-      }
+      const found = direction === "next" ? addon.findNext(query, opts) : addon.findPrevious(query, opts);
+      setFindMatch(found ? terminalRef.current?.getSelection() || undefined : undefined);
+      if (!found) setMatchStatus({ index: -1, count: 0 });
     } catch {
       setMatchStatus({ index: -1, count: 0 });
+      setFindMatch(undefined);
+    } finally {
+      selectingFindMatchRef.current = false;
     }
+  }
+
+  function startCopyMode(fromSearch: boolean) {
+    const term = terminalRef.current;
+    if (!term || copyModeRef.current) return;
+    if (fromSearch && (!findMatch || term.getSelection() !== findMatch)) {
+      setFindMatch(undefined);
+      return;
+    }
+    const copyMode = createTerminalCopyMode(term, fromSearch);
+    if (!copyMode) return;
+    copyModeRef.current = copyMode;
+    searchRef.current?.clearDecorations();
+    onSearchOpenChange(pane.paneId, false);
+    setCopyFeedback(undefined);
+    setCopyModeActive(true);
+  }
+
+  function readCopyModeSelection() {
+    const mode = copyModeRef.current;
+    if (!mode?.isValid()) {
+      stopCopyMode(true);
+      return "";
+    }
+    return mode.selectedText();
+  }
+
+  function copyModeSelection() {
+    const mode = copyModeRef.current;
+    const text = readCopyModeSelection();
+    if (!text) {
+      if (copyModeRef.current) setCopyFeedback("empty");
+    } else if (navigator.clipboard?.writeText) {
+      const finish = (feedback: "copied" | "failed") => {
+        if (copyModeRef.current === mode) setCopyFeedback(feedback);
+      };
+      void navigator.clipboard.writeText(text).then(() => finish("copied"), () => finish("failed"));
+    } else {
+      setCopyFeedback("failed");
+    }
+  }
+
+  function handleCopyModeKey(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const keyEvent = event.nativeEvent;
+    if (event.defaultPrevented || keyEvent.isComposing || keyEvent.keyCode === 229) return;
+    const apple = usesAppleKeyboard();
+    if (matchesCodeShortcut(keyEvent, "Escape", apple)) {
+      stopCopyMode(true);
+    } else if (matchesCodeShortcut(keyEvent, apple ? "Mod+F" : "Ctrl+Shift+F", apple)) {
+      stopCopyMode(false);
+      onSearchOpenChange(pane.paneId, true);
+    } else if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
+      stopCopyMode(true);
+      hostActions.onCycleTab(event.shiftKey ? -1 : 1);
+    } else if ((event.target === event.currentTarget && matchesCodeShortcut(keyEvent, "Enter", apple))
+      || matchesCodeShortcut(keyEvent, "Mod+C", apple)
+      || (!apple && matchesCodeShortcut(keyEvent, "Ctrl+Shift+C", false))) {
+      if (!event.repeat) copyModeSelection();
+    } else if (!event.metaKey && !event.ctrlKey && !event.altKey && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown)$/u.test(event.key)) {
+      if (copyModeRef.current?.move(event.key as CopyModeArrow, event.shiftKey)) setCopyFeedback(undefined);
+      else stopCopyMode(true);
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function pathAtEvent(event: MouseEvent<HTMLDivElement>) {
+    const term = terminalRef.current;
+    const screen = hostRef.current?.querySelector<HTMLElement>(".xterm-screen");
+    if (term && screen && hostRef.current?.contains(event.target as Node)) return terminalPathAtPoint(term, screen, event);
+  }
+
+  function handleDoubleClick(event: MouseEvent<HTMLDivElement>) {
+    if (event.button !== 0 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
+    const hit = pathAtEvent(event);
+    if (hit) terminalRef.current?.select(hit.column, hit.row, hit.length);
   }
 
   function handlePaneContextMenu(event: MouseEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
     onFocusPane(pane.paneId);
-    setPaneMenu({
+    const hit = pathAtEvent(event);
+    const path = hit?.path;
+    const history = commandHistoryRef.current;
+    const cwd = hit && !hit.path.absolute && !hit.path.path.startsWith("~")
+      ? history?.cwdAt(hit.row, hit.column, hit.length) : undefined;
+    const kind = sessionKindRef.current;
+    const canResolveCodeFile = Boolean((path?.absolute || cwd) && codeNavigation && !pane.sshHostId && (kind === "local" || kind === "sandboxLocal"));
+    const commandActions = history ? { previous: history.canNavigate(-1), next: history.canNavigate(1), copy: history.canCopy() } : undefined;
+    const menu = {
       x: event.clientX,
       y: event.clientY,
-      hasSelection: Boolean(terminalRef.current?.hasSelection()),
-    });
+      selection: terminalRef.current?.getSelection() ?? "",
+      path,
+      canResolveCodeFile,
+      canStartCopyMode: terminalRef.current?.buffer.active.type === "normal",
+      commandActions,
+    };
+    setPaneMenu(menu);
+    if (path && codeNavigation && canResolveCodeFile) {
+      const terminal = terminalRef.current;
+      void codeNavigation.resolve(path, cwd).then((codeFile) => {
+        if (codeFile && terminalRef.current === terminal) setPaneMenu((current) => current === menu ? { ...menu, codeFile } : current);
+      }).catch(() => {});
+    }
   }
 
   const canSendOutOfBandInterrupt =
@@ -753,17 +945,29 @@ export function TerminalPane({
     });
   }
 
+  const copyText = (text: string | undefined) => {
+    if (text && navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).catch(() => {});
+  };
+  const menuPath = paneMenu?.path;
+  const menuCodeFile = paneMenu?.codeFile;
+  const commandActions = paneMenu?.commandActions;
+  const copyModeApple = usesAppleKeyboard();
   const paneMenuActions: SchemaObjectMenuAction[] = [
     {
       label: t("terminal.paneMenu.copy"),
-      disabled: !paneMenu?.hasSelection,
-      run: () => {
-        const text = terminalRef.current?.getSelection();
-        if (text && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(text).catch(() => {});
-        }
-      },
+      disabled: !paneMenu?.selection,
+      run: () => copyText(paneMenu?.selection),
     },
+    ...(menuPath ? [{ label: t("terminal.paneMenu.copyPath"), run: () => copyText(menuPath.path) }] : []),
+    ...(menuPath?.line === undefined ? [] : [{
+      label: t("terminal.paneMenu.copyLocation"),
+      run: () => copyText(`${menuPath.path}:${menuPath.line}${menuPath.column === undefined ? "" : `:${menuPath.column}`}`),
+    }]),
+    ...(paneMenu?.canResolveCodeFile ? [{
+      label: t("terminal.paneMenu.openInCode"),
+      disabled: !menuCodeFile || !codeNavigation,
+      run: () => { if (menuCodeFile) codeNavigation?.open(menuCodeFile); },
+    }] : []),
     {
       label: t("terminal.paneMenu.paste"),
       run: pasteFromClipboard,
@@ -786,9 +990,18 @@ export function TerminalPane({
       separatorBefore: !canSendOutOfBandInterrupt,
       run: () => onSearchOpenChange(pane.paneId, true),
     },
+    ...(!paneMenu?.canStartCopyMode ? [] : [{
+      label: t("terminal.copyMode.title"),
+      run: () => startCopyMode(false),
+    }]),
+    ...(commandActions && (commandActions.previous || commandActions.next || commandActions.copy) ? [
+      { label: t("terminal.paneMenu.previousCommand"), disabled: !commandActions.previous, run: () => commandHistoryRef.current?.navigate(-1), separatorBefore: true },
+      { label: t("terminal.paneMenu.nextCommand"), disabled: !commandActions.next, run: () => commandHistoryRef.current?.navigate(1) },
+      { label: t("terminal.paneMenu.copyCommandOutput"), disabled: !commandActions.copy, run: () => copyText(commandHistoryRef.current?.copyLastOutput()) },
+    ] : []),
     {
       label: t("terminal.paneMenu.clear"),
-      run: () => terminalRef.current?.clear(),
+      run: clearTerminal,
     },
     {
       label: t("terminal.menu.splitRight"),
@@ -820,15 +1033,16 @@ export function TerminalPane({
       data-active={isActive || undefined}
       data-split={isSplit || undefined}
       onMouseDown={() => onFocusPane(pane.paneId)}
+      onDoubleClick={handleDoubleClick}
       onContextMenu={handlePaneContextMenu}
     >
-      {searchOpen && (
+      {searchOpen && !copyModeActive && (
         <div
           className="terminal-find-bar"
           role="search"
           aria-label={t("terminal.find")}
           onKeyDown={(event) => {
-            if (event.key === "Escape") {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
               event.preventDefault();
               onSearchOpenChange(pane.paneId, false);
               terminalRef.current?.focus();
@@ -847,6 +1061,12 @@ export function TerminalPane({
               runFind("next", next);
             }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (matchesCodeShortcut(event.nativeEvent, "Mod+Enter", copyModeApple)) {
+                event.preventDefault();
+                if (!event.repeat) startCopyMode(true);
+                return;
+              }
               if (event.key === "Enter") {
                 event.preventDefault();
                 runFind(event.shiftKey ? "previous" : "next");
@@ -868,9 +1088,7 @@ export function TerminalPane({
             onClick={() => {
               const next = !caseSensitive;
               setCaseSensitive(next);
-              if (searchQuery) {
-                searchRef.current?.findNext(searchQuery, { caseSensitive: next, regex: useRegex });
-              }
+              if (searchQuery) runFind("next", searchQuery, { caseSensitive: next, regex: useRegex });
             }}
           >
             Aa
@@ -883,9 +1101,7 @@ export function TerminalPane({
             onClick={() => {
               const next = !useRegex;
               setUseRegex(next);
-              if (searchQuery) {
-                searchRef.current?.findNext(searchQuery, { caseSensitive, regex: next });
-              }
+              if (searchQuery) runFind("next", searchQuery, { caseSensitive, regex: next });
             }}
           >
             .*
@@ -909,6 +1125,17 @@ export function TerminalPane({
           <button
             type="button"
             className="terminal-find-btn"
+            aria-label={t("terminal.copyMode.title")}
+            aria-keyshortcuts={copyModeApple ? "Meta+Enter" : "Control+Enter"}
+            title={`${t("terminal.copyMode.title")} (${formatCommandShortcut("Mod+Enter", copyModeApple)})`}
+            disabled={!findMatch}
+            onClick={() => startCopyMode(true)}
+          >
+            <ActionIcon name="copy" />
+          </button>
+          <button
+            type="button"
+            className="terminal-find-btn"
             aria-label={t("terminal.findClose")}
             onClick={() => {
               onSearchOpenChange(pane.paneId, false);
@@ -920,7 +1147,40 @@ export function TerminalPane({
         </div>
       )}
 
-      {canSendOutOfBandInterrupt && !searchOpen && (
+      {copyModeActive && (
+        <div
+          ref={copyBarRef}
+          className="terminal-find-bar terminal-copy-mode"
+          role="group"
+          tabIndex={-1}
+          aria-label={t("terminal.copyMode.title")}
+          aria-describedby={`terminal-copy-hint-${pane.paneId}`}
+          onMouseDown={(event) => event.preventDefault()}
+          onKeyDown={handleCopyModeKey}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) stopCopyMode(false);
+          }}
+          onCopy={(event) => {
+            const text = readCopyModeSelection();
+            if (!text) return;
+            event.preventDefault();
+            event.clipboardData.setData("text/plain", text);
+            setCopyFeedback("copied");
+          }}
+        >
+          <strong>{t("terminal.copyMode.title")}</strong>
+          <span id={`terminal-copy-hint-${pane.paneId}`} className="terminal-copy-hint">{t("terminal.copyMode.hint", { value0: formatCommandShortcut("Mod+C", copyModeApple) })}</span>
+          {copyFeedback && <span role="status" className="terminal-copy-hint">{t(`terminal.copyMode.${copyFeedback}`)}</span>}
+          <button type="button" className="terminal-find-btn" aria-label={t("terminal.paneMenu.copy")} onClick={copyModeSelection}>
+            <ActionIcon name="copy" />
+          </button>
+          <button type="button" className="terminal-find-btn" aria-label={t("terminal.copyMode.exit")} onClick={() => stopCopyMode(true)}>
+            <ActionIcon name="close" />
+          </button>
+        </div>
+      )}
+
+      {canSendOutOfBandInterrupt && !searchOpen && !copyModeActive && (
         <div
           className="terminal-sandbox-controls"
           style={{
@@ -977,7 +1237,7 @@ export function TerminalPane({
         </div>
       )}
 
-      {paneMenu && (
+      {paneMenu && visible && isActive && (
         <SchemaObjectMenu
           x={paneMenu.x}
           y={paneMenu.y}

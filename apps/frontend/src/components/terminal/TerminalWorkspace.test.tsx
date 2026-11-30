@@ -19,8 +19,10 @@ vi.mock("@xterm/xterm", () => {
     options: Record<string, unknown> = {};
     onTerminalData?: (data: string) => void;
     unicode = { activeVersion: "6" };
+    buffer = { active: { type: "normal", viewportY: 0, baseY: 0 }, onBufferChange: () => ({ dispose: () => {} }) };
     parser = {
       registerOscHandler: () => ({ dispose: () => {} }),
+      registerEscHandler: () => ({ dispose: () => {} }),
     };
     constructor(options: Record<string, unknown>) {
       this.options = { ...options };
@@ -40,6 +42,9 @@ vi.mock("@xterm/xterm", () => {
       cb?.();
     }
     onTitleChange() { return { dispose: () => {} }; }
+    onResize() { return { dispose: () => {} }; }
+    onScroll() { return { dispose: () => {} }; }
+    onWriteParsed() { return { dispose: () => {} }; }
     onKey(handler: (key: { key: string; domEvent: KeyboardEvent }) => void) {
       terminalKey.push(handler);
       return { dispose: () => {} };
@@ -142,12 +147,17 @@ afterEach(() => {
 describe("TerminalWorkspace", () => {
   it("spawns exactly one new tab for each routed shortcut in the visible workspace", async () => {
     const { api, mocks } = createMockTerminalApi();
-    const { rerender } = render(<Harness api={api} />);
+    const { container, rerender } = render(<Harness api={api} />);
     await screen.findByRole("tab");
+    fireEvent.contextMenu(container.querySelector(".terminal-pane")!, { clientX: 100, clientY: 100 });
+    expect(screen.getByRole("menuitem", { name: "Copy mode" })).toBeVisible();
     act(() => { window.dispatchEvent(new Event("nodalstudio:terminal-new-tab")); });
     await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
     expect(screen.getAllByRole("tab")).toHaveLength(2);
     expect(screen.getAllByRole("tab")[1]).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("menuitem", { name: "Copy mode" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    expect(screen.queryByRole("menuitem", { name: "Copy mode" })).toBeNull();
 
     rerender(<Harness api={api} visible={false} />);
     act(() => { window.dispatchEvent(new Event("nodalstudio:terminal-new-tab")); });

@@ -271,13 +271,14 @@ export function shortenPathLabel(rawPath?: string): string | undefined {
   return segments.at(-1) ?? normalized;
 }
 
-export function parseOsc7Path(payload: string): string | undefined {
+export function parseOsc7Path(payload: string, localOnly = false): string | undefined {
   const trimmed = payload.trim();
   if (!trimmed.toLowerCase().startsWith("file://")) return undefined;
   try {
     const url = new URL(trimmed);
+    if (localOnly && ((url.hostname !== "localhost" && url.hostname !== "") || url.username || url.password || url.port || url.search || url.hash)) return;
     const decoded = decodeURIComponent(url.pathname);
-    if (!decoded) return undefined;
+    if (!decoded || (localOnly && decoded.includes("\0"))) return undefined;
     // Normalize Windows `/C:/foo` pathnames from file URLs
     if (/^\/[A-Za-z]:\//.test(decoded)) {
       return decoded.slice(1);
