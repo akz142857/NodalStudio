@@ -10,7 +10,7 @@ import type { ConnectionFolderStatus } from "../platform/types";
 import type { ConnectionSyncErrorMessage } from "./connection-sync-messages";
 import { isSavedConnection, isServerConnection } from "../platform/database-server";
 import { useUpdateBlocker } from "../platform/update-guard";
-import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { CODE_SHORTCUTS, formatCommandShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS } from "./command-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
@@ -112,7 +112,7 @@ type SettingsPageProps = {
   onConnectionFolderMergeError?: (error: ConnectionSyncErrorMessage | undefined) => void;
   initialCategory?: SettingsCategory;
   onClose: () => void;
-  onUpdateApp: (settings: AppSettings) => Promise<void>;
+  onUpdateApp: (settings: AppSettings) => Promise<AppSettings | void>;
   onUpdateSource: (settings: DataSourceSettings) => Promise<void>;
   onResetApp: () => Promise<void>;
   onResetSource: () => Promise<void>;
@@ -166,6 +166,9 @@ function SettingsContent({
   const [query, setQuery] = useState("");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string>();
+  const appSaveQueue = useRef<Promise<{ error?: string }> | undefined>(undefined);
+  const savedApp = useRef(settings.app);
+  useLayoutEffect(() => { savedApp.current = settings.app; }, [settings.app]);
   const [storageUsage, setStorageUsage] = useState<StorageUsage>();
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus>();
   const [mergeStatus, setMergeStatus] = useState<MergeDriverStatus>();
@@ -225,16 +228,31 @@ function SettingsContent({
     return new Map([...byBinding].filter(([, commands]) => commands.length > 1));
   }, [runtime?.kind, settings.app.shortcuts.bindings]);
 
-  async function saveApp(next: AppSettings) {
+  function saveApp(next: AppSettings | ((current: AppSettings) => AppSettings)) {
     setSaveError(undefined);
     setSaveState("saving");
-    try {
-      await onUpdateApp(next);
-      setSaveState("saved");
-    } catch (reason) {
-      setSaveError(reason instanceof Error ? reason.message : String(reason));
-      setSaveState("error");
-    }
+    const commit = async (): Promise<{ error?: string }> => {
+      try {
+        const current = savedApp.current;
+        // Snapshot-based callers edit other categories and may predate a queued Terminal save.
+        const target = typeof next === "function" ? next(current) : { ...next, terminal: current.terminal };
+        savedApp.current = (await onUpdateApp(target)) ?? target;
+        return {};
+      } catch (reason) {
+        return { error: reason instanceof Error ? reason.message : String(reason) };
+      }
+    };
+    const pending = appSaveQueue.current;
+    const save = pending ? pending.then(commit) : commit();
+    appSaveQueue.current = save;
+    return save.then(({ error }) => {
+      if (appSaveQueue.current === save) {
+        appSaveQueue.current = undefined;
+        setSaveError(error);
+        setSaveState(error === undefined ? "saved" : "error");
+      }
+      return error === undefined;
+    });
   }
 
   async function saveSource(next: DataSourceSettings) {
@@ -520,19 +538,28 @@ function SettingsContent({
           {visibleCategory === "terminal" && terminalAvailable ? (() => {
             const term = app.terminal ?? defaultAppSettings().terminal!;
             const saveTerminal = (patch: Partial<NonNullable<AppSettings["terminal"]>>) =>
-              void saveApp({ ...app, terminal: { ...term, ...patch } });
+              saveApp((current) => ({
+                ...current, terminal: { ...(current.terminal ?? defaultAppSettings().terminal!), ...patch },
+              }));
             return (
               <SettingsSection title={t("settings.terminal.title")} description={t("settings.terminal.description")}>
                 <SettingsGroup title={t("settings.terminal.appearanceGroup")}>
-                  <TextRow label={t("settings.terminal.fontFamily")} value={term.fontFamily} placeholder={t("settings.terminal.fontFamilyPlaceholder")} onChange={(fontFamily) => saveTerminal({ fontFamily })} />
-                  <RangeRow label={t("settings.terminal.fontSize")} value={term.fontSize} min={10} max={28} unit=" px" onChange={(fontSize) => saveTerminal({ fontSize })} />
-                  <SelectRow label={t("settings.terminal.cursorStyle")} value={term.cursorStyle} onChange={(cursorStyle) => saveTerminal({ cursorStyle: cursorStyle as NonNullable<AppSettings["terminal"]>["cursorStyle"] })} options={[["block", t("settings.terminal.cursorBlock")], ["bar", t("settings.terminal.cursorBar")], ["underline", t("settings.terminal.cursorUnderline")]]} />
-                  <ToggleRow label={t("settings.terminal.cursorBlink")} checked={term.cursorBlink} onChange={(cursorBlink) => saveTerminal({ cursorBlink })} />
+                  <SelectRow label={t("settings.terminal.palette")} value={term.palette ?? "application"}
+                    onChange={(palette) => void saveTerminal({ palette: palette as NonNullable<AppSettings["terminal"]>["palette"] })}
+                    options={[["application", t("settings.terminal.paletteApplication")], ["nord", t("settings.terminal.paletteNord")], ["solarizedLight", t("settings.terminal.paletteSolarizedLight")]]} />
+                  <TextRow label={t("settings.terminal.fontFamily")} value={term.fontFamily} placeholder={t("settings.terminal.fontFamilyPlaceholder")} onChange={(fontFamily) => void saveTerminal({ fontFamily })} />
+                  <RangeRow label={t("settings.terminal.fontSize")} value={term.fontSize} min={10} max={28} unit=" px" onChange={(fontSize) => void saveTerminal({ fontSize })} />
+                  <SelectRow label={t("settings.terminal.cursorStyle")} value={term.cursorStyle} onChange={(cursorStyle) => void saveTerminal({ cursorStyle: cursorStyle as NonNullable<AppSettings["terminal"]>["cursorStyle"] })} options={[["block", t("settings.terminal.cursorBlock")], ["bar", t("settings.terminal.cursorBar")], ["underline", t("settings.terminal.cursorUnderline")]]} />
+                  <SelectRow label={t("settings.terminal.cursorWidth")} description={t("settings.terminal.cursorWidthHint")}
+                    value={String(term.cursorWidth ?? 1)} disabled={term.cursorStyle !== "bar"}
+                    onChange={(cursorWidth) => void saveTerminal({ cursorWidth: Number(cursorWidth) })}
+                    options={[1, 2, 3, 4, 5].map((width) => [String(width), `${width} px`])} />
+                  <ToggleRow label={t("settings.terminal.cursorBlink")} checked={term.cursorBlink} onChange={(cursorBlink) => void saveTerminal({ cursorBlink })} />
                 </SettingsGroup>
                 <SettingsGroup title={t("settings.terminal.behaviorGroup")}>
-                  <NumberRow label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => saveTerminal({ scrollback })} />
-                  <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => saveTerminal({ defaultShell })} />
-                  <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => saveTerminal({ copyOnSelect })} />
+                  <NumberRow label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => void saveTerminal({ scrollback })} />
+                  <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => void saveTerminal({ defaultShell })} />
+                  <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => void saveTerminal({ copyOnSelect })} />
                 </SettingsGroup>
                 {isMas ? (
                   <SettingsGroup title={t("settings.terminal.sandboxGroup")}>
@@ -546,7 +573,7 @@ function SettingsContent({
                         onClick={() => void runOperation(async () => {
                           const picked = await platform.pickWorkspacePath("terminalFolder");
                           if (!picked) return;
-                          await saveApp({ ...app, terminal: { ...term, defaultCwd: picked } });
+                          if (!await saveTerminal({ defaultCwd: picked })) return;
                           setOperationMessage(t("settings.terminal.folderSaved", { value0: picked }));
                         })}
                       >
@@ -561,7 +588,7 @@ function SettingsContent({
                             const receipt = platform.terminal?.revokeFolderAccess
                               ? await platform.terminal.revokeFolderAccess(target)
                               : { revoked: true, activeSessions: 0 };
-                            await saveApp({ ...app, terminal: { ...term, defaultCwd: "" } });
+                            if (!await saveTerminal({ defaultCwd: "" })) return;
                             setOperationMessage(
                               receipt.activeSessions > 0
                                 ? t("settings.terminal.folderRevokedWithActiveSessions", { value0: receipt.activeSessions })
@@ -576,14 +603,14 @@ function SettingsContent({
                     <ToggleRow
                       label={t("settings.terminal.useUserShellConfig")}
                       checked={Boolean(term.useUserShellConfig)}
-                      onChange={(useUserShellConfig) => saveTerminal({ useUserShellConfig })}
+                      onChange={(useUserShellConfig) => void saveTerminal({ useUserShellConfig })}
                     />
                     {term.useUserShellConfig ? (
                       <div className="setting-action-row">
                         <p className="settings-empty-inline">{t("settings.terminal.userShellConfigBoundaryHint")}</p>
                         <Button
                           type="button"
-                          onClick={() => saveTerminal({ useUserShellConfig: false })}
+                          onClick={() => void saveTerminal({ useUserShellConfig: false })}
                         >
                           {t("settings.terminal.revertToBuiltinConfig")}
                         </Button>
@@ -602,7 +629,7 @@ function SettingsContent({
                           onClick={() => void runOperation(async () => {
                             const picked = await platform.pickWorkspacePath("terminalHomeFolder");
                             if (!picked) return;
-                            await saveApp({ ...app, terminal: { ...term, customHomeDir: picked } });
+                            if (!await saveTerminal({ customHomeDir: picked })) return;
                             setOperationMessage(t("settings.terminal.homeSaved", { value0: picked }));
                           })}
                         >
@@ -617,7 +644,7 @@ function SettingsContent({
                               const receipt = platform.terminal?.revokeFolderAccess
                                 ? await platform.terminal.revokeFolderAccess(target)
                                 : { revoked: true, activeSessions: 0 };
-                              await saveApp({ ...app, terminal: { ...term, customHomeDir: "" } });
+                              if (!await saveTerminal({ customHomeDir: "" })) return;
                               setOperationMessage(
                                 receipt.activeSessions > 0
                                   ? t("settings.terminal.folderRevokedWithActiveSessions", { value0: receipt.activeSessions })
@@ -632,7 +659,7 @@ function SettingsContent({
                     </details>
                   </SettingsGroup>
                 ) : null}
-                <Button type="button" className="secondary-setting-action" onClick={() => void saveApp({ ...app, terminal: defaultAppSettings().terminal })}>{t("settings.terminal.reset")}</Button>
+                <Button type="button" className="secondary-setting-action" onClick={() => void saveApp((current) => ({ ...current, terminal: defaultAppSettings().terminal }))}>{t("settings.terminal.reset")}</Button>
               </SettingsSection>
             );
           })() : null}
@@ -877,7 +904,7 @@ function SettingsContent({
           {visibleCategory === "updates" ? (
             <SettingsSection title={t("settings.updatesAbout")} description={t("settings.applicationVersionUpdateChannelLicensesAndDiagnosticPaths")}>
               <StatusCard status={`v${runtime?.version ?? "0.1.0"}`} label={t("settings.tauriRustDesktopAndIndependentWebViewer", { value0: runtime?.label ?? "Nodal Studio" })} />
-              <UpdatePanel platform={platform} runtime={runtime} app={app} managed={isManaged("updates.automaticChecks")} onSave={saveApp} />
+              <UpdatePanel platform={platform} runtime={runtime} app={app} managed={isManaged("updates.automaticChecks")} onSave={async (next) => { await saveApp(next); }} />
               <div className="setting-action-row"><Button type="button" onClick={() => setAboutDocument("releaseNotes")}>{t("settings.releaseNotes")}</Button><Button type="button" onClick={() => setAboutDocument("license")}>{t("settings.license")}</Button><Button type="button" onClick={() => setAboutDocument("notices")}>{t("settings.thirdPartyNotices")}</Button></div>
               <SettingsGroup title={t("settings.diagnosticsFiles")}>
               <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => setDiagnosticInfo(await platform.getDiagnosticInfo()))}>{t("settings.showRuntimePaths")}</Button><Button type="button" disabled={runtime?.kind === "web"} onClick={() => void runOperation(() => platform.revealAppDirectory("logs"))}>{t("settings.openLogsDirectory")}</Button><Button type="button" disabled={runtime?.kind === "web"} onClick={() => void runOperation(() => platform.revealAppDirectory("data"))}>{t("settings.openDataDirectory")}</Button><Button type="button" onClick={() => void runOperation(async () => { const info = diagnosticInfo ?? await platform.getDiagnosticInfo(); setDiagnosticInfo(info); await navigator.clipboard.writeText(redactedDiagnosticSummary(info, app)); setOperationMessage(t("settings.redactedDiagnosticSummaryCopied")); })}>{t("settings.copyDiagnosticSummary")}</Button></div>

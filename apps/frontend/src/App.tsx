@@ -196,6 +196,8 @@ export function App() {
   const codeOutlineId = useId();
   const [terminalSidebarExpanded, setTerminalSidebarExpanded] = useState(true);
   const terminalSidebarId = useId();
+  const [terminalDetailsExpanded, setTerminalDetailsExpanded] = useState(false);
+  const terminalDetailsId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
   const terminalRequestSeq = useRef(0);
@@ -920,6 +922,7 @@ export function App() {
     setSettings(refreshed);
     setLeftPanel({ expanded: refreshed.app.appearance.leftSidebarExpanded, width: refreshed.app.appearance.leftSidebarWidth });
     setRightPanel({ expanded: refreshed.app.appearance.rightSidebarExpanded, width: refreshed.app.appearance.rightSidebarWidth });
+    return refreshed.app;
   }
 
   async function updateSourceSettings(next: DataSourceSettings) {
@@ -1195,12 +1198,20 @@ export function App() {
   const appleKeyboard = usesAppleKeyboard();
   const desktopShortcuts = runtime.data?.kind === "desktop";
   const queryUnavailable = runtime.data?.kind === "web" || Boolean(snapshot && !querySupported);
-  const [[modelLabel, modelKey], [ontologyLabel, ontologyKey], [databaseLabel, databaseKey], [queryLabel, queryKey]] = WORKSPACE_SHORTCUTS;
+  const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
+  const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
+  const [[modelLabel, modelKey], [ontologyLabel, ontologyKey], [databaseLabel, databaseKey],
+    [queryLabel, queryKey], [codeLabel, codeKey], [terminalLabel, terminalKey]] = WORKSPACE_SHORTCUTS;
   const modelShortcut = desktopShortcuts ? modelKey : undefined;
   const ontologyShortcut = ontologySnapshot ? ontologyKey : undefined;
   const databaseShortcut = desktopShortcuts ? databaseKey : undefined;
   const queryShortcut = desktopShortcuts && !queryUnavailable ? queryKey : undefined;
-  const workspaceBindings = [["open-model", modelShortcut], ["open-ontology", ontologyShortcut], ["open-database", databaseShortcut], ["open-query", queryShortcut]] as const;
+  const codeWorkspaceShortcut = hasCodeWorkspace ? codeKey : undefined;
+  const terminalWorkspaceShortcut = hasTerminalWorkspace ? terminalKey : undefined;
+  const workspaceBindings = [
+    ["open-model", modelShortcut], ["open-ontology", ontologyShortcut], ["open-database", databaseShortcut],
+    ["open-query", queryShortcut], ["open-code", codeWorkspaceShortcut], ["open-terminal", terminalWorkspaceShortcut],
+  ] as const;
   const workspaceShortcuts = desktopShortcuts ? WORKSPACE_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
   const appShortcut = (binding?: string) => activeAppShortcut(binding, mode === "query", workspaceShortcuts);
   const settingsShortcut = appShortcut(bindings.openSettings);
@@ -1210,14 +1221,15 @@ export function App() {
   const focusCanvasAvailable = canvasAvailable && Boolean(currentTable) && !activeRelationshipSearch;
   const toggleLeftSidebar = useCallback(() => setLeftPanel(value => ({ ...value, expanded: !value.expanded })), []);
   const toggleRightInspector = useCallback(() => {
+    const panelId = mode === "code" ? codeOutlineId : mode === "terminal" ? terminalDetailsId : undefined;
+    if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
     if (mode === "code") {
-      if (document.getElementById(codeOutlineId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
       setCodeOutlineExpanded((expanded) => !expanded);
+    } else if (mode === "terminal") {
+      setTerminalDetailsExpanded((expanded) => !expanded);
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [codeOutlineId, mode, preflightOpen, setRightPanel]);
-  const hasCodeWorkspace = Boolean(platform.codeReview && runtime.data?.kind === "desktop");
-  const hasTerminalWorkspace = Boolean(platform.terminal && runtime.data?.kind === "desktop" && runtime.data?.terminalAvailable);
+  }, [codeOutlineId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -1228,8 +1240,14 @@ export function App() {
   });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
     && runtime.data?.distribution !== "macAppStore";
-  const codeInspectorLabel = codeOutlineExpanded ? "codeReview.hideInspector" : "codeReview.showInspector";
-  const rightSidebarAvailable = modelInspectorVisible || codeInspectorAvailable;
+  const terminalDetailsAvailable = mode === "terminal" && hasTerminalWorkspace;
+  const workspaceInspector = codeInspectorAvailable
+    ? { id: codeOutlineId, expanded: codeOutlineExpanded, label: t(codeOutlineExpanded ? "codeReview.hideInspector" : "codeReview.showInspector") }
+    : terminalDetailsAvailable
+      ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
+      : undefined;
+  const rightSidebarAvailable = modelInspectorVisible || Boolean(workspaceInspector);
+  const rightInspectorShortcut = rightSidebarAvailable ? appShortcut(bindings.toggleRightInspector) : undefined;
   function openCodeReview() {
     if (!hasCodeWorkspace) return;
     setToolsOpen(false);
@@ -1259,14 +1277,16 @@ export function App() {
       available: Boolean(ontologySnapshot), shortcut: ontologyShortcut },
     { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows 浏览数据", shortcut: databaseShortcut },
     { id: "open-query", group: "view", icon: "viewer", label: t(queryLabel), keywords: "SQL editor 编辑器", available: !queryUnavailable, shortcut: queryShortcut },
-    { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅", available: hasCodeWorkspace },
-    { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行", available: hasTerminalWorkspace },
+    { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
+      available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
+    { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
+      available: hasTerminalWorkspace, shortcut: terminalWorkspaceShortcut },
     { id: "toggle-left", group: "view", icon: "list", label: t("navigation.toggleLeftSidebar"), keywords: "collapse expand sidebar 展开 收起 导航",
       shortcut: appShortcut(bindings.toggleLeftSidebar) },
-    { id: "toggle-right", group: "view", icon: codeInspectorAvailable ? "sidebarRight" : "split", label: t(codeInspectorAvailable
-      ? codeInspectorLabel : "navigation.toggleRightInspector"),
+    { id: "toggle-right", group: "view", icon: workspaceInspector ? "sidebarRight" : "split",
+      label: workspaceInspector?.label ?? t("navigation.toggleRightInspector"),
       keywords: "collapse expand details outline checks 展开 收起 属性 右侧栏 大纲 检查",
-      available: rightSidebarAvailable, shortcut: appShortcut(bindings.toggleRightInspector) },
+      available: rightSidebarAvailable, shortcut: rightInspectorShortcut },
     { id: "fit", group: "view", icon: "fit", label: t("navigation.fitERCanvas"), keywords: "zoom model 缩放 适应 完整",
       available: canvasAvailable, shortcut: appShortcut(bindings.fitCanvas) },
     { id: "view-all", group: "view", icon: "table", label: t("navigation.viewAllDatabaseTables"), keywords: "global overview exit focus 完整模型 退出聚焦", available: canvasAvailable },
@@ -1374,6 +1394,7 @@ export function App() {
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const inTerminal = mode === "terminal" && Boolean(target?.closest(".xterm"));
+      if (inTerminal && event.keyCode === 229) return;
       if (mode === "code" && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) closeCodeTabs();
@@ -1414,6 +1435,9 @@ export function App() {
         if (settingsBinding && matchesShortcut(event, settingsBinding)) {
           event.preventDefault();
           if (!event.repeat) runWorkspaceCommand("settings");
+        } else if (rightInspectorShortcut && matchesCodeShortcut(event, rightInspectorShortcut, appleKeyboard)) {
+          event.preventDefault();
+          if (!event.repeat) runWorkspaceCommand("toggle-right");
         }
         return;
       }
@@ -1514,8 +1538,8 @@ export function App() {
               title: queryCapability.status === "supported" ? undefined : queryScope,
               ...workspaceShortcutHint(t(queryLabel), queryShortcut),
             },
-            ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title") }] : []),
-            ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title") }] : []),
+            ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title"), ...workspaceShortcutHint(t(codeLabel), codeWorkspaceShortcut) }] : []),
+            ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title"), ...workspaceShortcutHint(t(terminalLabel), terminalWorkspaceShortcut) }] : []),
           ]}
         />
         {mode === "terminal" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search">
@@ -1597,9 +1621,9 @@ export function App() {
         {rightSidebarAvailable && <HeaderSidebarToggle
           side="right"
           buttonRef={rightSidebarToggle}
-          expanded={codeInspectorAvailable ? codeOutlineExpanded : preflightOpen ? preflightDetailsExpanded : rightPanel.expanded}
-          controls={codeInspectorAvailable && codeOutlineExpanded ? codeOutlineId : undefined}
-          label={codeInspectorAvailable ? t(codeInspectorLabel) : undefined}
+          expanded={workspaceInspector?.expanded ?? (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded)}
+          controls={workspaceInspector?.expanded ? workspaceInspector.id : undefined}
+          label={workspaceInspector?.label}
           onToggle={toggleRightInspector}
         />}
       </header>
@@ -1710,6 +1734,9 @@ export function App() {
                 sidebarId={terminalSidebarId}
                 sidebarOpen={terminalSidebarExpanded}
                 setSidebarOpen={setTerminalSidebarExpanded}
+                detailsId={terminalDetailsId}
+                detailsOpen={terminalDetailsExpanded}
+                onOpenTerminalSettings={() => openSettings("terminal")}
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
                 activeProjectName={activeCodeProject.data?.name}

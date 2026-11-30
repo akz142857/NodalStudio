@@ -57,13 +57,30 @@ pub enum TerminalCursorStyle {
     Underline,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalPalette {
+    #[default]
+    Application,
+    Nord,
+    SolarizedLight,
+}
+
+const fn default_terminal_cursor_width() -> u16 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSettings {
     pub font_family: String,
     pub font_size: u16,
     pub cursor_style: TerminalCursorStyle,
+    #[serde(default = "default_terminal_cursor_width")]
+    pub cursor_width: u16,
     pub cursor_blink: bool,
+    #[serde(default)]
+    pub palette: TerminalPalette,
     pub scrollback: u32,
     pub default_shell: String,
     pub copy_on_select: bool,
@@ -81,7 +98,9 @@ impl Default for TerminalSettings {
             font_family: String::new(),
             font_size: 13,
             cursor_style: TerminalCursorStyle::Block,
+            cursor_width: default_terminal_cursor_width(),
             cursor_blink: true,
+            palette: TerminalPalette::default(),
             scrollback: 5_000,
             default_shell: String::new(),
             copy_on_select: false,
@@ -878,6 +897,8 @@ pub enum SettingsValidationError {
     InvalidUiScale,
     #[error("sidebar width is outside the supported range")]
     InvalidSidebarWidth,
+    #[error("terminal cursor width must be between 1 and 5 pixels")]
+    InvalidTerminalCursorWidth,
     #[error("refresh interval must be off or at least 30 seconds")]
     InvalidRefreshInterval,
     #[error("timeout values must be greater than zero")]
@@ -912,6 +933,9 @@ impl AppSettings {
         }
         if self.history.retention != RetentionPolicy::Forever && self.history.retention_value == 0 {
             return Err(SettingsValidationError::InvalidRetention);
+        }
+        if !(1..=5).contains(&self.terminal.cursor_width) {
+            return Err(SettingsValidationError::InvalidTerminalCursorWidth);
         }
         Ok(())
     }
@@ -1047,6 +1071,30 @@ string_enum!(DefaultSslMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_appearance_defaults_for_legacy_settings_and_survives_round_trip() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        let terminal = legacy["terminal"].as_object_mut().unwrap();
+        terminal.remove("cursorWidth");
+        terminal.remove("palette");
+        let mut app: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(app.terminal.cursor_width, 1);
+        assert_eq!(app.terminal.palette, TerminalPalette::Application);
+
+        app.terminal.cursor_width = 4;
+        app.terminal.palette = TerminalPalette::Nord;
+        let restored: AppSettings =
+            serde_json::from_value(serde_json::to_value(&app).unwrap()).unwrap();
+        assert_eq!(restored, app);
+        assert!(restored.validate().is_ok());
+
+        app.terminal.cursor_width = 0;
+        assert_eq!(
+            app.validate(),
+            Err(SettingsValidationError::InvalidTerminalCursorWidth)
+        );
+    }
 
     #[test]
     fn update_checks_default_on_but_preserve_an_explicit_opt_out() {

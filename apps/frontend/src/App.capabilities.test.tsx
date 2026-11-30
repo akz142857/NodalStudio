@@ -14,8 +14,12 @@ vi.mock("./components/ConnectionPanel", () => ({ ConnectionPanel: ({ onSnapshot 
 </> }));
 vi.mock("./components/SchemaCanvas", () => ({ SchemaCanvas: ({ snapshot, onOpenQuery }: SchemaCanvasProps) => <button type="button" disabled={!onOpenQuery} onClick={() => onOpenQuery?.(snapshot.schemas[0].tables[0])}>Canvas query shortcut</button> }));
 vi.mock("./components/terminal/TerminalWorkspace", () => ({
-  TerminalWorkspace: ({ opsApi, opsMode }: TerminalWorkspaceProps) => (
-    <output aria-label="Terminal capability">{opsApi ? opsMode : "local shell"}</output>
+  TerminalWorkspace: ({ opsApi, opsMode, visible, detailsId, detailsOpen }: TerminalWorkspaceProps) => (
+    <div hidden={!visible}>
+      <output aria-label="Terminal capability">{opsApi ? opsMode : "local shell"}</output>
+      <div className="xterm"><textarea aria-label="Terminal input" /></div>
+      {detailsOpen && <aside id={detailsId} aria-label="Session details" />}
+    </div>
   ),
 }));
 async function mount(kind: "desktop" | "web", distribution?: RuntimeInfo["distribution"], capabilities?: Partial<RuntimeInfo>) {
@@ -60,6 +64,7 @@ describe("App capability integration", () => {
     }
   });
   it("opens Code from the desktop navigation without a database and selects a project", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     const platform = getPlatform();
     const current = vi.fn().mockResolvedValue(null);
     const project = { id: "project", key: "project-key", name: "review-fixture", baseline: null, git: "folder" };
@@ -70,16 +75,21 @@ describe("App capability integration", () => {
     const searchContent = vi.fn();
     const documentOutline = vi.fn();
     Object.defineProperty(platform, "codeReview", { configurable: true, value: { current, choose, changes, directory, paths, searchContent, documentOutline } });
+    Object.defineProperty(platform, "terminal", { configurable: true, value: {} });
     try {
-      await mount("desktop");
+      await mount("desktop", "community", { terminalAvailable: true });
       const navigation = within(screen.getByRole("group", { name: "View mode" }));
       const code = navigation.getByRole("button", { name: "Code" });
-      fireEvent.keyDown(document.body, { key: "P", ctrlKey: true, shiftKey: true });
+      const terminal = navigation.getByRole("button", { name: "Terminal" });
+      expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+5");
+      expect(terminal).toHaveAttribute("aria-keyshortcuts", "Meta+6");
+      fireEvent.keyDown(document.body, { key: "P", metaKey: true, shiftKey: true });
       const palette = within(screen.getByRole("dialog", { name: "Command palette" }));
-      expect(palette.getByRole("option", { name: "Code Review" })).toBeVisible();
+      expect(palette.getByRole("option", { name: "Code Review" })).toHaveTextContent("⌘5");
+      expect(palette.getByRole("option", { name: "Terminal" })).toHaveTextContent("⌘6");
       fireEvent.keyDown(palette.getByRole("combobox"), { key: "Escape" });
       const headerToggle = screen.getByRole("button", { name: /collapse left sidebar/i });
-      fireEvent.click(code);
+      expect(fireEvent.keyDown(document.body, { key: "5", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.queryByRole("combobox", { name: "Search schema" })).not.toBeInTheDocument();
       const review = await screen.findByRole("region", { name: "Code Review" });
@@ -118,8 +128,27 @@ describe("App capability integration", () => {
       expect(documentOutline).not.toHaveBeenCalled();
       fireEvent.click(outline);
       expect(panel).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
+      const draft = await screen.findByRole("textbox", { name: "Untitled-1" });
+      draft.focus();
+      expect(fireEvent.keyDown(draft, { key: "6", metaKey: true })).toBe(false);
+      expect(terminal).toHaveAttribute("aria-pressed", "true");
+      const terminalInput = await screen.findByRole("textbox", { name: "Terminal input" });
+      terminalInput.focus();
+      const detailsToggle = screen.getByRole("button", { name: "Show Terminal details" });
+      expect(detailsToggle).toBe(detailsToggle.closest("header.topbar")?.lastElementChild);
+      expect(detailsToggle).toHaveAttribute("aria-expanded", "false");
+      expect(fireEvent.keyDown(terminalInput, { key: "I", metaKey: true, shiftKey: true })).toBe(false);
+      const details = screen.getByRole("complementary", { name: "Session details" });
+      expect(detailsToggle).toHaveAttribute("aria-controls", details.id);
+      expect(detailsToggle).toHaveAccessibleName("Hide Terminal details");
+      expect(fireEvent.keyDown(terminalInput, { key: "5", metaKey: true })).toBe(false);
+      expect(code).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("button", { name: "Show Code sidebar" })).toHaveAttribute("aria-expanded", "false");
     } finally {
       Reflect.deleteProperty(platform, "codeReview");
+      Reflect.deleteProperty(platform, "terminal");
     }
   });
   it("opens Cloud Sync directly from the desktop toolbar without a data source", async () => {
@@ -283,6 +312,8 @@ describe("App capability integration", () => {
     expect(fireEvent.keyDown(document.body, { key: "1", metaKey: true })).toBe(true);
     expect(fireEvent.keyDown(document.body, { key: "1", ctrlKey: true })).toBe(true);
     expect(fireEvent.keyDown(document.body, { key: "4", ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: "5", metaKey: true })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: "6", ctrlKey: true })).toBe(true);
     expect(database).toHaveAttribute("aria-pressed", "true");
   });
   it.each([1, 2])("shows the MySQL history comparison empty state with %s saved versions", async (count) => {

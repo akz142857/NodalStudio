@@ -3,6 +3,8 @@ export const WORKSPACE_SHORTCUTS = [
   ["navigation.openOntology", "Mod+2"],
   ["navigation.openDatabase", "Mod+3"],
   ["navigation.openQuery", "Mod+4"],
+  ["navigation.openCode", "Mod+5"],
+  ["navigation.openTerminal", "Mod+6"],
 ] as const;
 export const QUERY_SAVE_SHORTCUT = "Mod+S";
 export const CODE_SHORTCUTS = {
@@ -33,7 +35,7 @@ export type CodeShortcut = keyof typeof CODE_SHORTCUTS;
 export const codeShortcutEvent = (shortcut: CodeShortcut) => `nodalstudio:code-${shortcut}`;
 
 export function matchesCodeShortcut(event: KeyboardEvent, binding: string, mac: boolean) {
-  const parts = binding.toLowerCase().split("+");
+  const parts = binding.trim().toLowerCase().split("+");
   const key = parts.pop();
   const mod = parts.includes("mod");
   const matchesKey = event.key.toLowerCase() === key

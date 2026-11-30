@@ -1,5 +1,7 @@
 /* Integrated Terminal workspace: Ops Activity Rail + SSH Sidebar + tab bar, split panes, xterm host. */
 .terminal-workspace {
+  --terminal-header-height: max(36px, 2.77rem);
+
   display: flex;
   flex-direction: row;
   width: 100%;
@@ -17,7 +19,56 @@
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  padding-block-end: var(--ds-space-2);
+  background: var(--ds-terminal-bg);
   overflow: hidden;
+}
+
+.terminal-session-details {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 min(248px, 28%);
+  min-width: 0;
+  min-height: 0;
+  border-inline-start: 1px solid var(--ds-separator);
+  background: var(--ds-sidebar);
+}
+
+.terminal-session-details > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+  flex: none;
+  height: var(--terminal-header-height);
+  padding-inline: 11px 6px;
+  border-block-end: 1px solid var(--ds-separator);
+  box-sizing: border-box;
+}
+
+.terminal-session-details h2 {
+  margin: 0;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1.25;
+}
+
+.terminal-session-details > :is(dl, p) {
+  min-height: 0;
+  margin: 0;
+  padding: var(--ds-space-3);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.terminal-session-details dt {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.terminal-session-details dd {
+  margin: var(--ds-space-1) 0 var(--ds-space-3);
+  user-select: text;
 }
 
 .terminal-workspace[hidden] {
@@ -28,7 +79,7 @@
   display: flex;
   align-items: center;
   gap: var(--ds-space-1);
-  height: max(36px, 2.77rem);
+  height: var(--terminal-header-height);
   padding: 0 var(--ds-space-2);
   background: var(--ds-sidebar);
   border-bottom: 1px solid var(--ds-separator);
@@ -733,17 +784,21 @@
 .terminal-xterm-host .xterm .xterm-screen {
   width: 100%;
   height: 100%;
-  background-color: var(--ds-terminal-bg);
 }
 
-/* Override xterm.css default #000 viewport background & inset shadows so light mode has zero black bar */
+/* xterm paints the current palette on its scrollable element, including OSC color changes. */
 .terminal-xterm-host .xterm .xterm-viewport {
-  background-color: var(--ds-terminal-bg) !important;
+  background-color: transparent;
   overflow-y: auto;
 }
 
 .terminal-xterm-host .xterm .xterm-scrollable-element > .shadow {
   display: none;
+}
+
+.terminal-xterm-host .xterm .composition-view {
+  color: var(--ds-terminal-fg);
+  background: var(--ds-terminal-bg);
 }
 
 /* Find Bar */
@@ -1069,7 +1124,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--ds-space-2);
-  height: max(36px, 2.77rem);
+  height: var(--terminal-header-height);
   padding: 0 6px 0 11px;
   border-bottom: 1px solid var(--ds-separator);
   box-sizing: border-box;

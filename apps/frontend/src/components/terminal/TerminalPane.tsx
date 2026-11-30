@@ -8,10 +8,11 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { TerminalSettings } from "../../platform/settings-types";
-import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind } from "../../platform/terminal";
+import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
+import { createTerminalInputWriter } from "./terminal-input";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
 import { parseOsc7Path } from "./terminal-tree";
@@ -36,7 +37,7 @@ export interface TerminalPaneProps {
   api: TerminalPlatform;
   pane: TerminalPaneModel;
   settings: TerminalSettings;
-  themeRevision: number;
+  colorMode?: "light" | "dark";
   visible: boolean;
   isActive: boolean;
   isSplit: boolean;
@@ -57,7 +58,7 @@ export function TerminalPane({
   api,
   pane,
   settings,
-  themeRevision,
+  colorMode,
   visible,
   isActive,
   isSplit,
@@ -139,6 +140,7 @@ export function TerminalPane({
     const term = new Terminal({
       allowProposedApi: true,
       cursorStyle: initialSettings.cursorStyle,
+      cursorWidth: initialSettings.cursorWidth ?? 1,
       cursorBlink: initialSettings.cursorBlink,
       fontFamily: readTerminalFontFamily(initialSettings.fontFamily),
       fontSize: initialSettings.fontSize,
@@ -146,7 +148,9 @@ export function TerminalPane({
       scrollback: initialSettings.scrollback,
       macOptionIsMeta: false,
       macOptionClickForcesSelection: true,
-      theme: readTerminalTheme(),
+      // Apply to ANSI and true-color foregrounds against each cell's background.
+      minimumContrastRatio: 4.5,
+      theme: readTerminalTheme(initialSettings.palette),
       linkHandler: {
         activate: openLinkWithModifier,
       },
@@ -285,23 +289,25 @@ export function TerminalPane({
       );
     }
 
+    const inputWriter = createTerminalInputWriter((bytes) => {
+      const sessionId = sessionIdRef.current;
+      return sessionId ? api.write(sessionId, bytes) : Promise.resolve();
+    });
+
     disposables.push(
       term.onData((data) => {
-        const sid = sessionIdRef.current;
-        if (!sid) return;
-        void api.write(sid, data).catch(() => {});
+        if (sessionIdRef.current) inputWriter.write(data);
       }),
     );
 
     disposables.push(
       term.onBinary((data) => {
-        const sid = sessionIdRef.current;
-        if (!sid) return;
+        if (!sessionIdRef.current) return;
         const bytes = new Uint8Array(data.length);
         for (let i = 0; i < data.length; i += 1) {
           bytes[i] = data.charCodeAt(i) & 0xff;
         }
-        void api.write(sid, bytes).catch(() => {});
+        inputWriter.write(bytes);
       }),
     );
 
@@ -326,7 +332,7 @@ export function TerminalPane({
     );
 
     term.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown") return true;
+      if (event.type !== "keydown" || event.isComposing || event.keyCode === 229) return true;
       const key = event.key.toLowerCase();
       const actions = hostActionsRef.current;
 
@@ -490,6 +496,18 @@ export function TerminalPane({
       ? undefined
       : (pane.requestedCwd || initialSettings.defaultCwd?.trim() || undefined);
 
+    const startupEvents: TerminalStreamEvent[] = [];
+    const handleStreamEvent = (event: TerminalStreamEvent) => {
+      if (event.kind === "data") {
+        const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
+        term.write(bytes, () => queueAck(bytes.length));
+      } else if (event.kind === "exit") {
+        onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
+      } else if (event.kind === "error") {
+        onUpdatePaneRef.current(paneIdRef.current, { status: "error", errorMessage: event.message });
+      }
+    };
+
     void api
       .spawn(
         {
@@ -505,20 +523,9 @@ export function TerminalPane({
         },
         (event) => {
           if (cancelled) return;
-          if (event.kind === "data") {
-            const bytes =
-              event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
-            term.write(bytes, () => {
-              queueAck(bytes.length);
-            });
-          } else if (event.kind === "exit") {
-            onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
-          } else if (event.kind === "error") {
-            onUpdatePaneRef.current(paneIdRef.current, {
-              status: "error",
-              errorMessage: event.message,
-            });
-          }
+          // Parsing can send protocol replies back to the PTY, even during startup.
+          if (!sessionIdRef.current) startupEvents.push(event);
+          else handleStreamEvent(event);
         },
       )
       .then((result) => {
@@ -533,7 +540,6 @@ export function TerminalPane({
           cols: initialCols,
           rows: initialRows,
         };
-        flushPendingAck();
         onUpdatePaneRef.current(paneIdRef.current, {
           sessionId: result.sessionId,
           shellName: result.shellName,
@@ -547,6 +553,7 @@ export function TerminalPane({
           errorCode: undefined,
           errorMessage: undefined,
         });
+        startupEvents.splice(0).forEach(handleStreamEvent);
         // Sync final fitted dimensions after spawn settles
         requestAnimationFrame(() => {
           if (cancelled || !container.offsetWidth || !container.offsetHeight) return;
@@ -559,6 +566,7 @@ export function TerminalPane({
         });
       })
       .catch((error: unknown) => {
+        startupEvents.length = 0;
         if (cancelled) return;
         const parsed = parseTerminalError(error);
         onUpdatePaneRef.current(paneIdRef.current, {
@@ -570,6 +578,8 @@ export function TerminalPane({
 
     return () => {
       cancelled = true;
+      inputWriter.dispose();
+      startupEvents.length = 0;
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
       resizeObserver?.disconnect();
       registerController(pane.paneId, null);
@@ -591,16 +601,22 @@ export function TerminalPane({
     };
   }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, registerController, sendResizeIfChanged]);
 
-  // Live settings & theme synchronization without restarting the PTY
+  // Only reapply default colors when the theme changes. TUIs can set their own
+  // terminal colors via OSC, and font changes and refits must preserve them.
+  useEffect(() => {
+    const term = terminalRef.current;
+    if (term) term.options.theme = readTerminalTheme(settings.palette);
+  }, [settings.palette, colorMode]);
+
   useEffect(() => {
     const term = terminalRef.current;
     if (!term) return;
     term.options.fontFamily = readTerminalFontFamily(settings.fontFamily);
     term.options.fontSize = settings.fontSize;
     term.options.cursorStyle = settings.cursorStyle;
+    term.options.cursorWidth = settings.cursorWidth ?? 1;
     term.options.cursorBlink = settings.cursorBlink;
     term.options.scrollback = settings.scrollback;
-    term.options.theme = readTerminalTheme();
     if (visible && hostRef.current?.offsetWidth) {
       try {
         fitRef.current?.fit();
@@ -614,9 +630,9 @@ export function TerminalPane({
     settings.fontFamily,
     settings.fontSize,
     settings.cursorStyle,
+    settings.cursorWidth,
     settings.cursorBlink,
     settings.scrollback,
-    themeRevision,
     visible,
     sendResizeIfChanged,
   ]);

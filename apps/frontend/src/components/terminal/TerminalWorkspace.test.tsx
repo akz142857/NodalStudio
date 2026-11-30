@@ -1,18 +1,29 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
+import { defaultAppSettings } from "../../platform/settings-defaults";
 import { TerminalWorkspace } from "./TerminalWorkspace";
+import type { TerminalWorkspaceProps } from "./TerminalWorkspace";
+
+const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
+const inputText = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
 vi.mock("@xterm/xterm", () => {
   class MockTerminal {
     cols = 80;
     rows = 24;
     options: Record<string, unknown> = {};
+    onTerminalData?: (data: string) => void;
     unicode = { activeVersion: "6" };
     parser = {
       registerOscHandler: () => ({ dispose: () => {} }),
     };
+    constructor(options: Record<string, unknown>) {
+      this.options = { ...options };
+      terminalOptions.push(this.options);
+    }
     loadAddon() {}
     open() {}
     focus() {}
@@ -21,9 +32,17 @@ vi.mock("@xterm/xterm", () => {
     hasSelection() { return false; }
     getSelection() { return ""; }
     paste() {}
-    write(_data: Uint8Array | string, cb?: () => void) { cb?.(); }
+    write(data: Uint8Array | string, cb?: () => void) {
+      const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+      if (text === "\x1b]11;?\x07") this.onTerminalData?.("\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+      cb?.();
+    }
     onTitleChange() { return { dispose: () => {} }; }
-    onData() { return { dispose: () => {} }; }
+    onData(handler: (data: string) => void) {
+      this.onTerminalData = handler;
+      terminalInput.push(handler);
+      return { dispose: () => {} };
+    }
     onBinary() { return { dispose: () => {} }; }
     onSelectionChange() { return { dispose: () => {} }; }
     attachCustomKeyEventHandler() {}
@@ -94,26 +113,30 @@ function createMockTerminalApi() {
     getCwd,
     openUrl,
   };
-  return { api, listeners, mocks: { spawn, kill, getCwd } };
+  return { api, listeners, mocks: { spawn, kill, getCwd, write, ack } };
 }
 
-function Harness({ api, visible = true }: { api: TerminalPlatform; visible?: boolean }) {
+function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "detailsOpen" | "settings" | "onOpenTerminalSettings"> & { visible?: boolean }) {
   const i18n = useI18n("en");
   return (
     <I18nProvider value={i18n}>
-      <TerminalWorkspace api={api} visible={visible} activeProjectName="NodalStudio" />
+      <TerminalWorkspace api={api} visible={visible} activeProjectName="NodalStudio" {...props} />
     </I18nProvider>
   );
 }
 
 afterEach(() => {
   cleanup();
+  terminalOptions.length = 0;
+  terminalInput.length = 0;
 });
 
 describe("TerminalWorkspace", () => {
   it("auto-spawns first tab and supports full tab context menu (split, pin, copy id, color, rename, close)", async () => {
     const { api, mocks } = createMockTerminalApi();
-    render(<Harness api={api} />);
+    mocks.getCwd.mockResolvedValueOnce("/Users/tester/NodalStudio");
+    const openSettings = vi.fn();
+    render(<Harness api={api} detailsOpen onOpenTerminalSettings={openSettings} />);
 
     await waitFor(() => {
       expect(mocks.spawn).toHaveBeenCalledTimes(1);
@@ -121,6 +144,11 @@ describe("TerminalWorkspace", () => {
 
     const tab = await screen.findByRole("tab");
     expect(tab.textContent).toContain("NodalStudio");
+    const details = await screen.findByRole("complementary", { name: "Session details" });
+    await waitFor(() => expect(details).toHaveTextContent("/Users/tester/NodalStudio"));
+    expect(details).toHaveTextContent("Running");
+    fireEvent.click(screen.getByRole("button", { name: "Open Terminal settings" }));
+    expect(openSettings).toHaveBeenCalledOnce();
 
     // Open context menu on the tab
     fireEvent.contextMenu(tab);
@@ -156,6 +184,71 @@ describe("TerminalWorkspace", () => {
       expect.objectContaining({ cwd: "/Users/tester/NodalStudio/apps" }),
       expect.any(Function),
     );
+    await waitFor(() => expect(details).toHaveTextContent("/Users/tester/NodalStudio/apps"));
+  });
+
+  it("applies a new palette and bar cursor width to the running shell", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const { rerender } = render(<Harness api={api} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+    const liveOptions = terminalOptions[0];
+    expect(liveOptions.cursorWidth).toBe(1);
+    expect(liveOptions.minimumContrastRatio).toBe(4.5);
+    rerender(<Harness api={api} settings={{ ...defaultAppSettings().terminal!, cursorStyle: "bar", cursorWidth: 4, palette: "nord" }} />);
+    expect(liveOptions).toMatchObject({ cursorStyle: "bar", cursorWidth: 4, theme: { background: "#2e3440" } });
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+    expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it("answers a color query received before the PTY session ID is returned", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const query = new TextEncoder().encode("\x1b]11;?\x07");
+    let completeSpawn!: (session: Awaited<ReturnType<TerminalPlatform["spawn"]>>) => void;
+    const spawning = new Promise<Awaited<ReturnType<TerminalPlatform["spawn"]>>>((resolve) => { completeSpawn = resolve; });
+    mocks.spawn.mockImplementationOnce((_input, event) => {
+      event({ kind: "data", bytes: query });
+      return spawning;
+    });
+    render(<Harness api={api} />);
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(mocks.ack).not.toHaveBeenCalled();
+    await act(async () => {
+      completeSpawn({ sessionId: "early-query", shellName: "zsh", pid: 42, initialCwd: "/Users/tester" });
+      await spawning;
+    });
+    expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
+      .toEqual([["early-query", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"]]);
+    expect(mocks.ack).toHaveBeenCalledExactlyOnceWith("early-query", query.length);
+  });
+
+  it("sends the first keystroke immediately and batches later IME text and Return in order", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    let finishFirstWrite!: () => void;
+    const firstWrite = new Promise<void>((resolve) => { finishFirstWrite = resolve; });
+    mocks.write.mockReturnValueOnce(firstWrite);
+    render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const emitInput = terminalInput[0];
+    emitInput("a");
+    expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)])).toEqual([["session-1", "a"]]);
+    emitInput("系统");
+    emitInput("？！#");
+    emitInput("\r");
+    expect(mocks.write).toHaveBeenCalledTimes(1);
+    finishFirstWrite();
+    await waitFor(() => expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
+      .toEqual([["session-1", "a"], ["session-1", "系统？！#\r"]]));
+  });
+
+  it("reads the selected local shell's current directory when details are opened", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const { rerender } = render(<Harness api={api} />);
+    await screen.findByRole("tab");
+    expect(mocks.getCwd).not.toHaveBeenCalled();
+    rerender(<Harness api={api} detailsOpen />);
+    const details = screen.getByRole("complementary", { name: "Session details" });
+    await waitFor(() => expect(details).toHaveTextContent("/Users/tester/NodalStudio/apps"));
+    expect(mocks.getCwd).toHaveBeenCalledExactlyOnceWith("session-1");
   });
 
   it("pins tab and keeps it alive when closing others", async () => {

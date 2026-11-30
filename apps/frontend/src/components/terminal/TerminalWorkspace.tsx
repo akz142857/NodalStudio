@@ -1,19 +1,22 @@
 import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
+import { useResolvedTheme } from "../../design-system/theme";
 import { useI18n } from "../../i18n";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { OpsPlatform } from "../../platform/ops";
 import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { IconButton } from "../IconButton";
 import { TerminalPane, type TerminalHostActions } from "./TerminalPane";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
+import { terminalPresetTheme } from "./terminal-theme";
 import { collectPaneIds } from "./terminal-tree";
 import type {
   FocusDirection,
@@ -31,6 +34,9 @@ export interface TerminalWorkspaceProps {
   sidebarId?: string;
   sidebarOpen?: boolean;
   setSidebarOpen?: (open: boolean | ((prev: boolean) => boolean)) => void;
+  detailsId?: string;
+  detailsOpen?: boolean;
+  onOpenTerminalSettings?: () => void;
   visible: boolean;
   settings?: TerminalSettings;
   activeProjectName?: string;
@@ -47,6 +53,9 @@ export function TerminalWorkspace({
   sidebarId = "terminal-ops-sidebar",
   sidebarOpen = true,
   setSidebarOpen,
+  detailsId,
+  detailsOpen,
+  onOpenTerminalSettings,
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
   activeProjectName,
@@ -61,11 +70,15 @@ export function TerminalWorkspace({
   const tabs = useTerminalStore(store, (state) => state.tabs);
   const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
   const panes = useTerminalStore(store, (state) => state.panes);
+  const activeTab = tabs.find((tab) => tab.id === activeTabId);
+  const activePane = activeTab ? panes[activeTab.activePaneId] : undefined;
+  const remotePane = Boolean(activePane?.sshHostId || activePane?.sessionKind === "ssh");
+  const palette = terminalPresetTheme(settings.palette);
+  const colorMode = useResolvedTheme();
   const renamingTabId = useTerminalStore(store, (state) => state.renamingTabId);
   const searchPaneId = useTerminalStore(store, (state) => state.searchPaneId);
 
   const [profiles, setProfiles] = useState<TerminalShellProfile[]>([]);
-  const [themeRevision, setThemeRevision] = useState(0);
   const [toast, setToast] = useState<string | undefined>(undefined);
   const [tabMenu, setTabMenu] = useState<{
     x: number;
@@ -154,26 +167,22 @@ export function TerminalWorkspace({
     }
   }, [visible, store, openRequest]);
 
-  // Watch OS and app theme changes to sync xterm palette live
+  const localDetailsPaneId = detailsOpen && visible && !remotePane && activePane?.status === "running"
+    ? activePane.paneId : undefined;
+  const detailsSessionId = localDetailsPaneId ? activePane?.sessionId : undefined;
   useEffect(() => {
-    const bump = () => setThemeRevision((rev) => rev + 1);
-    const observer =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver(bump)
-        : undefined;
-    observer?.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme", "data-density"],
-    });
-    const media = typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-color-scheme: light)")
-      : undefined;
-    media?.addEventListener?.("change", bump);
-    return () => {
-      observer?.disconnect();
-      media?.removeEventListener?.("change", bump);
-    };
-  }, []);
+    if (!localDetailsPaneId || !detailsSessionId) return;
+    const previousCwd = store.getState().panes[localDetailsPaneId]?.cwd;
+    let active = true;
+    void api.getCwd(detailsSessionId).then((cwd) => {
+      const state = store.getState();
+      const pane = state.panes[localDetailsPaneId];
+      if (active && cwd && pane?.sessionId === detailsSessionId && pane.cwd === previousCwd && cwd !== previousCwd) {
+        state.updatePane(localDetailsPaneId, { cwd });
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [api, detailsSessionId, localDetailsPaneId, store]);
 
   const killSessions = useCallback(
     (sessionIds: string[]) => {
@@ -422,7 +431,10 @@ export function TerminalWorkspace({
         />
       )}
 
-      <div className="terminal-main-column">
+      <div className="terminal-main-column" style={palette ? {
+        "--ds-terminal-bg": palette.background,
+        "--ds-terminal-fg": palette.foreground,
+      } as CSSProperties : undefined}>
       <TerminalTabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -501,7 +513,7 @@ export function TerminalWorkspace({
                         api={api}
                         pane={pane}
                         settings={settings}
-                        themeRevision={themeRevision}
+                        colorMode={palette ? undefined : colorMode}
                         visible={tabVisible}
                         isActive={tab.activePaneId === pane.paneId}
                         isSplit={isSplit}
@@ -534,6 +546,23 @@ export function TerminalWorkspace({
         )}
       </div>
       </div>
+
+      {detailsOpen && <aside id={detailsId} className="terminal-session-details" aria-label={t("terminal.details")}>
+        <header>
+          <h2>{t("terminal.details")}</h2>
+          {onOpenTerminalSettings && <IconButton icon="settings" label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
+        </header>
+        {activePane ? <dl>
+          <dt>{t("terminal.detailsStatus")}</dt>
+          <dd>{t(`terminal.detailsStatus.${activePane.status}`)}</dd>
+          <dt>{t(remotePane ? "terminal.detailsSshHost" : "terminal.detailsShell")}</dt>
+          <dd>{remotePane ? (activePane.sshHostName || activePane.shellName || "SSH") : activePane.shellName || t("terminal.detailsLocalShell")}</dd>
+          {!remotePane && activePane.cwd && <>
+            <dt>{t("terminal.detailsDirectory")}</dt>
+            <dd><code>{activePane.cwd}</code></dd>
+          </>}
+        </dl> : <p>{t("terminal.emptyTitle")}</p>}
+      </aside>}
 
       {tabMenu && menuTab && (
         <TerminalTabMenu

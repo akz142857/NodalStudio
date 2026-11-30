@@ -1,11 +1,36 @@
 import type { ITheme } from "@xterm/xterm";
+import type { TerminalPalette } from "../../platform/settings-types";
+
+const terminalPalettes = {
+  // Palette sources and licenses are listed in docs/legal/BUNDLED_TERMINAL_THEME_NOTICES.txt.
+  nord: {
+    background: "#2e3440", foreground: "#d8dee9", cursor: "#d8dee9", cursorAccent: "#2e3440", selectionBackground: "#434c5ecc",
+    black: "#3b4252", red: "#bf616a", green: "#a3be8c", yellow: "#ebcb8b",
+    blue: "#81a1c1", magenta: "#b48ead", cyan: "#88c0d0", white: "#e5e9f0",
+    brightBlack: "#4c566a", brightRed: "#bf616a", brightGreen: "#a3be8c", brightYellow: "#ebcb8b",
+    brightBlue: "#81a1c1", brightMagenta: "#b48ead", brightCyan: "#8fbcbb", brightWhite: "#eceff4",
+  },
+  solarizedLight: {
+    background: "#fdf6e3", foreground: "#657b83", cursor: "#657b83", cursorAccent: "#fdf6e3", selectionBackground: "#eee8d5",
+    black: "#073642", red: "#dc322f", green: "#859900", yellow: "#b58900",
+    blue: "#268bd2", magenta: "#d33682", cyan: "#2aa198", white: "#eee8d5",
+    brightBlack: "#002b36", brightRed: "#cb4b16", brightGreen: "#586e75", brightYellow: "#657b83",
+    brightBlue: "#839496", brightMagenta: "#6c71c4", brightCyan: "#93a1a1", brightWhite: "#fdf6e3",
+  },
+} satisfies Record<Exclude<TerminalPalette, "application">, ITheme>;
+
+export function terminalPresetTheme(palette?: TerminalPalette): ITheme | undefined {
+  return palette && palette !== "application" ? terminalPalettes[palette] : undefined;
+}
 
 function readToken(styles: CSSStyleDeclaration, name: string, fallback: string): string {
   const value = styles.getPropertyValue(name).trim();
   return value || fallback;
 }
 
-export function readTerminalTheme(): ITheme {
+export function readTerminalTheme(palette?: TerminalPalette): ITheme {
+  const preset = terminalPresetTheme(palette);
+  if (preset) return preset;
   if (typeof window === "undefined") {
     return {
       background: "#15181e",

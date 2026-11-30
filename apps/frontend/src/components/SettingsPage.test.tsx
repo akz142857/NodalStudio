@@ -158,6 +158,10 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("group", { name: "Workspace navigation" })).toHaveTextContent("Open Query");
     fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+4" } });
     expect(screen.getByText(/already assigned to Open Query/)).toBeVisible();
+    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+5" } });
+    expect(screen.getByText(/already assigned to Open Code/)).toBeVisible();
+    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+6" } });
+    expect(screen.getByText(/already assigned to Open Terminal/)).toBeVisible();
     expect(onUpdateApp).not.toHaveBeenCalled();
   });
 
@@ -190,6 +194,47 @@ describe("Mac App Store submission boundaries", () => {
     expect(screen.getByRole("textbox", { name: "Default shell path or profile" })).toBeVisible();
     rerender(<SettingsPage {...props} runtime={{ ...runtime, terminalAvailable: false }} />);
     expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+  });
+  it("saves a terminal preset and makes width available for the bar cursor", async () => {
+    const settings = defaultEffectiveSettings();
+    const onUpdateApp = vi.fn<(settings: AppSettings) => Promise<void>>().mockResolvedValue(undefined);
+    const props = {
+      ...baseProps, initialCategory: "terminal" as const, runtime: { ...runtime, terminalAvailable: true },
+      platform: { terminal: {} } as NodalStudioPlatform, onUpdateApp,
+    };
+    const { rerender } = render(<SettingsPage {...props} settings={settings} />);
+    expect(screen.getByRole("combobox", { name: "Cursor width" })).toBeDisabled();
+    fireEvent.change(screen.getByRole("combobox", { name: "Color preset" }), { target: { value: "solarizedLight" } });
+    await waitFor(() => expect(onUpdateApp).toHaveBeenCalledOnce());
+    expect(onUpdateApp.mock.calls[0][0].terminal?.palette).toBe("solarizedLight");
+
+    const barSettings = { ...settings, app: { ...settings.app, terminal: { ...settings.app.terminal!, cursorStyle: "bar" as const, palette: "solarizedLight" as const } } };
+    rerender(<SettingsPage {...props} settings={barSettings} />);
+    const width = screen.getByRole("combobox", { name: "Cursor width" });
+    expect(width).toBeEnabled();
+    fireEvent.change(width, { target: { value: "4" } });
+    await waitFor(() => expect(onUpdateApp).toHaveBeenCalledTimes(2));
+    expect(onUpdateApp.mock.calls[1][0].terminal).toMatchObject({ cursorWidth: 4, palette: "solarizedLight" });
+  });
+  it("preserves both appearance changes made while the first save is pending", async () => {
+    const settings = defaultEffectiveSettings();
+    let completeSave!: () => void;
+    const firstSave = new Promise<void>((resolve) => { completeSave = resolve; });
+    const onUpdateApp = vi.fn<(settings: AppSettings) => Promise<void>>()
+      .mockReturnValueOnce(firstSave).mockResolvedValue(undefined);
+    render(<SettingsPage {...baseProps} initialCategory="terminal" settings={settings}
+      runtime={{ ...runtime, terminalAvailable: true }} platform={{ terminal: {} } as NodalStudioPlatform}
+      onUpdateApp={onUpdateApp} />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Color preset" }), { target: { value: "nord" } });
+    await waitFor(() => expect(onUpdateApp).toHaveBeenCalledOnce());
+    fireEvent.change(screen.getByRole("combobox", { name: "Cursor style" }), { target: { value: "bar" } });
+    expect(onUpdateApp).toHaveBeenCalledOnce();
+    await act(async () => {
+      completeSave();
+      await firstSave;
+    });
+    expect(onUpdateApp).toHaveBeenCalledTimes(2);
+    expect(onUpdateApp.mock.calls[1][0].terminal).toMatchObject({ palette: "nord", cursorStyle: "bar" });
   });
   it("shows personal folder sync and keeps unhosted team projects hidden by default", () => {
     const props = { ...baseProps, settings: defaultEffectiveSettings("source"), initialCategory: "cloud" as const };

@@ -12,11 +12,14 @@ export type LogLevel = "error" | "warn" | "info" | "debug";
 export type ChangeNotificationLevel = "all" | "highRisk" | "off";
 export type UpdateChannel = "stable" | "beta";
 export type TerminalCursorStyle = "block" | "bar" | "underline";
+export type TerminalPalette = "application" | "nord" | "solarizedLight";
 export interface TerminalSettings {
   fontFamily: string;
   fontSize: number;
   cursorStyle: TerminalCursorStyle;
+  cursorWidth?: number;
   cursorBlink: boolean;
+  palette?: TerminalPalette;
   scrollback: number;
   defaultShell: string;
   copyOnSelect: boolean;
