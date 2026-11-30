@@ -326,6 +326,9 @@ export function TerminalWorkspace({
 
   // Listen for Cmd+W routed from App.tsx / desktop_menu.rs and external open-at-cwd requests
   useEffect(() => {
+    const onNewTabEvent = () => {
+      if (visible) handleCreateTab();
+    };
     const onCloseEvent = () => {
       if (!visible) return;
       handleCloseActive();
@@ -335,17 +338,18 @@ export function TerminalWorkspace({
       initializedRef.current = true;
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
+    window.addEventListener("nodalstudio:terminal-new-tab", onNewTabEvent);
     window.addEventListener("nodalstudio:terminal-close", onCloseEvent);
     window.addEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
     return () => {
+      window.removeEventListener("nodalstudio:terminal-new-tab", onNewTabEvent);
       window.removeEventListener("nodalstudio:terminal-close", onCloseEvent);
       window.removeEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
     };
-  }, [handleCloseActive, store, visible]);
+  }, [handleCloseActive, handleCreateTab, store, visible]);
 
   const hostActions = useMemo<TerminalHostActions>(
     () => ({
-      onNewTab: () => handleCreateTab(),
       onCloseActive: () => handleCloseActive(),
       onSplit: (paneId, side) => {
         const state = store.getState();
@@ -371,7 +375,7 @@ export function TerminalWorkspace({
         store.getState().toggleZoomPane(tab.id, paneId);
       },
     }),
-    [handleCloseActive, handleCreateTab, handleSplitPane, store],
+    [handleCloseActive, handleSplitPane, store],
   );
 
   const openTabMenu = useCallback(
@@ -550,7 +554,8 @@ export function TerminalWorkspace({
       {detailsOpen && <aside id={detailsId} className="terminal-session-details" aria-label={t("terminal.details")}>
         <header>
           <h2>{t("terminal.details")}</h2>
-          {onOpenTerminalSettings && <IconButton icon="settings" label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
+          {onOpenTerminalSettings && <IconButton icon="settings" className="terminal-header-tool"
+            label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
         </header>
         {activePane ? <dl>
           <dt>{t("terminal.detailsStatus")}</dt>

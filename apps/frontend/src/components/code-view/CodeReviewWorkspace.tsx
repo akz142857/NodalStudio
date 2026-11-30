@@ -1598,9 +1598,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       {actionCount > 0 && <div className="code-review-row-actions">
         {canRestore && <IconButton icon="undo" className="code-review-row-action"
           label={t(untracked ? "codeReview.gitReview.discardNewPath" : "codeReview.gitReview.restorePath", { path: entry.path })}
+          floatingTooltip={t(untracked ? "codeReview.gitReview.discardNewFile" : "codeReview.gitReview.restoreFile")}
           disabled={gitBusy || worktreeBusy} onClick={() => requestRestore([entry])} />}
         {showIndexAction && <IconButton icon={staged ? "remove" : "add"} className="code-review-row-action"
           label={t(staged ? "codeReview.gitReview.unstagePath" : "codeReview.gitReview.stagePath", { path: entry.path })}
+          floatingTooltip={t(staged ? "codeReview.gitReview.unstage" : "codeReview.gitReview.stage")}
           disabled={!indexAllowed(entry)} onClick={(event) => updateIndex(entry, event.currentTarget)} />}
       </div>}
     </li>;

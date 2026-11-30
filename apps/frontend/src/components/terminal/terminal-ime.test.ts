@@ -1,20 +1,34 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listenForTerminalInput } from "./terminal-input";
 
-function key(target: HTMLTextAreaElement, type: "keydown" | "keyup", key: string, keyCode: number, modifiers?: KeyboardEventInit) {
+function key(target: HTMLTextAreaElement, type: "keydown" | "keypress" | "keyup", key: string, keyCode: number, modifiers?: KeyboardEventInit) {
   const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true, ...modifiers });
   Object.defineProperty(event, "keyCode", { value: keyCode });
   target.dispatchEvent(event);
 }
 
-function commitText(target: HTMLTextAreaElement, data: string) {
-  target.value += data;
+function didInput(target: HTMLTextAreaElement, inputType: string, data: string | null, isComposing = false) {
   target.dispatchEvent(new InputEvent("input", {
-    inputType: "insertText", data, bubbles: true, cancelable: true, composed: true,
+    inputType, data, isComposing, bubbles: true, cancelable: true, composed: true,
   }));
 }
 
+function commitText(target: HTMLTextAreaElement, data: string) {
+  target.value += data;
+  didInput(target, "insertText", data);
+}
+
+function composition(target: HTMLTextAreaElement, type: string, data = "") {
+  target.dispatchEvent(new CompositionEvent(type, { data, bubbles: true, composed: true }));
+}
+
 async function openTerminal(apple = false) {
+  if (apple) {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    // The default WKWebView user agent has no Safari token.
+    vi.spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)");
+  }
   // jsdom has no canvas. xterm uses a single pixel canvas to validate theme colors.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
     fillStyle: "",
@@ -89,7 +103,7 @@ describe("Terminal IME input", () => {
   });
 
   it("accepts the first shifted punctuation when WebKit commits it before the character keydown", async () => {
-    const { term, data, textarea } = await openTerminal();
+    const { term, data, textarea } = await openTerminal(true);
     try {
       key(textarea, "keydown", "Shift", 16);
       commitText(textarea, "？");
@@ -102,7 +116,7 @@ describe("Terminal IME input", () => {
   });
 
   it("keeps ordinary key input deduplicated when a modifier is pressed before input", async () => {
-    const { term, data, textarea } = await openTerminal();
+    const { term, data, textarea } = await openTerminal(true);
     try {
       key(textarea, "keydown", "a", 65);
       key(textarea, "keydown", "Shift", 16);
@@ -125,6 +139,106 @@ describe("Terminal IME input", () => {
       key(textarea, "keydown", "Shift", 16);
       commitText(textarea, "！");
       expect(data).toEqual(["系统", "！"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("keeps marked pinyin out of the PTY even if candidate keys look like ordinary keys", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value = "ren wu";
+      didInput(textarea, "insertCompositionText", "ren wu", true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      key(textarea, "keydown", "Meta", 91, { metaKey: true });
+      key(textarea, "keyup", "Meta", 91);
+      key(textarea, "keydown", " ", 32);
+      key(textarea, "keypress", " ", 32, { charCode: 32 });
+      expect(data).toEqual([]);
+
+      textarea.value = "";
+      didInput(textarea, "deleteCompositionText", null, true);
+      textarea.value = "任务";
+      didInput(textarea, "insertFromComposition", "任务", true);
+      composition(textarea, "compositionend", "任务");
+      key(textarea, "keydown", "Enter", 13);
+      expect(data).toEqual(["任务", "\r"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("commits event data before Return even if the helper textarea still contains pinyin", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value = "ren wu";
+      composition(textarea, "compositionend", "任务");
+      key(textarea, "keydown", "Enter", 13);
+      expect(data).toEqual(["任务", "\r"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("ignores a late WebKit replacement and accepts the next identical insertion", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      textarea.value = "previous ";
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value += "ren wu";
+      composition(textarea, "compositionend", "任务");
+      key(textarea, "keydown", "Meta", 91, { metaKey: true });
+      textarea.value = "previous 任务";
+      didInput(textarea, "insertText", "任务");
+      key(textarea, "keyup", "Meta", 91);
+      expect(data).toEqual(["任务"]);
+
+      commitText(textarea, "任务");
+      expect(data).toEqual(["任务", "任务"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("drops cancelled composition and keeps consecutive identical commits", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      composition(textarea, "compositionstart");
+      composition(textarea, "compositionupdate", "ren wu");
+      textarea.value = "ren wu";
+      composition(textarea, "compositionend");
+      expect(data).toEqual([]);
+
+      for (let index = 0; index < 2; index += 1) {
+        composition(textarea, "compositionstart");
+        composition(textarea, "compositionupdate", "ren wu");
+        composition(textarea, "compositionend", "任务");
+      }
+      expect(data).toEqual(["任务", "任务"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("sends each WebKit direct IME insertion once when 229 keydowns overlap", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      commitText(textarea, "j");
+      key(textarea, "keydown", "j", 229);
+      commitText(textarea, "k");
+      key(textarea, "keydown", "k", 229);
+      key(textarea, "keyup", "j", 74);
+      key(textarea, "keyup", "k", 75);
+      key(textarea, "keydown", "Backspace", 229);
+      textarea.value = "j";
+      didInput(textarea, "deleteContentBackward", null);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(data).toEqual(["j", "k", "\x7f"]);
     } finally {
       term.dispose();
     }

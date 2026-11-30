@@ -140,6 +140,20 @@ afterEach(() => {
 });
 
 describe("TerminalWorkspace", () => {
+  it("spawns exactly one new tab for each routed shortcut in the visible workspace", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const { rerender } = render(<Harness api={api} />);
+    await screen.findByRole("tab");
+    act(() => { window.dispatchEvent(new Event("nodalstudio:terminal-new-tab")); });
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getAllByRole("tab")[1]).toHaveAttribute("aria-selected", "true");
+
+    rerender(<Harness api={api} visible={false} />);
+    act(() => { window.dispatchEvent(new Event("nodalstudio:terminal-new-tab")); });
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  });
+
   it("auto-spawns first tab and supports full tab context menu (split, pin, copy id, color, rename, close)", async () => {
     const { api, mocks } = createMockTerminalApi();
     mocks.getCwd.mockResolvedValueOnce("/Users/tester/NodalStudio");
@@ -278,8 +292,10 @@ describe("TerminalWorkspace", () => {
         expect(event.defaultPrevented).toBe(true);
       };
 
-      sendKey(0, "t");
-      sendKey(0, "t", { repeat: true });
+      const newTabKey = new KeyboardEvent("keydown", { key: "t", metaKey: true, cancelable: true });
+      expect(keyboardHandlers[0](newTabKey)).toBe(false);
+      expect(newTabKey.defaultPrevented).toBe(false);
+      act(() => { window.dispatchEvent(new Event("nodalstudio:terminal-new-tab")); });
       await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
       const [firstTab, secondTab] = screen.getAllByRole("tab");
       expect(secondTab).toHaveAttribute("aria-selected", "true");

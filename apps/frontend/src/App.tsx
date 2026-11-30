@@ -37,7 +37,7 @@ import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import type { OpenQueryRequest } from "./components/query/QueryPage";
 import { QuickQueryDock } from "./components/query/QuickQueryDock";
@@ -1369,6 +1369,13 @@ export function App() {
     codeChord.current = 0;
     dispatchCodeShortcut(all ? "close-all-tabs" : "close-tab");
   }
+  function createTerminalTab() {
+    if (mode === "terminal" && hasTerminalWorkspace && !ddlPreviewOpen && !commandPaletteOpen
+      && !document.querySelector("dialog[open], [aria-modal='true'], .xterm:focus-within .composition-view.active")) {
+      window.dispatchEvent(new Event("nodalstudio:terminal-new-tab"));
+    }
+  }
+  const nativeNewTerminalTab = useEffectEvent(createTerminalTab);
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
     if (mode === "terminal") {
       if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
@@ -1384,7 +1391,11 @@ export function App() {
   });
   useEffect(() => {
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
-    return () => { void unlisten?.then((dispose) => dispose(), () => {}); };
+    const unlistenNewTab = platform.onNativeNewTerminalTabShortcut?.(() => nativeNewTerminalTab());
+    return () => {
+      void unlisten?.then((dispose) => dispose(), () => {});
+      void unlistenNewTab?.then((dispose) => dispose(), () => {});
+    };
   }, []);
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
@@ -1395,6 +1406,11 @@ export function App() {
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const inTerminal = mode === "terminal" && Boolean(target?.closest(".xterm"));
       if (inTerminal && event.keyCode === 229) return;
+      if (mode === "terminal" && event.keyCode !== 229 && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
+        event.preventDefault();
+        if (!event.repeat) createTerminalTab();
+        return;
+      }
       if (mode === "code" && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) closeCodeTabs();

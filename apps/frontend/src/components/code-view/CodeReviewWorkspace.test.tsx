@@ -367,6 +367,8 @@ it("shows compact Git marks and applies row actions to the corresponding compari
   fireEvent.click(otherRow, { metaKey: true });
   const stage = unstagedList.getByRole("button", { name: "Stage src/new.sql" });
   stage.focus();
+  const stageTooltip = await screen.findByRole("tooltip", { name: "Stage file" });
+  expect(stageTooltip.parentElement).toBe(document.body);
   fireEvent.click(stage);
   await waitFor(() => expect(changeIndex).toHaveBeenNthCalledWith(1, project.id, {
     path: untracked.path, comparison: "unstaged", evidence: untracked.evidence, indexRevision: "index-a",

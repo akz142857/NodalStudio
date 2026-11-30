@@ -435,13 +435,13 @@ export function OpsSshSidebar({
         </div>
         <div className="ops-sidebar-header-actions">
           <IconButton
-            className="ops-sidebar-tool"
+            className="terminal-header-tool"
             icon="add"
             label={t("ops.addHost")}
             onClick={onCreateHost}
           />
           <IconButton
-            className="ops-sidebar-tool"
+            className="terminal-header-tool"
             icon="more"
             label={t("ops.sidebarActions")}
             aria-haspopup="menu"

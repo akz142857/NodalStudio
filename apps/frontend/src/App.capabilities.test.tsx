@@ -161,6 +161,43 @@ describe("App capability integration", () => {
     expect(settings.getByRole("heading", { name: "Personal Connection Sync" })).toBeVisible();
     expect(window.location.hash).toBe("#/settings/cloud");
   });
+  it("routes Cmd+T from the terminal input, toolbar, and native menu only in Terminal mode", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const platform = getPlatform();
+    const opened = vi.fn();
+    let nativeNewTab: (() => void) | undefined;
+    Object.defineProperty(platform, "terminal", { configurable: true, value: {} });
+    Object.defineProperty(platform, "onNativeNewTerminalTabShortcut", { configurable: true, value: (listener: () => void) => {
+      nativeNewTab = listener;
+      return Promise.resolve(() => { nativeNewTab = undefined; });
+    } });
+    window.addEventListener("nodalstudio:terminal-new-tab", opened);
+    try {
+      await mount("desktop", "community", { terminalAvailable: true });
+      const terminal = screen.getByRole("button", { name: "Terminal" });
+      fireEvent.keyDown(terminal, { key: "t", metaKey: true });
+      act(() => nativeNewTab?.());
+      expect(opened).not.toHaveBeenCalled();
+
+      fireEvent.click(terminal);
+      const input = await screen.findByRole("textbox", { name: "Terminal input" });
+      expect(fireEvent.keyDown(input, { key: "t", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(terminal, { key: "t", metaKey: true })).toBe(false);
+      fireEvent.keyDown(input, { key: "t", metaKey: true, repeat: true });
+      fireEvent.keyDown(input, { key: "t", metaKey: true, isComposing: true });
+      act(() => nativeNewTab?.());
+      expect(opened).toHaveBeenCalledTimes(3);
+
+      fireEvent.keyDown(input, { key: "P", metaKey: true, shiftKey: true });
+      expect(await screen.findByRole("dialog", { name: "Command palette" })).toBeVisible();
+      act(() => nativeNewTab?.());
+      expect(opened).toHaveBeenCalledTimes(3);
+    } finally {
+      window.removeEventListener("nodalstudio:terminal-new-tab", opened);
+      Reflect.deleteProperty(platform, "onNativeNewTerminalTabShortcut");
+      Reflect.deleteProperty(platform, "terminal");
+    }
+  });
   it("routes the native Close shortcut to the active Code file and otherwise closes the window", async () => {
     const platform = getPlatform();
     let nativeClose: ((close: () => void) => void) | undefined;

@@ -1,4 +1,4 @@
-//! Keep macOS window actions native while routing Close to the current workspace.
+//! Keep macOS menu shortcuts native while routing workspace actions to the webview.
 use tauri::{
     AppHandle, Emitter, Manager, Wry,
     menu::{Menu, MenuEvent, MenuItem, Submenu, WINDOW_SUBMENU_ID},
@@ -6,6 +6,7 @@ use tauri::{
 
 const CLOSE: &str = "workspace-close";
 const CLOSE_WINDOW: &str = "workspace-close-window";
+const NEW_TERMINAL_TAB: &str = "workspace-new-terminal-tab";
 
 fn remove_close_window_item(submenu: &Submenu<Wry>) -> tauri::Result<()> {
     for item in submenu.items()? {
@@ -34,6 +35,13 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         if submenu.text()? == "File" {
             // Tauri's default Mac File menu contains Close Window.
             remove_close_window_item(submenu)?;
+            submenu.prepend(&MenuItem::with_id(
+                app,
+                NEW_TERMINAL_TAB,
+                "New Terminal Tab",
+                true,
+                Some("Cmd+T"),
+            )?)?;
             submenu.append(&MenuItem::with_id(
                 app,
                 CLOSE,
@@ -61,6 +69,9 @@ pub(super) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
         return;
     };
     match event.id().as_ref() {
+        NEW_TERMINAL_TAB => {
+            let _ = window.emit_to("main", "nodalstudio-native-new-terminal-tab", ());
+        }
         CLOSE => {
             let _ = window.emit_to("main", "nodalstudio-native-close", ());
         }

@@ -78,6 +78,9 @@ import type {
 } from "./settings-types";
 
 export class TauriPlatform implements NodalStudioPlatform {
+  onNativeNewTerminalTabShortcut(callback: () => void): Promise<() => void> {
+    return listen("nodalstudio-native-new-terminal-tab", callback);
+  }
   onNativeCloseShortcut(callback: (closeWindow: () => void) => void): Promise<() => void> {
     return listen("nodalstudio-native-close", () => callback(() => {
       void getCurrentWindow().close().catch(() => {});

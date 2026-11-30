@@ -11,7 +11,7 @@ import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { usesAppleKeyboard } from "../command-shortcuts";
+import { matchesCodeShortcut, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
@@ -24,7 +24,6 @@ import type {
 } from "./terminal-types";
 
 export interface TerminalHostActions {
-  onNewTab: () => void;
   onCloseActive: () => void;
   onSplit: (paneId: string, side: SplitSide) => void;
   onRenameActiveTab: () => void;
@@ -342,6 +341,8 @@ export function TerminalPane({
 
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown" || event.isComposing || event.keyCode === 229) return true;
+      // Let the workspace receive the shortcut from any focus target, including xterm.
+      if (matchesCodeShortcut(event, terminalNewTabShortcut(apple), apple)) return false;
       const key = event.key.toLowerCase();
       const actions = hostActionsRef.current;
       const runOnce = (action: () => void) => {
@@ -372,7 +373,6 @@ export function TerminalPane({
           if (key === "]" || key === "}") { event.preventDefault(); actions.onCycleTab(1); return false; }
         }
         if (!event.shiftKey && !event.altKey && !event.ctrlKey) {
-          if (key === "t") return runOnce(actions.onNewTab);
           if (key === "w") return runOnce(actions.onCloseActive);
           if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
           if (key === "r") return runOnce(actions.onRenameActiveTab);
@@ -397,7 +397,6 @@ export function TerminalPane({
 
       // Windows / Linux: Ctrl+Shift+* for terminal host shortcuts; plain Ctrl+* always goes to shell.
       if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
-        if (key === "t") return runOnce(actions.onNewTab);
         if (key === "w") return runOnce(actions.onCloseActive);
         if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
         if (key === "e") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
