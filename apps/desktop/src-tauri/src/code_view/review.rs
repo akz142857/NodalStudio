@@ -2744,6 +2744,10 @@ mod tests {
     fn discards_a_mixed_batch_and_preserves_the_index_and_other_files() {
         let root = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(root.path()).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
         let tracked = root.path().join("tracked.txt");
         let added = root.path().join("new[1].txt");
         let other = root.path().join("new1.txt");
