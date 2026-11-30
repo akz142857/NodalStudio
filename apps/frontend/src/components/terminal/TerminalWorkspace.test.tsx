@@ -8,6 +8,8 @@ import type { TerminalWorkspaceProps } from "./TerminalWorkspace";
 
 const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
+const terminalKey = vi.hoisted(() => [] as Array<(key: { key: string; domEvent: KeyboardEvent }) => void>);
+const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => boolean>);
 const inputText = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
 vi.mock("@xterm/xterm", () => {
@@ -31,13 +33,17 @@ vi.mock("@xterm/xterm", () => {
     selectAll() {}
     hasSelection() { return false; }
     getSelection() { return ""; }
-    paste() {}
+    paste(text: string) { this.onTerminalData?.(text); }
     write(data: Uint8Array | string, cb?: () => void) {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
       if (text === "\x1b]11;?\x07") this.onTerminalData?.("\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
       cb?.();
     }
     onTitleChange() { return { dispose: () => {} }; }
+    onKey(handler: (key: { key: string; domEvent: KeyboardEvent }) => void) {
+      terminalKey.push(handler);
+      return { dispose: () => {} };
+    }
     onData(handler: (data: string) => void) {
       this.onTerminalData = handler;
       terminalInput.push(handler);
@@ -45,7 +51,7 @@ vi.mock("@xterm/xterm", () => {
     }
     onBinary() { return { dispose: () => {} }; }
     onSelectionChange() { return { dispose: () => {} }; }
-    attachCustomKeyEventHandler() {}
+    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) { keyboardHandlers.push(handler); }
     dispose() {}
   }
   return { Terminal: MockTerminal };
@@ -129,6 +135,8 @@ afterEach(() => {
   cleanup();
   terminalOptions.length = 0;
   terminalInput.length = 0;
+  terminalKey.length = 0;
+  keyboardHandlers.length = 0;
 });
 
 describe("TerminalWorkspace", () => {
@@ -240,6 +248,56 @@ describe("TerminalWorkspace", () => {
       .toEqual([["session-1", "a"], ["session-1", "系统？！#\r"]]));
   });
 
+  it("forwards macOS modified Return and CLI control bytes to the PTY", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      const enter = new KeyboardEvent("keydown", { key: "Enter", metaKey: true, shiftKey: true, cancelable: true });
+      expect(keyboardHandlers[0](enter)).toBe(true);
+      terminalKey[0]({ key: "\r", domEvent: enter });
+      terminalInput[0]("\r");
+      terminalInput[0]("\x03\x0a");
+      await waitFor(() => expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
+        .toEqual([["session-1", "\x1b\r"], ["session-1", "\x03\x0a"]]));
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("cycles macOS tabs with shifted brackets and closes only one pane per key press", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      render(<Harness api={api} />);
+      await screen.findByRole("tab");
+      const sendKey = (paneIndex: number, key: string, modifiers: KeyboardEventInit = {}) => {
+        const event = new KeyboardEvent("keydown", { key, metaKey: true, cancelable: true, ...modifiers });
+        act(() => { keyboardHandlers[paneIndex](event); });
+        expect(event.defaultPrevented).toBe(true);
+      };
+
+      sendKey(0, "t");
+      sendKey(0, "t", { repeat: true });
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+      const [firstTab, secondTab] = screen.getAllByRole("tab");
+      expect(secondTab).toHaveAttribute("aria-selected", "true");
+
+      sendKey(1, "{", { code: "BracketLeft", shiftKey: true });
+      expect(firstTab).toHaveAttribute("aria-selected", "true");
+      sendKey(0, "}", { code: "BracketRight", shiftKey: true });
+      expect(secondTab).toHaveAttribute("aria-selected", "true");
+
+      sendKey(1, "w");
+      sendKey(0, "w", { repeat: true });
+      expect(screen.getAllByRole("tab")).toEqual([firstTab]);
+      expect(mocks.write).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("reads the selected local shell's current directory when details are opened", async () => {
     const { api, mocks } = createMockTerminalApi();
     const { rerender } = render(<Harness api={api} />);
@@ -249,6 +307,44 @@ describe("TerminalWorkspace", () => {
     const details = screen.getByRole("complementary", { name: "Session details" });
     await waitFor(() => expect(details).toHaveTextContent("/Users/tester/NodalStudio/apps"));
     expect(mocks.getCwd).toHaveBeenCalledExactlyOnceWith("session-1");
+  });
+
+  it("discards a pending clipboard read when the terminal session restarts", async () => {
+    let resolveClipboard!: (text: string) => void;
+    const readText = vi.fn(() => new Promise<string>((resolve) => { resolveClipboard = resolve; }));
+    const clipboard = Object.getOwnPropertyDescriptor(window.navigator, "clipboard");
+    Object.defineProperty(window.navigator, "clipboard", { configurable: true, value: { readText } });
+    try {
+      const { api, listeners, mocks } = createMockTerminalApi();
+      const { container } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      const paste = () => {
+        fireEvent.contextMenu(container.querySelector(".terminal-xterm-host")!);
+        fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      };
+
+      paste();
+      expect(readText).toHaveBeenCalledOnce();
+      act(() => { listeners.get("session-1")?.({ kind: "exit", exitCode: 1 }); });
+      fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+      await screen.findByText("Running");
+      await act(() => {
+        resolveClipboard("stale clipboard text");
+        return Promise.resolve();
+      });
+      expect(mocks.write).not.toHaveBeenCalled();
+
+      paste();
+      await act(() => {
+        resolveClipboard("current clipboard text");
+        return Promise.resolve();
+      });
+      expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
+        .toEqual([["session-2", "current clipboard text"]]);
+    } finally {
+      if (clipboard) Object.defineProperty(window.navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(window.navigator, "clipboard");
+    }
   });
 
   it("pins tab and keeps it alive when closing others", async () => {

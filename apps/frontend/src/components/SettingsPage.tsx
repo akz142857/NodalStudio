@@ -889,10 +889,11 @@ function SettingsContent({
                   ["settings.terminalShortcut.renameTab", usesAppleKeyboard() ? "Mod+R" : "Ctrl+Shift+R"],
                   ["settings.terminalShortcut.clear", usesAppleKeyboard() ? "Mod+K" : "Ctrl+Shift+K"],
                   ["settings.terminalShortcut.find", usesAppleKeyboard() ? "Mod+F" : "Ctrl+Shift+F"],
-                  ["settings.terminalShortcut.zoomPane", usesAppleKeyboard() ? "Mod+Shift+Enter" : "Ctrl+Shift+Enter"],
-                ] as const).filter(([label, key]) => `${t(label)} ${key}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
-                  .map(([label, key]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
-                    <span>{t(label)}</span><kbd>{formatCommandShortcut(key)}</kbd>
+                  ["settings.terminalShortcut.modifiedReturn", "Shift+Enter", ...(usesAppleKeyboard() ? ["Mod+Shift+Enter"] : [])],
+                  ...(!usesAppleKeyboard() ? [["settings.terminalShortcut.zoomPane", "Ctrl+Shift+Enter"] as const] : []),
+                ] as const).filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
+                  .map(([label, ...keys]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
+                    <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
                   </div>)}
               </SettingsGroup>}
               <Button type="button" className="secondary-setting-action" onClick={() => void saveApp({ ...app, shortcuts: defaultAppSettings().shortcuts })}>{t("settings.resetShortcuts")}</Button>

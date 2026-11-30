@@ -1,5 +1,28 @@
+import type { Terminal } from "@xterm/xterm";
+
 const MAX_INPUT_BATCH = 32 * 1024;
 const encoder = new TextEncoder();
+
+export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">, apple: boolean, write: (data: string) => void) {
+  let modifiedReturn = false;
+  // xterm commits pending IME text before onKey, then emits the key's bytes via onData.
+  const keyListener = term.onKey(({ key, domEvent: event }) => {
+    modifiedReturn = key === "\r" && event.type === "keydown" && event.key === "Enter"
+      && event.shiftKey && !event.ctrlKey && !event.altKey && (!event.metaKey || apple)
+      && !event.isComposing && event.keyCode !== 229;
+  });
+  const dataListener = term.onData((data) => {
+    const input = modifiedReturn && data === "\r" ? "\x1b\r" : data;
+    modifiedReturn = false;
+    write(input);
+  });
+  return {
+    dispose() {
+      keyListener.dispose();
+      dataListener.dispose();
+    },
+  };
+}
 
 /** Send the first keystroke immediately and keep later text and control bytes in PTY order. */
 export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<void>) {

@@ -12,7 +12,7 @@ import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, ty
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
-import { createTerminalInputWriter } from "./terminal-input";
+import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
 import { parseOsc7Path } from "./terminal-tree";
@@ -83,6 +83,15 @@ export function TerminalPane({
   const sessionKindRef = useRef<TerminalSessionKind | undefined>(pane.sessionKind);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const pasteFromClipboard = useCallback(() => {
+    const term = terminalRef.current;
+    const sessionId = sessionIdRef.current;
+    if (!term || !sessionId || !navigator.clipboard?.readText) return;
+    void navigator.clipboard.readText().then((text) => {
+      if (text && terminalRef.current === term && sessionIdRef.current === sessionId) term.paste(text);
+    }).catch(() => {});
+  }, []);
 
   const sendResizeIfChanged = useCallback(
     (sid: string | undefined, cols: number, rows: number) => {
@@ -295,7 +304,7 @@ export function TerminalPane({
     });
 
     disposables.push(
-      term.onData((data) => {
+      listenForTerminalInput(term, apple, (data) => {
         if (sessionIdRef.current) inputWriter.write(data);
       }),
     );
@@ -335,6 +344,11 @@ export function TerminalPane({
       if (event.type !== "keydown" || event.isComposing || event.keyCode === 229) return true;
       const key = event.key.toLowerCase();
       const actions = hostActionsRef.current;
+      const runOnce = (action: () => void) => {
+        event.preventDefault();
+        if (!event.repeat) action();
+        return false;
+      };
 
       // Cycle tabs with Ctrl+Tab / Ctrl+Shift+Tab on all platforms
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
@@ -346,25 +360,24 @@ export function TerminalPane({
       if (apple) {
         if (!event.metaKey) return true;
         // Let Shell handle plain Ctrl sequences; handle explicit Cmd shortcuts here.
-        if (event.altKey && !event.shiftKey) {
+        if (event.altKey && !event.shiftKey && !event.ctrlKey) {
           if (event.key === "ArrowLeft") { event.preventDefault(); actions.onFocusAdjacent("left"); return false; }
           if (event.key === "ArrowRight") { event.preventDefault(); actions.onFocusAdjacent("right"); return false; }
           if (event.key === "ArrowUp") { event.preventDefault(); actions.onFocusAdjacent("up"); return false; }
           if (event.key === "ArrowDown") { event.preventDefault(); actions.onFocusAdjacent("down"); return false; }
         }
         if (event.shiftKey && !event.altKey && !event.ctrlKey) {
-          if (key === "d") { event.preventDefault(); actions.onSplit(paneIdRef.current, "down"); return false; }
-          if (event.key === "[") { event.preventDefault(); actions.onCycleTab(-1); return false; }
-          if (event.key === "]") { event.preventDefault(); actions.onCycleTab(1); return false; }
-          if (event.key === "Enter") { event.preventDefault(); actions.onToggleZoom(paneIdRef.current); return false; }
+          if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
+          if (key === "[" || key === "{") { event.preventDefault(); actions.onCycleTab(-1); return false; }
+          if (key === "]" || key === "}") { event.preventDefault(); actions.onCycleTab(1); return false; }
         }
         if (!event.shiftKey && !event.altKey && !event.ctrlKey) {
-          if (key === "t") { event.preventDefault(); actions.onNewTab(); return false; }
-          if (key === "w") { event.preventDefault(); actions.onCloseActive(); return false; }
-          if (key === "d") { event.preventDefault(); actions.onSplit(paneIdRef.current, "right"); return false; }
-          if (key === "r") { event.preventDefault(); actions.onRenameActiveTab(); return false; }
-          if (key === "k") { event.preventDefault(); term.clear(); return false; }
-          if (key === "f") { event.preventDefault(); onSearchOpenChangeRef.current(paneIdRef.current, true); return false; }
+          if (key === "t") return runOnce(actions.onNewTab);
+          if (key === "w") return runOnce(actions.onCloseActive);
+          if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
+          if (key === "r") return runOnce(actions.onRenameActiveTab);
+          if (key === "k") return runOnce(() => term.clear());
+          if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
           if (key === "c" && term.hasSelection()) {
             const selection = term.getSelection();
             if (selection && navigator.clipboard?.writeText) {
@@ -384,14 +397,14 @@ export function TerminalPane({
 
       // Windows / Linux: Ctrl+Shift+* for terminal host shortcuts; plain Ctrl+* always goes to shell.
       if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
-        if (key === "t") { event.preventDefault(); actions.onNewTab(); return false; }
-        if (key === "w") { event.preventDefault(); actions.onCloseActive(); return false; }
-        if (key === "d") { event.preventDefault(); actions.onSplit(paneIdRef.current, "right"); return false; }
-        if (key === "e") { event.preventDefault(); actions.onSplit(paneIdRef.current, "down"); return false; }
-        if (key === "r") { event.preventDefault(); actions.onRenameActiveTab(); return false; }
-        if (key === "k") { event.preventDefault(); term.clear(); return false; }
-        if (key === "f") { event.preventDefault(); onSearchOpenChangeRef.current(paneIdRef.current, true); return false; }
-        if (event.key === "Enter") { event.preventDefault(); actions.onToggleZoom(paneIdRef.current); return false; }
+        if (key === "t") return runOnce(actions.onNewTab);
+        if (key === "w") return runOnce(actions.onCloseActive);
+        if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
+        if (key === "e") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
+        if (key === "r") return runOnce(actions.onRenameActiveTab);
+        if (key === "k") return runOnce(() => term.clear());
+        if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
+        if (key === "enter") return runOnce(() => actions.onToggleZoom(paneIdRef.current));
         if (key === "c" && term.hasSelection()) {
           const selection = term.getSelection();
           if (selection && navigator.clipboard?.writeText) {
@@ -402,15 +415,11 @@ export function TerminalPane({
         }
         if (key === "v") {
           event.preventDefault();
-          if (navigator.clipboard?.readText) {
-            void navigator.clipboard.readText().then((text) => {
-              if (text) term.paste(text);
-            }).catch(() => {});
-          }
+          pasteFromClipboard();
           return false;
         }
       }
-      if (event.ctrlKey && event.altKey && !event.shiftKey) {
+      if (event.ctrlKey && event.altKey && !event.shiftKey && !event.metaKey) {
         if (event.key === "ArrowLeft") { event.preventDefault(); actions.onFocusAdjacent("left"); return false; }
         if (event.key === "ArrowRight") { event.preventDefault(); actions.onFocusAdjacent("right"); return false; }
         if (event.key === "ArrowUp") { event.preventDefault(); actions.onFocusAdjacent("up"); return false; }
@@ -599,7 +608,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, registerController, sendResizeIfChanged]);
+  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, pasteFromClipboard, registerController, sendResizeIfChanged]);
 
   // Only reapply default colors when the theme changes. TUIs can set their own
   // terminal colors via OSC, and font changes and refits must preserve them.
@@ -758,13 +767,7 @@ export function TerminalPane({
     },
     {
       label: t("terminal.paneMenu.paste"),
-      run: () => {
-        if (navigator.clipboard?.readText) {
-          void navigator.clipboard.readText().then((text) => {
-            if (text) terminalRef.current?.paste(text);
-          }).catch(() => {});
-        }
-      },
+      run: pasteFromClipboard,
     },
     {
       label: t("terminal.paneMenu.selectAll"),

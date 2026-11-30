@@ -4077,6 +4077,7 @@ export const zhCN = {
   "settings.terminalShortcut.clear": "清空终端",
   "settings.terminalShortcut.find": "在终端中查找",
   "settings.terminalShortcut.zoomPane": "切换最大化当前窗格",
+  "settings.terminalShortcut.modifiedReturn": "在支持的终端程序中换行",
   "ops.showSidebar": "显示运维管理侧栏",
   "ops.hideSidebar": "隐藏运维管理侧栏",
   "ops.railLabel": "运维视图与环境标签",

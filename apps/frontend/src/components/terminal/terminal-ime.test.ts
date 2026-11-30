@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { listenForTerminalInput } from "./terminal-input";
 
-function key(target: HTMLTextAreaElement, type: "keydown" | "keyup", key: string, keyCode: number) {
-  const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true });
+function key(target: HTMLTextAreaElement, type: "keydown" | "keyup", key: string, keyCode: number, modifiers?: KeyboardEventInit) {
+  const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true, ...modifiers });
   Object.defineProperty(event, "keyCode", { value: keyCode });
   target.dispatchEvent(event);
 }
@@ -13,7 +14,7 @@ function commitText(target: HTMLTextAreaElement, data: string) {
   }));
 }
 
-async function openTerminal() {
+async function openTerminal(apple = false) {
   // jsdom has no canvas. xterm uses a single pixel canvas to validate theme colors.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
     fillStyle: "",
@@ -36,7 +37,7 @@ async function openTerminal() {
   const term = new Terminal();
   term.open(host);
   const data: string[] = [];
-  term.onData((text) => data.push(text));
+  listenForTerminalInput(term, apple, (text) => data.push(text));
   return { term, data, textarea: term.textarea! };
 }
 
@@ -46,7 +47,47 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("encodes modified Return distinctly while xterm continues to send Return and Ctrl+C normally", async () => {
+  const { term, data, textarea } = await openTerminal(true);
+  try {
+    key(textarea, "keydown", "Enter", 13);
+    key(textarea, "keyup", "Enter", 13);
+    key(textarea, "keydown", "Enter", 13, { shiftKey: true });
+    key(textarea, "keyup", "Enter", 13, { shiftKey: true });
+    key(textarea, "keydown", "Enter", 13, { metaKey: true, shiftKey: true });
+    key(textarea, "keyup", "Enter", 13, { metaKey: true, shiftKey: true });
+    key(textarea, "keydown", "Enter", 13, { altKey: true });
+    key(textarea, "keyup", "Enter", 13, { altKey: true });
+    key(textarea, "keydown", "c", 67, { ctrlKey: true });
+    expect(data).toEqual(["\r", "\x1b\r", "\x1b\r", "\x1b\r", "\x03"]);
+    await new Promise<void>((resolve) => term.write("\x1b[?2004h", resolve));
+    term.paste("系统\nnext");
+    expect(data.at(-1)).toBe("\x1b[200~系统\rnext\x1b[201~");
+  } finally {
+    term.dispose();
+  }
+});
+
 describe("Terminal IME input", () => {
+  it("sends a just-committed Chinese candidate before modified Return", async () => {
+    const { term, data, textarea } = await openTerminal(true);
+    try {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+      textarea.value = "xitong";
+      textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "xitong" }));
+      // The user is choosing a candidate while the composition range is already present.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      textarea.value = "系统";
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "系统" }));
+      key(textarea, "keydown", "Enter", 13, { metaKey: true, shiftKey: true });
+      key(textarea, "keyup", "Enter", 13, { metaKey: true, shiftKey: true });
+
+      await vi.waitFor(() => expect(data).toEqual(["系统", "\x1b\r"]));
+    } finally {
+      term.dispose();
+    }
+  });
+
   it("accepts the first shifted punctuation when WebKit commits it before the character keydown", async () => {
     const { term, data, textarea } = await openTerminal();
     try {

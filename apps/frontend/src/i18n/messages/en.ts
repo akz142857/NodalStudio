@@ -4075,6 +4075,7 @@ export const en = {
   "settings.terminalShortcut.clear": "Clear terminal",
   "settings.terminalShortcut.find": "Find in terminal",
   "settings.terminalShortcut.zoomPane": "Toggle maximize pane",
+  "settings.terminalShortcut.modifiedReturn": "New line in supported terminal apps",
   "ops.showSidebar": "Show Ops SSH sidebar",
   "ops.hideSidebar": "Hide Ops SSH sidebar",
   "ops.railLabel": "Operations views and environment tags",
