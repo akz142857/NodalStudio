@@ -362,7 +362,10 @@ pub(crate) fn resolve_sandbox_terminal_context(
         .map(str::trim)
         .filter(|value| !value.is_empty() && !fallback_to_container)
     {
-        None => (terminal_home.clone(), super::TerminalCwdSource::ContainerFallback),
+        None => (
+            terminal_home.clone(),
+            super::TerminalCwdSource::ContainerFallback,
+        ),
         Some(raw_requested) => {
             let requested_path = Path::new(raw_requested);
             let normalized = crate::file_access::normalize_path(requested_path);

@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai-context"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "schema-diff",
  "schema-model",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "extension-model"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "chrono",
  "schema-diff",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "git-workspace"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "mysql-adapter"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "schema-model",
  "sqlx",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "nodalstudio-cloud-api"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "axum",
  "chrono",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "nodalstudio-desktop"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "ai-context",
  "base64 0.22.1",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-adapter"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "schema-model",
  "sqlx",
@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "query-engine"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3677,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "schema-diff"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "chrono",
  "schema-model",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "schema-model"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "chrono",
  "hex",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-model"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "chrono",
  "schema-model",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "settings-model"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "snapshot-store"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "chrono",
  "extension-model",
@@ -4230,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-adapter"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "futures-util",
  "schema-model",
@@ -4470,7 +4470,7 @@ dependencies = [
 
 [[package]]
 name = "storekit-bridge"
-version = "1.7.4"
+version = "1.7.5"
 
 [[package]]
 name = "string_cache"

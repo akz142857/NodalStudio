@@ -689,7 +689,10 @@ mod tests {
         // 1. Default zsh removes -f and injects controlled ZDOTDIR via trusted_env.
         let (program, args, shell_name) = super::shell::resolve_shell(None).expect("default shell");
         assert_eq!(program, "/bin/zsh");
-        assert!(args.is_empty(), "MAS zsh should not pass -f so ZDOTDIR is loaded");
+        assert!(
+            args.is_empty(),
+            "MAS zsh should not pass -f so ZDOTDIR is loaded"
+        );
         assert_eq!(shell_name, "zsh");
         assert!(super::shell::resolve_shell(outside.join("bash").to_str()).is_err());
 

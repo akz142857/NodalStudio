@@ -169,16 +169,7 @@ impl PtySession {
         let (program, args, shell_name) = resolve_shell(requested_shell)?;
         let command = build_command(&program, &args, &cwd, app_version, extra_env, trusted_env);
         Self::spawn_command(
-            session_id,
-            cwd,
-            shell_name,
-            command,
-            cols,
-            rows,
-            None,
-            metadata,
-            emit,
-            on_finish,
+            session_id, cwd, shell_name, command, cols, rows, None, metadata, emit, on_finish,
         )
     }
 
