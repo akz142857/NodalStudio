@@ -47,7 +47,8 @@ export function indexChangedPaths(changes: readonly CodeReviewChange[]): Changed
 export function navigateFiles(event: KeyboardEvent<HTMLDivElement>) {
   if (!(event.target instanceof HTMLButtonElement) || !event.target.hasAttribute("data-code-row")) return;
   const current = event.target;
-  const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-code-row]")];
+  const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-code-row]")]
+    .filter((row) => !row.closest("details:not([open])"));
   const index = rows.indexOf(current);
   let target: HTMLButtonElement | undefined | null;
   const expanded = current.getAttribute("aria-expanded");

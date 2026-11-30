@@ -69,6 +69,8 @@ const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf(
 const noChanges: readonly CodeReviewChange[] = [];
 const projectMutationScope = { id: "code-review-active-project" };
 const gitRevisionInterval = 2_000;
+const changeMarks = { added: "A", untracked: "U", modified: "M", deleted: "D", renamed: "R", conflict: "!" } as const;
+const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refresh" } as const;
 
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
@@ -507,6 +509,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     || (selectedView === "search" && !api.searchContent) ? "files" : selectedView;
   const view = projectsPanel && showProjects ? "projects" : projectView;
   const [restoreSelection, setRestoreSelection] = useState<{ paths: readonly string[]; anchor: string }>();
+  const indexRowAction = useRef<HTMLButtonElement>(null);
   const setView = useCallback((next: NavigatorView) => {
     setRestoreSelection(undefined);
     setShowProjects(next === "projects");
@@ -808,6 +811,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     mutationFn: (input: CodeIndexChange) => api.changeIndex!(projectId, input),
     onSuccess: (_, input) => {
       selectComparison(input.path, input.comparison === "staged" ? "unstaged" : "staged");
+      setRestoreSelection((current) => {
+        if (!current || (current.anchor !== input.path && !current.paths.includes(input.path))) return current;
+        const paths = current.paths.filter((path) => path !== input.path);
+        return paths.length ? { paths, anchor: current.anchor === input.path ? paths[0] : current.anchor } : undefined;
+      });
       setNotice(t(input.comparison === "staged" ? "codeReview.gitReview.unstagedNotice" : "codeReview.gitReview.stagedNotice"));
     },
     onError: (error) => {
@@ -823,6 +831,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
     },
   });
+  const { isPending: indexPending, isSuccess: indexSucceeded, variables: indexInput } = indexMutation;
+  useLayoutEffect(() => {
+    const action = indexRowAction.current;
+    if (!action || indexPending || !indexInput) return;
+    indexRowAction.current = null;
+    if (view !== "changes" || historical || branchView) return;
+    const focused = document.activeElement;
+    if (focused && focused !== action && focused !== document.body) return;
+
+    const other = indexInput.comparison === "staged" ? "unstaged" : "staged";
+    const matching = [...(list.current?.querySelectorAll<HTMLButtonElement>("button[data-change-path]") ?? [])]
+      .filter((row) => row.dataset.changePath === indexInput.path);
+    const row = matching.find((item) => item.dataset.changeComparison === (indexSucceeded ? other : indexInput.comparison))
+      ?? matching[0];
+    const target = row?.closest("details:not([open])")?.querySelector<HTMLElement>(":scope > summary")
+      ?? row ?? sidebar.current?.querySelector<HTMLElement>("input[type=search]")
+      ?? activityBar.current?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    target?.focus();
+  }, [branchView, historical, indexInput, indexPending, indexSucceeded, view]);
   const restoreMutation = useMutation({
     networkMode: "always",
     mutationFn: (input: CodeRestoreChanges) => api.restoreFiles!(projectId, input),
@@ -876,8 +903,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [client, gitRevision, projectId, refetch, watchGit]);
   const indexAllowed = (entry: CodeReviewChange) => Boolean(api.changeIndex && git && (modernChanges || !git.baselineChanged) && !historical && !branchView && !gitBusy && !worktreeBusy
     && entry.comparison && entry.evidence && entry.kind !== "conflict");
-  function updateIndex(entry: CodeReviewChange) {
+  function updateIndex(entry: CodeReviewChange, action?: HTMLButtonElement) {
     if (!git || !entry.comparison || !entry.evidence || !indexAllowed(entry)) return;
+    indexRowAction.current = action && document.activeElement === action ? action : null;
     setNotice("");
     indexMutation.mutate({ path: entry.path, comparison: entry.comparison, evidence: entry.evidence, indexRevision: git.indexRevision });
   }
@@ -1450,7 +1478,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const isPinned = tab && currentTabState.pinned.includes(key);
     const isPreview = tab && !isPinned && currentTabState.previewTab === key;
     const assignedGroupId = tab ? currentTabState.tabGroupByPath[key] : undefined;
-    const trigger = tab ? event.currentTarget.querySelector("button") ?? event.currentTarget : event.currentTarget;
+    const trigger = source === "tree" ? event.currentTarget
+      : event.currentTarget.querySelector("button") ?? event.currentTarget;
     const reveal = !draft ? revealFileInFinder(key, external) : undefined;
     const diskActions = draft || external || edited?.kind === "deleted"
       ? reveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: reveal }] : []
@@ -1517,41 +1546,63 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   };
 
   const renderChange = ({ entry, status: review }: { entry: CodeReviewChange; status: NoteStatus }) => {
-    const status = git || review !== "pending" ? review : undefined;
     const scopeBadges = !grouped && !branchView && gitScope === "all" && entry.comparison ? (["staged", "unstaged"] as const)
       .filter((comparison) => byScope[comparison].has(entry.path)) : [];
+    const scopeLabel = scopeBadges.length > 1 ? t("codeReview.gitReview.both")
+      : scopeBadges[0] ? t(`codeReview.gitReview.${scopeBadges[0]}`) : undefined;
+    const untracked = entry.kind === "added" && (entry.comparison === "unstaged"
+      || (!entry.comparison && !entry.staged && !branchView && !historical));
+    const kind = untracked ? "untracked" : entry.kind;
+    const kindLabel = t(`codeReview.kind.${kind}`);
+    const reviewLabel = git || review !== "pending" ? t(`codeReview.${review}`) : undefined;
     const folder = folderName(entry.path);
+    const filename = basename(entry.path);
     const selected = entry.path === active && (!grouped || entry.comparison === change?.comparison);
     const canRestore = entry.comparison === "unstaged" && restorablePaths.has(entry.path);
+    const showIndexAction = Boolean(api.changeIndex && git && entry.comparison && entry.evidence
+      && !historical && !branchView && entry.kind !== "conflict");
+    const staged = entry.comparison === "staged";
+    const actionCount = Number(canRestore) + Number(showIndexAction);
     const selectedForReset = canRestore && restoreSelectedPaths.has(entry.path);
-    return <li key={entry.path} className="code-review-change-row" data-restore-selected={selectedForReset || undefined}>
-      <button type="button" className="code-review-change" data-code-row=""
-      aria-haspopup="menu" aria-keyshortcuts="Shift+F10"
+    return <li key={entry.path} className="code-review-change-row" data-restore-selected={selectedForReset || undefined}
+      data-action-count={actionCount || undefined}
       onContextMenu={(event) => fileMenu(event, entry.path, "changes", entry.comparison)}
-      onKeyDown={(event) => { if (isCodeContextMenuKey(event)) fileMenu(event, entry.path, "changes", entry.comparison); }}
-      aria-current={selected ? "true" : undefined} aria-pressed={canRestore ? selectedForReset : undefined} title={entry.path}
-      onClick={(event) => selectChange(event, entry)}
-      onDoubleClick={(event) => {
-        if (!event.shiftKey && !event.metaKey && !event.ctrlKey) {
-          open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: false });
-        }
-      }}>
-      <ActionIcon name={entry.path.endsWith(".sql") ? "codeDocument" : "document"} />
-      <span className="code-review-filename">{basename(entry.path)}</span>
-      <span className="code-review-kind" data-kind={entry.kind}>{t(`codeReview.kind.${entry.kind}`)}</span>
-      {(folder || status || scopeBadges.length > 0) && <span className="code-review-change-meta">
-        {folder && <span className="code-review-path">{folder}</span>}
-        {scopeBadges.length > 0 && <span className="code-review-git-badges"
-          aria-label={scopeBadges.length > 1 ? t("codeReview.gitReview.both") : undefined}>
-          {scopeBadges.map((scope) => <span key={scope}>{t(`codeReview.gitReview.${scope}`)}</span>)}
-        </span>}
-        {status && <span className="code-review-disposition" data-status={status}>{t(`codeReview.${status}`)}</span>}
-      </span>}
-    </button>
-      {canRestore && <IconButton icon="undo" className="code-review-restore-file"
-        label={t(entry.kind === "added" ? "codeReview.gitReview.discardNewPath" : "codeReview.gitReview.restorePath", { path: entry.path })}
-        disabled={gitBusy || worktreeBusy}
-        onClick={() => requestRestore([entry])} />}
+      onKeyDown={(event) => { if (isCodeContextMenuKey(event)) fileMenu(event, entry.path, "changes", entry.comparison); }}>
+      <button type="button" className="code-review-change" data-code-row=""
+        data-change-path={entry.path} data-change-comparison={entry.comparison}
+        aria-haspopup="menu" aria-keyshortcuts="Shift+F10"
+        aria-label={[filename, kindLabel, folder, scopeLabel, reviewLabel].filter(Boolean).join(" · ")}
+        aria-current={selected ? "true" : undefined} aria-pressed={canRestore ? selectedForReset : undefined} title={entry.path}
+        onClick={(event) => selectChange(event, entry)}
+        onDoubleClick={(event) => {
+          if (!event.shiftKey && !event.metaKey && !event.ctrlKey) {
+            open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: false });
+          }
+        }}>
+        <CodeFileIcon path={entry.path} />
+        <span className="code-review-change-label">
+          <span className="code-review-filename">{filename}</span>
+          {folder && <span className="code-review-path">{folder}</span>}
+          {scopeBadges.length > 0 && <span className="code-review-git-badges"
+            aria-label={scopeBadges.length > 1 ? scopeLabel : undefined}>
+            {scopeBadges.map((scope) => <span key={scope}>{t(`codeReview.gitReview.${scope}`)}</span>)}
+          </span>}
+        </span>
+        <span className="code-review-change-marks" aria-hidden="true">
+          {review !== "pending" && <span className="code-review-disposition" data-status={review} title={reviewLabel}>
+            <ActionIcon name={reviewMarks[review]} />
+          </span>}
+          <span className="code-review-kind" data-kind={kind} title={kindLabel}>{changeMarks[kind]}</span>
+        </span>
+      </button>
+      {actionCount > 0 && <div className="code-review-row-actions">
+        {canRestore && <IconButton icon="undo" className="code-review-row-action"
+          label={t(untracked ? "codeReview.gitReview.discardNewPath" : "codeReview.gitReview.restorePath", { path: entry.path })}
+          disabled={gitBusy || worktreeBusy} onClick={() => requestRestore([entry])} />}
+        {showIndexAction && <IconButton icon={staged ? "remove" : "add"} className="code-review-row-action"
+          label={t(staged ? "codeReview.gitReview.unstagePath" : "codeReview.gitReview.stagePath", { path: entry.path })}
+          disabled={!indexAllowed(entry)} onClick={(event) => updateIndex(entry, event.currentTarget)} />}
+      </div>}
     </li>;
   };
 
@@ -1719,11 +1770,21 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 {displayedLimited && <p role="status">{t("codeReview.limited")}</p>}
                 {!hasMatches && !changesFailed && !clean && (git || query) && <p role="status">{t("codeReview.noMatches")}</p>}
                 {clean && active && <p role="status">{t(emptyChangesLabel)}</p>}
-                {grouped ? groups.filter(({ entries }) => entries.length > 0).map(({ scope, entries }) =>
-                  <details key={scope} className="code-changes-group" open>
-                    <summary><ActionIcon name="chevronDown" />{t(`codeReview.gitReview.${scope}`)}</summary>
+                {grouped ? groups.filter(({ entries }) => entries.length > 0).map(({ scope, entries }) => {
+                  const pending = entries.filter(({ status }) => status === "pending").length;
+                  const pendingLabel = pending > 0 ? t("codeReview.gitReview.groupPending", { count: formatNumber(pending) }) : undefined;
+                  const count = formatNumber(entries.length);
+                  const countLabel = t(entries.length === 1 ? "codeReview.contentSingleFile" : "codeReview.contentFiles", { count });
+                  const label = t(`codeReview.gitReview.${scope}`);
+                  return <details key={scope} className="code-changes-group" open>
+                    <summary aria-label={[label, countLabel, pendingLabel].filter(Boolean).join(" · ")}>
+                      <ActionIcon name="chevronDown" />{label}
+                      {pendingLabel && <span className="code-changes-group-pending" title={pendingLabel}>{pendingLabel}</span>}
+                      <span className="code-changes-group-count">{count}</span>
+                    </summary>
                     <ul>{entries.map(renderChange)}</ul>
-                  </details>)
+                  </details>;
+                })
                   : <ul>{shown.map(renderChange)}</ul>}
               </>}
           </div>

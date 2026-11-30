@@ -294,7 +294,7 @@ it("confirms each file action for mixed unstaged changes and keeps staged files 
   fireEvent.click(single.getByRole("button", { name: "Cancel" }));
   expect(restoreFiles).not.toHaveBeenCalled();
 
-  fireEvent.contextMenu(lastVisibleRow);
+  fireEvent.contextMenu(unstagedList.getByRole("button", { name: "Restore last.txt" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "Discard changes in 3 selected files" }));
   const batch = within(screen.getByRole("dialog", { name: "Discard unstaged changes?" }));
   expect(batch.getByText("first.txt")).toBeVisible();
@@ -311,6 +311,82 @@ it("confirms each file action for mixed unstaged changes and keeps staged files 
   const currentStagedList = within(screen.getByText("Staged", { selector: "summary" }).parentElement!);
   expect(currentStagedList.getByRole("button", { name: /^first.txt/ })).toBeVisible();
   expect(unstagedList.queryByRole("button", { name: /^new.txt/ })).not.toBeInTheDocument();
+});
+
+it("shows compact Git marks and applies row actions to the corresponding comparison", async () => {
+  const project = { id: "compact-git", key: "compact-git", name: "Compact Git", git: "ready", baseline: "base" } as const;
+  const untracked: CodeReviewChange = { path: "src/new.sql", kind: "added", previousPath: null,
+    comparison: "unstaged", evidence: "new-worktree", indexOnly: false, staged: false };
+  const staged: CodeReviewChange = { ...untracked, path: "src/staged.sql",
+    comparison: "staged", evidence: "new-index", indexOnly: true, staged: true };
+  const other = { ...untracked, path: "src/other.sql", evidence: "other-worktree" };
+  const newlyStaged: CodeReviewChange = { ...untracked, comparison: "staged", evidence: "staged-index", indexOnly: true, staged: true };
+  const git = { branch: "main", baseline: "base", baselineChanged: false, indexRevision: "index-a", worktrees: [] };
+  const original = { files: [staged, untracked, other], staged: [staged], unstaged: [untracked, other], git, limited: false };
+  const changes = vi.fn<CodeReviewPlatform["changes"]>().mockResolvedValue(original);
+  const changeIndex = vi.fn<NonNullable<CodeReviewPlatform["changeIndex"]>>()
+    .mockImplementationOnce(() => {
+      changes.mockResolvedValue({ ...original, files: [staged, newlyStaged, other], staged: [staged, newlyStaged],
+        unstaged: [other], git: { ...git, indexRevision: "index-b" } });
+      return Promise.resolve();
+    })
+    .mockImplementationOnce(() => {
+      changes.mockResolvedValue({ ...original, git: { ...git, indexRevision: "index-c" } });
+      return Promise.resolve();
+    });
+  saveReviewNote(project.key, staged.path, { evidence: staged.evidence!, comparison: "staged", status: "reviewed",
+    note: "Reviewed staged version", at: "2026-11-28" });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes, changeIndex, restoreFiles: vi.fn(),
+    file: () => Promise.resolve({ before: { state: "missing" }, after: { state: "text", text: "select 1;" }, evidence: null, indexOnly: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+  });
+
+  const unstagedSummary = await screen.findByText("Unstaged", { selector: "summary" });
+  const unstagedGroup = unstagedSummary.closest("details")!;
+  const unstagedList = within(unstagedGroup);
+  const stagedGroup = screen.getByText("Staged", { selector: "summary" }).closest("details")!;
+  const stagedList = within(stagedGroup);
+  const unstagedRow = unstagedList.getByRole("button", { name: /new\.sql.*Untracked.*Pending review/ });
+  const stagedRow = stagedList.getByRole("button", { name: /staged\.sql.*Added.*Reviewed/ });
+  expect(within(unstagedRow).getByText("U")).toHaveAttribute("title", "Untracked");
+  expect(within(stagedRow).getByText("A")).toHaveAttribute("title", "Added");
+  expect(within(unstagedRow).getByText("src")).toBeVisible();
+  expect(within(unstagedRow).queryByText("Pending review")).not.toBeInTheDocument();
+  expect(unstagedList.getByText("2 pending review")).toBeVisible();
+  expect(within(stagedRow).getByTitle("Reviewed")).toBeVisible();
+
+  const otherRow = unstagedList.getByRole("button", { name: /^other\.sql/ });
+  stagedGroup.open = false;
+  otherRow.focus();
+  fireEvent.keyDown(otherRow, { key: "Home" });
+  expect(unstagedRow).toHaveFocus();
+  stagedGroup.open = true;
+
+  fireEvent.click(unstagedRow);
+  fireEvent.click(otherRow, { metaKey: true });
+  const stage = unstagedList.getByRole("button", { name: "Stage src/new.sql" });
+  stage.focus();
+  fireEvent.click(stage);
+  await waitFor(() => expect(changeIndex).toHaveBeenNthCalledWith(1, project.id, {
+    path: untracked.path, comparison: "unstaged", evidence: untracked.evidence, indexRevision: "index-a",
+  }));
+  const movedRow = await stagedList.findByRole("button", { name: /^new\.sql.*Added/ });
+  await waitFor(() => expect(movedRow).toHaveFocus());
+  expect(otherRow).toHaveAttribute("aria-pressed", "true");
+
+  const unstage = stagedList.getByRole("button", { name: "Unstage src/new.sql" });
+  await waitFor(() => expect(unstage).toBeEnabled());
+  unstagedGroup.open = false;
+  unstage.focus();
+  fireEvent.click(unstage);
+  await waitFor(() => expect(changeIndex).toHaveBeenNthCalledWith(2, project.id, {
+    path: newlyStaged.path, comparison: "staged", evidence: newlyStaged.evidence, indexRevision: "index-b",
+  }));
+  await waitFor(() => expect(unstagedSummary).toHaveFocus());
+  unstagedGroup.open = true;
+  expect(unstagedList.getByRole("button", { name: /^new\.sql.*Untracked/ })).toHaveAttribute("aria-pressed", "false");
+  expect(otherRow).toHaveAttribute("aria-pressed", "true");
 });
 
 it("shows one file with both Git comparisons, tracks each review, and guards staging by revision", async () => {
@@ -394,7 +470,7 @@ it("switches the viewed worktree, preserves local review and staging, and shows 
 
   expect(await screen.findByText("1 of 2 files reviewed")).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Changes" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: /working\.sql/ }));
+  fireEvent.click(screen.getByRole("button", { name: /^working\.sql/ }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Stage file" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Stage file" }));
   await waitFor(() => expect(changeIndex).toHaveBeenCalledWith(task.id, { path: unstaged.path,
