@@ -442,11 +442,97 @@
 
 .code-review-file-list button:focus-visible { outline-offset: var(--ds-focus-inset); }
 
+.code-review-change-row {
+  position: relative;
+  border-radius: var(--ds-radius-small);
+}
+
+.code-review-change-row + .code-review-change-row {
+  margin-block-start: 3px;
+}
+
+.code-review-change-row[data-restore-selected] {
+  color: var(--ds-selection-text);
+  background: var(--ds-selection);
+}
+
+.code-review .code-review-file-list .code-review-change-row[data-restore-selected] > .code-review-change {
+  color: var(--ds-selection-text);
+  background: transparent;
+}
+
+.code-review-change-row > .icon-action {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: 1px;
+  inset-inline-end: var(--ds-space-1);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.code-review-change-row:is(:hover, :has(:focus-visible)) > .icon-action {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.code-review-change-row:has(> .icon-action):is(:hover, :has(:focus-visible)) .code-review-kind {
+  opacity: 0;
+}
+
+.code-review .code-review-file-list .code-review-restore-file,
+.code-review .code-review-file-list .code-review-restore-file:hover {
+  display: grid;
+  place-items: center;
+  inline-size: 22px;
+  block-size: 22px;
+  min-block-size: 22px;
+  padding: 0;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-control);
+  box-shadow: var(--ds-shadow-raised);
+}
+
+.code-review .code-review-file-list .code-review-restore-file::before {
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+}
+
+.code-review .code-review-file-list .code-review-restore-file:hover:not(:disabled) {
+  background: var(--ds-hover);
+}
+
+.code-review .code-review-file-list .code-review-restore-file:active:not(:disabled) {
+  color: var(--ds-selection-strong-text);
+  background: var(--ds-selection-strong);
+  box-shadow: none;
+}
+
+.code-review-restore-paths {
+  max-block-size: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.code-review-restore-disposition {
+  margin-inline-start: var(--ds-space-2);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.code-review-restore-disposition[data-remove] { color: var(--ds-danger); }
+
 .code-review-change {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;
   align-items: center;
   gap: 2px 5px;
+}
+
+.code-review-file-list .code-review-change {
+  padding: 4px 6px;
+  border-radius: var(--ds-radius-small);
 }
 
 .code-review-change > svg,

@@ -101,6 +101,11 @@ export interface CodeIndexChange {
   indexRevision: string;
 }
 
+export interface CodeRestoreChanges {
+  indexRevision: string;
+  files: { path: string; evidence: string }[];
+}
+
 export interface CodeReviewChanges {
   files: CodeReviewChange[];
   limited: boolean;
@@ -247,6 +252,7 @@ export interface CodeReviewPlatform {
   branchFile?(projectId: string, path: string): Promise<CodeReviewDocument>;
   updateBaseline?(this: void, projectId: string): Promise<CodeReviewChanges>;
   changeIndex?(projectId: string, input: CodeIndexChange): Promise<void>;
+  restoreFiles?(projectId: string, input: CodeRestoreChanges): Promise<{ restored: number }>;
   directory(projectId: string, path: string, compact?: CodeReviewCompactFolders): Promise<CodeReviewDirectory>;
   createEntry?(projectId: string, directory: string, name: string, kind: CodeNewEntryKind): Promise<string>;
   paths?(this: void, projectId: string): Promise<{ paths: string[]; limited: boolean }>;

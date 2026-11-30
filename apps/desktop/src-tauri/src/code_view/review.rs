@@ -1,6 +1,6 @@
 //! Project review and file actions backed by user-selected directories.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -12,7 +12,7 @@ use std::{
 };
 
 use cap_fs_ext::DirExt;
-use cap_std::fs::Dir;
+use cap_std::{ambient_authority, fs::Dir};
 use git2::{Delta, Diff, DiffFindOptions, DiffOptions, FileMode, Oid, RepositoryOpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -330,6 +330,26 @@ pub(crate) struct IndexChange {
     comparison: Comparison,
     evidence: String,
     index_revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoreChanges {
+    index_revision: String,
+    files: Vec<RestoreChange>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreChange {
+    path: String,
+    evidence: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoreResult {
+    restored: usize,
 }
 
 #[derive(Serialize)]
@@ -846,6 +866,100 @@ impl Project {
         )
     }
 
+    fn restore_worktree(&self, input: &RestoreChanges) -> Result<RestoreResult, String> {
+        if input.files.is_empty() || input.files.len() > MAX_CHANGES {
+            return Err(STALE.into());
+        }
+        let directory = self.directory()?;
+        let repo = open_git(&directory, &self.root)?;
+        let mut paths = BTreeSet::new();
+        let (baseline, files) = {
+            let state = self.changes.lock().map_err(|_| UNAVAILABLE)?;
+            let files = input
+                .files
+                .iter()
+                .map(|file| {
+                    let path = review_relative_path(&file.path, false).map_err(|_| STALE)?;
+                    let change = state.unstaged.get(&file.path).ok_or(STALE)?;
+                    let supported = match change.kind {
+                        ChangeKind::Added => change.before.is_none(),
+                        ChangeKind::Modified | ChangeKind::Deleted => {
+                            change.before.is_some_and(|blob| {
+                                matches!(
+                                    blob.mode,
+                                    FileMode::Blob
+                                        | FileMode::BlobExecutable
+                                        | FileMode::BlobGroupWritable
+                                )
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !paths.insert(&file.path)
+                        || !supported
+                        || change.previous_path.is_some()
+                        || change.evidence.as_deref() != Some(file.evidence.as_str())
+                    {
+                        return Err(STALE);
+                    }
+                    Ok((path, change.clone()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (state.index_head.clone(), files)
+        };
+
+        let require_current_head = || -> Result<(), String> {
+            if GitHead::load(&repo).as_ref().ok() != Some(&baseline) {
+                return Err(STALE.into());
+            }
+            Ok(())
+        };
+        review_index::with_locked_index(&repo, &directory, |index| {
+            require_current_head()?;
+            if review_index_revision(&review_index::revision(index), &baseline)
+                != input.index_revision
+            {
+                return Err(STALE.into());
+            }
+            let scratch = prepare_restore_checkout(&directory, &repo, index, &files)?;
+            let staged = Dir::open_ambient_dir(scratch.path(), ambient_authority())
+                .map_err(|_| UNAVAILABLE)?;
+            for (restored, (path, change)) in files.iter().enumerate() {
+                let added = matches!(change.kind, ChangeKind::Added);
+                let validate = || {
+                    require_current_head()?;
+                    if compare_scoped(&directory, &repo, change).evidence != change.evidence
+                        || (added && repo.status_should_ignore(path).unwrap_or(true))
+                    {
+                        return Err(STALE.into());
+                    }
+                    Ok(())
+                };
+                let result = if added {
+                    review_index::remove_untracked_file(&directory.dir, path, validate)
+                } else {
+                    review_index::install_restored_file(
+                        &directory.dir,
+                        &staged,
+                        path,
+                        matches!(change.kind, ChangeKind::Deleted),
+                        validate,
+                    )
+                };
+                if let Err(error) = result {
+                    return if restored == 0 {
+                        Err(error)
+                    } else {
+                        Ok(RestoreResult { restored })
+                    };
+                }
+            }
+            Ok(RestoreResult {
+                restored: files.len(),
+            })
+        })
+    }
+
     fn read_branch_file(&self, path: &str) -> Result<Document, String> {
         let directory = self.directory()?;
         let repo = open_git(&directory, &self.root)?;
@@ -1182,6 +1296,46 @@ fn collect_comparisons(
         change.comparison = Some(Comparison::Unstaged);
     }
     Ok((staged, unstaged, staged_limited || unstaged_limited))
+}
+
+fn prepare_restore_checkout(
+    directory: &Repository,
+    repo: &git2::Repository,
+    index: &mut git2::Index,
+    files: &[(PathBuf, Change)],
+) -> Result<tempfile::TempDir, String> {
+    let scratch = tempfile::tempdir().map_err(|_| UNAVAILABLE)?;
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout
+        .force()
+        .update_index(false)
+        .refresh(false)
+        .skip_unmerged(true)
+        .disable_pathspec_match(true)
+        .target_dir(scratch.path());
+    let mut has_checkout_paths = false;
+    for (path, change) in files {
+        if !index_matches(index, path, change)
+            || compare_scoped(directory, repo, change).evidence != change.evidence
+        {
+            return Err(STALE.into());
+        }
+        if matches!(change.kind, ChangeKind::Added) {
+            if repo.status_should_ignore(path).unwrap_or(true) {
+                return Err(STALE.into());
+            }
+        } else {
+            review_index::require_supported_filters(repo, path)?;
+            checkout.path(&change.path);
+            has_checkout_paths = true;
+        }
+    }
+    // Let Git apply its line-ending and file mode rules in scratch space.
+    if has_checkout_paths {
+        repo.checkout_index(Some(index), Some(&mut checkout))
+            .map_err(|_| "codeReviewRestoreFailed")?;
+    }
+    Ok(scratch)
 }
 
 fn index_matches(index: &git2::Index, path: &Path, change: &Change) -> bool {
@@ -1802,6 +1956,18 @@ pub(crate) async fn change_code_review_index(
 ) -> Result<(), String> {
     let project = state.project(project_id)?;
     tokio::task::spawn_blocking(move || project.change_index(&input))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+
+#[tauri::command]
+pub(crate) async fn restore_code_review_files(
+    project_id: Uuid,
+    input: RestoreChanges,
+    state: State<'_, ReviewState>,
+) -> Result<RestoreResult, String> {
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || project.restore_worktree(&input))
         .await
         .map_err(|_| UNAVAILABLE)?
 }
@@ -2505,6 +2671,159 @@ mod tests {
         index.read(true).unwrap();
         let entry = index.get_path(Path::new(path), 0)?;
         Some(String::from_utf8(repo.find_blob(entry.id).unwrap().content().to_vec()).unwrap())
+    }
+
+    fn restore_request(changes: &Changes, paths: &[&str]) -> RestoreChanges {
+        RestoreChanges {
+            index_revision: changes.git.as_ref().unwrap().index_revision.clone(),
+            files: paths
+                .iter()
+                .map(|path| {
+                    let request = index_request(changes, Comparison::Unstaged, path);
+                    RestoreChange {
+                        path: request.path,
+                        evidence: request.evidence,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn restores_multiple_literal_paths_from_index_and_preserves_other_work() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        fs::write(
+            root.path().join(".gitattributes"),
+            "src/removed.txt text eol=crlf\n",
+        )
+        .unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        for path in ["report[1].txt", "report1.txt", "src/removed.txt"] {
+            fs::write(root.path().join(path), "committed\n").unwrap();
+        }
+        commit(&repo, &["report[1].txt", "report1.txt", "src/removed.txt"]);
+        fs::write(root.path().join("report[1].txt"), "staged\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("report[1].txt")).unwrap();
+        index.write().unwrap();
+        let index_before = fs::read(repo.path().join("index")).unwrap();
+        for path in ["report[1].txt", "report1.txt", "untracked.txt"] {
+            fs::write(root.path().join(path), "working\n").unwrap();
+        }
+        fs::remove_file(root.path().join("src/removed.txt")).unwrap();
+        fs::remove_dir(root.path().join("src")).unwrap();
+
+        let project = Project::open(root.path().to_path_buf()).unwrap();
+        let snapshot = project.refresh_changes(false).unwrap();
+        let request = restore_request(&snapshot, &["report[1].txt", "src/removed.txt"]);
+        assert_eq!(project.restore_worktree(&request).unwrap().restored, 2);
+        assert_eq!(
+            fs::read_to_string(root.path().join("report[1].txt")).unwrap(),
+            "staged\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("src/removed.txt")).unwrap(),
+            "committed\r\n"
+        );
+        for path in ["report1.txt", "untracked.txt"] {
+            assert_eq!(
+                fs::read_to_string(root.path().join(path)).unwrap(),
+                "working\n"
+            );
+        }
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), index_before);
+        assert!(!repo.path().join("index.lock").exists());
+    }
+
+    #[test]
+    fn discards_a_mixed_batch_and_preserves_the_index_and_other_files() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let tracked = root.path().join("tracked.txt");
+        let added = root.path().join("new[1].txt");
+        let other = root.path().join("new1.txt");
+        let staged = root.path().join("staged.txt");
+        fs::write(&tracked, "committed\n").unwrap();
+        commit(&repo, &["tracked.txt"]);
+        for path in [&tracked, &added, &other, &staged] {
+            fs::write(path, "working\n").unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+        let index_before = fs::read(repo.path().join("index")).unwrap();
+
+        let project = Project::open(root.path().to_path_buf()).unwrap();
+        let snapshot = project.refresh_changes(false).unwrap();
+        let staged_change = index_request(&snapshot, Comparison::Staged, "staged.txt");
+        let forged = RestoreChanges {
+            index_revision: staged_change.index_revision,
+            files: vec![RestoreChange {
+                path: staged_change.path,
+                evidence: staged_change.evidence,
+            }],
+        };
+        assert!(matches!(project.restore_worktree(&forged), Err(error) if error == STALE));
+
+        let request = restore_request(&snapshot, &["tracked.txt", "new[1].txt"]);
+        assert_eq!(project.restore_worktree(&request).unwrap().restored, 2);
+        assert!(!added.exists());
+        assert_eq!(fs::read_to_string(tracked).unwrap(), "committed\n");
+        assert_eq!(fs::read_to_string(staged).unwrap(), "working\n");
+        assert_eq!(fs::read_to_string(other).unwrap(), "working\n");
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), index_before);
+    }
+
+    #[test]
+    fn deletes_an_untracked_file_before_the_first_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let path = root.path().join("first.txt");
+        fs::write(&path, "draft\n").unwrap();
+        assert!(!repo.path().join("index").exists());
+
+        let project = Project::open(root.path().to_path_buf()).unwrap();
+        let snapshot = project.refresh_changes(false).unwrap();
+        let request = restore_request(&snapshot, &["first.txt"]);
+        assert_eq!(project.restore_worktree(&request).unwrap().restored, 1);
+        assert!(!path.exists());
+        assert!(!repo.path().join("index").exists());
+    }
+
+    #[test]
+    fn rejects_stale_batches_before_changing_any_file() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let first = root.path().join("first.txt");
+        let second = root.path().join("second.txt");
+        fs::write(&first, "committed\n").unwrap();
+        fs::write(&second, "committed\n").unwrap();
+        commit(&repo, &["first.txt", "second.txt"]);
+        fs::write(&first, "working\n").unwrap();
+        fs::write(&second, "working\n").unwrap();
+        fs::write(root.path().join("new.txt"), "untracked\n").unwrap();
+        let project = Project::open(root.path().to_path_buf()).unwrap();
+        let snapshot = project.refresh_changes(false).unwrap();
+        fs::write(&second, "newer edit\n").unwrap();
+        let request = restore_request(&snapshot, &["first.txt", "second.txt"]);
+        assert!(matches!(project.restore_worktree(&request), Err(error) if error == STALE));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "working\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "newer edit\n");
+
+        let request = restore_request(&snapshot, &["first.txt", "new.txt"]);
+        fs::write(root.path().join(".gitignore"), "new.txt\n").unwrap();
+        assert!(matches!(project.restore_worktree(&request), Err(error) if error == STALE));
+        assert_eq!(fs::read_to_string(first).unwrap(), "working\n");
+        assert_eq!(
+            fs::read_to_string(root.path().join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert!(!repo.path().join("index.lock").exists());
     }
 
     #[cfg(target_os = "macos")]

@@ -7,7 +7,7 @@ import { useI18n } from "../../i18n";
 import type {
   CodeChangeComparison, CodeDefinitionRequest, CodeDefinitionTarget, CodeExtension, CodeExtensionPlatform, CodeIndexChange,
   CodeFinderAction, CodeFinderTarget, CodeLanguageStatus, CodeNewEntryKind, CodePasteResult, CodeReviewChange, CodeReviewChanges,
-  CodeReviewPlatform, CodeReviewProject, CodeSearchMatch,
+  CodeRestoreChanges, CodeReviewPlatform, CodeReviewProject, CodeSearchMatch,
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { setUpdateBlocker } from "../../platform/update-guard";
@@ -506,7 +506,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const projectView = (selectedView === "extensions" && !extensionsApi) || (selectedView === "changes" && !canCompare)
     || (selectedView === "search" && !api.searchContent) ? "files" : selectedView;
   const view = projectsPanel && showProjects ? "projects" : projectView;
+  const [restoreSelection, setRestoreSelection] = useState<{ paths: readonly string[]; anchor: string }>();
   const setView = useCallback((next: NavigatorView) => {
+    setRestoreSelection(undefined);
     setShowProjects(next === "projects");
     if (next !== "projects") setSelectedView(next);
   }, [setShowProjects]);
@@ -523,6 +525,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const draftCount = useRef(remembered?.draftCount ?? 0);
   const [newEntry, setNewEntry] = useState<{ directory: string; kind: CodeNewEntryKind }>();
   const [discardTabs, setDiscardTabs] = useState<readonly string[]>();
+  const [restoreRequest, setRestoreRequest] = useState<{
+    indexRevision: string;
+    files: (CodeRestoreChanges["files"][number] & { remove: boolean })[];
+  }>();
+  const restoreIncludesNewFiles = restoreRequest?.files.some(({ remove }) => remove);
   const [filter, setFilter] = useState(remembered?.changesFilter ?? "");
   const [gitScope, setGitScope] = useState<GitReviewScope>("all");
   const [previousReview, setPreviousReview] = useState(false);
@@ -816,7 +823,29 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
     },
   });
-  const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending;
+  const restoreMutation = useMutation({
+    networkMode: "always",
+    mutationFn: (input: CodeRestoreChanges) => api.restoreFiles!(projectId, input),
+    onSuccess: ({ restored }, { files }) => {
+      setRestoreSelection(undefined);
+      setNotice(t(restored === files.length ? "codeReview.gitReview.restoreDone" : "codeReview.gitReview.restorePartial", {
+        restored, total: files.length,
+      }));
+    },
+    onError: (error) => {
+      const code = error instanceof Error ? error.message : String(error);
+      setNotice(t(code === "codeReviewStale" ? "codeReview.gitReview.stale"
+        : code === "codeReviewIndexLocked" ? "codeReview.gitReview.locked"
+          : code === "codeReviewIndexUnsupported" ? "codeReview.gitReview.restoreUnsupported" : "codeReview.gitReview.restoreFailed"));
+    },
+    onSettled: async () => {
+      await refetch();
+      void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
+      void client.invalidateQueries({ queryKey: codeReviewKeys.directories(projectId) });
+      void client.invalidateQueries({ queryKey: codeReviewKeys.paths(projectId) });
+    },
+  });
+  const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending;
   const watchGit = canCompare && view === "changes" && sidebarOpen && !worktreeBusy && !gitBusy;
   const gitRevision = api.gitRevision;
   useEffect(() => {
@@ -1279,9 +1308,46 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       .filter(({ status }) => reviewFilter === "all" || reviewFilter === status),
   })) : [];
   const hasMatches = grouped ? groups.some(({ entries }) => entries.length > 0) : shown.length > 0;
+  const restorableRows = api.restoreFiles && git && !historical && !branchView
+    ? (grouped ? groups.find(({ scope }) => scope === "unstaged")?.entries ?? [] : shown)
+      .map(({ entry }) => entry)
+      .filter((entry) => entry.comparison === "unstaged" && entry.evidence
+        && (entry.kind === "added" || entry.kind === "modified" || entry.kind === "deleted"))
+    : [];
+  const restorablePaths = new Set(restorableRows.map(({ path }) => path));
+  const restoreSelectedPaths = new Set(restoreSelection?.paths);
+  const selectedForRestore = restorableRows.filter(({ path }) => restoreSelectedPaths.has(path));
+  function requestRestore(entries: CodeReviewChange[]) {
+    if (gitBusy || worktreeBusy || !git) return;
+    const files = entries.flatMap(({ path, evidence, kind }) =>
+      restorablePaths.has(path) && evidence ? [{ path, evidence, remove: kind === "added" }] : []);
+    if (files.length) setRestoreRequest({ indexRevision: git.indexRevision, files });
+  }
+  function selectChange(event: MouseEvent<HTMLButtonElement>, entry: CodeReviewChange) {
+    const path = entry.path;
+    const canRestore = entry.comparison === "unstaged" && restorablePaths.has(path);
+    if (canRestore && event.shiftKey) {
+      const anchor = restoreSelection?.anchor ?? active ?? path;
+      const start = restorableRows.findIndex((row) => row.path === anchor);
+      const end = restorableRows.findIndex((row) => row.path === path);
+      setRestoreSelection(start < 0 ? { paths: [path], anchor: path } : {
+        paths: restorableRows.slice(Math.min(start, end), Math.max(start, end) + 1).map((row) => row.path), anchor,
+      });
+      return;
+    }
+    if (canRestore && (event.metaKey || event.ctrlKey)) {
+      const paths = selectedForRestore.map((row) => row.path);
+      const next = paths.includes(path) ? paths.filter((value) => value !== path) : [...paths, path];
+      setRestoreSelection({ paths: next, anchor: path });
+      return;
+    }
+    setRestoreSelection(canRestore ? { paths: [path], anchor: path } : undefined);
+    open(path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: true });
+  }
   const emptyChangesLabel = branchView ? "codeReview.worktrees.noCommitted" : "codeReview.noChanges";
   function selectChangesView(next: CodeChangesView) {
     if (!historical && next === changesView) return;
+    setRestoreSelection(undefined);
     setPreviousReview(false);
     onChangesView(next);
     setFilter("");
@@ -1291,6 +1357,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (entry) open(entry.path, "diff", next === "branch" ? undefined : entry.comparison ?? null);
   }
   function changeScope(scope: GitReviewScope) {
+    setRestoreSelection(undefined);
     setGitScope(scope);
     const next = scope !== "all" && active ? byScope[scope].get(active) : undefined;
     if (next?.comparison) selectComparison(next.path, next.comparison);
@@ -1374,6 +1441,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const path = draft ? t("codeReview.draftTitle", { number: draft.number }) : external?.path ?? key;
     const edited = branchView ? branchView.files.find((entry) => entry.path === key)
       : (comparison ? byScope[comparison].get(key) : undefined) ?? (historical ? previousChanges : modernChanges ? allScoped : changed).find((entry) => entry.path === key);
+    const restoreEntries = source === "changes" && edited?.comparison === "unstaged" && restorablePaths.has(key)
+      ? selectedForRestore.some(({ path: selectedPath }) => selectedPath === key) ? selectedForRestore : [edited]
+      : [];
+    const removeNew = restoreEntries.some(({ kind }) => kind === "added");
     const tab = source === "tab";
     const right = tab ? openTabs.slice(openTabs.indexOf(key) + 1) : [];
     const isPinned = tab && currentTabState.pinned.includes(key);
@@ -1394,6 +1465,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       ...(edited?.comparison && api.changeIndex && !historical && !branchView ? [{
         label: t(edited.comparison === "staged" ? "codeReview.gitReview.unstage" : "codeReview.gitReview.stage"),
         disabled: !indexAllowed(edited), run: () => updateIndex(edited),
+      }] : []),
+      ...(restoreEntries.length ? [{
+        label: restoreEntries.length === 1
+          ? t(removeNew ? "codeReview.gitReview.discardNewFile" : "codeReview.gitReview.restoreFile")
+          : t(removeNew ? "codeReview.gitReview.discardSelected" : "codeReview.gitReview.restoreSelected", { count: restoreEntries.length }),
+        leading: <ActionIcon name="undo" />,
+        disabled: gitBusy || worktreeBusy, run: () => requestRestore(restoreEntries),
       }] : []),
       ...(!draft ? [{ label: t(external ? "codeReview.menu.copyPath" : "codeReview.menu.copyRelativePath"),
         separatorBefore: Boolean(edited || !external), run: () => copy(path) }] : []),
@@ -1444,13 +1522,20 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       .filter((comparison) => byScope[comparison].has(entry.path)) : [];
     const folder = folderName(entry.path);
     const selected = entry.path === active && (!grouped || entry.comparison === change?.comparison);
-    return <li key={entry.path}><button type="button" className="code-review-change" data-code-row=""
+    const canRestore = entry.comparison === "unstaged" && restorablePaths.has(entry.path);
+    const selectedForReset = canRestore && restoreSelectedPaths.has(entry.path);
+    return <li key={entry.path} className="code-review-change-row" data-restore-selected={selectedForReset || undefined}>
+      <button type="button" className="code-review-change" data-code-row=""
       aria-haspopup="menu" aria-keyshortcuts="Shift+F10"
       onContextMenu={(event) => fileMenu(event, entry.path, "changes", entry.comparison)}
       onKeyDown={(event) => { if (isCodeContextMenuKey(event)) fileMenu(event, entry.path, "changes", entry.comparison); }}
-      aria-current={selected ? "true" : undefined} title={entry.path}
-      onClick={() => open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: true })}
-      onDoubleClick={() => open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: false })}>
+      aria-current={selected ? "true" : undefined} aria-pressed={canRestore ? selectedForReset : undefined} title={entry.path}
+      onClick={(event) => selectChange(event, entry)}
+      onDoubleClick={(event) => {
+        if (!event.shiftKey && !event.metaKey && !event.ctrlKey) {
+          open(entry.path, "diff", branchView ? undefined : entry.comparison ?? null, { preview: false });
+        }
+      }}>
       <ActionIcon name={entry.path.endsWith(".sql") ? "codeDocument" : "document"} />
       <span className="code-review-filename">{basename(entry.path)}</span>
       <span className="code-review-kind" data-kind={entry.kind}>{t(`codeReview.kind.${entry.kind}`)}</span>
@@ -1462,7 +1547,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </span>}
         {status && <span className="code-review-disposition" data-status={status}>{t(`codeReview.${status}`)}</span>}
       </span>}
-    </button></li>;
+    </button>
+      {canRestore && <IconButton icon="undo" className="code-review-restore-file"
+        label={t(entry.kind === "added" ? "codeReview.gitReview.discardNewPath" : "codeReview.gitReview.restorePath", { path: entry.path })}
+        disabled={gitBusy || worktreeBusy}
+        onClick={() => requestRestore([entry])} />}
+    </li>;
   };
 
   const quickOpenRecent = useMemo(
@@ -1560,7 +1650,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {!projectSwitcher && choose}
             </>}
             {view === "changes" && onSwitchWorktree && worktrees && <CodeWorktreeSwitcher worktrees={worktrees}
-              busy={worktreeBusy || indexMutation.isPending || baselineMutation.isPending} onSwitch={onSwitchWorktree}
+              busy={worktreeBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending} onSwitch={onSwitchWorktree}
               onRevealInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
             <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: viewLabels[view] })}>
               {view === "files" ? <>
@@ -1579,14 +1669,19 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           {view === "changes" && git && <CodeGitReviewControls git={git} scope={gitScope} filter={reviewFilter} counts={reviewStates}
             canAdvance={Boolean(nextReviewEntry)} canUpdateBaseline={Boolean(api.updateBaseline)} busy={gitBusy}
             showNavigation={!modernChanges} previous={historical} onPrevious={previousAvailable && !branchView ? () => {
+              setRestoreSelection(undefined);
               setPreviousReview(true);
               setFilter("");
               setReviewFilter("all");
               const entry = previousChanges.find((item) => item.path === active) ?? previousChanges[0];
               if (entry) open(entry.path, "diff", entry.comparison ?? null);
             } : undefined}
-            onScope={changeScope} onFilter={setReviewFilter} onNext={() => {
+            onScope={changeScope} onFilter={(next) => {
+              setRestoreSelection(undefined);
+              setReviewFilter(next);
+            }} onNext={() => {
               if (nextReviewEntry) {
+                setRestoreSelection(undefined);
                 setReviewFilter("all");
                 setFilter("");
                 pendingFocus.current = "tab";
@@ -1596,7 +1691,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           {view === "changes" && scoped.length > 0 && <div className="code-review-sidebar-controls">
             <div className="code-review-filter">
               <ActionIcon name="search" />
-              <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder={t("codeReview.filter")} aria-label={t("codeReview.filter")} />
+              <input type="search" value={filter} onChange={(event) => {
+                setRestoreSelection(undefined);
+                setFilter(event.target.value);
+              }} placeholder={t("codeReview.filter")} aria-label={t("codeReview.filter")} />
             </div>
           </div>}
           <div className="code-review-file-list" ref={list} aria-busy={view === "changes" && changesBusy || undefined}
@@ -1778,6 +1876,32 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <div className="code-review-note-actions">
           <Button data-modal-focus onClick={() => setDiscardTabs(undefined)}>{t("codeReview.cancel")}</Button>
           <Button variant="danger" onClick={() => { closeTabs(discardTabs, true); setDiscardTabs(undefined); }}>{t("codeReview.discardDraftConfirm")}</Button>
+        </div>
+      </div>
+    </ModalSurface>}
+    {restoreRequest && <ModalSurface label={t("codeReview.gitReview.restoreTitle")} onDismiss={() => setRestoreRequest(undefined)}>
+      <div className="code-definition-dialog ds-surface">
+        <h2>{t("codeReview.gitReview.restoreTitle")}</h2>
+        {restoreRequest.files.some(({ remove }) => !remove) && <p>{t("codeReview.gitReview.restoreDetail")}</p>}
+        {restoreIncludesNewFiles && <p>{t("codeReview.gitReview.discardNewDetail")}</p>}
+        <ul className="code-review-restore-paths">{restoreRequest.files.map(({ path, remove }) => (
+          <li key={path}>
+            <code>{path}</code>
+            {restoreIncludesNewFiles && <span className="code-review-restore-disposition" data-remove={remove || undefined}>
+              {t(remove ? "codeReview.gitReview.discardNewAction" : "codeReview.gitReview.restoreAction")}
+            </span>}
+          </li>
+        ))}</ul>
+        <div className="code-review-note-actions">
+          <Button data-modal-focus onClick={() => setRestoreRequest(undefined)}>{t("codeReview.cancel")}</Button>
+          <Button variant="danger" disabled={gitBusy || worktreeBusy} onClick={() => {
+            setRestoreRequest(undefined);
+            setNotice("");
+            restoreMutation.mutate({
+              indexRevision: restoreRequest.indexRevision,
+              files: restoreRequest.files.map(({ path, evidence }) => ({ path, evidence })),
+            });
+          }}>{t(restoreIncludesNewFiles ? "codeReview.gitReview.discardConfirm" : "codeReview.gitReview.restoreConfirm")}</Button>
         </div>
       </div>
     </ModalSurface>}

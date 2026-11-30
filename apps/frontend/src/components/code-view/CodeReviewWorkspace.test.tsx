@@ -227,6 +227,92 @@ it("creates entries through the Files toolbar and file or folder context menus",
   expect(createEntry).toHaveBeenNthCalledWith(4, project.id, "src", "nested.txt", "file");
 });
 
+it("confirms each file action for mixed unstaged changes and keeps staged files separate", async () => {
+  const project = { id: "restore-files", key: "restore-files", name: "Restore fixture", git: "ready", baseline: "base" } as const;
+  const change = (path: string, comparison: CodeChangeComparison, kind: CodeReviewChange["kind"] = "modified"): CodeReviewChange => ({
+    path, previousPath: null, kind, evidence: `${comparison}-${path}`, comparison,
+    staged: comparison === "staged", indexOnly: comparison === "staged",
+  });
+  const first = change("first.txt", "unstaged");
+  const middle = change("middle.txt", "unstaged");
+  const last = change("last.txt", "unstaged");
+  const staged = change(first.path, "staged");
+  const untracked = change("new.txt", "unstaged", "added");
+  const stagedNew = change("staged-new.txt", "staged", "added");
+  const original = {
+    files: [staged, stagedNew, middle, last, untracked], staged: [staged, stagedNew], unstaged: [first, middle, last, untracked], limited: false,
+    git: { branch: "main", baseline: "base", baselineChanged: false, indexRevision: "index-a", worktrees: [] },
+  };
+  const changes = vi.fn<CodeReviewPlatform["changes"]>().mockResolvedValue(original);
+  const restoreFiles = vi.fn<NonNullable<CodeReviewPlatform["restoreFiles"]>>().mockImplementation(() => {
+    changes.mockResolvedValue({ ...original, files: [staged, stagedNew, middle], unstaged: [middle] });
+    return Promise.resolve({ restored: 3 });
+  });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes, restoreFiles,
+    file: () => Promise.resolve({ before: { state: "text", text: "original" }, after: { state: "text", text: "changed" }, evidence: null, indexOnly: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+  });
+
+  const unstagedList = within((await screen.findByText("Unstaged", { selector: "summary" })).parentElement!);
+  const stagedList = within(screen.getByText("Staged", { selector: "summary" }).parentElement!);
+  fireEvent.contextMenu(stagedList.getByRole("button", { name: /^first.txt/ }));
+  expect(screen.queryByRole("menuitem", { name: "Restore file" })).not.toBeInTheDocument();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(stagedList.queryByRole("button", { name: "Delete staged-new.txt" })).not.toBeInTheDocument();
+  fireEvent.click(unstagedList.getByRole("button", { name: "Delete new.txt" }));
+  const deleteNew = within(screen.getByRole("dialog", { name: "Discard unstaged changes?" }));
+  expect(deleteNew.getByText(/permanently deleted from disk/)).toBeVisible();
+  expect(deleteNew.getByText("new.txt")).toBeVisible();
+  fireEvent.click(deleteNew.getByRole("button", { name: "Cancel" }));
+  expect(restoreFiles).not.toHaveBeenCalled();
+
+  const firstRow = unstagedList.getByRole("button", { name: /^first.txt/ });
+  const middleRow = unstagedList.getByRole("button", { name: /^middle.txt/ });
+  const lastRow = unstagedList.getByRole("button", { name: /^last.txt/ });
+  fireEvent.click(firstRow);
+  fireEvent.click(lastRow, { shiftKey: true });
+  expect(middleRow).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(middleRow, { metaKey: true });
+  expect(middleRow).toHaveAttribute("aria-pressed", "false");
+
+  const filter = screen.getByRole("searchbox", { name: "Filter changed files" });
+  fireEvent.change(filter, { target: { value: "last.txt" } });
+  fireEvent.change(filter, { target: { value: "" } });
+  const firstVisibleRow = unstagedList.getByRole("button", { name: /^first.txt/ });
+  const lastVisibleRow = unstagedList.getByRole("button", { name: /^last.txt/ });
+  expect(firstVisibleRow).toHaveAttribute("aria-pressed", "false");
+  expect(lastVisibleRow).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(firstVisibleRow);
+  fireEvent.click(lastVisibleRow, { metaKey: true });
+  fireEvent.click(unstagedList.getByRole("button", { name: /^new.txt/ }), { metaKey: true });
+
+  fireEvent.click(unstagedList.getByRole("button", { name: "Restore last.txt" }));
+  const single = within(screen.getByRole("dialog", { name: "Discard unstaged changes?" }));
+  expect(single.getByText("last.txt")).toBeVisible();
+  expect(single.queryByText("first.txt")).not.toBeInTheDocument();
+  fireEvent.click(single.getByRole("button", { name: "Cancel" }));
+  expect(restoreFiles).not.toHaveBeenCalled();
+
+  fireEvent.contextMenu(lastVisibleRow);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Discard changes in 3 selected files" }));
+  const batch = within(screen.getByRole("dialog", { name: "Discard unstaged changes?" }));
+  expect(batch.getByText("first.txt")).toBeVisible();
+  expect(batch.getByText("last.txt")).toBeVisible();
+  expect(batch.getByText("new.txt").parentElement).toHaveTextContent("Delete");
+  expect(batch.getByText("first.txt").parentElement).toHaveTextContent("Restore");
+  expect(restoreFiles).not.toHaveBeenCalled();
+  fireEvent.click(batch.getByRole("button", { name: "Discard changes" }));
+  await waitFor(() => expect(restoreFiles).toHaveBeenCalledExactlyOnceWith(project.id, {
+    indexRevision: "index-a",
+    files: [first, last, untracked].map(({ path, evidence }) => ({ path, evidence })),
+  }));
+  await waitFor(() => expect(unstagedList.queryByRole("button", { name: /^first.txt/ })).not.toBeInTheDocument());
+  const currentStagedList = within(screen.getByText("Staged", { selector: "summary" }).parentElement!);
+  expect(currentStagedList.getByRole("button", { name: /^first.txt/ })).toBeVisible();
+  expect(unstagedList.queryByRole("button", { name: /^new.txt/ })).not.toBeInTheDocument();
+});
+
 it("shows one file with both Git comparisons, tracks each review, and guards staging by revision", async () => {
   const project = { id: "git-review", key: "git-review", name: "Git review project", git: "ready", baseline: "abc123" } as const;
   const git = { branch: "ai/orders", baseline: "abc123", baselineChanged: false, indexRevision: "index-a" };

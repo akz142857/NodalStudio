@@ -1,17 +1,19 @@
 //! Explicit single-file changes to a Git worktree's index.
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions, Permissions},
 };
 use git2::{AttrCheckFlags, Index, IndexEntry, IndexTime, Oid, Repository};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::files;
 use super::review::STALE;
@@ -23,6 +25,7 @@ const INDEX_NAME: &str = "index";
 const LOCKED: &str = "codeReviewIndexLocked";
 const UNAVAILABLE: &str = "codeReviewIndexUnavailable";
 pub(super) const UNSUPPORTED: &str = "codeReviewIndexUnsupported";
+const RESTORE_FAILED: &str = "codeReviewRestoreFailed";
 
 pub(super) fn revision(index: &Index) -> String {
     let mut hash = Sha256::new();
@@ -137,6 +140,24 @@ impl Drop for IndexLock {
     }
 }
 
+pub(super) fn with_locked_index<T>(
+    repo: &Repository,
+    directory: &files::Repository,
+    run: impl FnOnce(&mut Index) -> Result<T, String>,
+) -> Result<T, String> {
+    let (_, dir) = metadata_directory(repo, directory)?;
+    let lock = IndexLock::acquire(dir)?;
+    match lock.dir.symlink_metadata(INDEX_NAME) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(UNSUPPORTED.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(UNAVAILABLE.into()),
+    }
+    let mut index = repo.index().map_err(|_| UNAVAILABLE)?;
+    index.read(true).map_err(|_| UNAVAILABLE)?;
+    run(&mut index)
+}
+
 /// Lock the real index before opening the scratch copy. The scratch index is
 /// written with libgit2, then published by renaming our Git-compatible lock file.
 pub(super) fn update(
@@ -219,7 +240,7 @@ pub(super) fn set_entry(
     Ok(())
 }
 
-pub(super) fn blob_for_stage(repo: &Repository, path: &Path, text: &str) -> Result<Oid, String> {
+pub(super) fn require_supported_filters(repo: &Repository, path: &Path) -> Result<(), String> {
     for attribute in ["filter", "working-tree-encoding"] {
         let attribute = repo
             .get_attr_bytes(path, attribute, AttrCheckFlags::FILE_THEN_INDEX)
@@ -231,9 +252,109 @@ pub(super) fn blob_for_stage(repo: &Repository, path: &Path, text: &str) -> Resu
             return Err(UNSUPPORTED.into());
         }
     }
+    Ok(())
+}
+
+pub(super) fn blob_for_stage(repo: &Repository, path: &Path, text: &str) -> Result<Oid, String> {
+    require_supported_filters(repo, path)?;
     let mut writer = repo.blob_writer(Some(path)).map_err(|_| UNAVAILABLE)?;
     writer.write_all(text.as_bytes()).map_err(|_| UNAVAILABLE)?;
     writer.commit().map_err(|_| UNAVAILABLE.into())
+}
+
+fn open_restore_parent(root: &Dir, path: &Path, create: bool) -> io::Result<(Dir, OsString)> {
+    let mut parent = root.try_clone()?;
+    for component in path.parent().ok_or(io::ErrorKind::InvalidInput)? {
+        parent = match parent.open_dir_nofollow(component) {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                match parent.create_dir(component) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                parent.open_dir_nofollow(component)?
+            }
+            result => result?,
+        };
+    }
+    Ok((
+        parent,
+        path.file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_owned(),
+    ))
+}
+
+pub(super) fn install_restored_file(
+    root: &Dir,
+    staged: &Dir,
+    path: &Path,
+    missing: bool,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let (source, name) = open_restore_parent(staged, path, false).map_err(|_| RESTORE_FAILED)?;
+    let mut input = source
+        .open_with(
+            &name,
+            OpenOptions::new().read(true).follow(FollowSymlinks::No),
+        )
+        .map_err(|_| RESTORE_FAILED)?;
+    let metadata = input.metadata().map_err(|_| RESTORE_FAILED)?;
+    if !metadata.is_file() {
+        return Err(UNSUPPORTED.into());
+    }
+    let (target, _) = open_restore_parent(root, path, missing).map_err(|_| RESTORE_FAILED)?;
+    let temporary = format!(".nodal-restore-{}", Uuid::new_v4());
+    let mut output = target
+        .open_with(&temporary, OpenOptions::new().write(true).create_new(true))
+        .map_err(|_| RESTORE_FAILED)?;
+    let result = (|| {
+        io::copy(&mut input, &mut output).map_err(|_| RESTORE_FAILED)?;
+        output
+            .set_permissions(metadata.permissions())
+            .map_err(|_| RESTORE_FAILED)?;
+        output.sync_all().map_err(|_| RESTORE_FAILED)?;
+        drop(output);
+        validate()?;
+        let (current, _) = open_restore_parent(root, path, false).map_err(|_| STALE)?;
+        let expected = target.dir_metadata().map_err(|_| STALE)?;
+        let current = current.dir_metadata().map_err(|_| STALE)?;
+        if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
+            return Err(STALE.into());
+        }
+        if missing {
+            // A file created while the confirmation was open must survive.
+            target.hard_link(&temporary, &target, name)
+        } else {
+            target.rename(&temporary, &target, name)
+        }
+        .map_err(|_| RESTORE_FAILED.into())
+    })();
+    let _ = target.remove_file(&temporary);
+    result
+}
+
+pub(super) fn remove_untracked_file(
+    root: &Dir,
+    path: &Path,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let (parent, name) = open_restore_parent(root, path, false).map_err(|_| STALE)?;
+    let before = parent.symlink_metadata(&name).map_err(|_| STALE)?;
+    if !before.is_file() {
+        return Err(STALE.into());
+    }
+    validate()?;
+    let (current, _) = open_restore_parent(root, path, false).map_err(|_| STALE)?;
+    let after = current.symlink_metadata(&name).map_err(|_| STALE)?;
+    if !after.is_file()
+        || (before.dev(), before.ino()) != (after.dev(), after.ino())
+        || before.len() != after.len()
+        || before.modified().map_err(|_| STALE)? != after.modified().map_err(|_| STALE)?
+    {
+        return Err(STALE.into());
+    }
+    current.remove_file(name).map_err(|_| RESTORE_FAILED.into())
 }
 
 pub(super) fn worktree_mode(
