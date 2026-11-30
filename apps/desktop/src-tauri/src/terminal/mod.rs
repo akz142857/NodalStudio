@@ -20,10 +20,45 @@ use crate::ops::{
     tunnel::{PreparedSshHost, build_ssh_base_args, prepare_ssh_host},
 };
 use process::SHUTDOWN_GRACE;
-use session::{PtySession, TerminalStreamEvent};
+use session::{PtySession, SessionMetadata, TerminalStreamEvent};
 use shell::{ShellProfile, build_command, list_profiles};
 #[cfg(not(feature = "mac-app-store"))]
-use shell::{resolve_home_dir, resolve_initial_cwd};
+use shell::{resolve_home_dir, resolve_initial_cwd_with_source};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) enum TerminalSessionKind {
+    Local,
+    SandboxLocal,
+    Ssh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) enum TerminalCwdSource {
+    AuthorizedFolder,
+    ContainerFallback,
+    Project,
+    Home,
+    Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) enum TerminalInterruptMode {
+    TtySignal,
+    OutOfBand,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalRevokeFolderResult {
+    pub revoked: bool,
+    pub active_sessions: usize,
+}
 
 pub(crate) struct SshTerminalResources {
     _host: PreparedSshHost,
@@ -72,6 +107,18 @@ impl TerminalState {
             .lock()
             .ok()
             .and_then(|mut sessions| sessions.remove(&session_id))
+    }
+
+    fn active_sessions_holding(&self, target_root: &std::path::Path) -> usize {
+        self.sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .filter(|session| session.holds_access_to(target_root))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     pub(crate) fn close_all(&self) {
@@ -126,6 +173,14 @@ pub(crate) struct TerminalSpawnInput {
     pub rows: u16,
     #[cfg(not(feature = "mac-app-store"))]
     pub env: Option<HashMap<String, String>>,
+    #[cfg(feature = "mac-app-store")]
+    #[serde(default)]
+    pub use_user_shell_config: bool,
+    #[cfg(feature = "mac-app-store")]
+    pub custom_home_dir: Option<String>,
+    #[cfg(feature = "mac-app-store")]
+    #[serde(default)]
+    pub fallback_to_container: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +190,10 @@ pub(crate) struct TerminalSpawnResult {
     pub shell_name: String,
     pub initial_cwd: String,
     pub pid: Option<u32>,
+    pub session_kind: TerminalSessionKind,
+    pub cwd_source: TerminalCwdSource,
+    pub interrupt_mode: TerminalInterruptMode,
+    pub job_control: bool,
 }
 
 #[tauri::command]
@@ -238,7 +297,7 @@ pub(crate) async fn terminal_spawn(
             #[cfg(not(feature = "mac-app-store"))]
             let cwd = resolve_home_dir();
             #[cfg(feature = "mac-app-store")]
-            let (cwd, _) = shell::sandbox_terminal_context(&terminal_home, None)?;
+            let cwd = shell::sandbox_container_dir(&terminal_home)?;
             let command = build_command(
                 ssh_program,
                 &args,
@@ -247,6 +306,15 @@ pub(crate) async fn terminal_spawn(
                 extra_env.as_ref(),
                 Some(&trusted_env),
             );
+            let metadata = SessionMetadata {
+                session_kind: TerminalSessionKind::Ssh,
+                cwd_source: TerminalCwdSource::Remote,
+                interrupt_mode: TerminalInterruptMode::TtySignal,
+                job_control: true,
+                terminal_home: None,
+                authorized_roots: Vec::new(),
+                access_guards: Vec::new(),
+            };
             PtySession::spawn_command(
                 session_id,
                 cwd,
@@ -258,6 +326,7 @@ pub(crate) async fn terminal_spawn(
                     _host: prepared,
                     _askpass: askpass,
                 }),
+                metadata,
                 move |event| send_stream_event(&events, event),
                 move |finished_id| {
                     if let Ok(mut guard) = sessions_ref.lock() {
@@ -273,32 +342,84 @@ pub(crate) async fn terminal_spawn(
         let active_project_root = app.state::<ReviewState>().active_project_root();
         tauri::async_runtime::spawn_blocking(move || {
             #[cfg(not(feature = "mac-app-store"))]
-            let (cwd, environment) = (
-                resolve_initial_cwd(
+            {
+                let (cwd, cwd_source) = resolve_initial_cwd_with_source(
                     input.cwd.as_deref(),
                     input.relative_path.as_deref(),
                     active_project_root,
-                ),
-                input.env,
-            );
+                );
+                let metadata = SessionMetadata {
+                    session_kind: TerminalSessionKind::Local,
+                    cwd_source,
+                    interrupt_mode: TerminalInterruptMode::TtySignal,
+                    job_control: true,
+                    terminal_home: None,
+                    authorized_roots: Vec::new(),
+                    access_guards: Vec::new(),
+                };
+                PtySession::spawn(
+                    session_id,
+                    cwd,
+                    input.shell.as_deref(),
+                    input.cols,
+                    input.rows,
+                    &version,
+                    input.env.as_ref(),
+                    None,
+                    metadata,
+                    move |event| send_stream_event(&events, event),
+                    move |finished_id| {
+                        if let Ok(mut guard) = sessions_ref.lock() {
+                            guard.remove(&finished_id);
+                        }
+                    },
+                )
+            }
             #[cfg(feature = "mac-app-store")]
-            let (cwd, environment) =
-                shell::sandbox_terminal_context(&terminal_home, input.cwd.as_deref())?;
-            PtySession::spawn(
-                session_id,
-                cwd,
-                input.shell.as_deref(),
-                input.cols,
-                input.rows,
-                &version,
-                environment.as_ref(),
-                move |event| send_stream_event(&events, event),
-                move |finished_id| {
-                    if let Ok(mut guard) = sessions_ref.lock() {
-                        guard.remove(&finished_id);
-                    }
-                },
-            )
+            {
+                let (program, args, shell_name) = shell::resolve_shell(input.shell.as_deref())?;
+                let ctx = shell::resolve_sandbox_terminal_context(
+                    &terminal_home,
+                    input.cwd.as_deref(),
+                    input.custom_home_dir.as_deref(),
+                    input.use_user_shell_config,
+                    input.fallback_to_container,
+                    &shell_name,
+                )?;
+                let command = build_command(
+                    &program,
+                    &args,
+                    &ctx.cwd,
+                    &version,
+                    None,
+                    Some(&ctx.trusted_env),
+                );
+                let metadata = SessionMetadata {
+                    session_kind: TerminalSessionKind::SandboxLocal,
+                    cwd_source: ctx.cwd_source,
+                    interrupt_mode: TerminalInterruptMode::OutOfBand,
+                    job_control: false,
+                    terminal_home: Some(ctx.terminal_home),
+                    authorized_roots: ctx.authorized_roots,
+                    access_guards: ctx.access_guards,
+                };
+                PtySession::spawn_command(
+                    session_id,
+                    ctx.cwd,
+                    shell_name,
+                    command,
+                    input.cols,
+                    input.rows,
+                    None,
+                    metadata,
+                    move |event| send_stream_event(&events, event),
+                    move |finished_id| {
+                        if let Ok(mut guard) = sessions_ref.lock() {
+                            guard.remove(&finished_id);
+                        }
+                    },
+                )
+            }
         })
         .await
         .map_err(|error| format!("Failed to spawn terminal: {error}"))??
@@ -315,6 +436,10 @@ pub(crate) async fn terminal_spawn(
         shell_name: outcome.shell_name,
         initial_cwd: outcome.initial_cwd,
         pid: outcome.pid,
+        session_kind: outcome.session_kind,
+        cwd_source: outcome.cwd_source,
+        interrupt_mode: outcome.interrupt_mode,
+        job_control: outcome.job_control,
     })
 }
 
@@ -363,6 +488,70 @@ pub(crate) async fn terminal_kill(
         let _ = tauri::async_runtime::spawn_blocking(move || session.kill()).await;
     }
     Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) async fn terminal_interrupt(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+) -> Result<(), String> {
+    let session = state.get(session_id)?;
+    tauri::async_runtime::spawn_blocking(move || session.interrupt())
+        .await
+        .map_err(|error| format!("Failed to interrupt terminal session: {error}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) async fn terminal_report_cwd(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+    cwd: String,
+) -> Result<Option<String>, String> {
+    let session = state.get(session_id)?;
+    tauri::async_runtime::spawn_blocking(move || session.report_cwd(&cwd))
+        .await
+        .map_err(|error| format!("Failed to validate terminal directory: {error}"))
+}
+
+#[tauri::command]
+pub(crate) async fn terminal_check_folder_access(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let target = std::path::Path::new(trimmed);
+        target.is_dir() && crate::file_access::is_authorized(target)
+    })
+    .await
+    .map_err(|error| format!("Failed to check folder access: {error}"))
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) async fn terminal_revoke_folder_access(
+    state: State<'_, TerminalState>,
+    path: String,
+) -> Result<TerminalRevokeFolderResult, String> {
+    let trimmed = path.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok(TerminalRevokeFolderResult {
+            revoked: false,
+            active_sessions: 0,
+        });
+    }
+    let active_sessions = state.active_sessions_holding(std::path::Path::new(&trimmed));
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::file_access::forget(std::path::Path::new(&trimmed))
+    })
+    .await
+    .map_err(|error| format!("Failed to revoke folder access: {error}"))??;
+    Ok(TerminalRevokeFolderResult {
+        revoked: true,
+        active_sessions,
+    })
 }
 
 #[tauri::command]
@@ -487,7 +676,7 @@ mod tests {
 
     #[cfg(all(unix, feature = "mac-app-store"))]
     #[test]
-    fn store_terminal_uses_system_shells_and_resolves_folders_in_its_workspace() {
+    fn store_terminal_uses_controlled_zdotdir_and_blocks_unauthorized_and_symlink_escape() {
         let fixture = tempfile::tempdir().expect("fixture");
         let home = fixture.path().join("terminal");
         let project = home.join("project");
@@ -497,20 +686,98 @@ mod tests {
         let link = home.join("external");
         std::os::unix::fs::symlink(&outside, &link).expect("symlink");
 
-        let (cwd, environment) =
-            super::shell::sandbox_terminal_context(&home, project.to_str()).expect("local project");
-        assert_eq!(cwd, project.canonicalize().expect("project path"));
+        // 1. Default zsh removes -f and injects controlled ZDOTDIR via trusted_env.
+        let (program, args, shell_name) = super::shell::resolve_shell(None).expect("default shell");
+        assert_eq!(program, "/bin/zsh");
+        assert!(args.is_empty(), "MAS zsh should not pass -f so ZDOTDIR is loaded");
+        assert_eq!(shell_name, "zsh");
+        assert!(super::shell::resolve_shell(outside.join("bash").to_str()).is_err());
+
+        // 2. Container subdirectory succeeds without prompting and sets HOME to container.
+        let ctx = super::shell::resolve_sandbox_terminal_context(
+            &home,
+            project.to_str(),
+            None,
+            false,
+            false,
+            &shell_name,
+        )
+        .expect("container project");
+        assert_eq!(ctx.cwd, project.canonicalize().expect("project path"));
+        assert_eq!(ctx.cwd_source, super::TerminalCwdSource::ContainerFallback);
         assert_eq!(
-            environment.expect("environment")["HOME"],
+            ctx.trusted_env["HOME"],
             home.canonicalize().expect("workspace").to_string_lossy()
         );
-        let (cwd, _) =
-            super::shell::sandbox_terminal_context(&home, link.to_str()).expect("fallback");
-        assert_eq!(cwd, home.canonicalize().expect("workspace"));
-        let (program, args, _) = super::shell::resolve_shell(None).expect("default shell");
-        assert_eq!(program, "/bin/zsh");
-        assert_eq!(args, ["-f"]);
-        assert!(super::shell::resolve_shell(outside.join("bash").to_str()).is_err());
+        let zdotdir = std::path::PathBuf::from(&ctx.trusted_env["ZDOTDIR"]);
+        let zshrc = std::fs::read_to_string(zdotdir.join(".zshrc")).expect("builtin zshrc");
+        assert!(zshrc.contains("CLICOLOR=1"));
+        assert!(zshrc.contains("alias ll='ls -lah'"));
+        assert!(zshrc.contains("__nodal_osc7"));
+        assert!(!zshrc.contains("source \"$HOME/.zshrc\""));
+
+        // 3. Optional user shell config hook is only appended when explicitly enabled.
+        let ctx_user = super::shell::resolve_sandbox_terminal_context(
+            &home,
+            None,
+            None,
+            true,
+            false,
+            &shell_name,
+        )
+        .expect("user config hook");
+        let zshrc_user = std::fs::read_to_string(
+            std::path::PathBuf::from(&ctx_user.trusted_env["ZDOTDIR"]).join(".zshrc"),
+        )
+        .expect("user zshrc");
+        assert!(zshrc_user.contains("source \"$HOME/.zshrc\""));
+
+        // 4. Symlink escaping outside container/authorized scope is blocked with structured error.
+        let symlink_err = super::shell::resolve_sandbox_terminal_context(
+            &home,
+            link.to_str(),
+            None,
+            false,
+            false,
+            &shell_name,
+        )
+        .err()
+        .expect("symlink escape must fail");
+        assert!(
+            symlink_err.contains("[NODAL_TERM_ERR:SYMLINK_ESCAPE]"),
+            "unexpected error: {symlink_err}"
+        );
+
+        // 5. Unauthorized external folder fails with FOLDER_PERMISSION_REQUIRED, and fallback_to_container recovers.
+        let outside_err = super::shell::resolve_sandbox_terminal_context(
+            &home,
+            outside.to_str(),
+            None,
+            false,
+            false,
+            &shell_name,
+        )
+        .err()
+        .expect("unauthorized folder must fail");
+        assert!(
+            outside_err.contains("[NODAL_TERM_ERR:FOLDER_PERMISSION_REQUIRED]"),
+            "unexpected error: {outside_err}"
+        );
+
+        let fallback_ctx = super::shell::resolve_sandbox_terminal_context(
+            &home,
+            outside.to_str(),
+            None,
+            false,
+            true,
+            &shell_name,
+        )
+        .expect("fallback to container");
+        assert_eq!(fallback_ctx.cwd, home.canonicalize().expect("workspace"));
+        assert_eq!(
+            fallback_ctx.cwd_source,
+            super::TerminalCwdSource::ContainerFallback
+        );
     }
 
     #[test]
@@ -561,10 +828,44 @@ mod tests {
         let exited_sink = Arc::clone(&exited);
 
         #[cfg(not(feature = "mac-app-store"))]
-        let (cwd, environment) = (temp.path().to_path_buf(), None);
+        let (cwd, trusted_env, metadata) = (
+            temp.path().to_path_buf(),
+            None,
+            super::SessionMetadata {
+                session_kind: super::TerminalSessionKind::Local,
+                cwd_source: super::TerminalCwdSource::Project,
+                interrupt_mode: super::TerminalInterruptMode::TtySignal,
+                job_control: true,
+                terminal_home: None,
+                authorized_roots: Vec::new(),
+                access_guards: Vec::new(),
+            },
+        );
         #[cfg(feature = "mac-app-store")]
-        let (cwd, environment) =
-            super::shell::sandbox_terminal_context(temp.path(), None).expect("terminal workspace");
+        let (cwd, trusted_env, metadata) = {
+            let ctx = super::shell::resolve_sandbox_terminal_context(
+                temp.path(),
+                None,
+                None,
+                false,
+                false,
+                "sh",
+            )
+            .expect("terminal workspace");
+            (
+                ctx.cwd,
+                Some(ctx.trusted_env),
+                super::SessionMetadata {
+                    session_kind: super::TerminalSessionKind::SandboxLocal,
+                    cwd_source: ctx.cwd_source,
+                    interrupt_mode: super::TerminalInterruptMode::OutOfBand,
+                    job_control: false,
+                    terminal_home: Some(ctx.terminal_home),
+                    authorized_roots: ctx.authorized_roots,
+                    access_guards: ctx.access_guards,
+                },
+            )
+        };
 
         report("spawning the shell");
         let outcome = PtySession::spawn(
@@ -574,7 +875,9 @@ mod tests {
             80,
             24,
             env!("CARGO_PKG_VERSION"),
-            environment.as_ref(),
+            None,
+            trusted_env.as_ref(),
+            metadata,
             move |event| {
                 match event {
                     TerminalStreamEvent::Data { bytes, .. } => {
@@ -656,5 +959,80 @@ mod tests {
         assert!(outcome.session.is_reaped());
         report("releasing the PTY");
         outcome.session.kill();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_process_group_interrupt_and_cleanup_leave_no_orphan_children() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pid_file = temp.path().join("child.pid");
+        let cwd = temp.path().canonicalize().expect("cwd");
+        let metadata = super::SessionMetadata {
+            session_kind: super::TerminalSessionKind::SandboxLocal,
+            cwd_source: super::TerminalCwdSource::ContainerFallback,
+            interrupt_mode: super::TerminalInterruptMode::OutOfBand,
+            job_control: false,
+            terminal_home: Some(cwd.clone()),
+            authorized_roots: Vec::new(),
+            access_guards: Vec::new(),
+        };
+        let mut command = super::shell::build_command(
+            "/bin/sh",
+            &[
+                "-c".to_owned(),
+                format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            ],
+            &cwd,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            None,
+        );
+        // Explicitly test set_controlling_tty(false) mode regardless of feature flags.
+        command.set_controlling_tty(false);
+
+        let outcome = PtySession::spawn_command(
+            Uuid::new_v4(),
+            cwd,
+            "sh".to_owned(),
+            command,
+            80,
+            24,
+            None,
+            metadata,
+            |_| true,
+            |_| {},
+        )
+        .expect("spawn sh without ctty");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let child_pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+            {
+                break parsed;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for child pid");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        // Verify out-of-band interrupt delivers SIGINT to the process group and kill cleans up all descendants.
+        outcome
+            .session
+            .interrupt()
+            .expect("interrupt process group");
+        outcome.session.kill();
+
+        let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+        let pid = rustix::process::Pid::from_raw(child_pid).expect("valid pid");
+        loop {
+            if rustix::process::test_kill_process(pid).is_err() {
+                break;
+            }
+            assert!(
+                Instant::now() < cleanup_deadline,
+                "grandchild process {child_pid} leaked as an orphan after PtySession::kill"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }

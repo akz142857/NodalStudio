@@ -20,6 +20,9 @@ export interface TerminalSettings {
   scrollback: number;
   defaultShell: string;
   copyOnSelect: boolean;
+  defaultCwd?: string;
+  customHomeDir?: string;
+  useUserShellConfig?: boolean;
 }
 export type AiProviderKind = "offline" | "openAiCompatible";
 export interface AiReplyPreferences {

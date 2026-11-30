@@ -67,6 +67,12 @@ pub struct TerminalSettings {
     pub scrollback: u32,
     pub default_shell: String,
     pub copy_on_select: bool,
+    #[serde(default)]
+    pub default_cwd: String,
+    #[serde(default)]
+    pub custom_home_dir: String,
+    #[serde(default)]
+    pub use_user_shell_config: bool,
 }
 
 impl Default for TerminalSettings {
@@ -79,6 +85,9 @@ impl Default for TerminalSettings {
             scrollback: 5_000,
             default_shell: String::new(),
             copy_on_select: false,
+            default_cwd: String::new(),
+            custom_home_dir: String::new(),
+            use_user_shell_config: false,
         }
     }
 }

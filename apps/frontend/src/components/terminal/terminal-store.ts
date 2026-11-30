@@ -428,6 +428,7 @@ export function createTerminalStore() {
             sessionId: undefined,
             status: "starting",
             exitCode: undefined,
+            errorCode: undefined,
             errorMessage: undefined,
             requestedCwd: existing.cwd ?? existing.requestedCwd,
             restartNonce: existing.restartNonce + 1,

@@ -1,3 +1,33 @@
+export type TerminalSessionKind = "local" | "sandboxLocal" | "ssh";
+export type TerminalCwdSource =
+  | "authorizedFolder"
+  | "containerFallback"
+  | "project"
+  | "home"
+  | "remote";
+export type TerminalInterruptMode = "ttySignal" | "outOfBand";
+
+export type TerminalErrorCode =
+  | "FOLDER_PERMISSION_REQUIRED"
+  | "FOLDER_NOT_FOUND"
+  | "HOME_PERMISSION_REQUIRED"
+  | "SYMLINK_ESCAPE";
+
+export function parseTerminalError(raw: unknown): {
+  code?: TerminalErrorCode;
+  message: string;
+} {
+  const message = raw instanceof Error ? raw.message : String(raw);
+  const match = /^\[NODAL_TERM_ERR:([A-Z_]+)\]\s*(.*)$/.exec(message);
+  if (!match) {
+    return { message };
+  }
+  return {
+    code: match[1] as TerminalErrorCode,
+    message: match[2] || message,
+  };
+}
+
 export interface TerminalShellProfile {
   id: string;
   label: string;
@@ -14,6 +44,9 @@ export interface TerminalSpawnInput {
   cols: number;
   rows: number;
   env?: Record<string, string>;
+  useUserShellConfig?: boolean;
+  customHomeDir?: string;
+  fallbackToContainer?: boolean;
 }
 
 export interface TerminalSpawnResult {
@@ -21,6 +54,15 @@ export interface TerminalSpawnResult {
   shellName: string;
   initialCwd: string;
   pid?: number | null;
+  sessionKind?: TerminalSessionKind;
+  cwdSource?: TerminalCwdSource;
+  interruptMode?: TerminalInterruptMode;
+  jobControl?: boolean;
+}
+
+export interface TerminalRevokeFolderResult {
+  revoked: boolean;
+  activeSessions: number;
 }
 
 export type TerminalStreamEvent =
@@ -38,6 +80,11 @@ export interface TerminalPlatform {
   resize(sessionId: string, cols: number, rows: number): Promise<void>;
   ack(sessionId: string, bytes: number): Promise<void>;
   kill(sessionId: string): Promise<void>;
+  interrupt?(sessionId: string): Promise<void>;
   getCwd(sessionId: string): Promise<string | null>;
+  reportCwd?(sessionId: string, cwd: string): Promise<string | null>;
+  checkFolderAccess?(path: string): Promise<boolean>;
+  revokeFolderAccess?(path: string): Promise<TerminalRevokeFolderResult>;
+  pickFolder?(): Promise<string | null>;
   openUrl(url: string): Promise<void>;
 }

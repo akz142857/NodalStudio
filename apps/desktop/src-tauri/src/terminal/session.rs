@@ -1,7 +1,8 @@
 //! Single PTY session management with bounded watermark flow control and clean shutdown.
+#[cfg(any(not(feature = "mac-app-store"), test))]
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -10,9 +11,12 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::process::{
-    SHUTDOWN_GRACE, force_kill_process_group, hangup_process_group, query_process_cwd,
+    SHUTDOWN_GRACE, force_kill_process_group, hangup_process_group, interrupt_process_group,
+    query_process_cwd,
 };
+#[cfg(any(not(feature = "mac-app-store"), test))]
 use super::shell::{build_command, resolve_shell};
+use super::{TerminalCwdSource, TerminalInterruptMode, TerminalSessionKind};
 
 pub(crate) const MAX_WRITE_BYTES: usize = 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -111,10 +115,24 @@ pub(crate) struct PtySession {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     initial_cwd: PathBuf,
+    reported_cwd: Mutex<Option<PathBuf>>,
+    terminal_home: Option<PathBuf>,
+    authorized_roots: Vec<PathBuf>,
+    access_guards: Mutex<Vec<crate::file_access::Access>>,
     flow: Arc<FlowControl>,
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
     _ssh_resources: Option<super::SshTerminalResources>,
+}
+
+pub(crate) struct SessionMetadata {
+    pub session_kind: TerminalSessionKind,
+    pub cwd_source: TerminalCwdSource,
+    pub interrupt_mode: TerminalInterruptMode,
+    pub job_control: bool,
+    pub terminal_home: Option<PathBuf>,
+    pub authorized_roots: Vec<PathBuf>,
+    pub access_guards: Vec<crate::file_access::Access>,
 }
 
 pub(crate) struct SpawnOutcome {
@@ -122,9 +140,14 @@ pub(crate) struct SpawnOutcome {
     pub shell_name: String,
     pub initial_cwd: String,
     pub pid: Option<u32>,
+    pub session_kind: TerminalSessionKind,
+    pub cwd_source: TerminalCwdSource,
+    pub interrupt_mode: TerminalInterruptMode,
+    pub job_control: bool,
 }
 
 impl PtySession {
+    #[cfg(any(not(feature = "mac-app-store"), test))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn<F, C>(
         session_id: Uuid,
@@ -134,6 +157,8 @@ impl PtySession {
         rows: u16,
         app_version: &str,
         extra_env: Option<&HashMap<String, String>>,
+        trusted_env: Option<&HashMap<String, String>>,
+        metadata: SessionMetadata,
         emit: F,
         on_finish: C,
     ) -> Result<SpawnOutcome, String>
@@ -142,9 +167,18 @@ impl PtySession {
         C: FnOnce(Uuid) + Send + 'static,
     {
         let (program, args, shell_name) = resolve_shell(requested_shell)?;
-        let command = build_command(&program, &args, &cwd, app_version, extra_env, None);
+        let command = build_command(&program, &args, &cwd, app_version, extra_env, trusted_env);
         Self::spawn_command(
-            session_id, cwd, shell_name, command, cols, rows, None, emit, on_finish,
+            session_id,
+            cwd,
+            shell_name,
+            command,
+            cols,
+            rows,
+            None,
+            metadata,
+            emit,
+            on_finish,
         )
     }
 
@@ -157,6 +191,7 @@ impl PtySession {
         cols: u16,
         rows: u16,
         ssh_resources: Option<super::SshTerminalResources>,
+        metadata: SessionMetadata,
         emit: F,
         on_finish: C,
     ) -> Result<SpawnOutcome, String>
@@ -201,6 +236,15 @@ impl PtySession {
         let reaped = Arc::new(AtomicBool::new(false));
         let reaped_for_reader = Arc::clone(&reaped);
         let initial_cwd_str = cwd.to_string_lossy().into_owned();
+        let SessionMetadata {
+            session_kind,
+            cwd_source,
+            interrupt_mode,
+            job_control,
+            terminal_home,
+            authorized_roots,
+            access_guards,
+        } = metadata;
 
         let session = Arc::new(Self {
             master: Mutex::new(Some(pair.master)),
@@ -208,11 +252,16 @@ impl PtySession {
             killer: Mutex::new(killer),
             pid,
             initial_cwd: cwd,
+            reported_cwd: Mutex::new(None),
+            terminal_home,
+            authorized_roots,
+            access_guards: Mutex::new(access_guards),
             flow,
             closed: AtomicBool::new(false),
             reaped,
             _ssh_resources: ssh_resources,
         });
+        let session_for_cleanup = Arc::downgrade(&session);
 
         #[cfg(windows)]
         let (exit_sender, exit_receiver) =
@@ -272,6 +321,9 @@ impl PtySession {
                     None => (None, None),
                 };
                 reaped_for_reader.store(true, Ordering::Release);
+                if let Some(session) = session_for_cleanup.upgrade() {
+                    session.release_access_guards();
+                }
 
                 if !consumer_dropped {
                     let _ = emit(TerminalStreamEvent::Exit { exit_code, signal });
@@ -307,6 +359,10 @@ impl PtySession {
             shell_name,
             initial_cwd: initial_cwd_str,
             pid,
+            session_kind,
+            cwd_source,
+            interrupt_mode,
+            job_control,
         })
     }
 
@@ -364,17 +420,102 @@ impl PtySession {
         self.flow.acknowledge(bytes);
     }
 
-    pub(crate) fn current_cwd(&self) -> Option<String> {
-        if self.is_reaped() {
-            return self
-                .initial_cwd
-                .is_dir()
-                .then(|| self.initial_cwd.to_string_lossy().into_owned());
+    pub(crate) fn interrupt(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) || self.is_reaped() {
+            return Err("Terminal session is closed.".to_owned());
         }
-        self.pid
-            .and_then(query_process_cwd)
-            .or_else(|| self.initial_cwd.is_dir().then(|| self.initial_cwd.clone()))
-            .map(|path| path.to_string_lossy().into_owned())
+        interrupt_process_group(self.pid)
+    }
+
+    fn is_permitted_reported_dir(&self, path: &Path) -> bool {
+        if !path.is_dir() {
+            return false;
+        }
+        #[cfg(feature = "mac-app-store")]
+        {
+            if let Some(home) = &self.terminal_home
+                && crate::file_access::is_same_or_descendant(path, home)
+            {
+                return true;
+            }
+            crate::file_access::is_authorized(path)
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let _ = &self.terminal_home;
+            true
+        }
+    }
+
+    /// Validates an OSC 7 directory hint against native sandbox authorization before caching.
+    pub(crate) fn report_cwd(&self, raw_path: &str) -> Option<String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(trimmed);
+        if !candidate.is_absolute() {
+            return None;
+        }
+        let normalized = crate::file_access::normalize_path(candidate);
+        if !self.is_permitted_reported_dir(&normalized) {
+            return None;
+        }
+        if let Ok(mut guard) = self.reported_cwd.lock() {
+            *guard = Some(normalized.clone());
+        }
+        Some(normalized.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn holds_access_to(&self, target_root: &Path) -> bool {
+        if self.closed.load(Ordering::Acquire) || self.is_reaped() {
+            return false;
+        }
+        let normalized_target = crate::file_access::normalize_path(target_root);
+        self.authorized_roots.iter().any(|root| {
+            crate::file_access::is_same_or_descendant(root, &normalized_target)
+                || crate::file_access::is_same_or_descendant(&normalized_target, root)
+        })
+    }
+
+    fn release_access_guards(&self) {
+        if let Ok(mut guards) = self.access_guards.lock() {
+            guards.clear();
+        }
+    }
+
+    pub(crate) fn current_cwd(&self) -> Option<String> {
+        let reported = self
+            .reported_cwd
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|path| self.is_permitted_reported_dir(path));
+        if self.is_reaped() {
+            return reported
+                .or_else(|| self.initial_cwd.is_dir().then(|| self.initial_cwd.clone()))
+                .map(|path| path.to_string_lossy().into_owned());
+        }
+        #[cfg(feature = "mac-app-store")]
+        {
+            reported
+                .or_else(|| {
+                    self.pid
+                        .and_then(query_process_cwd)
+                        .map(|path| crate::file_access::normalize_path(&path))
+                        .filter(|path| self.is_permitted_reported_dir(path))
+                })
+                .or_else(|| self.initial_cwd.is_dir().then(|| self.initial_cwd.clone()))
+                .map(|path| path.to_string_lossy().into_owned())
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            self.pid
+                .and_then(query_process_cwd)
+                .or(reported)
+                .or_else(|| self.initial_cwd.is_dir().then(|| self.initial_cwd.clone()))
+                .map(|path| path.to_string_lossy().into_owned())
+        }
     }
 
     /// Phase 1 of shutdown: mark closed, wake flow control, and send SIGHUP if still running.
@@ -385,6 +526,7 @@ impl PtySession {
         }
         self.flow.close();
         if self.is_reaped() {
+            self.release_access_guards();
             return false;
         }
         hangup_process_group(self.pid);
@@ -393,14 +535,13 @@ impl PtySession {
 
     /// Phase 2 of shutdown: escalate to SIGTERM/SIGKILL if the child has not yet been reaped.
     pub(crate) fn finish_kill(&self) {
-        if self.is_reaped() {
-            return;
-        }
-        if let Ok(mut killer) = self.killer.lock()
+        if !self.is_reaped()
+            && let Ok(mut killer) = self.killer.lock()
             && !self.is_reaped()
         {
             force_kill_process_group(self.pid, &mut killer);
         }
+        self.release_access_guards();
     }
 
     pub(crate) fn kill(&self) {

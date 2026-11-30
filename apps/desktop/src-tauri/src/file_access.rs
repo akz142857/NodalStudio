@@ -1,7 +1,7 @@
-//! Native user selection, with operation-scoped persistent access for MAS.
+//! Native user selection, with operation-scoped and session-scoped persistent access for MAS.
 use std::{
     collections::HashSet,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
 use tauri_plugin_dialog::DialogExt;
@@ -9,6 +9,46 @@ use tauri_plugin_dialog::DialogExt;
 static SELECTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 static SELECTED_SYNC_PATHS: LazyLock<Mutex<HashSet<(SelectionKind, String)>>> =
     LazyLock::new(Default::default);
+
+/// Normalizes a path to align with Swift's `canonicalizePath` (e.g. `/var` -> `/private/var`),
+/// resolving symlinks for existing paths or for the deepest existing ancestor.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent == cursor {
+            break;
+        }
+        tail.push(name.to_os_string());
+        cursor = parent;
+    }
+    let mut resolved = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// Returns `true` when `path` equals `root` or is a strict descendant of `root`.
+pub fn is_same_or_descendant(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+#[cfg(feature = "mac-app-store")]
+fn has_selected_ancestor(selected: &HashSet<String>, normalized: &Path) -> bool {
+    selected
+        .iter()
+        .any(|entry| is_same_or_descendant(normalized, &normalize_path(Path::new(entry))))
+}
 
 pub struct Access {
     #[cfg(feature = "mac-app-store")]
@@ -19,15 +59,16 @@ pub struct Access {
 pub fn access(path: &Path) -> Result<Access, String> {
     #[cfg(feature = "mac-app-store")]
     {
-        let path = path.to_str().ok_or("Invalid local path")?;
-        if SELECTED
+        let normalized = normalize_path(path);
+        let normalized_str = normalized.to_str().ok_or("Invalid local path")?;
+        let selected = SELECTED
             .lock()
-            .map_err(|_| "File permissions unavailable")?
-            .contains(path)
-        {
+            .map_err(|_| "File permissions unavailable")?;
+        if has_selected_ancestor(&selected, &normalized) {
             return Ok(Access { _scope: None });
         }
-        let scope = storekit_bridge::access_file(path).map_err(str::to_owned)?;
+        drop(selected);
+        let scope = storekit_bridge::access_file(normalized_str).map_err(str::to_owned)?;
         Ok(Access {
             _scope: Some(scope),
         })
@@ -38,11 +79,26 @@ pub fn access(path: &Path) -> Result<Access, String> {
         Ok(Access {})
     }
 }
+
+pub fn is_authorized(path: &Path) -> bool {
+    #[cfg(feature = "mac-app-store")]
+    {
+        access(path).is_ok()
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        path.exists()
+    }
+}
+
 #[cfg_attr(not(feature = "mac-app-store"), allow(clippy::unnecessary_wraps))]
 pub fn remember(path: &Path) -> Result<(), String> {
     #[cfg(feature = "mac-app-store")]
-    storekit_bridge::remember_file(path.to_str().ok_or("Invalid local path")?)
-        .map_err(str::to_owned)?;
+    {
+        let normalized = normalize_path(path);
+        storekit_bridge::remember_file(normalized.to_str().ok_or("Invalid local path")?)
+            .map_err(str::to_owned)?;
+    }
     #[cfg(not(feature = "mac-app-store"))]
     let _ = path;
     Ok(())
@@ -63,6 +119,8 @@ pub enum SelectionKind {
     SqliteDirectory,
     ConnectionSyncFolder,
     OpenConnectionSync,
+    TerminalFolder,
+    TerminalHomeFolder,
 }
 
 pub fn connection_sync_access(path: &Path, kind: SelectionKind) -> Result<Access, String> {
@@ -136,6 +194,12 @@ pub(crate) async fn pick_workspace_path_from(
                 .set_title("Choose an encrypted connection file / 选择加密连接文件")
                 .add_filter("Nodal connections", &["nodalconnections"])
                 .blocking_pick_file(),
+            SelectionKind::TerminalFolder => picker
+                .set_title("Choose terminal folder / 选择终端工作目录")
+                .blocking_pick_folder(),
+            SelectionKind::TerminalHomeFolder => picker
+                .set_title("Authorize home folder for terminal (optional) / 授权本机家目录（可选）")
+                .blocking_pick_folder(),
         };
         result
             .map(|file| {
@@ -157,13 +221,15 @@ pub(crate) async fn pick_workspace_path_from(
                         | SelectionKind::CodeReviewFolder
                         | SelectionKind::OpenSqlite
                         | SelectionKind::SqliteDirectory
+                        | SelectionKind::TerminalFolder
+                        | SelectionKind::TerminalHomeFolder
                 ) {
                     remember(&path)?;
                 } else {
                     SELECTED
                         .lock()
                         .map_err(|_| "File permissions unavailable")?
-                        .insert(path.to_string_lossy().into_owned());
+                        .insert(normalize_path(&path).to_string_lossy().into_owned());
                 }
                 Ok(path.to_string_lossy().into_owned())
             })
@@ -196,12 +262,18 @@ pub async fn export_directory(app: &tauri::AppHandle) -> Result<std::path::PathB
 }
 
 pub fn forget(path: &Path) -> Result<(), String> {
-    SELECTED
-        .lock()
-        .map_err(|_| "File permissions unavailable")?
-        .remove(&path.to_string_lossy().into_owned());
+    let raw = path.to_string_lossy().into_owned();
+    let normalized = normalize_path(path);
+    let normalized_str = normalized.to_string_lossy().into_owned();
+    {
+        let mut selected = SELECTED
+            .lock()
+            .map_err(|_| "File permissions unavailable")?;
+        selected.remove(&raw);
+        selected.remove(&normalized_str);
+    }
     #[cfg(feature = "mac-app-store")]
-    storekit_bridge::forget_file(path.to_str().ok_or("Invalid local path")?)
+    storekit_bridge::forget_file(normalized.to_str().ok_or("Invalid local path")?)
         .map_err(str::to_owned)?;
     Ok(())
 }
@@ -222,9 +294,37 @@ mod tests {
             "openBackup",
             "saveBackup",
             "repository",
+            "terminalFolder",
+            "terminalHomeFolder",
         ] {
             assert!(serde_json::from_value::<SelectionKind>(serde_json::json!(kind)).is_ok());
         }
         assert!(serde_json::from_value::<SelectionKind>(serde_json::json!("shell")).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn normalize_and_descendant_block_symlink_escape_and_prefix_confusion() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let root = fixture.path().join("workspace");
+        let sub = root.join("nested").join("deep");
+        let sibling = fixture.path().join("workspace-other");
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::create_dir_all(&sibling).expect("sibling");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let escape_link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape_link).expect("symlink");
+
+        let norm_root = normalize_path(&root);
+        let norm_sub = normalize_path(&sub);
+        let norm_future_sub = normalize_path(&sub.join("future-dir"));
+        let norm_sibling = normalize_path(&sibling);
+        let norm_escape = normalize_path(&escape_link);
+
+        assert!(is_same_or_descendant(&norm_sub, &norm_root));
+        assert!(is_same_or_descendant(&norm_future_sub, &norm_root));
+        assert!(!is_same_or_descendant(&norm_sibling, &norm_root));
+        assert!(!is_same_or_descendant(&norm_escape, &norm_root));
     }
 }

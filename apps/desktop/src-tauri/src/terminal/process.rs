@@ -26,6 +26,23 @@ pub(crate) fn hangup_process_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Out-of-band interrupt: send `SIGINT` directly to the PTY child's process group.
+/// Used when App Sandbox denies `TIOCSCTTY` and tty line-discipline signals are unavailable.
+pub(crate) fn interrupt_process_group(pid: Option<u32>) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let pgid = process_group(pid)
+            .ok_or_else(|| "Terminal process group is unavailable.".to_owned())?;
+        rustix::process::kill_process_group(pgid, rustix::process::Signal::INT)
+            .map_err(|error| format!("Failed to interrupt terminal process: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err("Out-of-band process-group interrupt is only supported on Unix.".to_owned())
+    }
+}
+
 /// Second shutdown phase: terminate, then force-kill whatever is left of the process group.
 /// The same PID-reuse precondition as [`hangup_process_group`] applies.
 pub(crate) fn force_kill_process_group(

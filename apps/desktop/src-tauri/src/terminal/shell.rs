@@ -43,22 +43,27 @@ pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
 }
 
 #[cfg(any(not(feature = "mac-app-store"), test))]
-pub(crate) fn resolve_initial_cwd(
+pub(crate) fn resolve_initial_cwd_with_source(
     requested: Option<&str>,
     relative_path: Option<&str>,
     active_project_root: Option<PathBuf>,
-) -> PathBuf {
+) -> (PathBuf, super::TerminalCwdSource) {
     let home = resolve_home_dir();
     if let Some(trimmed) = requested.map(str::trim).filter(|value| !value.is_empty()) {
         let candidate = expand_tilde(trimmed, &home);
         if candidate.is_dir() {
-            return candidate;
+            let source = if candidate == home {
+                super::TerminalCwdSource::Home
+            } else {
+                super::TerminalCwdSource::Project
+            };
+            return (candidate, source);
         }
         if candidate.is_file()
             && let Some(parent) = candidate.parent()
             && parent.is_dir()
         {
-            return parent.to_path_buf();
+            return (parent.to_path_buf(), super::TerminalCwdSource::Project);
         }
     }
     if let Some(project_root) = active_project_root.filter(|path| path.is_dir()) {
@@ -74,19 +79,28 @@ pub(crate) fn resolve_initial_cwd(
             if safe {
                 let candidate = project_root.join(rel_path);
                 if candidate.is_dir() {
-                    return candidate;
+                    return (candidate, super::TerminalCwdSource::Project);
                 }
                 if candidate.is_file()
                     && let Some(parent) = candidate.parent()
                     && parent.is_dir()
                 {
-                    return parent.to_path_buf();
+                    return (parent.to_path_buf(), super::TerminalCwdSource::Project);
                 }
             }
         }
-        return project_root;
+        return (project_root, super::TerminalCwdSource::Project);
     }
-    home
+    (home, super::TerminalCwdSource::Home)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_initial_cwd(
+    requested: Option<&str>,
+    relative_path: Option<&str>,
+    active_project_root: Option<PathBuf>,
+) -> PathBuf {
+    resolve_initial_cwd_with_source(requested, relative_path, active_project_root).0
 }
 
 pub(crate) fn shell_display_name(program: &str) -> String {
@@ -184,7 +198,7 @@ pub(crate) fn list_profiles() -> Vec<ShellProfile> {
 #[cfg(all(unix, feature = "mac-app-store"))]
 pub(crate) fn list_profiles() -> Vec<ShellProfile> {
     [
-        ("zsh", "Zsh", "/bin/zsh", &["-f"][..]),
+        ("zsh", "Zsh", "/bin/zsh", &[][..]),
         ("bash", "Bash", "/bin/bash", &["--noprofile", "--norc"][..]),
         ("sh", "sh", "/bin/sh", &[][..]),
     ]
@@ -201,26 +215,234 @@ pub(crate) fn list_profiles() -> Vec<ShellProfile> {
 }
 
 #[cfg(feature = "mac-app-store")]
-pub(crate) fn sandbox_terminal_context(
-    home: &Path,
-    requested: Option<&str>,
-) -> Result<(PathBuf, Option<HashMap<String, String>>), String> {
-    std::fs::create_dir_all(home)
+const BUILTIN_ZSHRC_BASE: &str = r#"# Nodal Studio App Store sandbox base zsh configuration (managed automatically).
+export CLICOLOR=1
+export LSCOLORS=GxFxCxDxBxegedabagaced
+PROMPT='%F{cyan}%~%f %# '
+
+alias ll='ls -lah'
+alias la='ls -la'
+alias l='ls -CF'
+
+HISTFILE="${NODAL_TERMINAL_DATA:-$HOME}/.zsh_history"
+HISTSIZE=5000
+SAVEHIST=5000
+setopt APPEND_HISTORY SHARE_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE
+
+autoload -Uz compinit
+compinit -C -d "${NODAL_TERMINAL_DATA:-$HOME}/.zcompdump" 2>/dev/null || true
+
+__nodal_osc7() {
+  local encoded="${PWD// /%20}"
+  printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$encoded"
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __nodal_osc7
+add-zsh-hook chpwd __nodal_osc7
+__nodal_osc7
+"#;
+
+#[cfg(feature = "mac-app-store")]
+const BUILTIN_ZSHRC_USER_HOOK: &str = r#"
+if [[ -n "$HOME" && "$HOME" != "$NODAL_TERMINAL_DATA" && -r "$HOME/.zshrc" ]]; then
+  source "$HOME/.zshrc" || print -P "%F{yellow}[Nodal Sandbox] User ~/.zshrc reported an error. External toolchains (e.g. Homebrew, nvm) may be restricted by App Sandbox; you can switch back to the built-in config in Settings.%f"
+fi
+"#;
+
+#[cfg(feature = "mac-app-store")]
+pub(crate) fn ensure_builtin_zdotdir(
+    terminal_home: &Path,
+    use_user_shell_config: bool,
+) -> Result<PathBuf, String> {
+    let dir_name = if use_user_shell_config {
+        ".nodal-zdotdir-user"
+    } else {
+        ".nodal-zdotdir-basic"
+    };
+    let zdotdir = terminal_home.join(dir_name);
+    std::fs::create_dir_all(&zdotdir)
+        .map_err(|error| format!("Unable to prepare shell configuration directory: {error}"))?;
+    let mut contents = String::from(BUILTIN_ZSHRC_BASE);
+    if use_user_shell_config {
+        contents.push_str(BUILTIN_ZSHRC_USER_HOOK);
+    }
+    let zshrc_path = zdotdir.join(".zshrc");
+    let needs_write = std::fs::read_to_string(&zshrc_path).ok().as_deref() != Some(&contents);
+    if needs_write {
+        std::fs::write(&zshrc_path, contents)
+            .map_err(|error| format!("Unable to write built-in zsh configuration: {error}"))?;
+    }
+    Ok(zdotdir)
+}
+
+#[cfg(feature = "mac-app-store")]
+pub(crate) struct SandboxTerminalContext {
+    pub cwd: PathBuf,
+    pub cwd_source: super::TerminalCwdSource,
+    pub terminal_home: PathBuf,
+    pub trusted_env: HashMap<String, String>,
+    pub access_guards: Vec<crate::file_access::Access>,
+    pub authorized_roots: Vec<PathBuf>,
+}
+
+#[cfg(feature = "mac-app-store")]
+fn structured_term_error(code: &str, message: impl AsRef<str>) -> String {
+    format!("[NODAL_TERM_ERR:{code}] {}", message.as_ref())
+}
+
+#[cfg(feature = "mac-app-store")]
+fn is_symlink_escape(requested_path: &Path, terminal_home: &Path, normalized: &Path) -> bool {
+    let mut cursor = requested_path.parent();
+    while let Some(parent) = cursor {
+        let parent_norm = crate::file_access::normalize_path(parent);
+        let parent_permitted =
+            crate::file_access::is_same_or_descendant(&parent_norm, terminal_home)
+                || crate::file_access::is_authorized(&parent_norm);
+        if parent_permitted {
+            return !crate::file_access::is_same_or_descendant(normalized, &parent_norm);
+        }
+        cursor = parent.parent();
+    }
+    false
+}
+
+#[cfg(feature = "mac-app-store")]
+pub(crate) fn resolve_sandbox_terminal_context(
+    terminal_home_raw: &Path,
+    requested_cwd: Option<&str>,
+    custom_home_dir: Option<&str>,
+    use_user_shell_config: bool,
+    fallback_to_container: bool,
+    shell_name: &str,
+) -> Result<SandboxTerminalContext, String> {
+    std::fs::create_dir_all(terminal_home_raw)
         .map_err(|error| format!("Unable to create the terminal folder: {error}"))?;
-    let home = home
+    let terminal_home = terminal_home_raw
         .canonicalize()
         .map_err(|error| format!("Unable to open the terminal folder: {error}"))?;
-    let cwd = requested
-        .and_then(|path| Path::new(path).canonicalize().ok())
-        .filter(|path| path.starts_with(&home) && path.is_dir())
-        .unwrap_or_else(|| home.clone());
-    Ok((
+
+    let mut access_guards = Vec::new();
+    let mut authorized_roots = Vec::new();
+
+    // 1. Optional user-authorized home directory (never requested by default).
+    let mut shell_home = terminal_home.clone();
+    if let Some(raw_home) = custom_home_dir
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let home_candidate = Path::new(raw_home);
+        let normalized_home = crate::file_access::normalize_path(home_candidate);
+        if normalized_home == terminal_home {
+            shell_home = terminal_home.clone();
+        } else if !fallback_to_container {
+            match crate::file_access::access(&normalized_home) {
+                Ok(guard) if normalized_home.is_dir() => {
+                    shell_home = normalized_home.clone();
+                    authorized_roots.push(normalized_home);
+                    access_guards.push(guard);
+                }
+                Ok(_) => {
+                    return Err(structured_term_error(
+                        "FOLDER_NOT_FOUND",
+                        "The configured home folder no longer exists. Choose it again or reset to the app container.",
+                    ));
+                }
+                Err(_) => {
+                    return Err(structured_term_error(
+                        "HOME_PERMISSION_REQUIRED",
+                        "Home folder permission is missing or expired. Re-authorize it in Settings or switch back to the app container.",
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Working directory (cwd): container default or security-scoped authorized folder.
+    let (cwd, cwd_source) = match requested_cwd
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !fallback_to_container)
+    {
+        None => (terminal_home.clone(), super::TerminalCwdSource::ContainerFallback),
+        Some(raw_requested) => {
+            let requested_path = Path::new(raw_requested);
+            let normalized = crate::file_access::normalize_path(requested_path);
+            if crate::file_access::is_same_or_descendant(&normalized, &terminal_home)
+                && normalized.is_dir()
+            {
+                (normalized, super::TerminalCwdSource::ContainerFallback)
+            } else {
+                // Acquire security-scoped bookmark (supports ancestor directory matching and
+                // blocks symlink escapes because both Swift and Rust canonicalize real paths).
+                match crate::file_access::access(&normalized) {
+                    Ok(guard) => {
+                        if !normalized.is_dir() {
+                            return Err(structured_term_error(
+                                "FOLDER_NOT_FOUND",
+                                format!(
+                                    "The selected folder no longer exists: {raw_requested}. Choose another folder or start in the app container."
+                                ),
+                            ));
+                        }
+                        authorized_roots.push(normalized.clone());
+                        access_guards.push(guard);
+                        (normalized, super::TerminalCwdSource::AuthorizedFolder)
+                    }
+                    Err(_) => {
+                        if is_symlink_escape(requested_path, &terminal_home, &normalized) {
+                            return Err(structured_term_error(
+                                "SYMLINK_ESCAPE",
+                                format!(
+                                    "Access denied: `{raw_requested}` resolves outside your authorized folder."
+                                ),
+                            ));
+                        }
+                        if !requested_path.exists() {
+                            return Err(structured_term_error(
+                                "FOLDER_NOT_FOUND",
+                                format!(
+                                    "Folder `{raw_requested}` was moved, deleted, or is no longer accessible. Re-select it or start in the app container."
+                                ),
+                            ));
+                        }
+                        return Err(structured_term_error(
+                            "FOLDER_PERMISSION_REQUIRED",
+                            format!(
+                                "Folder permission is required for `{raw_requested}`. Choose the folder in the system picker or start in the app container."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    };
+
+    let mut trusted_env = HashMap::new();
+    trusted_env.insert("HOME".to_owned(), shell_home.to_string_lossy().into_owned());
+    trusted_env.insert(
+        "NODAL_TERMINAL_DATA".to_owned(),
+        terminal_home.to_string_lossy().into_owned(),
+    );
+    if shell_name.eq_ignore_ascii_case("zsh") {
+        let zdotdir = ensure_builtin_zdotdir(&terminal_home, use_user_shell_config)?;
+        trusted_env.insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+    }
+
+    Ok(SandboxTerminalContext {
         cwd,
-        Some(HashMap::from([(
-            "HOME".to_owned(),
-            home.to_string_lossy().into_owned(),
-        )])),
-    ))
+        cwd_source,
+        terminal_home,
+        trusted_env,
+        access_guards,
+        authorized_roots,
+    })
+}
+
+#[cfg(feature = "mac-app-store")]
+pub(crate) fn sandbox_container_dir(home: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(home)
+        .map_err(|error| format!("Unable to create the terminal folder: {error}"))?;
+    home.canonicalize()
+        .map_err(|error| format!("Unable to open the terminal folder: {error}"))
 }
 
 #[cfg(windows)]

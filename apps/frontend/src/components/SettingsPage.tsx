@@ -534,6 +534,104 @@ function SettingsContent({
                   <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => saveTerminal({ defaultShell })} />
                   <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => saveTerminal({ copyOnSelect })} />
                 </SettingsGroup>
+                {isMas ? (
+                  <SettingsGroup title={t("settings.terminal.sandboxGroup")}>
+                    <StatusCard
+                      status={term.defaultCwd ? t("settings.terminal.folderAuthorized") : t("settings.terminal.folderContainerDefault")}
+                      label={term.defaultCwd || t("settings.terminal.folderContainerHint")}
+                    />
+                    <div className="setting-action-row">
+                      <Button
+                        type="button"
+                        onClick={() => void runOperation(async () => {
+                          const picked = await platform.pickWorkspacePath("terminalFolder");
+                          if (!picked) return;
+                          await saveApp({ ...app, terminal: { ...term, defaultCwd: picked } });
+                          setOperationMessage(t("settings.terminal.folderSaved", { value0: picked }));
+                        })}
+                      >
+                        {t("settings.terminal.chooseDefaultFolder")}
+                      </Button>
+                      {term.defaultCwd ? (
+                        <Button
+                          type="button"
+                          variant="danger"
+                          onClick={() => void runOperation(async () => {
+                            const target = term.defaultCwd ?? "";
+                            const receipt = platform.terminal?.revokeFolderAccess
+                              ? await platform.terminal.revokeFolderAccess(target)
+                              : { revoked: true, activeSessions: 0 };
+                            await saveApp({ ...app, terminal: { ...term, defaultCwd: "" } });
+                            setOperationMessage(
+                              receipt.activeSessions > 0
+                                ? t("settings.terminal.folderRevokedWithActiveSessions", { value0: receipt.activeSessions })
+                                : t("settings.terminal.folderRevoked"),
+                            );
+                          })}
+                        >
+                          {t("settings.terminal.revokeFolder")}
+                        </Button>
+                      ) : null}
+                    </div>
+                    <ToggleRow
+                      label={t("settings.terminal.useUserShellConfig")}
+                      checked={Boolean(term.useUserShellConfig)}
+                      onChange={(useUserShellConfig) => saveTerminal({ useUserShellConfig })}
+                    />
+                    {term.useUserShellConfig ? (
+                      <div className="setting-action-row">
+                        <p className="settings-empty-inline">{t("settings.terminal.userShellConfigBoundaryHint")}</p>
+                        <Button
+                          type="button"
+                          onClick={() => saveTerminal({ useUserShellConfig: false })}
+                        >
+                          {t("settings.terminal.revertToBuiltinConfig")}
+                        </Button>
+                      </div>
+                    ) : null}
+                    <details className="settings-disclosure">
+                      <summary>{t("settings.terminal.optionalHomeSummary")}</summary>
+                      <p className="settings-empty-inline">{t("settings.terminal.optionalHomeHint")}</p>
+                      <StatusCard
+                        status={term.customHomeDir ? t("settings.terminal.homeAuthorized") : t("settings.terminal.homeContainerDefault")}
+                        label={term.customHomeDir || t("settings.terminal.homeContainerLabel")}
+                      />
+                      <div className="setting-action-row">
+                        <Button
+                          type="button"
+                          onClick={() => void runOperation(async () => {
+                            const picked = await platform.pickWorkspacePath("terminalHomeFolder");
+                            if (!picked) return;
+                            await saveApp({ ...app, terminal: { ...term, customHomeDir: picked } });
+                            setOperationMessage(t("settings.terminal.homeSaved", { value0: picked }));
+                          })}
+                        >
+                          {t("settings.terminal.chooseHomeFolder")}
+                        </Button>
+                        {term.customHomeDir ? (
+                          <Button
+                            type="button"
+                            variant="danger"
+                            onClick={() => void runOperation(async () => {
+                              const target = term.customHomeDir ?? "";
+                              const receipt = platform.terminal?.revokeFolderAccess
+                                ? await platform.terminal.revokeFolderAccess(target)
+                                : { revoked: true, activeSessions: 0 };
+                              await saveApp({ ...app, terminal: { ...term, customHomeDir: "" } });
+                              setOperationMessage(
+                                receipt.activeSessions > 0
+                                  ? t("settings.terminal.folderRevokedWithActiveSessions", { value0: receipt.activeSessions })
+                                  : t("settings.terminal.homeRevoked"),
+                              );
+                            })}
+                          >
+                            {t("settings.terminal.revokeHomeFolder")}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </details>
+                  </SettingsGroup>
+                ) : null}
                 <Button type="button" className="secondary-setting-action" onClick={() => void saveApp({ ...app, terminal: defaultAppSettings().terminal })}>{t("settings.terminal.reset")}</Button>
               </SettingsSection>
             );

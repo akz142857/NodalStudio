@@ -202,7 +202,7 @@ export interface DataSourceProfile {
 }
 
 export type WorkspacePathKind = "openSettings" | "saveSettings" | "openBackup" | "saveBackup" | "repository" |
-  "openSqlite" | "sqliteDirectory" | "connectionSyncFolder" | "openConnectionSync";
+  "openSqlite" | "sqliteDirectory" | "connectionSyncFolder" | "openConnectionSync" | "terminalFolder" | "terminalHomeFolder";
 
 export type PortableConnection = Pick<DataSourceProfile, "displayName" | "databaseType" | "database" | "host" | "port" | "username" | "sslMode"> & {
   ssh: Pick<NonNullable<ConnectionSecurity["ssh"]>, "host" | "port" | "username" | "authentication"> | null;

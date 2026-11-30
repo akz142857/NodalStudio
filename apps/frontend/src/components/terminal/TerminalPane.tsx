@@ -8,7 +8,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { TerminalSettings } from "../../platform/settings-types";
-import type { TerminalPlatform } from "../../platform/terminal";
+import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
@@ -79,6 +79,7 @@ export function TerminalPane({
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const sessionIdRef = useRef<string | undefined>(undefined);
+  const sessionKindRef = useRef<TerminalSessionKind | undefined>(pane.sessionKind);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -229,7 +230,24 @@ export function TerminalPane({
       term.parser.registerOscHandler(7, (payload) => {
         const parsed = parseOsc7Path(payload);
         if (parsed) {
-          onUpdatePaneRef.current(paneIdRef.current, { cwd: parsed });
+          const sid = sessionIdRef.current;
+          if (sid && api.reportCwd) {
+            if (sessionKindRef.current === "sandboxLocal") {
+              void api
+                .reportCwd(sid, parsed)
+                .then((validated) => {
+                  if (validated) {
+                    onUpdatePaneRef.current(paneIdRef.current, { cwd: validated });
+                  }
+                })
+                .catch(() => {});
+            } else {
+              onUpdatePaneRef.current(paneIdRef.current, { cwd: parsed });
+              void api.reportCwd(sid, parsed).catch(() => {});
+            }
+          } else {
+            onUpdatePaneRef.current(paneIdRef.current, { cwd: parsed });
+          }
         }
         return true;
       }),
@@ -468,16 +486,22 @@ export function TerminalPane({
     const initialCols = Math.max(20, term.cols || 80);
     const initialRows = Math.max(6, term.rows || 24);
     const requestedShell = pane.requestedShell || initialSettings.defaultShell || undefined;
+    const effectiveCwd = pane.sshHostId
+      ? undefined
+      : (pane.requestedCwd || initialSettings.defaultCwd?.trim() || undefined);
 
     void api
       .spawn(
         {
-          cwd: pane.sshHostId ? undefined : pane.requestedCwd,
+          cwd: effectiveCwd,
           relativePath: pane.sshHostId ? undefined : pane.requestedRelativePath,
           shell: pane.sshHostId ? undefined : requestedShell,
           sshHostId: pane.sshHostId,
           cols: initialCols,
           rows: initialRows,
+          useUserShellConfig: pane.sshHostId ? undefined : Boolean(initialSettings.useUserShellConfig),
+          customHomeDir: pane.sshHostId ? undefined : (initialSettings.customHomeDir?.trim() || undefined),
+          fallbackToContainer: pane.sshHostId ? undefined : Boolean(pane.fallbackToContainer),
         },
         (event) => {
           if (cancelled) return;
@@ -503,6 +527,7 @@ export function TerminalPane({
           return;
         }
         sessionIdRef.current = result.sessionId;
+        sessionKindRef.current = result.sessionKind;
         lastSentSizeRef.current = {
           sessionId: result.sessionId,
           cols: initialCols,
@@ -513,8 +538,13 @@ export function TerminalPane({
           sessionId: result.sessionId,
           shellName: result.shellName,
           cwd: result.initialCwd,
+          sessionKind: result.sessionKind,
+          cwdSource: result.cwdSource,
+          interruptMode: result.interruptMode,
+          jobControl: result.jobControl,
           status: "running",
           exitCode: undefined,
+          errorCode: undefined,
           errorMessage: undefined,
         });
         // Sync final fitted dimensions after spawn settles
@@ -530,10 +560,11 @@ export function TerminalPane({
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        const message = error instanceof Error ? error.message : String(error);
+        const parsed = parseTerminalError(error);
         onUpdatePaneRef.current(paneIdRef.current, {
           status: "error",
-          errorMessage: message,
+          errorCode: parsed.code,
+          errorMessage: parsed.message,
         });
       });
 
@@ -544,6 +575,7 @@ export function TerminalPane({
       registerController(pane.paneId, null);
       const sid = sessionIdRef.current;
       sessionIdRef.current = undefined;
+      sessionKindRef.current = undefined;
       lastSentSizeRef.current = null;
       if (sid) {
         void api.kill(sid).catch(() => {});
@@ -557,7 +589,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, registerController, sendResizeIfChanged]);
+  }, [api, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, registerController, sendResizeIfChanged]);
 
   // Live settings & theme synchronization without restarting the PTY
   useEffect(() => {
@@ -653,6 +685,50 @@ export function TerminalPane({
     });
   }
 
+  const canSendOutOfBandInterrupt =
+    pane.interruptMode === "outOfBand" &&
+    pane.status === "running" &&
+    Boolean(pane.sessionId) &&
+    Boolean(api.interrupt);
+
+  const isFolderRecoveryError =
+    pane.status === "error" &&
+    (pane.errorCode === "FOLDER_PERMISSION_REQUIRED" ||
+      pane.errorCode === "FOLDER_NOT_FOUND" ||
+      pane.errorCode === "SYMLINK_ESCAPE" ||
+      pane.errorCode === "HOME_PERMISSION_REQUIRED");
+
+  function handleSendInterrupt() {
+    const sid = sessionIdRef.current ?? pane.sessionId;
+    if (!sid || !api.interrupt) return;
+    void api.interrupt(sid).catch(() => {});
+    terminalRef.current?.focus();
+  }
+
+  async function handleReauthorizeFolder() {
+    if (!api.pickFolder) return;
+    try {
+      const picked = await api.pickFolder();
+      if (!picked) return;
+      onUpdatePane(pane.paneId, {
+        requestedCwd: picked,
+        fallbackToContainer: false,
+        errorCode: undefined,
+        errorMessage: undefined,
+      });
+    } catch {
+      // Keep existing settings if picker fails or is cancelled.
+    }
+  }
+
+  function handleFallbackToContainer() {
+    onUpdatePane(pane.paneId, {
+      fallbackToContainer: true,
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+  }
+
   const paneMenuActions: SchemaObjectMenuAction[] = [
     {
       label: t("terminal.paneMenu.copy"),
@@ -678,9 +754,18 @@ export function TerminalPane({
       label: t("terminal.paneMenu.selectAll"),
       run: () => terminalRef.current?.selectAll(),
     },
+    ...(canSendOutOfBandInterrupt
+      ? [
+          {
+            label: t("terminal.sandbox.sendInterrupt"),
+            separatorBefore: true,
+            run: handleSendInterrupt,
+          },
+        ]
+      : []),
     {
       label: t("terminal.find"),
-      separatorBefore: true,
+      separatorBefore: !canSendOutOfBandInterrupt,
       run: () => onSearchOpenChange(pane.paneId, true),
     },
     {
@@ -817,6 +902,31 @@ export function TerminalPane({
         </div>
       )}
 
+      {canSendOutOfBandInterrupt && !searchOpen && (
+        <div
+          className="terminal-sandbox-controls"
+          style={{
+            position: "absolute",
+            top: 8,
+            right: 12,
+            zIndex: 4,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+          }}
+        >
+          <Button
+            type="button"
+            size="small"
+            variant="ghost"
+            title={t("terminal.sandbox.interruptHint")}
+            onClick={handleSendInterrupt}
+          >
+            {t("terminal.sandbox.sendInterrupt")}
+          </Button>
+        </div>
+      )}
+
       <div ref={hostRef} className="terminal-xterm-host" />
 
       {(pane.status === "exited" || pane.status === "error") && (
@@ -829,6 +939,16 @@ export function TerminalPane({
                 : t("terminal.exitedWithCode", { value0: pane.exitCode })}
           </span>
           <div className="terminal-pane-status-actions">
+            {isFolderRecoveryError && api.pickFolder && (
+              <Button type="button" size="small" onClick={() => void handleReauthorizeFolder()}>
+                {t("terminal.sandbox.reselectFolder")}
+              </Button>
+            )}
+            {isFolderRecoveryError && (
+              <Button type="button" size="small" variant="ghost" onClick={handleFallbackToContainer}>
+                {t("terminal.sandbox.useContainerFolder")}
+              </Button>
+            )}
             <Button type="button" size="small" onClick={() => onRestartPane(pane.paneId)}>
               {t("terminal.restart")}
             </Button>

@@ -174,7 +174,12 @@ export class TauriPlatform implements NodalStudioPlatform {
     resize: (sessionId, cols, rows) => invoke("terminal_resize", { sessionId, cols, rows }),
     ack: (sessionId, bytes) => invoke("terminal_ack", { sessionId, bytes }),
     kill: (sessionId) => invoke("terminal_kill", { sessionId }),
+    interrupt: (sessionId) => invoke("terminal_interrupt", { sessionId }),
     getCwd: (sessionId) => invoke("terminal_get_cwd", { sessionId }),
+    reportCwd: (sessionId, cwd) => invoke("terminal_report_cwd", { sessionId, cwd }),
+    checkFolderAccess: (path) => invoke("terminal_check_folder_access", { path }),
+    revokeFolderAccess: (path) => invoke("terminal_revoke_folder_access", { path }),
+    pickFolder: () => invoke("pick_workspace_path", { kind: "terminalFolder" }),
     openUrl: (url) => invoke("terminal_open_url", { url }),
   };
 

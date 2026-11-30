@@ -248,4 +248,52 @@ describe("TerminalWorkspace", () => {
     expect(tabsAfter[0].getAttribute("data-terminal-tab-id")).toBe(secondId);
     expect(tabsAfter[1].getAttribute("data-terminal-tab-id")).toBe(firstId);
   });
+
+  it("exposes out-of-band SIGINT control only for sandbox outOfBand sessions and recovers from missing folder permissions", async () => {
+    const interrupt = vi.fn(() => Promise.resolve());
+    const pickFolder = vi.fn(() => Promise.resolve("/Users/tester/AuthorizedProject"));
+    let attempt = 0;
+    const { api } = createMockTerminalApi();
+    const sandboxApi: TerminalPlatform = {
+      ...api,
+      interrupt,
+      pickFolder,
+      spawn: vi.fn<TerminalPlatform["spawn"]>((input) => {
+        attempt += 1;
+        if (attempt === 1) {
+          return Promise.reject(
+            new Error("[NODAL_TERM_ERR:FOLDER_PERMISSION_REQUIRED] Folder permission is required."),
+          );
+        }
+        return Promise.resolve({
+          sessionId: `sandbox-${attempt}`,
+          shellName: "zsh",
+          initialCwd: input.fallbackToContainer ? "/container/terminal" : (input.cwd ?? "/container/terminal"),
+          pid: 2000 + attempt,
+          sessionKind: "sandboxLocal",
+          cwdSource: input.fallbackToContainer ? "containerFallback" : "authorizedFolder",
+          interruptMode: "outOfBand",
+          jobControl: false,
+        });
+      }),
+    };
+
+    render(<Harness api={sandboxApi} />);
+
+    // First spawn fails with FOLDER_PERMISSION_REQUIRED -> shows recovery buttons
+    const fallbackBtn = await screen.findByRole("button", { name: "Start in App Container" });
+    expect(screen.getByRole("button", { name: "Choose Folder Again…" })).toBeTruthy();
+
+    // Clicking "Start in App Container" respawns with fallbackToContainer: true
+    fireEvent.click(fallbackBtn);
+    const interruptBtn = await screen.findByRole("button", { name: "Interrupt (SIGINT)" });
+    expect(sandboxApi.spawn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ fallbackToContainer: true }),
+      expect.any(Function),
+    );
+
+    // Clicking out-of-band interrupt calls api.interrupt(sessionId)
+    fireEvent.click(interruptBtn);
+    expect(interrupt).toHaveBeenCalledWith("sandbox-2");
+  });
 });

@@ -1,3 +1,9 @@
+import type {
+  TerminalCwdSource,
+  TerminalErrorCode,
+  TerminalInterruptMode,
+  TerminalSessionKind,
+} from "../../platform/terminal";
 import type { TerminalProgress } from "./terminal-osc";
 
 export const TERMINAL_TAB_COLORS = [
@@ -39,8 +45,14 @@ export interface TerminalPaneModel {
   oscColor?: string;
   progress?: TerminalProgress;
   shellName: string;
+  sessionKind?: TerminalSessionKind;
+  cwdSource?: TerminalCwdSource;
+  interruptMode?: TerminalInterruptMode;
+  jobControl?: boolean;
+  fallbackToContainer?: boolean;
   status: "starting" | "running" | "exited" | "error";
   exitCode?: number | null;
+  errorCode?: TerminalErrorCode;
   errorMessage?: string;
   restartNonce: number;
 }
