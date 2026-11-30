@@ -31,9 +31,9 @@ pub(crate) fn hangup_process_group(pid: Option<u32>) {
 pub(crate) fn interrupt_process_group(pid: Option<u32>) -> Result<(), String> {
     #[cfg(unix)]
     {
-        let pgid = process_group(pid)
+        let group = process_group(pid)
             .ok_or_else(|| "Terminal process group is unavailable.".to_owned())?;
-        rustix::process::kill_process_group(pgid, rustix::process::Signal::INT)
+        rustix::process::kill_process_group(group, rustix::process::Signal::INT)
             .map_err(|error| format!("Failed to interrupt terminal process: {error}"))
     }
     #[cfg(not(unix))]

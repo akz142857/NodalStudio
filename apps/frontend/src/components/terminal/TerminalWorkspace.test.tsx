@@ -254,29 +254,25 @@ describe("TerminalWorkspace", () => {
     const pickFolder = vi.fn(() => Promise.resolve("/Users/tester/AuthorizedProject"));
     let attempt = 0;
     const { api } = createMockTerminalApi();
-    const sandboxApi: TerminalPlatform = {
-      ...api,
-      interrupt,
-      pickFolder,
-      spawn: vi.fn<TerminalPlatform["spawn"]>((input) => {
-        attempt += 1;
-        if (attempt === 1) {
-          return Promise.reject(
-            new Error("[NODAL_TERM_ERR:FOLDER_PERMISSION_REQUIRED] Folder permission is required."),
-          );
-        }
-        return Promise.resolve({
-          sessionId: `sandbox-${attempt}`,
-          shellName: "zsh",
-          initialCwd: input.fallbackToContainer ? "/container/terminal" : (input.cwd ?? "/container/terminal"),
-          pid: 2000 + attempt,
-          sessionKind: "sandboxLocal",
-          cwdSource: input.fallbackToContainer ? "containerFallback" : "authorizedFolder",
-          interruptMode: "outOfBand",
-          jobControl: false,
-        });
-      }),
-    };
+    const spawn = vi.fn<TerminalPlatform["spawn"]>((input) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.reject(
+          new Error("[NODAL_TERM_ERR:FOLDER_PERMISSION_REQUIRED] Folder permission is required."),
+        );
+      }
+      return Promise.resolve({
+        sessionId: `sandbox-${attempt}`,
+        shellName: "zsh",
+        initialCwd: input.fallbackToContainer ? "/container/terminal" : (input.cwd ?? "/container/terminal"),
+        pid: 2000 + attempt,
+        sessionKind: "sandboxLocal",
+        cwdSource: input.fallbackToContainer ? "containerFallback" : "authorizedFolder",
+        interruptMode: "outOfBand",
+        jobControl: false,
+      });
+    });
+    const sandboxApi: TerminalPlatform = { ...api, interrupt, pickFolder, spawn };
 
     render(<Harness api={sandboxApi} />);
 
@@ -287,7 +283,7 @@ describe("TerminalWorkspace", () => {
     // Clicking "Start in App Container" respawns with fallbackToContainer: true
     fireEvent.click(fallbackBtn);
     const interruptBtn = await screen.findByRole("button", { name: "Interrupt (SIGINT)" });
-    expect(sandboxApi.spawn).toHaveBeenLastCalledWith(
+    expect(spawn).toHaveBeenLastCalledWith(
       expect.objectContaining({ fallbackToContainer: true }),
       expect.any(Function),
     );

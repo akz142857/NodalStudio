@@ -307,6 +307,31 @@ fn is_symlink_escape(requested_path: &Path, terminal_home: &Path, normalized: &P
 }
 
 #[cfg(feature = "mac-app-store")]
+fn sandbox_cwd_denied(raw_requested: &str, terminal_home: &Path, normalized: &Path) -> String {
+    let requested_path = Path::new(raw_requested);
+    if is_symlink_escape(requested_path, terminal_home, normalized) {
+        return structured_term_error(
+            "SYMLINK_ESCAPE",
+            format!("Access denied: `{raw_requested}` resolves outside your authorized folder."),
+        );
+    }
+    if !requested_path.exists() {
+        return structured_term_error(
+            "FOLDER_NOT_FOUND",
+            format!(
+                "Folder `{raw_requested}` was moved, deleted, or is no longer accessible. Re-select it or start in the app container."
+            ),
+        );
+    }
+    structured_term_error(
+        "FOLDER_PERMISSION_REQUIRED",
+        format!(
+            "Folder permission is required for `{raw_requested}`. Choose the folder in the system picker or start in the app container."
+        ),
+    )
+}
+
+#[cfg(feature = "mac-app-store")]
 pub(crate) fn resolve_sandbox_terminal_context(
     terminal_home_raw: &Path,
     requested_cwd: Option<&str>,
@@ -315,11 +340,7 @@ pub(crate) fn resolve_sandbox_terminal_context(
     fallback_to_container: bool,
     shell_name: &str,
 ) -> Result<SandboxTerminalContext, String> {
-    std::fs::create_dir_all(terminal_home_raw)
-        .map_err(|error| format!("Unable to create the terminal folder: {error}"))?;
-    let terminal_home = terminal_home_raw
-        .canonicalize()
-        .map_err(|error| format!("Unable to open the terminal folder: {error}"))?;
+    let terminal_home = sandbox_container_dir(terminal_home_raw)?;
 
     let mut access_guards = Vec::new();
     let mut authorized_roots = Vec::new();
@@ -328,16 +349,13 @@ pub(crate) fn resolve_sandbox_terminal_context(
     let mut shell_home = terminal_home.clone();
     if let Some(raw_home) = custom_home_dir
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && !fallback_to_container)
     {
-        let home_candidate = Path::new(raw_home);
-        let normalized_home = crate::file_access::normalize_path(home_candidate);
-        if normalized_home == terminal_home {
-            shell_home = terminal_home.clone();
-        } else if !fallback_to_container {
+        let normalized_home = crate::file_access::normalize_path(Path::new(raw_home));
+        if normalized_home != terminal_home {
             match crate::file_access::access(&normalized_home) {
                 Ok(guard) if normalized_home.is_dir() => {
-                    shell_home = normalized_home.clone();
+                    shell_home.clone_from(&normalized_home);
                     authorized_roots.push(normalized_home);
                     access_guards.push(guard);
                 }
@@ -376,45 +394,19 @@ pub(crate) fn resolve_sandbox_terminal_context(
             } else {
                 // Acquire security-scoped bookmark (supports ancestor directory matching and
                 // blocks symlink escapes because both Swift and Rust canonicalize real paths).
-                match crate::file_access::access(&normalized) {
-                    Ok(guard) => {
-                        if !normalized.is_dir() {
-                            return Err(structured_term_error(
-                                "FOLDER_NOT_FOUND",
-                                format!(
-                                    "The selected folder no longer exists: {raw_requested}. Choose another folder or start in the app container."
-                                ),
-                            ));
-                        }
-                        authorized_roots.push(normalized.clone());
-                        access_guards.push(guard);
-                        (normalized, super::TerminalCwdSource::AuthorizedFolder)
-                    }
-                    Err(_) => {
-                        if is_symlink_escape(requested_path, &terminal_home, &normalized) {
-                            return Err(structured_term_error(
-                                "SYMLINK_ESCAPE",
-                                format!(
-                                    "Access denied: `{raw_requested}` resolves outside your authorized folder."
-                                ),
-                            ));
-                        }
-                        if !requested_path.exists() {
-                            return Err(structured_term_error(
-                                "FOLDER_NOT_FOUND",
-                                format!(
-                                    "Folder `{raw_requested}` was moved, deleted, or is no longer accessible. Re-select it or start in the app container."
-                                ),
-                            ));
-                        }
-                        return Err(structured_term_error(
-                            "FOLDER_PERMISSION_REQUIRED",
-                            format!(
-                                "Folder permission is required for `{raw_requested}`. Choose the folder in the system picker or start in the app container."
-                            ),
-                        ));
-                    }
+                let guard = crate::file_access::access(&normalized)
+                    .map_err(|_| sandbox_cwd_denied(raw_requested, &terminal_home, &normalized))?;
+                if !normalized.is_dir() {
+                    return Err(structured_term_error(
+                        "FOLDER_NOT_FOUND",
+                        format!(
+                            "The selected folder no longer exists: {raw_requested}. Choose another folder or start in the app container."
+                        ),
+                    ));
                 }
+                authorized_roots.push(normalized.clone());
+                access_guards.push(guard);
+                (normalized, super::TerminalCwdSource::AuthorizedFolder)
             }
         }
     };

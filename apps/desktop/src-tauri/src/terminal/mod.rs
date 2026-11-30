@@ -110,15 +110,12 @@ impl TerminalState {
     }
 
     fn active_sessions_holding(&self, target_root: &std::path::Path) -> usize {
-        self.sessions
-            .lock()
-            .map(|sessions| {
-                sessions
-                    .values()
-                    .filter(|session| session.holds_access_to(target_root))
-                    .count()
-            })
-            .unwrap_or(0)
+        self.sessions.lock().map_or(0, |sessions| {
+            sessions
+                .values()
+                .filter(|session| session.holds_access_to(target_root))
+                .count()
+        })
     }
 
     pub(crate) fn close_all(&self) {
@@ -819,40 +816,33 @@ mod tests {
         worker.join().expect("native PTY smoke test");
     }
 
-    fn check_native_shell_pty(report: impl Fn(&'static str)) {
-        #[cfg(windows)]
-        let (shell, commands): (&str, &[u8]) = ("cmd", b"echo NODAL_PTY_^OK\rexit\r");
-        #[cfg(unix)]
-        let (shell, commands): (&str, &[u8]) = ("/bin/sh", b"printf 'NODAL_PTY_%s\\n' OK\nexit\n");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let exited = Arc::new(Mutex::new(false));
-        let output_sink = Arc::clone(&output);
-        let exited_sink = Arc::clone(&exited);
-
+    fn native_shell_test_context(
+        workspace: &Path,
+    ) -> (
+        std::path::PathBuf,
+        Option<super::HashMap<String, String>>,
+        super::SessionMetadata,
+    ) {
         #[cfg(not(feature = "mac-app-store"))]
-        let (cwd, trusted_env, metadata) = (
-            temp.path().to_path_buf(),
-            None,
-            super::SessionMetadata {
-                session_kind: super::TerminalSessionKind::Local,
-                cwd_source: super::TerminalCwdSource::Project,
-                interrupt_mode: super::TerminalInterruptMode::TtySignal,
-                job_control: true,
-                terminal_home: None,
-                authorized_roots: Vec::new(),
-                access_guards: Vec::new(),
-            },
-        );
+        {
+            (
+                workspace.to_path_buf(),
+                None,
+                super::SessionMetadata {
+                    session_kind: super::TerminalSessionKind::Local,
+                    cwd_source: super::TerminalCwdSource::Project,
+                    interrupt_mode: super::TerminalInterruptMode::TtySignal,
+                    job_control: true,
+                    terminal_home: None,
+                    authorized_roots: Vec::new(),
+                    access_guards: Vec::new(),
+                },
+            )
+        }
         #[cfg(feature = "mac-app-store")]
-        let (cwd, trusted_env, metadata) = {
+        {
             let ctx = super::shell::resolve_sandbox_terminal_context(
-                temp.path(),
-                None,
-                None,
-                false,
-                false,
-                "sh",
+                workspace, None, None, false, false, "sh",
             )
             .expect("terminal workspace");
             (
@@ -868,7 +858,20 @@ mod tests {
                     access_guards: ctx.access_guards,
                 },
             )
-        };
+        }
+    }
+
+    fn check_native_shell_pty(report: impl Fn(&'static str)) {
+        #[cfg(windows)]
+        let (shell, commands): (&str, &[u8]) = ("cmd", b"echo NODAL_PTY_^OK\rexit\r");
+        #[cfg(unix)]
+        let (shell, commands): (&str, &[u8]) = ("/bin/sh", b"printf 'NODAL_PTY_%s\\n' OK\nexit\n");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let exited = Arc::new(Mutex::new(false));
+        let output_sink = Arc::clone(&output);
+        let exited_sink = Arc::clone(&exited);
+        let (cwd, trusted_env, metadata) = native_shell_test_context(temp.path());
 
         report("spawning the shell");
         let outcome = PtySession::spawn(

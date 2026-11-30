@@ -689,7 +689,7 @@ export function TerminalPane({
     pane.interruptMode === "outOfBand" &&
     pane.status === "running" &&
     Boolean(pane.sessionId) &&
-    Boolean(api.interrupt);
+    typeof api.interrupt === "function";
 
   const isFolderRecoveryError =
     pane.status === "error" &&
