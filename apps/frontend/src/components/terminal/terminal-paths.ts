@@ -24,7 +24,7 @@ function parsePath(token: string): TerminalPath | undefined {
     return singleQuoted ?? (windowsPath ? fragment : escaped ?? fragment);
   });
   const absolute = absolutePath.test(path);
-  if (!absolute && !/^[^/:]+\/.+/u.test(path)
+  if (!absolute && !/^[^/:\\]+[\\/].+/u.test(path)
     && !(suffix && /^[^\s:/\\]+\.[\p{L}\p{N}_-]+$/u.test(path))) return;
   if (path === "/") return;
   const line = suffix ? Number(suffix[1]) : undefined;

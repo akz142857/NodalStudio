@@ -139,6 +139,7 @@ it.each([
   ["'源 代码/main.ts'", "源 代码/main.ts", false, undefined, undefined],
   ["main.ts:42", "main.ts", false, 42, undefined],
   [String.raw`C:\Project\src\main.ts:42:7`, String.raw`C:\Project\src\main.ts`, true, 42, 7],
+  [String.raw`src\main.rs:42:7`, String.raw`src\main.rs`, false, 42, 7],
   [String.raw`C:\src\(third-party)\main.ts:42:7`, String.raw`C:\src\(third-party)\main.ts`, true, 42, 7],
 ])("recognizes file locations in %s", (text, path, absolute, line, column) => {
   const match = terminalPathAtText(`error (${text})`, 7 + Math.floor(text.length / 2));

@@ -626,6 +626,14 @@
   50% { opacity: 0.45; }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .terminal-tab[data-progress-state="indeterminate"] .terminal-tab-icon,
+  .terminal-tab-attention-dot,
+  .terminal-tab-progress[data-state="indeterminate"] .terminal-tab-progress-bar {
+    animation: none;
+  }
+}
+
 /* Stage & Split Tree */
 .terminal-stage {
   position: relative;

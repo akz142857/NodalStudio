@@ -89,7 +89,7 @@ fn is_optional_hex_color(value: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct TerminalSettings {
     pub font_family: String,
     pub font_size: u16,

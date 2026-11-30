@@ -90,6 +90,7 @@ export function TerminalPane({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
+  const webglAddonRef = useRef<WebglAddon | null>(null);
   const commandHistoryRef = useRef<ReturnType<typeof createTerminalCommandHistory> | null>(null);
   const copyModeRef = useRef<ReturnType<typeof createTerminalCopyMode>>(undefined);
   const copyBarRef = useRef<HTMLDivElement>(null);
@@ -218,23 +219,8 @@ export function TerminalPane({
     term.loadAddon(webLinksAddon);
     term.unicode.activeVersion = "11";
 
-    let webglAddon: WebglAddon | undefined;
     try {
       term.open(container);
-      // Use WebGL when available and automatically fall back to default renderer on context loss.
-      try {
-        const webgl = new WebglAddon();
-        webgl.onContextLoss(() => {
-          webgl.dispose();
-          if (webglAddon === webgl) {
-            webglAddon = undefined;
-          }
-        });
-        term.loadAddon(webgl);
-        webglAddon = webgl;
-      } catch {
-        // Fallback to xterm's standard renderer (e.g. jsdom or WebGL context limit)
-      }
       try {
         fitAddon.fit();
       } catch {
@@ -280,16 +266,28 @@ export function TerminalPane({
       return false;
     }));
 
+    const sanitizeOscTitle = (raw: string): string | undefined => {
+      let cleaned = "";
+      for (const ch of raw) {
+        const code = ch.charCodeAt(0);
+        if (code >= 0x20 && (code < 0x7f || code > 0x9f)) {
+          cleaned += ch;
+          if (cleaned.length >= 256) break;
+        }
+      }
+      return cleaned.trim() || undefined;
+    };
+
     disposables.push(
       term.onTitleChange((title) => {
-        onUpdatePaneRef.current(paneIdRef.current, { oscTitle: title.trim() || undefined });
+        onUpdatePaneRef.current(paneIdRef.current, { oscTitle: sanitizeOscTitle(title) });
       }),
     );
 
     // OSC 1: iTerm2 / xterm tab icon title
     disposables.push(
       term.parser.registerOscHandler(1, (payload) => {
-        onUpdatePaneRef.current(paneIdRef.current, { oscTitle: payload.trim() || undefined });
+        onUpdatePaneRef.current(paneIdRef.current, { oscTitle: sanitizeOscTitle(payload) });
         return true;
       }),
     );
@@ -318,6 +316,11 @@ export function TerminalPane({
         const kind = sessionKindRef.current;
         if (kind === "local" || kind === "sandboxLocal") history.reportDirectory(parseOsc7Path(payload, true));
         if (parsed && parsed !== lastCwdReport?.path) {
+          if (kind === "ssh") {
+            lastCwdReport = { path: parsed };
+            onUpdatePaneRef.current(paneIdRef.current, { cwd: parsed });
+            return true;
+          }
           const sid = sessionIdRef.current;
           if (sid && api.reportCwd) {
             const report = { path: parsed };
@@ -523,7 +526,11 @@ export function TerminalPane({
       }
 
       // Windows / Linux: Ctrl+Shift+* for terminal host shortcuts; plain Ctrl+* always goes to shell.
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && /^[1-6,]$/.test(key)) {
+        return false;
+      }
       if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+        if (key === "a") { event.preventDefault(); term.selectAll(); return false; }
         if (key === "w") return runOnce(actions.onCloseActive);
         if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "right"));
         if (key === "e") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
@@ -748,7 +755,8 @@ export function TerminalPane({
       setPaneMenu(null);
       history.clear();
       commandHistoryRef.current = null;
-      webglAddon?.dispose();
+      webglAddonRef.current?.dispose();
+      webglAddonRef.current = null;
       term.dispose();
       terminalRef.current = null;
       fitRef.current = null;
@@ -807,6 +815,35 @@ export function TerminalPane({
     visible,
     sendResizeIfChanged,
   ]);
+
+  // Attach WebGL only while the pane is visible so hidden tabs do not exhaust
+  // the browser's concurrent WebGL context limit.
+  useEffect(() => {
+    const term = terminalRef.current;
+    if (!term || !visible) {
+      webglAddonRef.current?.dispose();
+      webglAddonRef.current = null;
+      return;
+    }
+    if (webglAddonRef.current) return;
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        webgl.dispose();
+        if (webglAddonRef.current === webgl) {
+          webglAddonRef.current = null;
+        }
+      });
+      term.loadAddon(webgl);
+      webglAddonRef.current = webgl;
+    } catch {
+      // Fallback to xterm's standard renderer (e.g. jsdom or WebGL context limit)
+    }
+    return () => {
+      webglAddonRef.current?.dispose();
+      webglAddonRef.current = null;
+    };
+  }, [visible, pane.paneId, pane.restartNonce]);
 
   // Refit and focus when returning to Terminal mode or switching tabs/panes
   useEffect(() => {
@@ -1143,6 +1180,7 @@ export function TerminalPane({
             ref={searchInputRef}
             type="search"
             className="terminal-find-input"
+            aria-label={t("terminal.find")}
             placeholder={t("terminal.findPlaceholder")}
             value={searchQuery}
             onChange={(event) => {
@@ -1164,7 +1202,7 @@ export function TerminalPane({
             }}
           />
           {matchStatus && searchQuery && (
-            <span className="terminal-find-count">
+            <span className="terminal-find-count" role="status" aria-live="polite">
               {matchStatus.count > 0
                 ? `${matchStatus.index + 1}/${matchStatus.count}`
                 : t("terminal.findNoMatches")}
@@ -1173,6 +1211,7 @@ export function TerminalPane({
           <button
             type="button"
             className="terminal-find-toggle"
+            aria-label={t("terminal.findCaseSensitive")}
             aria-pressed={caseSensitive}
             title={t("terminal.findCaseSensitive")}
             onClick={() => {
@@ -1186,6 +1225,7 @@ export function TerminalPane({
           <button
             type="button"
             className="terminal-find-toggle"
+            aria-label={t("terminal.findRegex")}
             aria-pressed={useRegex}
             title={t("terminal.findRegex")}
             onClick={() => {

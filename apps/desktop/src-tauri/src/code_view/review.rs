@@ -527,7 +527,7 @@ impl Project {
         let language_root = if cfg!(feature = "mac-app-store") {
             None
         } else {
-            root.canonicalize().ok()
+            root.canonicalize().ok().map(normalize_local_path)
         };
         let info = ProjectInfo {
             id: Uuid::new_v4(),
@@ -718,12 +718,15 @@ impl Project {
             });
         }
         let repo = open_git(&directory, &self.root)?;
-        let mut previous = self.changes.lock().map_err(|_| UNAVAILABLE)?;
         let head = GitHead::load(&repo).map_err(|_| UNAVAILABLE)?;
         let baseline = if use_current_head {
             head.clone()
         } else {
-            previous.baseline.clone()
+            self.changes
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .baseline
+                .clone()
         };
         let index = repo.index().map_err(|_| UNAVAILABLE)?;
         let (mut staged, mut unstaged, scoped_limited) =
@@ -768,6 +771,7 @@ impl Project {
                 .is_some_and(|review| review.limited || scoped_limited),
             branch,
         };
+        let mut previous = self.changes.lock().map_err(|_| UNAVAILABLE)?;
         *previous = ReviewChanges {
             baseline,
             index_head: head,
@@ -2247,16 +2251,37 @@ pub(crate) async fn resolve_code_review_file_path(
     relative
 }
 
+fn normalize_local_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{stripped}"));
+            }
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
+}
+
 fn resolve_review_file_path(
     project: &Project,
     path: &Path,
     cwd: Option<&Path>,
 ) -> Result<Option<String>, String> {
     let directory = project.directory()?;
-    let canonical_root = project.root.canonicalize().map_err(|_| UNAVAILABLE)?;
+    let canonical_root = project
+        .root
+        .canonicalize()
+        .map_err(|_| UNAVAILABLE)?;
+    let normalized_root = normalize_local_path(canonical_root.clone());
     let within_project = |absolute: &Path| {
-        absolute
+        let normalized = normalize_local_path(absolute.to_path_buf());
+        normalized
             .strip_prefix(&project.root)
+            .or_else(|_| normalized.strip_prefix(&normalized_root))
             .or_else(|_| absolute.strip_prefix(&canonical_root))
             .ok()
             .map(Path::to_path_buf)

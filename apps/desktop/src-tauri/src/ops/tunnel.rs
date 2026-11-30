@@ -260,6 +260,8 @@ pub(crate) fn build_ssh_base_args(
         "ServerAliveCountMax=3".to_owned(),
         "-o".to_owned(),
         "ConnectTimeout=15".to_owned(),
+        "-o".to_owned(),
+        "ForwardAgent=no".to_owned(),
     ];
     #[cfg(feature = "sandboxed-ops-ssh")]
     args.extend(sandbox_ssh_options(host));
@@ -317,34 +319,34 @@ pub(crate) fn build_ssh_base_args(
     args
 }
 
+fn format_ssh_host(host: &str) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
 pub(crate) fn format_forward_flag(rule: &PortForwardRule) -> Option<(String, String)> {
+    let bind_host = format_ssh_host(&rule.bind_host);
     match rule.kind {
         PortForwardKind::Local => {
-            let target_host = rule.target_host.as_deref().unwrap_or("127.0.0.1");
+            let target_host = format_ssh_host(rule.target_host.as_deref().unwrap_or("127.0.0.1"));
             let target_port = rule.target_port?;
             Some((
                 "-L".to_owned(),
-                format!(
-                    "{}:{}:{}:{}",
-                    rule.bind_host, rule.bind_port, target_host, target_port
-                ),
+                format!("{bind_host}:{}:{target_host}:{target_port}", rule.bind_port),
             ))
         }
         PortForwardKind::Remote => {
-            let target_host = rule.target_host.as_deref().unwrap_or("127.0.0.1");
+            let target_host = format_ssh_host(rule.target_host.as_deref().unwrap_or("127.0.0.1"));
             let target_port = rule.target_port?;
             Some((
                 "-R".to_owned(),
-                format!(
-                    "{}:{}:{}:{}",
-                    rule.bind_host, rule.bind_port, target_host, target_port
-                ),
+                format!("{bind_host}:{}:{target_host}:{target_port}", rule.bind_port),
             ))
         }
-        PortForwardKind::Dynamic => Some((
-            "-D".to_owned(),
-            format!("{}:{}", rule.bind_host, rule.bind_port),
-        )),
+        PortForwardKind::Dynamic => Some(("-D".to_owned(), format!("{bind_host}:{}", rule.bind_port))),
     }
 }
 
@@ -937,6 +939,8 @@ pub(crate) fn build_test_args(
         "ConnectionAttempts=1".to_owned(),
         "-o".to_owned(),
         "NumberOfPasswordPrompts=1".to_owned(),
+        "-o".to_owned(),
+        "ForwardAgent=no".to_owned(),
     ];
     #[cfg(feature = "sandboxed-ops-ssh")]
     args.extend(sandbox_ssh_options(host));

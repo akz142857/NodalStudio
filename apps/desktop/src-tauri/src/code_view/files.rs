@@ -548,8 +548,15 @@ pub(super) fn open_in_default_editor(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = path;
-        Err(ERROR.into())
+        let status = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|_| ERROR.to_owned())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ERROR.into())
+        }
     }
 }
 

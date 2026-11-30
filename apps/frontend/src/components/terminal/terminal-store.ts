@@ -407,6 +407,10 @@ export function createTerminalStore() {
       set((state) => {
         const existing = state.panes[paneId];
         if (!existing) return state;
+        const changed = (Object.keys(patch) as (keyof TerminalPaneModel)[]).some(
+          (key) => !Object.is(existing[key], patch[key]),
+        );
+        if (!changed) return state;
         return {
           panes: {
             ...state.panes,

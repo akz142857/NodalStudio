@@ -1360,6 +1360,7 @@ export function App() {
           return;
         }
         if (mode === "terminal") {
+          if (document.getElementById(terminalSidebarId)?.contains(document.activeElement)) leftSidebarToggle.current?.focus();
           setTerminalSidebarExpanded((expanded) => !expanded);
           return;
         }

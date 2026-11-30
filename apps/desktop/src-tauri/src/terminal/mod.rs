@@ -231,6 +231,18 @@ pub(crate) async fn terminal_spawn(
         .join("terminal");
 
     let outcome = if let Some(ssh_host_id) = input.ssh_host_id {
+        if let Some(app_state) = app.try_state::<crate::AppState>()
+            && crate::effective_settings(&app_state.store, None)
+                .await?
+                .app
+                .privacy
+                .offline_mode
+        {
+            return Err(
+                "Offline mode is enabled. Disable offline mode in Settings before opening SSH terminals."
+                    .to_owned(),
+            );
+        }
         let ops = app.state::<OpsState>();
         let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
         let prepared = prepare_ssh_host(&host).await?;
@@ -283,9 +295,6 @@ pub(crate) async fn terminal_spawn(
         let ssh_program = "ssh";
 
         let host_name = host.name;
-        #[cfg(not(feature = "mac-app-store"))]
-        let extra_env = input.env;
-        #[cfg(feature = "mac-app-store")]
         let extra_env: Option<HashMap<String, String>> = None;
         let cols = input.cols;
         let rows = input.rows;

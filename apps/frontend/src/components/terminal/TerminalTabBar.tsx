@@ -268,13 +268,26 @@ export function TerminalTabBar({
         }}
         onContextMenu={(event) => onOpenTabMenu(event, tab)}
         onKeyDown={(event) => {
+          if (isRenaming) return;
           if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
             onOpenTabMenu(event, tab);
           } else if (event.key === "Enter" || event.key === " ") {
-            if (!isRenaming) {
-              event.preventDefault();
-              onSelectTab(tab.id);
-            }
+            event.preventDefault();
+            onSelectTab(tab.id);
+          } else if (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") {
+            const tabElements = Array.from(barRef.current?.querySelectorAll<HTMLElement>('[role="tab"]') ?? []);
+            const currentIndex = tabElements.indexOf(event.currentTarget);
+            if (currentIndex < 0 || tabElements.length < 2) return;
+            event.preventDefault();
+            const nextIndex = event.key === "Home"
+              ? 0
+              : event.key === "End"
+                ? tabElements.length - 1
+                : (currentIndex + (event.key === "ArrowRight" ? 1 : -1) + tabElements.length) % tabElements.length;
+            const nextElement = tabElements[nextIndex];
+            nextElement?.focus();
+            const nextId = nextElement?.dataset.terminalTabId;
+            if (nextId) onSelectTab(nextId);
           }
         }}
       >
