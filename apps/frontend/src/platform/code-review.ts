@@ -142,6 +142,12 @@ export interface CodeDefinitionPosition {
   character: number;
 }
 
+export interface CodeFileOpenRequest {
+  projectId: string;
+  path: string;
+  position?: CodeDefinitionPosition;
+}
+
 export interface CodeSearchMatch extends CodeDefinitionPosition {
   before: string;
   matched: string;
@@ -257,6 +263,7 @@ export interface CodeReviewPlatform {
   createEntry?(projectId: string, directory: string, name: string, kind: CodeNewEntryKind): Promise<string>;
   paths?(this: void, projectId: string): Promise<{ paths: string[]; limited: boolean }>;
   searchContent?(projectId: string, query: string): Promise<CodeContentSearchResult>;
+  resolveFilePath?(this: void, projectId: string, path: string, cwd?: string): Promise<string | null>;
   file(projectId: string, path: string, compareFile: boolean, comparison?: CodeChangeComparison, previous?: boolean): Promise<CodeReviewDocument>;
   eslint?: CodeEslintPlatform;
   extensions?: CodeExtensionPlatform;

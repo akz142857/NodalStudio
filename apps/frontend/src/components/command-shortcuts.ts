@@ -7,6 +7,7 @@ export const WORKSPACE_SHORTCUTS = [
   ["navigation.openTerminal", "Mod+6"],
 ] as const;
 export const QUERY_SAVE_SHORTCUT = "Mod+S";
+export const terminalNewTabShortcut = (apple: boolean) => apple ? "Mod+T" : "Ctrl+Shift+T";
 export const CODE_SHORTCUTS = {
   "new-draft": "Mod+N",
   "close-tab": "Mod+W",

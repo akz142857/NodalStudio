@@ -1,17 +1,22 @@
-import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
+import { appUiScale, placeViewportMenu } from "./popup-layout";
 
 interface IconButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children" | "title" | "aria-label"> {
   label: string;
   description?: string;
+  floatingTooltip?: string;
   icon: ActionIconName;
   menuLabel?: boolean;
   children?: ReactNode;
 }
 
 /** A named action with a tooltip for both pointer and keyboard users, including when disabled. */
-export function IconButton({ label, description, icon, menuLabel, className = "", children, onFocus, onBlur, onKeyDown, onClick, ...props }: IconButtonProps) {
+export function IconButton({ label, description, floatingTooltip, icon, menuLabel, className = "", children, onFocus, onBlur, onKeyDown, onClick, ...props }: IconButtonProps) {
   const tooltipId = useId();
+  const anchor = useRef<HTMLSpanElement>(null);
+  const tooltip = useRef<HTMLSpanElement>(null);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -30,8 +35,32 @@ export function IconButton({ label, description, icon, menuLabel, className = ""
     window.addEventListener("keydown", dismiss);
     return () => window.removeEventListener("keydown", dismiss);
   }, [showTooltip]);
+  useLayoutEffect(() => {
+    if (!showTooltip || !floatingTooltip || !anchor.current || !tooltip.current) return;
+    const scale = appUiScale();
+    const bounds = anchor.current.getBoundingClientRect();
+    const alignRight = getComputedStyle(anchor.current).direction !== "rtl";
+    placeViewportMenu(tooltip.current, {
+      x: alignRight ? bounds.right : bounds.left,
+      y: bounds.bottom + 4 * scale,
+      above: bounds.top - 4 * scale,
+      inset: 6,
+      alignRight,
+    }, scale);
+    const dismiss = () => setDismissed(true);
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [showTooltip, floatingTooltip]);
 
-  return <span className="icon-action" onPointerEnter={() => {
+  const hint = <span ref={tooltip} id={tooltipId} className="icon-action-tooltip" data-floating={Boolean(floatingTooltip) || undefined}
+    role="tooltip" hidden={!showTooltip}>
+    <strong>{floatingTooltip ?? label}</strong>{description ? <> <span>{description}</span></> : null}
+  </span>;
+  return <span ref={anchor} className="icon-action" onPointerEnter={() => {
     cancelHover();
     setDismissed(false);
     hoverTimer.current = setTimeout(() => setHovered(true), 400);
@@ -43,8 +72,6 @@ export function IconButton({ label, description, icon, menuLabel, className = ""
       onClick={(event) => { cancelHover(); onClick?.(event); setDismissed(true); }}>
       <ActionIcon name={icon} />{menuLabel && <span className="icon-button-menu-label" aria-hidden="true">{label}</span>}{children}
     </button>
-    <span id={tooltipId} className="icon-action-tooltip" role="tooltip" hidden={!showTooltip}>
-      <strong>{label}</strong>{description ? <> <span>{description}</span></> : null}
-    </span>
+    {floatingTooltip ? showTooltip && createPortal(hint, document.body) : hint}
   </span>;
 }

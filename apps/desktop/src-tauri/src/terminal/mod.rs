@@ -713,7 +713,7 @@ mod tests {
         let zshrc = std::fs::read_to_string(zdotdir.join(".zshrc")).expect("builtin zshrc");
         assert!(zshrc.contains("CLICOLOR=1"));
         assert!(zshrc.contains("alias ll='ls -lah'"));
-        assert!(zshrc.contains("__nodal_osc7"));
+        assert!(zshrc.contains("__nodal_report_directory"));
         assert!(!zshrc.contains("source \"$HOME/.zshrc\""));
 
         // 3. Optional user shell config hook is only appended when explicitly enabled.
@@ -859,6 +859,112 @@ mod tests {
                 },
             )
         }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+    #[test]
+    fn managed_zsh_emits_command_marks_and_preserves_login_startup() {
+        let temp = tempfile::tempdir().expect("isolated zsh configuration");
+        let dotdir = temp.path().join("dotfiles");
+        let directory = temp.path().join("A space#中文%");
+        std::fs::create_dir(&dotdir).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::create_dir(temp.path().join("B-fixture")).unwrap();
+        for (name, contents) in [
+            (
+                ".zshenv",
+                "print -r -- NODAL_ENV; export NODAL_FIXTURE=preserved\n",
+            ),
+            (".zprofile", "print -r -- NODAL_PROFILE\n"),
+            (
+                ".zshrc",
+                "print -r -- NODAL_RC; PS1='FIXTURE> '; unsetopt prompt_sp\n",
+            ),
+            (".zlogin", "print -r -- NODAL_LOGIN\n"),
+            (".zlogout", "print -r -- NODAL_LOGOUT\n"),
+        ] {
+            std::fs::write(dotdir.join(name), contents).unwrap();
+        }
+        let vars = [("HOME", temp.path()), ("ZDOTDIR", dotdir.as_path())]
+            .into_iter()
+            .map(|(key, path)| (key.to_owned(), path.to_string_lossy().into_owned()))
+            .collect();
+        let (_, _, metadata) = native_shell_test_context(temp.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let outcome = PtySession::spawn(
+            Uuid::new_v4(),
+            directory,
+            Some("/bin/zsh"),
+            80,
+            24,
+            "test",
+            None,
+            Some(&vars),
+            metadata,
+            move |event| tx.send(event).is_ok(),
+            |_| {},
+        )
+        .expect("spawn isolated login zsh");
+
+        let mut output = String::new();
+        let mut read_through = |needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !output.contains(needle) {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(TerminalStreamEvent::Data { bytes, .. }) => {
+                        outcome.session.ack(bytes.len());
+                        output.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    Ok(TerminalStreamEvent::Exit { .. }) | Err(_) => {
+                        panic!("Missing {needle:?}: {output:?}")
+                    }
+                    Ok(TerminalStreamEvent::Error { message }) => panic!("PTY error: {message}"),
+                }
+            }
+        };
+        read_through("FIXTURE>");
+        outcome
+            .session
+            .write(b"printf 'native-%s\\n' \"$NODAL_FIXTURE\"\n")
+            .unwrap();
+        read_through("\x1b]133;D;0\x07");
+        outcome.session.write(b"false\n").unwrap();
+        read_through("\x1b]133;D;1\x07");
+        outcome
+            .session
+            .write(b"builtin cd -q ../B-fixture && print -r -- quiet-$NODAL_FIXTURE && (exit 7)\n")
+            .unwrap();
+        read_through("\x1b]133;D;7\x07");
+        outcome.session.write(b"exit\n").unwrap();
+        read_through("NODAL_LOGOUT");
+
+        let mut position = 0;
+        for entry in [
+            "NODAL_ENV",
+            "NODAL_PROFILE",
+            "NODAL_RC",
+            "NODAL_LOGIN",
+            "\x1b]133;A\x07",
+            "\x1b]133;C\x07",
+            "native-preserved",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;D;1\x07",
+            "quiet-preserved",
+            "/B-fixture\x07\x1b]133;D;7\x07",
+            "NODAL_LOGOUT",
+        ] {
+            position += output[position..]
+                .find(entry)
+                .unwrap_or_else(|| panic!("Missing or out of order {entry:?}: {output:?}"))
+                + entry.len();
+            if entry.starts_with("NODAL_") {
+                assert_eq!(output.matches(entry).count(), 1);
+            }
+        }
+        assert!(
+            output.contains("A%20space%23%E4%B8%AD%E6%96%87%25\x07"),
+            "{output:?}"
+        );
     }
 
     fn check_native_shell_pty(report: impl Fn(&'static str)) {

@@ -1,6 +1,8 @@
 import { useOntologyDefinitions } from "./components/ontology/use-ontology-definitions";
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
+import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
+import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { capabilityMessages } from "./i18n/capabilities";
@@ -37,7 +39,7 @@ import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import type { OpenQueryRequest } from "./components/query/QueryPage";
 import { QuickQueryDock } from "./components/query/QuickQueryDock";
@@ -200,6 +202,7 @@ export function App() {
   const terminalDetailsId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
+  const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
   const terminalRequestSeq = useRef(0);
   const leftSidebarToggle = useRef<HTMLButtonElement>(null);
   const rightSidebarToggle = useRef<HTMLButtonElement>(null);
@@ -1235,7 +1238,7 @@ export function App() {
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
-    enabled: hasCodeWorkspace && canOpenProjectTerminal && mode === "terminal",
+    enabled: hasCodeWorkspace && mode === "terminal",
     staleTime: 5_000,
   });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
@@ -1267,6 +1270,23 @@ export function App() {
     setTerminalMounted(true);
     switchWorkspace("terminal");
   }
+  const codeProjectId = activeCodeProject.data?.id;
+  const resolveCodeFile = platform.codeReview?.resolveFilePath;
+  const terminalCodeNavigation: TerminalCodeNavigation | undefined = mode === "terminal" && hasCodeWorkspace && codeProjectId && resolveCodeFile
+    ? {
+        resolve: async (target, cwd) => {
+          const path = await resolveCodeFile(codeProjectId, target.path, cwd);
+          if (!path) return;
+          const position = target.line === undefined ? undefined : { line: target.line - 1, character: (target.column ?? 1) - 1 };
+          return { projectId: codeProjectId, path, position };
+        },
+        open: (target) => {
+          if (queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)?.id !== target.projectId) return;
+          setCodeFileOpenRequest(target);
+          openCodeReview();
+        },
+      }
+    : undefined;
 
   const commands: AppCommand<WorkspaceCommandId>[] = [
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
@@ -1317,6 +1337,7 @@ export function App() {
     setRelationshipSearch(undefined);
     setLocateRequest(undefined);
     setSearchOpen(false);
+    if (next !== "code") setCodeFileOpenRequest(undefined);
     if (next === "ontology") setOntologySelection(undefined);
     setMode(next);
   }
@@ -1369,6 +1390,13 @@ export function App() {
     codeChord.current = 0;
     dispatchCodeShortcut(all ? "close-all-tabs" : "close-tab");
   }
+  function createTerminalTab() {
+    if (mode === "terminal" && hasTerminalWorkspace && !ddlPreviewOpen && !commandPaletteOpen
+      && !document.querySelector("dialog[open], [aria-modal='true'], .xterm:focus-within .composition-view.active")) {
+      window.dispatchEvent(new Event("nodalstudio:terminal-new-tab"));
+    }
+  }
+  const nativeNewTerminalTab = useEffectEvent(createTerminalTab);
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
     if (mode === "terminal") {
       if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
@@ -1384,7 +1412,11 @@ export function App() {
   });
   useEffect(() => {
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
-    return () => { void unlisten?.then((dispose) => dispose(), () => {}); };
+    const unlistenNewTab = platform.onNativeNewTerminalTabShortcut?.(() => nativeNewTerminalTab());
+    return () => {
+      void unlisten?.then((dispose) => dispose(), () => {});
+      void unlistenNewTab?.then((dispose) => dispose(), () => {});
+    };
   }, []);
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
@@ -1395,6 +1427,11 @@ export function App() {
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const inTerminal = mode === "terminal" && Boolean(target?.closest(".xterm"));
       if (inTerminal && event.keyCode === 229) return;
+      if (mode === "terminal" && event.keyCode !== 229 && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
+        event.preventDefault();
+        if (!event.repeat) createTerminalTab();
+        return;
+      }
       if (mode === "code" && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) closeCodeTabs();
@@ -1740,6 +1777,7 @@ export function App() {
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
                 activeProjectName={activeCodeProject.data?.name}
+                codeNavigation={terminalCodeNavigation}
                 openRequest={terminalOpenRequest}
                 onConsumeOpenRequest={(id) =>
                   setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
@@ -1813,6 +1851,8 @@ export function App() {
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 extensionsOffline={settings.app.privacy.offlineMode}
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
+                fileOpenRequest={codeFileOpenRequest}
+                onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined} />
             </Suspense> : null
           ) : mode === "ontology" ? (

@@ -9,7 +9,7 @@ import { useState } from "react";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { codeShortcutEvent, type CodeShortcut } from "../command-shortcuts";
 import type { CodeDefinitionRequest, CodeDefinitionResult, CodeDocumentHighlightRange, CodeDocumentOutlineRequest, CodeReviewCompactFolders,
-  CodeChangeComparison, CodeDocumentOutlineResult, CodeLanguageStatus, CodeReviewChange, CodeReviewChanges, CodeReviewDirectory, CodeReviewPlatform, CodeReviewProject,
+  CodeChangeComparison, CodeDocumentOutlineResult, CodeFileOpenRequest, CodeLanguageStatus, CodeReviewChange, CodeReviewChanges, CodeReviewDirectory, CodeReviewPlatform, CodeReviewProject,
   CodeSavedProject, CodeSavedProjectGroup } from "../../platform/code-review";
 import { CodeReviewWorkspace } from "./CodeReviewWorkspace";
 import { reviewHistory, saveReviewNote } from "./code-review-notes";
@@ -46,6 +46,39 @@ beforeAll(() => {
 afterAll(() => {
   Reflect.deleteProperty(Range.prototype, "getClientRects");
   Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+});
+
+it("opens a requested project file at its source position and drops requests for a different project", async () => {
+  const project = { id: "terminal-project", key: "terminal-project", name: "Terminal project", git: "folder", baseline: null } as const;
+  const file = vi.fn().mockResolvedValue({ before: null, after: { state: "text", text: "const first = 1;\nconst second = 2;" }, indexOnly: false });
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file,
+  };
+  const client = new QueryClient();
+  const consumed = vi.fn();
+  const request = { projectId: project.id, path: "src/main.ts", position: { line: 1, character: 6 } };
+  const view = (fileOpenRequest: CodeFileOpenRequest) =>
+    <QueryClientProvider client={client}>
+      <CodeReviewWorkspace api={api} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+        outlineId="code-outline" outlineOpen={false} fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={consumed} />
+    </QueryClientProvider>;
+  const rendered = render(view(request));
+  await waitFor(() => {
+    const editor = rendered.container.querySelector<HTMLElement>(".cm-editor");
+    const state = editor && EditorView.findFromDOM(editor)?.state;
+    expect(state?.selection.main.head).toBe((state?.doc.line(2).from ?? -1) + 6);
+  });
+  expect(file).toHaveBeenCalledWith(project.id, request.path, false);
+  expect(consumed).toHaveBeenCalledWith(request);
+
+  const stale = { ...request, projectId: "closed-project", path: "src/not-opened.ts" };
+  rendered.rerender(view(stale));
+  await waitFor(() => expect(consumed).toHaveBeenCalledWith(stale));
+  expect(file).toHaveBeenCalledTimes(1);
 });
 
 it("recommends and enables only bundled syntax while offline in the App Store edition", async () => {
@@ -367,6 +400,8 @@ it("shows compact Git marks and applies row actions to the corresponding compari
   fireEvent.click(otherRow, { metaKey: true });
   const stage = unstagedList.getByRole("button", { name: "Stage src/new.sql" });
   stage.focus();
+  const stageTooltip = await screen.findByRole("tooltip", { name: "Stage file" });
+  expect(stageTooltip.parentElement).toBe(document.body);
   fireEvent.click(stage);
   await waitFor(() => expect(changeIndex).toHaveBeenNthCalledWith(1, project.id, {
     path: untracked.path, comparison: "unstaged", evidence: untracked.evidence, indexRevision: "index-a",

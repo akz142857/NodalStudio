@@ -10,7 +10,7 @@ import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
-import { TerminalPane, type TerminalHostActions } from "./TerminalPane";
+import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
@@ -40,6 +40,7 @@ export interface TerminalWorkspaceProps {
   visible: boolean;
   settings?: TerminalSettings;
   activeProjectName?: string;
+  codeNavigation?: TerminalCodeNavigation;
   openRequest?: TerminalOpenRequest;
   onConsumeOpenRequest?: (id: number) => void;
 }
@@ -59,6 +60,7 @@ export function TerminalWorkspace({
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
   activeProjectName,
+  codeNavigation,
   openRequest,
   onConsumeOpenRequest,
 }: TerminalWorkspaceProps) {
@@ -326,6 +328,9 @@ export function TerminalWorkspace({
 
   // Listen for Cmd+W routed from App.tsx / desktop_menu.rs and external open-at-cwd requests
   useEffect(() => {
+    const onNewTabEvent = () => {
+      if (visible) handleCreateTab();
+    };
     const onCloseEvent = () => {
       if (!visible) return;
       handleCloseActive();
@@ -335,17 +340,18 @@ export function TerminalWorkspace({
       initializedRef.current = true;
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
+    window.addEventListener("nodalstudio:terminal-new-tab", onNewTabEvent);
     window.addEventListener("nodalstudio:terminal-close", onCloseEvent);
     window.addEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
     return () => {
+      window.removeEventListener("nodalstudio:terminal-new-tab", onNewTabEvent);
       window.removeEventListener("nodalstudio:terminal-close", onCloseEvent);
       window.removeEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
     };
-  }, [handleCloseActive, store, visible]);
+  }, [handleCloseActive, handleCreateTab, store, visible]);
 
   const hostActions = useMemo<TerminalHostActions>(
     () => ({
-      onNewTab: () => handleCreateTab(),
       onCloseActive: () => handleCloseActive(),
       onSplit: (paneId, side) => {
         const state = store.getState();
@@ -371,7 +377,7 @@ export function TerminalWorkspace({
         store.getState().toggleZoomPane(tab.id, paneId);
       },
     }),
-    [handleCloseActive, handleCreateTab, handleSplitPane, store],
+    [handleCloseActive, handleSplitPane, store],
   );
 
   const openTabMenu = useCallback(
@@ -519,6 +525,7 @@ export function TerminalWorkspace({
                         isSplit={isSplit}
                         isZoomed={tab.zoomedPaneId === pane.paneId}
                         searchOpen={searchPaneId === pane.paneId}
+                        codeNavigation={codeNavigation}
                         hostActions={hostActions}
                         registerController={registerController}
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
@@ -550,13 +557,18 @@ export function TerminalWorkspace({
       {detailsOpen && <aside id={detailsId} className="terminal-session-details" aria-label={t("terminal.details")}>
         <header>
           <h2>{t("terminal.details")}</h2>
-          {onOpenTerminalSettings && <IconButton icon="settings" label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
+          {onOpenTerminalSettings && <IconButton icon="settings" className="terminal-header-tool"
+            label={t("terminal.openSettings")} onClick={onOpenTerminalSettings} />}
         </header>
         {activePane ? <dl>
           <dt>{t("terminal.detailsStatus")}</dt>
           <dd>{t(`terminal.detailsStatus.${activePane.status}`)}</dd>
           <dt>{t(remotePane ? "terminal.detailsSshHost" : "terminal.detailsShell")}</dt>
           <dd>{remotePane ? (activePane.sshHostName || activePane.shellName || "SSH") : activePane.shellName || t("terminal.detailsLocalShell")}</dd>
+          {activePane.lastCommandExitCode !== undefined && <>
+            <dt>{t("terminal.detailsCommandExitCode")}</dt>
+            <dd><code>{activePane.lastCommandExitCode}</code></dd>
+          </>}
           {!remotePane && activePane.cwd && <>
             <dt>{t("terminal.detailsDirectory")}</dt>
             <dd><code>{activePane.cwd}</code></dd>

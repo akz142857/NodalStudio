@@ -12,7 +12,7 @@ import { isSavedConnection, isServerConnection } from "../platform/database-serv
 import { useUpdateBlocker } from "../platform/update-guard";
 import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
-import { CODE_SHORTCUTS, formatCommandShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS } from "./command-shortcuts";
+import { CODE_SHORTCUTS, formatCommandShortcut, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS } from "./command-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
 import "./settings/settings.css";
 import { CapabilitiesMatrix } from "./CapabilitiesMatrix";
@@ -882,7 +882,7 @@ function SettingsContent({
               </SettingsGroup>}
               {terminalAvailable && <SettingsGroup title={t("settings.terminalShortcuts")}>
                 {([
-                  ["settings.terminalShortcut.newTab", usesAppleKeyboard() ? "Mod+T" : "Ctrl+Shift+T"],
+                  ["settings.terminalShortcut.newTab", terminalNewTabShortcut(usesAppleKeyboard())],
                   ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
                   ["settings.terminalShortcut.splitRight", usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D"],
                   ["settings.terminalShortcut.splitDown", usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E"],
