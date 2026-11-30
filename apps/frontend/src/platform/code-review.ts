@@ -261,6 +261,11 @@ export interface CodeReviewPlatform {
   restoreFiles?(projectId: string, input: CodeRestoreChanges): Promise<{ restored: number }>;
   directory(projectId: string, path: string, compact?: CodeReviewCompactFolders): Promise<CodeReviewDirectory>;
   createEntry?(projectId: string, directory: string, name: string, kind: CodeNewEntryKind): Promise<string>;
+  renameEntry?(projectId: string, path: string, newName: string): Promise<string>;
+  deleteEntry?(projectId: string, path: string): Promise<void>;
+  moveEntry?(projectId: string, sourcePath: string, targetDirectory: string): Promise<string>;
+  entryAbsolutePath?(projectId: string, path: string): Promise<string>;
+  readMedia?(this: void, projectId: string, path: string): Promise<CodeReviewMedia>;
   paths?(this: void, projectId: string): Promise<{ paths: string[]; limited: boolean }>;
   searchContent?(projectId: string, query: string): Promise<CodeContentSearchResult>;
   resolveFilePath?(this: void, projectId: string, path: string, cwd?: string): Promise<string | null>;
@@ -276,6 +281,15 @@ export interface CodeReviewPlatform {
     enable(projectId: string): Promise<void>;
   };
   definitionSource?(projectId: string, sourceId: string): Promise<string>;
+}
+
+export type CodeReviewMediaKind = "image" | "video" | "audio" | "pdf";
+
+export interface CodeReviewMedia {
+  kind: CodeReviewMediaKind;
+  mime: string;
+  size: number;
+  dataBase64: string;
 }
 
 export type CodeLanguageStatus =

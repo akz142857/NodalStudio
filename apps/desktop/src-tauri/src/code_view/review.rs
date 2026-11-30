@@ -27,7 +27,8 @@ use super::definition::{
 };
 use super::files::{
     MAX_FILE_BYTES, NewEntryKind, Repository, RootIdentity, create_review_entry,
-    open_nested_directory, read_nested, review_relative_path,
+    delete_review_entry, move_review_entry, open_nested_directory, read_nested,
+    read_review_media, rename_review_entry, review_relative_path,
 };
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 use super::finder::clipboard_paths;
@@ -2001,6 +2002,100 @@ pub(crate) async fn create_code_review_entry(
     tokio::task::spawn_blocking(move || {
         let root = project.directory()?;
         create_review_entry(&root.dir, &directory, &name, kind)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
+#[tauri::command]
+pub(crate) async fn rename_code_review_entry(
+    project_id: Uuid,
+    path: String,
+    new_name: String,
+    state: State<'_, ReviewState>,
+) -> Result<String, String> {
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let root = project.directory()?;
+        rename_review_entry(&root.dir, &path, &new_name)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
+#[tauri::command]
+pub(crate) async fn delete_code_review_entry(
+    project_id: Uuid,
+    path: String,
+    state: State<'_, ReviewState>,
+) -> Result<(), String> {
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let root = project.directory()?;
+        delete_review_entry(&root.dir, &path)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
+#[tauri::command]
+pub(crate) async fn move_code_review_entry(
+    project_id: Uuid,
+    source_path: String,
+    target_directory: String,
+    state: State<'_, ReviewState>,
+) -> Result<String, String> {
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let root = project.directory()?;
+        move_review_entry(&root.dir, &source_path, &target_directory)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
+#[tauri::command]
+pub(crate) async fn code_review_entry_absolute_path(
+    project_id: Uuid,
+    path: String,
+    state: State<'_, ReviewState>,
+) -> Result<String, String> {
+    let project = state.project(project_id)?;
+    let relative = review_relative_path(&path, true).map_err(|_| UNAVAILABLE)?;
+    let full = if relative.as_os_str().is_empty() {
+        project.root.clone()
+    } else {
+        project.root.join(relative)
+    };
+    Ok(normalize_local_path(full).to_string_lossy().into_owned())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodeReviewMedia {
+    kind: String,
+    mime: String,
+    size: u64,
+    data_base64: String,
+}
+
+#[tauri::command]
+pub(crate) async fn read_code_review_media(
+    project_id: Uuid,
+    path: String,
+    state: State<'_, ReviewState>,
+) -> Result<CodeReviewMedia, String> {
+    use base64::Engine as _;
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let root = project.directory()?;
+        let media = read_review_media(&root.dir, &path)?;
+        Ok(CodeReviewMedia {
+            kind: media.kind.to_owned(),
+            mime: media.mime.to_owned(),
+            size: media.size,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&media.bytes),
+        })
     })
     .await
     .map_err(|_| UNAVAILABLE)?

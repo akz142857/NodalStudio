@@ -31,7 +31,7 @@ import { normalizeReviewText, type CheckFinding, type EslintAvailability, type R
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
 import { CodePanelDivider } from "./CodePanelDivider";
-import { CodeNewEntryDialog } from "./CodeNewEntryDialog";
+import { CodeNewEntryDialog, CodeRenameEntryDialog } from "./CodeNewEntryDialog";
 import { CodeChangesNavigation, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
@@ -90,6 +90,7 @@ type ReviewContext = {
   view: ProjectView;
   expanded: ReadonlySet<string>;
   modes: ReadonlyMap<string, ReadingMode>;
+  markdownViews?: ReadonlyMap<string, "preview" | "source">;
   comparisonChoices: ReadonlyMap<string, CodeChangeComparison | null>;
   positions: Map<string, ReadingPosition>;
   recent: string[];
@@ -529,10 +530,31 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [groupEditor, setGroupEditor] = useState<GroupEditorTarget>();
   const closedTabs = useRef<string[]>([]);
   const [wordWrap, setWordWrap] = useState(false);
+  const [markdownPreviewEnabled, setMarkdownPreviewEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem("nodalstudio.code.markdownPreview") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const toggleMarkdownPreview = useCallback(() => {
+    setMarkdownPreviewEnabled((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem("nodalstudio.code.markdownPreview", String(next));
+      } catch { /* ignore storage errors */ }
+      return next;
+    });
+  }, []);
   const [selected, setSelected] = useState(remembered?.selected);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
   const draftCount = useRef(remembered?.draftCount ?? 0);
   const [newEntry, setNewEntry] = useState<{ directory: string; kind: CodeNewEntryKind }>();
+  const [cutEntry, setCutEntry] = useState<string>();
+  const [renameEntry, setRenameEntry] = useState<string>();
+  const [deleteEntry, setDeleteEntry] = useState<string>();
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState(false);
   const [discardTabs, setDiscardTabs] = useState<readonly string[]>();
   const [restoreRequest, setRestoreRequest] = useState<{
     indexRevision: string;
@@ -552,6 +574,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [focusedTreeKey, setFocusedTreeKey] = useState<string>();
   const contextMenu = useCodeContextMenu();
   const [modes, setModes] = useState<ReadonlyMap<string, ReadingMode>>(() => remembered?.modes ?? new Map());
+  const [markdownViews, setMarkdownViews] = useState<ReadonlyMap<string, "preview" | "source">>(() => remembered?.markdownViews ?? new Map());
   const [externalFiles, setExternalFiles] = useState<ReadonlyMap<string, CodeDefinitionTarget>>(() => new Map());
   const [returnPoints, setReturnPoints] = useState<ReturnPoint[]>([]);
   const [arrival, setArrival] = useState<{ key: string; destination: DefinitionArrival }>();
@@ -692,6 +715,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       view: projectView,
       expanded,
       modes,
+      markdownViews,
       comparisonChoices,
       positions: positions.current,
       recent: recentFiles,
@@ -700,7 +724,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       showHidden,
       showNote: dock === "note" && Boolean(active),
     });
-  }, [active, api, comparisonChoices, contentQuery, dock, drafts, expanded, filter, firstChange, modes, project.key, projectView, recentFiles, showHidden, tabState]);
+  }, [active, api, comparisonChoices, contentQuery, dock, drafts, expanded, filter, firstChange, markdownViews, modes, project.key, projectView, recentFiles, showHidden, tabState]);
 
   useEffect(() => {
     const file = checkRun?.files.find((item) => item.target.path === active && item.status === "checked");
@@ -1420,12 +1444,70 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     setView("files");
     setReveal({ path });
   };
+  const copyAbsolutePath = (relPath: string) => {
+    if (!api.entryAbsolutePath) {
+      copy(relPath);
+      return;
+    }
+    void api.entryAbsolutePath(project.id, relPath)
+      .then((absolute) => copy(absolute))
+      .catch(() => setNotice(t("codeReview.files.actionFailed")));
+  };
+  const pasteCutEntry = (targetDirectory: string) => {
+    if (!cutEntry || !api.moveEntry) return;
+    const sourcePath = cutEntry;
+    void api.moveEntry(project.id, sourcePath, targetDirectory)
+      .then((nextPath) => {
+        setCutEntry(undefined);
+        refreshProject();
+        if (nextPath !== sourcePath) {
+          closeTabs(openTabs.filter((tabPath) => tabPath === sourcePath || tabPath.startsWith(`${sourcePath}/`)), true);
+        }
+        revealFile(nextPath);
+      })
+      .catch((error: unknown) => {
+        setNotice(t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"));
+      });
+  };
+  const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean): SchemaObjectMenuAction[] => {
+    const canCut = Boolean(api.moveEntry && targetPath);
+    const canPasteCut = Boolean(cutEntry && api.moveEntry && cutEntry !== targetPath && !pasteDirectory.startsWith(`${cutEntry}/`));
+    const canRename = Boolean(api.renameEntry && targetPath);
+    const canDelete = Boolean(api.deleteEntry && targetPath);
+    const pathActions: SchemaObjectMenuAction[] = [
+      ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(targetPath) }] : []),
+      ...(targetPath ? [{ label: t("codeReview.menu.copyRelativePath"), separatorBefore: !api.entryAbsolutePath, run: () => copy(targetPath) }] : []),
+    ];
+    const cutPasteActions: SchemaObjectMenuAction[] = [
+      ...(canCut ? [{
+        label: t("codeReview.files.cutItem"),
+        separatorBefore: true,
+        run: () => {
+          setCutEntry(targetPath);
+          setNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }));
+        },
+      }] : []),
+      ...(canPasteCut ? [{
+        label: t(isFolder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
+        run: () => pasteCutEntry(pasteDirectory),
+      }] : []),
+    ];
+    const renameDeleteActions: SchemaObjectMenuAction[] = [
+      ...(canRename ? [{ label: t("codeReview.files.renameItem"), separatorBefore: true, run: () => setRenameEntry(targetPath) }] : []),
+      ...(canDelete ? [{ label: t("codeReview.files.deleteItem"), separatorBefore: !canRename, run: () => { setDeleteError(false); setDeleteEntry(targetPath); } }] : []),
+    ];
+    return [...pathActions, ...cutPasteActions, ...renameDeleteActions];
+  };
   const createActions = (directory: string): SchemaObjectMenuAction[] => api.createEntry ? [
     { label: t("codeReview.files.newFile"), run: () => setNewEntry({ directory, kind: "file" }) },
     { label: t("codeReview.files.newFolder"), run: () => setNewEntry({ directory, kind: "folder" }) },
   ] : [];
   const folderMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => {
-    const actions = [...createActions(path), ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? [])];
+    const actions = [
+      ...createActions(path),
+      ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? []),
+      ...entryEditActions(path, path, true),
+    ];
     if (actions.length) contextMenu.show(event, path ? basename(path) : project.name, actions);
   };
   const tabStatusByPath = useMemo(() => {
@@ -1503,8 +1585,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const diskActions = draft || external || edited?.kind === "deleted"
       ? reveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: reveal }] : []
       : finderMenu?.({ kind: "entry", projectId: project.id, path: key }, true) ?? [];
+    const useEntryEditActions = !draft && !external && edited?.kind !== "deleted" && (source === "tree" || source === "changes");
     contextMenu.show(event, path, [
-      ...(!draft && !external && edited?.kind !== "deleted" ? [{ label: t("codeReview.menu.openSource"), run: () => open(key, "source") }] : []),
+      ...(!draft && !external && edited?.kind !== "deleted" ? [{ label: t("codeReview.menu.openSource"), run: () => {
+        setMarkdownViews((current) => current.get(key) === "source" ? current : new Map(current).set(key, "source"));
+        open(key, "source");
+      } }] : []),
       ...(edited ? [{ label: t("codeReview.menu.openDiff"), run: () => open(key, "diff", edited.comparison) }] : []),
       ...(edited?.evidence ? [{ label: t("codeReview.menu.openNote"), run: () => { open(key, "diff", edited.comparison); setDock("note"); } }] : []),
       ...(source === "tree" && !draft && !external ? createActions(folderName(key)).map((action, index) => ({
@@ -1521,10 +1607,18 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         leading: <ActionIcon name="undo" />,
         disabled: gitBusy || worktreeBusy, run: () => requestRestore(restoreEntries),
       }] : []),
-      ...(!draft ? [{ label: t(external ? "codeReview.menu.copyPath" : "codeReview.menu.copyRelativePath"),
-        separatorBefore: Boolean(edited || !external), run: () => copy(path) }] : []),
+      ...(!draft && external ? [{ label: t("codeReview.menu.copyPath"),
+        separatorBefore: Boolean(edited), run: () => copy(path) }] : []),
       ...(!draft && !external && source !== "tree" ? [{ label: t("codeReview.menu.reveal"), run: () => revealFile(key) }] : []),
       ...diskActions,
+      ...(useEntryEditActions
+        ? entryEditActions(key, folderName(key), false)
+        : !draft && !external
+          ? [
+              ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(key) }] : []),
+              { label: t("codeReview.menu.copyRelativePath"), separatorBefore: !api.entryAbsolutePath, run: () => copy(key) },
+            ]
+          : []),
       ...(tab ? [
         {
           label: t(isPinned ? "codeReview.tabs.unpin" : "codeReview.tabs.pin"),
@@ -1703,6 +1797,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}
+            markdownPreviewEnabled={markdownPreviewEnabled} onToggleMarkdownPreview={toggleMarkdownPreview}
             activities={activities} loadPaths={api.paths} offline={extensionsOffline} syntaxOnly={syntaxExtensionsOnly} active={sidebarOpen} onUpdate={(id, item) => {
               if (!item?.enabled || extensions.some((installed) => installed.id === id && installed.sha256 !== item.sha256)) {
                 checks.clearExtension(id);
@@ -1777,7 +1872,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               <DirectoryTree api={api} project={project} path="" active={active}
                 focusedKey={focusedTreeKey} onFocusRow={setFocusedTreeKey}
                 onOpen={(path, mode, options) => open(path, mode, undefined, options)} onFileMenu={fileMenu}
-                onFolderMenu={finderMenu || api.createEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
+                onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
                 compact={compactFolders ? showHidden ? "all" : "visible" : undefined}
                 changedPaths={changedPaths} expanded={expanded} onToggle={(paths) => setExpanded((current) => {
                   const next = new Set(current);
@@ -1880,6 +1975,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             outline={renderOutline()} dock={renderDock()} footer={renderStatus()} readerRef={readerRef} />
           : active ? <FileReview key={active}
             api={api} project={project} path={active} dependency={dependency} change={change} mode={readingMode}
+            markdownPreviewEnabled={markdownPreviewEnabled}
+            markdownView={markdownViews.get(active) ?? "preview"}
+            onMarkdownViewChange={(next) => setMarkdownViews((current) => {
+              if (current.get(active) === next) return current;
+              return new Map(current).set(active, next);
+            })}
             branchReviewKey={change ? branchReviewKey : undefined} previousReview={historical && Boolean(change)}
             onRevealInFinder={revealFileInFinder(active, dependency)} onRevealFolderInFinder={dependency ? undefined : revealEntry}
             allowLanguageTools={allowDefinitions} eslintAvailability={eslintAvailability}
@@ -1934,6 +2035,45 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         revealFile(path);
         if (newEntry.kind === "file") open(path, "source");
       }} />}
+    {renameEntry && api.renameEntry && <CodeRenameEntryDialog
+      currentName={basename(renameEntry)}
+      path={renameEntry}
+      rename={(nextName) => api.renameEntry!(project.id, renameEntry, nextName)}
+      onDismiss={() => setRenameEntry(undefined)}
+      onRenamed={(nextPath) => {
+        const oldPath = renameEntry;
+        setRenameEntry(undefined);
+        if (cutEntry && (cutEntry === oldPath || cutEntry.startsWith(`${oldPath}/`))) setCutEntry(undefined);
+        refreshProject();
+        if (nextPath !== oldPath) {
+          closeTabs(openTabs.filter((tabPath) => tabPath === oldPath || tabPath.startsWith(`${oldPath}/`)), true);
+        }
+        revealFile(nextPath);
+      }} />}
+    {deleteEntry && api.deleteEntry && <ModalSurface label={t("codeReview.files.deleteTitle")} onDismiss={() => { if (!deleteBusy) setDeleteEntry(undefined); }}>
+      <div className="code-definition-dialog ds-surface">
+        <h2>{t("codeReview.files.deleteTitle")}</h2>
+        <p>{t("codeReview.files.deleteDetail", { path: deleteEntry })}</p>
+        {deleteError && <p role="alert">{t("codeReview.files.deleteFailed")}</p>}
+        <div className="code-review-note-actions">
+          <Button data-modal-focus disabled={deleteBusy} onClick={() => setDeleteEntry(undefined)}>{t("codeReview.cancel")}</Button>
+          <Button variant="danger" busy={deleteBusy} onClick={() => {
+            const targetPath = deleteEntry;
+            setDeleteBusy(true);
+            setDeleteError(false);
+            void api.deleteEntry!(project.id, targetPath)
+              .then(() => {
+                setDeleteEntry(undefined);
+                if (cutEntry && (cutEntry === targetPath || cutEntry.startsWith(`${targetPath}/`))) setCutEntry(undefined);
+                closeTabs(openTabs.filter((tabPath) => tabPath === targetPath || tabPath.startsWith(`${targetPath}/`)), true);
+                refreshProject();
+              })
+              .catch(() => setDeleteError(true))
+              .finally(() => setDeleteBusy(false));
+          }}>{t("codeReview.files.deleteConfirm")}</Button>
+        </div>
+      </div>
+    </ModalSurface>}
     {(api.paths || api.searchContent) && <CodeQuickOpen api={api} projectId={project.id} visible={Boolean(quickOpen)} anchor={searchAnchor}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
       onRevealInFinder={revealEntry}

@@ -32,3 +32,25 @@ export function matchesCodeSyntaxFile(filename: string, matchers: {
     || matchers.filenamePatterns?.some((pattern) => pattern.endsWith("*") && !pattern.slice(0, -1).includes("*")
       && filename.startsWith(pattern.slice(0, -1))));
 }
+
+const markdownPreviewExtensions = new Set(["md", "markdown", "mdx"]);
+
+export function isMarkdownPreviewable(path: string): boolean {
+  const filename = path.replaceAll("\\", "/").split("/").pop() ?? path;
+  const dot = filename.lastIndexOf(".");
+  if (dot <= 0 || dot === filename.length - 1) return false;
+  return markdownPreviewExtensions.has(filename.slice(dot + 1).toLowerCase());
+}
+
+const mediaKindByExtension: Record<string, "image" | "video" | "audio" | "pdf"> = {
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image",
+  bmp: "image", ico: "image", avif: "image", svg: "image",
+  mp4: "video", m4v: "video", webm: "video", mov: "video", ogv: "video",
+  mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", flac: "audio", aac: "audio",
+  pdf: "pdf",
+};
+
+export function previewableMediaKind(path: string): "image" | "video" | "audio" | "pdf" | undefined {
+  const ext = fileExtension(path);
+  return Object.hasOwn(mediaKindByExtension, ext) ? mediaKindByExtension[ext] : undefined;
+}

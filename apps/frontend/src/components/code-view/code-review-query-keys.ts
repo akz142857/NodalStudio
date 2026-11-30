@@ -15,6 +15,8 @@ export const codeReviewKeys = {
   files: (projectId: string) => ["code-review", projectId, "file"] as const,
   file: (projectId: string, path: string, compare: boolean, evidence?: string | null, comparison?: CodeChangeComparison) =>
     ["code-review", projectId, "file", path, compare, compare ? (evidence ?? null) : null, comparison ?? null] as const,
+  media: (projectId: string, path: string) =>
+    ["code-review", projectId, "file", "media", path] as const,
   extensions: (projectId: string) => ["code-review", projectId, "extensions"] as const,
   syntaxCatalog: ["code-review", "syntax-catalog"] as const,
   openVsx: (projectId: string) => ["code-review", projectId, "open-vsx"] as const,
