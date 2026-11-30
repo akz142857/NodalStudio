@@ -2037,3 +2037,71 @@ it("auto-jumps to the first change in Source, shows inline hunk prev/next contro
   await waitFor(() => expect(screen.queryByText("Please verify error handling")).not.toBeInTheDocument());
   window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
 });
+
+it("aggregates inline comments and file review notes in the Comments & Reviews panel with jump-to-line and Markdown export", async () => {
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  const project = { id: "comments-agg", key: "comments-agg", name: "Agg", git: "ready", baseline: "abc123" } as const;
+  window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/app.ts`);
+  const writeText = vi.fn(() => Promise.resolve());
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const text = ["const a = 1;", "const b = 2;", "const c = 3;", "const d = 4;", "const e = 5;"].join("\n");
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      files: [{ path: "src/app.ts", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "rev1" }],
+      limited: false,
+    }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "src/app.ts", path: "src/app.ts", directory: false }],
+      limited: false,
+    }),
+    file: (_, _path, compare) => Promise.resolve({
+      before: compare ? { state: "text", text: "const a = 0;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;" } : null,
+      after: { state: "text", text },
+      evidence: compare ? "rev1" : null,
+      indexOnly: false,
+    }),
+  });
+
+  // Add a file review note marked Needs Changes
+  await screen.findByRole("textbox", { name: "src/app.ts" });
+  fireEvent.click(screen.getByRole("button", { name: /Review note/ }));
+  const noteDock = within(await screen.findByRole("complementary", { name: "Review note" }));
+  fireEvent.change(noteDock.getByRole("textbox"), { target: { value: "Check initialization order" } });
+  fireEvent.click(noteDock.getByRole("button", { name: /Needs Changes/i }));
+
+  // Switch to Source and add an inline comment on line 4
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  const trigger = await waitFor(() => {
+    const button = document.querySelector<HTMLButtonElement>('button[aria-label="Add comment on line 4"]');
+    expect(button).not.toBeNull();
+    return button!;
+  });
+  fireEvent.click(trigger);
+  fireEvent.change(await screen.findByPlaceholderText("Leave a comment"), { target: { value: "Rename d to total" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+  expect(await screen.findByText("Rename d to total")).toBeVisible();
+
+  // Activity bar shows Comments & Reviews (2)
+  const commentsTab = await waitFor(() => projectNavigator().getByRole("button", { name: "Comments & Reviews (2)" }));
+  fireEvent.click(commentsTab);
+
+  const panel = within(await screen.findByRole("complementary", { name: "Comments & Reviews" }));
+  expect(panel.getByText("Check initialization order")).toBeVisible();
+  expect(panel.getByText("Rename d to total")).toBeVisible();
+  expect(panel.getByText("L4")).toBeVisible();
+
+  // Copy all as Markdown includes both review note and inline comment
+  fireEvent.click(panel.getByRole("button", { name: "Copy all as Markdown" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:4")));
+  expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Check initialization order"));
+
+  // Clicking the line comment jumps to line 4
+  fireEvent.click(panel.getByText("Rename d to total"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 4, Col 1"));
+
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/app.ts`);
+});

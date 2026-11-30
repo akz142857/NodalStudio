@@ -24,6 +24,9 @@ import { PythonDebugPanel } from "./PythonDebugPanel";
 import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
+import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
+import { LINE_COMMENTS_CHANGED_EVENT, listProjectLineComments } from "./code-review-line-comments";
+import { listProjectReviewNotes } from "./code-review-notes";
 import { DirectoryTree, FileViewOptions } from "./CodeDirectoryTree";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
 import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
@@ -75,7 +78,7 @@ const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refres
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
 type CodeSearchProps = { searchAnchor?: RefObject<HTMLButtonElement | null> };
-type ProjectView = "changes" | "files" | "search" | "extensions";
+type ProjectView = "changes" | "files" | "search" | "comments" | "extensions";
 type NavigatorView = "projects" | ProjectView;
 type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
@@ -575,6 +578,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const contextMenu = useCodeContextMenu();
   const [modes, setModes] = useState<ReadonlyMap<string, ReadingMode>>(() => remembered?.modes ?? new Map());
   const [markdownViews, setMarkdownViews] = useState<ReadonlyMap<string, "preview" | "source">>(() => remembered?.markdownViews ?? new Map());
+  const [lineCommentRevision, setLineCommentRevision] = useState(0);
+  useEffect(() => {
+    const sync = () => setLineCommentRevision((current) => current + 1);
+    window.addEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+  }, []);
   const [externalFiles, setExternalFiles] = useState<ReadonlyMap<string, CodeDefinitionTarget>>(() => new Map());
   const [returnPoints, setReturnPoints] = useState<ReturnPoint[]>([]);
   const [arrival, setArrival] = useState<{ key: string; destination: DefinitionArrival }>();
@@ -594,7 +603,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     try { localStorage.setItem(compactFoldersKey, String(enabled)); } catch { /* The current workspace can still use the setting. */ }
   };
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => remembered?.expanded ?? new Set());
-  const [, setNoteRevision] = useState(0);
+  const [noteRevision, setNoteRevision] = useState(0);
   const activityBar = useRef<HTMLElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -1433,8 +1442,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const next = scope !== "all" && active ? byScope[scope].get(active) : undefined;
     if (next?.comparison) selectComparison(next.path, next.comparison);
   }
-  const copy = (text: string) => {
-    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
+  const copy = (text: string, noticeText?: string) => {
+    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(noticeText ?? t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
   };
   const revealFile = (path: string) => {
     const segments = path.split("/");
@@ -1734,18 +1743,34 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     [changed],
   );
 
+  const commentsReviewKey = branchReviewKey ?? project.key;
+  const projectReviewNotes = useMemo(() => {
+    void noteRevision;
+    return listProjectReviewNotes(commentsReviewKey);
+  }, [commentsReviewKey, noteRevision]);
+  const projectLineComments = useMemo(() => {
+    void lineCommentRevision;
+    return listProjectLineComments(commentsReviewKey);
+  }, [commentsReviewKey, lineCommentRevision]);
+  const totalCommentsCount = useMemo(
+    () => projectReviewNotes.length + Object.values(projectLineComments).reduce((sum, items) => sum + items.length, 0),
+    [projectLineComments, projectReviewNotes],
+  );
+
   const refreshButton = <IconButton icon="refresh" className="code-review-tool" label={t(changesBusy ? "codeReview.refreshing" : "codeReview.refresh")}
     disabled={changesBusy} aria-busy={changesBusy || undefined} onClick={refreshProject} />;
   const viewLabels = {
     projects: t("codeReview.projects.title"),
     files: t("codeReview.files"), search: t("codeReview.searchResults"),
-    changes: t("codeReview.changesLabel"), extensions: t("codeReview.extensions.title"),
+    changes: t("codeReview.changesLabel"), comments: t("codeReview.commentsPanel.title"),
+    extensions: t("codeReview.extensions.title"),
   };
   const activitiesAvailable: { view: NavigatorView; icon: ActionIconName }[] = [];
   if (projectsPanel) activitiesAvailable.push({ view: "projects", icon: "folder" });
   activitiesAvailable.push({ view: "files", icon: "documents" });
   if (api.searchContent) activitiesAvailable.push({ view: "search", icon: "search" });
   if (canCompare) activitiesAvailable.push({ view: "changes", icon: "git" });
+  activitiesAvailable.push({ view: "comments", icon: "comment" });
   if (extensionsApi) activitiesAvailable.push({ view: "extensions", icon: "extensions" });
   const activities: ExtensionActivity[] = [];
   if (syntaxActivity && syntaxActivity.path === active) activities.push(syntaxActivity.activity);
@@ -1777,11 +1802,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <nav ref={activityBar} className="code-review-activity" aria-label={t("codeReview.navigatorMode")} onKeyDown={navigateActivityBar}>
           {activitiesAvailable.map(({ view: target, icon }) => {
             const isActive = sidebarOpen && view === target;
-            const count = target === "changes" && changes.data ? allScoped.length : undefined;
+            const count = target === "changes" && changes.data ? allScoped.length
+              : target === "comments" && totalCommentsCount > 0 ? totalCommentsCount : undefined;
             const shortcut = target === "files" ? CODE_SHORTCUTS.files : target === "search" ? CODE_SHORTCUTS["project-search"]
               : target === "changes" ? CODE_SHORTCUTS.changes : target === "extensions" ? CODE_SHORTCUTS.extensions : undefined;
+            const buttonLabel = target === "changes" && count !== undefined
+              ? t("codeReview.changes", { count })
+              : target === "comments" && count !== undefined
+                ? t("codeReview.commentsPanel.countLabel", { count })
+                : viewLabels[target];
             return <IconButton key={target} className="code-review-tool code-review-activity-button" icon={icon}
-              label={count === undefined ? viewLabels[target] : t("codeReview.changes", { count })}
+              label={buttonLabel}
               description={shortcut ? formatCommandShortcut(shortcut) : undefined}
               aria-pressed={isActive} aria-controls={sidebarId} onClick={() => {
                 setView(target);
@@ -1794,6 +1825,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <aside ref={sidebar} id={sidebarId} className="code-review-sidebar"
           aria-label={view === "files" ? t("codeReview.projectFiles") : viewLabels[view]} hidden={!sidebarOpen}>
           {view === "projects" ? projectsPanel
+          : view === "comments" ? <CodeReviewCommentsPanel
+            reviewKey={commentsReviewKey}
+            reviewNotes={projectReviewNotes}
+            lineCommentsByPath={projectLineComments}
+            onOpenLineComment={(path, line) => {
+              setMarkdownViews((current) => current.get(path) === "source" ? current : new Map(current).set(path, "source"));
+              setArrival({ key: path, destination: { position: { line: line - 1, character: 0 } } });
+              open(path, "source");
+            }}
+            onOpenReviewNote={(path) => {
+              const entry = allScoped.find((item) => item.path === path);
+              open(path, entry ? "diff" : "source", entry?.comparison);
+              setDock("note");
+            }}
+            onOpenFile={(path) => {
+              const entry = allScoped.find((item) => item.path === path);
+              open(path, entry ? "diff" : "source", entry?.comparison);
+            }}
+            onCopy={copy} />
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}

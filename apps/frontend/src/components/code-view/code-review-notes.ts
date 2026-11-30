@@ -49,6 +49,32 @@ export function saveReviewNote(projectKey: string, path: string, note: ReviewNot
   historyCache.set(key, { raw, data: next });
 }
 
+export interface ProjectReviewNoteEntry {
+  path: string;
+  latest: ReviewNote;
+  history: ReviewNote[];
+}
+
+export function listProjectReviewNotes(projectKey: string): ProjectReviewNoteEntry[] {
+  if (!projectKey) return [];
+  const prefix = `nodalstudio:code-review:${projectKey}:`;
+  const entries: ProjectReviewNoteEntry[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      const path = key.slice(prefix.length);
+      if (!path) continue;
+      const history = reviewHistory(projectKey, path);
+      const latest = history.at(-1);
+      if (latest) entries.push({ path, latest, history });
+    }
+  } catch {
+    return [];
+  }
+  return entries.sort((a, b) => a.path.localeCompare(b.path));
+}
+
 export function reviewNoteDraft(projectKey: string, path: string, evidence: string | null) {
   const key = JSON.stringify([storageKey(projectKey, path), evidence]);
   try { return sessionStorage.getItem(key); } catch { return null; }

@@ -45,6 +45,7 @@ class LineCommentGutterMarker extends GutterMarker {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "cm-line-comment-trigger";
+    btn.dataset.line = String(this.line);
     if (this.count > 0) btn.dataset.hasComments = "true";
     if (this.active) btn.dataset.active = "true";
     btn.title = this.label;
@@ -271,5 +272,42 @@ export function lineCommentExtension(options: LineCommentExtensionOptions): Exte
     },
   });
 
-  return [commentGutter, widgets];
+  let hoveredBtn: HTMLElement | null = null;
+  const clearHover = () => {
+    hoveredBtn?.removeAttribute("data-hovered");
+    hoveredBtn = null;
+  };
+  const hoverTracker = EditorView.domEventHandlers({
+    mousemove(event, view) {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".cm-line-comment-thread, .cm-hunk-nav-bar, .cm-collapsedLines, .cm-deletedChunk")) {
+        clearHover();
+        return false;
+      }
+      const direct = target?.closest<HTMLElement>(".cm-line-comment-trigger");
+      let nextBtn: HTMLElement | null = direct ?? null;
+      if (!nextBtn) {
+        const y = event.clientY - view.documentTop;
+        if (y >= 0 && y <= view.contentHeight) {
+          const block = view.lineBlockAtHeight(y);
+          const line = view.state.doc.lineAt(block.from).number;
+          nextBtn = view.dom.querySelector<HTMLElement>(`.cm-line-comment-trigger[data-line="${line}"]`);
+        }
+      }
+      if (nextBtn !== hoveredBtn) {
+        clearHover();
+        if (nextBtn) {
+          nextBtn.dataset.hovered = "true";
+          hoveredBtn = nextBtn;
+        }
+      }
+      return false;
+    },
+    mouseleave() {
+      clearHover();
+      return false;
+    },
+  });
+
+  return [commentGutter, widgets, hoverTracker];
 }

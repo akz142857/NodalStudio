@@ -238,7 +238,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
             <span className="code-extension-copy">
               <strong className="code-extension-line">{t("codeReview.extensions.markdownPreviewName")}</strong>
               <span className="code-extension-meta">
-                {t(markdownPreviewEnabled ? "codeReview.extensions.enabled" : "codeReview.extensions.disabled")} · {t("codeReview.extensions.markdownPreviewDesc")}
+                {markdownPreviewEnabled ? t("codeReview.extensions.markdownPreviewDesc") : t("codeReview.extensions.disabled")}
               </span>
             </span>
             <Button size="small" aria-pressed={markdownPreviewEnabled} onClick={onToggleMarkdownPreview}>

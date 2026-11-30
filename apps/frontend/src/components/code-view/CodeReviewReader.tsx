@@ -19,7 +19,7 @@ import { codeFileType, fileExtension, supportsCodeNavigation } from "./code-revi
 import { createCodeFindPanel } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
 import { diffHunkNavigationExtension, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
-import { addLineComment, deleteLineComment, loadLineComments, type LineComment } from "./code-review-line-comments";
+import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, type LineComment } from "./code-review-line-comments";
 import { lineCommentExtension } from "./code-review-line-comment-extension";
 import { trackReaderScopes, type ReaderScope } from "./code-review-sticky-scroll";
 import { pythonDebugSourceExtension, type PythonDebugSource } from "./python-debug-source";
@@ -300,6 +300,11 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     items: loadLineComments(commentScope, path),
   }));
   const currentCommentKey = `${commentScope}\0${path}`;
+  useEffect(() => {
+    const sync = () => setCommentState({ key: currentCommentKey, items: loadLineComments(commentScope, path) });
+    window.addEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+  }, [commentScope, currentCommentKey, path]);
   const lineComments = useMemo(
     () => (commentState.key === currentCommentKey ? commentState.items : loadLineComments(commentScope, path)),
     [commentScope, commentState, currentCommentKey, path],
