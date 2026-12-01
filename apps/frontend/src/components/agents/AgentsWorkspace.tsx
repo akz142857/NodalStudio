@@ -1,14 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import {
-  cancelAgentChatRequest,
-  extractEndpointHost,
-  parseAgentError,
-  sendAgentChatCompletion,
-  type AgentChatMessage,
-} from "../../platform/agent-models";
+import { parseAgentError } from "../../platform/agent-models";
 import {
   detectNativeAgentTools,
   launchNativeAgentTool,
@@ -16,43 +10,25 @@ import {
 } from "../../platform/agent-tools";
 import type { CodeReviewPlatform, CodeReviewProject } from "../../platform/code-review";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
+import type { TerminalPlatform } from "../../platform/terminal";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
-import { AgentContextPreviewDialog, type PreparedAgentSend } from "../code-view/agents/AgentContextPreviewDialog";
-import { AgentHandoffSection } from "../code-view/agents/AgentHandoffSection";
-import {
-  buildTeamPlanningPrompt,
-  computeDiffFingerprint,
-  isVersionOutdated,
-} from "../code-view/agents/agent-handoff";
-import { parseAgentSpawnProposals } from "../code-view/agents/agent-proposals";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   createLeadAgent,
   createSpecialistAgent,
   deleteAgentRole,
-  generateAgentRecordId,
-  listAgentConnections,
   listAgentRoles,
-  listAgentRuns,
-  listAgentTasks,
   saveAgentRole,
-  saveAgentRun,
-  saveAgentTask,
 } from "../code-view/agents/agent-storage";
 import {
   AGENT_NATIVE_TOOLS,
   LEAD_AGENT_ID,
-  type AgentConnectionRecord,
-  type AgentContextItemSummary,
   type AgentNativeTool,
-  type AgentRoleKey,
   type AgentRoleRecord,
-  type AgentRunRecord,
-  type AgentSpawnProposal,
-  type AgentTaskRecord,
 } from "../code-view/agents/agent-types";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
+import { AgentSessionTerminal, type PendingTerminalInject } from "./AgentSessionTerminal";
 import {
   compileAgentDatabaseContext,
   EMPTY_DB_CONTEXT_SELECTION,
@@ -75,7 +51,7 @@ const EMPTY_API: CodeReviewPlatform = {
 const NATIVE_TOOL_LABELS: Record<AgentNativeTool, string> = {
   codex: "Codex",
   claude_code: "Claude Code",
-  antigravity: "Antigravity",
+  antigravity: "Google Antigravity",
   opencode: "OpenCode",
 };
 
@@ -85,53 +61,47 @@ const DB_ENGINE_LABELS: Record<DatabaseSnapshot["database"]["databaseType"], str
   sqlite: "SQLite",
 };
 
-interface AgentPresetTemplate {
-  key: string;
-  labelKey:
-    | "agentsWorkspace.preset.architect"
-    | "agentsWorkspace.preset.database"
-    | "agentsWorkspace.preset.coder"
-    | "agentsWorkspace.preset.reviewer"
-    | "agentsWorkspace.preset.tester";
-  nativeTool: AgentNativeTool;
-  mandate: string;
+type HandoffIntent = "review_fix" | "review_spec" | "develop";
+
+function isCliTool(tool: AgentNativeTool): tool is Exclude<AgentNativeTool, "antigravity"> {
+  return tool !== "antigravity";
 }
 
-const AGENT_PRESETS: readonly AgentPresetTemplate[] = [
-  {
-    key: "architect",
-    labelKey: "agentsWorkspace.preset.architect",
-    nativeTool: "codex",
-    mandate: "Clarify requirements, break down implementation milestones, and align schema & API contracts.",
-  },
-  {
-    key: "database",
-    labelKey: "agentsWorkspace.preset.database",
-    nativeTool: "claude_code",
-    mandate: "Inspect schema structure, virtual relationships, migrations, indexes, and SQL query correctness.",
-  },
-  {
-    key: "coder",
-    labelKey: "agentsWorkspace.preset.coder",
-    nativeTool: "claude_code",
-    mandate: "Implement production code changes cleanly against the agreed task specification.",
-  },
-  {
-    key: "reviewer",
-    labelKey: "agentsWorkspace.preset.reviewer",
-    nativeTool: "antigravity",
-    mandate: "Audit diffs for regressions, edge cases, security boundaries, and maintainability.",
-  },
-  {
-    key: "tester",
-    labelKey: "agentsWorkspace.preset.tester",
-    nativeTool: "antigravity",
-    mandate: "Design verification plans, run regression tests, and capture reproducible test evidence.",
-  },
-];
+function buildSessionContextPayload(params: {
+  projectName: string;
+  sessionTitle: string;
+  brief: string;
+  targetCommit: string | null;
+  changedPaths: readonly string[];
+  includeChanged: boolean;
+  databaseContextMarkdown: string;
+}): string {
+  const lines: string[] = [];
+  if (params.brief.trim()) {
+    lines.push(params.brief.trim());
+  }
+  const meta: string[] = [`Project: ${params.projectName}`, `Session: ${params.sessionTitle}`];
+  if (params.targetCommit) {
+    meta.push(`HEAD: ${params.targetCommit.slice(0, 10)}`);
+  }
+  lines.push("", `---`, meta.join(" · "));
+  if (params.includeChanged && params.changedPaths.length > 0) {
+    lines.push(
+      "",
+      `### Changed Files (${params.changedPaths.length})`,
+      ...params.changedPaths.slice(0, 40).map((p) => `- \`${p}\``),
+    );
+  }
+  if (params.databaseContextMarkdown.trim()) {
+    lines.push("", params.databaseContextMarkdown.trim());
+  }
+  return lines.join("\n").trim();
+}
 
 export function AgentsWorkspace({
   codeReview,
+  terminal,
+  colorMode = "light",
   snapshot,
   semantics,
   ontologyDefinitions = [],
@@ -139,10 +109,10 @@ export function AgentsWorkspace({
   sidebarOpen = true,
   contextDockId,
   contextDockOpen = true,
-  onOpenModelSettings,
-  onOpenInTerminal,
 }: {
   codeReview?: CodeReviewPlatform;
+  terminal?: TerminalPlatform;
+  colorMode?: "light" | "dark";
   snapshot?: DatabaseSnapshot;
   semantics?: SemanticBundle;
   ontologyDefinitions?: readonly ConfirmedDefinition[];
@@ -150,39 +120,26 @@ export function AgentsWorkspace({
   sidebarOpen?: boolean;
   contextDockId?: string;
   contextDockOpen?: boolean;
-  onOpenModelSettings: () => void;
+  onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
   const { t } = useI18n();
-  const [copyNotice, setCopyNotice] = useState<string | null>(null);
-  const [selectedRoleKey, setSelectedRoleKey] = useState<AgentRoleKey>(LEAD_AGENT_ID);
-  const [selectedTaskId, setSelectedTaskId] = useState<string>("");
-  const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
-  const [roles, setRoles] = useState<AgentRoleRecord[]>([]);
-  const [runs, setRuns] = useState<AgentRunRecord[]>([]);
-  const [connections, setConnections] = useState<AgentConnectionRecord[]>([]);
+  const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(LEAD_AGENT_ID);
+  const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
   const [nativeTools, setNativeTools] = useState<NativeAgentToolStatus[]>([]);
+  const [briefBySession, setBriefBySession] = useState<Record<string, string>>({});
+  const [cliStatusBySession, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
+  const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
+  const injectSeqRef = useRef(1);
 
-  // Quick task creator
-  const [creatingTask, setCreatingTask] = useState(false);
-  const [newTaskTitle, setNewTaskTitle] = useState("");
-  const [newTaskGoal, setNewTaskGoal] = useState("");
+  // One-click Handoff to New Session popover
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoffTool, setHandoffTool] = useState<AgentNativeTool>("codex");
+  const [handoffIntent, setHandoffIntent] = useState<HandoffIntent>("review_fix");
+  const [handoffNote, setHandoffNote] = useState("");
 
-  // Dynamic native specialist creator
-  const [creatingAgent, setCreatingAgent] = useState(false);
-  const [newAgentName, setNewAgentName] = useState("");
-  const [newAgentMandate, setNewAgentMandate] = useState("");
-  const [newAgentNativeTool, setNewAgentNativeTool] = useState<AgentNativeTool | "">("");
-
-  // Zero-API-first Team Planning drawer + optional auxiliary API helper
-  const [planningOpen, setPlanningOpen] = useState(false);
-  const [planGoal, setPlanGoal] = useState("");
-  const [preparedPlanSend, setPreparedPlanSend] = useState<PreparedAgentSend | null>(null);
-  const [activePlanReqId, setActivePlanReqId] = useState<string | null>(null);
-  const [planProposals, setPlanProposals] = useState<AgentSpawnProposal[]>([]);
-  const [planSummaryNote, setPlanSummaryNote] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-
-  // Collapsible Right Shared Context Dock state (controlled by App Header sidebar toggles)
+  // Right Shared Context Dock state
   const [dbSelectionBySource, setDbSelectionBySource] = useState<Record<string, AgentDbContextSelection>>({});
   const [tableFilter, setTableFilter] = useState("");
   const [includeChangedSummary, setIncludeChangedSummary] = useState(true);
@@ -199,6 +156,11 @@ export function AgentsWorkspace({
     },
     [snapshotSourceId],
   );
+
+  const showToast = useCallback((text: string, kind: "ok" | "error" = "ok") => {
+    setToast({ kind, text });
+    window.setTimeout(() => setToast(null), 3000);
+  }, []);
 
   const api = codeReview ?? EMPTY_API;
 
@@ -237,34 +199,18 @@ export function AgentsWorkspace({
 
   const repoKey = activeProject?.key ?? "global-workspace";
   const projectName = activeProject?.name ?? t("agentsWorkspace.globalScope");
-  const baseCommit = changesQuery.data?.git?.baseline ?? activeProject?.baseline ?? null;
   const targetCommit = changesQuery.data?.git?.head ?? activeProject?.baseline ?? null;
-  const currentFingerprint = useMemo(
-    () => computeDiffFingerprint(changedPaths, targetCommit),
-    [changedPaths, targetCommit],
-  );
 
   useEffect(() => {
     let active = true;
     const load = async () => {
-      const [taskList, roleList, runList, connList, detectedTools] = await Promise.all([
-        listAgentTasks(repoKey),
+      const [roleList, detectedTools] = await Promise.all([
         listAgentRoles(repoKey),
-        listAgentRuns(repoKey),
-        listAgentConnections(),
         detectNativeAgentTools(),
       ]);
       if (!active) return;
-      setTasks(taskList);
-      setRoles(roleList);
-      setRuns(runList);
-      setConnections(connList);
+      setSessions(roleList);
       setNativeTools(detectedTools);
-      setSelectedTaskId((current) => (
-        current && taskList.some((item) => item.id === current)
-          ? current
-          : (taskList[0]?.id ?? "")
-      ));
     };
     void load();
     const onChange = () => {
@@ -277,41 +223,39 @@ export function AgentsWorkspace({
     };
   }, [repoKey]);
 
+  // Prefer an installed CLI tool (codex / claude_code) or antigravity as default.
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
-    const firstAvailable = nativeTools.find((tool) => tool.available);
-    return firstAvailable?.id ?? "claude_code";
+    const preferredOrder: AgentNativeTool[] = ["codex", "claude_code", "antigravity", "opencode"];
+    for (const id of preferredOrder) {
+      if (nativeTools.some((tool) => tool.id === id && tool.available)) {
+        return id;
+      }
+    }
+    return "codex";
   }, [nativeTools]);
 
-  const effectiveRoles = useMemo<AgentRoleRecord[]>(() => {
-    const savedLead = roles.find((r) => r.id === LEAD_AGENT_ID || r.isLead);
-    const lead = savedLead
+  const effectiveSessions = useMemo<AgentRoleRecord[]>(() => {
+    const savedLead = sessions.find((r) => r.id === LEAD_AGENT_ID || r.isLead);
+    const lead: AgentRoleRecord = savedLead
       ? {
         ...savedLead,
         id: LEAD_AGENT_ID,
         roleKey: LEAD_AGENT_ID,
         isLead: true,
-        mode: "native_agent" as const,
+        mode: "native_agent",
         nativeTool: savedLead.nativeTool ?? defaultNativeTool,
       }
-      : createLeadAgent(
-        repoKey,
-        t("agentsWorkspace.leadAgent"),
-        t("agentsWorkspace.leadAgentMandate"),
-        defaultNativeTool,
-      );
-    const specialists = roles.filter((r) => r.id !== LEAD_AGENT_ID && !r.isLead);
-    return [lead, ...specialists];
-  }, [defaultNativeTool, repoKey, roles, t]);
+      : createLeadAgent(repoKey, t("agentsWorkspace.mainSession"), "", defaultNativeTool);
+    const extras = sessions.filter((r) => r.id !== LEAD_AGENT_ID && !r.isLead);
+    return [lead, ...extras];
+  }, [defaultNativeTool, repoKey, sessions, t]);
 
-  const activeRoleKey = effectiveRoles.some((r) => r.id === selectedRoleKey)
-    ? selectedRoleKey
-    : LEAD_AGENT_ID;
-  const activeRoleRecord = effectiveRoles.find((r) => r.id === activeRoleKey) ?? effectiveRoles[0];
-  const leadRoleRecord = effectiveRoles[0];
-  const activeTaskRecord = useMemo(
-    () => tasks.find((item) => item.id === selectedTaskId) ?? null,
-    [selectedTaskId, tasks],
+  const activeSession = useMemo<AgentRoleRecord>(
+    () => effectiveSessions.find((s) => s.id === selectedSessionId) ?? effectiveSessions[0],
+    [effectiveSessions, selectedSessionId],
   );
+  const activeTool: AgentNativeTool = activeSession.nativeTool ?? defaultNativeTool;
+  const activeBrief = briefBySession[activeSession.id] ?? activeSession.mandate ?? "";
 
   const logicalDbName = useMemo(
     () => (snapshot ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType) : null),
@@ -339,9 +283,8 @@ export function AgentsWorkspace({
 
   const handleCopy = useCallback((text: string, notice?: string) => {
     void navigator.clipboard?.writeText(text).catch(() => undefined);
-    setCopyNotice(notice ?? t("codeReview.copied"));
-    window.setTimeout(() => setCopyNotice(null), 2600);
-  }, [t]);
+    showToast(notice ?? t("codeReview.copied"), "ok");
+  }, [showToast, t]);
 
   async function handleSelectProject(savedId: string) {
     if (!codeReview?.projects) return;
@@ -349,276 +292,145 @@ export function AgentsWorkspace({
     void currentProjectQuery.refetch();
   }
 
-  async function handleBindProjectFolder(): Promise<string | null> {
-    if (activeWorktreePath) return activeWorktreePath;
-    if (savedProjects.length > 0 && codeReview?.projects) {
-      const first = savedProjects[0];
-      await codeReview.projects.open(first.id);
-      void currentProjectQuery.refetch();
-      return first.path ?? null;
+  async function handleOpenProjectFolder() {
+    if (!codeReview) return;
+    const chosen = await codeReview.choose();
+    if (chosen) {
+      await Promise.all([savedProjectsQuery.refetch(), currentProjectQuery.refetch()]);
     }
-    if (codeReview) {
-      const chosen = await codeReview.choose();
-      if (chosen) {
-        const [projList] = await Promise.all([
-          savedProjectsQuery.refetch(),
-          currentProjectQuery.refetch(),
-        ]);
-        const matched = projList.data?.projects.find((p) => p.id === chosen.savedProjectId);
-        return matched?.path ?? null;
-      }
-    }
-    return null;
   }
 
-  async function handleCreateQuickTask() {
-    const title = newTaskTitle.trim();
-    if (!title) return;
-    const isDirty = changedPaths.length > 0;
-    const next: AgentTaskRecord = {
-      id: generateAgentRecordId("task"),
-      repoKey,
-      title,
-      goal: newTaskGoal.trim(),
-      acceptanceCriteria: "",
-      stage: "plan",
-      revision: 1,
-      deviceWorktreePath: activeWorktreePath,
-      baseCommit,
-      targetCommit,
-      isWorktreeSnapshot: isDirty,
-      diffFingerprint: isDirty ? currentFingerprint : null,
-      contextPaths: changedPaths.slice(0, 10),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    await saveAgentTask(next);
-    setSelectedTaskId(next.id);
-    setNewTaskTitle("");
-    setNewTaskGoal("");
-    setCreatingTask(false);
-  }
-
-  function applyPreset(preset: AgentPresetTemplate) {
-    setNewAgentName(t(preset.labelKey));
-    setNewAgentMandate(preset.mandate);
-    const isPresetAvailable = nativeTools.some((tool) => tool.id === preset.nativeTool && tool.available);
-    setNewAgentNativeTool(isPresetAvailable ? preset.nativeTool : defaultNativeTool);
-  }
-
-  async function handleCreateSpecialist() {
-    const label = newAgentName.trim();
-    if (!label) return;
-    const chosenTool: AgentNativeTool = newAgentNativeTool || defaultNativeTool;
-    const specialist = createSpecialistAgent({
-      repoKey,
-      label,
-      mandate: newAgentMandate.trim(),
+  async function handleChangeSessionTool(nextTool: AgentNativeTool) {
+    await saveAgentRole({
+      ...activeSession,
       mode: "native_agent",
-      nativeTool: chosenTool,
+      nativeTool: nextTool,
+    });
+  }
+
+  async function handleNewBlankSession() {
+    const alternateTool: AgentNativeTool = activeTool === "codex"
+      ? (nativeTools.some((item) => item.id === "claude_code" && item.available) ? "claude_code" : "antigravity")
+      : "codex";
+    const created = createSpecialistAgent({
+      repoKey,
+      label: `${t("agentsWorkspace.newSession")} ${effectiveSessions.length}`,
+      mandate: "",
+      mode: "native_agent",
+      nativeTool: alternateTool,
       createdBy: "user",
     });
-    await saveAgentRole(specialist);
-    setSelectedRoleKey(specialist.id);
-    setNewAgentName("");
-    setNewAgentMandate("");
-    setNewAgentNativeTool("");
-    setCreatingAgent(false);
+    await saveAgentRole(created);
+    setSelectedSessionId(created.id);
   }
 
-  async function handleRemoveSpecialist(roleId: string) {
-    if (roleId === LEAD_AGENT_ID) return;
-    await deleteAgentRole(repoKey, roleId);
-    if (selectedRoleKey === roleId) {
-      setSelectedRoleKey(LEAD_AGENT_ID);
+  async function handleCloseSession(sessionId: string) {
+    if (sessionId === LEAD_AGENT_ID) return;
+    await deleteAgentRole(repoKey, sessionId);
+    if (selectedSessionId === sessionId) {
+      setSelectedSessionId(LEAD_AGENT_ID);
     }
   }
 
-  async function handleAdoptProposal(proposal: AgentSpawnProposal) {
-    const existing = effectiveRoles.find(
-      (r) => r.label.trim().toLowerCase() === proposal.label.trim().toLowerCase(),
-    );
-    if (existing) {
-      setSelectedRoleKey(existing.id);
-      return;
-    }
-    const specialist = createSpecialistAgent({
+  function openHandoffPopover() {
+    const suggestedTarget: AgentNativeTool = activeTool === "codex"
+      ? (nativeTools.some((item) => item.id === "claude_code" && item.available) ? "claude_code" : "antigravity")
+      : "codex";
+    setHandoffTool(suggestedTarget);
+    setHandoffOpen((open) => !open);
+  }
+
+  async function handleCreateHandoffSession() {
+    const intentLabel = handoffIntent === "review_fix"
+      ? t("agentsWorkspace.handoffIntentReviewFix")
+      : handoffIntent === "review_spec"
+        ? t("agentsWorkspace.handoffIntentReviewSpec")
+        : t("agentsWorkspace.handoffIntentDevelop");
+
+    const intentInstruction = handoffIntent === "review_fix"
+      ? "Please review the current changes in this repository, identify any bugs, schema mismatches, or regressions, and fix them cleanly."
+      : handoffIntent === "review_spec"
+        ? "Please review the design document / specification produced in the previous session, call out edge cases or missing constraints, and suggest improvements."
+        : "Please implement the agreed design / specification cleanly and verify with tests.";
+
+    const combinedBrief = [
+      `[${intentLabel}]`,
+      handoffNote.trim() ? handoffNote.trim() : intentInstruction,
+    ].join("\n");
+
+    const nextSession = createSpecialistAgent({
       repoKey,
-      label: proposal.label,
-      mandate: proposal.mandate,
+      label: `${intentLabel} · ${NATIVE_TOOL_LABELS[handoffTool]}`,
+      mandate: combinedBrief,
       mode: "native_agent",
-      nativeTool: proposal.nativeTool ?? defaultNativeTool,
-      createdBy: "lead_suggestion",
+      nativeTool: handoffTool,
+      createdBy: "user",
     });
-    await saveAgentRole(specialist);
-    setSelectedRoleKey(specialist.id);
-    setPlanSummaryNote({
-      kind: "ok",
-      text: `${specialist.label} · ${t("agentsWorkspace.proposalAdopted")}`,
-    });
-  }
 
-  function buildCurrentPlanningPrompt(): string {
-    return buildTeamPlanningPrompt({
+    await saveAgentRole(nextSession);
+    setBriefBySession((prev) => ({ ...prev, [nextSession.id]: combinedBrief }));
+    setSelectedSessionId(nextSession.id);
+    setHandoffNote("");
+    setHandoffOpen(false);
+
+    const payload = buildSessionContextPayload({
       projectName,
-      repoKey,
-      goalText: planGoal.trim() || activeTaskRecord?.goal || "",
-      task: activeTaskRecord,
-      installedTools: nativeTools,
-      changedPaths: includeChangedSummary ? changedPaths : [],
+      sessionTitle: nextSession.label,
+      brief: combinedBrief,
+      targetCommit,
+      changedPaths,
+      includeChanged: includeChangedSummary,
       databaseContextMarkdown: compiledDbContext.markdown,
     });
-  }
+    handleCopy(payload, t("agentsWorkspace.copiedContext"));
 
-  function handleCopyPlanPrompt() {
-    const promptText = buildCurrentPlanningPrompt();
-    handleCopy(promptText, t("agentsWorkspace.copiedPlanPrompt"));
-  }
-
-  async function handleOpenLeadForPlanning() {
-    const promptText = buildCurrentPlanningPrompt();
-    handleCopy(promptText, t("agentsWorkspace.copiedPlanPrompt"));
-    const leadTool = leadRoleRecord?.nativeTool ?? defaultNativeTool;
-    const toolStatus = nativeTools.find((item) => item.id === leadTool);
-    let dir = activeWorktreePath ?? activeTaskRecord?.deviceWorktreePath ?? "";
-    if (!dir) {
-      dir = (await handleBindProjectFolder()) ?? "";
-    }
-    if (!dir) {
-      setPlanSummaryNote({ kind: "error", text: t("agentsWorkspace.selectProjectFirst") });
-      return;
-    }
-    try {
-      if (leadTool !== "antigravity" && onOpenInTerminal && !toolStatus?.launchSupported) {
-        onOpenInTerminal({ cwd: dir || undefined });
-      } else {
-        const res = await launchNativeAgentTool(leadTool, dir);
-        setPlanSummaryNote({ kind: "ok", text: res.message });
-      }
-    } catch (error) {
-      setPlanSummaryNote({ kind: "error", text: parseAgentError(error).message });
+    if (isCliTool(handoffTool)) {
+      const seq = injectSeqRef.current + 1;
+      injectSeqRef.current = seq;
+      // Queue context injection after the new CLI session settles.
+      window.setTimeout(() => {
+        setInjectBySession((prev) => ({ ...prev, [nextSession.id]: { seq, text: payload } }));
+      }, 900);
     }
   }
 
-  function handlePrepareAuxApiPlan() {
-    const conn = connections[0];
-    if (!conn) return;
-    const model = conn.defaultModel || conn.availableModels[0] || "";
-    if (!model) return;
-    const endpointHost = extractEndpointHost(conn.endpoint) ?? conn.endpoint;
-    const promptText = buildCurrentPlanningPrompt();
-
-    const contextSummary: AgentContextItemSummary[] = [];
-    if (compiledDbContext.markdown.trim()) {
-      contextSummary.push(...compiledDbContext.summary);
-    }
-    if (includeChangedSummary && changedPaths.length > 0) {
-      contextSummary.push({
-        kind: "diff",
-        path: t("codeReview.agents.changedFilesSummary", { count: changedPaths.length }),
-        truncated: changedPaths.length > 30,
-        charCount: changedPaths.slice(0, 30).join("\n").length,
-      });
-    }
-
-    setPlanSummaryNote(null);
-    setPreparedPlanSend({
-      connectionId: conn.id,
-      connectionName: conn.name,
-      provider: conn.provider,
-      endpoint: conn.endpoint,
-      endpointHost,
-      model,
-      isOverride: false,
-      prompt: promptText,
-      contextText: compiledDbContext.markdown,
-      contextSummary,
-      baseCommit,
+  function handleInjectContextToActive() {
+    const payload = buildSessionContextPayload({
+      projectName,
+      sessionTitle: activeSession.label,
+      brief: activeBrief,
       targetCommit,
+      changedPaths,
+      includeChanged: includeChangedSummary,
+      databaseContextMarkdown: compiledDbContext.markdown,
     });
+    if (isCliTool(activeTool)) {
+      const seq = injectSeqRef.current + 1;
+      injectSeqRef.current = seq;
+      setInjectBySession((prev) => ({ ...prev, [activeSession.id]: { seq, text: payload } }));
+      handleCopy(payload, t("agentsWorkspace.injectedContext"));
+    } else {
+      handleCopy(payload, t("agentsWorkspace.copiedContext"));
+    }
   }
 
-  async function handleConfirmAuxApiPlan() {
-    if (!preparedPlanSend) return;
-    const requestId = generateAgentRecordId("req");
-    const runId = generateAgentRecordId("run");
-    const startedAt = new Date().toISOString();
-
-    const initialRun: AgentRunRecord = {
-      id: runId,
-      repoKey,
-      taskId: selectedTaskId || null,
-      roleId: LEAD_AGENT_ID,
-      roleLabel: leadRoleRecord?.label ?? t("agentsWorkspace.leadAgent"),
-      mode: "model_api",
-      isOverride: false,
-      connectionId: preparedPlanSend.connectionId,
-      connectionName: preparedPlanSend.connectionName,
-      provider: preparedPlanSend.provider,
-      model: preparedPlanSend.model,
-      endpointHost: preparedPlanSend.endpointHost,
-      baseCommit: preparedPlanSend.baseCommit,
-      targetCommit: preparedPlanSend.targetCommit,
-      prompt: preparedPlanSend.prompt,
-      contextSummary: preparedPlanSend.contextSummary,
-      responseText: null,
-      status: "running",
-      errorCode: null,
-      errorMessage: null,
-      startedAt,
-      completedAt: null,
-    };
-
-    setPreparedPlanSend(null);
-    setActivePlanReqId(requestId);
-    setPlanSummaryNote(null);
-    await saveAgentRun(initialRun);
-
-    const messages: AgentChatMessage[] = [
-      {
-        role: "system",
-        content: "You are an auxiliary engineering team planner in Nodal Studio. Recommend native coding tool specialists only when truly helpful, using the ```nodal-agents JSON array format.",
-      },
-      {
-        role: "user",
-        content: preparedPlanSend.prompt,
-      },
-    ];
-
+  async function handleCopyAndOpenAntigravity() {
+    const payload = buildSessionContextPayload({
+      projectName,
+      sessionTitle: activeSession.label,
+      brief: activeBrief,
+      targetCommit,
+      changedPaths,
+      includeChanged: includeChangedSummary,
+      databaseContextMarkdown: compiledDbContext.markdown,
+    });
+    handleCopy(payload, t("agentsWorkspace.copiedContext"));
+    if (!activeWorktreePath) return;
     try {
-      const response = await sendAgentChatCompletion({
-        requestId,
-        connectionId: preparedPlanSend.connectionId,
-        provider: preparedPlanSend.provider,
-        endpoint: preparedPlanSend.endpoint,
-        model: preparedPlanSend.model,
-        messages,
-      });
-      await saveAgentRun({
-        ...initialRun,
-        status: "completed",
-        responseText: response.content,
-        inputTokens: response.inputTokens,
-        outputTokens: response.outputTokens,
-        completedAt: response.completedAt,
-      });
-      const proposals = parseAgentSpawnProposals(response.content);
-      setPlanProposals(proposals);
-      if (proposals.length === 0) {
-        setPlanSummaryNote({ kind: "ok", text: t("agentsWorkspace.leadSingleEnough") });
-      }
+      const res = await launchNativeAgentTool("antigravity", activeWorktreePath);
+      showToast(res.message, "ok");
     } catch (error) {
-      const parsed = parseAgentError(error);
-      await saveAgentRun({
-        ...initialRun,
-        status: parsed.code === "cancelled" ? "cancelled" : "failed",
-        errorCode: parsed.code,
-        errorMessage: parsed.message,
-        completedAt: new Date().toISOString(),
-      });
-      setPlanSummaryNote({ kind: "error", text: parsed.message });
-    } finally {
-      setActivePlanReqId(null);
+      showToast(parseAgentError(error).message, "error");
     }
   }
 
@@ -649,26 +461,20 @@ export function AgentsWorkspace({
     }));
   }
 
-  function getToolLabelWithStatus(toolId: AgentNativeTool): string {
-    const label = NATIVE_TOOL_LABELS[toolId] ?? toolId;
+  function getToolOptionLabel(toolId: AgentNativeTool): string {
+    const label = NATIVE_TOOL_LABELS[toolId];
     const status = nativeTools.find((item) => item.id === toolId);
     if (!status) return label;
     return status.available
-      ? `${label} · ${t("agentsWorkspace.installedBadge")}`
-      : `${label} · ${t("agentsWorkspace.notDetectedBadge")}`;
-  }
-
-  function getRoleEngineSummary(role: AgentRoleRecord): string {
-    const toolId = role.nativeTool ?? defaultNativeTool;
-    return NATIVE_TOOL_LABELS[toolId] ?? toolId;
+      ? `${label} (${t("agentsWorkspace.installedBadge")})`
+      : `${label} (${t("agentsWorkspace.notDetectedBadge")})`;
   }
 
   const savedViews = semantics?.savedViews ?? [];
   const hasDbSelection = dbSelection.selectedViewIds.length > 0
     || dbSelection.selectedTableIds.length > 0
     || dbSelection.selectedOntologyIds.length > 0;
-  const leadToolLabel = NATIVE_TOOL_LABELS[leadRoleRecord?.nativeTool ?? defaultNativeTool];
-  const auxConnection = connections[0] ?? null;
+  const cliSessionsToKeepAlive = effectiveSessions.filter((s) => isCliTool(s.nativeTool ?? defaultNativeTool));
 
   return (
     <section
@@ -677,415 +483,315 @@ export function AgentsWorkspace({
       data-dock-open={contextDockOpen ? "true" : "false"}
       aria-label={t("agentsWorkspace.title")}
     >
-      {/* Left Column: Project Switcher & Task Queue */}
+      {/* Left Column: Projects & Sessions */}
       {sidebarOpen && (
-      <aside id={sidebarId} className="agents-workspace-sidebar" aria-label={t("agentsWorkspace.projectsTitle")}>
-        <header className="agents-workspace-sidebar-header">
-          <div className="agents-workspace-brand">
-            <ActionIcon name="ai" />
-            <h2>{t("agentsWorkspace.title")}</h2>
-          </div>
-          <Button type="button" size="small" onClick={() => setCreatingTask((v) => !v)}>
-            + {t("agentsWorkspace.newTask")}
-          </Button>
-        </header>
+        <aside id={sidebarId} className="agents-workspace-sidebar" aria-label={t("agentsWorkspace.projectsTitle")}>
+          <header className="agents-workspace-sidebar-header">
+            <div className="agents-workspace-brand">
+              <ActionIcon name="ai" />
+              <h2>{t("agentsWorkspace.title")}</h2>
+            </div>
+            <Button type="button" size="small" onClick={() => void handleOpenProjectFolder()}>
+              + {t("agentsWorkspace.openProject")}
+            </Button>
+          </header>
 
-        <div className="agents-workspace-section">
-          <h3>{t("agentsWorkspace.activeProject")}</h3>
-          {savedProjects.length > 0 ? (
-            <ul className="agents-workspace-projects">
-              {savedProjects.map((entry) => {
-                const isSelected = activeProject?.savedProjectId === entry.id;
+          <div className="agents-workspace-section">
+            <h3>{t("agentsWorkspace.activeProject")}</h3>
+            {savedProjects.length > 0 ? (
+              <ul className="agents-workspace-projects">
+                {savedProjects.map((entry) => {
+                  const isSelected = activeProject?.savedProjectId === entry.id;
+                  return (
+                    <li key={entry.id}>
+                      <button
+                        type="button"
+                        className="agents-workspace-project-btn"
+                        aria-current={isSelected ? "true" : undefined}
+                        onClick={() => void handleSelectProject(entry.id)}
+                      >
+                        <ActionIcon name="folder" />
+                        <span className="agents-workspace-project-name">{entry.name}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="agents-workspace-hint">
+                {activeProject ? activeProject.name : t("agentsWorkspace.noProjectHint")}
+              </p>
+            )}
+          </div>
+
+          <div className="agents-workspace-section agents-workspace-tasks-section">
+            <div className="agents-workspace-section-head">
+              <h3>{t("agentsWorkspace.sessionsTitle")}</h3>
+              <button
+                type="button"
+                className="agents-workspace-link-btn"
+                onClick={() => void handleNewBlankSession()}
+              >
+                + {t("agentsWorkspace.newSession")}
+              </button>
+            </div>
+
+            <ul className="agents-workspace-session-list" role="tablist" aria-label={t("agentsWorkspace.sessionsTitle")}>
+              {effectiveSessions.map((session) => {
+                const isSelected = session.id === activeSession.id;
+                const tool = session.nativeTool ?? defaultNativeTool;
+                const liveRunning = cliStatusBySession[session.id] === "running";
                 return (
-                  <li key={entry.id}>
+                  <li key={session.id} className="agents-workspace-session-row" data-selected={isSelected ? "true" : "false"}>
                     <button
                       type="button"
-                      className="agents-workspace-project-btn"
-                      aria-current={isSelected ? "true" : undefined}
-                      onClick={() => void handleSelectProject(entry.id)}
+                      role="tab"
+                      aria-selected={isSelected}
+                      className="agents-workspace-session-btn"
+                      onClick={() => setSelectedSessionId(session.id)}
                     >
-                      <ActionIcon name="folder" />
-                      <span className="agents-workspace-project-name">{entry.name}</span>
+                      <span className="agents-workspace-session-top">
+                        <span className="agents-workspace-session-title">{session.label}</span>
+                        {liveRunning && <span className="agents-workspace-live-dot" aria-hidden="true" />}
+                      </span>
+                      <span className="agents-workspace-session-tool">{NATIVE_TOOL_LABELS[tool]}</span>
                     </button>
+                    {!session.isLead && (
+                      <button
+                        type="button"
+                        className="agents-workspace-agent-remove"
+                        aria-label={`${t("agentsWorkspace.closeSession")}: ${session.label}`}
+                        onClick={() => void handleCloseSession(session.id)}
+                      >
+                        ×
+                      </button>
+                    )}
                   </li>
                 );
               })}
             </ul>
-          ) : (
-            <p className="agents-workspace-hint">
-              {activeProject ? activeProject.name : t("agentsWorkspace.noProjectHint")}
-            </p>
-          )}
-        </div>
-
-        <div className="agents-workspace-section agents-workspace-tasks-section">
-          <div className="agents-workspace-section-head">
-            <h3>{t("agentsWorkspace.taskQueue")}</h3>
-            <span className="agents-workspace-count">{tasks.length}</span>
           </div>
 
-          {creatingTask && (
-            <div className="agents-workspace-quick-task">
-              <input
-                type="text"
-                value={newTaskTitle}
-                placeholder={t("codeReview.agents.handoff.titlePlaceholder")}
-                onChange={(e) => setNewTaskTitle(e.currentTarget.value)}
-              />
-              <textarea
-                rows={2}
-                value={newTaskGoal}
-                placeholder={t("codeReview.agents.handoff.goalPlaceholder")}
-                onChange={(e) => setNewTaskGoal(e.currentTarget.value)}
-              />
-              <div className="agents-workspace-quick-task-actions">
-                <Button type="button" size="small" onClick={() => setCreatingTask(false)}>
-                  {t("codeReview.cancel")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="small"
-                  disabled={!newTaskTitle.trim()}
-                  onClick={() => void handleCreateQuickTask()}
-                >
-                  {t("codeReview.agents.handoff.saveTask")}
-                </Button>
-              </div>
+          {toast && (
+            <div className="agents-workspace-toast" data-kind={toast.kind} role="status">
+              {toast.text}
             </div>
           )}
-
-          {tasks.length === 0 ? (
-            <div className="agents-workspace-empty-sidebar">
-              <p className="agents-workspace-hint">{t("agentsWorkspace.noTasksHint")}</p>
-            </div>
-          ) : (
-            <ul className="agents-workspace-task-list">
-              {tasks.map((task) => {
-                const isSelected = task.id === selectedTaskId;
-                const outdated = isVersionOutdated({
-                  recordedTargetCommit: task.targetCommit,
-                  currentTargetCommit: targetCommit,
-                  isWorktreeSnapshot: task.isWorktreeSnapshot,
-                  recordedDiffFingerprint: task.diffFingerprint,
-                  currentDiffFingerprint: currentFingerprint,
-                });
-                return (
-                  <li key={task.id}>
-                    <button
-                      type="button"
-                      className="agents-workspace-task-card"
-                      aria-current={isSelected ? "true" : undefined}
-                      onClick={() => setSelectedTaskId(task.id)}
-                    >
-                      <div className="agents-workspace-task-top">
-                        <span className="agents-workspace-task-title">{task.title}</span>
-                        <span className="agents-workspace-stage-pill">
-                          {t(`codeReview.agents.handoff.stage.${task.stage}`)}
-                        </span>
-                      </div>
-                      <div className="agents-workspace-task-meta">
-                        <span>{`rev ${task.revision}`}</span>
-                        {task.targetCommit && <span>{task.targetCommit.slice(0, 7)}</span>}
-                        {outdated && (
-                          <span className="agents-workspace-outdated-pill">
-                            {t("agentsWorkspace.outdatedBadge")}
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-
-        {copyNotice && (
-          <div className="agents-workspace-toast" role="status">
-            {copyNotice}
-          </div>
-        )}
-      </aside>
+        </aside>
       )}
 
-      {/* Center Main Stage: Unified Native-First Command Center */}
+      {/* Center Main Stage: Single-Row Session Header + Live Session Canvas */}
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
             <ActionIcon name="folder" />
             <div>
-              <strong>{projectName}</strong>
+              <strong>{activeSession.label}</strong>
               <span>
-                {targetCommit
-                  ? `${targetCommit.slice(0, 8)} · ${t("codeReview.changesLabel")}: ${changedPaths.length}`
-                  : `${t("codeReview.changesLabel")}: ${changedPaths.length}`}
+                {projectName}
+                {targetCommit ? ` · ${targetCommit.slice(0, 8)}` : ""}
                 {logicalDbName ? ` · ${logicalDbName}` : ""}
               </span>
             </div>
           </div>
+
           <div className="agents-workspace-toolbar-actions">
+            <select
+              aria-label={t("agentsWorkspace.nativeToolLabel")}
+              className="agents-workspace-tool-select"
+              value={activeTool}
+              onChange={(e) => void handleChangeSessionTool(e.currentTarget.value as AgentNativeTool)}
+            >
+              {AGENT_NATIVE_TOOLS.map((toolId) => (
+                <option key={toolId} value={toolId}>{getToolOptionLabel(toolId)}</option>
+              ))}
+            </select>
+
             <Button
               type="button"
               size="small"
-              aria-expanded={planningOpen}
-              onClick={() => setPlanningOpen((open) => !open)}
+              onClick={handleInjectContextToActive}
             >
-              ✨ {t("agentsWorkspace.planTeam")}
+              {t("agentsWorkspace.injectContext")}
+            </Button>
+
+            <Button
+              type="button"
+              variant="primary"
+              size="small"
+              aria-expanded={handoffOpen}
+              onClick={openHandoffPopover}
+            >
+              {t("agentsWorkspace.handoffNewSession")}
             </Button>
           </div>
         </header>
 
-        {/* Dynamic Native-First Project Agent Roster */}
-        <div className="agents-workspace-roster-bar">
-          <div
-            className="agents-workspace-roster"
-            role="tablist"
-            aria-label={t("agentsWorkspace.rolePipeline")}
-          >
-            {effectiveRoles.map((role) => {
-              const active = activeRoleKey === role.id;
-              return (
-                <div
-                  key={role.id}
-                  className="agents-workspace-agent-chip"
-                  data-selected={active ? "true" : "false"}
-                  data-lead={role.isLead ? "true" : "false"}
-                >
+        {/* Compact 1-click Handoff Strip (only shown when user clicks "交接新会话") */}
+        {handoffOpen && (
+          <div className="agents-workspace-handoff-strip">
+            <div className="agents-workspace-handoff-row">
+              <span className="agents-workspace-preset-label">{t("agentsWorkspace.handoffTargetLabel")}</span>
+              <select
+                aria-label={t("agentsWorkspace.handoffTargetLabel")}
+                className="agents-workspace-tool-select"
+                value={handoffTool}
+                onChange={(e) => setHandoffTool(e.currentTarget.value as AgentNativeTool)}
+              >
+                {AGENT_NATIVE_TOOLS.map((toolId) => (
+                  <option key={toolId} value={toolId}>{getToolOptionLabel(toolId)}</option>
+                ))}
+              </select>
+              <div className="agents-workspace-preset-chips">
+                {(
+                  [
+                    ["review_fix", "agentsWorkspace.handoffIntentReviewFix"],
+                    ["review_spec", "agentsWorkspace.handoffIntentReviewSpec"],
+                    ["develop", "agentsWorkspace.handoffIntentDevelop"],
+                  ] as const
+                ).map(([intentKey, msgKey]) => (
                   <button
+                    key={intentKey}
                     type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className="agents-workspace-agent-btn"
-                    onClick={() => setSelectedRoleKey(role.id)}
+                    className="agents-workspace-preset-chip"
+                    data-active={handoffIntent === intentKey ? "true" : "false"}
+                    onClick={() => setHandoffIntent(intentKey)}
                   >
-                    <span className="agents-workspace-agent-badge" aria-hidden="true">
-                      {role.isLead ? "★" : "●"}
-                    </span>
-                    <span className="agents-workspace-role-info">
-                      <strong>{role.label}</strong>
-                      <span>{getRoleEngineSummary(role)}</span>
-                    </span>
+                    {t(msgKey)}
                   </button>
-                  {!role.isLead && (
-                    <button
-                      type="button"
-                      className="agents-workspace-agent-remove"
-                      aria-label={`${t("agentsWorkspace.removeAgent")}: ${role.label}`}
-                      title={t("agentsWorkspace.removeAgent")}
-                      onClick={() => void handleRemoveSpecialist(role.id)}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-
-            <button
-              type="button"
-              className="agents-workspace-add-agent-btn"
-              aria-expanded={creatingAgent}
-              onClick={() => setCreatingAgent((open) => !open)}
-            >
-              + {t("agentsWorkspace.addAgent")}
-            </button>
-          </div>
-
-          {/* Native-First Specialist Creator */}
-          {creatingAgent && (
-            <div className="agents-workspace-agent-creator">
-              <div className="agents-workspace-preset-row">
-                <span className="agents-workspace-preset-label">{t("agentsWorkspace.agentPresets")}</span>
-                <div className="agents-workspace-preset-chips">
-                  {AGENT_PRESETS.map((preset) => (
-                    <button
-                      key={preset.key}
-                      type="button"
-                      className="agents-workspace-preset-chip"
-                      onClick={() => applyPreset(preset)}
-                    >
-                      {t(preset.labelKey)}
-                    </button>
-                  ))}
-                </div>
+                ))}
               </div>
+            </div>
+            <div className="agents-workspace-handoff-row">
+              <input
+                type="text"
+                className="agents-workspace-handoff-note"
+                value={handoffNote}
+                placeholder={t("agentsWorkspace.handoffNotePlaceholder")}
+                onChange={(e) => setHandoffNote(e.currentTarget.value)}
+              />
+              <Button type="button" size="small" onClick={() => setHandoffOpen(false)}>
+                {t("codeReview.cancel")}
+              </Button>
+              <Button type="button" variant="primary" size="small" onClick={() => void handleCreateHandoffSession()}>
+                {t("agentsWorkspace.handoffCreate")}
+              </Button>
+            </div>
+          </div>
+        )}
 
-              <div className="agents-workspace-creator-fields">
-                <div className="agents-workspace-creator-row">
-                  <input
-                    type="text"
-                    value={newAgentName}
-                    placeholder={t("agentsWorkspace.agentNamePlaceholder")}
-                    onChange={(e) => setNewAgentName(e.currentTarget.value)}
-                  />
-                  <select
-                    aria-label={t("agentsWorkspace.nativeToolLabel")}
-                    value={newAgentNativeTool || defaultNativeTool}
-                    onChange={(e) => setNewAgentNativeTool(e.currentTarget.value as AgentNativeTool)}
-                  >
-                    {AGENT_NATIVE_TOOLS.map((tool) => (
-                      <option key={tool} value={tool}>{getToolLabelWithStatus(tool)}</option>
-                    ))}
-                  </select>
-                </div>
-                <textarea
-                  rows={2}
-                  value={newAgentMandate}
-                  placeholder={t("agentsWorkspace.agentMandatePlaceholder")}
-                  onChange={(e) => setNewAgentMandate(e.currentTarget.value)}
-                />
-                <div className="agents-workspace-quick-task-actions">
-                  <Button type="button" size="small" onClick={() => setCreatingAgent(false)}>
-                    {t("codeReview.cancel")}
-                  </Button>
+        {/* Session Canvas: Project Empty State OR Live Embedded CLI Terminal OR Clean Antigravity Card */}
+        <div className="agents-workspace-session-canvas">
+          {!activeWorktreePath ? (
+            <div className="agents-workspace-empty-stage">
+              <div className="agents-workspace-empty-icon" aria-hidden="true">
+                <ActionIcon name="folder" />
+              </div>
+              <h3>{t("agentsWorkspace.selectProjectTitle")}</h3>
+              <p>{t("agentsWorkspace.selectProjectDesc")}</p>
+              <div className="agents-workspace-empty-actions">
+                {savedProjects.map((entry) => (
                   <Button
+                    key={entry.id}
                     type="button"
                     variant="primary"
                     size="small"
-                    disabled={!newAgentName.trim()}
-                    onClick={() => void handleCreateSpecialist()}
+                    onClick={() => void handleSelectProject(entry.id)}
                   >
-                    {t("agentsWorkspace.createAgentSubmit")}
+                    {entry.name}
                   </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Zero-API-First Team Planning Drawer + Optional Auxiliary API */}
-          {planningOpen && (
-            <div className="agents-workspace-plan-drawer">
-              <div className="agents-workspace-plan-head">
-                <strong>✨ {t("agentsWorkspace.planTeamTitle")}</strong>
-                <button
-                  type="button"
-                  className="agents-workspace-link-btn"
-                  onClick={() => setPlanningOpen(false)}
-                >
-                  {t("codeReview.cancel")}
-                </button>
-              </div>
-              <p className="agents-workspace-hint">{t("agentsWorkspace.planTeamHint")}</p>
-              <textarea
-                rows={2}
-                value={planGoal}
-                placeholder={t("agentsWorkspace.planGoalPlaceholder")}
-                onChange={(e) => setPlanGoal(e.currentTarget.value)}
-              />
-              <div className="agents-workspace-plan-actions">
-                <Button type="button" size="small" onClick={handleCopyPlanPrompt}>
-                  {t("agentsWorkspace.copyPlanPrompt")}
-                </Button>
+                ))}
                 <Button
                   type="button"
-                  variant="primary"
+                  variant={savedProjects.length === 0 ? "primary" : "secondary"}
                   size="small"
-                  onClick={() => void handleOpenLeadForPlanning()}
+                  onClick={() => void handleOpenProjectFolder()}
                 >
-                  {t("agentsWorkspace.openInLeadTool", { tool: leadToolLabel })}
+                  + {t("agentsWorkspace.openProject")}
                 </Button>
-                {auxConnection ? (
-                  activePlanReqId ? (
-                    <Button
-                      type="button"
-                      variant="danger"
-                      size="small"
-                      onClick={() => void cancelAgentChatRequest(activePlanReqId)}
-                    >
-                      {t("codeReview.agents.cancelRun")}
-                    </Button>
-                  ) : (
-                    <Button type="button" size="small" onClick={handlePrepareAuxApiPlan}>
-                      {t("agentsWorkspace.planWithAuxApi")}
-                    </Button>
-                  )
-                ) : (
-                  <button
-                    type="button"
-                    className="agents-workspace-link-btn"
-                    onClick={onOpenModelSettings}
-                  >
-                    {t("settings.category.model-connections")}
-                  </button>
-                )}
               </div>
-              {!auxConnection && (
-                <p className="agents-workspace-hint">{t("agentsWorkspace.auxApiOptionalHint")}</p>
-              )}
-              {planSummaryNote && (
-                <div className="code-agents-notice" data-kind={planSummaryNote.kind} role="status">
-                  {planSummaryNote.text}
+            </div>
+          ) : (
+            <>
+              {/* Keep all CLI sessions mounted so switching sessions never kills live Codex / Claude Code PTYs */}
+              {cliSessionsToKeepAlive.map((session) => {
+                const tool = session.nativeTool ?? defaultNativeTool;
+                if (!isCliTool(tool)) return null;
+                const isVisible = session.id === activeSession.id;
+                return (
+                  <AgentSessionTerminal
+                    key={`${session.id}:${tool}:${activeWorktreePath}`}
+                    terminalApi={terminal}
+                    tool={tool}
+                    cwd={activeWorktreePath}
+                    visible={isVisible}
+                    colorMode={colorMode}
+                    pendingInject={injectBySession[session.id] ?? null}
+                    onStatusChange={(nextStatus) =>
+                      setCliStatusBySession((prev) => ({ ...prev, [session.id]: nextStatus }))
+                    }
+                    onCopyFallback={(cmd) => handleCopy(cmd, t("codeReview.copied"))}
+                  />
+                );
+              })}
+
+              {/* Clean Single-Card Desktop Handoff when active tool is Google Antigravity */}
+              {activeTool === "antigravity" && (
+                <div className="agents-workspace-desktop-stage">
+                  <div className="agents-workspace-desktop-card">
+                    <div className="agents-workspace-desktop-head">
+                      <strong>Google Antigravity</strong>
+                      <span title={activeWorktreePath}>{activeWorktreePath}</span>
+                    </div>
+
+                    {(compiledDbContext.markdown.trim() || changedPaths.length > 0) && (
+                      <div className="agents-workspace-context-pills">
+                        {compiledDbContext.markdown.trim() && (
+                          <span className="agents-workspace-context-pill">
+                            {t("agentsWorkspace.dbContextMounted", { chars: compiledDbContext.charCount })}
+                          </span>
+                        )}
+                        {includeChangedSummary && changedPaths.length > 0 && (
+                          <span className="agents-workspace-context-pill">
+                            {t("codeReview.agents.changedFilesSummary", { count: changedPaths.length })}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <textarea
+                      className="agents-workspace-desktop-textarea"
+                      rows={7}
+                      value={activeBrief}
+                      placeholder={t("agentsWorkspace.antigravityBriefPlaceholder")}
+                      onChange={(e) => {
+                        const value = e.currentTarget.value;
+                        setBriefBySession((prev) => ({ ...prev, [activeSession.id]: value }));
+                      }}
+                    />
+
+                    <div className="agents-workspace-desktop-actions">
+                      <Button type="button" size="small" onClick={handleInjectContextToActive}>
+                        {t("agentsWorkspace.copyContextOnly")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="small"
+                        onClick={() => void handleCopyAndOpenAntigravity()}
+                      >
+                        {t("agentsWorkspace.copyAndOpenAntigravity")}
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               )}
-              {planProposals.length > 0 && (
-                <ul className="code-agents-proposal-list">
-                  {planProposals.map((proposal) => {
-                    const alreadyExists = effectiveRoles.some(
-                      (r) => r.label.trim().toLowerCase() === proposal.label.trim().toLowerCase(),
-                    );
-                    const toolId = proposal.nativeTool ?? defaultNativeTool;
-                    return (
-                      <li key={proposal.label} className="code-agents-proposal-card">
-                        <div className="code-agents-proposal-meta">
-                          <strong>{proposal.label}</strong>
-                          <span>{NATIVE_TOOL_LABELS[toolId] ?? toolId}</span>
-                        </div>
-                        <p>{proposal.reason || proposal.mandate}</p>
-                        <Button
-                          type="button"
-                          size="small"
-                          variant={alreadyExists ? "secondary" : "primary"}
-                          disabled={alreadyExists}
-                          onClick={() => void handleAdoptProposal(proposal)}
-                        >
-                          {alreadyExists
-                            ? t("agentsWorkspace.proposalAdopted")
-                            : t("agentsWorkspace.adoptProposal")}
-                        </Button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
+            </>
           )}
-        </div>
-
-        {/* Centered Native-First Command Stage */}
-        <div className="agents-workspace-stage">
-          <div className="agents-workspace-stage-inner">
-            {activeRoleRecord?.mandate && (
-              <div className="agents-workspace-active-mandate">
-                <strong>{activeRoleRecord.label}</strong>
-                <span>{activeRoleRecord.mandate}</span>
-              </div>
-            )}
-
-            <AgentHandoffSection
-              projectName={projectName}
-              repoKey={repoKey}
-              worktreePath={activeWorktreePath}
-              roleKey={activeRoleKey}
-              roleLabel={activeRoleRecord?.label ?? t("agentsWorkspace.leadAgent")}
-              changedPaths={changedPaths}
-              baseCommit={baseCommit}
-              targetCommit={targetCommit}
-              runs={runs}
-              controlledTaskId={selectedTaskId}
-              onSelectTaskId={setSelectedTaskId}
-              preferredTool={activeRoleRecord?.nativeTool ?? defaultNativeTool}
-              databaseContextMarkdown={compiledDbContext.markdown}
-              hideTaskSelector
-              onBindProject={handleBindProjectFolder}
-              onCopy={handleCopy}
-              onOpenInTerminal={onOpenInTerminal}
-            />
-          </div>
         </div>
       </div>
 
-      {/* Right Column: Collapsible Shared Context Dock (Database + Code) */}
+      {/* Right Column: Collapsible Shared Context Dock (Database + Code, 0px layout shift) */}
       {contextDockOpen && (
         <aside id={contextDockId} className="agents-workspace-dock" aria-label={t("agentsWorkspace.contextDockTitle")}>
           <section className="agents-workspace-dock-group">
@@ -1264,15 +970,6 @@ export function AgentsWorkspace({
             </div>
           </section>
         </aside>
-      )}
-
-      {preparedPlanSend && (
-        <AgentContextPreviewDialog
-          prepared={preparedPlanSend}
-          sending={activePlanReqId !== null}
-          onConfirm={() => void handleConfirmAuxApiPlan()}
-          onCancel={() => setPreparedPlanSend(null)}
-        />
       )}
     </section>
   );

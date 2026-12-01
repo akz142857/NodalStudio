@@ -1877,6 +1877,7 @@ export function App() {
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <AgentsWorkspace
                 codeReview={platform.codeReview}
+                terminal={hasTerminalWorkspace ? platform.terminal : undefined}
                 snapshot={snapshot}
                 semantics={semantics}
                 ontologyDefinitions={queryOntology.data ?? []}

@@ -906,3 +906,305 @@
   background: var(--ds-accent-soft);
   color: var(--ds-accent);
 }
+
+/* Clean Multi-LLM Session Studio */
+.agents-workspace-session-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agents-workspace-session-row {
+  display: flex;
+  align-items: center;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+}
+
+.agents-workspace-session-row:hover {
+  background: var(--ds-hover);
+}
+
+.agents-workspace-session-row[data-selected="true"] {
+  border-color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.agents-workspace-session-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--ds-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agents-workspace-session-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.agents-workspace-session-title {
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-workspace-session-tool {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agents-workspace-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-accent);
+  flex: none;
+}
+
+.agents-workspace-tool-select {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+}
+
+.agents-workspace-handoff-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--ds-border);
+  background: var(--ds-sidebar);
+  flex: none;
+}
+
+.agents-workspace-handoff-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agents-workspace-handoff-note {
+  flex: 1 1 220px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+}
+
+.agents-workspace-preset-chip[data-active="true"] {
+  border-color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+}
+
+.agents-workspace-session-canvas {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ds-field);
+}
+
+.agents-workspace-empty-stage {
+  margin: auto;
+  max-width: 440px;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.agents-workspace-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--ds-radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+}
+
+.agents-workspace-empty-stage h3 {
+  margin: 0;
+  font-size: var(--ds-text-title);
+  color: var(--ds-text);
+}
+
+.agents-workspace-empty-stage p {
+  margin: 0;
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+  line-height: 1.5;
+}
+
+.agents-workspace-empty-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* Embedded live CLI terminal (Codex / Claude Code / OpenCode) */
+.agent-session-terminal-wrap {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  background: var(--ds-surface);
+}
+
+.agent-session-terminal-wrap[data-visible="false"] {
+  display: none;
+}
+
+.agent-session-xterm {
+  width: 100%;
+  height: 100%;
+}
+
+.agent-session-overlay {
+  position: absolute;
+  inset: auto 16px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-sidebar);
+  box-shadow: var(--ds-shadow);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agent-session-fallback {
+  margin: auto;
+  max-width: 420px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+}
+
+/* Desktop App Card (Google Antigravity) */
+.agents-workspace-desktop-stage {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 28px 24px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.agents-workspace-desktop-card {
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow);
+}
+
+.agents-workspace-desktop-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agents-workspace-desktop-head strong {
+  font-size: var(--ds-text-heading);
+  color: var(--ds-text);
+}
+
+.agents-workspace-desktop-head span {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-workspace-context-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agents-workspace-context-pill {
+  padding: 2px 9px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-workspace-desktop-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.agents-workspace-desktop-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.agents-workspace-toast[data-kind="error"] {
+  border-color: var(--ds-danger);
+  color: var(--ds-danger);
+}
