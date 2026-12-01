@@ -5,6 +5,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "mac-app-store"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(feature = "mac-app-store"))]
+use std::process::Stdio;
+#[cfg(not(feature = "mac-app-store"))]
+use std::sync::OnceLock;
+#[cfg(not(feature = "mac-app-store"))]
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -54,9 +60,83 @@ fn tool_metadata(tool: AgentNativeToolKind) -> (&'static str, &'static str, &'st
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
+static LOGIN_SHELL_PATH: OnceLock<Option<String>> = OnceLock::new();
+
+#[cfg(not(feature = "mac-app-store"))]
+fn probe_login_shell_path() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let shell = if Path::new("/bin/zsh").is_file() {
+            "/bin/zsh"
+        } else if Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            return None;
+        };
+        let mut child = std::process::Command::new(shell)
+            .args(["-lc", "printf \"%s\" \"$PATH\""])
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut buf = String::new();
+                    if let Some(mut out) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = out.read_to_string(&mut buf);
+                    }
+                    let trimmed = buf.trim();
+                    return if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn resolved_shell_path_env() -> Option<String> {
+    let login_path = LOGIN_SHELL_PATH.get_or_init(probe_login_shell_path).clone();
+    let current_path = std::env::var("PATH").ok();
+    match (login_path, current_path) {
+        (Some(lp), Some(cp)) if !cp.is_empty() => Some(format!("{lp}:{cp}")),
+        (Some(lp), _) => Some(lp),
+        (None, cp) => cp,
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path_var) = std::env::var("PATH") {
+    if let Some(path_var) = resolved_shell_path_env() {
         for dir in std::env::split_paths(&path_var) {
             candidates.push(dir.join(binary));
             #[cfg(windows)]
@@ -74,11 +154,22 @@ fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
         if let Ok(home) = std::env::var("HOME") {
             let home_path = PathBuf::from(home);
             candidates.push(home_path.join(".local/bin").join(binary));
+            candidates.push(home_path.join(".claude/local").join(binary));
             candidates.push(home_path.join(".cargo/bin").join(binary));
             candidates.push(home_path.join(".npm-global/bin").join(binary));
         }
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn resolve_native_tool_binary(tool: AgentNativeToolKind) -> Option<PathBuf> {
+    let (_, binary_name, _) = tool_metadata(tool);
+    if tool == AgentNativeToolKind::Antigravity {
+        find_binary_on_system("agy")
+    } else {
+        find_binary_on_system(binary_name)
+    }
 }
 
 #[cfg(not(feature = "mac-app-store"))]

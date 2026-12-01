@@ -2,6 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
+import {
+  cancelAgentCliTurn,
+  listenAgentCliTurnEvents,
+  runAgentCliTurn,
+} from "../../platform/agent-cli-driver";
 import { parseAgentError } from "../../platform/agent-models";
 import {
   detectNativeAgentTools,
@@ -18,14 +23,18 @@ import {
   createLeadAgent,
   createSpecialistAgent,
   deleteAgentRole,
+  generateAgentRecordId,
   listAgentRoles,
+  listAgentRuns,
   saveAgentRole,
+  saveAgentRun,
 } from "../code-view/agents/agent-storage";
 import {
   AGENT_NATIVE_TOOLS,
   LEAD_AGENT_ID,
   type AgentNativeTool,
   type AgentRoleRecord,
+  type AgentRunRecord,
 } from "../code-view/agents/agent-types";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { AgentSessionTerminal, type PendingTerminalInject } from "./AgentSessionTerminal";
@@ -63,45 +72,39 @@ const DB_ENGINE_LABELS: Record<DatabaseSnapshot["database"]["databaseType"], str
 
 type HandoffIntent = "review_fix" | "review_spec" | "develop";
 
+interface LiveTurnStream {
+  requestId: string;
+  sessionId: string;
+  tool: AgentNativeTool;
+  prompt: string;
+  text: string;
+  toolsUsed: string[];
+}
+
 function isCliTool(tool: AgentNativeTool): tool is Exclude<AgentNativeTool, "antigravity"> {
   return tool !== "antigravity";
 }
 
-function buildSessionContextPayload(params: {
-  projectName: string;
-  sessionTitle: string;
-  brief: string;
-  targetCommit: string | null;
+function buildContextPromptSuffix(params: {
   changedPaths: readonly string[];
   includeChanged: boolean;
   databaseContextMarkdown: string;
 }): string {
-  const lines: string[] = [];
-  if (params.brief.trim()) {
-    lines.push(params.brief.trim());
-  }
-  const meta: string[] = [`Project: ${params.projectName}`, `Session: ${params.sessionTitle}`];
-  if (params.targetCommit) {
-    meta.push(`HEAD: ${params.targetCommit.slice(0, 10)}`);
-  }
-  lines.push("", `---`, meta.join(" · "));
+  const parts: string[] = [];
   if (params.includeChanged && params.changedPaths.length > 0) {
-    lines.push(
-      "",
-      `### Changed Files (${params.changedPaths.length})`,
-      ...params.changedPaths.slice(0, 40).map((p) => `- \`${p}\``),
+    parts.push(
+      `### Changed Files (${params.changedPaths.length})\n${params.changedPaths.slice(0, 40).map((p) => `- \`${p}\``).join("\n")}`,
     );
   }
   if (params.databaseContextMarkdown.trim()) {
-    lines.push("", params.databaseContextMarkdown.trim());
+    parts.push(params.databaseContextMarkdown.trim());
   }
-  return lines.join("\n").trim();
+  return parts.length > 0 ? `\n\n---\nContext:\n${parts.join("\n\n")}` : "";
 }
 
 export function AgentsWorkspace({
   codeReview,
   terminal,
-  colorMode = "light",
   snapshot,
   semantics,
   ontologyDefinitions = [],
@@ -112,7 +115,6 @@ export function AgentsWorkspace({
 }: {
   codeReview?: CodeReviewPlatform;
   terminal?: TerminalPlatform;
-  colorMode?: "light" | "dark";
   snapshot?: DatabaseSnapshot;
   semantics?: SemanticBundle;
   ontologyDefinitions?: readonly ConfirmedDefinition[];
@@ -127,11 +129,18 @@ export function AgentsWorkspace({
   const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(LEAD_AGENT_ID);
   const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
+  const [runs, setRuns] = useState<AgentRunRecord[]>([]);
   const [nativeTools, setNativeTools] = useState<NativeAgentToolStatus[]>([]);
-  const [briefBySession, setBriefBySession] = useState<Record<string, string>>({});
+  const [viewMode, setViewMode] = useState<"chat" | "terminal">("chat");
+
+  // Chat input & live streaming state per session
+  const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
+  const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>({});
+  const [liveTurn, setLiveTurn] = useState<LiveTurnStream | null>(null);
   const [cliStatusBySession, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
+  const streamEndRef = useRef<HTMLDivElement>(null);
 
   // One-click Handoff to New Session popover
   const [handoffOpen, setHandoffOpen] = useState(false);
@@ -199,17 +208,20 @@ export function AgentsWorkspace({
 
   const repoKey = activeProject?.key ?? "global-workspace";
   const projectName = activeProject?.name ?? t("agentsWorkspace.globalScope");
+  const baseCommit = changesQuery.data?.git?.baseline ?? activeProject?.baseline ?? null;
   const targetCommit = changesQuery.data?.git?.head ?? activeProject?.baseline ?? null;
 
   useEffect(() => {
     let active = true;
     const load = async () => {
-      const [roleList, detectedTools] = await Promise.all([
+      const [roleList, runList, detectedTools] = await Promise.all([
         listAgentRoles(repoKey),
+        listAgentRuns(repoKey),
         detectNativeAgentTools(),
       ]);
       if (!active) return;
       setSessions(roleList);
+      setRuns(runList);
       setNativeTools(detectedTools);
     };
     void load();
@@ -223,9 +235,40 @@ export function AgentsWorkspace({
     };
   }, [repoKey]);
 
-  // Prefer an installed CLI tool (codex / claude_code) or antigravity as default.
+  // Subscribe to real-time NDJSON streaming events from Rust CLI driver.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listenAgentCliTurnEvents((ev) => {
+      setLiveTurn((current) => {
+        if (!current || current.requestId !== ev.requestId) return current;
+        if (ev.kind === "session" && ev.providerSessionId) {
+          setProviderSessionIdBySession((prev) => ({
+            ...prev,
+            [current.sessionId]: ev.providerSessionId!,
+          }));
+          return current;
+        }
+        if (ev.kind === "delta" && ev.text) {
+          return { ...current, text: current.text + ev.text };
+        }
+        if (ev.kind === "tool" && ev.toolName) {
+          const nextTools = current.toolsUsed.includes(ev.toolName)
+            ? current.toolsUsed
+            : [...current.toolsUsed.slice(-7), ev.toolName];
+          return { ...current, toolsUsed: nextTools };
+        }
+        return current;
+      });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
-    const preferredOrder: AgentNativeTool[] = ["codex", "claude_code", "antigravity", "opencode"];
+    const preferredOrder: AgentNativeTool[] = ["codex", "claude_code", "opencode", "antigravity"];
     for (const id of preferredOrder) {
       if (nativeTools.some((tool) => tool.id === id && tool.available)) {
         return id;
@@ -255,7 +298,14 @@ export function AgentsWorkspace({
     [effectiveSessions, selectedSessionId],
   );
   const activeTool: AgentNativeTool = activeSession.nativeTool ?? defaultNativeTool;
-  const activeBrief = briefBySession[activeSession.id] ?? activeSession.mandate ?? "";
+  const activeDraft = draftBySession[activeSession.id] ?? "";
+
+  const sessionRuns = useMemo(
+    () => runs
+      .filter((r) => r.roleId === activeSession.id)
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt)),
+    [activeSession.id, runs],
+  );
 
   const logicalDbName = useMemo(
     () => (snapshot ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType) : null),
@@ -310,7 +360,7 @@ export function AgentsWorkspace({
 
   async function handleNewBlankSession() {
     const alternateTool: AgentNativeTool = activeTool === "codex"
-      ? (nativeTools.some((item) => item.id === "claude_code" && item.available) ? "claude_code" : "antigravity")
+      ? (nativeTools.some((item) => item.id === "claude_code" && item.available) ? "claude_code" : "codex")
       : "codex";
     const created = createSpecialistAgent({
       repoKey,
@@ -332,6 +382,100 @@ export function AgentsWorkspace({
     }
   }
 
+  async function executeStreamingTurn(params: {
+    session: AgentRoleRecord;
+    tool: Exclude<AgentNativeTool, "antigravity">;
+    userMessage: string;
+  }) {
+    if (!activeWorktreePath) return;
+    const cleanPrompt = params.userMessage.trim();
+    if (!cleanPrompt || liveTurn) return;
+
+    const requestId = generateAgentRecordId("cli");
+    const runId = generateAgentRecordId("run");
+    const startedAt = new Date().toISOString();
+    const fullPrompt = cleanPrompt + buildContextPromptSuffix({
+      changedPaths,
+      includeChanged: includeChangedSummary,
+      databaseContextMarkdown: compiledDbContext.markdown,
+    });
+
+    const initialRun: AgentRunRecord = {
+      id: runId,
+      repoKey,
+      roleId: params.session.id,
+      roleLabel: params.session.label,
+      mode: "native_agent",
+      nativeTool: params.tool,
+      isOverride: false,
+      connectionId: null,
+      connectionName: NATIVE_TOOL_LABELS[params.tool],
+      provider: null,
+      model: null,
+      endpointHost: null,
+      baseCommit,
+      targetCommit,
+      prompt: cleanPrompt,
+      contextSummary: compiledDbContext.summary,
+      responseText: null,
+      status: "running",
+      errorCode: null,
+      errorMessage: null,
+      startedAt,
+      completedAt: null,
+    };
+
+    setDraftBySession((prev) => ({ ...prev, [params.session.id]: "" }));
+    setLiveTurn({
+      requestId,
+      sessionId: params.session.id,
+      tool: params.tool,
+      prompt: cleanPrompt,
+      text: "",
+      toolsUsed: [],
+    });
+    await saveAgentRun(initialRun);
+
+    try {
+      const result = await runAgentCliTurn({
+        requestId,
+        tool: params.tool,
+        worktreePath: activeWorktreePath,
+        prompt: fullPrompt,
+        providerSessionId: providerSessionIdBySession[params.session.id] ?? null,
+      });
+      if (result.providerSessionId) {
+        setProviderSessionIdBySession((prev) => ({
+          ...prev,
+          [params.session.id]: result.providerSessionId!,
+        }));
+      }
+      await saveAgentRun({
+        ...initialRun,
+        status: "completed",
+        responseText: result.content,
+        completedAt: result.completedAt,
+      });
+    } catch (error) {
+      const parsed = parseAgentError(error);
+      await saveAgentRun({
+        ...initialRun,
+        status: parsed.code === "cancelled" ? "cancelled" : "failed",
+        errorCode: parsed.code,
+        errorMessage: parsed.message,
+        completedAt: new Date().toISOString(),
+      });
+      // Restore draft on failure/cancel so user never loses their prompt.
+      setDraftBySession((prev) => ({ ...prev, [params.session.id]: cleanPrompt }));
+      showToast(parsed.message, "error");
+    } finally {
+      setLiveTurn(null);
+      window.setTimeout(() => {
+        streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, 60);
+    }
+  }
+
   function openHandoffPopover() {
     const suggestedTarget: AgentNativeTool = activeTool === "codex"
       ? (nativeTools.some((item) => item.id === "claude_code" && item.available) ? "claude_code" : "antigravity")
@@ -348,83 +492,46 @@ export function AgentsWorkspace({
         : t("agentsWorkspace.handoffIntentDevelop");
 
     const intentInstruction = handoffIntent === "review_fix"
-      ? "Please review the current changes in this repository, identify any bugs, schema mismatches, or regressions, and fix them cleanly."
+      ? "Review the current changes in this repository, identify any bugs, schema mismatches, or regressions, and fix them cleanly."
       : handoffIntent === "review_spec"
-        ? "Please review the design document / specification produced in the previous session, call out edge cases or missing constraints, and suggest improvements."
-        : "Please implement the agreed design / specification cleanly and verify with tests.";
+        ? "Review the design document and plan in this repository, call out edge cases or missing constraints, and suggest improvements."
+        : "Implement the agreed specification cleanly and verify with tests.";
 
-    const combinedBrief = [
-      `[${intentLabel}]`,
-      handoffNote.trim() ? handoffNote.trim() : intentInstruction,
-    ].join("\n");
+    const combinedPrompt = handoffNote.trim()
+      ? `[${intentLabel}] ${handoffNote.trim()}\n\n${intentInstruction}`
+      : `[${intentLabel}] ${intentInstruction}`;
 
     const nextSession = createSpecialistAgent({
       repoKey,
       label: `${intentLabel} · ${NATIVE_TOOL_LABELS[handoffTool]}`,
-      mandate: combinedBrief,
+      mandate: combinedPrompt,
       mode: "native_agent",
       nativeTool: handoffTool,
       createdBy: "user",
     });
 
     await saveAgentRole(nextSession);
-    setBriefBySession((prev) => ({ ...prev, [nextSession.id]: combinedBrief }));
     setSelectedSessionId(nextSession.id);
     setHandoffNote("");
     setHandoffOpen(false);
 
-    const payload = buildSessionContextPayload({
-      projectName,
-      sessionTitle: nextSession.label,
-      brief: combinedBrief,
-      targetCommit,
-      changedPaths,
-      includeChanged: includeChangedSummary,
-      databaseContextMarkdown: compiledDbContext.markdown,
-    });
-    handleCopy(payload, t("agentsWorkspace.copiedContext"));
-
-    if (isCliTool(handoffTool)) {
-      const seq = injectSeqRef.current + 1;
-      injectSeqRef.current = seq;
-      // Queue context injection after the new CLI session settles.
-      window.setTimeout(() => {
-        setInjectBySession((prev) => ({ ...prev, [nextSession.id]: { seq, text: payload } }));
-      }, 900);
+    if (isCliTool(handoffTool) && activeWorktreePath && viewMode === "chat") {
+      await executeStreamingTurn({
+        session: nextSession,
+        tool: handoffTool,
+        userMessage: combinedPrompt,
+      });
+    } else if (handoffTool === "antigravity" && activeWorktreePath) {
+      try {
+        const res = await launchNativeAgentTool("antigravity", activeWorktreePath);
+        showToast(res.message, "ok");
+      } catch (error) {
+        showToast(parseAgentError(error).message, "error");
+      }
     }
   }
 
-  function handleInjectContextToActive() {
-    const payload = buildSessionContextPayload({
-      projectName,
-      sessionTitle: activeSession.label,
-      brief: activeBrief,
-      targetCommit,
-      changedPaths,
-      includeChanged: includeChangedSummary,
-      databaseContextMarkdown: compiledDbContext.markdown,
-    });
-    if (isCliTool(activeTool)) {
-      const seq = injectSeqRef.current + 1;
-      injectSeqRef.current = seq;
-      setInjectBySession((prev) => ({ ...prev, [activeSession.id]: { seq, text: payload } }));
-      handleCopy(payload, t("agentsWorkspace.injectedContext"));
-    } else {
-      handleCopy(payload, t("agentsWorkspace.copiedContext"));
-    }
-  }
-
-  async function handleCopyAndOpenAntigravity() {
-    const payload = buildSessionContextPayload({
-      projectName,
-      sessionTitle: activeSession.label,
-      brief: activeBrief,
-      targetCommit,
-      changedPaths,
-      includeChanged: includeChangedSummary,
-      databaseContextMarkdown: compiledDbContext.markdown,
-    });
-    handleCopy(payload, t("agentsWorkspace.copiedContext"));
+  async function handleOpenAntigravityApp() {
     if (!activeWorktreePath) return;
     try {
       const res = await launchNativeAgentTool("antigravity", activeWorktreePath);
@@ -432,6 +539,19 @@ export function AgentsWorkspace({
     } catch (error) {
       showToast(parseAgentError(error).message, "error");
     }
+  }
+
+  function handleInjectIntoTerminal() {
+    const suffix = buildContextPromptSuffix({
+      changedPaths,
+      includeChanged: includeChangedSummary,
+      databaseContextMarkdown: compiledDbContext.markdown,
+    }).trim();
+    if (!suffix) return;
+    const seq = injectSeqRef.current + 1;
+    injectSeqRef.current = seq;
+    setInjectBySession((prev) => ({ ...prev, [activeSession.id]: { seq, text: suffix } }));
+    handleCopy(suffix, t("agentsWorkspace.injectedContext"));
   }
 
   function toggleViewId(id: string) {
@@ -475,6 +595,11 @@ export function AgentsWorkspace({
     || dbSelection.selectedTableIds.length > 0
     || dbSelection.selectedOntologyIds.length > 0;
   const cliSessionsToKeepAlive = effectiveSessions.filter((s) => isCliTool(s.nativeTool ?? defaultNativeTool));
+  const starterPrompts = [
+    t("agentsWorkspace.starter.plan"),
+    t("agentsWorkspace.starter.review"),
+    t("agentsWorkspace.starter.schema"),
+  ];
 
   return (
     <section
@@ -540,7 +665,7 @@ export function AgentsWorkspace({
               {effectiveSessions.map((session) => {
                 const isSelected = session.id === activeSession.id;
                 const tool = session.nativeTool ?? defaultNativeTool;
-                const liveRunning = cliStatusBySession[session.id] === "running";
+                const liveRunning = liveTurn?.sessionId === session.id || cliStatusBySession[session.id] === "running";
                 return (
                   <li key={session.id} className="agents-workspace-session-row" data-selected={isSelected ? "true" : "false"}>
                     <button
@@ -580,7 +705,7 @@ export function AgentsWorkspace({
         </aside>
       )}
 
-      {/* Center Main Stage: Single-Row Session Header + Live Session Canvas */}
+      {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
@@ -607,13 +732,32 @@ export function AgentsWorkspace({
               ))}
             </select>
 
-            <Button
-              type="button"
-              size="small"
-              onClick={handleInjectContextToActive}
-            >
-              {t("agentsWorkspace.injectContext")}
-            </Button>
+            {isCliTool(activeTool) && (
+              <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "chat"}
+                  onClick={() => setViewMode("chat")}
+                >
+                  {t("agentsWorkspace.viewModeChat")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "terminal"}
+                  onClick={() => setViewMode("terminal")}
+                >
+                  {t("agentsWorkspace.viewModeTerminal")}
+                </button>
+              </div>
+            )}
+
+            {isCliTool(activeTool) && viewMode === "terminal" && (
+              <Button type="button" size="small" onClick={handleInjectIntoTerminal}>
+                {t("agentsWorkspace.injectContext")}
+              </Button>
+            )}
 
             <Button
               type="button"
@@ -627,7 +771,7 @@ export function AgentsWorkspace({
           </div>
         </header>
 
-        {/* Compact 1-click Handoff Strip (only shown when user clicks "交接新会话") */}
+        {/* Compact 1-click Handoff Strip */}
         {handoffOpen && (
           <div className="agents-workspace-handoff-strip">
             <div className="agents-workspace-handoff-row">
@@ -674,13 +818,13 @@ export function AgentsWorkspace({
                 {t("codeReview.cancel")}
               </Button>
               <Button type="button" variant="primary" size="small" onClick={() => void handleCreateHandoffSession()}>
-                {t("agentsWorkspace.handoffCreate")}
+                {t("agentsWorkspace.handoffAutoStart")}
               </Button>
             </div>
           </div>
         )}
 
-        {/* Session Canvas: Project Empty State OR Live Embedded CLI Terminal OR Clean Antigravity Card */}
+        {/* Session Canvas */}
         <div className="agents-workspace-session-canvas">
           {!activeWorktreePath ? (
             <div className="agents-workspace-empty-stage">
@@ -711,21 +855,186 @@ export function AgentsWorkspace({
                 </Button>
               </div>
             </div>
+          ) : activeTool === "antigravity" ? (
+            <div className="agents-workspace-empty-stage">
+              <div className="agents-workspace-empty-icon" aria-hidden="true">
+                <ActionIcon name="ai" />
+              </div>
+              <h3>Google Antigravity</h3>
+              <p>{t("agentsWorkspace.antigravityAppNote")}</p>
+              <div className="agents-workspace-empty-actions">
+                <Button type="button" variant="primary" size="small" onClick={() => void handleOpenAntigravityApp()}>
+                  {t("agentsWorkspace.openAntigravityApp")}
+                </Button>
+              </div>
+            </div>
           ) : (
             <>
-              {/* Keep all CLI sessions mounted so switching sessions never kills live Codex / Claude Code PTYs */}
-              {cliSessionsToKeepAlive.map((session) => {
+              {/* Streaming Apple-Native Chat Mode (Default for Codex / Claude Code / OpenCode) */}
+              {viewMode === "chat" && (
+                <div className="agents-chat-studio">
+                  <div className="agents-chat-stream">
+                    <div className="agents-chat-stream-inner">
+                      {sessionRuns.length === 0 && !liveTurn ? (
+                        <div className="agents-chat-hero">
+                          <div className="agents-workspace-empty-icon" aria-hidden="true">
+                            <ActionIcon name="ai" />
+                          </div>
+                          <h3>{NATIVE_TOOL_LABELS[activeTool]}</h3>
+                          <p>{t("agentsWorkspace.localSubHint")}</p>
+                          <div className="agents-chat-starters">
+                            {starterPrompts.map((starter) => (
+                              <button
+                                key={starter}
+                                type="button"
+                                className="agents-workspace-preset-chip"
+                                onClick={() => setDraftBySession((prev) => ({ ...prev, [activeSession.id]: starter }))}
+                              >
+                                {starter}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="agents-chat-messages">
+                          {sessionRuns.map((run) => {
+                            const isLiveThisRun = liveTurn && run.status === "running" && liveTurn.sessionId === activeSession.id;
+                            const replyText = isLiveThisRun ? liveTurn.text : (run.responseText ?? "");
+                            return (
+                              <div key={run.id} className="agents-chat-turn">
+                                <div className="agents-chat-bubble-user">
+                                  <p>{run.prompt}</p>
+                                </div>
+                                <div className="agents-chat-bubble-assistant" data-status={run.status}>
+                                  <div className="agents-chat-assistant-head">
+                                    <strong>{run.connectionName ?? NATIVE_TOOL_LABELS[activeTool]}</strong>
+                                    {run.targetCommit && <span>{run.targetCommit.slice(0, 8)}</span>}
+                                    <span className="agents-chat-status-pill" data-status={run.status}>
+                                      {t(`codeReview.agents.status.${run.status}`)}
+                                    </span>
+                                  </div>
+                                  {isLiveThisRun && liveTurn.toolsUsed.length > 0 && (
+                                    <div className="agents-workspace-context-pills">
+                                      {liveTurn.toolsUsed.map((toolName) => (
+                                        <span key={toolName} className="agents-workspace-context-pill">
+                                          {toolName}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {replyText ? (
+                                    <pre className="agents-chat-reply">{replyText}</pre>
+                                  ) : isLiveThisRun ? (
+                                    <p className="agents-chat-thinking">
+                                      {t("agentsWorkspace.streamingThinking", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                                    </p>
+                                  ) : null}
+                                  {run.errorMessage && (
+                                    <p className="agents-chat-error">{run.errorMessage}</p>
+                                  )}
+                                  {replyText && !isLiveThisRun && (
+                                    <div className="agents-chat-reply-actions">
+                                      <Button
+                                        type="button"
+                                        size="small"
+                                        onClick={() => handleCopy(replyText, t("codeReview.agents.responseCopied"))}
+                                      >
+                                        {t("codeReview.copy")}
+                                      </Button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                          <div ref={streamEndRef} />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Docked Apple Composer */}
+                  <div className="agents-chat-composer-wrap">
+                    <div className="agents-chat-composer-card">
+                      {(compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
+                        <div className="agents-workspace-context-pills">
+                          {compiledDbContext.markdown.trim() && (
+                            <span className="agents-workspace-context-pill">
+                              {t("agentsWorkspace.dbContextMounted", { chars: compiledDbContext.charCount })}
+                            </span>
+                          )}
+                          {includeChangedSummary && changedPaths.length > 0 && (
+                            <span className="agents-workspace-context-pill">
+                              {t("codeReview.agents.changedFilesSummary", { count: changedPaths.length })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <textarea
+                        className="agents-chat-input"
+                        rows={3}
+                        value={activeDraft}
+                        placeholder={t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                        onChange={(e) => {
+                          const value = e.currentTarget.value;
+                          setDraftBySession((prev) => ({ ...prev, [activeSession.id]: value }));
+                        }}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && activeDraft.trim() && !liveTurn) {
+                            e.preventDefault();
+                            void executeStreamingTurn({
+                              session: activeSession,
+                              tool: activeTool,
+                              userMessage: activeDraft,
+                            });
+                          }
+                        }}
+                      />
+
+                      <div className="agents-chat-composer-footer">
+                        <span className="agents-chat-sub-hint">{t("agentsWorkspace.localSubHint")}</span>
+                        {liveTurn ? (
+                          <Button
+                            type="button"
+                            variant="danger"
+                            size="small"
+                            onClick={() => void cancelAgentCliTurn(liveTurn.requestId)}
+                          >
+                            {t("agentsWorkspace.stopRun")}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="small"
+                            disabled={!activeDraft.trim()}
+                            onClick={() => void executeStreamingTurn({
+                              session: activeSession,
+                              tool: activeTool,
+                              userMessage: activeDraft,
+                            })}
+                          >
+                            {t("agentsWorkspace.sendMessage")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Optional Embedded Live Terminal Mode (kept alive when opened) */}
+              {viewMode === "terminal" && cliSessionsToKeepAlive.map((session) => {
                 const tool = session.nativeTool ?? defaultNativeTool;
                 if (!isCliTool(tool)) return null;
-                const isVisible = session.id === activeSession.id;
                 return (
                   <AgentSessionTerminal
                     key={`${session.id}:${tool}:${activeWorktreePath}`}
                     terminalApi={terminal}
                     tool={tool}
                     cwd={activeWorktreePath}
-                    visible={isVisible}
-                    colorMode={colorMode}
+                    visible={session.id === activeSession.id}
                     pendingInject={injectBySession[session.id] ?? null}
                     onStatusChange={(nextStatus) =>
                       setCliStatusBySession((prev) => ({ ...prev, [session.id]: nextStatus }))
@@ -734,58 +1043,6 @@ export function AgentsWorkspace({
                   />
                 );
               })}
-
-              {/* Clean Single-Card Desktop Handoff when active tool is Google Antigravity */}
-              {activeTool === "antigravity" && (
-                <div className="agents-workspace-desktop-stage">
-                  <div className="agents-workspace-desktop-card">
-                    <div className="agents-workspace-desktop-head">
-                      <strong>Google Antigravity</strong>
-                      <span title={activeWorktreePath}>{activeWorktreePath}</span>
-                    </div>
-
-                    {(compiledDbContext.markdown.trim() || changedPaths.length > 0) && (
-                      <div className="agents-workspace-context-pills">
-                        {compiledDbContext.markdown.trim() && (
-                          <span className="agents-workspace-context-pill">
-                            {t("agentsWorkspace.dbContextMounted", { chars: compiledDbContext.charCount })}
-                          </span>
-                        )}
-                        {includeChangedSummary && changedPaths.length > 0 && (
-                          <span className="agents-workspace-context-pill">
-                            {t("codeReview.agents.changedFilesSummary", { count: changedPaths.length })}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <textarea
-                      className="agents-workspace-desktop-textarea"
-                      rows={7}
-                      value={activeBrief}
-                      placeholder={t("agentsWorkspace.antigravityBriefPlaceholder")}
-                      onChange={(e) => {
-                        const value = e.currentTarget.value;
-                        setBriefBySession((prev) => ({ ...prev, [activeSession.id]: value }));
-                      }}
-                    />
-
-                    <div className="agents-workspace-desktop-actions">
-                      <Button type="button" size="small" onClick={handleInjectContextToActive}>
-                        {t("agentsWorkspace.copyContextOnly")}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="primary"
-                        size="small"
-                        onClick={() => void handleCopyAndOpenAntigravity()}
-                      >
-                        {t("agentsWorkspace.copyAndOpenAntigravity")}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              )}
             </>
           )}
         </div>

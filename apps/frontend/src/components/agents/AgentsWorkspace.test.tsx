@@ -92,7 +92,7 @@ describe("AgentsWorkspace Multi-LLM Session Studio", () => {
 
     // Handoff to a new Review & Fix session
     fireEvent.click(screen.getByRole("button", { name: "Handoff to New Session" }));
-    fireEvent.click(screen.getByRole("button", { name: "Create & Switch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create & Run" }));
 
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: /Review & Fix/ })).toBeTruthy();
