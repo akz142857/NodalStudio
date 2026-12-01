@@ -18,6 +18,7 @@ import type { CodeReviewPlatform, CodeReviewProject } from "../../platform/code-
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
+import { IconButton } from "../IconButton";
 import { AgentContextPreviewDialog, type PreparedAgentSend } from "../code-view/agents/AgentContextPreviewDialog";
 import { AgentHandoffSection } from "../code-view/agents/AgentHandoffSection";
 import {
@@ -342,6 +343,28 @@ export function AgentsWorkspace({
     void currentProjectQuery.refetch();
   }
 
+  async function handleBindProjectFolder(): Promise<string | null> {
+    if (activeWorktreePath) return activeWorktreePath;
+    if (savedProjects.length > 0 && codeReview?.projects) {
+      const first = savedProjects[0];
+      await codeReview.projects.open(first.id);
+      void currentProjectQuery.refetch();
+      return first.path ?? null;
+    }
+    if (codeReview) {
+      const chosen = await codeReview.choose();
+      if (chosen) {
+        const [projList] = await Promise.all([
+          savedProjectsQuery.refetch(),
+          currentProjectQuery.refetch(),
+        ]);
+        const matched = projList.data?.projects.find((p) => p.id === chosen.savedProjectId);
+        return matched?.path ?? null;
+      }
+    }
+    return null;
+  }
+
   async function handleCreateQuickTask() {
     const title = newTaskTitle.trim();
     if (!title) return;
@@ -451,7 +474,14 @@ export function AgentsWorkspace({
     handleCopy(promptText, t("agentsWorkspace.copiedPlanPrompt"));
     const leadTool = leadRoleRecord?.nativeTool ?? defaultNativeTool;
     const toolStatus = nativeTools.find((item) => item.id === leadTool);
-    const dir = activeWorktreePath ?? activeTaskRecord?.deviceWorktreePath ?? "";
+    let dir = activeWorktreePath ?? activeTaskRecord?.deviceWorktreePath ?? "";
+    if (!dir) {
+      dir = (await handleBindProjectFolder()) ?? "";
+    }
+    if (!dir) {
+      setPlanSummaryNote({ kind: "error", text: t("agentsWorkspace.selectProjectFirst") });
+      return;
+    }
     try {
       if (leadTool !== "antigravity" && onOpenInTerminal && !toolStatus?.launchSupported) {
         onOpenInTerminal({ cwd: dir || undefined });
@@ -794,14 +824,13 @@ export function AgentsWorkspace({
             >
               ✨ {t("agentsWorkspace.planTeam")}
             </Button>
-            <Button
-              type="button"
-              size="small"
+            <IconButton
+              icon="sidebarRight"
+              label={t("agentsWorkspace.toggleContextDock")}
               aria-pressed={contextDockOpen}
+              className="agents-workspace-icon-toggle"
               onClick={() => setContextDockOpen((open) => !open)}
-            >
-              {t("agentsWorkspace.toggleContextDock")}
-            </Button>
+            />
           </div>
         </header>
 
@@ -1046,6 +1075,7 @@ export function AgentsWorkspace({
               preferredTool={activeRoleRecord?.nativeTool ?? defaultNativeTool}
               databaseContextMarkdown={compiledDbContext.markdown}
               hideTaskSelector
+              onBindProject={handleBindProjectFolder}
               onCopy={handleCopy}
               onOpenInTerminal={onOpenInTerminal}
             />

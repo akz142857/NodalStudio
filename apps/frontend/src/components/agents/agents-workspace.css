@@ -867,3 +867,15 @@
   font-size: var(--ds-text-control);
   color: var(--ds-text);
 }
+
+.agents-workspace-icon-toggle {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-secondary);
+}
+
+.agents-workspace-icon-toggle[aria-pressed="true"] {
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+}

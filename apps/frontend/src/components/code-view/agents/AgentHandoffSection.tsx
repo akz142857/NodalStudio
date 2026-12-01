@@ -44,6 +44,7 @@ export function AgentHandoffSection({
   preferredTool = null,
   databaseContextMarkdown,
   hideTaskSelector = false,
+  onBindProject,
   onCopy,
   onOpenInTerminal,
 }: {
@@ -62,6 +63,7 @@ export function AgentHandoffSection({
   preferredTool?: AgentNativeTool | null;
   databaseContextMarkdown?: string;
   hideTaskSelector?: boolean;
+  onBindProject?: () => Promise<string | null>;
   onCopy: (text: string, notice?: string) => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
@@ -219,8 +221,18 @@ export function AgentHandoffSection({
   }
 
   async function handleLaunchTool() {
-    const dir = worktreePath ?? activeTask?.deviceWorktreePath ?? "";
+    let dir = worktreePath ?? activeTask?.deviceWorktreePath ?? "";
     setNotice(null);
+    if (!dir && onBindProject) {
+      dir = (await onBindProject()) ?? "";
+    }
+    if (!dir) {
+      setNotice({ kind: "error", text: t("agentsWorkspace.selectProjectFirst") });
+      return;
+    }
+    if (activeTask) {
+      handleCopyHandoff();
+    }
     try {
       if (selectedTool !== "antigravity" && onOpenInTerminal && !selectedToolStatus?.launchSupported) {
         onOpenInTerminal({ cwd: dir || undefined });
@@ -512,14 +524,26 @@ export function AgentHandoffSection({
           </select>
         </div>
         <div className="code-agents-default-row">
-          <Button
-            type="button"
-            size="small"
-            disabled={!selectedToolStatus?.launchSupported && !(selectedTool !== "antigravity" && Boolean(onOpenInTerminal))}
-            onClick={() => void handleLaunchTool()}
-          >
-            {t("codeReview.agents.handoff.launchTool")}
-          </Button>
+          {!worktreePath && !activeTask?.deviceWorktreePath && onBindProject ? (
+            <Button
+              type="button"
+              variant="primary"
+              size="small"
+              onClick={() => void onBindProject()}
+            >
+              {t("agentsWorkspace.chooseProjectFolder")}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="primary"
+              size="small"
+              disabled={!selectedToolStatus?.launchSupported && !(selectedTool !== "antigravity" && Boolean(onOpenInTerminal))}
+              onClick={() => void handleLaunchTool()}
+            >
+              {t("agentsWorkspace.startSession")}
+            </Button>
+          )}
           <Button
             type="button"
             size="small"
