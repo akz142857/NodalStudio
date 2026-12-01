@@ -116,8 +116,13 @@ describe("AgentsWorkspace Dynamic Lead + Specialist Command Center", () => {
     expect(virtualRelCheckbox).not.toBeChecked();
 
     await waitFor(() => {
-      expect(screen.getByText(/Database context mounted|chars/)).toBeTruthy();
+      expect(screen.getByText(/Database context mounted/)).toBeTruthy();
     });
+
+    // Zero-API Team Planning drawer works without any API connection
+    fireEvent.click(screen.getByRole("button", { name: /Plan Team/ }));
+    expect(screen.getByRole("button", { name: "Copy Planning Prompt" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Copy Planning Prompt" }));
 
     // Collapsing the Right Context Dock hides it cleanly
     fireEvent.click(screen.getByRole("button", { name: "Context Dock" }));

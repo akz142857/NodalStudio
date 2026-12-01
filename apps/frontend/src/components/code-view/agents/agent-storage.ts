@@ -98,7 +98,12 @@ export async function deleteAgentConnection(connectionId: string): Promise<void>
   notifyAgentRecordsChanged();
 }
 
-export function createLeadAgent(repoKey: string, label: string, mandate = ""): AgentRoleRecord {
+export function createLeadAgent(
+  repoKey: string,
+  label: string,
+  mandate = "",
+  nativeTool: AgentRoleRecord["nativeTool"] = "claude_code",
+): AgentRoleRecord {
   const now = new Date().toISOString();
   return {
     id: LEAD_AGENT_ID,
@@ -107,10 +112,10 @@ export function createLeadAgent(repoKey: string, label: string, mandate = ""): A
     label,
     isLead: true,
     mandate,
-    mode: "model_api",
+    mode: "native_agent",
     connectionId: null,
     model: null,
-    nativeTool: null,
+    nativeTool,
     createdBy: "system",
     createdAt: now,
     updatedAt: now,
@@ -129,6 +134,7 @@ export function createSpecialistAgent(params: {
 }): AgentRoleRecord {
   const id = generateAgentRecordId("agent");
   const now = new Date().toISOString();
+  const mode = params.mode ?? "native_agent";
   return {
     id,
     repoKey: params.repoKey,
@@ -136,10 +142,10 @@ export function createSpecialistAgent(params: {
     label: params.label.trim(),
     isLead: false,
     mandate: (params.mandate ?? "").trim(),
-    mode: params.mode ?? "model_api",
-    connectionId: params.connectionId ?? null,
-    model: params.model ?? null,
-    nativeTool: params.nativeTool ?? null,
+    mode,
+    connectionId: mode === "model_api" ? (params.connectionId ?? null) : null,
+    model: mode === "model_api" ? (params.model ?? null) : null,
+    nativeTool: mode === "native_agent" ? (params.nativeTool ?? "claude_code") : null,
     createdBy: params.createdBy ?? "user",
     createdAt: now,
     updatedAt: now,

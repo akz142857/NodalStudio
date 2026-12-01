@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
-import { buildHandoffMarkdown } from "../code-view/agents/agent-handoff";
+import { buildHandoffMarkdown, buildTeamPlanningPrompt } from "../code-view/agents/agent-handoff";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import {
   compileAgentDatabaseContext,
@@ -281,5 +281,37 @@ describe("agent-db-context", () => {
     });
     expect(md).toContain("## Database Context");
     expect(md).toContain("public.orders");
+  });
+
+  it("builds a zero-API team planning prompt with installed native tools and sanitized DB context", () => {
+    const compiled = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot,
+      semantics: sampleSemantics,
+      ontologyDefinitions: sampleOntology,
+      selection: {
+        selectedViewIds: ["view-checkout"],
+        selectedTableIds: [],
+        selectedOntologyIds: ["ont-paid-orders"],
+        includeVirtualRelationships: true,
+      },
+    });
+    const prompt = buildTeamPlanningPrompt({
+      projectName: "NodalStudio",
+      repoKey: "repo-1",
+      goalText: "Add soft delete to orders without breaking Paid Orders ontology",
+      installedTools: [
+        { id: "claude_code", displayName: "Claude Code", available: true },
+        { id: "antigravity", displayName: "Antigravity", available: true },
+        { id: "opencode", displayName: "OpenCode", available: false },
+      ],
+      changedPaths: ["src/orders.ts"],
+      databaseContextMarkdown: compiled.markdown,
+    });
+    expect(prompt).toContain("Claude Code (`claude_code`)");
+    expect(prompt).toContain("Antigravity (`antigravity`)");
+    expect(prompt).not.toContain("OpenCode (`opencode`)");
+    expect(prompt).toContain("## Database Context");
+    expect(prompt).toContain("Paid Orders");
+    expect(prompt).not.toContain("SECRET_ORDER_ROW_99999");
   });
 });

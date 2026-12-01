@@ -71,3 +71,63 @@ export function buildHandoffMarkdown(params: {
   }
   return lines.join("\n");
 }
+
+export function buildTeamPlanningPrompt(params: {
+  projectName: string;
+  repoKey: string;
+  goalText: string;
+  task?: AgentTaskRecord | null;
+  installedTools: readonly { id: string; displayName: string; available: boolean }[];
+  changedPaths?: readonly string[];
+  databaseContextMarkdown?: string;
+}): string {
+  const {
+    projectName,
+    repoKey,
+    goalText,
+    task,
+    installedTools,
+    changedPaths = [],
+    databaseContextMarkdown,
+  } = params;
+  const available = installedTools.filter((tool) => tool.available);
+  const toolSummary = available.length > 0
+    ? available.map((tool) => `- ${tool.displayName} (\`${tool.id}\`)`).join("\n")
+    : "- Claude Code (`claude_code`), Codex (`codex`), Antigravity (`antigravity`), OpenCode (`opencode`)";
+
+  const lines: string[] = [
+    `# Team Planning Request: ${task?.title || projectName}`,
+    "",
+    `- **Project**: ${projectName} (\`${repoKey}\`)`,
+  ];
+  if (task?.targetCommit) {
+    lines.push(`- **Version Anchor**: \`${task.targetCommit.slice(0, 10)}\``);
+  }
+  lines.push(
+    "",
+    "## Goal & Requirements",
+    goalText.trim() || task?.goal.trim() || "(Describe the goal or feature to plan)",
+  );
+  if (task?.acceptanceCriteria.trim()) {
+    lines.push("", "## Acceptance Criteria", task.acceptanceCriteria.trim());
+  }
+  lines.push("", "## Available Native Coding Tools on This Machine", toolSummary);
+  if (changedPaths.length > 0) {
+    lines.push(
+      "",
+      `## Changed Files (${changedPaths.length})`,
+      ...changedPaths.slice(0, 30).map((p) => `- \`${p}\``),
+    );
+  }
+  if (databaseContextMarkdown?.trim()) {
+    lines.push("", "## Database Context", databaseContextMarkdown.trim());
+  }
+  lines.push(
+    "",
+    "## Instructions",
+    "1. Decide whether a single Lead Agent is sufficient for this task, or if spawning specialist agents across the available native tools will meaningfully improve quality.",
+    "2. If specialists are helpful, propose up to 3 focused specialists with clear non-overlapping mandates and handoff order.",
+    "3. Output any proposed specialist agents in a fenced ```nodal-agents JSON array with fields: `label`, `mandate`, `mode` (`\"native_agent\"`), `nativeTool` (`\"claude_code\" | \"codex\" | \"antigravity\" | \"opencode\"`), and `reason`.",
+  );
+  return lines.join("\n");
+}

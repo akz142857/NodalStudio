@@ -162,7 +162,7 @@ export function CodeReviewAgentsPanel({
   }, [effectiveRoles, requestedRoleKey]);
 
   const selectedRoleKey = currentRole.id;
-  const defaultTabForRole: "chat" | "handoff" = currentRole.mode === "native_agent" ? "handoff" : "chat";
+  const defaultTabForRole: "chat" | "handoff" = !currentRole.isLead && currentRole.mode === "native_agent" ? "handoff" : "chat";
   const panelTab = controlledPanelTab ?? panelTabByRole[selectedRoleKey] ?? defaultTabForRole;
   const setPanelTab = (next: "chat" | "handoff") => {
     setPanelTabByRole((prev) => ({ ...prev, [selectedRoleKey]: next }));
