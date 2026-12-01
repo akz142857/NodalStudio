@@ -10,6 +10,7 @@ import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { stripTerminalControlChars } from "./renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
@@ -422,6 +423,7 @@ export function AgentSessionTerminal({
       if (sid) {
         void terminalApi.kill(sid).catch(() => undefined);
       }
+      statusCallbackRef.current?.("exited");
       term.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
@@ -512,7 +514,8 @@ export function AgentSessionTerminal({
     if (!pendingInject || pendingInject.seq === lastInjectSeqRef.current) return;
     if (!sessionIdRef.current || !terminalApi) return;
     lastInjectSeqRef.current = pendingInject.seq;
-    writeToSession(`\x1b[200~${pendingInject.text}\x1b[201~`);
+    const safeText = stripTerminalControlChars(pendingInject.text);
+    writeToSession(`\x1b[200~${safeText}\x1b[201~`);
     terminalRef.current?.focus();
   }, [pendingInject, terminalApi, writeToSession]);
 

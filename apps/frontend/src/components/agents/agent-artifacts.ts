@@ -50,10 +50,17 @@ export interface SessionArtifacts {
   totalCount: number;
 }
 
-const INLINE_FILE_CODE_RE = /`([a-zA-Z0-9_@.-]+(?:\/[a-zA-Z0-9_@.-]+)+\.[a-zA-Z0-9]{1,10})(?::(\d+)(?::(\d+))?)?`/g;
-const LOCAL_MD_LINK_RE = /\[[^\]]+\]\((?:file:\/\/)?((?:\/|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.-]+\/)[^\s#?)]+\.[a-zA-Z0-9]{1,10})(?:(?::|#L)(\d+)(?::(\d+))?)?\)/g;
+const INLINE_FILE_CODE_RE = /`((?:\/(?!\/)|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.+[\]()-]+[\\/])(?:[a-zA-Z0-9_@.+[\]()-]+[\\/])*[a-zA-Z0-9_@.+[\]()-]+\.[a-zA-Z0-9]{1,10})(?::(\d+)(?::(\d+))?)?`/g;
+const LOCAL_MD_LINK_RE = /\[[^\]]+\]\((file:\/\/)?((?:\/(?!\/)|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.+[\]()-]+[\\/])[^\s#?)]+\.[a-zA-Z0-9]{1,10})(?:(?::|#L)(\d+)(?::(\d+)|-L\d+)?)?\)/g;
 const INLINE_CODE_SPAN_RE = /`([^`\n]{1,120})`/g;
-const SQL_TABLE_TOKEN_RE = /\b(?:from|join|into|update|table)\s+(?:if\s+(?:not\s+)?exists\s+)?([a-zA-Z0-9_"`[\]]+(?:\.[a-zA-Z0-9_"`[\]]+)?)/gi;
+const SQL_TABLE_CLAUSE_RE = /\b(?:from|join|into|update|table|on)\s+(?:only\s+)?(?:if\s+(?:not\s+)?exists\s+)?((?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-zA-Z0-9_]+)){0,2})/gi;
+
+function stripSqlCommentsAndStrings(sql: string): string {
+  return sql
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/--[^\n]*/g, " ")
+    .replace(/'(?:''|[^'])*'/g, "''");
+}
 
 function extractBasename(path: string): string {
   const parts = path.split(/[\\/]/);
@@ -71,25 +78,49 @@ function firstMeaningfulLine(text: string): string {
 }
 
 function scanTextForFileRefs(text: string, out: ExtractedFileRef[], seen: Set<string>) {
-  for (const regex of [INLINE_FILE_CODE_RE, LOCAL_MD_LINK_RE]) {
-    regex.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(text)) !== null) {
-      const relativePath = match[1];
-      if (!relativePath || /^https?:\/\//i.test(relativePath)) continue;
-      const line = match[2] ? Number.parseInt(match[2], 10) : undefined;
-      const column = match[3] ? Number.parseInt(match[3], 10) : undefined;
-      const key = `${relativePath}:${line ?? ""}:${column ?? ""}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        key,
-        relativePath,
-        basename: extractBasename(relativePath),
-        line,
-        column,
-      });
+  INLINE_FILE_CODE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INLINE_FILE_CODE_RE.exec(text)) !== null) {
+    const relativePath = match[1];
+    if (!relativePath || /^https?:\/\//i.test(relativePath)) continue;
+    const line = match[2] ? Number.parseInt(match[2], 10) : undefined;
+    const column = match[3] ? Number.parseInt(match[3], 10) : undefined;
+    const key = `${relativePath}:${line ?? ""}:${column ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      relativePath,
+      basename: extractBasename(relativePath),
+      line,
+      column,
+    });
+  }
+  LOCAL_MD_LINK_RE.lastIndex = 0;
+  while ((match = LOCAL_MD_LINK_RE.exec(text)) !== null) {
+    const isFileUri = Boolean(match[1]);
+    let relativePath = match[2];
+    if (!relativePath || /^https?:\/\//i.test(relativePath)) continue;
+    if (isFileUri) {
+      relativePath = relativePath.replace(/^\/([a-zA-Z]:\/)/, "$1");
+      try {
+        relativePath = decodeURIComponent(relativePath);
+      } catch {
+        // Keep raw path if percent-encoding is malformed.
+      }
     }
+    const line = match[3] ? Number.parseInt(match[3], 10) : undefined;
+    const column = match[4] ? Number.parseInt(match[4], 10) : undefined;
+    const key = `${relativePath}:${line ?? ""}:${column ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      relativePath,
+      basename: extractBasename(relativePath),
+      line,
+      column,
+    });
   }
 }
 
@@ -121,6 +152,17 @@ function createTableLookup(knownTables?: readonly AgentTableRef[]): TableLookup 
   return { byQualified, byBare };
 }
 
+function stripOuterQuotes(part: string): string {
+  if (
+    (part.startsWith("\"") && part.endsWith("\""))
+    || (part.startsWith("`") && part.endsWith("`"))
+    || (part.startsWith("[") && part.endsWith("]"))
+  ) {
+    return part.slice(1, -1);
+  }
+  return part;
+}
+
 function recordTableCandidate(
   rawToken: string,
   lookup: TableLookup | null,
@@ -128,10 +170,16 @@ function recordTableCandidate(
   seen: Set<string>,
 ) {
   if (!lookup) return;
-  const cleaned = rawToken.trim().replace(/["`[\]]/g, "");
-  if (!cleaned || cleaned.includes("/") || cleaned.includes(" ")) return;
+  const trimmed = rawToken.trim();
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\")) return;
+  // Support 1-, 2-, or 3-part SQL names (catalog.schema.table -> use last 2 segments).
+  const rawParts = trimmed.split(".");
+  if (rawParts.length > 3) return;
+  const parts = (rawParts.length === 3 ? rawParts.slice(1) : rawParts).map(stripOuterQuotes);
+  const cleaned = parts.join(".");
+  if (!cleaned || /["`[\]]/.test(cleaned)) return;
   const lower = cleaned.toLowerCase();
-  const matched = lower.includes(".")
+  const matched = parts.length === 2
     ? lookup.byQualified.get(lower)
     : lookup.byBare.get(lower);
   if (!matched) return;
@@ -169,7 +217,7 @@ export function extractSessionArtifacts(
   const commands: ExtractedCommandBlock[] = [];
   const seenCmds = new Set<string>();
   const tasks: ExtractedChecklistItem[] = [];
-  const seenTasks = new Set<string>();
+  const taskIndexByText = new Map<string, number>();
 
   for (let tIdx = 0; tIdx < texts.length; tIdx += 1) {
     const raw = texts[tIdx];
@@ -210,13 +258,21 @@ export function extractSessionArtifacts(
             scanTextForTableRefs(item.text, tableLookup, tables, seenTables);
             if (item.checked !== undefined) {
               const normalizedTask = item.text.trim();
-              if (normalizedTask && !seenTasks.has(normalizedTask)) {
-                seenTasks.add(normalizedTask);
-                tasks.push({
-                  id: `task-${tIdx}-${bIdx}-${iIdx}`,
-                  text: normalizedTask,
-                  checked: item.checked,
-                });
+              if (normalizedTask) {
+                const existingIdx = taskIndexByText.get(normalizedTask);
+                if (existingIdx !== undefined) {
+                  tasks[existingIdx] = {
+                    ...tasks[existingIdx],
+                    checked: item.checked,
+                  };
+                } else {
+                  taskIndexByText.set(normalizedTask, tasks.length);
+                  tasks.push({
+                    id: `task-${tIdx}-${bIdx}-${iIdx}`,
+                    text: normalizedTask,
+                    checked: item.checked,
+                  });
+                }
               }
             }
           }
@@ -227,9 +283,10 @@ export function extractSessionArtifacts(
           if (!trimmed) break;
           if (isSqlLanguage(block.language)) {
             if (tableLookup) {
-              SQL_TABLE_TOKEN_RE.lastIndex = 0;
+              const strippedSql = stripSqlCommentsAndStrings(trimmed);
+              SQL_TABLE_CLAUSE_RE.lastIndex = 0;
               let sqlMatch: RegExpExecArray | null;
-              while ((sqlMatch = SQL_TABLE_TOKEN_RE.exec(trimmed)) !== null) {
+              while ((sqlMatch = SQL_TABLE_CLAUSE_RE.exec(strippedSql)) !== null) {
                 recordTableCandidate(sqlMatch[1], tableLookup, tables, seenTables);
               }
             }
@@ -262,12 +319,18 @@ export function extractSessionArtifacts(
     }
   }
 
+  const slicedFiles = files.slice(0, 32);
+  const slicedTables = tables.slice(0, 24);
+  const slicedSql = sqlBlocks.reverse().slice(0, 16);
+  const slicedCommands = commands.reverse().slice(0, 16);
+  const slicedTasks = tasks.slice(0, 24);
+
   return {
-    files: files.slice(0, 32),
-    tables: tables.slice(0, 24),
-    sqlBlocks: sqlBlocks.reverse().slice(0, 16),
-    commands: commands.reverse().slice(0, 16),
-    tasks: tasks.slice(0, 24),
-    totalCount: files.length + tables.length + sqlBlocks.length + commands.length + tasks.length,
+    files: slicedFiles,
+    tables: slicedTables,
+    sqlBlocks: slicedSql,
+    commands: slicedCommands,
+    tasks: slicedTasks,
+    totalCount: slicedFiles.length + slicedTables.length + slicedSql.length + slicedCommands.length + slicedTasks.length,
   };
 }

@@ -73,7 +73,9 @@ fn probe_login_shell_path() -> Option<String> {
         } else {
             return None;
         };
-        let mut child = std::process::Command::new(shell)
+        let mut cmd = std::process::Command::new(shell);
+        crate::terminal::shell::strip_leaked_launcher_env_std(&mut cmd);
+        let mut child = cmd
             .args(["-lc", "printf \"%s\" \"$PATH\""])
             .env("TERM", "dumb")
             .stdin(Stdio::null())
@@ -297,8 +299,9 @@ pub(crate) fn launch_native_agent_tool(
                 }
             }
             if let Some(bin) = find_binary_on_system("agy") {
-                std::process::Command::new(bin)
-                    .arg(worktree)
+                let mut cmd = std::process::Command::new(bin);
+                crate::terminal::shell::strip_leaked_launcher_env_std(&mut cmd);
+                cmd.arg(worktree)
                     .spawn()
                     .map_err(|_| format!("launch_failed::Could not launch {display_name}."))?;
                 return Ok(LaunchNativeToolResult {
@@ -341,8 +344,9 @@ pub(crate) fn launch_native_agent_tool(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            std::process::Command::new(&bin)
-                .current_dir(worktree)
+            let mut cmd = std::process::Command::new(&bin);
+            crate::terminal::shell::strip_leaked_launcher_env_std(&mut cmd);
+            cmd.current_dir(worktree)
                 .spawn()
                 .map_err(|_| format!("launch_failed::Could not launch {display_name}."))?;
         }

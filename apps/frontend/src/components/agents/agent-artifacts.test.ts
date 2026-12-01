@@ -70,4 +70,33 @@ describe("extractSessionArtifacts", () => {
     ]);
     expect(result.totalCount).toBe(8);
   });
+
+  it("updates checklist state on later turns and ignores SQL comments/strings when matching tables", () => {
+    const turn1 = [
+      "- [ ] Add migration",
+      "```sql",
+      "-- FROM users should not match inside a comment",
+      "SELECT 'FROM users' AS note FROM public.orders;",
+      "```",
+    ].join("\n");
+    const turn2 = "- [x] Add migration";
+
+    const result = extractSessionArtifacts(
+      [turn1, turn2],
+      [
+        { schema: "public", name: "orders" },
+        { schema: "public", name: "users" },
+      ],
+    );
+
+    expect(result.tasks.map(({ text, checked }) => ({ text, checked }))).toEqual([
+      { text: "Add migration", checked: true },
+    ]);
+    expect(result.tables).toEqual([
+      { key: "public.orders", schema: "public", name: "orders" },
+    ]);
+    expect(result.totalCount).toBe(
+      result.files.length + result.tables.length + result.sqlBlocks.length + result.commands.length + result.tasks.length,
+    );
+  });
 });

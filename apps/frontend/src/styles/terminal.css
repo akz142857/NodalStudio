@@ -71,6 +71,22 @@
   user-select: text;
 }
 
+.terminal-details-agent-action {
+  padding: 0 var(--ds-space-3) var(--ds-space-3);
+}
+
+.terminal-details-agent-action button {
+  width: 100%;
+  justify-content: center;
+  gap: var(--ds-space-2);
+}
+
+.terminal-details-agent-action svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 .terminal-workspace[hidden] {
   display: none;
 }

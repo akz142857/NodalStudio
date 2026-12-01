@@ -88,6 +88,8 @@ export interface TerminalPaneController {
   clear(): void;
   copySelection(): boolean;
   pasteText(text: string): void;
+  pasteCommand?(command: string): boolean;
+  isBracketedPasteEnabled?(): boolean;
   selectAll(): void;
   openSearch(): void;
   getLastCommandOutput?(): string | undefined;

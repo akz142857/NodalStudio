@@ -1343,7 +1343,8 @@ export function App() {
   ) {
     const ids = [...new Set(tableKeys.map((key) => `${key.schema}.${key.name}`))];
     if (ids.length === 0) return;
-    const listText = ids.map((id) => `\`${id}\``).join("、");
+    const sep = i18n.locale === "zh-CN" ? "、" : ", ";
+    const listText = ids.map((id) => `\`${id}\``).join(sep);
     sendPromptToAgent({
       source,
       mountTableIds: ids,
@@ -1976,6 +1977,7 @@ export function App() {
                 setSidebarOpen={setAgentsSidebarExpanded}
                 contextDockId={agentsContextDockId}
                 contextDockOpen={agentsContextDockExpanded}
+                setContextDockOpen={setAgentsContextDockExpanded}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                 onOpenSqlInQuery={!queryUnavailable ? openAgentSqlInQuery : undefined}

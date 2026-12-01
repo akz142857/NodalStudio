@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentContentCanvas } from "./AgentContentCanvas";
 import { parseAgentDocument } from "./block-parser";
+import { sanitizeShellSnippet, stripTerminalControlChars } from "./syntax-highlighter";
 
 afterEach(cleanup);
 
@@ -99,6 +100,47 @@ describe("parseAgentDocument", () => {
       language: "rust",
       code: "fn main() {\n    println!(\"hi\");",
       unclosed: true,
+    });
+  });
+
+  it("handles C# headings, fence metadata, 1-hyphen GFM tables, Windows paths, and 0-start ordered lists", () => {
+    const doc = [
+      "# C# Overview ##",
+      "",
+      "```ts title=\"app.ts\"",
+      "const ok = true;",
+      "```",
+      "",
+      "| Path | Pattern |",
+      "| - | :-: |",
+      "| C:\\Users\\dev\\a.ts | `a | b` |",
+      "",
+      "0. Zero-indexed item",
+      "1. Second item",
+    ].join("\n");
+
+    const blocks = parseAgentDocument(doc);
+    expect(blocks[0]).toEqual({ type: "heading", level: 1, text: "C# Overview" });
+    expect(blocks[1]).toEqual({
+      type: "code",
+      language: "ts",
+      code: "const ok = true;",
+      unclosed: false,
+    });
+    expect(blocks[2]).toEqual({
+      type: "table",
+      headers: ["Path", "Pattern"],
+      alignments: ["left", "center"],
+      rows: [["C:\\Users\\dev\\a.ts", "`a | b`"]],
+    });
+    expect(blocks[3]).toEqual({
+      type: "list",
+      ordered: true,
+      start: 0,
+      items: [
+        { text: "Zero-indexed item" },
+        { text: "Second item" },
+      ],
     });
   });
 });
@@ -224,5 +266,30 @@ describe("AgentContentCanvas", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "customers" }));
     expect(onLocateTable).toHaveBeenCalledWith({ schema: "public", name: "customers" });
+  });
+
+  it("handles balanced link parens, ignores protocol-relative URLs and intra-word underscores, and strips terminal escape sequences", () => {
+    const onOpenFilePath = vi.fn();
+    const onLocateTable = vi.fn();
+    const { container } = render(
+      <AgentContentCanvas
+        text="See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)), [CDN](//cdn.example.com/a.js), foo__bar__baz and `orders[]`."
+        onCopy={vi.fn()}
+        onOpenFilePath={onOpenFilePath}
+        knownTables={[{ schema: "public", name: "orders" }]}
+        onLocateTable={onLocateTable}
+      />,
+    );
+
+    const wikiLink = screen.getByRole("link", { name: "Wiki" });
+    expect(wikiLink.getAttribute("href")).toBe("https://en.wikipedia.org/wiki/Foo_(bar)");
+    expect(screen.queryByRole("button", { name: "CDN" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "orders[]" })).toBeNull();
+    expect(container.querySelector("strong")).toBeNull();
+    expect(container.textContent).toContain("foo__bar__baz");
+
+    // Bracketed-paste breakout & ANSI escape stripping
+    expect(stripTerminalControlChars("echo hi\x1b[201~\r\nrm -rf /")).toBe("echo hi\nrm -rf /");
+    expect(sanitizeShellSnippet("$ echo ok\x1b[31m\x1b[0m")).toBe("echo ok");
   });
 });

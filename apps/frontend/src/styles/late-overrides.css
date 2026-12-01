@@ -282,3 +282,15 @@
 .schema-program-preview { scroll-margin-top: 4rem; }
 
 .query-editor-action-message { position: absolute; top: 0; right: 12px; z-index: 5; max-width: 85%; padding: 8px 12px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-control); background: var(--ds-control); color: var(--ds-text); font-size: var(--ds-text-control); }
+
+.diagram-toolbar .diagram-ask-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.diagram-toolbar .diagram-ask-agent svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}

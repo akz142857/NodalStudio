@@ -9,6 +9,7 @@ import type { OpsPlatform } from "../../platform/ops";
 import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { stripTerminalControlChars } from "../agents/renderer";
 import { IconButton } from "../IconButton";
 import { tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
@@ -136,32 +137,39 @@ export function TerminalWorkspace({
 
   // Consume explicit Open-in-Terminal requests from Code mode or Agents mode (optionally pasting a command without executing)
   const consumedRequestIdRef = useRef<number | undefined>(undefined);
-  const pendingCommandRef = useRef<{ paneId: string; command: string } | null>(null);
+  const [pendingCommand, setPendingCommand] = useState<{ paneId: string; command: string } | null>(null);
 
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
     consumedRequestIdRef.current = openRequest.id;
     initializedRef.current = true;
-    const sanitizedCommand = openRequest.command?.replace(/[\r\n]+$/, "").trim();
+    const sanitizedCommand = openRequest.command
+      ? stripTerminalControlChars(openRequest.command).replace(/[\r\n]+$/, "").trim()
+      : "";
     const state = store.getState();
 
     if (sanitizedCommand) {
       const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
       const currentPane = currentTab ? state.panes[currentTab.activePaneId] : undefined;
+      const effectiveCwd = currentPane?.cwd ?? currentPane?.requestedCwd;
       const canReuseActivePane = Boolean(
         currentPane
           && !currentPane.sshHostId
           && currentPane.sessionKind !== "ssh"
           && currentPane.status === "running"
-          && (!openRequest.cwd || currentPane.cwd === openRequest.cwd || currentPane.requestedCwd === openRequest.cwd),
+          && (!openRequest.cwd || effectiveCwd === openRequest.cwd),
       );
       if (canReuseActivePane && currentPane) {
         const controller = controllersRef.current.get(currentPane.paneId);
         if (controller) {
-          controller.pasteText(sanitizedCommand);
-          controller.focus();
-          onConsumeOpenRequest?.(openRequest.id);
-          return;
+          const delivered = controller.pasteCommand
+            ? controller.pasteCommand(sanitizedCommand)
+            : (!sanitizedCommand.includes("\n") && (controller.pasteText(sanitizedCommand), true));
+          if (delivered) {
+            controller.focus();
+            onConsumeOpenRequest?.(openRequest.id);
+            return;
+          }
         }
       }
     }
@@ -175,31 +183,64 @@ export function TerminalWorkspace({
       const nextState = store.getState();
       const createdTab = nextState.tabs.find((tab) => tab.id === nextState.activeTabId);
       if (createdTab) {
-        pendingCommandRef.current = {
-          paneId: createdTab.activePaneId,
-          command: sanitizedCommand,
-        };
+        queueMicrotask(() => {
+          setPendingCommand({
+            paneId: createdTab.activePaneId,
+            command: sanitizedCommand,
+          });
+        });
       }
     }
     onConsumeOpenRequest?.(openRequest.id);
   }, [openRequest, onConsumeOpenRequest, store]);
 
+  const pendingPaneStatus = pendingCommand ? panes[pendingCommand.paneId]?.status : undefined;
   useEffect(() => {
-    const pending = pendingCommandRef.current;
-    if (!pending || !visible) return;
-    const pane = panes[pending.paneId];
-    if (!pane || pane.status !== "running") return;
-    const timer = window.setTimeout(() => {
-      const current = pendingCommandRef.current;
-      if (!current || current.paneId !== pending.paneId) return;
-      const controller = controllersRef.current.get(pending.paneId);
-      if (!controller) return;
-      pendingCommandRef.current = null;
-      controller.pasteText(current.command);
-      controller.focus();
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [panes, visible]);
+    if (!pendingCommand) return;
+    if (!visible || !pendingPaneStatus || pendingPaneStatus === "error" || pendingPaneStatus === "exited") {
+      queueMicrotask(() => setPendingCommand(null));
+      return;
+    }
+    if (pendingPaneStatus !== "running") return;
+
+    let attempts = 0;
+    const maxAttempts = 8;
+    let timer: number | undefined;
+
+    const tryDeliver = () => {
+      const controller = controllersRef.current.get(pendingCommand.paneId);
+      const state = store.getState();
+      const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
+      const stillActive = currentTab?.activePaneId === pendingCommand.paneId;
+
+      if (controller && stillActive) {
+        const delivered = controller.pasteCommand
+          ? controller.pasteCommand(pendingCommand.command)
+          : (!pendingCommand.command.includes("\n") && (controller.pasteText(pendingCommand.command), true));
+        if (delivered) {
+          setPendingCommand(null);
+          controller.focus();
+          return;
+        }
+      }
+
+      attempts += 1;
+      if (attempts < maxAttempts) {
+        timer = window.setTimeout(tryDeliver, 180);
+      } else {
+        setPendingCommand(null);
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(pendingCommand.command).catch(() => {});
+        }
+        showToast(t("terminal.multilineCommandCopied"));
+      }
+    };
+
+    timer = window.setTimeout(tryDeliver, 250);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
 
   // Clear attention badge when returning to Terminal mode on the active tab
   useEffect(() => {

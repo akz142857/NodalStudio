@@ -8,6 +8,7 @@ import type { CodeFileOpenRequest } from "../../platform/code-review";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { stripTerminalControlChars } from "../agents/renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory } from "./terminal-command-history";
@@ -578,6 +579,16 @@ export function TerminalPane({
         return true;
       },
       pasteText: (text: string) => term.paste(text),
+      isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
+      pasteCommand: (command: string) => {
+        const clean = stripTerminalControlChars(command).replace(/[\r\n]+$/, "").trim();
+        if (!clean) return true;
+        if (clean.includes("\n") && !term.modes.bracketedPasteMode) {
+          return false;
+        }
+        term.paste(clean);
+        return true;
+      },
       selectAll: () => term.selectAll(),
       openSearch: () => onSearchOpenChangeRef.current(paneIdRef.current, true),
       getLastCommandOutput: () => commandHistoryRef.current?.copyLastOutput(),

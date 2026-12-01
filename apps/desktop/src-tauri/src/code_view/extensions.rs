@@ -41,6 +41,7 @@ const MAX_ARCHIVE: u64 = 32 * 1024 * 1024;
 #[cfg(not(feature = "code-syntax-only"))]
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY: u64 = 2 * 1024 * 1024;
+#[cfg(not(feature = "code-syntax-only"))]
 const MAX_INSTALLED: usize = 32;
 static STORAGE_LOCK: RwLock<()> = RwLock::new(());
 #[cfg(feature = "code-syntax-only")]
@@ -603,6 +604,13 @@ fn enable_for_project(directory: &Path, project_key: &str) -> Result<(), String>
     Ok(())
 }
 
+pub(super) fn is_disk_user_extension(path: &Path, key: &str) -> bool {
+    path.exists()
+        && installation(path, key)
+            .is_ok_and(|item| !matches!(item.receipt.source, PackageSource::BundledSyntax))
+}
+
+#[cfg(not(feature = "code-syntax-only"))]
 fn install_staged(
     root: &Path,
     stage: &Path,
@@ -611,9 +619,18 @@ fn install_staged(
 ) -> Result<Extension, String> {
     let destination = root.join(&extension.id);
     if destination.exists() {
-        return Err("extensionAlreadyInstalled".into());
+        if is_disk_user_extension(&destination, project_key) {
+            return Err("extensionAlreadyInstalled".into());
+        }
+        // Clean up legacy on-disk BundledSyntax directory so user VSIX/Open VSX installs succeed.
+        let temp = tempfile::tempdir_in(root).map_err(|_| STORAGE)?;
+        fs::rename(&destination, temp.path().join("legacy-bundled")).map_err(|_| STORAGE)?;
     }
-    if installed_paths(root)?.len() >= MAX_INSTALLED {
+    let user_installed_count = installed_paths(root)?
+        .into_iter()
+        .filter(|entry| is_disk_user_extension(entry, project_key))
+        .count();
+    if user_installed_count >= MAX_INSTALLED {
         return Err(LIMIT.into());
     }
     if extension.capability == Capability::Unsupported {
@@ -770,20 +787,17 @@ pub(crate) async fn change_code_extension(
     let project = state.project(project_id)?;
     with_storage_write(app, &state, project_id, move |root, key| {
         let path = root.join(&id);
-        let disk_user_extension = path.exists()
-            && installation(&path, key)
-                .map(|item| !matches!(item.receipt.source, PackageSource::BundledSyntax))
-                .unwrap_or(false);
+        let disk_user_extension = is_disk_user_extension(&path, key);
         if !disk_user_extension
             && let Some(source) = syntax_catalog::bundled_source(&id)
         {
             return match action {
                 ExtensionAction::Enable => {
-                    syntax_catalog::set_bundled_enabled(root, key, &id, true)?;
+                    syntax_catalog::set_bundled_enabled(root, key, source.id, true)?;
                     Ok(Some(syntax_catalog::bundled_extension(source, true)))
                 }
                 ExtensionAction::Disable | ExtensionAction::Uninstall => {
-                    syntax_catalog::set_bundled_enabled(root, key, &id, false)?;
+                    syntax_catalog::set_bundled_enabled(root, key, source.id, false)?;
                     Ok(Some(syntax_catalog::bundled_extension(source, false)))
                 }
             };
@@ -806,6 +820,10 @@ pub(crate) async fn change_code_extension(
             #[cfg(not(feature = "code-syntax-only"))]
             if id == PYTHON_DEBUGGER_ID {
                 project.debugger.stop(None);
+            }
+            if let Some(source) = syntax_catalog::bundled_source(&id) {
+                let enabled = !syntax_catalog::is_bundled_disabled(root, key, source.id);
+                return Ok(Some(syntax_catalog::bundled_extension(source, enabled)));
             }
             return Ok(None);
         }
@@ -855,10 +873,7 @@ pub(crate) async fn prepare_code_extension(
     }
     with_storage_read(app, &state, project_id, move |root, key| {
         let path = root.join(&id);
-        let disk_user_extension = path.exists()
-            && installation(&path, key)
-                .map(|item| !matches!(item.receipt.source, PackageSource::BundledSyntax))
-                .unwrap_or(false);
+        let disk_user_extension = is_disk_user_extension(&path, key);
         if !disk_user_extension && syntax_catalog::bundled_source(&id).is_some() {
             return syntax_catalog::prepare_bundled_syntax(root, key, &id, &sha256, &language);
         }

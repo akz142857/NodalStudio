@@ -1223,10 +1223,16 @@ mod tests {
     fn identifies_leaked_npm_launcher_env_keys() {
         assert!(super::shell::is_leaked_launcher_env_key("npm_config_prefix"));
         assert!(super::shell::is_leaked_launcher_env_key("NPM_CONFIG_PREFIX"));
+        assert!(super::shell::is_leaked_launcher_env_key("npm_config_local_prefix"));
+        assert!(super::shell::is_leaked_launcher_env_key("npm_config_global_prefix"));
+        assert!(super::shell::is_leaked_launcher_env_key("npm_config_user_agent"));
         assert!(super::shell::is_leaked_launcher_env_key("npm_execpath"));
         assert!(super::shell::is_leaked_launcher_env_key("npm_lifecycle_event"));
         assert!(super::shell::is_leaked_launcher_env_key("npm_package_name"));
+        assert!(super::shell::is_leaked_launcher_env_key("pnpm_package_name"));
         assert!(super::shell::is_leaked_launcher_env_key("PNPM_SCRIPT_SRC_DIR"));
+        assert!(super::shell::is_leaked_launcher_env_key("BERRY_BIN_FOLDER"));
+        assert!(super::shell::is_leaked_launcher_env_key("YARN_WRAP_OUTPUT"));
         assert!(super::shell::is_leaked_launcher_env_key("INIT_CWD"));
         assert!(!super::shell::is_leaked_launcher_env_key("npm_config_registry"));
         assert!(!super::shell::is_leaked_launcher_env_key("NVM_DIR"));

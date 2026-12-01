@@ -15,7 +15,7 @@ const BUNDLED_DISABLED_DIR: &str = ".bundled-syntax-disabled";
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyntaxSource {
-    id: &'static str,
+    pub(super) id: &'static str,
     name: &'static str,
     version: &'static str,
     extensions: &'static [&'static str],
@@ -328,11 +328,22 @@ fn syntax_source(id: &str) -> Result<&'static SyntaxSource, String> {
     bundled_source(id).ok_or_else(|| UNSUPPORTED.into())
 }
 
+fn is_valid_project_key(key: &str) -> bool {
+    let mut components = Path::new(key).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 pub(super) fn is_bundled_disabled(root: &Path, key: &str, id: &str) -> bool {
+    if !is_valid_project_key(key) {
+        return false;
+    }
     root.join(BUNDLED_DISABLED_DIR)
         .join(key)
         .join(id)
-        .exists()
+        .is_file()
 }
 
 pub(super) fn set_bundled_enabled(
@@ -341,16 +352,27 @@ pub(super) fn set_bundled_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<(), String> {
+    if !is_valid_project_key(key) {
+        return Err(STORAGE.into());
+    }
     let dir = root.join(BUNDLED_DISABLED_DIR).join(key);
     let marker = dir.join(id);
     if enabled {
-        if let Err(error) = fs::remove_file(&marker)
-            && error.kind() != io::ErrorKind::NotFound
+        if marker.is_dir() {
+            fs::remove_dir_all(&marker).map_err(|_| STORAGE)?;
+        } else if let Err(error) = fs::remove_file(&marker)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
         {
             return Err(STORAGE.into());
         }
     } else {
         fs::create_dir_all(&dir).map_err(|_| STORAGE)?;
+        if marker.is_dir() {
+            fs::remove_dir_all(&marker).map_err(|_| STORAGE)?;
+        }
         fs::File::create(&marker).map_err(|_| STORAGE)?;
     }
     Ok(())
@@ -424,6 +446,16 @@ pub(super) fn prepare_bundled_syntax(
 }
 
 fn enable_syntax(root: &Path, key: &str, source: &SyntaxSource) -> Result<Extension, String> {
+    let path = root.join(source.id);
+    if super::is_disk_user_extension(&path, key) {
+        let mut item = super::installation(&path, key)?;
+        if item.capability != Capability::Syntax {
+            return Err(UNSUPPORTED.into());
+        }
+        super::enable_for_project(&path, key)?;
+        item.enabled = true;
+        return Ok(item);
+    }
     set_bundled_enabled(root, key, source.id, true)?;
     Ok(bundled_extension(source, true))
 }
@@ -514,5 +546,38 @@ mod tests {
             sample.language,
         )
         .is_ok());
+
+        // Error paths: mismatched sha256, wrong language, invalid project key, and corrupted directory marker.
+        assert_eq!(
+            prepare_bundled_syntax(root.path(), "project-a", sample.id, "deadbeef", sample.language)
+                .err()
+                .as_deref(),
+            Some(CHANGED)
+        );
+        assert_eq!(
+            prepare_bundled_syntax(root.path(), "project-a", sample.id, sample.sha256, "unknown-lang")
+                .err()
+                .as_deref(),
+            Some(UNSUPPORTED)
+        );
+        assert!(set_bundled_enabled(root.path(), "../escape", sample.id, false).is_err());
+
+        let corrupt_marker = root
+            .path()
+            .join(BUNDLED_DISABLED_DIR)
+            .join("project-a")
+            .join(sample.id);
+        fs::create_dir_all(&corrupt_marker).unwrap();
+        assert!(!is_bundled_disabled(root.path(), "project-a", sample.id));
+        set_bundled_enabled(root.path(), "project-a", sample.id, false).unwrap();
+        assert!(is_bundled_disabled(root.path(), "project-a", sample.id));
+        assert_eq!(
+            prepare_bundled_syntax(root.path(), "project-a", sample.id, sample.sha256, sample.language)
+                .err()
+                .as_deref(),
+            Some(DISABLED)
+        );
+        set_bundled_enabled(root.path(), "project-a", sample.id, true).unwrap();
+        assert!(!is_bundled_disabled(root.path(), "project-a", sample.id));
     }
 }

@@ -615,13 +615,28 @@ pub(crate) fn is_blocked_user_env_key(key: &str) -> bool {
 pub(crate) fn is_leaked_launcher_env_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "npm_config_prefix"
+        || lower == "npm_config_local_prefix"
+        || lower == "npm_config_global_prefix"
+        || lower == "npm_config_user_agent"
         || lower == "npm_execpath"
         || lower == "npm_node_execpath"
         || lower == "npm_command"
         || lower == "pnpm_script_src_dir"
+        || lower == "pnpm_package_name"
+        || lower == "berry_bin_folder"
+        || lower == "yarn_wrap_output"
         || lower == "init_cwd"
         || lower.starts_with("npm_lifecycle_")
         || lower.starts_with("npm_package_")
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn strip_leaked_launcher_env_std(command: &mut std::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_leaked_launcher_env_key) {
+            command.env_remove(&key);
+        }
+    }
 }
 
 pub(crate) fn build_command(

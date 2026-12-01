@@ -84,9 +84,9 @@
   padding: 1px 6px;
   margin: 0 1px;
   border-radius: var(--ds-radius-small);
-  border: 1px solid color-mix(in srgb, var(--ds-positive-fill) 32%, transparent);
-  background: color-mix(in srgb, var(--ds-positive-fill) 10%, transparent);
-  color: var(--ds-positive-fill);
+  border: 1px solid color-mix(in srgb, var(--ds-positive) 32%, transparent);
+  background: var(--ds-positive-soft);
+  color: var(--ds-positive);
   font-family: var(--ds-font-mono);
   font-size: var(--ds-text-caption);
   line-height: 1.4;
@@ -107,8 +107,8 @@
 }
 
 .ds-surface .agent-renderer-table-ref:hover {
-  background: color-mix(in srgb, var(--ds-positive-fill) 18%, transparent);
-  border-color: var(--ds-positive-fill);
+  background: color-mix(in srgb, var(--ds-positive) 18%, transparent);
+  border-color: var(--ds-positive);
 }
 
 .agent-renderer-link {
@@ -356,18 +356,6 @@
   font-weight: var(--ds-weight-medium);
 }
 
-.ds-surface .agent-code-card-btn--accent {
-  color: var(--ds-accent);
-  background: var(--ds-accent-soft);
-  border-color: color-mix(in srgb, var(--ds-accent) 26%, transparent);
-}
-
-.ds-surface .agent-code-card-btn--accent:hover {
-  background: var(--ds-selection);
-  color: var(--ds-selection-text);
-  border-color: var(--ds-accent);
-}
-
 .ds-surface .agent-code-card-btn svg {
   width: 12px;
   height: 12px;
@@ -378,6 +366,18 @@
 .ds-surface .agent-code-card-btn[aria-pressed="true"] {
   background: var(--ds-hover);
   color: var(--ds-text);
+}
+
+.ds-surface .agent-code-card-btn--accent {
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--ds-accent) 26%, transparent);
+}
+
+.ds-surface .agent-code-card-btn--accent:hover {
+  background: var(--ds-selection);
+  color: var(--ds-selection-text);
+  border-color: var(--ds-accent);
 }
 
 .agent-code-card-body {
@@ -532,6 +532,11 @@
   50% {
     opacity: 0.25;
   }
+}
+
+:root[data-reduce-motion="true"] .agent-code-card-live,
+:root[data-reduce-motion="true"] .agent-renderer-caret {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

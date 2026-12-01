@@ -141,8 +141,8 @@
 .agent-avatar-badge--star {
   width: 13px;
   height: 13px;
-  background: var(--ds-warning, hsl(38deg 92% 50%));
-  color: var(--ds-on-accent, hsl(0deg 0% 100%));
+  background: hsl(38deg 92% 44%);
+  color: hsl(0deg 0% 100%);
 }
 
 .agent-avatar--sm .agent-avatar-badge--star {
@@ -210,6 +210,11 @@
     transform: scale(1.22);
     opacity: 0.72;
   }
+}
+
+:root[data-reduce-motion="true"] .agent-avatar--is-running .agent-avatar-svg,
+:root[data-reduce-motion="true"] .agent-avatar-badge--running {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

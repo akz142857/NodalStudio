@@ -1,5 +1,5 @@
 import type { LanguageSupport } from "@codemirror/language";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../../i18n";
 import { ActionIcon } from "../../ActionIcon";
 import {
@@ -26,7 +26,7 @@ export interface CodeBlockCardProps {
 
 function classifyDiffLine(line: string): "add" | "del" | "hunk" | "meta" | "ctx" {
   if (line.startsWith("@@")) return "hunk";
-  if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) {
+  if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ")) {
     return "meta";
   }
   if (line.startsWith("+")) return "add";
@@ -52,6 +52,17 @@ export function CodeBlockCard({
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+  const [prevCodeKey, setPrevCodeKey] = useState(`${normalizedLang}:${code.length}`);
+  const codeKey = `${normalizedLang}:${code.length}`;
+  if (codeKey !== prevCodeKey) {
+    setPrevCodeKey(codeKey);
+    if (expanded) setExpanded(false);
+  }
+
+  useEffect(() => () => {
+    window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   const support = isDiff
     ? null
@@ -74,8 +85,13 @@ export function CodeBlockCard({
 
   const rawLines = useMemo(() => code.split("\n"), [code]);
   const highlightedLines = useMemo(
-    () => (isDiff ? null : highlightCodeToLines(code, support)),
-    [code, isDiff, support],
+    () => (isDiff ? null : highlightCodeToLines(code, unclosed ? null : support)),
+    [code, isDiff, support, unclosed],
+  );
+  const trimmedSql = useMemo(() => (isSqlLanguage(normalizedLang) ? code.trim() : ""), [code, normalizedLang]);
+  const sanitizedShell = useMemo(
+    () => (isShellLanguage(normalizedLang) ? sanitizeShellSnippet(code) : ""),
+    [code, normalizedLang],
   );
 
   const lineCount = rawLines.length;
@@ -85,7 +101,8 @@ export function CodeBlockCard({
   function handleCopyClick() {
     onCopy(code);
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
   }
 
   return (
@@ -93,7 +110,7 @@ export function CodeBlockCard({
       <header className="agent-code-card-header">
         <div className="agent-code-card-meta">
           <span className="agent-code-card-lang">
-            {isDiff ? "Diff" : formatCodeLanguageLabel(language)}
+            {isDiff ? t("codeReview.diff") : formatCodeLanguageLabel(language)}
           </span>
           <span className="agent-code-card-lines">{lineCount}L</span>
           {unclosed && (
@@ -101,21 +118,21 @@ export function CodeBlockCard({
           )}
         </div>
         <div className="agent-code-card-actions">
-          {!isDiff && !unclosed && isSqlLanguage(normalizedLang) && onOpenSqlInQuery && (
+          {!isDiff && !unclosed && trimmedSql && onOpenSqlInQuery && (
             <button
               type="button"
               className="agent-code-card-btn agent-code-card-btn--accent"
-              onClick={() => onOpenSqlInQuery(code)}
+              onClick={() => onOpenSqlInQuery(trimmedSql)}
             >
               <ActionIcon name="database" />
               <span>{t("agentsWorkspace.renderer.openInQuery")}</span>
             </button>
           )}
-          {!isDiff && !unclosed && isShellLanguage(normalizedLang) && onRunInTerminal && (
+          {!isDiff && !unclosed && sanitizedShell && onRunInTerminal && (
             <button
               type="button"
               className="agent-code-card-btn agent-code-card-btn--accent"
-              onClick={() => onRunInTerminal(sanitizeShellSnippet(code))}
+              onClick={() => onRunInTerminal(sanitizedShell)}
             >
               <ActionIcon name="terminal" />
               <span>{t("agentsWorkspace.renderer.sendToTerminal")}</span>
@@ -142,7 +159,7 @@ export function CodeBlockCard({
 
       <div className="agent-code-card-body">
         {isDiff ? (
-          <div className="agent-diff-lines" role="region" aria-label="Diff">
+          <div className="agent-diff-lines" role="region" aria-label={t("codeReview.diff")}>
             {rawLines.slice(0, visibleLimit).map((line, index) => (
               <div key={index} className="agent-diff-line" data-kind={classifyDiffLine(line)}>
                 <span className="agent-code-gutter" aria-hidden="true">{index + 1}</span>

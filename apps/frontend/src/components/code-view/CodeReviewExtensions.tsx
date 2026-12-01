@@ -159,22 +159,25 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
       disabled: offline || mutation.isPending,
       run: () => selectCatalog({ id: item.id, version: update.version }),
     });
-    actions.push({
-      label: t("codeReview.extensions.uninstall"), disabled: mutation.isPending,
-      separatorBefore: actions.length > 0, run: () => setConfirm({ item, action: "uninstall" }),
-    });
+    if (item.source !== "bundledSyntax") {
+      actions.push({
+        label: t("codeReview.extensions.uninstall"), disabled: mutation.isPending,
+        separatorBefore: actions.length > 0, run: () => setConfirm({ item, action: "uninstall" }),
+      });
+    }
     menu.show(event, item.name, actions);
   }
 
   function syntaxRow(source: CodeSyntaxSource, reason?: string) {
     const existing = items.find((item) => item.id === source.id);
     const enabled = Boolean(existing?.enabled);
+    const isBundled = !existing || existing.source === "bundledSyntax";
     const canDisable = !syntaxOnly && Boolean(existing && existing.source === "bundledSyntax" && enabled);
     return <li key={source.id} className="code-extension-row">
       <span className="code-extension-copy">
         <strong className="code-extension-line">{source.name}</strong>
         <span className="code-extension-meta">
-          {reason ?? `${source.version} · ${t(enabled ? "codeReview.extensions.activeSyntax" : "codeReview.extensions.disabled")}`}
+          {reason ?? `${source.version} · ${t(enabled ? "codeReview.extensions.activeSyntax" : "codeReview.extensions.disabledSyntax")}`}
         </span>
       </span>
       <Button
@@ -182,7 +185,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
         disabled={refreshingExtensions || loadError || (enabled && !canDisable) || enableSyntax.isPending || mutation.isPending}
         aria-label={t(
           canDisable
-            ? "codeReview.extensions.disable"
+            ? "codeReview.extensions.disableSyntaxLabel"
             : enabled
               ? "codeReview.extensions.syntaxEnabled"
               : "codeReview.extensions.enableSyntaxLabel",
@@ -190,6 +193,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
         )}
         onClick={() => {
           if (canDisable) mutation.mutate({ id: source.id, action: "disable" });
+          else if (!isBundled && existing) mutation.mutate({ id: source.id, action: "enable" });
           else enableSyntax.mutate(source.id);
         }}
       >
@@ -235,7 +239,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
         {text && <IconButton icon="close" className="code-review-tool" label={t("codeReview.extensions.marketClear")}
           onClick={() => { clearSearch(); input.current?.focus(); }} />}
       </form>}
-      {market && items.length > 0 && <IconButton icon="more" className="code-review-tool" label={t("codeReview.extensions.actions")} aria-haspopup="menu"
+      {market && installedItems.length > 0 && <IconButton icon="more" className="code-review-tool" label={t("codeReview.extensions.actions")} aria-haspopup="menu"
         aria-expanded={Boolean(menu.trigger?.closest(".code-extension-toolbar"))} onClick={(event) => {
           menu.show(event, title, [{
             label: t("codeReview.extensions.marketCheckUpdates"), disabled: offline || mutation.isPending || updates.isPending,
@@ -337,7 +341,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
       {market && searching && <section className="code-extension-group" aria-label={t("codeReview.extensions.marketResults")}>
         <h2 className="code-extension-group-heading">{t("codeReview.extensions.marketResults")}</h2>
         <div className="code-extension-group-body">
-          <CodeOpenVsxResults market={market} projectId={projectId} items={items} active={active} offline={offline}
+          <CodeOpenVsxResults market={market} projectId={projectId} items={installedItems} active={active} offline={offline}
             query={query} pendingQuery={pendingQuery} openDetails={(id, version) => selectCatalog({ id, version })} />
         </div>
       </section>}
@@ -363,7 +367,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
       </div>
     </ModalSurface>}
     {market && catalogSelection && <CodeOpenVsxDetails key={`${catalogSelection.id}:${catalogSelection.version ?? ""}`} market={market} projectId={projectId} id={catalogSelection.id}
-      initialVersion={catalogSelection.version} installed={items.find((item) => item.id === catalogSelection.id)}
+      initialVersion={catalogSelection.version} installed={installedItems.find((item) => item.id === catalogSelection.id)}
       offline={offline} dismiss={() => selectCatalog(undefined)} onInstall={(item) => onUpdate(item.id, item)} />}
     {confirm && <ModalSurface label={t(`codeReview.extensions.${confirm.action}`)} onDismiss={() => setConfirm(undefined)}>
       <div className="code-definition-dialog ds-surface">

@@ -34,8 +34,18 @@ export function isShellLanguage(lang: string): boolean {
   return SHELL_LANGUAGES.has(lang.trim().toLowerCase());
 }
 
+export function stripTerminalControlChars(text: string): string {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  // Strip CSI/OSC ANSI escape sequences (including bracketed-paste breakout `\x1b[201~`)
+  // and C0/C1 control bytes while preserving `\n` and `\t`.
+  // eslint-disable-next-line no-control-regex
+  const noAnsi = normalized.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, "");
+  // eslint-disable-next-line no-control-regex
+  return noAnsi.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
 export function sanitizeShellSnippet(code: string): string {
-  return code
+  return stripTerminalControlChars(code)
     .split("\n")
     .map((line) => line.replace(/^\s*[$%]\s+/, ""))
     .join("\n")
@@ -61,8 +71,14 @@ const LANGUAGE_LOADERS: Record<string, LanguageLoader> = {
   sql: () => import("@codemirror/lang-sql").then((m) => m.sql()),
   postgres: () => import("@codemirror/lang-sql").then((m) => m.sql()),
   postgresql: () => import("@codemirror/lang-sql").then((m) => m.sql()),
+  psql: () => import("@codemirror/lang-sql").then((m) => m.sql()),
   mysql: () => import("@codemirror/lang-sql").then((m) => m.sql()),
   sqlite: () => import("@codemirror/lang-sql").then((m) => m.sql()),
+  mariadb: () => import("@codemirror/lang-sql").then((m) => m.sql()),
+  ddl: () => import("@codemirror/lang-sql").then((m) => m.sql()),
+  dml: () => import("@codemirror/lang-sql").then((m) => m.sql()),
+  plsql: () => import("@codemirror/lang-sql").then((m) => m.sql()),
+  tsql: () => import("@codemirror/lang-sql").then((m) => m.sql()),
   rs: () => import("@codemirror/lang-rust").then((m) => m.rust()),
   rust: () => import("@codemirror/lang-rust").then((m) => m.rust()),
   py: () => import("@codemirror/lang-python").then((m) => m.python()),
@@ -166,7 +182,12 @@ export function highlightCodeToLines(
     return code.split("\n").map((line) => (line ? [{ text: line }] : []));
   }
 
-  const tree = support.language.parser.parse(code);
+  let tree;
+  try {
+    tree = support.language.parser.parse(code);
+  } catch {
+    return code.split("\n").map((line) => (line ? [{ text: line }] : []));
+  }
   const flat: HighlightedSegment[] = [];
   let cursor = 0;
 

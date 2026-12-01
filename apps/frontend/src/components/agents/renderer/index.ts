@@ -21,5 +21,6 @@ export {
   isSqlLanguage,
   loadLanguageSupport,
   sanitizeShellSnippet,
+  stripTerminalControlChars,
   type HighlightedSegment,
 } from "./syntax-highlighter";

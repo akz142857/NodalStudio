@@ -115,6 +115,9 @@ export interface AgentPromptRequest {
 
 interface LiveTurnStream {
   requestId: string;
+  runId: string;
+  repoKey: string;
+  workspaceScopeKey: string;
   sessionId: string;
   sessionToolKey: string;
   tool: AgentNativeTool;
@@ -157,6 +160,7 @@ export function AgentsWorkspace({
   setSidebarOpen,
   contextDockId,
   contextDockOpen = true,
+  setContextDockOpen,
   onOpenInTerminal,
   onOpenSqlInQuery,
   onRunInTerminal,
@@ -183,6 +187,7 @@ export function AgentsWorkspace({
   setSidebarOpen?: (open: boolean) => void;
   contextDockId?: string;
   contextDockOpen?: boolean;
+  setContextDockOpen?: (open: boolean) => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onOpenSqlInQuery?: (sql: string) => void;
@@ -214,13 +219,28 @@ export function AgentsWorkspace({
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>({});
   const [liveTurn, setLiveTurn] = useState<LiveTurnStream | null>(null);
   const liveTurnTextRef = useRef("");
-  const [cliStatusBySession, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
+  const activeRequestIdRef = useRef<string | null>(null);
+  const [, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
   const streamEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [composerFocusTick, setComposerFocusTick] = useState(0);
-  const [lastConsumedPromptId, setLastConsumedPromptId] = useState<number | undefined>(undefined);
+  const consumedPromptIdRef = useRef<number | undefined>(undefined);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const scrollTimerRef = useRef<number | undefined>(undefined);
+  const loadSeqRef = useRef(0);
+  const selectedSessionIdRef = useRef(selectedSessionId);
+  const workspaceScopeKeyRef = useRef("");
+
+  useEffect(() => {
+    selectedSessionIdRef.current = selectedSessionId;
+  }, [selectedSessionId]);
+
+  useEffect(() => () => {
+    window.clearTimeout(toastTimerRef.current);
+    window.clearTimeout(scrollTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (composerFocusTick === 0) return;
@@ -235,22 +255,32 @@ export function AgentsWorkspace({
   const [forwardMenu, setForwardMenu] = useState<{ replyText: string; anchor: HTMLElement } | null>(null);
   const [enginePopoverOpen, setEnginePopoverOpen] = useState(false);
   const enginePopoverRef = useRef<HTMLDivElement>(null);
+  const engineTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!enginePopoverOpen) return;
+    const focusTimer = window.requestAnimationFrame(() => {
+      const checked = enginePopoverRef.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]');
+      checked?.focus();
+    });
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !enginePopoverRef.current?.contains(event.target)) {
         setEnginePopoverOpen(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setEnginePopoverOpen(false);
+        engineTriggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
+      window.cancelAnimationFrame(focusTimer);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
@@ -287,7 +317,8 @@ export function AgentsWorkspace({
 
   const showToast = useCallback((text: string, kind: "ok" | "error" = "ok") => {
     setToast({ kind, text });
-    window.setTimeout(() => setToast(null), 3000);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
   }, []);
 
   const api = codeReview ?? EMPTY_API;
@@ -344,16 +375,25 @@ export function AgentsWorkspace({
 
   useEffect(() => {
     let active = true;
+    void detectNativeAgentTools().then((detectedTools) => {
+      if (active) setNativeTools(detectedTools);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     const load = async () => {
-      const [roleList, runList, detectedTools] = await Promise.all([
+      const seq = ++loadSeqRef.current;
+      const [roleList, runList] = await Promise.all([
         listAgentRoles(repoKey),
         listAgentRuns(repoKey),
-        detectNativeAgentTools(),
       ]);
-      if (!active) return;
+      if (!active || seq !== loadSeqRef.current) return;
       setSessions(roleList);
       setRuns(runList);
-      setNativeTools(detectedTools);
     };
     void load();
     const onChange = () => {
@@ -387,15 +427,19 @@ export function AgentsWorkspace({
         });
         return;
       }
+      if (activeRequestIdRef.current === ev.requestId) {
+        if (ev.kind === "delta" && ev.text) {
+          liveTurnTextRef.current += ev.text;
+        } else if (ev.kind === "done" && ev.text) {
+          liveTurnTextRef.current = ev.text;
+        }
+      }
       setLiveTurn((current) => {
         if (!current || current.requestId !== ev.requestId) return current;
         if (ev.kind === "delta" && ev.text) {
-          const nextText = current.text + ev.text;
-          liveTurnTextRef.current = nextText;
-          return { ...current, text: nextText };
+          return { ...current, text: current.text + ev.text };
         }
         if (ev.kind === "done" && ev.text) {
-          liveTurnTextRef.current = ev.text;
           return { ...current, text: ev.text };
         }
         if (ev.kind === "tool" && ev.toolName) {
@@ -466,6 +510,18 @@ export function AgentsWorkspace({
   const activeSessionKey = sessionScopeKey(activeSession.id);
   const activeDraft = draftBySession[activeSessionKey] ?? "";
 
+  useEffect(() => {
+    workspaceScopeKeyRef.current = workspaceScopeKey;
+  }, [workspaceScopeKey]);
+
+  const isLiveForSession = useCallback(
+    (sessionId: string) => Boolean(
+      liveTurn && liveTurn.workspaceScopeKey === workspaceScopeKey && liveTurn.sessionId === sessionId,
+    ),
+    [liveTurn, workspaceScopeKey],
+  );
+  const isLiveActiveSession = isLiveForSession(activeSession.id);
+
   const latestRunBySessionId = useMemo(() => {
     const map = new Map<string, AgentRunRecord>();
     for (const run of runs) {
@@ -480,9 +536,8 @@ export function AgentsWorkspace({
   const rosterPreviewBySessionId = useMemo(() => {
     const map = new Map<string, string>();
     for (const session of effectiveSessions) {
-      const scopedKey = `${workspaceScopeKey}:${session.id}`;
-      const isLive = liveTurn?.sessionId === session.id || cliStatusBySession[scopedKey] === "running";
-      const liveToolName = liveTurn?.sessionId === session.id
+      const isLive = isLiveForSession(session.id);
+      const liveToolName = isLive && liveTurn
         ? liveTurn.toolsUsed[liveTurn.toolsUsed.length - 1] ?? null
         : null;
       map.set(
@@ -490,7 +545,7 @@ export function AgentsWorkspace({
         deriveAgentRosterPreview({
           role: session,
           latestRun: latestRunBySessionId.get(session.id),
-          liveText: liveTurn?.sessionId === session.id ? liveTurn.text : null,
+          liveText: isLive && liveTurn ? liveTurn.text : null,
           liveToolName,
           isLiveRunning: isLive,
           labels: {
@@ -504,7 +559,7 @@ export function AgentsWorkspace({
       );
     }
     return map;
-  }, [cliStatusBySession, effectiveSessions, latestRunBySessionId, liveTurn, t, workspaceScopeKey]);
+  }, [effectiveSessions, isLiveForSession, latestRunBySessionId, liveTurn, t]);
 
   const filteredSessions = useMemo(() => {
     const q = rosterQuery.trim().toLowerCase();
@@ -550,11 +605,11 @@ export function AgentsWorkspace({
     for (const run of sessionRuns) {
       if (run.responseText) texts.push(run.responseText);
     }
-    if (liveTurn && liveTurn.sessionId === activeSession.id && liveTurn.text) {
+    if (isLiveActiveSession && liveTurn?.text) {
       texts.push(liveTurn.text);
     }
     return extractSessionArtifacts(texts, knownTables);
-  }, [activeSession.id, knownTables, liveTurn, sessionRuns]);
+  }, [isLiveActiveSession, knownTables, liveTurn, sessionRuns]);
 
   const compiledDbContext = useMemo(
     () => compileAgentDatabaseContext({
@@ -571,38 +626,42 @@ export function AgentsWorkspace({
     showToast(notice ?? t("codeReview.copied"), "ok");
   }, [showToast, t]);
 
-  if (promptRequest && promptRequest.id !== lastConsumedPromptId) {
-    setLastConsumedPromptId(promptRequest.id);
-    setViewMode("chat");
-    setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: promptRequest.prompt }));
-    setComposerFocusTick((n) => n + 1);
-    if (promptRequest.mountTableIds && promptRequest.mountTableIds.length > 0 && snapshotSourceId) {
-      const mountIds = promptRequest.mountTableIds;
-      setDbSelectionBySource((prev) => {
-        const current = prev[snapshotSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
-        const merged = [...new Set([...current.selectedTableIds, ...mountIds])];
-        return {
-          ...prev,
-          [snapshotSourceId]: {
-            ...current,
-            selectedTableIds: merged,
-            includeVirtualRelationships: true,
-          },
-        };
-      });
-    }
-    if (promptRequest.notice) {
-      setToast({ kind: "ok", text: promptRequest.notice });
-    }
-  }
+  const waitingForProjectScope = Boolean(
+    codeReview && (currentProjectQuery.isPending || waitingForWorktree),
+  );
 
   useEffect(() => {
-    if (!promptRequest || promptRequest.id !== lastConsumedPromptId) return;
-    onConsumePromptRequest?.(promptRequest.id);
-    if (!promptRequest.notice) return;
-    const timer = window.setTimeout(() => setToast(null), 3000);
-    return () => window.clearTimeout(timer);
-  }, [lastConsumedPromptId, onConsumePromptRequest, promptRequest]);
+    if (!promptRequest || consumedPromptIdRef.current === promptRequest.id || waitingForProjectScope) {
+      return;
+    }
+    consumedPromptIdRef.current = promptRequest.id;
+    const { id, prompt, mountTableIds, notice } = promptRequest;
+    const targetSessionKey = activeSessionKey;
+    const targetSourceId = snapshotSourceId;
+    queueMicrotask(() => {
+      setViewMode("chat");
+      setDraftBySession((prev) => ({ ...prev, [targetSessionKey]: prompt }));
+      setComposerFocusTick((n) => n + 1);
+      if (mountTableIds && mountTableIds.length > 0 && targetSourceId) {
+        setDbSelectionBySource((prev) => {
+          const current = prev[targetSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
+          const merged = [...new Set([...current.selectedTableIds, ...mountTableIds])];
+          return {
+            ...prev,
+            [targetSourceId]: {
+              ...current,
+              selectedTableIds: merged,
+              includeVirtualRelationships: true,
+            },
+          };
+        });
+      }
+      if (notice) {
+        showToast(notice, "ok");
+      }
+      onConsumePromptRequest?.(id);
+    });
+  }, [activeSessionKey, onConsumePromptRequest, promptRequest, showToast, snapshotSourceId, waitingForProjectScope]);
 
   const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }) => {
     if (!codeNavigation) return;
@@ -759,9 +818,7 @@ export function AgentsWorkspace({
     await saveAgentRole(created);
     handleSelectSession(created.id);
     setViewMode("chat");
-    window.setTimeout(() => {
-      composerRef.current?.focus();
-    }, 30);
+    setComposerFocusTick((tick) => tick + 1);
   }
 
   async function handleApplyRolePreset(preset: AgentRolePreset) {
@@ -774,9 +831,7 @@ export function AgentsWorkspace({
       avatarExpression: preset.identity.expression,
       presetKey: preset.key,
     });
-    window.setTimeout(() => {
-      composerRef.current?.focus();
-    }, 30);
+    setComposerFocusTick((tick) => tick + 1);
   }
 
   async function handleProfileSheetSave(update: AgentProfileUpdate) {
@@ -797,6 +852,9 @@ export function AgentsWorkspace({
 
   async function handleCloseSession(sessionId: string) {
     if (sessionId === LEAD_AGENT_ID) return;
+    if (liveTurn && liveTurn.repoKey === repoKey && liveTurn.sessionId === sessionId) {
+      void cancelAgentCliTurn(liveTurn.requestId);
+    }
     await deleteAgentRole(repoKey, sessionId);
     if (editingRole?.id === sessionId) {
       setEditingRole(null);
@@ -908,10 +966,14 @@ export function AgentsWorkspace({
 
     const scopedSessionKey = sessionScopeKey(params.session.id);
     const sessionToolKey = `${scopedSessionKey}:${params.tool}`;
+    activeRequestIdRef.current = requestId;
     liveTurnTextRef.current = "";
     setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: "" }));
     setLiveTurn({
       requestId,
+      runId,
+      repoKey,
+      workspaceScopeKey,
       sessionId: params.session.id,
       sessionToolKey,
       tool: params.tool,
@@ -936,7 +998,7 @@ export function AgentsWorkspace({
         }));
       }
       if (result.exitCode !== null && result.exitCode !== 0) {
-        const message = `CLI exited with status ${result.exitCode}`;
+        const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
         await saveAgentRun({
           ...initialRun,
           status: "failed",
@@ -955,7 +1017,7 @@ export function AgentsWorkspace({
         responseText: result.content,
         completedAt: result.completedAt,
       });
-      if (params.session.id !== selectedSessionId) {
+      if (params.session.id !== selectedSessionIdRef.current || workspaceScopeKey !== workspaceScopeKeyRef.current) {
         setUnreadSessionIds((prev) => ({ ...prev, [params.session.id]: true }));
       }
     } catch (error) {
@@ -972,10 +1034,14 @@ export function AgentsWorkspace({
       setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
       showToast(parsed.message, "error");
     } finally {
+      activeRequestIdRef.current = null;
       liveTurnTextRef.current = "";
       setLiveTurn(null);
-      window.setTimeout(() => {
-        streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      window.clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = window.setTimeout(() => {
+        if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
+          streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        }
       }, 60);
     }
   }
@@ -1293,8 +1359,7 @@ export function AgentsWorkspace({
                     {filteredSessions.map((session) => {
                       const isSelected = session.id === activeSession.id;
                       const tool = session.nativeTool ?? defaultNativeTool;
-                      const scopedKey = sessionScopeKey(session.id);
-                      const liveRunning = liveTurn?.sessionId === session.id || cliStatusBySession[scopedKey] === "running";
+                      const liveRunning = isLiveForSession(session.id);
                       const isUnread = Boolean(unreadSessionIds[session.id]) && !isSelected;
                       const latestRun = latestRunBySessionId.get(session.id);
                       const avatar = resolveAgentIdentity(session);
@@ -1419,6 +1484,7 @@ export function AgentsWorkspace({
           <div className="agents-workspace-toolbar-actions">
             <div className="agents-workspace-engine-anchor" ref={enginePopoverRef}>
               <button
+                ref={engineTriggerRef}
                 type="button"
                 className="agents-workspace-engine-trigger"
                 aria-label={`${t("agentsWorkspace.sheetFieldTool")}: ${NATIVE_TOOL_LABELS[activeTool]}`}
@@ -1445,6 +1511,7 @@ export function AgentsWorkspace({
                     onChange={(nextTool) => {
                       setEnginePopoverOpen(false);
                       void handleChangeSessionTool(nextTool);
+                      engineTriggerRef.current?.focus();
                     }}
                   />
                 </div>
@@ -1517,7 +1584,7 @@ export function AgentsWorkspace({
                   <div className="agents-chat-stream">
                     <div className="agents-chat-stream-body">
                       <div className="agents-chat-stream-inner">
-                        {sessionRuns.length === 0 && !liveTurn ? (
+                        {sessionRuns.length === 0 && !isLiveActiveSession ? (
                         <div className="agents-chat-hero">
                           <button
                             type="button"
@@ -1575,8 +1642,13 @@ export function AgentsWorkspace({
                       ) : (
                         <div className="agents-chat-messages">
                           {sessionRuns.map((run) => {
-                            const isLiveThisRun = liveTurn && run.status === "running" && liveTurn.sessionId === activeSession.id;
-                            const replyText = isLiveThisRun ? liveTurn.text : (run.responseText ?? "");
+                            const isLiveThisRun = Boolean(
+                              liveTurn
+                              && liveTurn.runId === run.id
+                              && liveTurn.repoKey === repoKey
+                              && liveTurn.sessionId === activeSession.id,
+                            );
+                            const replyText = isLiveThisRun && liveTurn ? liveTurn.text : (run.responseText ?? "");
                             return (
                               <div key={run.id} className="agents-chat-turn">
                                 <div className="agents-chat-bubble-user">
@@ -1590,7 +1662,7 @@ export function AgentsWorkspace({
                                       {t(`codeReview.agents.status.${run.status}`)}
                                     </span>
                                   </div>
-                                  {isLiveThisRun && liveTurn.toolsUsed.length > 0 && (
+                                  {isLiveThisRun && liveTurn && liveTurn.toolsUsed.length > 0 && (
                                     <div className="agents-workspace-context-pills">
                                       {liveTurn.toolsUsed.map((toolName) => (
                                         <span key={toolName} className="agents-workspace-context-pill">
@@ -1611,9 +1683,9 @@ export function AgentsWorkspace({
                                       onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
                                       className="agents-chat-markdown"
                                     />
-                                  ) : isLiveThisRun ? (
+                                  ) : isLiveThisRun && liveTurn ? (
                                     <p className="agents-chat-thinking">
-                                      {t("agentsWorkspace.streamingThinking", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                                      {t("agentsWorkspace.streamingThinking", { tool: NATIVE_TOOL_LABELS[liveTurn.tool] })}
                                     </p>
                                   ) : null}
                                   {run.errorMessage && (
@@ -1719,7 +1791,7 @@ export function AgentsWorkspace({
                             </span>
                           )}
                         </div>
-                        {liveTurn ? (
+                        {isLiveActiveSession && liveTurn ? (
                           <Button
                             type="button"
                             variant="danger"
@@ -1733,7 +1805,7 @@ export function AgentsWorkspace({
                             type="button"
                             variant="primary"
                             size="small"
-                            disabled={offlineMode || !activeDraft.trim()}
+                            disabled={offlineMode || Boolean(liveTurn) || !activeDraft.trim()}
                             onClick={() => void executeStreamingTurn({
                               session: activeSession,
                               tool: activeTool,
@@ -1750,29 +1822,25 @@ export function AgentsWorkspace({
                 </div>
               )}
 
-              {/* Optional Embedded Live Terminal Mode (kept alive when opened) */}
-              {viewMode === "terminal" && effectiveSessions.map((session) => {
-                const tool = session.nativeTool ?? defaultNativeTool;
-                const scopedKey = sessionScopeKey(session.id);
-                return (
-                  <AgentSessionTerminal
-                    key={`${scopedKey}:${tool}`}
-                    terminalApi={terminal}
-                    tool={tool}
-                    cwd={activeWorktreePath}
-                    visible={visible && session.id === activeSession.id}
-                    offlineMode={offlineMode}
-                    settings={terminalSettings}
-                    colorMode={colorMode}
-                    codeNavigation={codeNavigation}
-                    pendingInject={injectBySession[scopedKey] ?? null}
-                    onStatusChange={(nextStatus) =>
-                      setCliStatusBySession((prev) => ({ ...prev, [scopedKey]: nextStatus }))
-                    }
-                    onCopyFallback={(cmd) => handleCopy(cmd, t("codeReview.copied"))}
-                  />
-                );
-              })}
+              {/* Optional Embedded Live Terminal Mode (mounts only the active agent session) */}
+              {viewMode === "terminal" && (
+                <AgentSessionTerminal
+                  key={`${activeSessionKey}:${activeTool}`}
+                  terminalApi={terminal}
+                  tool={activeTool}
+                  cwd={activeWorktreePath}
+                  visible={visible}
+                  offlineMode={offlineMode}
+                  settings={terminalSettings}
+                  colorMode={colorMode}
+                  codeNavigation={codeNavigation}
+                  pendingInject={injectBySession[activeSessionKey] ?? null}
+                  onStatusChange={(nextStatus) =>
+                    setCliStatusBySession((prev) => ({ ...prev, [activeSessionKey]: nextStatus }))
+                  }
+                  onCopyFallback={(cmd) => handleCopy(cmd, t("codeReview.copied"))}
+                />
+              )}
             </>
           )}
         </div>
@@ -1788,7 +1856,7 @@ export function AgentsWorkspace({
             minWidth={220}
             maxWidth={480}
             onResize={setDockWidth}
-            onToggle={() => {}}
+            onToggle={() => setContextDockOpen?.(false)}
           />
           <AgentRightInspector
             id={contextDockId ?? "agents-context-dock"}

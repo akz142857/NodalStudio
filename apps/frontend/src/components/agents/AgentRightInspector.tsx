@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { CodeReviewChange } from "../../platform/code-review";
@@ -112,12 +112,19 @@ export function AgentRightInspector({
   onReviewChangesWithAgent,
 }: AgentRightInspectorProps) {
   const { t } = useI18n();
+  const tabBaseId = useId();
   const [activeTab, setActiveTab] = useState<InspectorTab>("context");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const hasDbSelection = dbSelection.selectedViewIds.length > 0
     || dbSelection.selectedTableIds.length > 0
     || dbSelection.selectedOntologyIds.length > 0;
   const completedTasks = artifacts.tasks.filter((task) => task.checked).length;
+  const tabs: ReadonlyArray<{ key: InspectorTab; label: string; count: number }> = [
+    { key: "context", label: t("agentsWorkspace.inspectorTab.context"), count: 0 },
+    { key: "artifacts", label: t("agentsWorkspace.inspectorTab.artifacts"), count: artifacts.totalCount },
+    { key: "changes", label: t("agentsWorkspace.inspectorTab.changes"), count: changedFiles.length },
+  ];
 
   return (
     <aside
@@ -131,20 +138,33 @@ export function AgentRightInspector({
         role="tablist"
         aria-label={t("agentsWorkspace.inspectorTabsLabel")}
       >
-        {(
-          [
-            { key: "context" as const, label: t("agentsWorkspace.inspectorTab.context"), count: 0 },
-            { key: "artifacts" as const, label: t("agentsWorkspace.inspectorTab.artifacts"), count: artifacts.totalCount },
-            { key: "changes" as const, label: t("agentsWorkspace.inspectorTab.changes"), count: changedFiles.length },
-          ]
-        ).map((tab) => (
+        {tabs.map((tab, index) => (
           <button
             key={tab.key}
+            ref={(node) => {
+              tabRefs.current[index] = node;
+            }}
+            id={`${tabBaseId}-tab-${tab.key}`}
             type="button"
             role="tab"
             className="agents-inspector-tab"
             aria-selected={activeTab === tab.key}
+            aria-controls={`${tabBaseId}-panel-${tab.key}`}
+            tabIndex={activeTab === tab.key ? 0 : -1}
             onClick={() => setActiveTab(tab.key)}
+            onKeyDown={(event) => {
+              let nextIndex: number;
+              if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+              else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+              else if (event.key === "Home") nextIndex = 0;
+              else if (event.key === "End") nextIndex = tabs.length - 1;
+              else return;
+              event.preventDefault();
+              const nextTab = tabs[nextIndex];
+              if (!nextTab) return;
+              setActiveTab(nextTab.key);
+              tabRefs.current[nextIndex]?.focus();
+            }}
           >
             <span>{tab.label}</span>
             {tab.count > 0 && (
@@ -156,7 +176,12 @@ export function AgentRightInspector({
         ))}
       </div>
 
-      <div className="agents-inspector-scroll">
+      <div
+        className="agents-inspector-scroll"
+        role="tabpanel"
+        id={`${tabBaseId}-panel-${activeTab}`}
+        aria-labelledby={`${tabBaseId}-tab-${activeTab}`}
+      >
         {activeTab === "context" && (
           <>
             <section className="agents-workspace-dock-group">
@@ -256,6 +281,7 @@ export function AgentRightInspector({
                         className="agents-workspace-table-search"
                         value={tableFilter}
                         placeholder={t("agentsWorkspace.dbContextTableFilter")}
+                        aria-label={t("agentsWorkspace.dbContextTableFilter")}
                         onChange={(e) => onTableFilterChange(e.currentTarget.value)}
                       />
                       <div className="agents-workspace-check-list agents-workspace-check-scroll">
@@ -465,6 +491,8 @@ export function AgentRightInspector({
                             <button
                               type="button"
                               className="agents-inspector-mini-btn"
+                              aria-label={t("codeReview.copy")}
+                              title={t("codeReview.copy")}
                               onClick={() => onCopy(item.sql)}
                             >
                               <ActionIcon name="copy" />
@@ -503,6 +531,8 @@ export function AgentRightInspector({
                             <button
                               type="button"
                               className="agents-inspector-mini-btn"
+                              aria-label={t("codeReview.copy")}
+                              title={t("codeReview.copy")}
                               onClick={() => onCopy(item.command)}
                             >
                               <ActionIcon name="copy" />

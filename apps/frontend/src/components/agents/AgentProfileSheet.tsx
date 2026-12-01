@@ -139,7 +139,6 @@ export function AgentProfileSheet({
                 maxLength={60}
                 onChange={(event) => setLabel(event.currentTarget.value)}
                 placeholder={t("agentsWorkspace.agentNamePlaceholder")}
-                aria-label={t("agentsWorkspace.agentNamePlaceholder")}
               />
             </label>
 

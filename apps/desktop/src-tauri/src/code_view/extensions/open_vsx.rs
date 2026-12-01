@@ -530,7 +530,7 @@ pub(crate) async fn detail_code_open_vsx(
     let remote_version = record.version.clone();
     let can_update = with_storage_read(handle, &state, project_id, move |root, key| {
         let path = root.join(id);
-        if !path.exists() {
+        if !super::is_disk_user_extension(&path, key) {
             return Ok(false);
         }
         let installed = installation(&path, key)?;

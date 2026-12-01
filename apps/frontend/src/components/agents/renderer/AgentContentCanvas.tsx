@@ -7,8 +7,78 @@ import "./agent-renderer.css";
 
 const MAX_INLINE_DEPTH = 6;
 
-const FILE_REF_RE = /^([a-zA-Z0-9_@.-]+(?:\/[a-zA-Z0-9_@.-]+)+\.[a-zA-Z0-9]{1,10})(?::(\d+)(?::(\d+))?)?$/;
-const LOCAL_LINK_REF_RE = /^(?:file:\/\/)?((?:\/|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.-]+\/)[^\s#?]+\.[a-zA-Z0-9]{1,10})(?:(?::|#L)(\d+)(?::(\d+))?)?$/;
+const FILE_PATH_REF_RE = /^((?:\/(?!\/)|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.+[\]()-]+[\\/])(?:[a-zA-Z0-9_@.+[\]()-]+[\\/])*[a-zA-Z0-9_@.+[\]()-]+\.[a-zA-Z0-9]{1,10})(?::(\d+)(?::(\d+))?)?$/;
+const BARE_FILE_LINE_REF_RE = /^([a-zA-Z0-9_@.-]+\.[a-zA-Z0-9]{1,10}):(\d+)(?::(\d+))?$/;
+const LOCAL_LINK_REF_RE = /^(file:\/\/)?((?:\/(?!\/)|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.+[\]()-]+[\\/])[^\s#?]+\.[a-zA-Z0-9]{1,10})(?:(?::|#L)(\d+)(?::(\d+)|-L\d+)?)?$/;
+
+function parseCodeFileRef(raw: string): { relativePath: string; line?: number; column?: number } | null {
+  const trimmed = raw.trim();
+  const pathMatch = FILE_PATH_REF_RE.exec(trimmed);
+  if (pathMatch) {
+    return {
+      relativePath: pathMatch[1],
+      line: pathMatch[2] ? Number.parseInt(pathMatch[2], 10) : undefined,
+      column: pathMatch[3] ? Number.parseInt(pathMatch[3], 10) : undefined,
+    };
+  }
+  const bareMatch = BARE_FILE_LINE_REF_RE.exec(trimmed);
+  if (bareMatch) {
+    return {
+      relativePath: bareMatch[1],
+      line: Number.parseInt(bareMatch[2], 10),
+      column: bareMatch[3] ? Number.parseInt(bareMatch[3], 10) : undefined,
+    };
+  }
+  return null;
+}
+
+function parseLocalLinkRef(rawUrl: string): { relativePath: string; line?: number; column?: number } | null {
+  const match = LOCAL_LINK_REF_RE.exec(rawUrl.trim());
+  if (!match) return null;
+  const isFileUri = Boolean(match[1]);
+  let relativePath = match[2];
+  if (isFileUri) {
+    // Normalize Windows `file:///C:/repo/file.ts` -> `C:/repo/file.ts` and decode `%20`.
+    relativePath = relativePath.replace(/^\/([a-zA-Z]:\/)/, "$1");
+    try {
+      relativePath = decodeURIComponent(relativePath);
+    } catch {
+      // Keep raw path if percent-encoding is malformed.
+    }
+  }
+  return {
+    relativePath,
+    line: match[3] ? Number.parseInt(match[3], 10) : undefined,
+    column: match[4] ? Number.parseInt(match[4], 10) : undefined,
+  };
+}
+
+function findBalancedEnd(text: string, openIndex: number, openChar: string, closeChar: string): number {
+  let depth = 0;
+  let inCodeTicks = 0;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\\" && inCodeTicks === 0 && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let ticks = 1;
+      while (text[i + ticks] === "`") ticks += 1;
+      if (inCodeTicks === 0) inCodeTicks = ticks;
+      else if (inCodeTicks === ticks) inCodeTicks = 0;
+      i += ticks - 1;
+      continue;
+    }
+    if (inCodeTicks > 0) continue;
+    if (ch === openChar) depth += 1;
+    else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
 
 export interface AgentTableRef {
   schema: string;
@@ -55,12 +125,29 @@ function buildTableLookup(knownTables?: readonly AgentTableRef[]): TableLookup |
   return { byQualified, byBare };
 }
 
+function stripOuterIdentifierQuotes(part: string): string {
+  if (
+    (part.startsWith("\"") && part.endsWith("\""))
+    || (part.startsWith("`") && part.endsWith("`"))
+    || (part.startsWith("[") && part.endsWith("]"))
+  ) {
+    return part.slice(1, -1);
+  }
+  return part;
+}
+
 function matchKnownTable(raw: string, lookup: TableLookup | null): AgentTableRef | null {
   if (!lookup) return null;
-  const cleaned = raw.trim().replace(/^["`[]|["`\]]$/g, "").replace(/["`[\]]/g, "");
-  if (!cleaned || cleaned.includes("/") || cleaned.includes(" ") || cleaned.includes(":")) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes(" ") || trimmed.includes(":")) {
+    return null;
+  }
+  const parts = trimmed.split(".");
+  if (parts.length > 2) return null;
+  const cleaned = parts.map(stripOuterIdentifierQuotes).join(".");
+  if (!cleaned || /["`[\]]/.test(cleaned)) return null;
   const lower = cleaned.toLowerCase();
-  if (lower.includes(".")) {
+  if (parts.length === 2) {
     return lookup.byQualified.get(lower) ?? null;
   }
   return lookup.byBare.get(lower) ?? null;
@@ -114,17 +201,14 @@ function renderInline(
       const close = text.indexOf(fence, cursor + ticks);
       if (close !== -1) {
         const code = text.slice(cursor + ticks, close).replace(/^ (.+) $/, "$1");
-        const fileMatch = onOpenFilePath ? FILE_REF_RE.exec(code.trim()) : null;
-        if (fileMatch && onOpenFilePath) {
-          const relativePath = fileMatch[1];
-          const line = fileMatch[2] ? Number.parseInt(fileMatch[2], 10) : undefined;
-          const column = fileMatch[3] ? Number.parseInt(fileMatch[3], 10) : undefined;
+        const fileTarget = onOpenFilePath ? parseCodeFileRef(code) : null;
+        if (fileTarget && onOpenFilePath) {
           nodes.push(
             <button
               key={`${keyPrefix}-f-${tokenIndex++}`}
               type="button"
               className="agent-renderer-file-ref"
-              onClick={() => onOpenFilePath({ relativePath, line, column })}
+              onClick={() => onOpenFilePath(fileTarget)}
             >
               <code>{code}</code>
             </button>,
@@ -153,14 +237,17 @@ function renderInline(
       }
     }
 
-    // Link [label](url)
+    // Link [label](url) with balanced brackets and parentheses
     if (text[cursor] === "[") {
-      const closeBracket = text.indexOf("]", cursor + 1);
+      const closeBracket = findBalancedEnd(text, cursor, "[", "]");
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = findBalancedEnd(text, closeBracket + 1, "(", ")");
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
-          const rawUrl = text.slice(closeBracket + 2, closeParen).split(/\s+/)[0] ?? "";
+          const rawDest = text.slice(closeBracket + 2, closeParen).trim();
+          const rawUrl = rawDest.startsWith("<") && rawDest.includes(">")
+            ? rawDest.slice(1, rawDest.indexOf(">"))
+            : (rawDest.split(/\s+/)[0] ?? "");
           const href = safeHref(rawUrl);
           if (href) {
             nodes.push(
@@ -177,11 +264,8 @@ function renderInline(
             cursor = closeParen + 1;
             continue;
           }
-          const localMatch = LOCAL_LINK_REF_RE.exec(rawUrl);
-          if (localMatch) {
-            const relativePath = localMatch[1];
-            const line = localMatch[2] ? Number.parseInt(localMatch[2], 10) : undefined;
-            const column = localMatch[3] ? Number.parseInt(localMatch[3], 10) : undefined;
+          const localTarget = parseLocalLinkRef(rawUrl);
+          if (localTarget) {
             if (onOpenFilePath) {
               nodes.push(
                 <button
@@ -189,7 +273,7 @@ function renderInline(
                   type="button"
                   className="agent-renderer-file-ref"
                   title={rawUrl}
-                  onClick={() => onOpenFilePath({ relativePath, line, column })}
+                  onClick={() => onOpenFilePath(localTarget)}
                 >
                   <code>{label}</code>
                 </button>,
@@ -208,18 +292,24 @@ function renderInline(
       }
     }
 
-    // Bold (**...** or __...__)
+    // Bold (**...** or word-bounded __...__ to avoid corrupting Python __init__)
     if ((text.startsWith("**", cursor) || text.startsWith("__", cursor)) && cursor + 2 < text.length) {
       const delim = text.slice(cursor, cursor + 2);
-      const close = text.indexOf(delim, cursor + 2);
-      if (close !== -1 && close > cursor + 2) {
-        nodes.push(
-          <strong key={`${keyPrefix}-b-${tokenIndex++}`}>
-            {renderInline(text.slice(cursor + 2, close), `${keyPrefix}-bl-${tokenIndex}`, handlers, depth + 1)}
-          </strong>,
-        );
-        cursor = close + 2;
-        continue;
+      const prevChar = cursor > 0 ? text[cursor - 1] : "";
+      const isIntraWordUnderscore = delim === "__" && /[a-zA-Z0-9_]/.test(prevChar);
+      if (!isIntraWordUnderscore) {
+        const close = text.indexOf(delim, cursor + 2);
+        const nextChar = close !== -1 ? (text[close + 2] ?? "") : "";
+        const closingIntraWord = delim === "__" && /[a-zA-Z0-9_]/.test(nextChar);
+        if (close !== -1 && close > cursor + 2 && !closingIntraWord) {
+          nodes.push(
+            <strong key={`${keyPrefix}-b-${tokenIndex++}`}>
+              {renderInline(text.slice(cursor + 2, close), `${keyPrefix}-bl-${tokenIndex}`, handlers, depth + 1)}
+            </strong>,
+          );
+          cursor = close + 2;
+          continue;
+        }
       }
     }
 

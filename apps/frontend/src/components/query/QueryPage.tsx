@@ -10,6 +10,7 @@ import { QueryRunControls } from "./QueryRunControls";
 import { QueryDraftPanel, type QueryDraftSeed } from "./QueryDraftPanel";
 import type { EffectiveSettings, SemanticBundle, TableDefinition } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
+import { sanitizeLogicalDatabaseName } from "../agents/agent-db-context";
 import "./query-workspace.css";
 import { QueryHistory } from "./QueryHistory";
 import { QueryResultGrid } from "./QueryResultGrid";
@@ -605,13 +606,16 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   function sendSqlToAgent(intent: "ask" | "debug") {
     if (!onSendToAgent) return;
     const sqlText = (editorRef.current?.getExecutableSql() || session.draft).trim();
-    const errorText = session.outcome === "failed" ? (session.message ?? "").trim() : "";
+    const isDebug = intent === "debug" && session.outcome === "failed";
+    const errorText = isDebug ? (session.message ?? "").trim() : "";
     if (!sqlText && !errorText) return;
-    const isDebug = intent === "debug" || Boolean(errorText);
+    const safeDbName = snapshot
+      ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType)
+      : "SQL";
     const parts: string[] = [
       bt(isDebug ? "queryExecution.agentDebugLead" : "queryExecution.agentAskLead", {
         dialect: dialectLabel,
-        database: snapshot?.database.name ?? "SQL",
+        database: safeDbName,
       }),
     ];
     if (sqlText) {
