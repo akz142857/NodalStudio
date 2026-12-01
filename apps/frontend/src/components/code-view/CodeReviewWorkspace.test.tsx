@@ -2105,3 +2105,82 @@ it("aggregates inline comments and file review notes in the Comments & Reviews p
   window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
   window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/app.ts`);
 });
+
+it("auto-archives worktree review notes and line comments after commit and allows viewing or reopening them under Archived", async () => {
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  const project = { id: "commit-archive", key: "commit-archive", name: "Archive", git: "ready", baseline: "def456" } as const;
+  window.localStorage.setItem(
+    `nodalstudio:code-review:${project.key}:src/committed.ts`,
+    JSON.stringify([{
+      evidence: "rev-old",
+      status: "needsChanges",
+      note: "Fix edge case before commit",
+      at: "2026-12-01T00:00:00.000Z",
+    }]),
+  );
+  window.localStorage.setItem(
+    "nodalstudio:code-review:line-comments:v1",
+    JSON.stringify({
+      [project.key]: {
+        "src/committed.ts": [{
+          id: "c-1",
+          line: 2,
+          text: "Remove debug log",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          scope: "worktree",
+          status: "open",
+        }],
+      },
+    }),
+  );
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      files: [],
+      limited: false,
+      git: {
+        head: "def456",
+        baseline: "abc123",
+        branch: "main",
+        baselineChanged: false,
+        indexRevision: "idx-1",
+        staged: [],
+        unstaged: [],
+        previous: [],
+      },
+    }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "src/committed.ts", path: "src/committed.ts", directory: false }],
+      limited: false,
+    }),
+    file: () => Promise.resolve({
+      before: null,
+      after: { state: "text", text: "export const ok = true;\n" },
+      evidence: null,
+      indexOnly: false,
+    }),
+  });
+
+  // Activity bar badge drops to 0 (no "(2)" count label) after clean worktree auto-archives both items.
+  const commentsTab = await waitFor(() => projectNavigator().getByRole("button", { name: "Comments & Reviews" }));
+  expect(projectNavigator().queryByRole("button", { name: /Comments & Reviews \(/ })).not.toBeInTheDocument();
+
+  // Opening the panel shows Archived (2), and clicking it reveals both committed items.
+  fireEvent.click(commentsTab);
+  const panel = within(await screen.findByRole("complementary", { name: "Comments & Reviews" }));
+  const archivedChip = await panel.findByRole("button", { name: "Archived (2)" });
+  fireEvent.click(archivedChip);
+  expect(await panel.findByText("Fix edge case before commit")).toBeVisible();
+  expect(panel.getByText("Remove debug log")).toBeVisible();
+  expect(panel.getAllByText("Committed")).toHaveLength(2);
+
+  // Reopening an archived comment restores the active count badge to (1).
+  const reopenButtons = panel.getAllByRole("button", { name: "Reopen" });
+  fireEvent.click(reopenButtons[0]);
+  await waitFor(() => expect(projectNavigator().getByRole("button", { name: "Comments & Reviews (1)" })).toBeInTheDocument());
+
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/committed.ts`);
+});

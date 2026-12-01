@@ -1,0 +1,409 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{LocalSnapshotStore, SnapshotStoreError};
+
+/// Unified sync-ready record stored in `workspace_records`.
+///
+/// Serves personal cross-device sync (UI preferences, saved queries, SQL drafts,
+/// Preflight reviews, Code review notes & line comments, and Agent workspace records)
+/// while pre-provisioning `workspace_id`, `owner_id`, `visibility`, `version`,
+/// `deleted_at`, and `external_ref_json` for future team collaboration and GitHub sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub entity_type: String,
+    pub scope_key: String,
+    pub record_key: String,
+    pub workspace_id: String,
+    pub owner_id: String,
+    pub visibility: String,
+    pub status: String,
+    pub version: i64,
+    pub payload_json: String,
+    pub external_ref_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+/// Input for creating or updating a record in `workspace_records`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkspaceRecord {
+    pub id: Option<String>,
+    pub entity_type: String,
+    pub scope_key: String,
+    pub record_key: String,
+    pub workspace_id: Option<String>,
+    pub owner_id: Option<String>,
+    pub visibility: Option<String>,
+    pub status: Option<String>,
+    pub payload_json: String,
+    pub external_ref_json: Option<String>,
+}
+
+pub(crate) async fn ensure_workspace_records_schema(
+    pool: &sqlx::SqlitePool,
+) -> Result<(), SnapshotStoreError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS workspace_records (
+            id TEXT PRIMARY KEY NOT NULL,
+            entity_type TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            record_key TEXT NOT NULL,
+            workspace_id TEXT NOT NULL DEFAULT 'personal',
+            owner_id TEXT NOT NULL DEFAULT 'local',
+            visibility TEXT NOT NULL DEFAULT 'personal',
+            status TEXT NOT NULL DEFAULT 'open',
+            version INTEGER NOT NULL DEFAULT 1,
+            payload_json TEXT NOT NULL,
+            external_ref_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT,
+            UNIQUE(entity_type, scope_key, record_key, workspace_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_workspace_records_lookup
+         ON workspace_records (entity_type, scope_key, deleted_at)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_workspace_records_sync
+         ON workspace_records (workspace_id, updated_at)",
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+type WorkspaceRecordRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+);
+
+fn row_to_record(row: WorkspaceRecordRow) -> WorkspaceRecord {
+    WorkspaceRecord {
+        id: row.0,
+        entity_type: row.1,
+        scope_key: row.2,
+        record_key: row.3,
+        workspace_id: row.4,
+        owner_id: row.5,
+        visibility: row.6,
+        status: row.7,
+        version: row.8,
+        payload_json: row.9,
+        external_ref_json: row.10,
+        created_at: row.11,
+        updated_at: row.12,
+        deleted_at: row.13,
+    }
+}
+
+impl LocalSnapshotStore {
+    /// Lists records in `workspace_records`, optionally filtered by `entity_type` and `scope_key`.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` query error.
+    pub async fn list_workspace_records(
+        &self,
+        entity_type: Option<&str>,
+        scope_key: Option<&str>,
+        include_deleted: bool,
+    ) -> Result<Vec<WorkspaceRecord>, SnapshotStoreError> {
+        let rows = sqlx::query_as::<_, WorkspaceRecordRow>(
+            "SELECT id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
+                    status, version, payload_json, external_ref_json, created_at, updated_at, deleted_at
+             FROM workspace_records
+             WHERE (?1 IS NULL OR entity_type = ?1)
+               AND (?2 IS NULL OR scope_key = ?2)
+               AND (?3 = 1 OR deleted_at IS NULL)
+             ORDER BY updated_at ASC, id ASC",
+        )
+        .bind(entity_type)
+        .bind(scope_key)
+        .bind(i64::from(include_deleted))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_record).collect())
+    }
+
+    /// Inserts or updates a single workspace record, incrementing `version` on conflict.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` write error.
+    pub async fn upsert_workspace_record(
+        &self,
+        input: &UpsertWorkspaceRecord,
+    ) -> Result<WorkspaceRecord, SnapshotStoreError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let id = input
+            .id
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let workspace_id = input
+            .workspace_id
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("personal");
+        let owner_id = input
+            .owner_id
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("local");
+        let visibility = input
+            .visibility
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("personal");
+        let status = input
+            .status
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("open");
+
+        let row: WorkspaceRecordRow = sqlx::query_as(
+            "INSERT INTO workspace_records (
+                id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
+                status, version, payload_json, external_ref_json, created_at, updated_at, deleted_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL)
+             ON CONFLICT (entity_type, scope_key, record_key, workspace_id) DO UPDATE SET
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                status = excluded.status,
+                version = workspace_records.version + 1,
+                payload_json = excluded.payload_json,
+                external_ref_json = COALESCE(excluded.external_ref_json, workspace_records.external_ref_json),
+                updated_at = excluded.updated_at,
+                deleted_at = NULL
+             RETURNING id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
+                       status, version, payload_json, external_ref_json, created_at, updated_at, deleted_at",
+        )
+        .bind(&id)
+        .bind(&input.entity_type)
+        .bind(&input.scope_key)
+        .bind(&input.record_key)
+        .bind(workspace_id)
+        .bind(owner_id)
+        .bind(visibility)
+        .bind(status)
+        .bind(&input.payload_json)
+        .bind(&input.external_ref_json)
+        .bind(&now)
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(row_to_record(row))
+    }
+
+    /// Upserts a batch of workspace records inside a single transaction.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` transaction or write error.
+    pub async fn batch_upsert_workspace_records(
+        &self,
+        inputs: &[UpsertWorkspaceRecord],
+    ) -> Result<usize, SnapshotStoreError> {
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        for input in inputs {
+            let id = input
+                .id
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let workspace_id = input
+                .workspace_id
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("personal");
+            let owner_id = input
+                .owner_id
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("local");
+            let visibility = input
+                .visibility
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("personal");
+            let status = input
+                .status
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("open");
+
+            sqlx::query(
+                "INSERT INTO workspace_records (
+                    id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
+                    status, version, payload_json, external_ref_json, created_at, updated_at, deleted_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL)
+                 ON CONFLICT (entity_type, scope_key, record_key, workspace_id) DO UPDATE SET
+                    owner_id = excluded.owner_id,
+                    visibility = excluded.visibility,
+                    status = excluded.status,
+                    version = workspace_records.version + 1,
+                    payload_json = excluded.payload_json,
+                    external_ref_json = COALESCE(excluded.external_ref_json, workspace_records.external_ref_json),
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL",
+            )
+            .bind(&id)
+            .bind(&input.entity_type)
+            .bind(&input.scope_key)
+            .bind(&input.record_key)
+            .bind(workspace_id)
+            .bind(owner_id)
+            .bind(visibility)
+            .bind(status)
+            .bind(&input.payload_json)
+            .bind(&input.external_ref_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(inputs.len())
+    }
+
+    /// Soft-deletes a workspace record so offline deletions can sync cleanly.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` write error.
+    pub async fn delete_workspace_record(
+        &self,
+        entity_type: &str,
+        scope_key: &str,
+        record_key: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<bool, SnapshotStoreError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let workspace_id = workspace_id
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("personal");
+        let result = sqlx::query(
+            "UPDATE workspace_records
+             SET deleted_at = ?, updated_at = ?, version = version + 1
+             WHERE entity_type = ? AND scope_key = ? AND record_key = ? AND workspace_id = ? AND deleted_at IS NULL",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(entity_type)
+        .bind(scope_key)
+        .bind(record_key)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upserts_lists_and_soft_deletes_workspace_records() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let first = store
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "saved_query".into(),
+                scope_key: "source-1".into(),
+                record_key: "q-1".into(),
+                workspace_id: None,
+                owner_id: None,
+                visibility: None,
+                status: None,
+                payload_json: r#"{"name":"Orders","sql":"SELECT 1"}"#.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.version, 1);
+        assert_eq!(first.workspace_id, "personal");
+        assert_eq!(first.status, "open");
+        assert!(first.deleted_at.is_none());
+
+        let updated = store
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "saved_query".into(),
+                scope_key: "source-1".into(),
+                record_key: "q-1".into(),
+                workspace_id: None,
+                owner_id: None,
+                visibility: Some("team".into()),
+                status: Some("committed".into()),
+                payload_json: r#"{"name":"Orders v2","sql":"SELECT 2"}"#.into(),
+                external_ref_json: Some(r#"{"githubPr":42}"#.into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.version, 2);
+        assert_eq!(updated.visibility, "team");
+        assert_eq!(updated.status, "committed");
+        assert_eq!(
+            updated.external_ref_json.as_deref(),
+            Some(r#"{"githubPr":42}"#)
+        );
+
+        let listed = store
+            .list_workspace_records(Some("saved_query"), Some("source-1"), false)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+
+        assert!(
+            store
+                .delete_workspace_record("saved_query", "source-1", "q-1", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_workspace_records(Some("saved_query"), Some("source-1"), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let with_deleted = store
+            .list_workspace_records(Some("saved_query"), Some("source-1"), true)
+            .await
+            .unwrap();
+        assert_eq!(with_deleted.len(), 1);
+        assert_eq!(with_deleted[0].version, 3);
+        assert!(with_deleted[0].deleted_at.is_some());
+    }
+}

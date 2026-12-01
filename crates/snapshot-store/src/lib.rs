@@ -24,8 +24,10 @@ mod knowledge;
 pub mod ontology;
 pub mod relationship_batches;
 mod snapshot_history;
+pub mod workspace_records;
+pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 7;
+const LOCAL_SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, Error)]
 pub enum SnapshotStoreError {
@@ -2407,7 +2409,7 @@ impl LocalSnapshotStore {
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
-        sqlx::query("PRAGMA user_version = 7")
+        sqlx::query("PRAGMA user_version = 8")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -2588,6 +2590,7 @@ impl LocalSnapshotStore {
         )
         .execute(&self.pool)
         .await?;
+        workspace_records::ensure_workspace_records_schema(&self.pool).await?;
         Ok(())
     }
 

@@ -490,7 +490,8 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
           onOpenComposer: (line) => setComposerState({ key: currentCommentKey, line }),
           onCloseComposer: () => setComposerState({ key: currentCommentKey, line: null }),
           onSubmitComment: (line, body) => {
-            const next = addLineComment(commentScope, path, line, body);
+            const scope = normalizedOriginal !== undefined ? "worktree" : "file_bookmark";
+            const next = addLineComment(commentScope, path, line, body, scope);
             setCommentState({ key: currentCommentKey, items: next });
             setComposerState({ key: currentCommentKey, line: null });
           },

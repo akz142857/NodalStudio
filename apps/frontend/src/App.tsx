@@ -74,6 +74,7 @@ import type {
 } from "./platform";
 import { defaultEffectiveSettings } from "./platform";
 import { migrateLegacySettings } from "./settings-migration";
+import { hydrateWorkspaceRecordsFromSqlite } from "./platform/workspace-records";
 import { useAvailableUpdate } from "./components/settings/use-available-update";
 import { UpdateBanner } from "./components/settings/UpdateBanner";
 
@@ -658,6 +659,10 @@ export function App() {
     }, intervalSeconds * 1000);
     return () => window.clearInterval(timer);
   }, [refreshActive, runtime.data?.kind, settings.source?.refresh, snapshot]);
+
+  useEffect(() => {
+    void hydrateWorkspaceRecordsFromSqlite();
+  }, []);
 
   useEffect(() => {
     let active = true;

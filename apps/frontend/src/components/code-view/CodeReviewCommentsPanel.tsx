@@ -3,10 +3,21 @@ import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { CodeFileIcon } from "./CodeFileIcon";
-import { deleteLineComment, type LineComment } from "./code-review-line-comments";
-import type { ProjectReviewNoteEntry } from "./code-review-notes";
+import {
+  deleteLineComment,
+  isLineCommentOpen,
+  lineCommentStatus,
+  setLineCommentStatus,
+  type LineComment,
+} from "./code-review-line-comments";
+import {
+  isReviewNoteOpen,
+  reviewNoteLifecycle,
+  setReviewNoteLifecycle,
+  type ProjectReviewNoteEntry,
+} from "./code-review-notes";
 
-type CommentsFilter = "all" | "inline" | "notes" | "needsChanges";
+type CommentsFilter = "all" | "inline" | "notes" | "needsChanges" | "archived";
 
 export interface FileReviewGroup {
   path: string;
@@ -57,19 +68,37 @@ export function CodeReviewCommentsPanel({
     });
   }, [lineCommentsByPath, reviewNotes]);
 
+  const archivedCount = useMemo(() => {
+    let count = 0;
+    for (const group of allGroups) {
+      if (group.reviewNote && !isReviewNoteOpen(group.reviewNote.latest)) count += 1;
+      for (const comment of group.comments) {
+        if (!isLineCommentOpen(comment)) count += 1;
+      }
+    }
+    return count;
+  }, [allGroups]);
+
   const term = query.trim().toLowerCase();
   const visibleGroups = useMemo<FileReviewGroup[]>(() => {
     const results: FileReviewGroup[] = [];
     for (const group of allGroups) {
       const pathMatches = !term || group.path.toLowerCase().includes(term);
+      const noteMatchesLifecycle = group.reviewNote
+        ? (filter === "archived" ? !isReviewNoteOpen(group.reviewNote.latest) : isReviewNoteOpen(group.reviewNote.latest))
+        : false;
       const includeNote = Boolean(
         group.reviewNote
-        && (filter === "all" || filter === "notes" || (filter === "needsChanges" && group.reviewNote.latest.status === "needsChanges"))
+        && noteMatchesLifecycle
+        && (filter === "all" || filter === "notes" || filter === "archived" || (filter === "needsChanges" && group.reviewNote.latest.status === "needsChanges"))
         && (pathMatches || group.reviewNote.latest.note.toLowerCase().includes(term)),
       );
-      const includeComments = filter === "all" || filter === "inline"
-        || (filter === "needsChanges" && group.reviewNote?.latest.status === "needsChanges")
-        ? group.comments.filter((item) => pathMatches || item.text.toLowerCase().includes(term))
+      const includeComments = filter === "all" || filter === "inline" || filter === "archived"
+        || (filter === "needsChanges" && group.reviewNote?.latest.status === "needsChanges" && isReviewNoteOpen(group.reviewNote.latest))
+        ? group.comments.filter((item) => {
+          const matchesLifecycle = filter === "archived" ? !isLineCommentOpen(item) : isLineCommentOpen(item);
+          return matchesLifecycle && (pathMatches || item.text.toLowerCase().includes(term));
+        })
         : [];
       if (includeNote || includeComments.length > 0) {
         results.push({
@@ -113,6 +142,9 @@ export function CodeReviewCommentsPanel({
     { value: "inline", label: t("codeReview.commentsPanel.filterInline") },
     { value: "notes", label: t("codeReview.commentsPanel.filterNotes") },
     { value: "needsChanges", label: t("codeReview.commentsPanel.filterNeedsChanges") },
+    ...(archivedCount > 0 || filter === "archived"
+      ? [{ value: "archived" as const, label: `${t("codeReview.commentsPanel.filterArchived")} (${archivedCount})` }]
+      : []),
   ];
 
   const title = t("codeReview.commentsPanel.title");
@@ -175,6 +207,7 @@ export function CodeReviewCommentsPanel({
               const folder = folderName(group.path);
               const status = group.reviewNote?.latest.status;
               const groupCount = (group.reviewNote ? 1 : 0) + group.comments.length;
+              const noteLifecycle = group.reviewNote ? reviewNoteLifecycle(group.reviewNote.latest) : "open";
               return (
                 <li key={group.path} className="code-comments-group">
                   <button
@@ -206,40 +239,71 @@ export function CodeReviewCommentsPanel({
                           <span className="code-comments-kind-tag" data-kind="note">
                             {t("codeReview.commentsPanel.fileNote")}
                           </span>
+                          {noteLifecycle !== "open" && (
+                            <span className="code-comments-lifecycle-tag" data-lifecycle={noteLifecycle}>
+                              {t(noteLifecycle === "committed" ? "codeReview.commentsPanel.statusCommitted" : "codeReview.commentsPanel.statusResolved")}
+                            </span>
+                          )}
                           <span className="code-comments-item-text">
                             {group.reviewNote.latest.note.trim() || t("codeReview.commentsPanel.noNoteText")}
                           </span>
                         </button>
-                      </li>
-                    )}
-                    {group.comments.map((comment) => (
-                      <li key={comment.id} className="code-comments-item">
-                        <button
-                          type="button"
-                          className="code-comments-item-button"
-                          onClick={() => onOpenLineComment(group.path, comment.line)}
-                        >
-                          <span className="code-comments-line-tag">{`L${comment.line}`}</span>
-                          <span className="code-comments-item-text">{comment.text}</span>
-                        </button>
                         <div className="code-comments-item-actions">
                           <IconButton
-                            icon="copy"
+                            icon={noteLifecycle === "open" ? "check" : "refresh"}
                             className="code-review-tool"
-                            label={t("codeReview.copy")}
-                            onClick={() => onCopy(`${group.path}:${comment.line} — ${comment.text}`)}
-                          />
-                          <IconButton
-                            icon="trash"
-                            className="code-review-tool"
-                            label={t("codeReview.lineComment.delete")}
+                            label={t(noteLifecycle === "open" ? "codeReview.commentsPanel.resolve" : "codeReview.commentsPanel.reopen")}
                             onClick={() => {
-                              deleteLineComment(reviewKey, group.path, comment.id);
+                              setReviewNoteLifecycle(reviewKey, group.path, noteLifecycle === "open" ? "resolved" : "open");
                             }}
                           />
                         </div>
                       </li>
-                    ))}
+                    )}
+                    {group.comments.map((comment) => {
+                      const commentLifecycle = lineCommentStatus(comment);
+                      return (
+                        <li key={comment.id} className="code-comments-item">
+                          <button
+                            type="button"
+                            className="code-comments-item-button"
+                            onClick={() => onOpenLineComment(group.path, comment.line)}
+                          >
+                            <span className="code-comments-line-tag">{`L${comment.line}`}</span>
+                            {commentLifecycle !== "open" && (
+                              <span className="code-comments-lifecycle-tag" data-lifecycle={commentLifecycle}>
+                                {t(commentLifecycle === "committed" ? "codeReview.commentsPanel.statusCommitted" : "codeReview.commentsPanel.statusResolved")}
+                              </span>
+                            )}
+                            <span className="code-comments-item-text">{comment.text}</span>
+                          </button>
+                          <div className="code-comments-item-actions">
+                            <IconButton
+                              icon={commentLifecycle === "open" ? "check" : "refresh"}
+                              className="code-review-tool"
+                              label={t(commentLifecycle === "open" ? "codeReview.commentsPanel.resolve" : "codeReview.commentsPanel.reopen")}
+                              onClick={() => {
+                                setLineCommentStatus(reviewKey, group.path, comment.id, commentLifecycle === "open" ? "resolved" : "open");
+                              }}
+                            />
+                            <IconButton
+                              icon="copy"
+                              className="code-review-tool"
+                              label={t("codeReview.copy")}
+                              onClick={() => onCopy(`${group.path}:${comment.line} — ${comment.text}`)}
+                            />
+                            <IconButton
+                              icon="trash"
+                              className="code-review-tool"
+                              label={t("codeReview.lineComment.delete")}
+                              onClick={() => {
+                                deleteLineComment(reviewKey, group.path, comment.id);
+                              }}
+                            />
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </li>
               );

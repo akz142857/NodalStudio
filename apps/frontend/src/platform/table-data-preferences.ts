@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { tableFilterSchema, tableFilterSettingsFromLegacy, tableFilterSettingsSchema, type TableFilter, type TableFilterSettings } from "./table-data-filter";
+import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "./workspace-records";
 
 export const DEFAULT_ROW_PANEL_WIDTH = 336;
 export const MIN_ROW_PANEL_WIDTH = 260;
@@ -30,8 +31,18 @@ export function readRowPanelWidth() {
 
 export function saveRowPanelWidth(width: number) {
   try {
-    if (width === DEFAULT_ROW_PANEL_WIDTH) localStorage.removeItem(ROW_PANEL_WIDTH_KEY);
-    else localStorage.setItem(ROW_PANEL_WIDTH_KEY, String(width));
+    if (width === DEFAULT_ROW_PANEL_WIDTH) {
+      localStorage.removeItem(ROW_PANEL_WIDTH_KEY);
+      deleteWorkspaceRecordInBackground("user_preference", "global", ROW_PANEL_WIDTH_KEY);
+    } else {
+      localStorage.setItem(ROW_PANEL_WIDTH_KEY, String(width));
+      syncWorkspaceRecordInBackground({
+        entityType: "user_preference",
+        scopeKey: "global",
+        recordKey: ROW_PANEL_WIDTH_KEY,
+        payloadJson: JSON.stringify({ value: String(width) }),
+      });
+    }
   } catch { /* The running app can still resize without local storage. */ }
 }
 

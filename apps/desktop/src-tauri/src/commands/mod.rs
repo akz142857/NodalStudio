@@ -11,3 +11,4 @@ pub(crate) mod relationships;
 pub(crate) mod semantics;
 pub(crate) mod settings;
 pub(crate) mod storage;
+pub(crate) mod workspace_records;

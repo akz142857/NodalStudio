@@ -11,6 +11,7 @@ import type {
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { setUpdateBlocker } from "../../platform/update-guard";
+import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import type { SchemaObjectMenuAction } from "../SchemaObjectMenu";
@@ -25,8 +26,18 @@ import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
 import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
-import { LINE_COMMENTS_CHANGED_EVENT, listProjectLineComments } from "./code-review-line-comments";
-import { listProjectReviewNotes } from "./code-review-notes";
+import {
+  archiveCommittedLineComments,
+  isLineCommentOpen,
+  LINE_COMMENTS_CHANGED_EVENT,
+  listProjectLineComments,
+} from "./code-review-line-comments";
+import {
+  archiveCommittedReviewNotes,
+  isReviewNoteOpen,
+  listProjectReviewNotes,
+  REVIEW_NOTES_CHANGED_EVENT,
+} from "./code-review-notes";
 import { DirectoryTree, FileViewOptions } from "./CodeDirectoryTree";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
 import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
@@ -545,6 +556,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       const next = !current;
       try {
         window.localStorage.setItem("nodalstudio.code.markdownPreview", String(next));
+        syncWorkspaceRecordInBackground({
+          entityType: "user_preference",
+          scopeKey: "global",
+          recordKey: "nodalstudio.code.markdownPreview",
+          payloadJson: JSON.stringify({ value: String(next) }),
+        });
       } catch { /* ignore storage errors */ }
       return next;
     });
@@ -600,10 +617,23 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const toggleCompactFolders = () => {
     const enabled = !compactFolders;
     setCompactFolders(enabled);
-    try { localStorage.setItem(compactFoldersKey, String(enabled)); } catch { /* The current workspace can still use the setting. */ }
+    try {
+      localStorage.setItem(compactFoldersKey, String(enabled));
+      syncWorkspaceRecordInBackground({
+        entityType: "user_preference",
+        scopeKey: "global",
+        recordKey: compactFoldersKey,
+        payloadJson: JSON.stringify({ value: String(enabled) }),
+      });
+    } catch { /* The current workspace can still use the setting. */ }
   };
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => remembered?.expanded ?? new Set());
   const [noteRevision, setNoteRevision] = useState(0);
+  useEffect(() => {
+    const sync = () => setNoteRevision((current) => current + 1);
+    window.addEventListener(REVIEW_NOTES_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(REVIEW_NOTES_CHANGED_EVENT, sync);
+  }, []);
   const activityBar = useRef<HTMLElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -1744,6 +1774,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   );
 
   const commentsReviewKey = branchReviewKey ?? project.key;
+  useEffect(() => {
+    if (!changes.data || changes.isPending || branchView || historical) return;
+    const activePaths = new Set(allScoped.map((entry) => entry.path));
+    const headSha = changes.data.git?.head ?? project.baseline ?? null;
+    archiveCommittedReviewNotes(project.key, activePaths, headSha);
+    archiveCommittedLineComments(project.key, activePaths, headSha);
+  }, [allScoped, branchView, changes.data, changes.isPending, historical, project.baseline, project.key]);
+
   const projectReviewNotes = useMemo(() => {
     void noteRevision;
     return listProjectReviewNotes(commentsReviewKey);
@@ -1753,7 +1791,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     return listProjectLineComments(commentsReviewKey);
   }, [commentsReviewKey, lineCommentRevision]);
   const totalCommentsCount = useMemo(
-    () => projectReviewNotes.length + Object.values(projectLineComments).reduce((sum, items) => sum + items.length, 0),
+    () => projectReviewNotes.filter((entry) => isReviewNoteOpen(entry.latest)).length
+      + Object.values(projectLineComments).reduce((sum, items) => sum + items.filter(isLineCommentOpen).length, 0),
     [projectLineComments, projectReviewNotes],
   );
 

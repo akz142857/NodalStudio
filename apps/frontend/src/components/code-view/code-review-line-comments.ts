@@ -1,8 +1,25 @@
+import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
+
+export type LineCommentScope = "worktree" | "branch" | "file_bookmark";
+export type LineCommentStatus = "open" | "resolved" | "committed";
+
 export interface LineComment {
   id: string;
   line: number;
   text: string;
   createdAt: string;
+  scope?: LineCommentScope;
+  status?: LineCommentStatus;
+  committedSha?: string;
+  resolvedAt?: string;
+}
+
+export function lineCommentStatus(comment: LineComment): LineCommentStatus {
+  return comment.status ?? "open";
+}
+
+export function isLineCommentOpen(comment: LineComment): boolean {
+  return lineCommentStatus(comment) === "open";
 }
 
 const STORAGE_KEY = "nodalstudio:code-review:line-comments:v1";
@@ -37,10 +54,26 @@ function writeStore(store: CommentStore): void {
   }
 }
 
-export function loadLineComments(reviewKey: string, path: string): LineComment[] {
+function syncPathCommentsToSqlite(reviewKey: string, path: string, list: LineComment[]): void {
+  if (!list.length) {
+    deleteWorkspaceRecordInBackground("code_review_line_comment", reviewKey, path);
+    return;
+  }
+  const hasOpen = list.some(isLineCommentOpen);
+  syncWorkspaceRecordInBackground({
+    entityType: "code_review_line_comment",
+    scopeKey: reviewKey,
+    recordKey: path,
+    status: hasOpen ? "open" : (list.at(-1)?.status ?? "resolved"),
+    payloadJson: JSON.stringify(list),
+  });
+}
+
+export function loadLineComments(reviewKey: string, path: string, includeArchived = false): LineComment[] {
   if (!reviewKey || !path) return [];
   const list = readStore()[reviewKey]?.[path];
-  return Array.isArray(list) ? list : [];
+  if (!Array.isArray(list)) return [];
+  return includeArchived ? list : list.filter(isLineCommentOpen);
 }
 
 export function listProjectLineComments(reviewKey: string): Record<string, LineComment[]> {
@@ -56,7 +89,13 @@ export function listProjectLineComments(reviewKey: string): Record<string, LineC
   return result;
 }
 
-export function addLineComment(reviewKey: string, path: string, line: number, text: string): LineComment[] {
+export function addLineComment(
+  reviewKey: string,
+  path: string,
+  line: number,
+  text: string,
+  scope: LineCommentScope = "worktree",
+): LineComment[] {
   const trimmed = text.trim();
   if (!reviewKey || !path || !trimmed) return loadLineComments(reviewKey, path);
   const store = readStore();
@@ -69,12 +108,92 @@ export function addLineComment(reviewKey: string, path: string, line: number, te
       line,
       text: trimmed,
       createdAt: new Date().toISOString(),
+      scope,
+      status: "open",
     },
   ];
   store[reviewKey] = { ...project, [path]: next };
   writeStore(store);
+  syncPathCommentsToSqlite(reviewKey, path, next);
+  notifyLineCommentsChanged();
+  return next.filter(isLineCommentOpen);
+}
+
+export function setLineCommentStatus(
+  reviewKey: string,
+  path: string,
+  id: string,
+  status: LineCommentStatus,
+  committedSha?: string | null,
+): LineComment[] {
+  if (!reviewKey || !path) return [];
+  const store = readStore();
+  const project = store[reviewKey];
+  if (!project || !Array.isArray(project[path])) return [];
+  let changed = false;
+  const next = project[path].map((item) => {
+    if (item.id !== id) return item;
+    if (lineCommentStatus(item) === status) return item;
+    changed = true;
+    return {
+      ...item,
+      status,
+      committedSha: status === "committed" ? (committedSha ?? item.committedSha) : undefined,
+      resolvedAt: status === "open" ? undefined : new Date().toISOString(),
+    };
+  });
+  if (!changed) return next;
+  store[reviewKey] = { ...project, [path]: next };
+  writeStore(store);
+  syncPathCommentsToSqlite(reviewKey, path, next);
   notifyLineCommentsChanged();
   return next;
+}
+
+export function archiveCommittedLineComments(
+  reviewKey: string,
+  activeChangedPaths: ReadonlySet<string>,
+  headSha?: string | null,
+): number {
+  if (!reviewKey) return 0;
+  const store = readStore();
+  const project = store[reviewKey];
+  if (!project || typeof project !== "object") return 0;
+  let archived = 0;
+  const now = new Date().toISOString();
+  const updatedProject: Record<string, LineComment[]> = { ...project };
+  const changedPaths: string[] = [];
+
+  for (const [path, list] of Object.entries(project)) {
+    if (!Array.isArray(list) || activeChangedPaths.has(path)) continue;
+    let pathChanged = false;
+    const nextList = list.map((item) => {
+      const scope = item.scope ?? "worktree";
+      if (scope !== "worktree" || !isLineCommentOpen(item)) return item;
+      pathChanged = true;
+      archived += 1;
+      return {
+        ...item,
+        status: "committed" as const,
+        committedSha: headSha ?? item.committedSha,
+        resolvedAt: now,
+      };
+    });
+    if (pathChanged) {
+      updatedProject[path] = nextList;
+      changedPaths.push(path);
+    }
+  }
+
+  if (archived > 0) {
+    store[reviewKey] = updatedProject;
+    writeStore(store);
+    for (const path of changedPaths) {
+      syncPathCommentsToSqlite(reviewKey, path, updatedProject[path] ?? []);
+    }
+    notifyLineCommentsChanged();
+  }
+  return archived;
 }
 
 export function deleteLineComment(reviewKey: string, path: string, id: string): LineComment[] {
@@ -92,6 +211,7 @@ export function deleteLineComment(reviewKey: string, path: string, id: string): 
     else delete store[reviewKey];
   }
   writeStore(store);
+  syncPathCommentsToSqlite(reviewKey, path, next);
   notifyLineCommentsChanged();
-  return next;
+  return next.filter(isLineCommentOpen);
 }
