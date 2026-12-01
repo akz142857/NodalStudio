@@ -103,11 +103,24 @@
 .data-source-menu-list { position: relative; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 :is(.data-source-menu-list, .data-source-menu-actions) > button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--ds-text); text-align: left; cursor: pointer; }
 .data-source-menu-list > button + button { margin-top: 2px; }
-:is(.data-source-menu-list, .data-source-menu-actions) > button:hover,
-:is(.data-source-menu-list, .data-source-menu-actions) > button:focus-visible { background: var(--ds-accent-fill); color: var(--ds-on-accent); outline: none; }
-:is(.data-source-menu-list, .data-source-menu-actions) > button:is(:hover, :focus-visible) :is(svg, span, small) { color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent); }
-.data-source-menu-list > button[aria-checked="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
-.data-source-menu-list > button[aria-checked="true"]:is(:hover, :focus-visible) { background: var(--ds-accent-fill); color: var(--ds-on-accent); }
+.data-source-menu :is(.data-source-menu-list, .data-source-menu-actions) > button:hover:not(:disabled),
+.data-source-menu :is(.data-source-menu-list, .data-source-menu-actions) > button:focus-visible:not(:disabled) {
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
+  box-shadow: none;
+  outline: none;
+}
+.data-source-menu :is(.data-source-menu-list, .data-source-menu-actions) > button:is(:hover, :focus-visible):not(:disabled) :is(svg, span, small) {
+  color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent);
+}
+.data-source-menu .data-source-menu-list > button[aria-checked="true"] {
+  background: var(--ds-selection);
+  color: var(--ds-selection-text);
+}
+.data-source-menu .data-source-menu-list > button[aria-checked="true"]:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
+}
 :is(.data-source-menu-list, .data-source-menu-actions) > button > svg { flex: none; width: 16px; height: 16px; color: var(--ds-secondary); }
 .data-source-menu-actions { flex: none; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--ds-separator); }
 .data-source-menu-actions > button { min-height: 25px; padding: 3px 9px; font: 400 13px/1.35 var(--ds-font-ui); }

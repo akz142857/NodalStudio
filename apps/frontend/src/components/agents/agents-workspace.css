@@ -337,13 +337,16 @@
 }
 
 .agents-workspace-toolbar {
+  --agents-topbar-height: max(35px, calc(2.62rem + 1px));
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 54px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--ds-border);
+  gap: 10px;
+  height: var(--agents-topbar-height);
+  min-height: var(--agents-topbar-height);
+  padding: 0 12px;
+  border-bottom: 1px solid var(--ds-separator);
   background: var(--ds-sidebar);
   flex: none;
 }
@@ -351,23 +354,26 @@
 .agents-workspace-toolbar-source {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
 .agents-workspace-toolbar-source svg {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
   color: var(--ds-secondary);
   flex: none;
 }
 
 .agents-workspace-toolbar-source > div {
-  display: grid;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   min-width: 0;
 }
 
 .agents-workspace-toolbar-source strong {
+  flex: none;
   font-size: var(--ds-text-control);
   color: var(--ds-text);
   overflow: hidden;
@@ -386,8 +392,15 @@
 .agents-workspace-toolbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex: none;
+}
+
+.agents-workspace-toolbar-actions .ds-button {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 10px;
+  font-size: var(--ds-text-caption);
 }
 
 .agents-workspace-segmented {
@@ -401,14 +414,14 @@
 }
 
 .agents-workspace-segmented button {
-  height: 28px;
-  padding: 0 12px;
+  height: 22px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--ds-radius-control);
   background: transparent;
   color: var(--ds-secondary);
   font: inherit;
-  font-size: var(--ds-text-control);
+  font-size: var(--ds-text-caption);
   font-weight: 500;
   cursor: pointer;
 }
@@ -1012,8 +1025,8 @@
 }
 
 .agents-workspace-tool-select {
-  height: 28px;
-  padding: 0 9px;
+  height: 24px;
+  padding: 0 8px;
   border-radius: var(--ds-radius-control);
   border: 1px solid var(--ds-border);
   background: var(--ds-surface);
