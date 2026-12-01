@@ -23,6 +23,7 @@ export interface LaunchNativeToolResult {
 const FALLBACK_TOOLS: NativeAgentToolStatus[] = [
   { id: "codex", displayName: "Codex", binaryName: "codex", available: false, launchSupported: false, resolvedPath: null, launchMode: "copy_only" },
   { id: "claude_code", displayName: "Claude Code", binaryName: "claude", available: false, launchSupported: false, resolvedPath: null, launchMode: "copy_only" },
+  { id: "gemini_cli", displayName: "Gemini CLI", binaryName: "gemini", available: false, launchSupported: false, resolvedPath: null, launchMode: "copy_only" },
   { id: "antigravity", displayName: "Google Antigravity", binaryName: "agy", available: false, launchSupported: false, resolvedPath: null, launchMode: "copy_only" },
   { id: "opencode", displayName: "OpenCode", binaryName: "opencode", available: false, launchSupported: false, resolvedPath: null, launchMode: "copy_only" },
 ];

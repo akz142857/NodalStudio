@@ -60,6 +60,7 @@ const EMPTY_API: CodeReviewPlatform = {
 const NATIVE_TOOL_LABELS: Record<AgentNativeTool, string> = {
   codex: "Codex",
   claude_code: "Claude Code",
+  gemini_cli: "Gemini CLI",
   antigravity: "Google Antigravity",
   opencode: "OpenCode",
 };
@@ -268,7 +269,7 @@ export function AgentsWorkspace({
   }, []);
 
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
-    const preferredOrder: AgentNativeTool[] = ["codex", "claude_code", "opencode", "antigravity"];
+    const preferredOrder: AgentNativeTool[] = ["codex", "claude_code", "gemini_cli", "opencode", "antigravity"];
     for (const id of preferredOrder) {
       if (nativeTools.some((tool) => tool.id === id && tool.available)) {
         return id;

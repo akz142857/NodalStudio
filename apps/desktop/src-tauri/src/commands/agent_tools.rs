@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum AgentNativeToolKind {
     Codex,
     ClaudeCode,
+    GeminiCli,
     Antigravity,
     Opencode,
 }
@@ -54,6 +55,7 @@ fn tool_metadata(tool: AgentNativeToolKind) -> (&'static str, &'static str, &'st
     match tool {
         AgentNativeToolKind::Codex => ("Codex", "codex", "terminal"),
         AgentNativeToolKind::ClaudeCode => ("Claude Code", "claude", "terminal"),
+        AgentNativeToolKind::GeminiCli => ("Gemini CLI", "gemini", "terminal"),
         AgentNativeToolKind::Antigravity => ("Google Antigravity", "agy", "app"),
         AgentNativeToolKind::Opencode => ("OpenCode", "opencode", "terminal"),
     }
@@ -195,6 +197,7 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
     let tools = [
         AgentNativeToolKind::Codex,
         AgentNativeToolKind::ClaudeCode,
+        AgentNativeToolKind::GeminiCli,
         AgentNativeToolKind::Antigravity,
         AgentNativeToolKind::Opencode,
     ];
@@ -356,12 +359,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_all_four_native_tools_deterministically() {
+    fn detects_all_five_native_tools_deterministically() {
         let list = detect_native_agent_tools();
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 5);
         assert_eq!(list[0].id, AgentNativeToolKind::Codex);
         assert_eq!(list[1].id, AgentNativeToolKind::ClaudeCode);
-        assert_eq!(list[2].id, AgentNativeToolKind::Antigravity);
-        assert_eq!(list[3].id, AgentNativeToolKind::Opencode);
+        assert_eq!(list[2].id, AgentNativeToolKind::GeminiCli);
+        assert_eq!(list[3].id, AgentNativeToolKind::Antigravity);
+        assert_eq!(list[4].id, AgentNativeToolKind::Opencode);
     }
 }
