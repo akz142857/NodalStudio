@@ -245,7 +245,7 @@ export function AgentsWorkspace({
         if (ev.kind === "session" && ev.providerSessionId) {
           setProviderSessionIdBySession((prev) => ({
             ...prev,
-            [current.sessionId]: ev.providerSessionId!,
+            [`${current.sessionId}:${current.tool}`]: ev.providerSessionId!,
           }));
           return current;
         }
@@ -437,18 +437,19 @@ export function AgentsWorkspace({
     });
     await saveAgentRun(initialRun);
 
+    const sessionToolKey = `${params.session.id}:${params.tool}`;
     try {
       const result = await runAgentCliTurn({
         requestId,
         tool: params.tool,
         worktreePath: activeWorktreePath,
         prompt: fullPrompt,
-        providerSessionId: providerSessionIdBySession[params.session.id] ?? null,
+        providerSessionId: providerSessionIdBySession[sessionToolKey] ?? null,
       });
       if (result.providerSessionId) {
         setProviderSessionIdBySession((prev) => ({
           ...prev,
-          [params.session.id]: result.providerSessionId!,
+          [sessionToolKey]: result.providerSessionId!,
         }));
       }
       await saveAgentRun({

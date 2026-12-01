@@ -233,7 +233,7 @@ fn parse_claude_json(request_id: &str, val: &serde_json::Value, events: &mut Vec
 #[cfg(any(test, not(feature = "mac-app-store")))]
 fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<AgentCliEventPayload>) {
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if (kind == "item.completed" || kind == "item.updated")
+    if kind == "item.completed"
         && let Some(item) = val.get("item")
     {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -241,8 +241,20 @@ fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<
             && let Some(text) = item.get("text").and_then(|v| v.as_str())
             && !text.is_empty()
         {
-            events.push(delta_event(request_id, text.into()));
+            events.push(delta_event(request_id, format!("{text}\n")));
         } else if matches!(item_type, "command_execution" | "mcp_tool_call" | "file_change" | "web_search") {
+            let label = item
+                .get("command")
+                .or_else(|| item.get("tool"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(item_type);
+            events.push(tool_event(request_id, label.chars().take(60).collect()));
+        }
+    } else if kind == "item.started"
+        && let Some(item) = val.get("item")
+    {
+        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(item_type, "command_execution" | "mcp_tool_call" | "file_change" | "web_search") {
             let label = item
                 .get("command")
                 .or_else(|| item.get("tool"))
@@ -645,7 +657,7 @@ mod tests {
         let codex_msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done!"}}"#;
         let codex_ev2 = parse_cli_output_line("req_2", AgentNativeToolKind::Codex, codex_msg);
         assert_eq!(codex_ev2[0].kind, "delta");
-        assert_eq!(codex_ev2[0].text.as_deref(), Some("Done!"));
+        assert_eq!(codex_ev2[0].text.as_deref(), Some("Done!\n"));
 
         let opencode_line = r#"{"sessionID":"oc_7","part":{"type":"text","text":"Checked"}}"#;
         let oc_ev = parse_cli_output_line("req_3", AgentNativeToolKind::Opencode, opencode_line);
