@@ -55,9 +55,12 @@ export function CodeReviewAgentsPanel({
   onSelectRoleKey,
   controlledTaskId,
   onSelectTaskId,
+  controlledPanelTab,
+  onPanelTabChange,
   databaseContext,
   controlledIncludeChangedSummary,
   hideRoleTabs = false,
+  hideModeTabs = false,
   onCopy,
   onOpenModelSettings,
   onOpenInTerminal,
@@ -76,9 +79,12 @@ export function CodeReviewAgentsPanel({
   onSelectRoleKey?: (key: AgentRoleKey) => void;
   controlledTaskId?: string;
   onSelectTaskId?: (taskId: string) => void;
+  controlledPanelTab?: "chat" | "handoff";
+  onPanelTabChange?: (tab: "chat" | "handoff") => void;
   databaseContext?: CompiledAgentDbContext;
   controlledIncludeChangedSummary?: boolean;
   hideRoleTabs?: boolean;
+  hideModeTabs?: boolean;
   onCopy: (text: string, notice?: string) => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
@@ -157,9 +163,10 @@ export function CodeReviewAgentsPanel({
 
   const selectedRoleKey = currentRole.id;
   const defaultTabForRole: "chat" | "handoff" = currentRole.mode === "native_agent" ? "handoff" : "chat";
-  const panelTab = panelTabByRole[selectedRoleKey] ?? defaultTabForRole;
+  const panelTab = controlledPanelTab ?? panelTabByRole[selectedRoleKey] ?? defaultTabForRole;
   const setPanelTab = (next: "chat" | "handoff") => {
     setPanelTabByRole((prev) => ({ ...prev, [selectedRoleKey]: next }));
+    onPanelTabChange?.(next);
   };
 
   // Sync per-run dropdowns when switching agent or loading defaults for the first time.
@@ -405,10 +412,92 @@ export function CodeReviewAgentsPanel({
   }
 
   const title = t("codeReview.agents.title");
+  const isWorkspace = layout === "workspace";
+  const starterPrompts = [
+    t("agentsWorkspace.starter.plan"),
+    t("agentsWorkspace.starter.schema"),
+    t("agentsWorkspace.starter.review"),
+  ];
+
+  function renderRunList() {
+    return (
+      <ul className="code-agents-run-list">
+        {runs.slice(0, 20).map((run) => {
+          const proposals = parseAgentSpawnProposals(run.responseText);
+          return (
+            <li key={run.id} className="code-agents-run-card" data-status={run.status}>
+              <div className="code-agents-run-header">
+                <span className="code-agents-run-role">{run.roleLabel}</span>
+                {run.model && <span className="code-agents-run-model">{run.model}</span>}
+                {run.isOverride && <span className="code-agents-override-pill">{t("codeReview.agents.oneTimeOverride")}</span>}
+                <span className="code-agents-run-status" data-status={run.status}>
+                  {t(`codeReview.agents.status.${run.status}`)}
+                </span>
+              </div>
+              <p className="code-agents-run-prompt">{run.prompt}</p>
+              {run.responseText && (
+                <div className="code-agents-run-response">
+                  <pre>{run.responseText}</pre>
+                  <Button
+                    type="button"
+                    size="small"
+                    onClick={() => onCopy(run.responseText ?? "", t("codeReview.agents.responseCopied"))}
+                  >
+                    {t("codeReview.copy")}
+                  </Button>
+                </div>
+              )}
+              {proposals.length > 0 && (
+                <div className="code-agents-proposals">
+                  <strong className="code-agents-proposals-title">
+                    {t("agentsWorkspace.proposalTitle")}
+                  </strong>
+                  <ul className="code-agents-proposal-list">
+                    {proposals.map((proposal) => {
+                      const alreadyExists = effectiveRoles.some(
+                        (r) => r.label.trim().toLowerCase() === proposal.label.trim().toLowerCase(),
+                      );
+                      return (
+                        <li key={proposal.label} className="code-agents-proposal-card">
+                          <div className="code-agents-proposal-meta">
+                            <strong>{proposal.label}</strong>
+                            <span>
+                              {proposal.mode === "native_agent" && proposal.nativeTool
+                                ? proposal.nativeTool
+                                : (proposal.suggestedModel || t("agentsWorkspace.agentModeModel"))}
+                            </span>
+                          </div>
+                          <p>{proposal.reason || proposal.mandate}</p>
+                          <Button
+                            type="button"
+                            size="small"
+                            variant={alreadyExists ? "secondary" : "primary"}
+                            disabled={alreadyExists}
+                            onClick={() => void handleAdoptProposal(proposal)}
+                          >
+                            {alreadyExists
+                              ? t("agentsWorkspace.proposalAdopted")
+                              : t("agentsWorkspace.adoptProposal")}
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+              {run.errorMessage && (
+                <p className="code-agents-run-error">{run.errorMessage}</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  }
 
   return (
     <section className="code-agents-panel" data-layout={layout} aria-label={title}>
-      {layout !== "workspace" && (
+      {!isWorkspace && (
         <header className="code-review-header">
           <h2>{title}</h2>
           <div className="code-review-header-actions">
@@ -424,286 +513,376 @@ export function CodeReviewAgentsPanel({
         </header>
       )}
 
-      <div className="code-agents-body">
-        <div className="code-agents-mode-tabs" role="tablist" aria-label={title}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={panelTab === "chat"}
-            className="code-agents-role-chip"
-            onClick={() => setPanelTab("chat")}
-          >
-            {t("codeReview.agents.tabModelChat")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={panelTab === "handoff"}
-            className="code-agents-role-chip"
-            onClick={() => setPanelTab("handoff")}
-          >
-            {t("codeReview.agents.tabHandoff")}
-          </button>
-        </div>
-
-        {!hideRoleTabs && (
-          <div className="code-agents-roles" role="tablist" aria-label={t("agentsWorkspace.rolePipeline")}>
-            {effectiveRoles.map((role) => (
-              <button
-                key={role.id}
-                type="button"
-                role="tab"
-                aria-selected={selectedRoleKey === role.id}
-                className="code-agents-role-chip"
-                onClick={() => {
-                  setSelectedRoleKey(role.id);
-                  setStatusNotice(null);
-                }}
-              >
-                {role.isLead ? `★ ${role.label}` : role.label}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {currentRole.mandate && (
-          <p className="code-agents-mandate">{currentRole.mandate}</p>
-        )}
-
-        {panelTab === "handoff" ? (
-          <AgentHandoffSection
-            projectName={projectName || repoKey}
-            repoKey={repoKey}
-            worktreePath={worktreePath}
-            roleKey={selectedRoleKey}
-            roleLabel={currentRole.label}
-            activePath={activePath}
-            changedPaths={changedPaths}
-            baseCommit={baseCommit}
-            targetCommit={targetCommit}
-            runs={runs}
-            controlledTaskId={controlledTaskId}
-            onSelectTaskId={onSelectTaskId}
-            preferredTool={currentRole.nativeTool}
-            databaseContextMarkdown={databaseContext?.markdown}
-            hideTaskSelector={layout === "workspace"}
-            onCopy={onCopy}
-            onOpenInTerminal={onOpenInTerminal}
-          />
-        ) : <>
-        {connections.length === 0 ? (
-          <div className="code-agents-empty">
-            <p className="code-agents-empty-title">{t("codeReview.agents.noConnections")}</p>
-            <p className="code-agents-empty-help">{t("codeReview.agents.noConnectionsHelp")}</p>
-            {onOpenModelSettings && (
-              <Button type="button" variant="primary" size="small" onClick={onOpenModelSettings}>
-                {t("codeReview.agents.manageConnections")}
-              </Button>
-            )}
-          </div>
-        ) : (
-          <div className="code-agents-composer">
-            <div className="code-agents-field">
-              <label htmlFor="agent-panel-connection">{t("codeReview.agents.connection")}</label>
-              <select
-                id="agent-panel-connection"
-                value={selectedConnectionId}
-                onChange={(e) => {
-                  const nextId = e.currentTarget.value;
-                  setSelectedConnectionId(nextId);
-                  const conn = connections.find((c) => c.id === nextId);
-                  if (conn) setSelectedModel(conn.defaultModel || conn.availableModels[0] || "");
-                }}
-              >
-                {connections.map((c) => (
-                  <option key={c.id} value={c.id}>{`${c.name} (${c.provider})`}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="code-agents-field">
-              <label htmlFor="agent-panel-model">{t("codeReview.agents.model")}</label>
-              <input
-                id="agent-panel-model"
-                type="text"
-                list="agent-panel-model-options"
-                value={selectedModel}
-                placeholder="gpt-5.4 / claude-sonnet-4-6 / gemini-3.1-pro"
-                onChange={(e) => setSelectedModel(e.currentTarget.value)}
-              />
-              <datalist id="agent-panel-model-options">
-                {(selectedConnection?.availableModels ?? []).map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-            </div>
-
-            <div className="code-agents-default-row">
-              {hasSavedDefault && isOverride && (
-                <span className="code-agents-override-pill">{t("codeReview.agents.oneTimeOverride")}</span>
+      {isWorkspace && panelTab === "chat" ? (
+        <div className="code-agents-studio">
+          <div className="code-agents-stream">
+            <div className="code-agents-stream-inner">
+              {statusNotice && (
+                <div className="code-agents-notice" data-kind={statusNotice.kind} role="status">
+                  {statusNotice.text}
+                </div>
               )}
-              {(!hasSavedDefault || isOverride) && (
-                <Button
-                  type="button"
-                  size="small"
-                  disabled={!selectedConnectionId || !selectedModel.trim()}
-                  onClick={() => void handleSaveRoleDefault()}
-                >
-                  {t("codeReview.agents.saveAsDefault")}
-                </Button>
-              )}
-            </div>
 
-            {selectedConnection && !selectedConnectionHasKey && (
-              <p className="code-agents-warning" role="status">
-                {t("codeReview.agents.missingKeyWarning")}
-              </p>
-            )}
-
-            {(activePath || (changedPaths.length > 0 && controlledIncludeChangedSummary === undefined) || Boolean(databaseContext?.markdown.trim())) && (
-              <div className="code-agents-context-checks">
-                {databaseContext?.markdown.trim() && (
-                  <span className="code-agents-override-pill">
-                    {t("agentsWorkspace.dbContextMounted", { chars: databaseContext.charCount })}
-                  </span>
-                )}
-                {activePath && (
-                  <label className="code-agents-check">
-                    <input
-                      type="checkbox"
-                      checked={includeActiveFile}
-                      onChange={(e) => setIncludeActiveFile(e.currentTarget.checked)}
-                    />
-                    <span>{t("codeReview.agents.includeActiveFile", { path: activePath.split("/").at(-1) ?? activePath })}</span>
-                  </label>
-                )}
-                {changedPaths.length > 0 && controlledIncludeChangedSummary === undefined && (
-                  <label className="code-agents-check">
-                    <input
-                      type="checkbox"
-                      checked={includeChangedSummary}
-                      onChange={(e) => setIncludeChangedSummary(e.currentTarget.checked)}
-                    />
-                    <span>{t("codeReview.agents.includeChangedFiles", { count: changedPaths.length })}</span>
-                  </label>
-                )}
-              </div>
-            )}
-
-            <textarea
-              className="code-agents-prompt"
-              rows={3}
-              value={prompt}
-              placeholder={t("codeReview.agents.promptPlaceholder", { role: currentRole.label })}
-              onChange={(e) => setPrompt(e.currentTarget.value)}
-            />
-
-            <div className="code-agents-actions">
-              {activeRequestId ? (
-                <Button type="button" variant="danger" size="small" onClick={() => void handleCancelActive()}>
-                  {t("codeReview.agents.cancelRun")}
-                </Button>
+              {runs.length === 0 ? (
+                <div className="code-agents-hero">
+                  <div className="code-agents-hero-avatar" aria-hidden="true">
+                    {currentRole.isLead ? "★" : currentRole.label.slice(0, 1)}
+                  </div>
+                  <h3>{currentRole.label}</h3>
+                  {currentRole.mandate && (
+                    <p className="code-agents-hero-mandate">{currentRole.mandate}</p>
+                  )}
+                  <div className="code-agents-starters">
+                    {starterPrompts.map((starter) => (
+                      <button
+                        key={starter}
+                        type="button"
+                        className="code-agents-starter-chip"
+                        onClick={() => setPrompt(starter)}
+                      >
+                        {starter}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               ) : (
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="small"
-                  disabled={!prompt.trim() || !selectedConnection}
-                  onClick={() => void handlePrepareSend()}
-                >
-                  {t("codeReview.agents.previewAndSend")}
-                </Button>
+                <div className="code-agents-history">
+                  <h3>{t("codeReview.agents.recentRuns")}</h3>
+                  {renderRunList()}
+                </div>
               )}
             </div>
           </div>
-        )}
 
-        {statusNotice && (
-          <div className="code-agents-notice" data-kind={statusNotice.kind} role="status">
-            {statusNotice.text}
-          </div>
-        )}
-
-        <div className="code-agents-history">
-          <h3>{t("codeReview.agents.recentRuns")}</h3>
-          {runs.length === 0 ? (
-            <p className="code-agents-empty-help">{t("codeReview.agents.noRunsYet")}</p>
-          ) : (
-            <ul className="code-agents-run-list">
-              {runs.slice(0, 20).map((run) => {
-                const proposals = parseAgentSpawnProposals(run.responseText);
-                return (
-                  <li key={run.id} className="code-agents-run-card" data-status={run.status}>
-                    <div className="code-agents-run-header">
-                      <span className="code-agents-run-role">{run.roleLabel}</span>
-                      {run.model && <span className="code-agents-run-model">{run.model}</span>}
-                      {run.isOverride && <span className="code-agents-override-pill">{t("codeReview.agents.oneTimeOverride")}</span>}
-                      <span className="code-agents-run-status" data-status={run.status}>
-                        {t(`codeReview.agents.status.${run.status}`)}
-                      </span>
+          <div className="code-agents-docked-footer">
+            <div className="code-agents-docked-inner">
+              {connections.length === 0 ? (
+                <div className="code-agents-empty-card">
+                  <div>
+                    <p className="code-agents-empty-title">{t("codeReview.agents.noConnections")}</p>
+                    <p className="code-agents-empty-help">{t("codeReview.agents.noConnectionsHelp")}</p>
+                  </div>
+                  {onOpenModelSettings && (
+                    <Button type="button" variant="primary" size="small" onClick={onOpenModelSettings}>
+                      {t("codeReview.agents.manageConnections")}
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="code-agents-composer-card">
+                  {(Boolean(databaseContext?.markdown.trim()) || (selectedConnection && !selectedConnectionHasKey)) && (
+                    <div className="code-agents-composer-pills">
+                      {databaseContext?.markdown.trim() && (
+                        <span className="code-agents-override-pill">
+                          {t("agentsWorkspace.dbContextMounted", { chars: databaseContext.charCount })}
+                        </span>
+                      )}
+                      {selectedConnection && !selectedConnectionHasKey && (
+                        <span className="code-agents-warning-pill" role="status">
+                          {t("codeReview.agents.missingKeyWarning")}
+                        </span>
+                      )}
                     </div>
-                    <p className="code-agents-run-prompt">{run.prompt}</p>
-                    {run.responseText && (
-                      <div className="code-agents-run-response">
-                        <pre>{run.responseText}</pre>
+                  )}
+
+                  <textarea
+                    className="code-agents-docked-input"
+                    rows={3}
+                    value={prompt}
+                    placeholder={t("codeReview.agents.promptPlaceholder", { role: currentRole.label })}
+                    onChange={(e) => setPrompt(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && prompt.trim() && selectedConnection && !activeRequestId) {
+                        e.preventDefault();
+                        void handlePrepareSend();
+                      }
+                    }}
+                  />
+
+                  <div className="code-agents-composer-bar">
+                    <div className="code-agents-engine-pills">
+                      <select
+                        id="agent-panel-connection"
+                        aria-label={t("codeReview.agents.connection")}
+                        className="code-agents-pill-select"
+                        value={selectedConnectionId}
+                        onChange={(e) => {
+                          const nextId = e.currentTarget.value;
+                          setSelectedConnectionId(nextId);
+                          const conn = connections.find((c) => c.id === nextId);
+                          if (conn) setSelectedModel(conn.defaultModel || conn.availableModels[0] || "");
+                        }}
+                      >
+                        {connections.map((c) => (
+                          <option key={c.id} value={c.id}>{c.name}</option>
+                        ))}
+                      </select>
+
+                      <input
+                        id="agent-panel-model"
+                        aria-label={t("codeReview.agents.model")}
+                        className="code-agents-pill-input"
+                        type="text"
+                        list="agent-panel-model-options"
+                        value={selectedModel}
+                        placeholder="gpt-5.4 / claude-sonnet-4-6"
+                        onChange={(e) => setSelectedModel(e.currentTarget.value)}
+                      />
+                      <datalist id="agent-panel-model-options">
+                        {(selectedConnection?.availableModels ?? []).map((m) => (
+                          <option key={m} value={m} />
+                        ))}
+                      </datalist>
+
+                      {hasSavedDefault && isOverride && (
+                        <span className="code-agents-override-pill">{t("codeReview.agents.oneTimeOverride")}</span>
+                      )}
+                      {(!hasSavedDefault || isOverride) && (
+                        <button
+                          type="button"
+                          className="code-agents-pill-action"
+                          disabled={!selectedConnectionId || !selectedModel.trim()}
+                          onClick={() => void handleSaveRoleDefault()}
+                        >
+                          {t("codeReview.agents.saveAsDefault")}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="code-agents-send-group">
+                      <span className="code-agents-shortcut-hint">{t("agentsWorkspace.composerShortcut")}</span>
+                      {activeRequestId ? (
+                        <Button type="button" variant="danger" size="small" onClick={() => void handleCancelActive()}>
+                          {t("codeReview.agents.cancelRun")}
+                        </Button>
+                      ) : (
                         <Button
                           type="button"
+                          variant="primary"
                           size="small"
-                          onClick={() => onCopy(run.responseText ?? "", t("codeReview.agents.responseCopied"))}
+                          disabled={!prompt.trim() || !selectedConnection}
+                          onClick={() => void handlePrepareSend()}
                         >
-                          {t("codeReview.copy")}
+                          {t("codeReview.agents.previewAndSend")}
                         </Button>
-                      </div>
-                    )}
-                    {proposals.length > 0 && (
-                      <div className="code-agents-proposals">
-                        <strong className="code-agents-proposals-title">
-                          {t("agentsWorkspace.proposalTitle")}
-                        </strong>
-                        <ul className="code-agents-proposal-list">
-                          {proposals.map((proposal) => {
-                            const alreadyExists = effectiveRoles.some(
-                              (r) => r.label.trim().toLowerCase() === proposal.label.trim().toLowerCase(),
-                            );
-                            return (
-                              <li key={proposal.label} className="code-agents-proposal-card">
-                                <div className="code-agents-proposal-meta">
-                                  <strong>{proposal.label}</strong>
-                                  <span>
-                                    {proposal.mode === "native_agent" && proposal.nativeTool
-                                      ? proposal.nativeTool
-                                      : (proposal.suggestedModel || t("agentsWorkspace.agentModeModel"))}
-                                  </span>
-                                </div>
-                                <p>{proposal.reason || proposal.mandate}</p>
-                                <Button
-                                  type="button"
-                                  size="small"
-                                  variant={alreadyExists ? "secondary" : "primary"}
-                                  disabled={alreadyExists}
-                                  onClick={() => void handleAdoptProposal(proposal)}
-                                >
-                                  {alreadyExists
-                                    ? t("agentsWorkspace.proposalAdopted")
-                                    : t("agentsWorkspace.adoptProposal")}
-                                </Button>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      </div>
-                    )}
-                    {run.errorMessage && (
-                      <p className="code-agents-run-error">{run.errorMessage}</p>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
-        </>}
-      </div>
+      ) : (
+        <div className="code-agents-body">
+          {!hideModeTabs && (
+            <div className="code-agents-mode-tabs" role="tablist" aria-label={title}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panelTab === "chat"}
+                className="code-agents-role-chip"
+                onClick={() => setPanelTab("chat")}
+              >
+                {t("codeReview.agents.tabModelChat")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panelTab === "handoff"}
+                className="code-agents-role-chip"
+                onClick={() => setPanelTab("handoff")}
+              >
+                {t("codeReview.agents.tabHandoff")}
+              </button>
+            </div>
+          )}
+
+          {!hideRoleTabs && (
+            <div className="code-agents-roles" role="tablist" aria-label={t("agentsWorkspace.rolePipeline")}>
+              {effectiveRoles.map((role) => (
+                <button
+                  key={role.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedRoleKey === role.id}
+                  className="code-agents-role-chip"
+                  onClick={() => {
+                    setSelectedRoleKey(role.id);
+                    setStatusNotice(null);
+                  }}
+                >
+                  {role.isLead ? `★ ${role.label}` : role.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {panelTab === "handoff" ? (
+            <AgentHandoffSection
+              projectName={projectName || repoKey}
+              repoKey={repoKey}
+              worktreePath={worktreePath}
+              roleKey={selectedRoleKey}
+              roleLabel={currentRole.label}
+              activePath={activePath}
+              changedPaths={changedPaths}
+              baseCommit={baseCommit}
+              targetCommit={targetCommit}
+              runs={runs}
+              controlledTaskId={controlledTaskId}
+              onSelectTaskId={onSelectTaskId}
+              preferredTool={currentRole.nativeTool}
+              databaseContextMarkdown={databaseContext?.markdown}
+              hideTaskSelector={isWorkspace}
+              onCopy={onCopy}
+              onOpenInTerminal={onOpenInTerminal}
+            />
+          ) : <>
+          {connections.length === 0 ? (
+            <div className="code-agents-empty">
+              <p className="code-agents-empty-title">{t("codeReview.agents.noConnections")}</p>
+              <p className="code-agents-empty-help">{t("codeReview.agents.noConnectionsHelp")}</p>
+              {onOpenModelSettings && (
+                <Button type="button" variant="primary" size="small" onClick={onOpenModelSettings}>
+                  {t("codeReview.agents.manageConnections")}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <div className="code-agents-composer">
+              <div className="code-agents-field">
+                <label htmlFor="agent-panel-connection">{t("codeReview.agents.connection")}</label>
+                <select
+                  id="agent-panel-connection"
+                  value={selectedConnectionId}
+                  onChange={(e) => {
+                    const nextId = e.currentTarget.value;
+                    setSelectedConnectionId(nextId);
+                    const conn = connections.find((c) => c.id === nextId);
+                    if (conn) setSelectedModel(conn.defaultModel || conn.availableModels[0] || "");
+                  }}
+                >
+                  {connections.map((c) => (
+                    <option key={c.id} value={c.id}>{`${c.name} (${c.provider})`}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="code-agents-field">
+                <label htmlFor="agent-panel-model">{t("codeReview.agents.model")}</label>
+                <input
+                  id="agent-panel-model"
+                  type="text"
+                  list="agent-panel-model-options"
+                  value={selectedModel}
+                  placeholder="gpt-5.4 / claude-sonnet-4-6 / gemini-3.1-pro"
+                  onChange={(e) => setSelectedModel(e.currentTarget.value)}
+                />
+                <datalist id="agent-panel-model-options">
+                  {(selectedConnection?.availableModels ?? []).map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div className="code-agents-default-row">
+                {hasSavedDefault && isOverride && (
+                  <span className="code-agents-override-pill">{t("codeReview.agents.oneTimeOverride")}</span>
+                )}
+                {(!hasSavedDefault || isOverride) && (
+                  <Button
+                    type="button"
+                    size="small"
+                    disabled={!selectedConnectionId || !selectedModel.trim()}
+                    onClick={() => void handleSaveRoleDefault()}
+                  >
+                    {t("codeReview.agents.saveAsDefault")}
+                  </Button>
+                )}
+              </div>
+
+              {selectedConnection && !selectedConnectionHasKey && (
+                <p className="code-agents-warning" role="status">
+                  {t("codeReview.agents.missingKeyWarning")}
+                </p>
+              )}
+
+              {(activePath || (changedPaths.length > 0 && controlledIncludeChangedSummary === undefined) || Boolean(databaseContext?.markdown.trim())) && (
+                <div className="code-agents-context-checks">
+                  {databaseContext?.markdown.trim() && (
+                    <span className="code-agents-override-pill">
+                      {t("agentsWorkspace.dbContextMounted", { chars: databaseContext.charCount })}
+                    </span>
+                  )}
+                  {activePath && (
+                    <label className="code-agents-check">
+                      <input
+                        type="checkbox"
+                        checked={includeActiveFile}
+                        onChange={(e) => setIncludeActiveFile(e.currentTarget.checked)}
+                      />
+                      <span>{t("codeReview.agents.includeActiveFile", { path: activePath.split("/").at(-1) ?? activePath })}</span>
+                    </label>
+                  )}
+                  {changedPaths.length > 0 && controlledIncludeChangedSummary === undefined && (
+                    <label className="code-agents-check">
+                      <input
+                        type="checkbox"
+                        checked={includeChangedSummary}
+                        onChange={(e) => setIncludeChangedSummary(e.currentTarget.checked)}
+                      />
+                      <span>{t("codeReview.agents.includeChangedFiles", { count: changedPaths.length })}</span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              <textarea
+                className="code-agents-prompt"
+                rows={3}
+                value={prompt}
+                placeholder={t("codeReview.agents.promptPlaceholder", { role: currentRole.label })}
+                onChange={(e) => setPrompt(e.currentTarget.value)}
+              />
+
+              <div className="code-agents-actions">
+                {activeRequestId ? (
+                  <Button type="button" variant="danger" size="small" onClick={() => void handleCancelActive()}>
+                    {t("codeReview.agents.cancelRun")}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="small"
+                    disabled={!prompt.trim() || !selectedConnection}
+                    onClick={() => void handlePrepareSend()}
+                  >
+                    {t("codeReview.agents.previewAndSend")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {statusNotice && (
+            <div className="code-agents-notice" data-kind={statusNotice.kind} role="status">
+              {statusNotice.text}
+            </div>
+          )}
+
+          <div className="code-agents-history">
+            <h3>{t("codeReview.agents.recentRuns")}</h3>
+            {runs.length === 0 ? (
+              <p className="code-agents-empty-help">{t("codeReview.agents.noRunsYet")}</p>
+            ) : (
+              renderRunList()
+            )}
+          </div>
+          </>}
+        </div>
+      )}
 
       {prepared && (
         <AgentContextPreviewDialog

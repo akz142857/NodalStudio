@@ -57,6 +57,12 @@ const NATIVE_TOOL_LABELS: Record<AgentNativeTool, string> = {
   opencode: "OpenCode",
 };
 
+const DB_ENGINE_LABELS: Record<DatabaseSnapshot["database"]["databaseType"], string> = {
+  postgreSql: "PostgreSQL",
+  mySql: "MySQL",
+  sqlite: "SQLite",
+};
+
 interface AgentPresetTemplate {
   key: string;
   labelKey:
@@ -123,6 +129,7 @@ export function AgentsWorkspace({
   const { t } = useI18n();
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
   const [selectedRoleKey, setSelectedRoleKey] = useState<AgentRoleKey>(LEAD_AGENT_ID);
+  const [panelTabByRole, setPanelTabByRole] = useState<Record<string, "chat" | "handoff">>({});
   const [selectedTaskId, setSelectedTaskId] = useState<string>("");
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
   const [roles, setRoles] = useState<AgentRoleRecord[]>([]);
@@ -243,6 +250,12 @@ export function AgentsWorkspace({
   const activeRoleKey = effectiveRoles.some((r) => r.id === selectedRoleKey)
     ? selectedRoleKey
     : LEAD_AGENT_ID;
+  const activeRoleRecord = effectiveRoles.find((r) => r.id === activeRoleKey) ?? effectiveRoles[0];
+  const activePanelTab: "chat" | "handoff" = panelTabByRole[activeRoleKey]
+    ?? (activeRoleRecord?.mode === "native_agent" ? "handoff" : "chat");
+  const setActivePanelTab = (next: "chat" | "handoff") => {
+    setPanelTabByRole((prev) => ({ ...prev, [activeRoleKey]: next }));
+  };
 
   const logicalDbName = useMemo(
     () => (snapshot ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType) : null),
@@ -477,7 +490,9 @@ export function AgentsWorkspace({
           )}
 
           {tasks.length === 0 ? (
-            <p className="agents-workspace-hint">{t("agentsWorkspace.noTasksHint")}</p>
+            <div className="agents-workspace-empty-sidebar">
+              <p className="agents-workspace-hint">{t("agentsWorkspace.noTasksHint")}</p>
+            </div>
           ) : (
             <ul className="agents-workspace-task-list">
               {tasks.map((task) => {
@@ -527,7 +542,7 @@ export function AgentsWorkspace({
         )}
       </aside>
 
-      {/* Center Main Stage: Toolbar + Dynamic Project Agent Roster + Execution Workspace */}
+      {/* Center Main Stage: Unified Apple Toolbar + Dynamic Agent Roster + Studio Canvas */}
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
@@ -536,15 +551,33 @@ export function AgentsWorkspace({
               <strong>{projectName}</strong>
               <span>
                 {targetCommit
-                  ? `${targetCommit.slice(0, 10)} · ${t("codeReview.changesLabel")}: ${changedPaths.length}`
+                  ? `${targetCommit.slice(0, 8)} · ${t("codeReview.changesLabel")}: ${changedPaths.length}`
                   : `${t("codeReview.changesLabel")}: ${changedPaths.length}`}
-                {logicalDbName ? ` · DB: ${logicalDbName}` : ""}
+                {logicalDbName ? ` · ${logicalDbName}` : ""}
               </span>
             </div>
           </div>
+          <div className="agents-workspace-segmented" role="tablist" aria-label={t("codeReview.agents.title")}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activePanelTab === "chat"}
+              onClick={() => setActivePanelTab("chat")}
+            >
+              {t("codeReview.agents.tabModelChat")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activePanelTab === "handoff"}
+              onClick={() => setActivePanelTab("handoff")}
+            >
+              {t("codeReview.agents.tabHandoff")}
+            </button>
+          </div>
           <div className="agents-workspace-toolbar-actions">
             <Button type="button" size="small" onClick={onOpenModelSettings}>
-              {t("codeReview.agents.manageConnections")}
+              {t("settings.category.model-connections")}
             </Button>
             <Button
               type="button"
@@ -713,9 +746,12 @@ export function AgentsWorkspace({
             onSelectRoleKey={setSelectedRoleKey}
             controlledTaskId={selectedTaskId}
             onSelectTaskId={setSelectedTaskId}
+            controlledPanelTab={activePanelTab}
+            onPanelTabChange={setActivePanelTab}
             databaseContext={compiledDbContext}
             controlledIncludeChangedSummary={includeChangedSummary}
             hideRoleTabs
+            hideModeTabs
             onCopy={handleCopy}
             onOpenModelSettings={onOpenModelSettings}
             onOpenInTerminal={onOpenInTerminal}
@@ -746,21 +782,33 @@ export function AgentsWorkspace({
               <div className="agents-workspace-dock-card">
                 <div className="agents-workspace-db-identity">
                   <strong>{logicalDbName}</strong>
-                  <span>{snapshot.database.databaseType}</span>
+                  <span className="agents-workspace-engine-badge">
+                    {DB_ENGINE_LABELS[snapshot.database.databaseType]}
+                  </span>
                 </div>
 
-                <div className="agents-workspace-budget-row">
-                  <span>
-                    {t("agentsWorkspace.dbContextBudget", {
-                      used: compiledDbContext.charCount,
-                      max: MAX_DB_CONTEXT_CHARS,
-                    })}
-                  </span>
-                  {compiledDbContext.truncated && (
-                    <span className="agents-workspace-outdated-pill">
-                      {t("agentsWorkspace.dbContextTruncated")}
+                <div className="agents-workspace-budget-block">
+                  <div className="agents-workspace-budget-row">
+                    <span>
+                      {t("agentsWorkspace.dbContextBudget", {
+                        used: compiledDbContext.charCount,
+                        max: MAX_DB_CONTEXT_CHARS,
+                      })}
                     </span>
-                  )}
+                    {compiledDbContext.truncated && (
+                      <span className="agents-workspace-outdated-pill">
+                        {t("agentsWorkspace.dbContextTruncated")}
+                      </span>
+                    )}
+                  </div>
+                  <div className="agents-workspace-budget-track" aria-hidden="true">
+                    <div
+                      className="agents-workspace-budget-fill"
+                      style={{
+                        width: `${Math.min(100, Math.round((compiledDbContext.charCount / MAX_DB_CONTEXT_CHARS) * 100))}%`,
+                      }}
+                    />
+                  </div>
                 </div>
 
                 {savedViews.length > 0 && (
@@ -783,7 +831,14 @@ export function AgentsWorkspace({
 
                 {allTables.length > 0 && (
                   <div className="agents-workspace-dock-sub">
-                    <h4>{t("agentsWorkspace.dbContextTables")}</h4>
+                    <div className="agents-workspace-section-head">
+                      <h4>{t("agentsWorkspace.dbContextTables")}</h4>
+                      {dbSelection.selectedTableIds.length > 0 && (
+                        <span className="agents-workspace-count">
+                          {t("agentsWorkspace.selectedTablesCount", { count: dbSelection.selectedTableIds.length })}
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="search"
                       className="agents-workspace-table-search"
