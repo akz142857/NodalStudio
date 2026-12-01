@@ -259,3 +259,71 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     // Non-fatal: localStorage fallback remains usable.
   }
 }
+
+/**
+ * Re-applies synced SQLite `workspace_records` (including tombstones) into frontend
+ * caches and notifies active views after a cross-device sync merge completes.
+ */
+export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
+  if (!isDesktopRecordStoreAvailable()) return;
+  try {
+    const all = await listWorkspaceRecords(undefined, undefined, true);
+    const syncedLineComments: Record<string, Record<string, unknown[]>> = {};
+    let touchedLineComments = false;
+
+    for (const record of all) {
+      const deleted = Boolean(record.deletedAt);
+      if (record.entityType === "user_preference") {
+        if (deleted) {
+          window.localStorage.removeItem(record.recordKey);
+        } else {
+          try {
+            const parsed = JSON.parse(record.payloadJson) as { value?: string };
+            if (typeof parsed.value === "string") window.localStorage.setItem(record.recordKey, parsed.value);
+          } catch { /* ignore malformed */ }
+        }
+      } else if (record.entityType === "saved_query") {
+        const key = `nodalstudio.saved-queries.v1:${encodeURIComponent(record.scopeKey)}`;
+        if (deleted) window.localStorage.removeItem(key);
+        else window.localStorage.setItem(key, record.payloadJson);
+      } else if (record.entityType === "query_draft") {
+        const key = `nodalstudio.query-draft.v1:${encodeURIComponent(record.scopeKey)}`;
+        if (deleted) window.localStorage.removeItem(key);
+        else window.localStorage.setItem(key, record.payloadJson);
+      } else if (record.entityType === "preflight_review") {
+        const key = `nodalstudio:preflight-reviews:v1:${record.scopeKey}`;
+        if (deleted) window.localStorage.removeItem(key);
+        else window.localStorage.setItem(key, record.payloadJson);
+      } else if (record.entityType === "code_review_note") {
+        const key = `nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`;
+        if (deleted) window.localStorage.removeItem(key);
+        else window.localStorage.setItem(key, record.payloadJson);
+      } else if (record.entityType === "code_review_line_comment") {
+        touchedLineComments = true;
+        if (!deleted) {
+          try {
+            const parsed: unknown = JSON.parse(record.payloadJson);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              syncedLineComments[record.scopeKey] ??= {};
+              syncedLineComments[record.scopeKey][record.recordKey] = parsed;
+            }
+          } catch { /* ignore malformed */ }
+        }
+      }
+    }
+
+    if (touchedLineComments) {
+      if (Object.keys(syncedLineComments).length > 0) {
+        window.localStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(syncedLineComments));
+      } else {
+        window.localStorage.removeItem(LINE_COMMENTS_STORAGE_KEY);
+      }
+    }
+
+    window.dispatchEvent(new Event("nodalstudio:agent-records-changed"));
+    window.dispatchEvent(new Event("nodalstudio:code-line-comments-changed"));
+    window.dispatchEvent(new Event("nodalstudio:code-review-notes-changed"));
+  } catch {
+    // Non-fatal: keep UI responsive.
+  }
+}

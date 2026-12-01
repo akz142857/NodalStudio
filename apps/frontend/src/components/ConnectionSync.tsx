@@ -59,6 +59,7 @@ const extraKindLabels = {
   sshHost: "connectionSync.extraSshHost",
   modelView: "connectionSync.extraModelView",
   modelRelationship: "connectionSync.extraModelRelationship",
+  workspaceRecord: "connectionSync.extraWorkspaceRecord",
 } as const;
 
 const extraActionLabels = {

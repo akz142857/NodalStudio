@@ -14,7 +14,7 @@ use schema_model::{
 use semantic_model::SavedView;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use snapshot_store::LocalSnapshotStore;
+use snapshot_store::{LocalSnapshotStore, WorkspaceRecord};
 use tauri::AppHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -22,10 +22,25 @@ use zeroize::Zeroizing;
 use super::{MergeAction, NONCE_LEN, SyncError, VERSION, open_payload, seal_payload};
 
 pub(super) const EXTRA_REVISION_MAGIC: &[u8] = b"NODAL-EXTRA-REV";
-pub(super) const MAX_EXTRA_REVISION_BYTES: usize = 512 * 1024;
+pub(super) const MAX_EXTRA_REVISION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SSH_HOSTS: usize = 500;
 const MAX_SSH_TAGS: usize = 200;
 const MAX_MODEL_ITEMS: usize = 1_000;
+const MAX_WORKSPACE_RECORDS_PER_STREAM: usize = 2_000;
+const MAX_AGENT_RUNS_PER_REPO: usize = 100;
+
+const ALLOWED_WORKSPACE_ENTITY_TYPES: &[&str] = &[
+    "user_preference",
+    "saved_query",
+    "query_draft",
+    "preflight_review",
+    "code_review_note",
+    "code_review_line_comment",
+    "agent_connection",
+    "agent_role",
+    "agent_task",
+    "agent_run",
+];
 
 const fn default_true() -> bool {
     true
@@ -43,6 +58,8 @@ pub struct SyncScope {
     pub model_views: bool,
     #[serde(default = "default_true")]
     pub model_relationships: bool,
+    #[serde(default = "default_true")]
+    pub workspace_records: bool,
 }
 
 impl Default for SyncScope {
@@ -52,6 +69,7 @@ impl Default for SyncScope {
             ssh_hosts: true,
             model_views: true,
             model_relationships: true,
+            workspace_records: true,
         }
     }
 }
@@ -73,6 +91,7 @@ pub struct SyncLocalCounts {
     pub ssh_hosts: usize,
     pub model_views: usize,
     pub model_relationships: usize,
+    pub workspace_records: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,12 +478,129 @@ impl PortableModelRelationship {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortableWorkspaceRecord {
+    pub entity_type: String,
+    pub scope_key: String,
+    pub record_key: String,
+    pub workspace_id: String,
+    pub owner_id: String,
+    pub visibility: String,
+    pub status: String,
+    pub version: i64,
+    pub payload_json: String,
+    #[serde(default)]
+    pub external_ref_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+
+impl PortableWorkspaceRecord {
+    pub(super) fn is_valid(&self) -> bool {
+        ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&self.entity_type.as_str())
+            && !self.scope_key.trim().is_empty()
+            && !self.record_key.trim().is_empty()
+            && !self.workspace_id.trim().is_empty()
+            && self.version >= 1
+    }
+
+    fn key(&self) -> (&str, &str, &str, &str) {
+        (
+            self.entity_type.as_str(),
+            self.scope_key.as_str(),
+            self.record_key.as_str(),
+            self.workspace_id.as_str(),
+        )
+    }
+
+    fn effective_timestamp(&self) -> &str {
+        self.deleted_at.as_deref().unwrap_or(self.updated_at.as_str())
+    }
+}
+
+pub(super) fn sanitize_portable_record(record: &WorkspaceRecord) -> Option<PortableWorkspaceRecord> {
+    if !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&record.entity_type.as_str()) {
+        return None;
+    }
+    let payload_json = match record.entity_type.as_str() {
+        "agent_connection" => {
+            let mut val: serde_json::Value = serde_json::from_str(&record.payload_json).ok()?;
+            if let Some(obj) = val.as_object_mut() {
+                // Never allow any secret material or device-specific host confirmation in sync payloads.
+                for forbidden in ["apiKey", "api_key", "secret", "token", "password"] {
+                    obj.remove(forbidden);
+                }
+                obj.insert("confirmedHost".into(), serde_json::Value::Null);
+                obj.insert(
+                    "credentialRef".into(),
+                    serde_json::Value::String(format!(
+                        "nodalstudio.agent.connection.{}",
+                        record.record_key
+                    )),
+                );
+            }
+            serde_json::to_string(&val).ok()?
+        }
+        "agent_task" => {
+            let mut val: serde_json::Value = serde_json::from_str(&record.payload_json).ok()?;
+            if let Some(obj) = val.as_object_mut() {
+                // Local absolute worktree paths are device-bound and never exported across machines.
+                obj.insert("deviceWorktreePath".into(), serde_json::Value::Null);
+            }
+            serde_json::to_string(&val).ok()?
+        }
+        _ => record.payload_json.clone(),
+    };
+    let portable = PortableWorkspaceRecord {
+        entity_type: record.entity_type.clone(),
+        scope_key: record.scope_key.clone(),
+        record_key: record.record_key.clone(),
+        workspace_id: record.workspace_id.clone(),
+        owner_id: record.owner_id.clone(),
+        visibility: record.visibility.clone(),
+        status: record.status.clone(),
+        version: record.version,
+        payload_json,
+        external_ref_json: record.external_ref_json.clone(),
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
+        deleted_at: record.deleted_at.clone(),
+    };
+    portable.is_valid().then_some(portable)
+}
+
+fn preserve_local_device_fields(
+    remote: &PortableWorkspaceRecord,
+    local: Option<&WorkspaceRecord>,
+) -> String {
+    if remote.entity_type == "agent_task"
+        && let Some(local_rec) = local
+        && let Ok(local_val) = serde_json::from_str::<serde_json::Value>(&local_rec.payload_json)
+        && let Some(local_path) = local_val.get("deviceWorktreePath").and_then(|v| v.as_str())
+        && let Ok(mut remote_val) = serde_json::from_str::<serde_json::Value>(&remote.payload_json)
+        && let Some(obj) = remote_val.as_object_mut()
+    {
+        obj.insert(
+            "deviceWorktreePath".into(),
+            serde_json::Value::String(local_path.to_owned()),
+        );
+        if let Ok(serialized) = serde_json::to_string(&remote_val) {
+            return serialized;
+        }
+    }
+    remote.payload_json.clone()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExtraKind {
     SshHost,
     ModelView,
     ModelRelationship,
+    WorkspaceRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -485,6 +621,8 @@ pub(super) struct LocalExtras {
     pub views_by_target: BTreeMap<String, (PortableModelTarget, Vec<PortableModelView>)>,
     pub relationships_by_target:
         BTreeMap<String, (PortableModelTarget, Vec<PortableModelRelationship>)>,
+    pub workspace_records: Vec<WorkspaceRecord>,
+    pub workspace_records_by_type: BTreeMap<String, Vec<PortableWorkspaceRecord>>,
 }
 
 impl LocalExtras {
@@ -498,6 +636,11 @@ impl LocalExtras {
                 .values()
                 .map(|(_, r)| r.len())
                 .sum(),
+            workspace_records: self
+                .workspace_records
+                .iter()
+                .filter(|r| r.deleted_at.is_none())
+                .count(),
         }
     }
 }
@@ -672,7 +815,44 @@ pub(super) async fn load_local_extras(
             }
         }
     }
+
+    populate_local_workspace_records(store, &mut extras).await;
+
     Ok(extras)
+}
+
+async fn populate_local_workspace_records(store: &LocalSnapshotStore, extras: &mut LocalExtras) {
+    let Ok(records) = store.list_workspace_records(None, None, true).await else {
+        return;
+    };
+    extras.workspace_records.clone_from(&records);
+    let mut by_type: BTreeMap<String, Vec<PortableWorkspaceRecord>> = BTreeMap::new();
+    for rec in &records {
+        if let Some(portable) = sanitize_portable_record(rec) {
+            by_type
+                .entry(portable.entity_type.clone())
+                .or_default()
+                .push(portable);
+        }
+    }
+    if let Some(runs) = by_type.get_mut("agent_run") {
+        let mut by_scope: BTreeMap<String, Vec<PortableWorkspaceRecord>> = BTreeMap::new();
+        for item in runs.drain(..) {
+            by_scope.entry(item.scope_key.clone()).or_default().push(item);
+        }
+        for (_, mut scope_runs) in by_scope {
+            scope_runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            scope_runs.truncate(MAX_AGENT_RUNS_PER_REPO);
+            runs.extend(scope_runs);
+        }
+    }
+    for list in by_type.values_mut() {
+        list.sort_by(|a, b| a.key().cmp(&b.key()));
+        if list.len() > MAX_WORKSPACE_RECORDS_PER_STREAM {
+            list.truncate(MAX_WORKSPACE_RECORDS_PER_STREAM);
+        }
+    }
+    extras.workspace_records_by_type = by_type;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,6 +874,11 @@ pub(super) enum ExtraPayload {
         #[serde(default)]
         relationships: Vec<PortableModelRelationship>,
     },
+    WorkspaceRecords {
+        entity_type: String,
+        #[serde(default)]
+        records: Vec<PortableWorkspaceRecord>,
+    },
 }
 
 impl ExtraPayload {
@@ -702,6 +887,7 @@ impl ExtraPayload {
             Self::SshCatalog { .. } => "ssh".to_owned(),
             Self::ModelViews { target, .. } => format!("views:{}", target.stable_key()),
             Self::ModelRelationships { target, .. } => format!("rels:{}", target.stable_key()),
+            Self::WorkspaceRecords { entity_type, .. } => format!("ws:{entity_type}"),
         }
     }
 
@@ -710,6 +896,7 @@ impl ExtraPayload {
             Self::SshCatalog { .. } => scope.ssh_hosts,
             Self::ModelViews { .. } => scope.model_views,
             Self::ModelRelationships { .. } => scope.model_relationships,
+            Self::WorkspaceRecords { .. } => scope.workspace_records,
         }
     }
 
@@ -737,6 +924,16 @@ impl ExtraPayload {
                     && relationships
                         .iter()
                         .all(PortableModelRelationship::is_valid)
+            }
+            Self::WorkspaceRecords {
+                entity_type,
+                records,
+            } => {
+                ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&entity_type.as_str())
+                    && records.len() <= MAX_WORKSPACE_RECORDS_PER_STREAM
+                    && records
+                        .iter()
+                        .all(|r| r.entity_type == *entity_type && r.is_valid())
             }
         }
     }
@@ -837,6 +1034,16 @@ pub(super) fn unpublished_extras(
             });
         }
     }
+    if scope.workspace_records {
+        for (entity_type, records) in &local.workspace_records_by_type {
+            if !records.is_empty() || links.contains_key(&format!("ws:{entity_type}")) {
+                payloads.push(ExtraPayload::WorkspaceRecords {
+                    entity_type: entity_type.clone(),
+                    records: records.clone(),
+                });
+            }
+        }
+    }
 
     let mut outgoing = Vec::new();
     for payload in payloads {
@@ -860,6 +1067,7 @@ pub(super) struct ExtraMerge {
     pub ssh_hosts: Vec<PortableSshHost>,
     pub views: Vec<SavedView>,
     pub relationships: Vec<LogicalRelationship>,
+    pub workspace_records: Vec<WorkspaceRecord>,
     pub seen: BTreeSet<Uuid>,
     pub links: BTreeMap<String, ExtraLink>,
 }
@@ -922,6 +1130,10 @@ pub(super) fn review_extras(
                 } else {
                     applied_stream = false;
                 }
+            }
+            ExtraPayload::WorkspaceRecords { records, .. } => {
+                skipped_conflict =
+                    merge_workspace_records(records, local, conflict_strategy, &mut merged);
             }
         }
 
@@ -1130,5 +1342,202 @@ pub(super) async fn apply_extra_merge(
             .await
             .map_err(|_| SyncError::Unavailable)?;
     }
+    for record in &merged.workspace_records {
+        store
+            .merge_synced_workspace_record(record)
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
+    }
     Ok(())
+}
+
+pub(super) fn merge_workspace_records(
+    remote_records: &[PortableWorkspaceRecord],
+    local: &LocalExtras,
+    conflict_strategy: SyncConflictStrategy,
+    merged: &mut ExtraMerge,
+) -> bool {
+    let mut skipped_conflict = false;
+    for remote in remote_records {
+        let existing = local.workspace_records.iter().find(|loc| {
+            loc.entity_type == remote.entity_type
+                && loc.scope_key == remote.scope_key
+                && loc.record_key == remote.record_key
+                && loc.workspace_id == remote.workspace_id
+        });
+        let merged_payload = preserve_local_device_fields(remote, existing);
+        let action = match existing {
+            Some(loc) => {
+                let same = loc.payload_json == merged_payload
+                    && loc.status == remote.status
+                    && loc.deleted_at == remote.deleted_at;
+                if same {
+                    MergeAction::Unchanged
+                } else {
+                    match conflict_strategy {
+                        SyncConflictStrategy::KeepLocal => {
+                            skipped_conflict = true;
+                            MergeAction::Unchanged
+                        }
+                        SyncConflictStrategy::KeepRemote => MergeAction::Update,
+                        SyncConflictStrategy::KeepBoth => {
+                            let local_ts = loc.deleted_at.as_deref().unwrap_or(loc.updated_at.as_str());
+                            let remote_ts = remote.effective_timestamp();
+                            if (remote_ts, remote.version) > (local_ts, loc.version) {
+                                MergeAction::Update
+                            } else {
+                                MergeAction::Unchanged
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                if remote.deleted_at.is_some() {
+                    MergeAction::Unchanged
+                } else {
+                    MergeAction::Add
+                }
+            }
+        };
+        if action != MergeAction::Unchanged {
+            merged.workspace_records.push(WorkspaceRecord {
+                id: existing.map_or_else(|| Uuid::new_v4().to_string(), |loc| loc.id.clone()),
+                entity_type: remote.entity_type.clone(),
+                scope_key: remote.scope_key.clone(),
+                record_key: remote.record_key.clone(),
+                workspace_id: remote.workspace_id.clone(),
+                owner_id: remote.owner_id.clone(),
+                visibility: remote.visibility.clone(),
+                status: remote.status.clone(),
+                version: remote.version,
+                payload_json: merged_payload,
+                external_ref_json: remote.external_ref_json.clone(),
+                created_at: existing
+                    .map_or_else(|| remote.created_at.clone(), |loc| loc.created_at.clone()),
+                updated_at: remote.updated_at.clone(),
+                deleted_at: remote.deleted_at.clone(),
+            });
+        }
+        merged.rows.push(ExtraPreviewRow {
+            kind: ExtraKind::WorkspaceRecord,
+            title: format!("{}: {}", remote.entity_type, remote.record_key),
+            detail: remote.scope_key.clone(),
+            action,
+        });
+    }
+    skipped_conflict
+}
+
+#[cfg(test)]
+mod workspace_record_sync_tests {
+    use super::*;
+
+    fn sample_record(
+        entity_type: &str,
+        record_key: &str,
+        payload_json: &str,
+        version: i64,
+        updated_at: &str,
+        deleted_at: Option<&str>,
+    ) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: "rec-1".into(),
+            entity_type: entity_type.into(),
+            scope_key: "repo-alpha".into(),
+            record_key: record_key.into(),
+            workspace_id: "personal".into(),
+            owner_id: "local".into(),
+            visibility: "personal".into(),
+            status: "open".into(),
+            version,
+            payload_json: payload_json.into(),
+            external_ref_json: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: updated_at.into(),
+            deleted_at: deleted_at.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn sanitizes_agent_connection_secrets_and_task_device_paths() {
+        let conn = sample_record(
+            "agent_connection",
+            "conn_1",
+            r#"{"id":"conn_1","name":"OpenAI","apiKey":"sk-secret","confirmedHost":"api.openai.com","credentialRef":"wrong"}"#,
+            1,
+            "2026-12-01T01:00:00Z",
+            None,
+        );
+        let portable_conn = sanitize_portable_record(&conn).unwrap();
+        assert!(!portable_conn.payload_json.contains("sk-secret"));
+        let parsed: serde_json::Value = serde_json::from_str(&portable_conn.payload_json).unwrap();
+        assert_eq!(parsed["confirmedHost"], serde_json::Value::Null);
+        assert_eq!(parsed["credentialRef"], "nodalstudio.agent.connection.conn_1");
+
+        let task = sample_record(
+            "agent_task",
+            "task_1",
+            r#"{"id":"task_1","title":"T1","deviceWorktreePath":"/Users/alice/code"}"#,
+            1,
+            "2026-12-01T01:00:00Z",
+            None,
+        );
+        let portable_task = sanitize_portable_record(&task).unwrap();
+        assert!(!portable_task.payload_json.contains("/Users/alice/code"));
+    }
+
+    #[test]
+    fn merges_workspace_records_with_idempotent_lww_and_tombstones() {
+        let local_rec = sample_record(
+            "saved_query",
+            "list",
+            r#"[{"id":"q1","name":"Local Newer"}]"#,
+            2,
+            "2026-12-01T02:00:00Z",
+            None,
+        );
+        let local = LocalExtras {
+            workspace_records: vec![local_rec.clone()],
+            ..LocalExtras::default()
+        };
+
+        // 1. Older remote record must NOT overwrite newer local record.
+        let older_remote = sanitize_portable_record(&sample_record(
+            "saved_query",
+            "list",
+            r#"[{"id":"q1","name":"Stale Remote"}]"#,
+            1,
+            "2026-12-01T01:00:00Z",
+            None,
+        ))
+        .unwrap();
+        let mut merged = ExtraMerge::default();
+        merge_workspace_records(&[older_remote], &local, SyncConflictStrategy::KeepBoth, &mut merged);
+        assert!(merged.workspace_records.is_empty());
+        assert_eq!(merged.rows[0].action, MergeAction::Unchanged);
+
+        // 2. Newer remote tombstone soft-deletes local record.
+        let tombstone_remote = sanitize_portable_record(&sample_record(
+            "saved_query",
+            "list",
+            "[]",
+            3,
+            "2026-12-01T03:00:00Z",
+            Some("2026-12-01T03:00:00Z"),
+        ))
+        .unwrap();
+        let mut merged2 = ExtraMerge::default();
+        merge_workspace_records(&[tombstone_remote], &local, SyncConflictStrategy::KeepBoth, &mut merged2);
+        assert_eq!(merged2.workspace_records.len(), 1);
+        assert_eq!(merged2.workspace_records[0].deleted_at.as_deref(), Some("2026-12-01T03:00:00Z"));
+        assert_eq!(merged2.rows[0].action, MergeAction::Update);
+
+        // 3. Identical record is Unchanged (idempotent).
+        let identical_remote = sanitize_portable_record(&local_rec).unwrap();
+        let mut merged3 = ExtraMerge::default();
+        merge_workspace_records(&[identical_remote], &local, SyncConflictStrategy::KeepBoth, &mut merged3);
+        assert!(merged3.workspace_records.is_empty());
+        assert_eq!(merged3.rows[0].action, MergeAction::Unchanged);
+    }
 }

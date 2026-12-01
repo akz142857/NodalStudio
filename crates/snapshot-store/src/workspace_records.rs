@@ -296,6 +296,55 @@ impl LocalSnapshotStore {
         Ok(inputs.len())
     }
 
+    /// Upserts a synced workspace record preserving its exact remote `version`, `updated_at`,
+    /// `status`, and `deleted_at` tombstone for idempotent multi-device LWW convergence.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` write error.
+    pub async fn merge_synced_workspace_record(
+        &self,
+        record: &WorkspaceRecord,
+    ) -> Result<(), SnapshotStoreError> {
+        let id = if record.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            record.id.clone()
+        };
+        sqlx::query(
+            "INSERT INTO workspace_records (
+                id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
+                status, version, payload_json, external_ref_json, created_at, updated_at, deleted_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (entity_type, scope_key, record_key, workspace_id) DO UPDATE SET
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                status = excluded.status,
+                version = excluded.version,
+                payload_json = excluded.payload_json,
+                external_ref_json = excluded.external_ref_json,
+                updated_at = excluded.updated_at,
+                deleted_at = excluded.deleted_at",
+        )
+        .bind(&id)
+        .bind(&record.entity_type)
+        .bind(&record.scope_key)
+        .bind(&record.record_key)
+        .bind(&record.workspace_id)
+        .bind(&record.owner_id)
+        .bind(&record.visibility)
+        .bind(&record.status)
+        .bind(record.version)
+        .bind(&record.payload_json)
+        .bind(&record.external_ref_json)
+        .bind(&record.created_at)
+        .bind(&record.updated_at)
+        .bind(&record.deleted_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Soft-deletes a workspace record so offline deletions can sync cleanly.
     ///
     /// # Errors
