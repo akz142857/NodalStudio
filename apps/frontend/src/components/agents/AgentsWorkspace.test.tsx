@@ -107,10 +107,13 @@ describe("AgentsWorkspace Dynamic Lead + Specialist Command Center", () => {
       expect(screen.getByRole("tab", { name: /Lead Agent/ }).getAttribute("aria-selected")).toBe("true");
     });
 
-    // Right Context Dock shows connected DB and lets user opt-in to mount a table
+    // Right Context Dock shows connected DB and lets user opt-in to mount a table & toggle virtual FKs
     expect(screen.getByLabelText("Shared Context Dock")).toBeTruthy();
     expect(screen.getByText("opsique_harness")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("public.orders"));
+    const virtualRelCheckbox = screen.getByLabelText("Include related virtual relationships");
+    fireEvent.click(virtualRelCheckbox);
+    expect(virtualRelCheckbox).not.toBeChecked();
 
     await waitFor(() => {
       expect(screen.getByText(/Database context mounted|chars/)).toBeTruthy();

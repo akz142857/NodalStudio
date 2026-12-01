@@ -868,10 +868,13 @@ export function AgentsWorkspace({
                   <input
                     type="checkbox"
                     checked={dbSelection.includeVirtualRelationships}
-                    onChange={(e) => setDbSelection((prev) => ({
-                      ...prev,
-                      includeVirtualRelationships: e.currentTarget.checked,
-                    }))}
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
+                      setDbSelection((prev) => ({
+                        ...prev,
+                        includeVirtualRelationships: checked,
+                      }));
+                    }}
                   />
                   <span>{t("agentsWorkspace.dbContextVirtualRels")}</span>
                 </label>
