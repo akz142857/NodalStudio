@@ -58,7 +58,8 @@ describe("App schema changes", () => {
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
     await screen.findByText("Desktop runtime");
     fireEvent.click(screen.getByRole("button", { name: `Open ${databaseType} fixture` }));
-    fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
+    fireEvent.click(screen.getByRole("button", { name: "Query" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Ontology" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "New Definition" })).toBeEnabled(), { timeout: 5_000 });
     expect(listOntology).toHaveBeenCalledWith({ sourceId: fixture.after.sourceId, snapshotId: fixture.after.id });
   });
@@ -70,7 +71,8 @@ describe("App schema changes", () => {
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
     await screen.findByText("Desktop runtime");
     fireEvent.click(screen.getByRole("button", { name: "Open legacy MySQL fixture" }));
-    fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
+    fireEvent.click(screen.getByRole("button", { name: "Query" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Ontology" }));
     expect(screen.getByText("Ontology requires MySQL 8.0 or later.")).toBeVisible();
     expect(listOntology).not.toHaveBeenCalled();
   });
@@ -206,7 +208,7 @@ describe("App schema changes", () => {
     expect(screen.getByRole("dialog", { name: "Use a business definition" })).toHaveTextContent(/Confirmed · Revision 2/);
     expect(screen.getByRole("button", { name: "Preview SQL" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Ontology" }));
     expect(await screen.findByText("completed_at", { selector: "code" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Generate SQL" })).toBeEnabled();
     expect(lists).toHaveBeenCalledTimes(2);

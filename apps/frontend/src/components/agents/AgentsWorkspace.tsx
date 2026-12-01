@@ -97,6 +97,7 @@ type HandoffIntent = "review_fix" | "review_spec" | "develop";
 interface LiveTurnStream {
   requestId: string;
   sessionId: string;
+  sessionToolKey: string;
   tool: AgentNativeTool;
   prompt: string;
   text: string;
@@ -125,6 +126,7 @@ export function AgentsWorkspace({
   terminal,
   terminalSettings,
   codeNavigation,
+  offlineMode = false,
   allowFinder = false,
   allowFinderReveal = allowFinder,
   visible = true,
@@ -142,6 +144,7 @@ export function AgentsWorkspace({
   terminal?: TerminalPlatform;
   terminalSettings?: TerminalSettings;
   codeNavigation?: TerminalCodeNavigation;
+  offlineMode?: boolean;
   allowFinder?: boolean;
   allowFinderReveal?: boolean;
   visible?: boolean;
@@ -175,6 +178,7 @@ export function AgentsWorkspace({
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>({});
   const [liveTurn, setLiveTurn] = useState<LiveTurnStream | null>(null);
+  const liveTurnTextRef = useRef("");
   const [cliStatusBySession, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
@@ -242,9 +246,14 @@ export function AgentsWorkspace({
       || collator.compare(a.path, b.path) || a.id.localeCompare(b.id));
   }, [catalogEntries, locale]);
   const savedGroups = savedProjectsQuery.data?.groups ?? [];
-  const activeWorktreePath = activeProject?.savedProjectId
+  const currentWorktreePath = changesQuery.data?.git?.worktrees?.find((w) => w.current)?.path ?? null;
+  const savedProjectPath = activeProject?.savedProjectId
     ? (savedProjects.find((p) => p.id === activeProject.savedProjectId)?.path ?? null)
     : null;
+  const waitingForWorktree = Boolean(
+    codeReview && activeProject && activeProject.git !== "folder" && changesQuery.isPending,
+  );
+  const activeWorktreePath = waitingForWorktree ? null : (currentWorktreePath ?? savedProjectPath);
 
   const changedPaths = useMemo(
     () => (changesQuery.data?.files ?? []).map((f) => f.path),
@@ -289,12 +298,14 @@ export function AgentsWorkspace({
         if (ev.kind === "session" && ev.providerSessionId) {
           setProviderSessionIdBySession((prev) => ({
             ...prev,
-            [`${current.sessionId}:${current.tool}`]: ev.providerSessionId!,
+            [current.sessionToolKey]: ev.providerSessionId!,
           }));
           return current;
         }
         if (ev.kind === "delta" && ev.text) {
-          return { ...current, text: current.text + ev.text };
+          const nextText = current.text + ev.text;
+          liveTurnTextRef.current = nextText;
+          return { ...current, text: nextText };
         }
         if (ev.kind === "tool" && ev.toolName) {
           const nextTools = current.toolsUsed.includes(ev.toolName)
@@ -347,8 +358,11 @@ export function AgentsWorkspace({
     () => effectiveSessions.find((s) => s.id === selectedSessionId) ?? effectiveSessions[0],
     [effectiveSessions, selectedSessionId],
   );
+  const workspaceScopeKey = `${repoKey}:${activeWorktreePath ?? ""}`;
+  const sessionScopeKey = (sessionId: string) => `${workspaceScopeKey}:${sessionId}`;
   const activeTool: AgentNativeTool = activeSession.nativeTool ?? defaultNativeTool;
-  const activeDraft = draftBySession[activeSession.id] ?? "";
+  const activeSessionKey = sessionScopeKey(activeSession.id);
+  const activeDraft = draftBySession[activeSessionKey] ?? "";
 
   const sessionRuns = useMemo(
     () => runs
@@ -408,7 +422,7 @@ export function AgentsWorkspace({
       if (input.kind === "pasteProjects" && finder) {
         try {
           const result = await finder.addProjects();
-          if (result.added) showToast(t("codeReview.files.pastedCount", { count: result.added }), "ok");
+          if (result.added) showToast(t("codeReview.projects.pastedFolders", result), "ok");
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), "error");
         }
@@ -430,7 +444,7 @@ export function AgentsWorkspace({
       const result = await native.act(target, action);
       if (action === "copy") showToast(t("codeReview.copied"), "ok");
       if (action === "paste" && result.added) {
-        showToast(t("codeReview.files.pastedCount", { count: result.added }), "ok");
+        showToast(t("codeReview.files.pastedItems", result), "ok");
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
@@ -494,6 +508,10 @@ export function AgentsWorkspace({
     userMessage: string;
   }) {
     if (!activeWorktreePath) return;
+    if (offlineMode) {
+      showToast(t("settings.modelConnections.offlineWarning"), "error");
+      return;
+    }
     const cleanPrompt = params.userMessage.trim();
     if (!cleanPrompt || liveTurn) return;
 
@@ -531,10 +549,14 @@ export function AgentsWorkspace({
       completedAt: null,
     };
 
-    setDraftBySession((prev) => ({ ...prev, [params.session.id]: "" }));
+    const scopedSessionKey = sessionScopeKey(params.session.id);
+    const sessionToolKey = `${scopedSessionKey}:${params.tool}`;
+    liveTurnTextRef.current = "";
+    setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: "" }));
     setLiveTurn({
       requestId,
       sessionId: params.session.id,
+      sessionToolKey,
       tool: params.tool,
       prompt: cleanPrompt,
       text: "",
@@ -542,7 +564,6 @@ export function AgentsWorkspace({
     });
     await saveAgentRun(initialRun);
 
-    const sessionToolKey = `${params.session.id}:${params.tool}`;
     try {
       const result = await runAgentCliTurn({
         requestId,
@@ -557,6 +578,20 @@ export function AgentsWorkspace({
           [sessionToolKey]: result.providerSessionId!,
         }));
       }
+      if (result.exitCode !== null && result.exitCode !== 0) {
+        const message = `CLI exited with status ${result.exitCode}`;
+        await saveAgentRun({
+          ...initialRun,
+          status: "failed",
+          responseText: result.content || liveTurnTextRef.current || null,
+          errorCode: "provider_error",
+          errorMessage: message,
+          completedAt: result.completedAt,
+        });
+        setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
+        showToast(message, "error");
+        return;
+      }
       await saveAgentRun({
         ...initialRun,
         status: "completed",
@@ -568,14 +603,16 @@ export function AgentsWorkspace({
       await saveAgentRun({
         ...initialRun,
         status: parsed.code === "cancelled" ? "cancelled" : "failed",
+        responseText: liveTurnTextRef.current || null,
         errorCode: parsed.code,
         errorMessage: parsed.message,
         completedAt: new Date().toISOString(),
       });
       // Restore draft on failure/cancel so user never loses their prompt.
-      setDraftBySession((prev) => ({ ...prev, [params.session.id]: cleanPrompt }));
+      setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
       showToast(parsed.message, "error");
     } finally {
+      liveTurnTextRef.current = "";
       setLiveTurn(null);
       window.setTimeout(() => {
         streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -622,7 +659,7 @@ export function AgentsWorkspace({
     setHandoffNote("");
     setHandoffOpen(false);
 
-    if (activeWorktreePath && viewMode === "chat") {
+    if (activeWorktreePath && viewMode === "chat" && !offlineMode) {
       await executeStreamingTurn({
         session: nextSession,
         tool: handoffTool,
@@ -640,7 +677,7 @@ export function AgentsWorkspace({
     if (!suffix) return;
     const seq = injectSeqRef.current + 1;
     injectSeqRef.current = seq;
-    setInjectBySession((prev) => ({ ...prev, [activeSession.id]: { seq, text: suffix } }));
+    setInjectBySession((prev) => ({ ...prev, [activeSessionKey]: { seq, text: suffix } }));
     handleCopy(suffix, t("agentsWorkspace.injectedContext"));
   }
 
@@ -803,7 +840,8 @@ export function AgentsWorkspace({
                   {effectiveSessions.map((session) => {
                     const isSelected = session.id === activeSession.id;
                     const tool = session.nativeTool ?? defaultNativeTool;
-                    const liveRunning = liveTurn?.sessionId === session.id || cliStatusBySession[session.id] === "running";
+                    const scopedKey = sessionScopeKey(session.id);
+                    const liveRunning = liveTurn?.sessionId === session.id || cliStatusBySession[scopedKey] === "running";
                     return (
                       <li key={session.id} className="agents-workspace-session-row" data-selected={isSelected ? "true" : "false"}>
                         <button
@@ -989,7 +1027,7 @@ export function AgentsWorkspace({
                     type="button"
                     variant="primary"
                     size="small"
-                    onClick={() => void handleSelectProject(entry.id)}
+                    onClick={() => manageProject({ kind: "open", id: entry.id })}
                   >
                     {entry.name}
                   </Button>
@@ -1024,7 +1062,7 @@ export function AgentsWorkspace({
                                 key={starter}
                                 type="button"
                                 className="agents-workspace-preset-chip"
-                                onClick={() => setDraftBySession((prev) => ({ ...prev, [activeSession.id]: starter }))}
+                                onClick={() => setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: starter }))}
                               >
                                 {starter}
                               </button>
@@ -1114,10 +1152,10 @@ export function AgentsWorkspace({
                         placeholder={t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
                         onChange={(e) => {
                           const value = e.currentTarget.value;
-                          setDraftBySession((prev) => ({ ...prev, [activeSession.id]: value }));
+                          setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: value }));
                         }}
                         onKeyDown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && activeDraft.trim() && !liveTurn) {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && activeDraft.trim() && !liveTurn && !offlineMode) {
                             e.preventDefault();
                             void executeStreamingTurn({
                               session: activeSession,
@@ -1129,7 +1167,9 @@ export function AgentsWorkspace({
                       />
 
                       <div className="agents-chat-composer-footer">
-                        <span className="agents-chat-sub-hint">{t("agentsWorkspace.localSubHint")}</span>
+                        <span className="agents-chat-sub-hint">
+                          {offlineMode ? t("settings.modelConnections.offlineWarning") : t("agentsWorkspace.localSubHint")}
+                        </span>
                         {liveTurn ? (
                           <Button
                             type="button"
@@ -1144,7 +1184,7 @@ export function AgentsWorkspace({
                             type="button"
                             variant="primary"
                             size="small"
-                            disabled={!activeDraft.trim()}
+                            disabled={offlineMode || !activeDraft.trim()}
                             onClick={() => void executeStreamingTurn({
                               session: activeSession,
                               tool: activeTool,
@@ -1163,19 +1203,21 @@ export function AgentsWorkspace({
               {/* Optional Embedded Live Terminal Mode (kept alive when opened) */}
               {viewMode === "terminal" && effectiveSessions.map((session) => {
                 const tool = session.nativeTool ?? defaultNativeTool;
+                const scopedKey = sessionScopeKey(session.id);
                 return (
                   <AgentSessionTerminal
-                    key={`${session.id}:${tool}:${activeWorktreePath}`}
+                    key={`${scopedKey}:${tool}`}
                     terminalApi={terminal}
                     tool={tool}
                     cwd={activeWorktreePath}
                     visible={visible && session.id === activeSession.id}
+                    offlineMode={offlineMode}
                     settings={terminalSettings}
                     colorMode={colorMode}
                     codeNavigation={codeNavigation}
-                    pendingInject={injectBySession[session.id] ?? null}
+                    pendingInject={injectBySession[scopedKey] ?? null}
                     onStatusChange={(nextStatus) =>
-                      setCliStatusBySession((prev) => ({ ...prev, [session.id]: nextStatus }))
+                      setCliStatusBySession((prev) => ({ ...prev, [scopedKey]: nextStatus }))
                     }
                     onCopyFallback={(cmd) => handleCopy(cmd, t("codeReview.copied"))}
                   />

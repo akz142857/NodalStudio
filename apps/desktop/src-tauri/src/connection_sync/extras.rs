@@ -58,7 +58,7 @@ pub struct SyncScope {
     pub model_views: bool,
     #[serde(default = "default_true")]
     pub model_relationships: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub workspace_records: bool,
 }
 
@@ -69,7 +69,7 @@ impl Default for SyncScope {
             ssh_hosts: true,
             model_views: true,
             model_relationships: true,
-            workspace_records: true,
+            workspace_records: false,
         }
     }
 }
@@ -517,11 +517,15 @@ impl PortableWorkspaceRecord {
     }
 
     fn effective_timestamp(&self) -> &str {
-        self.deleted_at.as_deref().unwrap_or(self.updated_at.as_str())
+        self.deleted_at
+            .as_deref()
+            .unwrap_or(self.updated_at.as_str())
     }
 }
 
-pub(super) fn sanitize_portable_record(record: &WorkspaceRecord) -> Option<PortableWorkspaceRecord> {
+pub(super) fn sanitize_portable_record(
+    record: &WorkspaceRecord,
+) -> Option<PortableWorkspaceRecord> {
     if !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&record.entity_type.as_str()) {
         return None;
     }
@@ -838,7 +842,10 @@ async fn populate_local_workspace_records(store: &LocalSnapshotStore, extras: &m
     if let Some(runs) = by_type.get_mut("agent_run") {
         let mut by_scope: BTreeMap<String, Vec<PortableWorkspaceRecord>> = BTreeMap::new();
         for item in runs.drain(..) {
-            by_scope.entry(item.scope_key.clone()).or_default().push(item);
+            by_scope
+                .entry(item.scope_key.clone())
+                .or_default()
+                .push(item);
         }
         for (_, mut scope_runs) in by_scope {
             scope_runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -1381,7 +1388,8 @@ pub(super) fn merge_workspace_records(
                         }
                         SyncConflictStrategy::KeepRemote => MergeAction::Update,
                         SyncConflictStrategy::KeepBoth => {
-                            let local_ts = loc.deleted_at.as_deref().unwrap_or(loc.updated_at.as_str());
+                            let local_ts =
+                                loc.deleted_at.as_deref().unwrap_or(loc.updated_at.as_str());
                             let remote_ts = remote.effective_timestamp();
                             if (remote_ts, remote.version) > (local_ts, loc.version) {
                                 MergeAction::Update
@@ -1473,7 +1481,10 @@ mod workspace_record_sync_tests {
         assert!(!portable_conn.payload_json.contains("sk-secret"));
         let parsed: serde_json::Value = serde_json::from_str(&portable_conn.payload_json).unwrap();
         assert_eq!(parsed["confirmedHost"], serde_json::Value::Null);
-        assert_eq!(parsed["credentialRef"], "nodalstudio.agent.connection.conn_1");
+        assert_eq!(
+            parsed["credentialRef"],
+            "nodalstudio.agent.connection.conn_1"
+        );
 
         let task = sample_record(
             "agent_task",
@@ -1513,7 +1524,12 @@ mod workspace_record_sync_tests {
         ))
         .unwrap();
         let mut merged = ExtraMerge::default();
-        merge_workspace_records(&[older_remote], &local, SyncConflictStrategy::KeepBoth, &mut merged);
+        merge_workspace_records(
+            &[older_remote],
+            &local,
+            SyncConflictStrategy::KeepBoth,
+            &mut merged,
+        );
         assert!(merged.workspace_records.is_empty());
         assert_eq!(merged.rows[0].action, MergeAction::Unchanged);
 
@@ -1528,15 +1544,28 @@ mod workspace_record_sync_tests {
         ))
         .unwrap();
         let mut merged2 = ExtraMerge::default();
-        merge_workspace_records(&[tombstone_remote], &local, SyncConflictStrategy::KeepBoth, &mut merged2);
+        merge_workspace_records(
+            &[tombstone_remote],
+            &local,
+            SyncConflictStrategy::KeepBoth,
+            &mut merged2,
+        );
         assert_eq!(merged2.workspace_records.len(), 1);
-        assert_eq!(merged2.workspace_records[0].deleted_at.as_deref(), Some("2026-12-01T03:00:00Z"));
+        assert_eq!(
+            merged2.workspace_records[0].deleted_at.as_deref(),
+            Some("2026-12-01T03:00:00Z")
+        );
         assert_eq!(merged2.rows[0].action, MergeAction::Update);
 
         // 3. Identical record is Unchanged (idempotent).
         let identical_remote = sanitize_portable_record(&local_rec).unwrap();
         let mut merged3 = ExtraMerge::default();
-        merge_workspace_records(&[identical_remote], &local, SyncConflictStrategy::KeepBoth, &mut merged3);
+        merge_workspace_records(
+            &[identical_remote],
+            &local,
+            SyncConflictStrategy::KeepBoth,
+            &mut merged3,
+        );
         assert!(merged3.workspace_records.is_empty());
         assert_eq!(merged3.rows[0].action, MergeAction::Unchanged);
     }

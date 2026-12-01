@@ -119,13 +119,13 @@
   overflow: auto;
   overscroll-behavior: contain;
   border: 1px solid color-mix(in srgb, var(--ds-text) 12%, var(--ds-border));
-  border-radius: 10px;
+  border-radius: var(--ds-radius-group);
   color: var(--ds-text);
   background: color-mix(in srgb, var(--ds-surface) 90%, transparent);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: 0 10px 30px color-mix(in srgb, #000 18%, transparent), 0 2px 8px color-mix(in srgb, #000 10%, transparent);
-  font-size: 13px;
+  box-shadow: var(--ds-shadow-popover);
+  font-size: var(--ds-text-body);
   line-height: 1.35;
   outline: none;
 }
@@ -135,7 +135,7 @@
   padding-bottom: 4px;
   border-bottom: 1px solid var(--ds-separator);
   color: var(--ds-secondary);
-  font-size: 11px;
+  font-size: var(--ds-text-caption);
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -148,7 +148,7 @@
   min-height: 25px;
   padding: 3px 9px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--ds-radius-control);
   color: inherit;
   background: transparent;
   font: inherit;

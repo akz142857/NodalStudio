@@ -27,8 +27,8 @@ use super::definition::{
 };
 use super::files::{
     MAX_FILE_BYTES, NewEntryKind, Repository, RootIdentity, create_review_entry,
-    delete_review_entry, move_review_entry, open_nested_directory, read_nested,
-    read_review_media, rename_review_entry, review_relative_path,
+    delete_review_entry, move_review_entry, open_nested_directory, read_nested, read_review_media,
+    rename_review_entry, review_relative_path,
 };
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 use super::finder::clipboard_paths;
@@ -2367,10 +2367,7 @@ fn resolve_review_file_path(
     cwd: Option<&Path>,
 ) -> Result<Option<String>, String> {
     let directory = project.directory()?;
-    let canonical_root = project
-        .root
-        .canonicalize()
-        .map_err(|_| UNAVAILABLE)?;
+    let canonical_root = project.root.canonicalize().map_err(|_| UNAVAILABLE)?;
     let normalized_root = normalize_local_path(canonical_root.clone());
     let within_project = |absolute: &Path| {
         let normalized = normalize_local_path(absolute.to_path_buf());

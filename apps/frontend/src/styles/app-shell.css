@@ -60,12 +60,12 @@
   height: 16px;
   padding: 0 4px;
   border: 1px solid var(--ds-border);
-  border-radius: 5px;
+  border-radius: var(--ds-radius-control);
   color: var(--ds-text);
   background: var(--ds-surface);
-  box-shadow: 0 1px 4px color-mix(in srgb, #000 18%, transparent);
+  box-shadow: var(--ds-shadow);
   font-family: var(--ds-font-ui);
-  font-size: 10px;
+  font-size: var(--ds-text-badge);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;

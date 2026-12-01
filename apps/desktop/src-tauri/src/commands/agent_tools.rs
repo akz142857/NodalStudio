@@ -267,7 +267,10 @@ pub(crate) fn launch_native_agent_tool(
         }
         let worktree = Path::new(trimmed);
         if !worktree.is_dir() {
-            return Err("invalid_input::The selected worktree directory does not exist on this device.".into());
+            return Err(
+                "invalid_input::The selected worktree directory does not exist on this device."
+                    .into(),
+            );
         }
         let (display_name, binary_name, _) = tool_metadata(input.tool);
 
@@ -332,7 +335,9 @@ pub(crate) fn launch_native_agent_tool(
                 .arg(trimmed)
                 .arg(&bin)
                 .spawn()
-                .map_err(|_| format!("launch_failed::Could not launch {display_name} in Terminal."))?;
+                .map_err(|_| {
+                    format!("launch_failed::Could not launch {display_name} in Terminal.")
+                })?;
         }
         #[cfg(not(target_os = "macos"))]
         {

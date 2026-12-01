@@ -18,6 +18,7 @@ pub(crate) fn apply_window_background(window: &WebviewWindow, theme: Option<Them
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn set_window_theme_background(window: WebviewWindow, light: bool) {
     let theme = if light { Theme::Light } else { Theme::Dark };
     apply_window_background(&window, Some(theme));

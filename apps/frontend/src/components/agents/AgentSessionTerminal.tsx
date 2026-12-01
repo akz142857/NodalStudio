@@ -36,13 +36,31 @@ export interface PendingTerminalInject {
   text: string;
 }
 
-const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = defaultAppSettings().terminal;
+const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = defaultAppSettings().terminal ?? {
+  fontFamily: "",
+  fontSize: 13,
+  cursorStyle: "block",
+  cursorWidth: 1,
+  cursorBlink: true,
+  cursorInactiveStyle: "outline",
+  cursorColor: "",
+  cursorTextColor: "",
+  palette: "application",
+  scrollback: 5000,
+  defaultShell: "",
+  copyOnSelect: false,
+  optionAsMeta: false,
+  defaultCwd: "",
+  customHomeDir: "",
+  useUserShellConfig: false,
+};
 
 export function AgentSessionTerminal({
   terminalApi,
   tool,
   cwd,
   visible,
+  offlineMode = false,
   settings = DEFAULT_TERMINAL_SETTINGS,
   colorMode = "light",
   codeNavigation,
@@ -54,6 +72,7 @@ export function AgentSessionTerminal({
   tool: AgentNativeTool;
   cwd: string;
   visible: boolean;
+  offlineMode?: boolean;
   settings?: TerminalSettings;
   colorMode?: "light" | "dark";
   codeNavigation?: TerminalCodeNavigation;
@@ -141,7 +160,7 @@ export function AgentSessionTerminal({
   );
 
   useEffect(() => {
-    if (!terminalApi || !cwd || !hostRef.current) return;
+    if (!terminalApi || !cwd || !hostRef.current || offlineMode) return;
     let disposed = false;
     const container = hostRef.current;
     const apple = usesAppleKeyboard();
@@ -298,6 +317,33 @@ export function AgentSessionTerminal({
     };
     container.addEventListener("mousedown", preserveSelectionOnRightClick, true);
 
+    let pendingAckBytes = 0;
+    let ackFlushTimer: ReturnType<typeof setTimeout> | undefined;
+    const ACK_BATCH_THRESHOLD = 16 * 1024;
+    const ACK_BATCH_DELAY_MS = 80;
+    const flushPendingAck = () => {
+      if (ackFlushTimer !== undefined) {
+        clearTimeout(ackFlushTimer);
+        ackFlushTimer = undefined;
+      }
+      if (disposed || pendingAckBytes <= 0) return;
+      const sid = sessionIdRef.current;
+      if (!sid) return;
+      const bytesToAck = pendingAckBytes;
+      pendingAckBytes = 0;
+      void terminalApi.ack(sid, bytesToAck).catch(() => undefined);
+    };
+    const queueAck = (count: number) => {
+      if (disposed || count <= 0) return;
+      pendingAckBytes += count;
+      if (!sessionIdRef.current) return;
+      if (pendingAckBytes >= ACK_BATCH_THRESHOLD) {
+        flushPendingAck();
+      } else if (ackFlushTimer === undefined) {
+        ackFlushTimer = setTimeout(flushPendingAck, ACK_BATCH_DELAY_MS);
+      }
+    };
+
     const start = async () => {
       setStatus("starting");
       setErrorMessage(null);
@@ -318,7 +364,9 @@ export function AgentSessionTerminal({
               const bytes = event.bytes instanceof Uint8Array
                 ? event.bytes
                 : new Uint8Array(event.bytes);
-              term.write(bytes);
+              term.write(bytes, () => {
+                queueAck(bytes.length);
+              });
             } else if (event.kind === "exit") {
               sessionIdRef.current = null;
               setStatus("exited");
@@ -335,6 +383,7 @@ export function AgentSessionTerminal({
           return;
         }
         sessionIdRef.current = result.sessionId;
+        if (pendingAckBytes > 0) flushPendingAck();
         setStatus("running");
         statusCallbackRef.current?.("running");
         safeFit();
@@ -356,6 +405,10 @@ export function AgentSessionTerminal({
 
     return () => {
       disposed = true;
+      if (ackFlushTimer !== undefined) {
+        clearTimeout(ackFlushTimer);
+        ackFlushTimer = undefined;
+      }
       container.removeEventListener("mousedown", preserveSelectionOnRightClick, true);
       resizeObserver.disconnect();
       selectionDisposable.dispose();
@@ -374,12 +427,12 @@ export function AgentSessionTerminal({
       fitAddonRef.current = null;
       searchAddonRef.current = null;
     };
-  }, [clearTerminal, cliCommand, cwd, pasteFromClipboard, restartToken, terminalApi]);
+  }, [clearTerminal, cliCommand, cwd, offlineMode, pasteFromClipboard, restartToken, terminalApi]);
 
   // Apply theme updates dynamically without restarting the CLI session.
   useEffect(() => {
     const term = terminalRef.current;
-    if (term) applyTerminalTheme(term, settings);
+    if (term) applyTerminalTheme(term, settingsRef.current);
   }, [settings.palette, settings.cursorColor, settings.cursorTextColor, colorMode]);
 
   useEffect(() => {
@@ -389,7 +442,7 @@ export function AgentSessionTerminal({
   useEffect(() => {
     const term = terminalRef.current;
     if (!term) return;
-    applyTerminalSettings(term, settings, fontSizeDeltaRef.current);
+    applyTerminalSettings(term, settingsRef.current, fontSizeDeltaRef.current);
     if (visible && hostRef.current?.offsetWidth) {
       try {
         fitAddonRef.current?.fit();
@@ -664,7 +717,11 @@ export function AgentSessionTerminal({
         </div>
       )}
       <div ref={hostRef} className="agent-session-xterm" />
-      {(status === "exited" || status === "error") && (
+      {offlineMode ? (
+        <div className="agent-session-overlay" role="status">
+          <span>{t("settings.modelConnections.offlineWarning")}</span>
+        </div>
+      ) : (status === "exited" || status === "error") && (
         <div className="agent-session-overlay" role="status">
           <span>
             {errorMessage || t("agentsWorkspace.sessionExitedHint", { tool: cliCommand })}

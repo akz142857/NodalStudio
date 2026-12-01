@@ -1461,9 +1461,9 @@ export function App() {
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
   const [workspaceShortcutBadgesVisible, setWorkspaceShortcutBadgesVisible] = useState(false);
+  const canShowWorkspaceShortcutBadges = desktopShortcuts && !ddlPreviewOpen && !commandPaletteOpen;
   useEffect(() => {
-    if (!desktopShortcuts || ddlPreviewOpen || commandPaletteOpen) {
-      setWorkspaceShortcutBadgesVisible(false);
+    if (!canShowWorkspaceShortcutBadges) {
       return;
     }
     const modifierKey = appleKeyboard ? "Meta" : "Control";
@@ -1511,7 +1511,7 @@ export function App() {
       window.removeEventListener("blur", hide);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [appleKeyboard, commandPaletteOpen, ddlPreviewOpen, desktopShortcuts]);
+  }, [appleKeyboard, canShowWorkspaceShortcutBadges]);
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
@@ -1679,7 +1679,7 @@ export function App() {
         <Segmented
           label={t("navigation.viewMode")}
           value={viewMode}
-          showShortcutBadges={workspaceShortcutBadgesVisible}
+          showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
           onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
           options={[
             { value: "explore", label: t("navigation.model"), ...workspaceShortcutHint(t(modelLabel), modelShortcut) },
@@ -1909,6 +1909,7 @@ export function App() {
                 terminal={hasTerminalWorkspace ? platform.terminal : undefined}
                 terminalSettings={settings.app.terminal}
                 codeNavigation={terminalCodeNavigation}
+                offlineMode={settings.app.privacy.offlineMode}
                 allowFinder={runtime.data?.codeFinderActions === true}
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 visible={mode === "agents"}

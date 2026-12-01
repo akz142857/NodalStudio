@@ -210,9 +210,11 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
       changesView,
     });
   }, [api, changesView, projectFilter, showProjects]);
-  useEffect(() => {
+  const [prevFileOpenRequest, setPrevFileOpenRequest] = useState(fileOpenRequest);
+  if (fileOpenRequest !== prevFileOpenRequest) {
+    setPrevFileOpenRequest(fileOpenRequest);
     if (fileOpenRequest) setShowProjects(false);
-  }, [fileOpenRequest]);
+  }
   const [worktreeFocus, setWorktreeFocus] = useState<string>();
   const worktreeSwitch = useMutation({
     networkMode: "always",
@@ -1325,18 +1327,18 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     return true;
   };
   const selectTabByIndexRef = useRef<(index: number, selectLastIfFewer?: boolean) => boolean>(() => false);
-  selectTabByIndexRef.current = (index: number, selectLastIfFewer = false) => {
-    if (!openTabs.length) return false;
-    const target = selectLastIfFewer && openTabs.length < 9
-      ? openTabs[openTabs.length - 1]
-      : openTabs[index];
-    if (!target) return false;
-    pendingFocus.current = "tab";
-    open(target);
-    return true;
-  };
   const shortcutActions = useRef<Partial<Record<CodeShortcut, () => void | boolean>>>({});
   useLayoutEffect(() => {
+    selectTabByIndexRef.current = (index: number, selectLastIfFewer = false) => {
+      if (!openTabs.length) return false;
+      const target = selectLastIfFewer && openTabs.length < 9
+        ? openTabs[openTabs.length - 1]
+        : openTabs[index];
+      if (!target) return false;
+      pendingFocus.current = "tab";
+      open(target);
+      return true;
+    };
     const showProjectView = (next: NavigatorView, available: boolean) => {
       if (!available) return false;
       setView(next);
@@ -1815,10 +1817,28 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   );
 
   const commentsReviewKey = branchReviewKey ?? project.key;
+  const lastObservedHeadRef = useRef<{ projectKey: string; head: string | null } | null>(null);
   useEffect(() => {
     if (!changes.data || changes.isPending || branchView || historical) return;
+    const headSha = changes.data.git?.head ?? null;
+    const prev = lastObservedHeadRef.current;
+    const headChanged = Boolean(
+      prev
+      && prev.projectKey === project.key
+      && headSha
+      && prev.head
+      && headSha !== prev.head,
+    );
+    const baselineSha = changes.data.git?.baseline ?? project.baseline ?? null;
+    const baselineAdvanced = Boolean(
+      (!prev || prev.projectKey !== project.key)
+      && headSha
+      && baselineSha
+      && headSha !== baselineSha,
+    );
+    lastObservedHeadRef.current = { projectKey: project.key, head: headSha };
+    if (!headChanged && !baselineAdvanced) return;
     const activePaths = new Set(allScoped.map((entry) => entry.path));
-    const headSha = changes.data.git?.head ?? project.baseline ?? null;
     archiveCommittedReviewNotes(project.key, activePaths, headSha);
     archiveCommittedLineComments(project.key, activePaths, headSha);
   }, [allScoped, branchView, changes.data, changes.isPending, historical, project.baseline, project.key]);

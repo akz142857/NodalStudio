@@ -757,7 +757,7 @@ export function TerminalPane({
   // terminal colors via OSC, and font changes and refits must preserve them.
   useEffect(() => {
     const term = terminalRef.current;
-    if (term) applyTerminalTheme(term, settings);
+    if (term) applyTerminalTheme(term, settingsRef.current);
   }, [settings.palette, settings.cursorColor, settings.cursorTextColor, colorMode]);
 
   useEffect(() => {
@@ -767,7 +767,7 @@ export function TerminalPane({
   useEffect(() => {
     const term = terminalRef.current;
     if (!term) return;
-    applyTerminalSettings(term, settings, fontSizeDeltaRef.current);
+    applyTerminalSettings(term, settingsRef.current, fontSizeDeltaRef.current);
     if (visible && hostRef.current?.offsetWidth) {
       try {
         fitRef.current?.fit();

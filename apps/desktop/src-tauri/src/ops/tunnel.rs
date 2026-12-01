@@ -346,7 +346,9 @@ pub(crate) fn format_forward_flag(rule: &PortForwardRule) -> Option<(String, Str
                 format!("{bind_host}:{}:{target_host}:{target_port}", rule.bind_port),
             ))
         }
-        PortForwardKind::Dynamic => Some(("-D".to_owned(), format!("{bind_host}:{}", rule.bind_port))),
+        PortForwardKind::Dynamic => {
+            Some(("-D".to_owned(), format!("{bind_host}:{}", rule.bind_port)))
+        }
     }
 }
 

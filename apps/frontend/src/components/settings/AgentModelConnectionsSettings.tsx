@@ -167,9 +167,8 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
     editing
     && !editing.isNew
     && editingHasKey
-    && editing.confirmedHost
     && currentHost
-    && editing.confirmedHost !== currentHost
+    && editing.confirmedHost?.toLowerCase() !== currentHost.toLowerCase()
     && !editing.apiKeyInput.trim(),
   );
 
@@ -302,7 +301,20 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
     }
   }
 
+  function isConnectionHostConfirmed(connection: AgentConnectionRecord): boolean {
+    const host = extractEndpointHost(connection.endpoint);
+    return Boolean(
+      host
+      && connection.confirmedHost
+      && connection.confirmedHost.toLowerCase() === host.toLowerCase(),
+    );
+  }
+
   async function handleTest(connection: AgentConnectionRecord) {
+    if (!isConnectionHostConfirmed(connection)) {
+      setFeedback({ kind: "error", text: t("settings.modelConnections.confirmHostChangeRequired") });
+      return;
+    }
     setBusyAction(`test:${connection.id}`);
     setFeedback(null);
     try {
@@ -327,6 +339,10 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
   }
 
   async function handleFetchModels(connection: AgentConnectionRecord) {
+    if (!isConnectionHostConfirmed(connection)) {
+      setFeedback({ kind: "error", text: t("settings.modelConnections.confirmHostChangeRequired") });
+      return;
+    }
     setBusyAction(`models:${connection.id}`);
     setFeedback(null);
     try {
@@ -529,6 +545,8 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
             <ul className="agent-conn-list">
               {connections.map((conn) => {
                 const hasKey = Boolean(secretStatuses[conn.id]);
+                const hostConfirmed = isConnectionHostConfirmed(conn);
+                const canUseSavedKey = hasKey && hostConfirmed;
                 const preset = presetForProvider(conn.provider);
                 const host = extractEndpointHost(conn.endpoint) ?? conn.endpoint;
                 return (
@@ -539,7 +557,7 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
                     <div className="agent-conn-row-main">
                       <div className="agent-conn-row-title">
                         <strong>{conn.name}</strong>
-                        <span className="agent-conn-status-dot" data-configured={hasKey ? "true" : "false"}>
+                        <span className="agent-conn-status-dot" data-configured={canUseSavedKey ? "true" : "false"}>
                           {t(hasKey ? "settings.modelConnections.keyConfigured" : "settings.modelConnections.keyMissing")}
                         </span>
                       </div>
@@ -552,7 +570,8 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
                       <Button
                         type="button"
                         size="small"
-                        disabled={offlineMode || !hasKey || busyAction !== null}
+                        disabled={offlineMode || !canUseSavedKey || busyAction !== null}
+                        title={hasKey && !hostConfirmed ? t("settings.modelConnections.confirmHostChangeRequired") : undefined}
                         onClick={() => void handleTest(conn)}
                       >
                         {busyAction === `test:${conn.id}` ? t("settings.modelConnections.testing") : t("settings.modelConnections.test")}
@@ -560,7 +579,8 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
                       <Button
                         type="button"
                         size="small"
-                        disabled={offlineMode || !hasKey || busyAction !== null}
+                        disabled={offlineMode || !canUseSavedKey || busyAction !== null}
+                        title={hasKey && !hostConfirmed ? t("settings.modelConnections.confirmHostChangeRequired") : undefined}
                         onClick={() => void handleFetchModels(conn)}
                       >
                         {busyAction === `models:${conn.id}` ? t("settings.modelConnections.fetchingModels") : t("settings.modelConnections.fetchModels")}

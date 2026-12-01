@@ -132,15 +132,20 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
   if (hydrationStarted || !isDesktopRecordStoreAvailable()) return;
   hydrationStarted = true;
   try {
-    const existing = await listWorkspaceRecords();
+    const existing = await listWorkspaceRecords(undefined, undefined, true);
     const existingKeys = new Set(existing.map((r) => `${r.entityType}\0${r.scopeKey}\0${r.recordKey}`));
 
-    // 1. Hydrate localStorage from SQLite for records missing in this WebView origin (e.g. dev <-> release or restored DB).
+    // 1. Hydrate localStorage from SQLite for active records missing in this WebView origin,
+    //    and prune stale localStorage keys for tombstoned (deleted) records.
     const hydratedLineComments: Record<string, Record<string, unknown[]>> = {};
     let hasHydratedLineComments = false;
+    const deletedLineCommentKeys = new Set<string>();
     for (const record of existing) {
+      const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
-        if (window.localStorage.getItem(record.recordKey) === null) {
+        if (deleted) {
+          window.localStorage.removeItem(record.recordKey);
+        } else if (window.localStorage.getItem(record.recordKey) === null) {
           try {
             const parsed = JSON.parse(record.payloadJson) as { value?: string };
             if (typeof parsed.value === "string") window.localStorage.setItem(record.recordKey, parsed.value);
@@ -148,31 +153,58 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
         }
       } else if (record.entityType === "saved_query") {
         const key = `nodalstudio.saved-queries.v1:${encodeURIComponent(record.scopeKey)}`;
-        if (window.localStorage.getItem(key) === null) {
-          window.localStorage.setItem(key, record.payloadJson);
-        }
+        if (deleted) window.localStorage.removeItem(key);
+        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "query_draft") {
         const key = `nodalstudio.query-draft.v1:${encodeURIComponent(record.scopeKey)}`;
-        if (window.localStorage.getItem(key) === null) {
-          window.localStorage.setItem(key, record.payloadJson);
-        }
+        if (deleted) window.localStorage.removeItem(key);
+        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "preflight_review") {
         const key = `nodalstudio:preflight-reviews:v1:${record.scopeKey}`;
-        if (window.localStorage.getItem(key) === null) {
-          window.localStorage.setItem(key, record.payloadJson);
-        }
+        if (deleted) window.localStorage.removeItem(key);
+        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "code_review_note") {
         const key = `nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`;
-        if (window.localStorage.getItem(key) === null) {
-          window.localStorage.setItem(key, record.payloadJson);
-        }
+        if (deleted) window.localStorage.removeItem(key);
+        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "code_review_line_comment") {
+        if (deleted) {
+          deletedLineCommentKeys.add(`${record.scopeKey}\0${record.recordKey}`);
+        } else {
+          try {
+            const parsed: unknown = JSON.parse(record.payloadJson);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              hydratedLineComments[record.scopeKey] ??= {};
+              hydratedLineComments[record.scopeKey][record.recordKey] = parsed;
+              hasHydratedLineComments = true;
+            }
+          } catch { /* ignore malformed */ }
+        }
+      }
+    }
+    if (deletedLineCommentKeys.size > 0) {
+      const existingLineCommentsRaw = window.localStorage.getItem(LINE_COMMENTS_STORAGE_KEY);
+      if (existingLineCommentsRaw) {
         try {
-          const parsed: unknown = JSON.parse(record.payloadJson);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            hydratedLineComments[record.scopeKey] ??= {};
-            hydratedLineComments[record.scopeKey][record.recordKey] = parsed;
-            hasHydratedLineComments = true;
+          const parsed: unknown = JSON.parse(existingLineCommentsRaw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const byScope = parsed as Record<string, Record<string, unknown>>;
+            let changed = false;
+            for (const entry of deletedLineCommentKeys) {
+              const [scopeKey, recordKey] = entry.split("\0");
+              if (byScope[scopeKey] && recordKey in byScope[scopeKey]) {
+                delete byScope[scopeKey][recordKey];
+                if (Object.keys(byScope[scopeKey]).length === 0) delete byScope[scopeKey];
+                changed = true;
+              }
+            }
+            if (changed) {
+              if (Object.keys(byScope).length > 0) {
+                window.localStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(byScope));
+              } else {
+                window.localStorage.removeItem(LINE_COMMENTS_STORAGE_KEY);
+              }
+            }
           }
         } catch { /* ignore malformed */ }
       }

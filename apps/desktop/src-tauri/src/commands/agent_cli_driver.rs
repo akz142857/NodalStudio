@@ -12,9 +12,9 @@ use std::path::Path;
 use std::process::Stdio;
 #[cfg(not(feature = "mac-app-store"))]
 use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, State};
 #[cfg(not(feature = "mac-app-store"))]
 use tauri::{Emitter, Manager};
-use tauri::{AppHandle, State};
 #[cfg(not(feature = "mac-app-store"))]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 #[cfg(not(feature = "mac-app-store"))]
@@ -23,6 +23,9 @@ use tokio::sync::oneshot;
 use super::agent_tools::AgentNativeToolKind;
 #[cfg(not(feature = "mac-app-store"))]
 use super::agent_tools::{resolve_native_tool_binary, resolved_shell_path_env};
+use crate::AppState;
+#[cfg(not(feature = "mac-app-store"))]
+use crate::effective_settings;
 
 #[cfg(not(feature = "mac-app-store"))]
 const CLI_TURN_EVENT_NAME: &str = "agent-cli-turn-event";
@@ -188,15 +191,25 @@ pub(crate) fn build_cli_args(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-fn parse_claude_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<AgentCliEventPayload>) {
+fn parse_claude_json(
+    request_id: &str,
+    val: &serde_json::Value,
+    events: &mut Vec<AgentCliEventPayload>,
+) {
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if kind == "content_block_delta"
-        && let Some(text) = val.get("delta").and_then(|d| d.get("text")).and_then(|t| t.as_str())
+        && let Some(text) = val
+            .get("delta")
+            .and_then(|d| d.get("text"))
+            .and_then(|t| t.as_str())
         && !text.is_empty()
     {
         events.push(delta_event(request_id, text.into()));
     } else if kind == "assistant"
-        && let Some(items) = val.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_array())
+        && let Some(items) = val
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
     {
         for item in items {
             let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -226,7 +239,11 @@ fn parse_claude_json(request_id: &str, val: &serde_json::Value, events: &mut Vec
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<AgentCliEventPayload>) {
+fn parse_codex_json(
+    request_id: &str,
+    val: &serde_json::Value,
+    events: &mut Vec<AgentCliEventPayload>,
+) {
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if kind == "item.completed"
         && let Some(item) = val.get("item")
@@ -237,7 +254,10 @@ fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<
             && !text.is_empty()
         {
             events.push(delta_event(request_id, format!("{text}\n")));
-        } else if matches!(item_type, "command_execution" | "mcp_tool_call" | "file_change" | "web_search") {
+        } else if matches!(
+            item_type,
+            "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
+        ) {
             let label = item
                 .get("command")
                 .or_else(|| item.get("tool"))
@@ -249,7 +269,10 @@ fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<
         && let Some(item) = val.get("item")
     {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if matches!(item_type, "command_execution" | "mcp_tool_call" | "file_change" | "web_search") {
+        if matches!(
+            item_type,
+            "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
+        ) {
             let label = item
                 .get("command")
                 .or_else(|| item.get("tool"))
@@ -274,7 +297,11 @@ fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-fn parse_opencode_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<AgentCliEventPayload>) {
+fn parse_opencode_json(
+    request_id: &str,
+    val: &serde_json::Value,
+    events: &mut Vec<AgentCliEventPayload>,
+) {
     if let Some(part) = val.get("part") {
         let part_type = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if part_type == "text"
@@ -395,7 +422,9 @@ pub(crate) fn parse_cli_output_line(
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn spawn_stderr_collector(stderr: Option<tokio::process::ChildStderr>) -> tokio::task::JoinHandle<String> {
+fn spawn_stderr_collector(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut collected = Vec::new();
         if let Some(mut err_stream) = stderr {
@@ -418,6 +447,7 @@ fn spawn_stderr_collector(stderr: Option<tokio::process::ChildStderr>) -> tokio:
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_agent_cli_turn(
     app: AppHandle,
+    app_state: State<'_, AppState>,
     state: State<'_, AgentCliState>,
     input: RunAgentCliTurnInput,
 ) -> Result<AgentCliTurnResult, String> {
@@ -425,6 +455,7 @@ pub(crate) async fn run_agent_cli_turn(
     {
         let _ = (
             app,
+            app_state,
             state,
             &input.request_id,
             &input.tool,
@@ -437,6 +468,20 @@ pub(crate) async fn run_agent_cli_turn(
 
     #[cfg(not(feature = "mac-app-store"))]
     {
+        let effective = effective_settings(&app_state.store, None)
+            .await
+            .map_err(|e| format!("internal::Failed to read settings: {e}"))?;
+        if effective.app.privacy.offline_mode {
+            return Err(
+                "offline_mode::Remote agent CLI requests are blocked by completely offline mode."
+                    .into(),
+            );
+        }
+        let _ = app_state
+            .store
+            .record_external_access("ai", "attempted")
+            .await;
+
         let request_id = input.request_id.trim().to_string();
         if request_id.is_empty() {
             return Err("invalid_input::Request ID is required.".into());
@@ -551,7 +596,7 @@ pub(crate) async fn run_agent_cli_turn(
             accumulated
         };
 
-        if !status.success() && final_content.trim().is_empty() {
+        if !status.success() {
             let reason = if stderr_text.is_empty() {
                 format!("CLI exited with status {:?}", status.code())
             } else {
@@ -637,8 +682,7 @@ mod tests {
         assert_eq!(claude_args[claude_args.len() - 2], "--");
         assert_eq!(claude_args[claude_args.len() - 1], "- fix bug");
 
-        let codex_fresh =
-            build_cli_args(AgentNativeToolKind::Codex, "write spec", None).unwrap();
+        let codex_fresh = build_cli_args(AgentNativeToolKind::Codex, "write spec", None).unwrap();
         assert_eq!(codex_fresh[0], "exec");
         assert!(codex_fresh.contains(&"--json".to_string()));
         assert_eq!(codex_fresh[codex_fresh.len() - 2], "--");
@@ -654,8 +698,12 @@ mod tests {
         assert!(opencode_args.contains(&"--session".to_string()));
         assert_eq!(opencode_args[opencode_args.len() - 2], "--");
 
-        let agy_args =
-            build_cli_args(AgentNativeToolKind::Antigravity, "- review diff", Some("conv_7")).unwrap();
+        let agy_args = build_cli_args(
+            AgentNativeToolKind::Antigravity,
+            "- review diff",
+            Some("conv_7"),
+        )
+        .unwrap();
         assert_eq!(
             agy_args,
             vec![
@@ -671,41 +719,79 @@ mod tests {
     #[test]
     fn parses_claude_codex_and_opencode_ndjson_events() {
         let claude_line = r#"{"type":"assistant","session_id":"cl_1","message":{"content":[{"type":"text","text":"Hello"},{"type":"tool_use","name":"Read"}]}}"#;
-        let claude_events = parse_cli_output_line("req_1", AgentNativeToolKind::ClaudeCode, claude_line);
-        assert!(claude_events.iter().any(|e| e.kind == "session" && e.provider_session_id.as_deref() == Some("cl_1")));
-        assert!(claude_events.iter().any(|e| e.kind == "delta" && e.text.as_deref() == Some("Hello")));
-        assert!(claude_events.iter().any(|e| e.kind == "tool" && e.tool_name.as_deref() == Some("Read")));
+        let claude_events =
+            parse_cli_output_line("req_1", AgentNativeToolKind::ClaudeCode, claude_line);
+        assert!(
+            claude_events
+                .iter()
+                .any(|e| e.kind == "session" && e.provider_session_id.as_deref() == Some("cl_1"))
+        );
+        assert!(
+            claude_events
+                .iter()
+                .any(|e| e.kind == "delta" && e.text.as_deref() == Some("Hello"))
+        );
+        assert!(
+            claude_events
+                .iter()
+                .any(|e| e.kind == "tool" && e.tool_name.as_deref() == Some("Read"))
+        );
 
         let codex_thread = r#"{"type":"thread.started","thread_id":"th_99"}"#;
         let codex_ev1 = parse_cli_output_line("req_2", AgentNativeToolKind::Codex, codex_thread);
         assert_eq!(codex_ev1[0].provider_session_id.as_deref(), Some("th_99"));
 
-        let codex_msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done!"}}"#;
+        let codex_msg =
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done!"}}"#;
         let codex_ev2 = parse_cli_output_line("req_2", AgentNativeToolKind::Codex, codex_msg);
         assert_eq!(codex_ev2[0].kind, "delta");
         assert_eq!(codex_ev2[0].text.as_deref(), Some("Done!\n"));
 
         let opencode_line = r#"{"sessionID":"oc_7","part":{"type":"text","text":"Checked"}}"#;
         let oc_ev = parse_cli_output_line("req_3", AgentNativeToolKind::Opencode, opencode_line);
-        assert!(oc_ev.iter().any(|e| e.provider_session_id.as_deref() == Some("oc_7")));
+        assert!(
+            oc_ev
+                .iter()
+                .any(|e| e.provider_session_id.as_deref() == Some("oc_7"))
+        );
         assert!(oc_ev.iter().any(|e| e.text.as_deref() == Some("Checked")));
 
         let agy_init = r#"{"event":"init","conversation_id":"conv-123","init":{"cwd":"/tmp"}}"#;
         let agy_ev1 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_init);
-        assert!(agy_ev1.iter().any(|e| e.kind == "session" && e.provider_session_id.as_deref() == Some("conv-123")));
+        assert!(
+            agy_ev1.iter().any(
+                |e| e.kind == "session" && e.provider_session_id.as_deref() == Some("conv-123")
+            )
+        );
 
         let agy_delta = r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ok\n"}}"#;
         let agy_ev2 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_delta);
-        assert!(agy_ev2.iter().any(|e| e.kind == "delta" && e.text.as_deref() == Some("ok\n")));
+        assert!(
+            agy_ev2
+                .iter()
+                .any(|e| e.kind == "delta" && e.text.as_deref() == Some("ok\n"))
+        );
 
         let agy_tool = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"view_file"}}"#;
         let agy_ev3 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_tool);
-        assert!(agy_ev3.iter().any(|e| e.kind == "tool" && e.tool_name.as_deref() == Some("view_file")));
+        assert!(
+            agy_ev3
+                .iter()
+                .any(|e| e.kind == "tool" && e.tool_name.as_deref() == Some("view_file"))
+        );
 
         let agy_result = r#"{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"ok\n"}}"#;
         let agy_ev4 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_result);
-        assert!(agy_ev4.iter().any(|e| e.kind == "session" && e.provider_session_id.as_deref() == Some("conv-123")));
-        assert!(agy_ev4.iter().any(|e| e.kind == "done" && e.text.as_deref() == Some("ok\n")));
+        assert!(
+            agy_ev4.iter().any(
+                |e| e.kind == "session" && e.provider_session_id.as_deref() == Some("conv-123")
+            )
+        );
+        assert!(
+            agy_ev4
+                .iter()
+                .any(|e| e.kind == "done" && e.text.as_deref() == Some("ok\n"))
+        );
     }
 
     #[test]

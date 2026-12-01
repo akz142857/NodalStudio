@@ -85,7 +85,8 @@ describe("AgentsWorkspace Multi-LLM Session Studio", () => {
   it("starts with a Main Session, supports handoff to a new session, and mounts DB context", async () => {
     renderWorkspace();
 
-    // Default session list has 1 Main Session
+    // Switch left activity rail to Sessions; default session list has 1 Main Session
+    fireEvent.click(screen.getByRole("button", { name: "Sessions" }));
     const sessionList = screen.getByRole("tablist", { name: "Sessions" });
     expect(sessionList.querySelectorAll('[role="tab"]')).toHaveLength(1);
     expect(screen.getByRole("tab", { name: /Main Session/ })).toBeTruthy();
@@ -113,7 +114,7 @@ describe("AgentsWorkspace Multi-LLM Session Studio", () => {
 
   it("hides left sidebar and right context dock when controlled off by global header toggles", () => {
     renderWorkspace({ sidebarOpen: false, contextDockOpen: false });
-    expect(screen.queryByLabelText("Projects & Task Queue")).toBeNull();
+    expect(screen.queryByRole("complementary")).toBeNull();
     expect(screen.queryByLabelText("Shared Context Dock")).toBeNull();
   });
 });

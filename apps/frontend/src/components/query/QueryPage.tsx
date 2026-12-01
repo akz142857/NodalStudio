@@ -96,6 +96,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }, [ontologyScopeKey]);
   const editorTabRef = useRef<HTMLButtonElement>(null);
   const draftTabRef = useRef<HTMLButtonElement>(null);
+  const ontologyTabRef = useRef<HTMLButtonElement>(null);
   const editorId = useId();
   const pendingGenerated = generatedRequest?.sourceId === snapshot?.sourceId && generatedRequest?.snapshotId === snapshot?.id && generatedRequest?.binding === draftBinding ? generatedRequest : undefined;
   const currentOpen = openRequest && (!openRequest.sourceId || openRequest.sourceId === snapshot?.sourceId)
@@ -633,13 +634,29 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       <div className="query-input-tabs" role="tablist" aria-label={bt("business.queryInput")} onKeyDown={(event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
-        const next = canOpenCanvas && (event.key === "End" || (event.key !== "Home" && !drafting));
-        onOntologyActiveChange?.(false);
-        setDrafting(next); setFocusOutput(false); (next ? draftTabRef : editorTabRef).current?.focus();
+        const inputTabs: Array<"sql" | "draft" | "ontology"> = ["sql"];
+        if (canOpenCanvas) inputTabs.push("draft");
+        if (ontologyPanel) inputTabs.push("ontology");
+        const currentTab = showingOntology ? "ontology" : drafting ? "draft" : "sql";
+        const currentIndex = Math.max(0, inputTabs.indexOf(currentTab));
+        const nextIndex = event.key === "ArrowRight" ? (currentIndex + 1) % inputTabs.length
+          : event.key === "ArrowLeft" ? (currentIndex + inputTabs.length - 1) % inputTabs.length
+          : event.key === "Home" ? 0 : inputTabs.length - 1;
+        const nextTab = inputTabs[nextIndex];
+        if (nextTab === "ontology") {
+          setDrafting(false); setFocusOutput(false); onOntologyActiveChange?.(true);
+          ontologyTabRef.current?.focus();
+        } else if (nextTab === "draft") {
+          onOntologyActiveChange?.(false); setDrafting(true); setFocusOutput(false);
+          draftTabRef.current?.focus();
+        } else {
+          onOntologyActiveChange?.(false); showEditor();
+          editorTabRef.current?.focus();
+        }
       }}>
         <button ref={editorTabRef} type="button" role="tab" id={`${editorId}-sql`} aria-controls={`${editorId}-sql-panel`} aria-selected={!nonSqlTab} tabIndex={nonSqlTab ? -1 : 0} onClick={() => { onOntologyActiveChange?.(false); showEditor(); }}>{bt("business.sQLEditor")}</button>
         {canOpenCanvas ? <button ref={draftTabRef} type="button" role="tab" id={`${editorId}-draft`} aria-controls={`${editorId}-draft-panel`} aria-selected={drafting} tabIndex={drafting ? 0 : -1} onClick={() => { onOntologyActiveChange?.(false); setDrafting(true); setFocusOutput(false); }}><ActionIcon name="ai" />{bt("agent.aiCanvasTab")}</button> : null}
-        {ontologyPanel ? <button type="button" role="tab" id={`${editorId}-ontology`} aria-controls={`${editorId}-ontology-panel`} aria-selected={showingOntology} tabIndex={showingOntology ? 0 : -1} onClick={() => { setDrafting(false); setFocusOutput(false); onOntologyActiveChange?.(true); }}><ActionIcon name="relationships" />{bt("ontology.title")}</button> : null}
+        {ontologyPanel ? <button ref={ontologyTabRef} type="button" role="tab" id={`${editorId}-ontology`} aria-controls={`${editorId}-ontology-panel`} aria-selected={showingOntology} tabIndex={showingOntology ? 0 : -1} onClick={() => { setDrafting(false); setFocusOutput(false); onOntologyActiveChange?.(true); }}><ActionIcon name="relationships" />{bt("ontology.title")}</button> : null}
       </div>
       {drafting && <span className="query-editor-hint">{bt("business.generateADraftThenReviewItInSQLEditor")}</span>}
       {!nonSqlTab && savedQuery && onSaveQuery && <button type="button" className="query-document-name" disabled={!canSave}

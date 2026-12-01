@@ -24,7 +24,7 @@ const defaultScope: ConnectionSyncScope = {
   sshHosts: true,
   modelViews: true,
   modelRelationships: true,
-  workspaceRecords: true,
+  workspaceRecords: false,
 };
 
 export function ConnectionFolderSettings({
@@ -255,7 +255,7 @@ export function ConnectionFolderSettings({
       <ToggleRow
         label={t("connectionFolder.scopeWorkspaceRecords")}
         description={scopeDescription(t("connectionFolder.scopeWorkspaceRecordsDescription"), status?.localCounts?.workspaceRecords)}
-        checked={scope.workspaceRecords ?? true}
+        checked={scope.workspaceRecords ?? false}
         disabled={busy}
         onChange={(checked) => updateScope("workspaceRecords", checked)}
       />

@@ -374,7 +374,9 @@ fn parse_provider_response(
                 .pointer("/stop_reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let input_tokens = envelope.pointer("/usage/input_tokens").and_then(Value::as_u64);
+            let input_tokens = envelope
+                .pointer("/usage/input_tokens")
+                .and_then(Value::as_u64);
             let output_tokens = envelope
                 .pointer("/usage/output_tokens")
                 .and_then(Value::as_u64);
@@ -393,7 +395,9 @@ fn parse_provider_response(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| "provider_error::Provider returned no textual response.".to_owned())?;
+                .ok_or_else(|| {
+                    "provider_error::Provider returned no textual response.".to_owned()
+                })?;
             let finish_reason = envelope
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
@@ -428,10 +432,12 @@ async fn load_agent_secret(
             .map_err(|_| "keyring_error::Could not access the system keychain.".to_owned())?;
         match entry.get_password() {
             Ok(secret) if !secret.trim().is_empty() => Ok(Zeroizing::new(secret)),
-            Ok(_) | Err(keyring::Error::NoEntry) => {
-                Err("missing_key::No API key is configured for this connection on this device.".into())
+            Ok(_) | Err(keyring::Error::NoEntry) => Err(
+                "missing_key::No API key is configured for this connection on this device.".into(),
+            ),
+            Err(_) => {
+                Err("keyring_error::Could not read the API key from the system keychain.".into())
             }
-            Err(_) => Err("keyring_error::Could not read the API key from the system keychain.".into()),
         }
     });
     let timed_lookup = tokio::time::timeout(Duration::from_secs(30), lookup);
@@ -449,6 +455,46 @@ async fn load_agent_secret(
         .map_err(|_| "keyring_error::Keychain lookup failed.".to_owned())?
 }
 
+fn normalized_url_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    match url.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
+}
+
+async fn ensure_host_confirmed(
+    state: &AppState,
+    connection_id: &str,
+    base_url: &Url,
+) -> Result<(), String> {
+    let expected_host = normalized_url_host(base_url)
+        .ok_or_else(|| "invalid_input::Endpoint URL must include a valid host.".to_owned())?;
+    let records = state
+        .store
+        .list_workspace_records(Some("agent_connection"), Some("global"), false)
+        .await
+        .map_err(safe_store_error)?;
+    let confirmed_host = records
+        .into_iter()
+        .find(|record| record.record_key == connection_id)
+        .and_then(|record| serde_json::from_str::<Value>(&record.payload_json).ok())
+        .and_then(|value| {
+            value
+                .get("confirmedHost")
+                .and_then(Value::as_str)
+                .map(|host| host.trim().to_ascii_lowercase())
+                .filter(|host| !host.is_empty())
+        });
+    if confirmed_host.as_deref() != Some(expected_host.as_str()) {
+        return Err(
+            "invalid_input::Endpoint host has not been confirmed for this API key on this device. Edit and confirm the connection in Settings first."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 async fn ensure_remote_allowed(state: &AppState) -> Result<(), String> {
     let app = state
         .store
@@ -456,7 +502,9 @@ async fn ensure_remote_allowed(state: &AppState) -> Result<(), String> {
         .await
         .map_err(safe_store_error)?;
     if app.privacy.offline_mode {
-        return Err("offline_mode::Remote model requests are blocked by completely offline mode.".into());
+        return Err(
+            "offline_mode::Remote model requests are blocked by completely offline mode.".into(),
+        );
     }
     state
         .store
@@ -467,7 +515,9 @@ async fn ensure_remote_allowed(state: &AppState) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) async fn save_agent_connection_secret(input: SaveAgentSecretInput) -> Result<(), String> {
+pub(crate) async fn save_agent_connection_secret(
+    input: SaveAgentSecretInput,
+) -> Result<(), String> {
     let connection_id = validate_connection_id(&input.connection_id)?;
     let mut api_key = input.api_key.trim().to_owned();
     if api_key.is_empty() {
@@ -481,9 +531,9 @@ pub(crate) async fn save_agent_connection_secret(input: SaveAgentSecretInput) ->
     let res = tokio::task::spawn_blocking(move || {
         let entry = keyring::Entry::new(AGENT_KEYRING_SERVICE, &account)
             .map_err(|_| "keyring_error::Could not access the system keychain.".to_owned())?;
-        let out = entry
-            .set_password(&api_key)
-            .map_err(|_| "keyring_error::Could not save the API key in the system keychain.".to_owned());
+        let out = entry.set_password(&api_key).map_err(|_| {
+            "keyring_error::Could not save the API key in the system keychain.".to_owned()
+        });
         api_key.zeroize();
         out
     })
@@ -505,7 +555,9 @@ pub(crate) async fn clear_agent_connection_secret(input: ConnectionIdInput) -> R
             .map_err(|_| "keyring_error::Could not access the system keychain.".to_owned())?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err("keyring_error::Could not remove the API key from the system keychain.".into()),
+            Err(_) => {
+                Err("keyring_error::Could not remove the API key from the system keychain.".into())
+            }
         }
     })
     .await;
@@ -555,6 +607,7 @@ pub(crate) async fn list_agent_connection_models(
 ) -> Result<AgentModelsListResult, String> {
     let connection_id = validate_connection_id(&input.connection_id)?;
     let base_url = validate_endpoint_url(&input.endpoint)?;
+    ensure_host_confirmed(&state, &connection_id, &base_url).await?;
     ensure_remote_allowed(&state).await?;
     let api_key = load_agent_secret(&connection_id, None).await?;
     let models_url = build_models_url(&base_url, input.provider)?;
@@ -623,6 +676,7 @@ pub(crate) async fn test_agent_connection(
 ) -> Result<AgentConnectionTestResult, String> {
     let connection_id = validate_connection_id(&input.connection_id)?;
     let base_url = validate_endpoint_url(&input.endpoint)?;
+    ensure_host_confirmed(&state, &connection_id, &base_url).await?;
     ensure_remote_allowed(&state).await?;
     let api_key = load_agent_secret(&connection_id, None).await?;
     let timeout_secs = input.timeout_seconds.unwrap_or(30).clamp(5, 120);
@@ -708,6 +762,7 @@ pub(crate) async fn test_agent_connection(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn send_agent_chat_completion(
     input: AgentChatRequestInput,
     state: State<'_, AppState>,
@@ -726,6 +781,7 @@ pub(crate) async fn send_agent_chat_completion(
         return Err("invalid_input::At least one message is required.".into());
     }
     let base_url = validate_endpoint_url(&input.endpoint)?;
+    ensure_host_confirmed(&state, &connection_id, &base_url).await?;
     ensure_remote_allowed(&state).await?;
 
     let token = CancellationToken::new();
@@ -903,8 +959,7 @@ mod tests {
             }],
             "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
         });
-        let openai_res =
-            parse_provider_response(AgentProviderKind::Openai, &openai_json).unwrap();
+        let openai_res = parse_provider_response(AgentProviderKind::Openai, &openai_json).unwrap();
         assert_eq!(openai_res.content, "Hello from OpenAI");
         assert_eq!(openai_res.finish_reason.as_deref(), Some("stop"));
         assert_eq!(openai_res.input_tokens, Some(20));
@@ -919,13 +974,25 @@ mod tests {
         }];
 
         // OpenAI GPT-5.4 uses max_completion_tokens and omits temperature
-        let gpt5 = build_openai_payload(AgentProviderKind::Openai, "gpt-5.4", &msgs, Some(0.2), Some(64));
+        let gpt5 = build_openai_payload(
+            AgentProviderKind::Openai,
+            "gpt-5.4",
+            &msgs,
+            Some(0.2),
+            Some(64),
+        );
         assert_eq!(gpt5["max_completion_tokens"], 64);
         assert!(gpt5.get("max_tokens").is_none());
         assert!(gpt5.get("temperature").is_none());
 
         // Gemini OpenAI-compatible uses max_completion_tokens
-        let gemini = build_openai_payload(AgentProviderKind::Gemini, "gemini-3.1-pro", &msgs, None, Some(64));
+        let gemini = build_openai_payload(
+            AgentProviderKind::Gemini,
+            "gemini-3.1-pro",
+            &msgs,
+            None,
+            Some(64),
+        );
         assert_eq!(gemini["max_completion_tokens"], 64);
         assert!(gemini.get("max_tokens").is_none());
 

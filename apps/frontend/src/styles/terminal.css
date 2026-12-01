@@ -362,13 +362,13 @@
   overscroll-behavior: contain;
   padding: 5px;
   border: 1px solid color-mix(in srgb, var(--ds-text) 12%, var(--ds-border));
-  border-radius: 10px;
+  border-radius: var(--ds-radius-group);
   background: color-mix(in srgb, var(--ds-surface) 90%, transparent);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: 0 10px 30px color-mix(in srgb, #000 18%, transparent), 0 2px 8px color-mix(in srgb, #000 10%, transparent);
+  box-shadow: var(--ds-shadow-popover);
   color: var(--ds-text);
-  font-size: 13px;
+  font-size: var(--ds-text-body);
   line-height: 1.35;
   outline: none;
 }
@@ -385,10 +385,10 @@
   min-height: 25px;
   padding: 3px 9px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--ds-radius-control);
   background: transparent;
   color: var(--ds-text);
-  font-size: 13px;
+  font-size: var(--ds-text-body);
   line-height: 1.35;
   text-align: left;
   cursor: pointer;

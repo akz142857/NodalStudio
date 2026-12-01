@@ -358,14 +358,24 @@ pub(super) fn rename_review_entry(
     let next_relative = if parent_rel.as_os_str().is_empty() {
         new_name.to_owned()
     } else {
-        format!("{}/{new_name}", parent_rel.to_string_lossy().replace('\\', "/"))
+        format!(
+            "{}/{new_name}",
+            parent_rel.to_string_lossy().replace('\\', "/")
+        )
     };
     review_relative_path(&next_relative, false).map_err(|_| INVALID_NAME)?;
     let parent = open_nested_directory(root, parent_rel).map_err(|_| FAILED)?;
-    let case_only_rename = cfg!(any(target_os = "macos", windows))
-        && old_name.eq_ignore_ascii_case(new_name);
-    if !case_only_rename && parent.symlink_metadata(new_name).is_ok() {
-        return Err("codeReviewEntryExists".into());
+    let source_meta = parent.symlink_metadata(old_name).map_err(|_| FAILED)?;
+    if let Ok(target_meta) = parent.symlink_metadata(new_name) {
+        let same_entry = root_identity(&source_meta) == root_identity(&target_meta)
+            && !parent
+                .entries()
+                .map_err(|_| FAILED)?
+                .flatten()
+                .any(|entry| entry.file_name().to_str() == Some(new_name));
+        if !same_entry {
+            return Err("codeReviewEntryExists".into());
+        }
     }
     parent
         .rename(old_name, &parent, new_name)
@@ -411,7 +421,8 @@ pub(super) fn move_review_entry(
         return Ok(next_relative);
     }
     review_relative_path(&next_relative, false).map_err(|_| FAILED)?;
-    let src_parent = open_nested_directory(root, source.parent().ok_or(FAILED)?).map_err(|_| FAILED)?;
+    let src_parent =
+        open_nested_directory(root, source.parent().ok_or(FAILED)?).map_err(|_| FAILED)?;
     let dst_dir = open_nested_directory(root, &target_dir_rel).map_err(|_| FAILED)?;
     if dst_dir.symlink_metadata(name).is_ok() {
         return Err("codeReviewEntryExists".into());
@@ -477,7 +488,9 @@ pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, S
     let parent_rel = relative.parent().ok_or(UNAVAILABLE)?;
     let filename = Path::new(relative.file_name().ok_or(UNAVAILABLE)?);
     let directory = open_nested_directory(root, parent_rel).map_err(|_| UNAVAILABLE)?;
-    let before = directory.symlink_metadata(filename).map_err(|_| UNAVAILABLE)?;
+    let before = directory
+        .symlink_metadata(filename)
+        .map_err(|_| UNAVAILABLE)?;
     if !before.is_file() {
         return Err(UNAVAILABLE.into());
     }
