@@ -11,8 +11,16 @@
   background: var(--ds-field);
 }
 
-.agents-workspace[data-dock-open="false"] {
+.agents-workspace[data-sidebar-open="true"][data-dock-open="false"] {
   grid-template-columns: 260px minmax(0, 1fr);
+}
+
+.agents-workspace[data-sidebar-open="false"][data-dock-open="true"] {
+  grid-template-columns: minmax(0, 1fr) 288px;
+}
+
+.agents-workspace[data-sidebar-open="false"][data-dock-open="false"] {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 @media (width <= 1080px) {
@@ -20,8 +28,16 @@
     grid-template-columns: 232px minmax(0, 1fr) 248px;
   }
 
-  .agents-workspace[data-dock-open="false"] {
+  .agents-workspace[data-sidebar-open="true"][data-dock-open="false"] {
     grid-template-columns: 232px minmax(0, 1fr);
+  }
+
+  .agents-workspace[data-sidebar-open="false"][data-dock-open="true"] {
+    grid-template-columns: minmax(0, 1fr) 248px;
+  }
+
+  .agents-workspace[data-sidebar-open="false"][data-dock-open="false"] {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

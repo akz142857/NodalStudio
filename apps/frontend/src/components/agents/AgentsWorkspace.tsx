@@ -18,7 +18,6 @@ import type { CodeReviewPlatform, CodeReviewProject } from "../../platform/code-
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
-import { IconButton } from "../IconButton";
 import { AgentContextPreviewDialog, type PreparedAgentSend } from "../code-view/agents/AgentContextPreviewDialog";
 import { AgentHandoffSection } from "../code-view/agents/AgentHandoffSection";
 import {
@@ -136,6 +135,10 @@ export function AgentsWorkspace({
   snapshot,
   semantics,
   ontologyDefinitions = [],
+  sidebarId,
+  sidebarOpen = true,
+  contextDockId,
+  contextDockOpen = true,
   onOpenModelSettings,
   onOpenInTerminal,
 }: {
@@ -143,6 +146,10 @@ export function AgentsWorkspace({
   snapshot?: DatabaseSnapshot;
   semantics?: SemanticBundle;
   ontologyDefinitions?: readonly ConfirmedDefinition[];
+  sidebarId?: string;
+  sidebarOpen?: boolean;
+  contextDockId?: string;
+  contextDockOpen?: boolean;
   onOpenModelSettings: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
@@ -175,8 +182,7 @@ export function AgentsWorkspace({
   const [planProposals, setPlanProposals] = useState<AgentSpawnProposal[]>([]);
   const [planSummaryNote, setPlanSummaryNote] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
-  // Collapsible Right Shared Context Dock
-  const [contextDockOpen, setContextDockOpen] = useState(true);
+  // Collapsible Right Shared Context Dock state (controlled by App Header sidebar toggles)
   const [dbSelectionBySource, setDbSelectionBySource] = useState<Record<string, AgentDbContextSelection>>({});
   const [tableFilter, setTableFilter] = useState("");
   const [includeChangedSummary, setIncludeChangedSummary] = useState(true);
@@ -667,11 +673,13 @@ export function AgentsWorkspace({
   return (
     <section
       className="agents-workspace ds-surface"
+      data-sidebar-open={sidebarOpen ? "true" : "false"}
       data-dock-open={contextDockOpen ? "true" : "false"}
       aria-label={t("agentsWorkspace.title")}
     >
       {/* Left Column: Project Switcher & Task Queue */}
-      <aside className="agents-workspace-sidebar" aria-label={t("agentsWorkspace.projectsTitle")}>
+      {sidebarOpen && (
+      <aside id={sidebarId} className="agents-workspace-sidebar" aria-label={t("agentsWorkspace.projectsTitle")}>
         <header className="agents-workspace-sidebar-header">
           <div className="agents-workspace-brand">
             <ActionIcon name="ai" />
@@ -799,6 +807,7 @@ export function AgentsWorkspace({
           </div>
         )}
       </aside>
+      )}
 
       {/* Center Main Stage: Unified Native-First Command Center */}
       <div className="agents-workspace-main">
@@ -824,13 +833,6 @@ export function AgentsWorkspace({
             >
               ✨ {t("agentsWorkspace.planTeam")}
             </Button>
-            <IconButton
-              icon="sidebarRight"
-              label={t("agentsWorkspace.toggleContextDock")}
-              aria-pressed={contextDockOpen}
-              className="agents-workspace-icon-toggle"
-              onClick={() => setContextDockOpen((open) => !open)}
-            />
           </div>
         </header>
 
@@ -1085,7 +1087,7 @@ export function AgentsWorkspace({
 
       {/* Right Column: Collapsible Shared Context Dock (Database + Code) */}
       {contextDockOpen && (
-        <aside className="agents-workspace-dock" aria-label={t("agentsWorkspace.contextDockTitle")}>
+        <aside id={contextDockId} className="agents-workspace-dock" aria-label={t("agentsWorkspace.contextDockTitle")}>
           <section className="agents-workspace-dock-group">
             <header className="agents-workspace-dock-header">
               <h3>{t("agentsWorkspace.dbContextTitle")}</h3>

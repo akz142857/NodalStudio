@@ -123,9 +123,25 @@ describe("AgentsWorkspace Dynamic Lead + Specialist Command Center", () => {
     fireEvent.click(screen.getByRole("button", { name: /Plan Team/ }));
     expect(screen.getByRole("button", { name: "Copy Planning Prompt" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Copy Planning Prompt" }));
+  });
 
-    // Collapsing the Right Context Dock hides it cleanly
-    fireEvent.click(screen.getByRole("button", { name: "Context Dock" }));
+  it("hides left sidebar and right context dock when controlled off by global header toggles", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentsWorkspace
+          snapshot={mockSnapshot}
+          semantics={mockSemantics}
+          ontologyDefinitions={[]}
+          sidebarOpen={false}
+          contextDockOpen={false}
+          onOpenModelSettings={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByLabelText("Projects & Task Queue")).toBeNull();
     expect(screen.queryByLabelText("Shared Context Dock")).toBeNull();
   });
 });

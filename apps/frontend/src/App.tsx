@@ -203,6 +203,10 @@ export function App() {
   const terminalSidebarId = useId();
   const [terminalDetailsExpanded, setTerminalDetailsExpanded] = useState(false);
   const terminalDetailsId = useId();
+  const [agentsSidebarExpanded, setAgentsSidebarExpanded] = useState(true);
+  const agentsSidebarId = useId();
+  const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(true);
+  const agentsContextDockId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
   const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
@@ -1232,15 +1236,23 @@ export function App() {
   const focusCanvasAvailable = canvasAvailable && Boolean(currentTable) && !activeRelationshipSearch;
   const toggleLeftSidebar = useCallback(() => setLeftPanel(value => ({ ...value, expanded: !value.expanded })), []);
   const toggleRightInspector = useCallback(() => {
-    const panelId = mode === "code" ? codeOutlineId : mode === "terminal" ? terminalDetailsId : undefined;
+    const panelId = mode === "code"
+      ? codeOutlineId
+      : mode === "terminal"
+        ? terminalDetailsId
+        : mode === "agents"
+          ? agentsContextDockId
+          : undefined;
     if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
     if (mode === "code") {
       setCodeOutlineExpanded((expanded) => !expanded);
     } else if (mode === "terminal") {
       setTerminalDetailsExpanded((expanded) => !expanded);
+    } else if (mode === "agents") {
+      setAgentsContextDockExpanded((expanded) => !expanded);
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [codeOutlineId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
+  }, [agentsContextDockId, codeOutlineId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -1256,7 +1268,9 @@ export function App() {
     ? { id: codeOutlineId, expanded: codeOutlineExpanded, label: t(codeOutlineExpanded ? "codeReview.hideInspector" : "codeReview.showInspector") }
     : terminalDetailsAvailable
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
-      : undefined;
+      : mode === "agents"
+        ? { id: agentsContextDockId, expanded: agentsContextDockExpanded, label: t("agentsWorkspace.toggleContextDock") }
+        : undefined;
   const rightSidebarAvailable = modelInspectorVisible || Boolean(workspaceInspector);
   const rightInspectorShortcut = rightSidebarAvailable ? appShortcut(bindings.toggleRightInspector) : undefined;
   function openCodeReview() {
@@ -1372,6 +1386,11 @@ export function App() {
         if (mode === "terminal") {
           if (document.getElementById(terminalSidebarId)?.contains(document.activeElement)) leftSidebarToggle.current?.focus();
           setTerminalSidebarExpanded((expanded) => !expanded);
+          return;
+        }
+        if (mode === "agents") {
+          if (document.getElementById(agentsSidebarId)?.contains(document.activeElement)) leftSidebarToggle.current?.focus();
+          setAgentsSidebarExpanded((expanded) => !expanded);
           return;
         }
         return toggleLeftSidebar();
@@ -1547,22 +1566,25 @@ export function App() {
     <I18nProvider value={i18n}>
     <main inert={ddlPreviewOpen || undefined} aria-hidden={ddlPreviewOpen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`}>
       <header className="topbar" data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined} data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}>
-        {(mode !== "terminal" || terminalOps) && mode !== "agents" && (
+        {(mode !== "terminal" || terminalOps) && (
           <HeaderSidebarToggle
             side="left"
             buttonRef={leftSidebarToggle}
-            expanded={mode === "code" ? codeSidebarExpanded : mode === "terminal" ? terminalSidebarExpanded : leftPanel.expanded}
-            controls={mode === "code" ? codeSidebarId : mode === "terminal" ? terminalSidebarId : undefined}
+            expanded={mode === "code" ? codeSidebarExpanded : mode === "terminal" ? terminalSidebarExpanded : mode === "agents" ? agentsSidebarExpanded : leftPanel.expanded}
+            controls={mode === "code" ? codeSidebarId : mode === "terminal" ? terminalSidebarId : mode === "agents" ? agentsSidebarId : undefined}
             label={
               mode === "code"
                 ? t(codeSidebarExpanded ? "codeReview.hideSidebar" : "codeReview.showSidebar")
                 : mode === "terminal"
                   ? t(terminalSidebarExpanded ? "ops.hideSidebar" : "ops.showSidebar")
-                  : undefined
+                  : mode === "agents"
+                    ? t("agentsWorkspace.projectsTitle")
+                    : undefined
             }
             onToggle={() => {
               if (mode === "code") setCodeSidebarExpanded((expanded) => !expanded);
               else if (mode === "terminal") setTerminalSidebarExpanded((expanded) => !expanded);
+              else if (mode === "agents") setAgentsSidebarExpanded((expanded) => !expanded);
               else setLeftPanel((current) => ({ ...current, expanded: !current.expanded }));
             }}
           />
@@ -1858,6 +1880,10 @@ export function App() {
                 snapshot={snapshot}
                 semantics={semantics}
                 ontologyDefinitions={queryOntology.data ?? []}
+                sidebarId={agentsSidebarId}
+                sidebarOpen={agentsSidebarExpanded}
+                contextDockId={agentsContextDockId}
+                contextDockOpen={agentsContextDockExpanded}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
               />
