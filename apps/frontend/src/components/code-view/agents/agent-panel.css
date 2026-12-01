@@ -417,3 +417,70 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+.code-agents-mandate {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-sidebar);
+  border: 1px solid var(--ds-border);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: 1.45;
+}
+
+.code-agents-proposals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ds-border);
+}
+
+.code-agents-proposals-title {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.code-agents-proposal-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.code-agents-proposal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+}
+
+.code-agents-proposal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--ds-text-caption);
+}
+
+.code-agents-proposal-meta strong {
+  color: var(--ds-text);
+  font-size: var(--ds-text-control);
+}
+
+.code-agents-proposal-meta span {
+  color: var(--ds-accent);
+}
+
+.code-agents-proposal-card p {
+  margin: 0;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: 1.45;
+}

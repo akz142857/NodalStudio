@@ -10,17 +10,24 @@ import { CodeReviewAgentsPanel } from "../code-view/agents/CodeReviewAgentsPanel
 import { computeDiffFingerprint, isVersionOutdated } from "../code-view/agents/agent-handoff";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
+  createLeadAgent,
+  createSpecialistAgent,
+  deleteAgentRole,
   generateAgentRecordId,
   listAgentConnections,
   listAgentRoles,
   listAgentTasks,
+  saveAgentRole,
   saveAgentTask,
 } from "../code-view/agents/agent-storage";
 import {
-  DEFAULT_AGENT_ROLE_KEYS,
+  AGENT_NATIVE_TOOLS,
+  LEAD_AGENT_ID,
   type AgentConnectionRecord,
+  type AgentNativeTool,
   type AgentRoleKey,
   type AgentRoleRecord,
+  type AgentRunMode,
   type AgentTaskRecord,
 } from "../code-view/agents/agent-types";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
@@ -43,6 +50,61 @@ const EMPTY_API: CodeReviewPlatform = {
   file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
 };
 
+const NATIVE_TOOL_LABELS: Record<AgentNativeTool, string> = {
+  codex: "Codex",
+  claude_code: "Claude Code",
+  antigravity: "Antigravity",
+  opencode: "OpenCode",
+};
+
+interface AgentPresetTemplate {
+  key: string;
+  labelKey:
+    | "agentsWorkspace.preset.architect"
+    | "agentsWorkspace.preset.database"
+    | "agentsWorkspace.preset.coder"
+    | "agentsWorkspace.preset.reviewer"
+    | "agentsWorkspace.preset.tester";
+  mode: AgentRunMode;
+  nativeTool?: AgentNativeTool;
+  mandate: string;
+}
+
+const AGENT_PRESETS: readonly AgentPresetTemplate[] = [
+  {
+    key: "architect",
+    labelKey: "agentsWorkspace.preset.architect",
+    mode: "model_api",
+    mandate: "Clarify requirements, break down implementation milestones, and align schema & API contracts.",
+  },
+  {
+    key: "database",
+    labelKey: "agentsWorkspace.preset.database",
+    mode: "model_api",
+    mandate: "Inspect schema structure, virtual relationships, migrations, indexes, and SQL query correctness.",
+  },
+  {
+    key: "coder",
+    labelKey: "agentsWorkspace.preset.coder",
+    mode: "native_agent",
+    nativeTool: "claude_code",
+    mandate: "Implement production code changes cleanly against the agreed task specification.",
+  },
+  {
+    key: "reviewer",
+    labelKey: "agentsWorkspace.preset.reviewer",
+    mode: "model_api",
+    mandate: "Audit diffs for regressions, edge cases, security boundaries, and maintainability.",
+  },
+  {
+    key: "tester",
+    labelKey: "agentsWorkspace.preset.tester",
+    mode: "native_agent",
+    nativeTool: "antigravity",
+    mandate: "Design verification plans, run regression tests, and capture reproducible test evidence.",
+  },
+];
+
 export function AgentsWorkspace({
   codeReview,
   snapshot,
@@ -60,7 +122,7 @@ export function AgentsWorkspace({
 }) {
   const { t } = useI18n();
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
-  const [selectedRoleKey, setSelectedRoleKey] = useState<AgentRoleKey>("plan");
+  const [selectedRoleKey, setSelectedRoleKey] = useState<AgentRoleKey>(LEAD_AGENT_ID);
   const [selectedTaskId, setSelectedTaskId] = useState<string>("");
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
   const [roles, setRoles] = useState<AgentRoleRecord[]>([]);
@@ -68,6 +130,14 @@ export function AgentsWorkspace({
   const [creatingTask, setCreatingTask] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newTaskGoal, setNewTaskGoal] = useState("");
+
+  // Dynamic specialist creator
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [newAgentName, setNewAgentName] = useState("");
+  const [newAgentMandate, setNewAgentMandate] = useState("");
+  const [newAgentMode, setNewAgentMode] = useState<AgentRunMode>("model_api");
+  const [newAgentConnectionId, setNewAgentConnectionId] = useState<string>("");
+  const [newAgentNativeTool, setNewAgentNativeTool] = useState<AgentNativeTool>("claude_code");
 
   // Collapsible Right Shared Context Dock
   const [contextDockOpen, setContextDockOpen] = useState(true);
@@ -161,12 +231,18 @@ export function AgentsWorkspace({
     };
   }, [repoKey]);
 
-  const roleLabels = useMemo<Record<AgentRoleKey, string>>(() => ({
-    plan: t("codeReview.agents.role.plan"),
-    develop: t("codeReview.agents.role.develop"),
-    review: t("codeReview.agents.role.review"),
-    test: t("codeReview.agents.role.test"),
-  }), [t]);
+  const effectiveRoles = useMemo<AgentRoleRecord[]>(() => {
+    const savedLead = roles.find((r) => r.id === LEAD_AGENT_ID || r.isLead);
+    const lead = savedLead
+      ? { ...savedLead, id: LEAD_AGENT_ID, roleKey: LEAD_AGENT_ID, isLead: true }
+      : createLeadAgent(repoKey, t("agentsWorkspace.leadAgent"), t("agentsWorkspace.leadAgentMandate"));
+    const specialists = roles.filter((r) => r.id !== LEAD_AGENT_ID && !r.isLead);
+    return [lead, ...specialists];
+  }, [repoKey, roles, t]);
+
+  const activeRoleKey = effectiveRoles.some((r) => r.id === selectedRoleKey)
+    ? selectedRoleKey
+    : LEAD_AGENT_ID;
 
   const logicalDbName = useMemo(
     () => (snapshot ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType) : null),
@@ -214,7 +290,7 @@ export function AgentsWorkspace({
       title,
       goal: newTaskGoal.trim(),
       acceptanceCriteria: "",
-      stage: selectedRoleKey,
+      stage: "plan",
       revision: 1,
       deviceWorktreePath: activeWorktreePath,
       baseCommit,
@@ -230,6 +306,44 @@ export function AgentsWorkspace({
     setNewTaskTitle("");
     setNewTaskGoal("");
     setCreatingTask(false);
+  }
+
+  function applyPreset(preset: AgentPresetTemplate) {
+    setNewAgentName(t(preset.labelKey));
+    setNewAgentMandate(preset.mandate);
+    setNewAgentMode(preset.mode);
+    if (preset.nativeTool) {
+      setNewAgentNativeTool(preset.nativeTool);
+    }
+  }
+
+  async function handleCreateSpecialist() {
+    const label = newAgentName.trim();
+    if (!label) return;
+    const chosenConn = connections.find((c) => c.id === newAgentConnectionId) ?? connections[0] ?? null;
+    const specialist = createSpecialistAgent({
+      repoKey,
+      label,
+      mandate: newAgentMandate.trim(),
+      mode: newAgentMode,
+      connectionId: newAgentMode === "model_api" ? (chosenConn?.id ?? null) : null,
+      model: newAgentMode === "model_api" ? (chosenConn?.defaultModel ?? null) : null,
+      nativeTool: newAgentMode === "native_agent" ? newAgentNativeTool : null,
+      createdBy: "user",
+    });
+    await saveAgentRole(specialist);
+    setSelectedRoleKey(specialist.id);
+    setNewAgentName("");
+    setNewAgentMandate("");
+    setCreatingAgent(false);
+  }
+
+  async function handleRemoveSpecialist(roleId: string) {
+    if (roleId === LEAD_AGENT_ID) return;
+    await deleteAgentRole(repoKey, roleId);
+    if (selectedRoleKey === roleId) {
+      setSelectedRoleKey(LEAD_AGENT_ID);
+    }
   }
 
   function toggleViewId(id: string) {
@@ -259,15 +373,16 @@ export function AgentsWorkspace({
     }));
   }
 
-  function getRoleEngineSummary(roleKey: AgentRoleKey): string {
-    const record = roles.find((r) => r.roleKey === roleKey);
-    if (record?.connectionId) {
-      const conn = connections.find((c) => c.id === record.connectionId);
-      const model = record.model || conn?.defaultModel;
+  function getRoleEngineSummary(role: AgentRoleRecord): string {
+    if (role.mode === "native_agent" && role.nativeTool) {
+      return NATIVE_TOOL_LABELS[role.nativeTool] ?? role.nativeTool;
+    }
+    if (role.connectionId) {
+      const conn = connections.find((c) => c.id === role.connectionId);
+      const model = role.model || conn?.defaultModel;
       if (conn && model) return `${conn.name} · ${model}`;
       if (model) return model;
     }
-    if (record?.nativeTool) return record.nativeTool;
     const fallbackConn = connections[0];
     if (fallbackConn) return `${fallbackConn.name} · ${fallbackConn.defaultModel}`;
     return t("agentsWorkspace.roleUnassigned");
@@ -412,7 +527,7 @@ export function AgentsWorkspace({
         )}
       </aside>
 
-      {/* Center Main Stage: Toolbar + Role Pipeline Strip + Execution Workspace */}
+      {/* Center Main Stage: Toolbar + Dynamic Project Agent Roster + Execution Workspace */}
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
@@ -442,31 +557,145 @@ export function AgentsWorkspace({
           </div>
         </header>
 
-        {/* Virtual Team Role Pipeline Strip */}
-        <div
-          className="agents-workspace-pipeline"
-          role="tablist"
-          aria-label={t("agentsWorkspace.rolePipeline")}
-        >
-          {DEFAULT_AGENT_ROLE_KEYS.map((roleKey, index) => {
-            const active = selectedRoleKey === roleKey;
-            return (
-              <button
-                key={roleKey}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className="agents-workspace-role-card"
-                onClick={() => setSelectedRoleKey(roleKey)}
-              >
-                <span className="agents-workspace-role-index">{String(index + 1)}</span>
-                <span className="agents-workspace-role-info">
-                  <strong>{roleLabels[roleKey]}</strong>
-                  <span>{getRoleEngineSummary(roleKey)}</span>
-                </span>
-              </button>
-            );
-          })}
+        {/* Dynamic Project Agent Roster: Default 1 Lead Agent + on-demand specialists */}
+        <div className="agents-workspace-roster-bar">
+          <div
+            className="agents-workspace-roster"
+            role="tablist"
+            aria-label={t("agentsWorkspace.rolePipeline")}
+          >
+            {effectiveRoles.map((role) => {
+              const active = activeRoleKey === role.id;
+              return (
+                <div
+                  key={role.id}
+                  className="agents-workspace-agent-chip"
+                  data-selected={active ? "true" : "false"}
+                  data-lead={role.isLead ? "true" : "false"}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className="agents-workspace-agent-btn"
+                    onClick={() => setSelectedRoleKey(role.id)}
+                  >
+                    <span className="agents-workspace-agent-badge" aria-hidden="true">
+                      {role.isLead ? "★" : "●"}
+                    </span>
+                    <span className="agents-workspace-role-info">
+                      <strong>{role.label}</strong>
+                      <span>{getRoleEngineSummary(role)}</span>
+                    </span>
+                  </button>
+                  {!role.isLead && (
+                    <button
+                      type="button"
+                      className="agents-workspace-agent-remove"
+                      aria-label={`${t("agentsWorkspace.removeAgent")}: ${role.label}`}
+                      title={t("agentsWorkspace.removeAgent")}
+                      onClick={() => void handleRemoveSpecialist(role.id)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            <button
+              type="button"
+              className="agents-workspace-add-agent-btn"
+              aria-expanded={creatingAgent}
+              onClick={() => setCreatingAgent((open) => !open)}
+            >
+              + {t("agentsWorkspace.addAgent")}
+            </button>
+          </div>
+
+          {creatingAgent && (
+            <div className="agents-workspace-agent-creator">
+              <div className="agents-workspace-preset-row">
+                <span className="agents-workspace-preset-label">{t("agentsWorkspace.agentPresets")}</span>
+                <div className="agents-workspace-preset-chips">
+                  {AGENT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      className="agents-workspace-preset-chip"
+                      onClick={() => applyPreset(preset)}
+                    >
+                      {t(preset.labelKey)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="agents-workspace-creator-fields">
+                <input
+                  type="text"
+                  value={newAgentName}
+                  placeholder={t("agentsWorkspace.agentNamePlaceholder")}
+                  onChange={(e) => setNewAgentName(e.currentTarget.value)}
+                />
+                <div className="agents-workspace-creator-row">
+                  <select
+                    aria-label={t("agentsWorkspace.agentModeModel")}
+                    value={newAgentMode}
+                    onChange={(e) => setNewAgentMode(e.currentTarget.value as AgentRunMode)}
+                  >
+                    <option value="model_api">{t("agentsWorkspace.agentModeModel")}</option>
+                    <option value="native_agent">{t("agentsWorkspace.agentModeNative")}</option>
+                  </select>
+                  {newAgentMode === "model_api" ? (
+                    <select
+                      aria-label={t("codeReview.agents.connection")}
+                      value={newAgentConnectionId || connections[0]?.id || ""}
+                      onChange={(e) => setNewAgentConnectionId(e.currentTarget.value)}
+                    >
+                      {connections.length === 0 ? (
+                        <option value="">{t("agentsWorkspace.roleUnassigned")}</option>
+                      ) : (
+                        connections.map((c) => (
+                          <option key={c.id} value={c.id}>{`${c.name} · ${c.defaultModel}`}</option>
+                        ))
+                      )}
+                    </select>
+                  ) : (
+                    <select
+                      aria-label={t("agentsWorkspace.agentModeNative")}
+                      value={newAgentNativeTool}
+                      onChange={(e) => setNewAgentNativeTool(e.currentTarget.value as AgentNativeTool)}
+                    >
+                      {AGENT_NATIVE_TOOLS.map((tool) => (
+                        <option key={tool} value={tool}>{NATIVE_TOOL_LABELS[tool]}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <textarea
+                  rows={2}
+                  value={newAgentMandate}
+                  placeholder={t("agentsWorkspace.agentMandatePlaceholder")}
+                  onChange={(e) => setNewAgentMandate(e.currentTarget.value)}
+                />
+                <div className="agents-workspace-quick-task-actions">
+                  <Button type="button" size="small" onClick={() => setCreatingAgent(false)}>
+                    {t("codeReview.cancel")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="small"
+                    disabled={!newAgentName.trim()}
+                    onClick={() => void handleCreateSpecialist()}
+                  >
+                    {t("agentsWorkspace.createAgentSubmit")}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="agents-workspace-canvas">
@@ -480,7 +709,7 @@ export function AgentsWorkspace({
             baseCommit={baseCommit}
             targetCommit={targetCommit}
             api={api}
-            controlledRoleKey={selectedRoleKey}
+            controlledRoleKey={activeRoleKey}
             onSelectRoleKey={setSelectedRoleKey}
             controlledTaskId={selectedTaskId}
             onSelectTaskId={setSelectedTaskId}

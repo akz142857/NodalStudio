@@ -4,12 +4,13 @@ import {
   listWorkspaceRecords,
   upsertWorkspaceRecord,
 } from "../../../platform/workspace-records";
-import type {
-  AgentConnectionRecord,
-  AgentRoleKey,
-  AgentRoleRecord,
-  AgentRunRecord,
-  AgentTaskRecord,
+import {
+  LEAD_AGENT_ID,
+  type AgentConnectionRecord,
+  type AgentRoleKey,
+  type AgentRoleRecord,
+  type AgentRunRecord,
+  type AgentTaskRecord,
 } from "./agent-types";
 
 export const AGENT_RECORDS_CHANGED_EVENT = "nodalstudio:agent-records-changed";
@@ -97,25 +98,70 @@ export async function deleteAgentConnection(connectionId: string): Promise<void>
   notifyAgentRecordsChanged();
 }
 
-export function createDefaultRole(repoKey: string, roleKey: AgentRoleKey, label: string): AgentRoleRecord {
+export function createLeadAgent(repoKey: string, label: string, mandate = ""): AgentRoleRecord {
+  const now = new Date().toISOString();
   return {
-    id: roleKey,
+    id: LEAD_AGENT_ID,
     repoKey,
-    roleKey,
+    roleKey: LEAD_AGENT_ID,
     label,
+    isLead: true,
+    mandate,
     mode: "model_api",
     connectionId: null,
     model: null,
     nativeTool: null,
-    updatedAt: new Date().toISOString(),
+    createdBy: "system",
+    createdAt: now,
+    updatedAt: now,
   };
+}
+
+export function createSpecialistAgent(params: {
+  repoKey: string;
+  label: string;
+  mandate?: string;
+  mode?: AgentRoleRecord["mode"];
+  connectionId?: string | null;
+  model?: string | null;
+  nativeTool?: AgentRoleRecord["nativeTool"];
+  createdBy?: AgentRoleRecord["createdBy"];
+}): AgentRoleRecord {
+  const id = generateAgentRecordId("agent");
+  const now = new Date().toISOString();
+  return {
+    id,
+    repoKey: params.repoKey,
+    roleKey: id,
+    label: params.label.trim(),
+    isLead: false,
+    mandate: (params.mandate ?? "").trim(),
+    mode: params.mode ?? "model_api",
+    connectionId: params.connectionId ?? null,
+    model: params.model ?? null,
+    nativeTool: params.nativeTool ?? null,
+    createdBy: params.createdBy ?? "user",
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function sortAgentRoles(roles: AgentRoleRecord[]): AgentRoleRecord[] {
+  return [...roles].sort((a, b) => {
+    const aLead = a.id === LEAD_AGENT_ID || a.isLead === true;
+    const bLead = b.id === LEAD_AGENT_ID || b.isLead === true;
+    if (aLead !== bLead) return aLead ? -1 : 1;
+    const aTime = a.createdAt ?? a.updatedAt;
+    const bTime = b.createdAt ?? b.updatedAt;
+    return aTime.localeCompare(bTime);
+  });
 }
 
 export async function listAgentRoles(repoKey: string): Promise<AgentRoleRecord[]> {
   if (!repoKey) return [];
   if (!isDesktopRecordStoreAvailable()) {
     const map = memoryRoles.get(repoKey);
-    return map ? [...map.values()] : [];
+    return map ? sortAgentRoles([...map.values()]) : [];
   }
   const records = await listWorkspaceRecords("agent_role", repoKey);
   const parsed: AgentRoleRecord[] = [];
@@ -127,13 +173,26 @@ export async function listAgentRoles(repoKey: string): Promise<AgentRoleRecord[]
       // Ignore malformed rows.
     }
   }
-  return parsed;
+  return sortAgentRoles(parsed);
 }
 
 export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
+  const now = new Date().toISOString();
+  const isLead = role.id === LEAD_AGENT_ID || role.isLead === true;
   const next: AgentRoleRecord = {
-    ...role,
-    updatedAt: new Date().toISOString(),
+    id: isLead ? LEAD_AGENT_ID : role.id,
+    repoKey: role.repoKey,
+    roleKey: isLead ? LEAD_AGENT_ID : (role.roleKey || role.id),
+    label: role.label.trim() || (isLead ? "Lead Agent" : role.id),
+    isLead,
+    mandate: (role.mandate ?? "").trim(),
+    mode: role.mode,
+    connectionId: role.connectionId ?? null,
+    model: role.model?.trim() || null,
+    nativeTool: role.nativeTool ?? null,
+    createdBy: role.createdBy ?? (isLead ? "system" : "user"),
+    createdAt: role.createdAt ?? now,
+    updatedAt: now,
   };
   if (!isDesktopRecordStoreAvailable()) {
     let map = memoryRoles.get(next.repoKey);
@@ -152,6 +211,21 @@ export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
     payloadJson: JSON.stringify(next),
   });
   notifyAgentRecordsChanged();
+}
+
+export async function deleteAgentRole(repoKey: string, roleId: AgentRoleKey): Promise<boolean> {
+  if (!repoKey || !roleId || roleId === LEAD_AGENT_ID) {
+    return false;
+  }
+  if (!isDesktopRecordStoreAvailable()) {
+    const map = memoryRoles.get(repoKey);
+    const deleted = map ? map.delete(roleId) : false;
+    if (deleted) notifyAgentRecordsChanged();
+    return deleted;
+  }
+  await deleteWorkspaceRecord("agent_role", repoKey, roleId);
+  notifyAgentRecordsChanged();
+  return true;
 }
 
 export async function listAgentTasks(repoKey: string): Promise<AgentTaskRecord[]> {

@@ -15,21 +15,36 @@ export interface AgentConnectionRecord {
   updatedAt: string;
 }
 
-export type AgentRoleKey = "plan" | "develop" | "review" | "test";
+export const LEAD_AGENT_ID = "lead";
+
+export type AgentRoleKey = string;
 export type AgentRunMode = "model_api" | "native_agent";
 export type AgentNativeTool = "codex" | "claude_code" | "antigravity" | "opencode";
+export type AgentCreatedBy = "system" | "user" | "lead_suggestion";
 
 export interface AgentRoleRecord {
   id: string;
   repoKey: string;
   roleKey: AgentRoleKey;
   label: string;
+  isLead?: boolean;
+  mandate?: string;
   mode: AgentRunMode;
   connectionId: string | null;
   model: string | null;
   nativeTool: AgentNativeTool | null;
-  systemPromptHint?: string;
+  createdBy?: AgentCreatedBy;
+  createdAt?: string;
   updatedAt: string;
+}
+
+export interface AgentSpawnProposal {
+  label: string;
+  mandate: string;
+  mode: AgentRunMode;
+  nativeTool?: AgentNativeTool | null;
+  suggestedModel?: string | null;
+  reason?: string;
 }
 
 export type AgentRunStatus = "running" | "opened" | "completed" | "cancelled" | "failed";
@@ -108,4 +123,9 @@ export interface AgentRunRecord {
   completedAt: string | null;
 }
 
-export const DEFAULT_AGENT_ROLE_KEYS: readonly AgentRoleKey[] = ["plan", "develop", "review", "test"];
+export const AGENT_NATIVE_TOOLS: readonly AgentNativeTool[] = [
+  "codex",
+  "claude_code",
+  "antigravity",
+  "opencode",
+];

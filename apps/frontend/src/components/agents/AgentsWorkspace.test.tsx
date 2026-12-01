@@ -75,34 +75,49 @@ function renderWorkspace() {
   );
 }
 
-describe("AgentsWorkspace 3-Column Command Center", () => {
+describe("AgentsWorkspace Dynamic Lead + Specialist Command Center", () => {
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
   });
 
-  it("renders left task queue, center role pipeline, and collapsible right context dock", async () => {
+  it("starts with a single Lead Agent, allows creating/removing specialists, and mounts DB context", async () => {
     renderWorkspace();
 
-    // Role Pipeline Strip tabs
-    const pipeline = screen.getByRole("tablist", { name: "Virtual Team Role Pipeline" });
-    expect(pipeline).toBeTruthy();
-    const reviewTab = screen.getByRole("tab", { name: /Review/ });
-    fireEvent.click(reviewTab);
-    expect(reviewTab.getAttribute("aria-selected")).toBe("true");
+    // Default roster has only 1 Lead Agent tab (no rigid 4-step pipeline)
+    const roster = screen.getByRole("tablist", { name: "Project Agent Roster" });
+    expect(roster).toBeTruthy();
+    const initialTabs = roster.querySelectorAll('[role="tab"]');
+    expect(initialTabs).toHaveLength(1);
+    expect(initialTabs[0]?.textContent).toContain("Lead Agent");
+
+    // Create a specialist via preset + submit
+    fireEvent.click(screen.getByRole("button", { name: /\+ Add Agent/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Database Specialist" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create Agent" }));
+
+    await waitFor(() => {
+      const specialistTab = screen.getByRole("tab", { name: /Database Specialist/ });
+      expect(specialistTab.getAttribute("aria-selected")).toBe("true");
+    });
+
+    // Remove the specialist -> falls back cleanly to Lead Agent
+    fireEvent.click(screen.getByRole("button", { name: "Remove agent: Database Specialist" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("tab", { name: /Database Specialist/ })).toBeNull();
+      expect(screen.getByRole("tab", { name: /Lead Agent/ }).getAttribute("aria-selected")).toBe("true");
+    });
 
     // Right Context Dock shows connected DB and lets user opt-in to mount a table
     expect(screen.getByLabelText("Shared Context Dock")).toBeTruthy();
     expect(screen.getByText("opsique_harness")).toBeTruthy();
-    const tableCheckbox = screen.getByLabelText("public.orders");
-    fireEvent.click(tableCheckbox);
+    fireEvent.click(screen.getByLabelText("public.orders"));
 
     await waitFor(() => {
       expect(screen.getByText(/Database context mounted|chars/)).toBeTruthy();
     });
 
-    // Collapsing the Right Context Dock hides the dock cleanly
-    const dockToggle = screen.getByRole("button", { name: "Context Dock" });
-    fireEvent.click(dockToggle);
+    // Collapsing the Right Context Dock hides it cleanly
+    fireEvent.click(screen.getByRole("button", { name: "Context Dock" }));
     expect(screen.queryByLabelText("Shared Context Dock")).toBeNull();
   });
 });

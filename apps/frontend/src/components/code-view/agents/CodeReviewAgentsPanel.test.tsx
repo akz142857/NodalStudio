@@ -64,18 +64,18 @@ describe("CodeReviewAgentsPanel (Phase A)", () => {
       />,
     );
 
-    // Wait for connections to load and select OpenAI Personal as default for Plan
+    // Wait for connections to load and select OpenAI Personal as default for Lead Agent
     const connSelect = await screen.findByLabelText("Connection");
     fireEvent.change(connSelect, { target: { value: "conn_openai" } });
     fireEvent.click(screen.getByRole("button", { name: "Save as role default" }));
-    expect(await screen.findByText("Saved default connection and model for Plan.")).toBeVisible();
+    expect(await screen.findByText("Saved default connection and model for Lead Agent.")).toBeVisible();
 
     // Switch connection for this run only -> shows One-time override without mutating default
     fireEvent.change(connSelect, { target: { value: "conn_claude" } });
     expect(await screen.findByText("One-time override")).toBeVisible();
 
     // Enter a prompt and open Context Preview
-    fireEvent.change(screen.getByPlaceholderText("Ask the Plan role about this project…"), {
+    fireEvent.change(screen.getByPlaceholderText("Ask the Lead Agent role about this project…"), {
       target: { value: "Review the service architecture" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Preview & Send" }));
@@ -89,7 +89,7 @@ describe("CodeReviewAgentsPanel (Phase A)", () => {
     // Cancel preview -> prompt draft is preserved
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByText("Preview Request Context")).not.toBeInTheDocument());
-    expect(screen.getByPlaceholderText("Ask the Plan role about this project…")).toHaveValue("Review the service architecture");
+    expect(screen.getByPlaceholderText("Ask the Lead Agent role about this project…")).toHaveValue("Review the service architecture");
   });
 
   it("supports Phase B task handoff Markdown, review/test evidence, importing to Code comments, and outdated version badges", async () => {

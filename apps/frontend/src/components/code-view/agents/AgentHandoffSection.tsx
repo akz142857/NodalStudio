@@ -41,6 +41,7 @@ export function AgentHandoffSection({
   runs,
   controlledTaskId,
   onSelectTaskId,
+  preferredTool = null,
   databaseContextMarkdown,
   hideTaskSelector = false,
   onCopy,
@@ -58,6 +59,7 @@ export function AgentHandoffSection({
   runs: readonly AgentRunRecord[];
   controlledTaskId?: string;
   onSelectTaskId?: (taskId: string) => void;
+  preferredTool?: AgentNativeTool | null;
   databaseContextMarkdown?: string;
   hideTaskSelector?: boolean;
   onCopy: (text: string, notice?: string) => void;
@@ -72,7 +74,11 @@ export function AgentHandoffSection({
     onSelectTaskId?.(nextId);
   };
   const [tools, setTools] = useState<NativeAgentToolStatus[]>([]);
-  const [selectedTool, setSelectedTool] = useState<AgentNativeTool>("codex");
+  const [toolByRole, setToolByRole] = useState<Record<string, AgentNativeTool>>({});
+  const selectedTool: AgentNativeTool = toolByRole[roleKey] ?? preferredTool ?? "codex";
+  const setSelectedTool = (nextTool: AgentNativeTool) => {
+    setToolByRole((prev) => ({ ...prev, [roleKey]: nextTool }));
+  };
   const [editingTask, setEditingTask] = useState<AgentTaskRecord | null>(null);
   const [resultMode, setResultMode] = useState<"none" | "review" | "test">("none");
 
@@ -141,13 +147,16 @@ export function AgentHandoffSection({
 
   function startNewTask() {
     setNotice(null);
+    const initialStage: AgentTaskStage = STAGES.includes(roleKey as AgentTaskStage)
+      ? (roleKey as AgentTaskStage)
+      : "plan";
     setEditingTask({
       id: generateAgentRecordId("task"),
       repoKey,
       title: "",
       goal: "",
       acceptanceCriteria: "",
-      stage: roleKey,
+      stage: initialStage,
       revision: 1,
       deviceWorktreePath: worktreePath,
       baseCommit,

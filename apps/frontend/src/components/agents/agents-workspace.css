@@ -333,25 +333,49 @@
   flex: none;
 }
 
-/* Virtual Team Role Pipeline Strip */
-.agents-workspace-pipeline {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 12px 16px;
+/* Dynamic Project Agent Roster */
+.agents-workspace-roster-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--ds-border);
   background: var(--ds-field);
   flex: none;
 }
 
-.agents-workspace-role-card {
+.agents-workspace-roster {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 9px 11px;
+  gap: 8px;
+}
+
+.agents-workspace-agent-chip {
+  display: inline-flex;
+  align-items: center;
   border-radius: var(--ds-radius-group);
   border: 1px solid var(--ds-border);
   background: var(--ds-surface);
+  max-width: 240px;
+}
+
+.agents-workspace-agent-chip:hover {
+  border-color: var(--ds-accent);
+}
+
+.agents-workspace-agent-chip[data-selected="true"] {
+  border-color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.agents-workspace-agent-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
   color: var(--ds-text);
   font: inherit;
   text-align: left;
@@ -359,32 +383,126 @@
   min-width: 0;
 }
 
-.agents-workspace-role-card:hover {
-  border-color: var(--ds-accent);
-}
-
-.agents-workspace-role-card[aria-selected="true"] {
-  border-color: var(--ds-accent);
-  background: var(--ds-accent-soft);
-}
-
-.agents-workspace-role-index {
-  width: 22px;
-  height: 22px;
+.agents-workspace-agent-badge {
+  width: 20px;
+  height: 20px;
   border-radius: var(--ds-radius-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
   font-size: var(--ds-text-caption);
-  font-weight: var(--ds-weight-emphasis);
   background: var(--ds-hover);
   color: var(--ds-secondary);
 }
 
-.agents-workspace-role-card[aria-selected="true"] .agents-workspace-role-index {
+.agents-workspace-agent-chip[data-selected="true"] .agents-workspace-agent-badge {
   background: var(--ds-accent);
   color: var(--ds-surface);
+}
+
+.agents-workspace-agent-remove {
+  border: 0;
+  background: transparent;
+  color: var(--ds-tertiary);
+  padding: 4px 8px 4px 2px;
+  font-size: var(--ds-text-heading);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.agents-workspace-agent-remove:hover {
+  color: var(--ds-danger);
+}
+
+.agents-workspace-add-agent-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: var(--ds-radius-group);
+  border: 1px dashed var(--ds-border);
+  background: transparent;
+  color: var(--ds-secondary);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  cursor: pointer;
+}
+
+.agents-workspace-add-agent-btn:hover {
+  border-color: var(--ds-accent);
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.agents-workspace-agent-creator {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+}
+
+.agents-workspace-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agents-workspace-preset-label {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agents-workspace-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agents-workspace-preset-chip {
+  padding: 3px 9px;
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+  cursor: pointer;
+}
+
+.agents-workspace-preset-chip:hover {
+  border-color: var(--ds-accent);
+  color: var(--ds-accent);
+}
+
+.agents-workspace-creator-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agents-workspace-creator-fields input,
+.agents-workspace-creator-fields select,
+.agents-workspace-creator-fields textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+}
+
+.agents-workspace-creator-row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 8px;
 }
 
 .agents-workspace-role-info {
@@ -398,6 +516,9 @@
   font-size: var(--ds-text-control);
   font-weight: var(--ds-weight-emphasis);
   color: var(--ds-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agents-workspace-role-info span {
