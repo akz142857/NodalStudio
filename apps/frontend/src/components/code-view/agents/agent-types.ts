@@ -19,7 +19,7 @@ export const LEAD_AGENT_ID = "lead";
 
 export type AgentRoleKey = string;
 export type AgentRunMode = "model_api" | "native_agent";
-export type AgentNativeTool = "codex" | "claude_code" | "gemini_cli" | "antigravity" | "opencode";
+export type AgentNativeTool = "codex" | "claude_code" | "antigravity" | "opencode";
 export type AgentCreatedBy = "system" | "user" | "lead_suggestion";
 
 export interface AgentRoleRecord {
@@ -126,7 +126,6 @@ export interface AgentRunRecord {
 export const AGENT_NATIVE_TOOLS: readonly AgentNativeTool[] = [
   "codex",
   "claude_code",
-  "gemini_cli",
   "antigravity",
   "opencode",
 ];

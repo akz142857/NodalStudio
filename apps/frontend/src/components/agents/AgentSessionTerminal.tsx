@@ -11,7 +11,6 @@ import { readTerminalFontFamily, readTerminalTheme } from "../terminal/terminal-
 const TOOL_CLI_COMMAND: Record<AgentNativeTool, string> = {
   codex: "codex",
   claude_code: "claude",
-  gemini_cli: "gemini",
   antigravity: "agy",
   opencode: "opencode",
 };

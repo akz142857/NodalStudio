@@ -59,10 +59,19 @@ const EMPTY_API: CodeReviewPlatform = {
 const NATIVE_TOOL_LABELS: Record<AgentNativeTool, string> = {
   codex: "Codex",
   claude_code: "Claude Code",
-  gemini_cli: "Gemini CLI",
   antigravity: "Google Antigravity",
   opencode: "OpenCode",
 };
+
+function normalizeNativeTool(tool: string | null | undefined, fallback: AgentNativeTool): AgentNativeTool {
+  if (tool === "codex" || tool === "claude_code" || tool === "antigravity" || tool === "opencode") {
+    return tool;
+  }
+  if (tool === "gemini_cli") {
+    return "antigravity";
+  }
+  return fallback;
+}
 
 const DB_ENGINE_LABELS: Record<DatabaseSnapshot["database"]["databaseType"], string> = {
   postgreSql: "PostgreSQL",
@@ -264,7 +273,7 @@ export function AgentsWorkspace({
   }, []);
 
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
-    const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "gemini_cli", "opencode"];
+    const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "opencode"];
     for (const id of preferredOrder) {
       if (nativeTools.some((tool) => tool.id === id && tool.available)) {
         return id;
@@ -282,10 +291,15 @@ export function AgentsWorkspace({
         roleKey: LEAD_AGENT_ID,
         isLead: true,
         mode: "native_agent",
-        nativeTool: savedLead.nativeTool ?? defaultNativeTool,
+        nativeTool: normalizeNativeTool(savedLead.nativeTool, defaultNativeTool),
       }
       : createLeadAgent(repoKey, t("agentsWorkspace.mainSession"), "", defaultNativeTool);
-    const extras = sessions.filter((r) => r.id !== LEAD_AGENT_ID && !r.isLead);
+    const extras = sessions
+      .filter((r) => r.id !== LEAD_AGENT_ID && !r.isLead)
+      .map((r) => ({
+        ...r,
+        nativeTool: normalizeNativeTool(r.nativeTool, defaultNativeTool),
+      }));
     return [lead, ...extras];
   }, [defaultNativeTool, repoKey, sessions, t]);
 
@@ -834,7 +848,7 @@ export function AgentsWorkspace({
             </div>
           ) : (
             <>
-              {/* Streaming Apple-Native Chat Mode (Default for Codex / Antigravity / Claude Code / Gemini CLI / OpenCode) */}
+              {/* Streaming Apple-Native Chat Mode (Default for Codex / Antigravity / Claude Code / OpenCode) */}
               {viewMode === "chat" && (
                 <div className="agents-chat-studio">
                   <div className="agents-chat-stream">

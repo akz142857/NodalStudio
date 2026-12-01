@@ -169,13 +169,6 @@ pub(crate) fn build_cli_args(
             }
             args.extend(["--".into(), prompt.into()]);
         }
-        AgentNativeToolKind::GeminiCli => {
-            args.extend(["-o".into(), "stream-json".into(), "--skip-trust".into()]);
-            if let Some(sid) = validated_sid {
-                args.extend(["--resume".into(), sid.into()]);
-            }
-            args.extend(["-p".into(), prompt.into()]);
-        }
         AgentNativeToolKind::Opencode => {
             args.extend(["run".into(), "--format".into(), "json".into()]);
             if let Some(sid) = validated_sid {
@@ -281,46 +274,6 @@ fn parse_codex_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-fn parse_gemini_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<AgentCliEventPayload>) {
-    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if kind == "message"
-        && val.get("role").and_then(|v| v.as_str()) == Some("assistant")
-        && let Some(content) = val.get("content").and_then(|v| v.as_str())
-        && !content.is_empty()
-    {
-        events.push(delta_event(request_id, content.into()));
-    } else if kind == "tool_use"
-        && let Some(name) = val
-            .get("tool_name")
-            .or_else(|| val.get("name"))
-            .and_then(|v| v.as_str())
-    {
-        events.push(tool_event(request_id, name.into()));
-    } else if kind == "result"
-        && let Some(resp) = val.get("response").and_then(|v| v.as_str())
-        && !resp.is_empty()
-    {
-        events.push(AgentCliEventPayload {
-            request_id: request_id.into(),
-            kind: "done".into(),
-            text: Some(resp.into()),
-            tool_name: None,
-            provider_session_id: None,
-        });
-    } else if kind == "error"
-        && let Some(msg) = val.get("message").and_then(|v| v.as_str())
-    {
-        events.push(AgentCliEventPayload {
-            request_id: request_id.into(),
-            kind: "error".into(),
-            text: Some(msg.into()),
-            tool_name: None,
-            provider_session_id: None,
-        });
-    }
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
 fn parse_opencode_json(request_id: &str, val: &serde_json::Value, events: &mut Vec<AgentCliEventPayload>) {
     if let Some(part) = val.get("part") {
         let part_type = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -379,7 +332,6 @@ pub(crate) fn parse_cli_output_line(
             parse_claude_json(request_id, &val, &mut events);
         }
         AgentNativeToolKind::Codex => parse_codex_json(request_id, &val, &mut events),
-        AgentNativeToolKind::GeminiCli => parse_gemini_json(request_id, &val, &mut events),
         AgentNativeToolKind::Opencode => parse_opencode_json(request_id, &val, &mut events),
     }
 
