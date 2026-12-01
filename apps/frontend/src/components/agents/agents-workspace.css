@@ -1,18 +1,23 @@
 .agents-workspace {
+  position: absolute;
+  inset: 0;
   display: grid;
   grid-template-columns: 272px minmax(0, 1fr);
+  width: 100%;
   height: 100%;
+  min-width: 0;
   min-height: 0;
-  background: var(--ds-canvas);
+  color: var(--ds-text);
+  background: var(--ds-field);
 }
 
 .agents-workspace-sidebar {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  padding: 14px;
+  padding: 12px 14px;
   border-right: 1px solid var(--ds-border);
-  background: var(--ds-surface);
+  background: var(--ds-sidebar);
   overflow-y: auto;
   min-height: 0;
 }
@@ -22,6 +27,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 36px;
 }
 
 .agents-workspace-brand {
@@ -30,10 +36,17 @@
   gap: 8px;
 }
 
+.agents-workspace-brand svg {
+  width: 16px;
+  height: 16px;
+  color: var(--ds-accent);
+}
+
 .agents-workspace-brand h2 {
   margin: 0;
-  font-size: var(--ds-text-title);
-  color: var(--ds-ink);
+  font-size: var(--ds-text-heading);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
 }
 
 .agents-workspace-section {
@@ -45,9 +58,8 @@
 .agents-workspace-section h3 {
   margin: 0;
   font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
   color: var(--ds-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .agents-workspace-projects {
@@ -68,21 +80,32 @@
   border-radius: var(--ds-radius-control);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--ds-ink);
+  color: var(--ds-text);
+  font: inherit;
   font-size: var(--ds-text-control);
   text-align: left;
   cursor: pointer;
 }
 
+.agents-workspace-project-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--ds-secondary);
+}
+
 .agents-workspace-project-btn:hover {
-  background: var(--ds-subtle);
+  background: var(--ds-hover);
 }
 
 .agents-workspace-project-btn[aria-current="true"] {
   background: var(--ds-accent-soft);
-  border-color: var(--ds-accent);
   color: var(--ds-accent);
   font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-workspace-project-btn[aria-current="true"] svg {
+  color: var(--ds-accent);
 }
 
 .agents-workspace-project-name {
@@ -102,7 +125,11 @@
   margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
   font-size: var(--ds-text-caption);
 }
 
@@ -113,12 +140,12 @@
 }
 
 .agents-workspace-meta dt {
-  color: var(--ds-secondary);
+  color: var(--ds-tertiary);
 }
 
 .agents-workspace-meta dd {
   margin: 0;
-  color: var(--ds-ink);
+  color: var(--ds-text);
   overflow-wrap: anywhere;
 }
 
@@ -136,6 +163,64 @@
   min-width: 0;
   min-height: 0;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--ds-field);
+}
+
+.agents-workspace-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 54px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--ds-border);
+  background: var(--ds-sidebar);
+  flex: none;
+}
+
+.agents-workspace-toolbar-source {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.agents-workspace-toolbar-source svg {
+  width: 18px;
+  height: 18px;
+  color: var(--ds-secondary);
+  flex: none;
+}
+
+.agents-workspace-toolbar-source > div {
+  display: grid;
+  min-width: 0;
+}
+
+.agents-workspace-toolbar-source strong {
+  font-size: var(--ds-text-control);
+  color: var(--ds-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-workspace-toolbar-source span {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-tertiary);
+}
+
+.agents-workspace-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agents-workspace-canvas {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }

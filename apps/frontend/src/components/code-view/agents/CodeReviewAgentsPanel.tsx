@@ -328,19 +328,21 @@ export function CodeReviewAgentsPanel({
 
   return (
     <section className="code-agents-panel" data-layout={layout} aria-label={title}>
-      <header className="code-review-header">
-        <h2>{title}</h2>
-        <div className="code-review-header-actions">
-          {onOpenModelSettings && (
-            <IconButton
-              icon="settings"
-              className="code-review-tool"
-              label={t("codeReview.agents.manageConnections")}
-              onClick={onOpenModelSettings}
-            />
-          )}
-        </div>
-      </header>
+      {layout !== "workspace" && (
+        <header className="code-review-header">
+          <h2>{title}</h2>
+          <div className="code-review-header-actions">
+            {onOpenModelSettings && (
+              <IconButton
+                icon="settings"
+                className="code-review-tool"
+                label={t("codeReview.agents.manageConnections")}
+                onClick={onOpenModelSettings}
+              />
+            )}
+          </div>
+        </header>
+      )}
 
       <div className="code-agents-body">
         <div className="code-agents-mode-tabs" role="tablist" aria-label={title}>
@@ -435,7 +437,7 @@ export function CodeReviewAgentsPanel({
                 type="text"
                 list="agent-panel-model-options"
                 value={selectedModel}
-                placeholder="gpt-4.1 / claude-sonnet-4-20250514"
+                placeholder="gpt-5.4 / claude-sonnet-4-6 / gemini-3.1-pro"
                 onChange={(e) => setSelectedModel(e.currentTarget.value)}
               />
               <datalist id="agent-panel-model-options">

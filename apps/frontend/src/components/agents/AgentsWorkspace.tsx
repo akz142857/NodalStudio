@@ -80,7 +80,7 @@ export function AgentsWorkspace({
   const targetCommit = changesQuery.data?.git?.head ?? activeProject?.baseline ?? null;
 
   return (
-    <section className="agents-workspace" aria-label={t("agentsWorkspace.title")}>
+    <section className="agents-workspace ds-surface" aria-label={t("agentsWorkspace.title")}>
       <aside className="agents-workspace-sidebar" aria-label={t("agentsWorkspace.projectsTitle")}>
         <header className="agents-workspace-sidebar-header">
           <div className="agents-workspace-brand">
@@ -154,20 +154,40 @@ export function AgentsWorkspace({
       </aside>
 
       <div className="agents-workspace-main">
-        <CodeReviewAgentsPanel
-          layout="workspace"
-          projectId={activeProject?.id ?? "global"}
-          projectName={projectName}
-          repoKey={repoKey}
-          worktreePath={activeWorktreePath}
-          changedPaths={changedPaths}
-          baseCommit={baseCommit}
-          targetCommit={targetCommit}
-          api={api}
-          onCopy={handleCopy}
-          onOpenModelSettings={onOpenModelSettings}
-          onOpenInTerminal={onOpenInTerminal}
-        />
+        <header className="agents-workspace-toolbar">
+          <div className="agents-workspace-toolbar-source">
+            <ActionIcon name="folder" />
+            <div>
+              <strong>{projectName}</strong>
+              <span>
+                {targetCommit
+                  ? `${targetCommit.slice(0, 10)} · ${t("codeReview.changesLabel")}: ${changedPaths.length}`
+                  : `${t("codeReview.changesLabel")}: ${changedPaths.length}`}
+              </span>
+            </div>
+          </div>
+          <div className="agents-workspace-toolbar-actions">
+            <Button type="button" size="small" onClick={onOpenModelSettings}>
+              {t("codeReview.agents.manageConnections")}
+            </Button>
+          </div>
+        </header>
+        <div className="agents-workspace-canvas">
+          <CodeReviewAgentsPanel
+            layout="workspace"
+            projectId={activeProject?.id ?? "global"}
+            projectName={projectName}
+            repoKey={repoKey}
+            worktreePath={activeWorktreePath}
+            changedPaths={changedPaths}
+            baseCommit={baseCommit}
+            targetCommit={targetCommit}
+            api={api}
+            onCopy={handleCopy}
+            onOpenModelSettings={onOpenModelSettings}
+            onOpenInTerminal={onOpenInTerminal}
+          />
+        </div>
       </div>
     </section>
   );

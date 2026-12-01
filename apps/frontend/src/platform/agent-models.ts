@@ -106,11 +106,11 @@ export function defaultEndpointForProvider(provider: AgentProviderKind): string 
 export function defaultModelsForProvider(provider: AgentProviderKind): string[] {
   switch (provider) {
     case "openai":
-      return ["gpt-4.1", "gpt-4.1-mini", "o4-mini"];
+      return ["gpt-5.4", "gpt-5.4-mini", "o4-mini"];
     case "anthropic":
-      return ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"];
+      return ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"];
     case "gemini":
-      return ["gemini-2.5-pro", "gemini-2.5-flash"];
+      return ["gemini-3.1-pro", "gemini-3-flash", "gemini-2.5-pro"];
     case "openai_compatible":
       return [];
   }

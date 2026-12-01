@@ -13,6 +13,7 @@ import {
   testAgentConnection,
   type AgentProviderKind,
 } from "../../platform/agent-models";
+import { ActionIcon } from "../ActionIcon";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   deleteAgentConnection,
@@ -37,19 +38,59 @@ interface ConnectionDraft {
   createdAt: string;
 }
 
-const PROVIDER_OPTIONS: readonly [AgentProviderKind, string][] = [
-  ["openai", "OpenAI"],
-  ["anthropic", "Claude (Anthropic)"],
-  ["gemini", "Gemini"],
-  ["openai_compatible", "OpenAI-compatible"],
+interface ProviderPreset {
+  id: AgentProviderKind;
+  monogram: string;
+  label: string;
+  subtitleKey: "settings.modelConnections.preset.openai"
+    | "settings.modelConnections.preset.anthropic"
+    | "settings.modelConnections.preset.gemini"
+    | "settings.modelConnections.preset.openai_compatible";
+  defaultName: string;
+}
+
+const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: "openai",
+    monogram: "O",
+    label: "OpenAI",
+    subtitleKey: "settings.modelConnections.preset.openai",
+    defaultName: "OpenAI",
+  },
+  {
+    id: "anthropic",
+    monogram: "C",
+    label: "Claude (Anthropic)",
+    subtitleKey: "settings.modelConnections.preset.anthropic",
+    defaultName: "Claude",
+  },
+  {
+    id: "gemini",
+    monogram: "G",
+    label: "Gemini",
+    subtitleKey: "settings.modelConnections.preset.gemini",
+    defaultName: "Gemini",
+  },
+  {
+    id: "openai_compatible",
+    monogram: "API",
+    label: "OpenAI-compatible",
+    subtitleKey: "settings.modelConnections.preset.openai_compatible",
+    defaultName: "",
+  },
 ];
+
+function presetForProvider(provider: AgentProviderKind): ProviderPreset {
+  return PROVIDER_PRESETS.find((p) => p.id === provider) ?? PROVIDER_PRESETS[3];
+}
 
 function emptyDraft(provider: AgentProviderKind = "openai"): ConnectionDraft {
   const models = defaultModelsForProvider(provider);
+  const preset = presetForProvider(provider);
   return {
     id: generateAgentRecordId("conn"),
     isNew: true,
-    name: "",
+    name: preset.defaultName,
     provider,
     endpoint: defaultEndpointForProvider(provider),
     confirmedHost: null,
@@ -80,6 +121,7 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
   const [connections, setConnections] = useState<AgentConnectionRecord[]>([]);
   const [secretStatuses, setSecretStatuses] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<ConnectionDraft | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [hostReconfirmed, setHostReconfirmed] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
@@ -131,15 +173,22 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
     && !editing.apiKeyInput.trim(),
   );
 
-  function startCreate() {
+  const configuredCount = connections.filter((c) => Boolean(secretStatuses[c.id])).length;
+
+  function startCreate(provider: AgentProviderKind = "openai") {
     setFeedback(null);
     setHostReconfirmed(false);
-    setEditing(emptyDraft("openai"));
+    setAdvancedOpen(provider === "openai_compatible");
+    setEditing(emptyDraft(provider));
   }
 
   function startEdit(record: AgentConnectionRecord) {
     setFeedback(null);
     setHostReconfirmed(false);
+    setAdvancedOpen(
+      record.provider === "openai_compatible"
+      || record.endpoint !== defaultEndpointForProvider(record.provider),
+    );
     setEditing(draftFromRecord(record));
   }
 
@@ -148,10 +197,16 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
     const prevDefaults = defaultModelsForProvider(editing.provider);
     const nextModels = defaultModelsForProvider(provider);
     const nextEndpoint = defaultEndpointForProvider(provider);
+    const prevPreset = presetForProvider(editing.provider);
+    const nextPreset = presetForProvider(provider);
     setHostReconfirmed(false);
+    if (provider === "openai_compatible") setAdvancedOpen(true);
     setEditing({
       ...editing,
       provider,
+      name: editing.isNew && (!editing.name || editing.name === prevPreset.defaultName)
+        ? nextPreset.defaultName
+        : editing.name,
       endpoint: editing.isNew || editing.endpoint === defaultEndpointForProvider(editing.provider) ? nextEndpoint : editing.endpoint,
       defaultModel: editing.isNew || !editing.defaultModel || prevDefaults.includes(editing.defaultModel)
         ? (nextModels[0] ?? "")
@@ -306,161 +361,245 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
       title={t("settings.category.model-connections")}
       description={t("settings.modelConnections.description")}
     >
-      {offlineMode && (
-        <div className="agent-conn-banner" role="status">
-          {t("settings.modelConnections.offlineWarning")}
+      {!editing && (
+        <div className="settings-status-card agent-conn-summary" role="status">
+          <div className="agent-conn-summary-row">
+            <span className="agent-conn-summary-icon" aria-hidden="true">
+              <ActionIcon name="shield" />
+            </span>
+            <div className="agent-conn-summary-text">
+              <strong>
+                {offlineMode
+                  ? t("settings.offline")
+                  : connections.length === 0
+                    ? t("settings.modelConnections.empty")
+                    : t("settings.modelConnections.summaryCount", {
+                      total: connections.length,
+                      ready: configuredCount,
+                    })}
+              </strong>
+              <span>
+                {offlineMode
+                  ? t("settings.modelConnections.offlineWarning")
+                  : t("settings.modelConnections.keychainNotice")}
+              </span>
+            </div>
+            <Button type="button" variant="primary" size="small" onClick={() => startCreate("openai")}>
+              {t("settings.modelConnections.add")}
+            </Button>
+          </div>
         </div>
       )}
+
       {feedback && (
         <div className="agent-conn-banner" data-kind={feedback.kind} role="status">
           {feedback.text}
         </div>
       )}
 
-      <SettingsGroup title={t("settings.modelConnections.savedListTitle")}>
-        <div className="agent-conn-toolbar">
-          <p className="agent-conn-hint">{t("settings.modelConnections.keychainNotice")}</p>
-          <Button type="button" variant="primary" size="small" onClick={startCreate}>
-            {t("settings.modelConnections.add")}
-          </Button>
-        </div>
-
-        {connections.length === 0 ? (
-          <p className="agent-conn-empty">{t("settings.modelConnections.empty")}</p>
-        ) : (
-          <ul className="agent-conn-list">
-            {connections.map((conn) => {
-              const hasKey = Boolean(secretStatuses[conn.id]);
-              return (
-                <li key={conn.id} className="agent-conn-card">
-                  <div className="agent-conn-card-main">
-                    <div className="agent-conn-card-header">
-                      <strong>{conn.name}</strong>
-                      <span className="agent-conn-pill">{conn.provider}</span>
-                      <span className="agent-conn-pill" data-configured={hasKey ? "true" : "false"}>
-                        {t(hasKey ? "settings.modelConnections.keyConfigured" : "settings.modelConnections.keyMissing")}
-                      </span>
-                    </div>
-                    <div className="agent-conn-meta">
-                      <span>{conn.endpoint}</span>
-                      {conn.defaultModel && <span>{`· ${conn.defaultModel}`}</span>}
-                    </div>
-                  </div>
-                  <div className="agent-conn-card-actions">
-                    <Button
-                      type="button"
-                      size="small"
-                      disabled={offlineMode || !hasKey || busyAction !== null}
-                      onClick={() => void handleTest(conn)}
-                    >
-                      {busyAction === `test:${conn.id}` ? t("settings.modelConnections.testing") : t("settings.modelConnections.test")}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="small"
-                      disabled={offlineMode || !hasKey || busyAction !== null}
-                      onClick={() => void handleFetchModels(conn)}
-                    >
-                      {busyAction === `models:${conn.id}` ? t("settings.modelConnections.fetchingModels") : t("settings.modelConnections.fetchModels")}
-                    </Button>
-                    <Button type="button" size="small" disabled={busyAction !== null} onClick={() => startEdit(conn)}>
-                      {t("settings.modelConnections.edit")}
-                    </Button>
-                    {hasKey && (
-                      <Button type="button" size="small" disabled={busyAction !== null} onClick={() => void handleClearKey(conn)}>
-                        {t("settings.modelConnections.clearKey")}
-                      </Button>
-                    )}
-                    <Button type="button" size="small" variant="danger" disabled={busyAction !== null} onClick={() => void handleDelete(conn)}>
-                      {t("settings.modelConnections.delete")}
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        <p className="agent-conn-cost-note">{t("settings.modelConnections.testCostNotice")}</p>
-      </SettingsGroup>
-
       {editing && (
-        <SettingsGroup title={t(editing.isNew ? "settings.modelConnections.newTitle" : "settings.modelConnections.editTitle")}>
-          <TextRow
-            label={t("settings.modelConnections.displayName")}
-            value={editing.name}
-            placeholder={t("settings.modelConnections.displayNamePlaceholder")}
-            onChange={(name) => setEditing({ ...editing, name })}
-          />
-          <SelectRow
-            label={t("settings.provider")}
-            value={editing.provider}
-            onChange={(value) => handleProviderChange(value as AgentProviderKind)}
-            options={PROVIDER_OPTIONS.map(([val, label]) => [val, label])}
-          />
-          <TextRow
-            label={t("settings.endpoint")}
-            value={editing.endpoint}
-            placeholder="https://api.openai.com/v1"
-            onChange={(endpoint) => {
-              setHostReconfirmed(false);
-              setEditing({ ...editing, endpoint });
-            }}
-          />
-          <TextRow
-            label={t("settings.modelConnections.defaultModel")}
-            value={editing.defaultModel}
-            placeholder="gpt-4.1 / claude-sonnet-4-20250514 / gemini-2.5-pro"
-            onChange={(defaultModel) => setEditing({ ...editing, defaultModel })}
-          />
-          <TextRow
-            label={t("settings.modelConnections.availableModels")}
-            value={editing.availableModelsText}
-            placeholder="gpt-4.1, gpt-4.1-mini"
-            onChange={(availableModelsText) => setEditing({ ...editing, availableModelsText })}
-          />
-          <div className="setting-row">
-            <label className="setting-label" htmlFor="agent-conn-api-key">
-              {t("settings.aPIKey")}
-            </label>
-            <div className="agent-conn-key-field">
-              <input
-                id="agent-conn-api-key"
-                type="password"
-                autoComplete="off"
-                value={editing.apiKeyInput}
-                placeholder={editingHasKey
-                  ? t("settings.modelConnections.keyConfiguredPlaceholder")
-                  : t("settings.modelConnections.keyPlaceholder")}
-                onChange={(e) => setEditing({ ...editing, apiKeyInput: e.currentTarget.value })}
-              />
+        <div className="agent-conn-block agent-conn-editor">
+          <SettingsGroup title={t(editing.isNew ? "settings.modelConnections.newTitle" : "settings.modelConnections.editTitle")}>
+            <SelectRow
+              label={t("settings.provider")}
+              value={editing.provider}
+              onChange={(value) => handleProviderChange(value as AgentProviderKind)}
+              options={PROVIDER_PRESETS.map((preset) => [preset.id, preset.label])}
+            />
+            <TextRow
+              label={t("settings.modelConnections.displayName")}
+              value={editing.name}
+              placeholder={t("settings.modelConnections.displayNamePlaceholder")}
+              onChange={(name) => setEditing({ ...editing, name })}
+            />
+            <div className="setting-row agent-conn-form-row">
+              <label className="setting-label" htmlFor="agent-conn-api-key">
+                {t("settings.aPIKey")}
+              </label>
+              <div className="agent-conn-control">
+                <input
+                  id="agent-conn-api-key"
+                  type="password"
+                  autoComplete="off"
+                  value={editing.apiKeyInput}
+                  placeholder={editingHasKey
+                    ? t("settings.modelConnections.keyConfiguredPlaceholder")
+                    : t("settings.modelConnections.keyPlaceholder")}
+                  onChange={(e) => setEditing({ ...editing, apiKeyInput: e.currentTarget.value })}
+                />
+              </div>
+            </div>
+            <div className="setting-row agent-conn-form-row">
+              <label className="setting-label" htmlFor="agent-conn-default-model">
+                {t("settings.modelConnections.defaultModel")}
+              </label>
+              <div className="agent-conn-control">
+                <input
+                  id="agent-conn-default-model"
+                  type="text"
+                  list="agent-conn-model-suggestions"
+                  value={editing.defaultModel}
+                  placeholder="gpt-5.4 / claude-sonnet-4-6 / gemini-3.1-pro"
+                  onChange={(e) => setEditing({ ...editing, defaultModel: e.currentTarget.value })}
+                />
+                <datalist id="agent-conn-model-suggestions">
+                  {defaultModelsForProvider(editing.provider).map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+            </div>
+            <div className="agent-conn-disclosure-row">
+              <button
+                type="button"
+                className="agent-conn-disclosure-toggle"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((open) => !open)}
+              >
+                <span>{t("settings.modelConnections.advancedSection")}</span>
+                <span className="agent-conn-disclosure-summary">
+                  {extractEndpointHost(editing.endpoint) ?? editing.endpoint}
+                </span>
+              </button>
+            </div>
+            {advancedOpen && (
+              <>
+                <TextRow
+                  label={t("settings.endpoint")}
+                  value={editing.endpoint}
+                  placeholder="https://api.openai.com/v1"
+                  onChange={(endpoint) => {
+                    setHostReconfirmed(false);
+                    setEditing({ ...editing, endpoint });
+                  }}
+                />
+                <TextRow
+                  label={t("settings.modelConnections.availableModels")}
+                  value={editing.availableModelsText}
+                  placeholder="gpt-5.4, gpt-5.4-mini, o4-mini"
+                  onChange={(availableModelsText) => setEditing({ ...editing, availableModelsText })}
+                />
+              </>
+            )}
+
+            {hostChangedWithExistingKey && (
+              <div className="agent-conn-reconfirm-row">
+                <label className="agent-conn-reconfirm">
+                  <input
+                    type="checkbox"
+                    checked={hostReconfirmed}
+                    onChange={(e) => setHostReconfirmed(e.currentTarget.checked)}
+                  />
+                  <span>
+                    {t("settings.modelConnections.hostChangeWarning", {
+                      previous: editing.confirmedHost ?? "",
+                      next: currentHost ?? "",
+                    })}
+                  </span>
+                </label>
+              </div>
+            )}
+          </SettingsGroup>
+
+          <div className="agent-conn-editor-footer">
+            <p className="agent-conn-group-footer">{t("settings.modelConnections.keychainNotice")}</p>
+            <div className="agent-conn-editor-buttons">
+              <Button type="button" disabled={busyAction !== null} onClick={() => setEditing(null)}>
+                {t("codeReview.cancel")}
+              </Button>
+              <Button type="button" variant="primary" disabled={busyAction !== null} onClick={() => void handleSave()}>
+                {busyAction === "save" ? t("settings.saving") : t("settings.modelConnections.save")}
+              </Button>
             </div>
           </div>
+        </div>
+      )}
 
-          {hostChangedWithExistingKey && (
-            <label className="agent-conn-reconfirm">
-              <input
-                type="checkbox"
-                checked={hostReconfirmed}
-                onChange={(e) => setHostReconfirmed(e.currentTarget.checked)}
-              />
-              <span>
-                {t("settings.modelConnections.hostChangeWarning", {
-                  previous: editing.confirmedHost ?? "",
-                  next: currentHost ?? "",
-                })}
-              </span>
-            </label>
-          )}
+      {connections.length > 0 && (
+        <div className="agent-conn-block">
+          <SettingsGroup title={t("settings.modelConnections.savedListTitle")}>
+            <ul className="agent-conn-list">
+              {connections.map((conn) => {
+                const hasKey = Boolean(secretStatuses[conn.id]);
+                const preset = presetForProvider(conn.provider);
+                const host = extractEndpointHost(conn.endpoint) ?? conn.endpoint;
+                return (
+                  <li key={conn.id} className="agent-conn-row">
+                    <span className="agent-conn-avatar" data-provider={conn.provider} aria-hidden="true">
+                      {preset.monogram}
+                    </span>
+                    <div className="agent-conn-row-main">
+                      <div className="agent-conn-row-title">
+                        <strong>{conn.name}</strong>
+                        <span className="agent-conn-status-dot" data-configured={hasKey ? "true" : "false"}>
+                          {t(hasKey ? "settings.modelConnections.keyConfigured" : "settings.modelConnections.keyMissing")}
+                        </span>
+                      </div>
+                      <div className="agent-conn-row-meta">
+                        <span>{host}</span>
+                        {conn.defaultModel && <span>{`· ${conn.defaultModel}`}</span>}
+                      </div>
+                    </div>
+                    <div className="agent-conn-row-actions">
+                      <Button
+                        type="button"
+                        size="small"
+                        disabled={offlineMode || !hasKey || busyAction !== null}
+                        onClick={() => void handleTest(conn)}
+                      >
+                        {busyAction === `test:${conn.id}` ? t("settings.modelConnections.testing") : t("settings.modelConnections.test")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="small"
+                        disabled={offlineMode || !hasKey || busyAction !== null}
+                        onClick={() => void handleFetchModels(conn)}
+                      >
+                        {busyAction === `models:${conn.id}` ? t("settings.modelConnections.fetchingModels") : t("settings.modelConnections.fetchModels")}
+                      </Button>
+                      <Button type="button" size="small" disabled={busyAction !== null} onClick={() => startEdit(conn)}>
+                        {t("settings.modelConnections.edit")}
+                      </Button>
+                      {hasKey && (
+                        <Button type="button" size="small" disabled={busyAction !== null} onClick={() => void handleClearKey(conn)}>
+                          {t("settings.modelConnections.clearKey")}
+                        </Button>
+                      )}
+                      <Button type="button" size="small" variant="danger" disabled={busyAction !== null} onClick={() => void handleDelete(conn)}>
+                        {t("settings.modelConnections.delete")}
+                      </Button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </SettingsGroup>
+          <p className="agent-conn-group-footer">{t("settings.modelConnections.testCostNotice")}</p>
+        </div>
+      )}
 
-          <div className="setting-action-row">
-            <Button type="button" variant="primary" disabled={busyAction !== null} onClick={() => void handleSave()}>
-              {busyAction === "save" ? t("settings.saving") : t("settings.modelConnections.save")}
-            </Button>
-            <Button type="button" disabled={busyAction !== null} onClick={() => setEditing(null)}>
-              {t("codeReview.cancel")}
-            </Button>
-          </div>
-        </SettingsGroup>
+      {!editing && (
+        <div className="agent-conn-block">
+          <SettingsGroup title={t("settings.modelConnections.quickAddTitle")}>
+            <ul className="agent-conn-list">
+              {PROVIDER_PRESETS.map((preset) => (
+                <li key={preset.id} className="agent-conn-row agent-conn-preset-row">
+                  <span className="agent-conn-avatar" data-provider={preset.id} aria-hidden="true">
+                    {preset.monogram}
+                  </span>
+                  <div className="agent-conn-row-main">
+                    <strong>{preset.label}</strong>
+                    <span className="agent-conn-row-meta">{t(preset.subtitleKey)}</span>
+                  </div>
+                  <Button type="button" size="small" onClick={() => startCreate(preset.id)}>
+                    {t("settings.modelConnections.addPreset")}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </SettingsGroup>
+          <p className="agent-conn-group-footer">{t("settings.modelConnections.testCostNotice")}</p>
+        </div>
       )}
     </SettingsSection>
   );

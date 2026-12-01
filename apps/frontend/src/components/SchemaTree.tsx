@@ -1,7 +1,7 @@
 import { SchemaIndexDetails } from "./SchemaIndexDetails";
 import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n } from "../i18n";
-import { memo, useCallback, useContext, useId, useMemo, useState, type MouseEvent, type KeyboardEvent, type ReactNode, type CSSProperties } from "react";
+import { memo, useCallback, useContext, useMemo, useState, type MouseEvent, type KeyboardEvent, type ReactNode, type CSSProperties } from "react";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform";
 import type { EnumDefinition, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
@@ -191,8 +191,6 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
   }, [catalog, normalized]);
   const queryFiltering = filtering && !queriesBeforeObjects;
   const visibleQueries = queryFiltering ? savedQueries?.filter(({ name }) => normalized.split(/\s+/).every((term) => name.toLocaleLowerCase().includes(term))) : savedQueries;
-  const savedQueryListId = useId();
-  const queriesExpanded = expanded(":savedQueries", queryFiltering);
   const totals = filtering ? visible.reduce((sum, schema) => sum + schema.count, 0) + (queryFiltering ? visibleQueries?.length ?? 0 : 0) : 0;
   const activeKey = selectedObject ?? previewKey;
   const openObject = useCallback((key: ObjectKey) => {
@@ -261,22 +259,36 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
       { label: bt("business.copyQualifiedName"), run: () => copyName(menuObject.key) },
     ] : [];
 
-  const savedQuerySection = visibleQueries && (!queryFiltering || visibleQueries.length > 0) && <div className="saved-query-section" data-before-objects={queriesBeforeObjects || undefined}>
-    <button type="button" className="tree-row saved-query-heading" aria-label={bt("savedQueries.count", { count: visibleQueries.length })}
-      aria-expanded={queriesExpanded} aria-controls={savedQueryListId} onClick={() => toggle(":savedQueries", queryFiltering)}>
-      <TreeDisclosureIcon open={queriesExpanded} /><ActionIcon name="codeDocument" /><span className="tree-label">{bt("savedQueries.label")}</span><small>{visibleQueries.length}</small>
-    </button>
-    <div id={savedQueryListId} hidden={!queriesExpanded} className="saved-query-list">
-      {queriesExpanded && <>
-        {visibleQueries.map((query) => <div key={query.id} className="saved-query-row">
-          <button type="button" className="tree-row saved-query-item" onClick={() => onOpenSavedQuery?.(query)} title={query.name}><ActionIcon name="codeDocument" /><span className="tree-label">{query.name}</span></button>
-          {onDeleteSavedQuery && <button type="button" className="saved-query-delete" aria-label={bt("savedQueries.delete", { value0: query.name })}
-            title={bt("savedQueries.delete", { value0: query.name })} onClick={() => onDeleteSavedQuery(query)}><ActionIcon name="trash" /></button>}
-        </div>)}
-        {!queryFiltering && onNewQuery && <button type="button" className="tree-row saved-query-new" onClick={onNewQuery}><ActionIcon name="add" />{bt("savedQueries.new")}</button>}
-      </>}
-    </div>
-  </div>;
+  const savedQuerySection = visibleQueries && (!queryFiltering || visibleQueries.length > 0) && (
+    <nav className="model-view-navigation" aria-label={bt("savedQueries.label")}>
+      <h2 className="navigation-section-title">{bt("savedQueries.label")}</h2>
+      {visibleQueries.map((query) => (
+        <div key={query.id} className="model-view-row">
+          <button type="button" title={query.name} onClick={() => onOpenSavedQuery?.(query)}>
+            <ActionIcon name="codeDocument" />
+            <span>{query.name}</span>
+          </button>
+          {onDeleteSavedQuery && (
+            <button
+              type="button"
+              className="model-view-delete"
+              aria-label={bt("savedQueries.delete", { value0: query.name })}
+              title={bt("savedQueries.delete", { value0: query.name })}
+              onClick={() => onDeleteSavedQuery(query)}
+            >
+              <ActionIcon name="trash" />
+            </button>
+          )}
+        </div>
+      ))}
+      {!queryFiltering && onNewQuery && (
+        <button type="button" onClick={onNewQuery}>
+          <ActionIcon name="add" />
+          <span>{bt("savedQueries.new")}</span>
+        </button>
+      )}
+    </nav>
+  );
 
   return <section className="schema-tree" aria-label={bt("business.databaseStructure")} onContextMenu={(event) => {
     event.preventDefault();

@@ -1731,7 +1731,7 @@ export function App() {
                   onDelete={deleteModelView} /> : undefined}
                 snapshot={snapshot}
                 databaseMode={mode === "database"}
-                queriesBeforeObjects={mode === "query"}
+                queriesBeforeObjects={mode === "query" || mode === "database"}
                 savedQueries={(mode === "database" || mode === "query") && querySupported && !historyPreview ? savedQueries : undefined}
                 onOpenSavedQuery={openSavedQuery}
                 onNewQuery={() => openSavedQuery()}
@@ -1759,7 +1759,7 @@ export function App() {
           <TableDdlDialog platform={platform} profile={countProfile} table={browsableTable} onClose={() => setShowTableDdl(undefined)} />
         )}
 
-        {mode !== "code" && mode !== "terminal" && <SidebarRail
+        {mode !== "code" && mode !== "terminal" && mode !== "agents" && <SidebarRail
           side="left"
           expanded={leftPanel.expanded}
           width={leftPanel.width}
@@ -1890,17 +1890,26 @@ export function App() {
               title={t(runtime.data?.kind === "web" ? "tableData.desktopOnly" : historyPreview ? "tableData.latestModel" : snapshot ? "objects.chooseDatabaseObject" : "tableData.openDatabase")}
               description={snapshot && !historyPreview && runtime.data?.kind === "desktop" ? t("objects.chooseDatabaseObjectHint") : undefined} />
           ) : mode === "query" ? (
-            querySubView === "ontology" ? (
-              <div className="query-ontology-shell">
-                <div className="query-ontology-bar" role="tablist" aria-label={t("navigation.query")}>
-                  <button type="button" role="tab" aria-selected={false} onClick={() => setQuerySubView("sql")}>
-                    {t("business.sQLEditor")}
-                  </button>
-                  <button type="button" role="tab" aria-selected={true}>
-                    <ActionIcon name="relationships" />{t("ontology.title")}
-                  </button>
-                </div>
-                {ontologySnapshot && !ontologyRequiresNewerMySql ? (
+            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><QueryPage
+              platform={platform}
+              snapshot={snapshot}
+              runtimeKind={runtime.data?.kind}
+              settings={settings}
+              semantics={semantics}
+              selectedTable={historicalSelection ? undefined : selectedTable}
+              draftSeed={queryDraftSeed}
+              connectionRevision={activeProfile?.updatedAt}
+              onOpenAiSettings={() => openSettings("ai")}
+              onLocateTable={locateTable}
+              onLocateColumn={locateColumn}
+              onCreateRelationship={openRelationshipCreate}
+              ontologyActive={querySubView === "ontology"}
+              onOntologyActiveChange={(active) => {
+                if (active) setOntologySelection(undefined);
+                setQuerySubView(active ? "ontology" : "sql");
+              }}
+              ontologyPanel={ontologySnapshot ? (
+                !ontologyRequiresNewerMySql ? (
                   <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
                     <OntologyWorkspace
                       key={ontologySnapshot.sourceId}
@@ -1924,24 +1933,9 @@ export function App() {
                     />
                   </Suspense>
                 ) : (
-                  <EmptyState title={t(ontologyRequiresNewerMySql ? "ontology.mysqlVersionRequired" : "ontology.unavailable")} />
-                )}
-              </div>
-            ) : (
-            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><QueryPage
-              platform={platform}
-              snapshot={snapshot}
-              runtimeKind={runtime.data?.kind}
-              settings={settings}
-              semantics={semantics}
-              selectedTable={historicalSelection ? undefined : selectedTable}
-              draftSeed={queryDraftSeed}
-              connectionRevision={activeProfile?.updatedAt}
-              onOpenAiSettings={() => openSettings("ai")}
-              onLocateTable={locateTable}
-              onLocateColumn={locateColumn}
-              onCreateRelationship={openRelationshipCreate}
-              onOpenOntology={ontologySnapshot ? () => { setOntologySelection(undefined); setQuerySubView("ontology"); } : undefined}
+                  <EmptyState title={t("ontology.mysqlVersionRequired")} />
+                )
+              ) : undefined}
               ontology={queryOntologyScope ? {
                 entries: queryOntology.data ?? [], loading: queryOntology.isPending,
                 reload: () => { void queryOntology.refetch(); },
@@ -1962,7 +1956,6 @@ export function App() {
               } : undefined}
             />
             </Suspense>
-            )
           ) : mode === "changes" && !changeSet ? (
             <ChangesEmptyState snapshot={snapshot} desktop={runtime.data?.kind === "desktop"}
               hasPreviousSnapshot={Boolean(recentSnapshots.data?.[1])} loading={recentSnapshots.isPending} error={recentSnapshots.isError}

@@ -301,7 +301,16 @@ fn build_anthropic_payload(
     body
 }
 
+fn is_openai_reasoning_or_gpt5(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-5")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+}
+
 fn build_openai_payload(
+    provider: AgentProviderKind,
     model: &str,
     messages: &[AgentChatMessage],
     temperature: Option<f32>,
@@ -315,11 +324,22 @@ fn build_openai_payload(
         "model": model,
         "messages": msgs,
     });
-    if let Some(temp) = temperature {
+    let reasoning_model = is_openai_reasoning_or_gpt5(model);
+    if let Some(temp) = temperature
+        && !reasoning_model
+    {
         body["temperature"] = json!(temp);
     }
     if let Some(limit) = max_tokens {
-        body["max_tokens"] = json!(limit);
+        let use_completion_tokens = matches!(
+            provider,
+            AgentProviderKind::Openai | AgentProviderKind::Gemini
+        ) || reasoning_model;
+        if use_completion_tokens {
+            body["max_completion_tokens"] = json!(limit);
+        } else {
+            body["max_tokens"] = json!(limit);
+        }
     }
     body
 }
@@ -628,12 +648,12 @@ pub(crate) async fn test_agent_connection(
         }];
         let payload = match input.provider {
             AgentProviderKind::Anthropic => {
-                build_anthropic_payload(model_name, &messages, Some(0.0), Some(16))
+                build_anthropic_payload(model_name, &messages, None, Some(64))
             }
             AgentProviderKind::Openai
             | AgentProviderKind::Gemini
             | AgentProviderKind::OpenaiCompatible => {
-                build_openai_payload(model_name, &messages, Some(0.0), Some(16))
+                build_openai_payload(input.provider, model_name, &messages, None, Some(64))
             }
         };
         let mut req = client.post(chat_url).json(&payload);
@@ -732,9 +752,13 @@ pub(crate) async fn send_agent_chat_completion(
         }
         AgentProviderKind::Openai
         | AgentProviderKind::Gemini
-        | AgentProviderKind::OpenaiCompatible => {
-            build_openai_payload(&model, &input.messages, input.temperature, input.max_tokens)
-        }
+        | AgentProviderKind::OpenaiCompatible => build_openai_payload(
+            input.provider,
+            &model,
+            &input.messages,
+            input.temperature,
+            input.max_tokens,
+        ),
     };
 
     let client = reqwest::Client::builder()
@@ -885,5 +909,41 @@ mod tests {
         assert_eq!(openai_res.finish_reason.as_deref(), Some("stop"));
         assert_eq!(openai_res.input_tokens, Some(20));
         assert_eq!(openai_res.output_tokens, Some(8));
+    }
+
+    #[test]
+    fn builds_modern_provider_token_and_temperature_parameters() {
+        let msgs = vec![AgentChatMessage {
+            role: "user".into(),
+            content: "Reply with OK.".into(),
+        }];
+
+        // OpenAI GPT-5.4 uses max_completion_tokens and omits temperature
+        let gpt5 = build_openai_payload(AgentProviderKind::Openai, "gpt-5.4", &msgs, Some(0.2), Some(64));
+        assert_eq!(gpt5["max_completion_tokens"], 64);
+        assert!(gpt5.get("max_tokens").is_none());
+        assert!(gpt5.get("temperature").is_none());
+
+        // Gemini OpenAI-compatible uses max_completion_tokens
+        let gemini = build_openai_payload(AgentProviderKind::Gemini, "gemini-3.1-pro", &msgs, None, Some(64));
+        assert_eq!(gemini["max_completion_tokens"], 64);
+        assert!(gemini.get("max_tokens").is_none());
+
+        // Custom OpenAI-compatible non-reasoning model keeps max_tokens
+        let custom = build_openai_payload(
+            AgentProviderKind::OpenaiCompatible,
+            "deepseek-chat",
+            &msgs,
+            Some(0.2),
+            Some(64),
+        );
+        assert_eq!(custom["max_tokens"], 64);
+        assert!(custom.get("max_completion_tokens").is_none());
+        assert!(custom.get("temperature").is_some());
+
+        // Anthropic Messages API uses mandatory max_tokens and omits temperature when None
+        let claude = build_anthropic_payload("claude-sonnet-4-6", &msgs, None, Some(64));
+        assert_eq!(claude["max_tokens"], 64);
+        assert!(claude.get("temperature").is_none());
     }
 }
