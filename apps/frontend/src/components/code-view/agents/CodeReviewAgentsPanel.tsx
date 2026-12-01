@@ -37,6 +37,7 @@ const MAX_FILE_CHARS = 12_000;
 const MAX_TOTAL_CONTEXT_CHARS = 28_000;
 
 export function CodeReviewAgentsPanel({
+  layout = "sidebar",
   projectId,
   projectName = "",
   repoKey,
@@ -50,6 +51,7 @@ export function CodeReviewAgentsPanel({
   onOpenModelSettings,
   onOpenInTerminal,
 }: {
+  layout?: "sidebar" | "workspace";
   projectId: string;
   projectName?: string;
   repoKey: string;
@@ -325,7 +327,7 @@ export function CodeReviewAgentsPanel({
   const title = t("codeReview.agents.title");
 
   return (
-    <section className="code-agents-panel" aria-label={title}>
+    <section className="code-agents-panel" data-layout={layout} aria-label={title}>
       <header className="code-review-header">
         <h2>{title}</h2>
         <div className="code-review-header-actions">

@@ -6,7 +6,7 @@
 
 Nodal Studio 提供本地优先的项目智能体工作台。用户在 Code 里确定任务、工作树和版本，选择模型 API 或熟悉的编码 Agent，把方案、改动、审查意见和测试证据串到同一个项目。对涉及数据库的项目，用户可以附上选定的表结构、关系或 SQL 草稿，让方案和代码审查有明确的数据结构依据。
 
-首版入口放在 **Code → Agents**，执行交互沿用 Terminal 或工具原版界面。首版交付多个 API 连接、项目角色预设、单次启动覆盖、外部工具入口，以及用户主动确认的交接和结果回收。顶栏独立 Agents 模式留到出现跨项目查看会话的实际需求时评估。
+首版入口提升为顶栏一等公民 **Agents（智能体）** 主模式（与模型 / 数据库 / 查询 / 代码 / 终端并列），提供全宽项目与任务工作台，执行交互沿用模型 API 对话、Terminal 或工具原版界面。首版交付多个 API 连接、项目角色预设、单次启动覆盖、外部工具入口，以及用户主动确认的交接和结果回收。
 
 现有 Code 已支持查看 Git diff、切换工作树、从项目或工作树打开 Terminal。桌面端已有按数据源配置的 OpenAI-compatible 模型调用和系统凭据库接入，可以复用相关传输、凭据和上下文预览能力。涉及数据库结构查询和 SQL 草稿时，项目任务可通过用户选中的结构证据和 SQL 文本接入 Query 工作流。 [Code 入口](../../apps/frontend/src/components/code-view/CodeReviewWorkspace.tsx) · [Terminal 工作区](../../apps/frontend/src/components/terminal/TerminalWorkspace.tsx) · [AI 设置](../../apps/frontend/src/components/SettingsPage.tsx) · [Query Agent 设计](QUERY_AGENT_DESIGN.md)
 
@@ -70,7 +70,7 @@ flowchart LR
 - **统一存储与协同预留。** 上述 4 类记录统一存入本地 SQLite `workspace_records` 表（schema v8，见 [统一数据存储与同步方案](UNIFIED_STORAGE_AND_SYNC_PLAN.md)），天然携带 `workspace_id`、`owner_id`、`visibility (personal | team)`、`status`、`version` 与 `external_ref_json` 信封，避免另建孤立表或 `localStorage` 键，后续个人跨设备同步、团队共享任务以及 GitHub Issue/PR 关联无需二次迁移。
 - **版本与状态。** 任务历史保存实际启动目标。连接被删除、本机尚未填写 Key 或模型不可用时，角色提示重新选择或补全凭据，用户确认后再发起。模型调用可以显示流式、已完成、已取消或失败。原版工具只在观察到启动后标记「已打开」，结果由用户明确记录。终端退出、工具返回的文本和测试通过各自独立记录。
 - **本地凭据与传输。** Rust 原生层抽象通用的多模型传输层（复用 `ai_chat.rs` 的 HTTP/SSE、超时与取消机制，补充 Claude 原生 Messages API 适配），读取系统凭据库并直连用户配置的供应商。界面只读取凭据状态，诊断日志只记录请求状态等运行信息。修改端点域名时强制重新确认凭据目标，防止密钥误发。模型连接失败时保留任务，供用户重试或明确选择其他连接。
-- **入口落位。** `Settings → 模型连接` 管理全局多供应商连接；`Code → Agents` 作为 Code 左侧 Activity Bar 独立视图（与 Files / Search / Changes / Comments / Extensions 并列），在当前项目上下文内管理角色、任务交接与运行结果。
+- **入口落位。** `Settings → 模型连接` 管理全局多供应商连接；顶栏独立 `Agents（智能体）` 一级模式提供全宽项目与任务工作台，管理项目角色、模型对话、任务交接与审查/测试证据，并支持将审查结果一键导入 Code 的统一「批注与审阅」面板。
 - **上下文范围。** 按项目授权和用户选中的范围读取文件，发送前展示目的地、内容和截断范围。数据库上下文限定为明确选中的结构元数据或 SQL 文本。表行、连接密码和访问令牌在自动上下文之外。SQL 执行沿用 Query 的用户触发和权限检查。外部工具自身的文件访问和联网由该工具及用户配置控制。 [产品隐私边界](../../README.md#privacy-boundary)
 - **写入与并行。** 编辑与命令执行由原版 Agent 承担。Nodal 校验工作树路径再打开指定工具。同一工作树的在途写入任务在交接前给出提示，用户可切换到其他工作树。验收任务以固定提交交接。Git 提交、推送、切换工作树和应用改动由用户在对应入口主动发起。
 - **模块复用。** Code 负责项目、版本和结果导航，Terminal 负责交互式会话，模型调用复用桌面传输与凭据模块。项目记录保存在本地。后续内嵌 ACP 时，从会话建立、流式输出、取消和审批四项能力开始，按工具返回的能力显示动作。 [桌面模型调用](../../apps/desktop/src-tauri/src/ai_chat.rs) · [ACP 标准](https://agentclientprotocol.com/get-started/introduction)

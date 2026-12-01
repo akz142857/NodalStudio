@@ -60,6 +60,7 @@ interface QueryPageProps {
   onLocateColumn?: (table: TableDefinition, columnName: string) => void;
   onCreateRelationship?: (source: TableDefinition, target?: TableDefinition) => void;
   ontology?: { entries: ConfirmedDefinition[]; loading: boolean; reload: () => void; review: (id: string) => void };
+  onOpenOntology?: () => void;
   ddlTarget?: SchemaDdlTarget;
   onSchemaDdlCommitted?: (target: SchemaDdlTarget, capture?: CaptureSnapshotResult) => void;
   savedQueries?: readonly SavedQuery[];
@@ -67,7 +68,7 @@ interface QueryPageProps {
   onSaveQuery?: (name: string, sql: string, id?: string) => SaveQueryOutcome;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ddlTarget, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, onOpenOntology, ddlTarget, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile }: QueryPageProps) {
   const { t: bt } = useI18n();
   const seedId = draftSeed?.sourceId === snapshot?.sourceId && draftSeed?.snapshotId === snapshot?.id
     ? draftSeed?.id : undefined;
@@ -633,6 +634,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       }}>
         <button ref={editorTabRef} type="button" role="tab" id={`${editorId}-sql`} aria-controls={`${editorId}-sql-panel`} aria-selected={!drafting} tabIndex={drafting ? -1 : 0} onClick={showEditor}>{bt("business.sQLEditor")}</button>
         {canOpenCanvas ? <button ref={draftTabRef} type="button" role="tab" id={`${editorId}-draft`} aria-controls={`${editorId}-draft-panel`} aria-selected={drafting} tabIndex={drafting ? 0 : -1} onClick={() => { setDrafting(true); setFocusOutput(false); }}><ActionIcon name="ai" />{bt("agent.aiCanvasTab")}</button> : null}
+        {onOpenOntology ? <button type="button" role="tab" aria-selected={false} onClick={onOpenOntology}><ActionIcon name="relationships" />{bt("ontology.title")}</button> : null}
       </div>
       {drafting && <span className="query-editor-hint">{bt("business.generateADraftThenReviewItInSQLEditor")}</span>}
       {!drafting && savedQuery && onSaveQuery && <button type="button" className="query-document-name" disabled={!canSave}

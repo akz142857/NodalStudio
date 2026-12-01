@@ -1,0 +1,141 @@
+.agents-workspace {
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  background: var(--ds-canvas);
+}
+
+.agents-workspace-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px;
+  border-right: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.agents-workspace-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agents-workspace-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agents-workspace-brand h2 {
+  margin: 0;
+  font-size: var(--ds-text-title);
+  color: var(--ds-ink);
+}
+
+.agents-workspace-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agents-workspace-section h3 {
+  margin: 0;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.agents-workspace-projects {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agents-workspace-project-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ds-ink);
+  font-size: var(--ds-text-control);
+  text-align: left;
+  cursor: pointer;
+}
+
+.agents-workspace-project-btn:hover {
+  background: var(--ds-subtle);
+}
+
+.agents-workspace-project-btn[aria-current="true"] {
+  background: var(--ds-accent-soft);
+  border-color: var(--ds-accent);
+  color: var(--ds-accent);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-workspace-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-workspace-hint {
+  margin: 0;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: 1.5;
+}
+
+.agents-workspace-meta {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--ds-text-caption);
+}
+
+.agents-workspace-meta div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agents-workspace-meta dt {
+  color: var(--ds-secondary);
+}
+
+.agents-workspace-meta dd {
+  margin: 0;
+  color: var(--ds-ink);
+  overflow-wrap: anywhere;
+}
+
+.agents-workspace-toast {
+  margin-top: auto;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-accent);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-workspace-main {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}

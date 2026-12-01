@@ -26,7 +26,6 @@ import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
 import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
-import { CodeReviewAgentsPanel } from "./agents/CodeReviewAgentsPanel";
 import {
   archiveCommittedLineComments,
   isLineCommentOpen,
@@ -90,7 +89,7 @@ const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refres
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
 type CodeSearchProps = { searchAnchor?: RefObject<HTMLButtonElement | null> };
-type ProjectView = "changes" | "files" | "search" | "comments" | "agents" | "extensions";
+type ProjectView = "changes" | "files" | "search" | "comments" | "extensions";
 type NavigatorView = "projects" | ProjectView;
 type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
@@ -164,7 +163,7 @@ interface CodeFileOpenProps {
 }
 
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", onOpenInTerminal, onOpenModelSettings, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", onOpenInTerminal, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -173,7 +172,6 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
-  onOpenModelSettings?: () => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
@@ -381,9 +379,6 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         projectsPanel={panel} showProjects={showProjects} setShowProjects={setShowProjects}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
-        onOpenModelSettings={onOpenModelSettings}
-        onOpenInTerminal={onOpenInTerminal}
-        worktreePath={catalogEntries?.find((entry) => entry.id === project.data?.savedProjectId)?.path ?? null}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
       : panel ? <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}>
@@ -439,7 +434,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onOpenModelSettings, onOpenInTerminal, worktreePath, fileOpenRequest, onConsumeFileOpenRequest }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
   choose: React.ReactNode;
   layoutStore: CodeReviewStore;
   refreshRef: RefObject<(() => void) | undefined>;
@@ -452,9 +447,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   worktreeBusy: boolean;
   focusWorktree: boolean;
   onSwitchWorktree?: (path: string) => void;
-  onOpenModelSettings?: () => void;
-  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
-  worktreePath?: string | null;
   projectSwitcher?: React.ReactNode;
   finderMenu?: FinderMenu;
   revealInFinder?: RevealInFinder;
@@ -1810,7 +1802,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     projects: t("codeReview.projects.title"),
     files: t("codeReview.files"), search: t("codeReview.searchResults"),
     changes: t("codeReview.changesLabel"), comments: t("codeReview.commentsPanel.title"),
-    agents: t("codeReview.agents.title"),
     extensions: t("codeReview.extensions.title"),
   };
   const activitiesAvailable: { view: NavigatorView; icon: ActionIconName }[] = [];
@@ -1819,7 +1810,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   if (api.searchContent) activitiesAvailable.push({ view: "search", icon: "search" });
   if (canCompare) activitiesAvailable.push({ view: "changes", icon: "git" });
   activitiesAvailable.push({ view: "comments", icon: "comment" });
-  activitiesAvailable.push({ view: "agents", icon: "ai" });
   if (extensionsApi) activitiesAvailable.push({ view: "extensions", icon: "extensions" });
   const activities: ExtensionActivity[] = [];
   if (syntaxActivity && syntaxActivity.path === active) activities.push(syntaxActivity.activity);
@@ -1893,19 +1883,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               open(path, entry ? "diff" : "source", entry?.comparison);
             }}
             onCopy={copy} />
-          : view === "agents" ? <CodeReviewAgentsPanel
-            projectId={project.id}
-            projectName={project.name}
-            repoKey={project.key}
-            worktreePath={worktreePath ?? null}
-            activePath={active}
-            changedPaths={allScoped.map((item) => item.path)}
-            baseCommit={changes.data?.git?.baseline ?? project.baseline ?? null}
-            targetCommit={changes.data?.git?.head ?? project.baseline ?? null}
-            api={api}
-            onCopy={copy}
-            onOpenModelSettings={onOpenModelSettings}
-            onOpenInTerminal={onOpenInTerminal} />
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}
