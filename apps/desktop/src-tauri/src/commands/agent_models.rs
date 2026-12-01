@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tauri::State;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{AppState, safe_store_error};
 
@@ -397,33 +397,36 @@ fn parse_provider_response(
 async fn load_agent_secret(
     connection_id: &str,
     cancellation: Option<&CancellationToken>,
-) -> Result<String, String> {
+) -> Result<Zeroizing<String>, String> {
     let account = keyring_account(connection_id);
-    let permit = AGENT_KEYRING_SEMAPHORE
-        .acquire()
+    let permit = tokio::time::timeout(Duration::from_secs(30), AGENT_KEYRING_SEMAPHORE.acquire())
         .await
+        .map_err(|_| "timeout::Keychain lookup timed out.".to_owned())?
         .map_err(|_| "keyring_error::Credential store is unavailable.".to_owned())?;
     let lookup = tokio::task::spawn_blocking(move || {
         let entry = keyring::Entry::new(AGENT_KEYRING_SERVICE, &account)
             .map_err(|_| "keyring_error::Could not access the system keychain.".to_owned())?;
         match entry.get_password() {
-            Ok(secret) if !secret.trim().is_empty() => Ok(secret),
+            Ok(secret) if !secret.trim().is_empty() => Ok(Zeroizing::new(secret)),
             Ok(_) | Err(keyring::Error::NoEntry) => {
                 Err("missing_key::No API key is configured for this connection on this device.".into())
             }
             Err(_) => Err("keyring_error::Could not read the API key from the system keychain.".into()),
         }
     });
+    let timed_lookup = tokio::time::timeout(Duration::from_secs(30), lookup);
     let result = if let Some(token) = cancellation {
         tokio::select! {
             () = token.cancelled() => return Err("cancelled::Request was cancelled.".into()),
-            res = lookup => res,
+            res = timed_lookup => res,
         }
     } else {
-        lookup.await
+        timed_lookup.await
     };
     drop(permit);
-    result.map_err(|_| "keyring_error::Keychain lookup failed.".to_owned())?
+    result
+        .map_err(|_| "timeout::Keychain lookup timed out.".to_owned())?
+        .map_err(|_| "keyring_error::Keychain lookup failed.".to_owned())?
 }
 
 async fn ensure_remote_allowed(state: &AppState) -> Result<(), String> {
@@ -533,7 +536,7 @@ pub(crate) async fn list_agent_connection_models(
     let connection_id = validate_connection_id(&input.connection_id)?;
     let base_url = validate_endpoint_url(&input.endpoint)?;
     ensure_remote_allowed(&state).await?;
-    let mut api_key = load_agent_secret(&connection_id, None).await?;
+    let api_key = load_agent_secret(&connection_id, None).await?;
     let models_url = build_models_url(&base_url, input.provider)?;
 
     let client = reqwest::Client::builder()
@@ -543,14 +546,14 @@ pub(crate) async fn list_agent_connection_models(
     let mut req = client.get(models_url);
     req = match input.provider {
         AgentProviderKind::Anthropic => req
-            .header("x-api-key", &api_key)
+            .header("x-api-key", api_key.as_str())
             .header("anthropic-version", ANTHROPIC_API_VERSION),
         AgentProviderKind::Openai
         | AgentProviderKind::Gemini
-        | AgentProviderKind::OpenaiCompatible => req.bearer_auth(&api_key),
+        | AgentProviderKind::OpenaiCompatible => req.bearer_auth(api_key.as_str()),
     };
     let response = req.send().await;
-    api_key.zeroize();
+    drop(api_key);
 
     let response = response.map_err(|err| {
         if err.is_timeout() {
@@ -601,7 +604,7 @@ pub(crate) async fn test_agent_connection(
     let connection_id = validate_connection_id(&input.connection_id)?;
     let base_url = validate_endpoint_url(&input.endpoint)?;
     ensure_remote_allowed(&state).await?;
-    let mut api_key = load_agent_secret(&connection_id, None).await?;
+    let api_key = load_agent_secret(&connection_id, None).await?;
     let timeout_secs = input.timeout_seconds.unwrap_or(30).clamp(5, 120);
     let started = Instant::now();
 
@@ -636,11 +639,11 @@ pub(crate) async fn test_agent_connection(
         let mut req = client.post(chat_url).json(&payload);
         req = match input.provider {
             AgentProviderKind::Anthropic => req
-                .header("x-api-key", &api_key)
+                .header("x-api-key", api_key.as_str())
                 .header("anthropic-version", ANTHROPIC_API_VERSION),
             AgentProviderKind::Openai
             | AgentProviderKind::Gemini
-            | AgentProviderKind::OpenaiCompatible => req.bearer_auth(&api_key),
+            | AgentProviderKind::OpenaiCompatible => req.bearer_auth(api_key.as_str()),
         };
         req.send().await
     } else {
@@ -648,15 +651,15 @@ pub(crate) async fn test_agent_connection(
         let mut req = client.get(models_url);
         req = match input.provider {
             AgentProviderKind::Anthropic => req
-                .header("x-api-key", &api_key)
+                .header("x-api-key", api_key.as_str())
                 .header("anthropic-version", ANTHROPIC_API_VERSION),
             AgentProviderKind::Openai
             | AgentProviderKind::Gemini
-            | AgentProviderKind::OpenaiCompatible => req.bearer_auth(&api_key),
+            | AgentProviderKind::OpenaiCompatible => req.bearer_auth(api_key.as_str()),
         };
         req.send().await
     };
-    api_key.zeroize();
+    drop(api_key);
 
     let response = response.map_err(|err| {
         if err.is_timeout() {
@@ -718,7 +721,7 @@ pub(crate) async fn send_agent_chat_completion(
         request_id: request_id.clone(),
     };
 
-    let mut api_key = load_agent_secret(&connection_id, Some(&token)).await?;
+    let api_key = load_agent_secret(&connection_id, Some(&token)).await?;
     let chat_url = build_chat_url(&base_url, input.provider)?;
     let timeout_secs = input.timeout_seconds.unwrap_or(90).clamp(10, 300);
     let started = Instant::now();
@@ -741,22 +744,22 @@ pub(crate) async fn send_agent_chat_completion(
     let mut req = client.post(chat_url).json(&payload);
     req = match input.provider {
         AgentProviderKind::Anthropic => req
-            .header("x-api-key", &api_key)
+            .header("x-api-key", api_key.as_str())
             .header("anthropic-version", ANTHROPIC_API_VERSION),
         AgentProviderKind::Openai
         | AgentProviderKind::Gemini
-        | AgentProviderKind::OpenaiCompatible => req.bearer_auth(&api_key),
+        | AgentProviderKind::OpenaiCompatible => req.bearer_auth(api_key.as_str()),
     };
 
     let send_future = req.send();
     let response_result = tokio::select! {
         () = token.cancelled() => {
-            api_key.zeroize();
+            drop(api_key);
             return Err("cancelled::Request was cancelled.".into());
         }
         res = send_future => res,
     };
-    api_key.zeroize();
+    drop(api_key);
 
     let response = response_result.map_err(|err| {
         if err.is_timeout() {

@@ -32,7 +32,41 @@ export interface AgentRoleRecord {
   updatedAt: string;
 }
 
-export type AgentRunStatus = "running" | "completed" | "cancelled" | "failed";
+export type AgentRunStatus = "running" | "opened" | "completed" | "cancelled" | "failed";
+export type AgentTaskStage = "plan" | "develop" | "review" | "test" | "done";
+
+export interface AgentTaskRecord {
+  id: string;
+  repoKey: string;
+  title: string;
+  goal: string;
+  acceptanceCriteria: string;
+  stage: AgentTaskStage;
+  revision: number;
+  /** Local absolute worktree path (device-bound metadata; re-bound on other devices). */
+  deviceWorktreePath: string | null;
+  baseCommit: string | null;
+  targetCommit: string | null;
+  isWorktreeSnapshot: boolean;
+  diffFingerprint: string | null;
+  contextPaths: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentReviewFinding {
+  path: string;
+  line: number | null;
+  verdict: "needsChanges" | "reviewed";
+  summary: string;
+  importedToComments: boolean;
+}
+
+export interface AgentTestEvidence {
+  command: string;
+  passed: boolean;
+  summary: string;
+}
 
 export interface AgentContextItemSummary {
   kind: "file" | "diff" | "note";
@@ -44,9 +78,12 @@ export interface AgentContextItemSummary {
 export interface AgentRunRecord {
   id: string;
   repoKey: string;
+  taskId?: string | null;
+  taskRevision?: number | null;
   roleId: string;
   roleLabel: string;
   mode: AgentRunMode;
+  nativeTool?: AgentNativeTool | null;
   isOverride: boolean;
   connectionId: string | null;
   connectionName: string | null;
@@ -55,9 +92,13 @@ export interface AgentRunRecord {
   endpointHost: string | null;
   baseCommit: string | null;
   targetCommit: string | null;
+  isWorktreeSnapshot?: boolean;
+  diffFingerprint?: string | null;
   prompt: string;
   contextSummary: AgentContextItemSummary[];
   responseText: string | null;
+  reviewFinding?: AgentReviewFinding | null;
+  testEvidence?: AgentTestEvidence | null;
   status: AgentRunStatus;
   errorCode: AgentErrorCode | null;
   errorMessage: string | null;

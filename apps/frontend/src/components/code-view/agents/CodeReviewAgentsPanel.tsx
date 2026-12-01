@@ -12,6 +12,7 @@ import {
 import type { CodeReviewPlatform } from "../../../platform/code-review";
 import { IconButton } from "../../IconButton";
 import { AgentContextPreviewDialog, type PreparedAgentSend } from "./AgentContextPreviewDialog";
+import { AgentHandoffSection } from "./AgentHandoffSection";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   createDefaultRole,
@@ -37,7 +38,9 @@ const MAX_TOTAL_CONTEXT_CHARS = 28_000;
 
 export function CodeReviewAgentsPanel({
   projectId,
+  projectName = "",
   repoKey,
+  worktreePath = null,
   activePath,
   changedPaths,
   baseCommit,
@@ -45,9 +48,12 @@ export function CodeReviewAgentsPanel({
   api,
   onCopy,
   onOpenModelSettings,
+  onOpenInTerminal,
 }: {
   projectId: string;
+  projectName?: string;
   repoKey: string;
+  worktreePath?: string | null;
   activePath?: string;
   changedPaths: readonly string[];
   baseCommit: string | null;
@@ -55,8 +61,10 @@ export function CodeReviewAgentsPanel({
   api: CodeReviewPlatform;
   onCopy: (text: string, notice?: string) => void;
   onOpenModelSettings?: () => void;
+  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
   const { t } = useI18n();
+  const [panelTab, setPanelTab] = useState<"chat" | "handoff">("chat");
   const [connections, setConnections] = useState<AgentConnectionRecord[]>([]);
   const [secretStatuses, setSecretStatuses] = useState<Record<string, boolean>>({});
   const [savedRoles, setSavedRoles] = useState<AgentRoleRecord[]>([]);
@@ -333,6 +341,27 @@ export function CodeReviewAgentsPanel({
       </header>
 
       <div className="code-agents-body">
+        <div className="code-agents-mode-tabs" role="tablist" aria-label={title}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={panelTab === "chat"}
+            className="code-agents-role-chip"
+            onClick={() => setPanelTab("chat")}
+          >
+            {t("codeReview.agents.tabModelChat")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={panelTab === "handoff"}
+            className="code-agents-role-chip"
+            onClick={() => setPanelTab("handoff")}
+          >
+            {t("codeReview.agents.tabHandoff")}
+          </button>
+        </div>
+
         <div className="code-agents-roles" role="tablist" aria-label={t("codeReview.agents.rolesLabel")}>
           {DEFAULT_AGENT_ROLE_KEYS.map((roleKey) => (
             <button
@@ -351,6 +380,22 @@ export function CodeReviewAgentsPanel({
           ))}
         </div>
 
+        {panelTab === "handoff" ? (
+          <AgentHandoffSection
+            projectName={projectName || repoKey}
+            repoKey={repoKey}
+            worktreePath={worktreePath}
+            roleKey={selectedRoleKey}
+            roleLabel={roleLabels[selectedRoleKey]}
+            activePath={activePath}
+            changedPaths={changedPaths}
+            baseCommit={baseCommit}
+            targetCommit={targetCommit}
+            runs={runs}
+            onCopy={onCopy}
+            onOpenInTerminal={onOpenInTerminal}
+          />
+        ) : <>
         {connections.length === 0 ? (
           <div className="code-agents-empty">
             <p className="code-agents-empty-title">{t("codeReview.agents.noConnections")}</p>
@@ -514,6 +559,7 @@ export function CodeReviewAgentsPanel({
             </ul>
           )}
         </div>
+        </>}
       </div>
 
       {prepared && (

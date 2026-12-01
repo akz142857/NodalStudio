@@ -15,10 +15,68 @@
   gap: 12px;
 }
 
-.code-agents-roles {
+.code-agents-roles,
+.code-agents-mode-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.code-agents-handoff {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.code-agents-handoff-header {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.code-agents-handoff-header select {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  font-size: var(--ds-text-control);
+}
+
+.code-agents-task-editor,
+.code-agents-task-card,
+.code-agents-tool-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+}
+
+.code-agents-task-editor input,
+.code-agents-task-editor textarea,
+.code-agents-task-editor select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  font-size: var(--ds-text-control);
+  font-family: inherit;
+}
+
+.code-agents-outdated-pill {
+  padding: 1px 6px;
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid var(--ds-danger);
+  color: var(--ds-danger);
+  font-size: var(--ds-text-caption);
 }
 
 .code-agents-role-chip {

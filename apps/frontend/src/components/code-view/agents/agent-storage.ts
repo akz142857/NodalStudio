@@ -9,6 +9,7 @@ import type {
   AgentRoleKey,
   AgentRoleRecord,
   AgentRunRecord,
+  AgentTaskRecord,
 } from "./agent-types";
 
 export const AGENT_RECORDS_CHANGED_EVENT = "nodalstudio:agent-records-changed";
@@ -17,11 +18,13 @@ export const AGENT_RECORDS_CHANGED_EVENT = "nodalstudio:agent-records-changed";
 // Never writes to localStorage so all desktop persistence stays in SQLite `workspace_records`.
 const memoryConnections = new Map<string, AgentConnectionRecord>();
 const memoryRoles = new Map<string, Map<string, AgentRoleRecord>>();
+const memoryTasks = new Map<string, Map<string, AgentTaskRecord>>();
 const memoryRuns = new Map<string, Map<string, AgentRunRecord>>();
 
 export function resetInMemoryAgentStoreForTests(): void {
   memoryConnections.clear();
   memoryRoles.clear();
+  memoryTasks.clear();
   memoryRuns.clear();
 }
 
@@ -148,6 +151,63 @@ export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
     recordKey: next.id,
     payloadJson: JSON.stringify(next),
   });
+  notifyAgentRecordsChanged();
+}
+
+export async function listAgentTasks(repoKey: string): Promise<AgentTaskRecord[]> {
+  if (!repoKey) return [];
+  if (!isDesktopRecordStoreAvailable()) {
+    const map = memoryTasks.get(repoKey);
+    return map
+      ? [...map.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      : [];
+  }
+  const records = await listWorkspaceRecords("agent_task", repoKey);
+  const parsed: AgentTaskRecord[] = [];
+  for (const record of records) {
+    try {
+      const item = JSON.parse(record.payloadJson) as AgentTaskRecord;
+      if (item && typeof item.id === "string") parsed.push(item);
+    } catch {
+      // Ignore malformed rows.
+    }
+  }
+  return parsed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function saveAgentTask(task: AgentTaskRecord): Promise<void> {
+  const next: AgentTaskRecord = {
+    ...task,
+    title: task.title.trim(),
+    updatedAt: new Date().toISOString(),
+  };
+  if (!isDesktopRecordStoreAvailable()) {
+    let map = memoryTasks.get(next.repoKey);
+    if (!map) {
+      map = new Map();
+      memoryTasks.set(next.repoKey, map);
+    }
+    map.set(next.id, next);
+    notifyAgentRecordsChanged();
+    return;
+  }
+  await upsertWorkspaceRecord({
+    entityType: "agent_task",
+    scopeKey: next.repoKey,
+    recordKey: next.id,
+    status: next.stage === "done" ? "resolved" : "open",
+    payloadJson: JSON.stringify(next),
+  });
+  notifyAgentRecordsChanged();
+}
+
+export async function deleteAgentTask(repoKey: string, taskId: string): Promise<void> {
+  if (!isDesktopRecordStoreAvailable()) {
+    memoryTasks.get(repoKey)?.delete(taskId);
+    notifyAgentRecordsChanged();
+    return;
+  }
+  await deleteWorkspaceRecord("agent_task", repoKey, taskId);
   notifyAgentRecordsChanged();
 }
 

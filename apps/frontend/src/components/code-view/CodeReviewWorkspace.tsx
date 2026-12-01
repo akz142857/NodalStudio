@@ -382,6 +382,8 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
         onOpenModelSettings={onOpenModelSettings}
+        onOpenInTerminal={onOpenInTerminal}
+        worktreePath={catalogEntries?.find((entry) => entry.id === project.data?.savedProjectId)?.path ?? null}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
       : panel ? <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}>
@@ -437,7 +439,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onOpenModelSettings, fileOpenRequest, onConsumeFileOpenRequest }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onOpenModelSettings, onOpenInTerminal, worktreePath, fileOpenRequest, onConsumeFileOpenRequest }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
   choose: React.ReactNode;
   layoutStore: CodeReviewStore;
   refreshRef: RefObject<(() => void) | undefined>;
@@ -451,6 +453,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   focusWorktree: boolean;
   onSwitchWorktree?: (path: string) => void;
   onOpenModelSettings?: () => void;
+  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
+  worktreePath?: string | null;
   projectSwitcher?: React.ReactNode;
   finderMenu?: FinderMenu;
   revealInFinder?: RevealInFinder;
@@ -1891,14 +1895,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             onCopy={copy} />
           : view === "agents" ? <CodeReviewAgentsPanel
             projectId={project.id}
+            projectName={project.name}
             repoKey={project.key}
+            worktreePath={worktreePath ?? null}
             activePath={active}
             changedPaths={allScoped.map((item) => item.path)}
             baseCommit={changes.data?.git?.baseline ?? project.baseline ?? null}
             targetCommit={changes.data?.git?.head ?? project.baseline ?? null}
             api={api}
             onCopy={copy}
-            onOpenModelSettings={onOpenModelSettings} />
+            onOpenModelSettings={onOpenModelSettings}
+            onOpenInTerminal={onOpenInTerminal} />
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}

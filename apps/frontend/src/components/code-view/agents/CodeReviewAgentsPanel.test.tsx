@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CodeReviewPlatform } from "../../../platform/code-review";
+import { loadLineComments } from "../code-review-line-comments";
 import { CodeReviewAgentsPanel } from "./CodeReviewAgentsPanel";
 import { resetInMemoryAgentStoreForTests, saveAgentConnection } from "./agent-storage";
 
@@ -89,5 +90,90 @@ describe("CodeReviewAgentsPanel (Phase A)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByText("Preview Request Context")).not.toBeInTheDocument());
     expect(screen.getByPlaceholderText("Ask the Plan role about this project…")).toHaveValue("Review the service architecture");
+  });
+
+  it("supports Phase B task handoff Markdown, review/test evidence, importing to Code comments, and outdated version badges", async () => {
+    window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+    const onCopy = vi.fn();
+
+    const { rerender } = render(
+      <CodeReviewAgentsPanel
+        projectId="proj-1"
+        projectName="NodalStudio"
+        repoKey="repo-handoff"
+        worktreePath="/tmp/worktree-a"
+        activePath="src/auth.ts"
+        changedPaths={["src/auth.ts"]}
+        baseCommit="1111111111"
+        targetCommit="2222222222"
+        api={mockCodeApi()}
+        onCopy={onCopy}
+      />,
+    );
+
+    // Switch to Tasks & Handoff tab
+    fireEvent.click(screen.getByRole("tab", { name: "Tasks & Handoff" }));
+
+    // Create a task and copy its Handoff Markdown
+    fireEvent.click(await screen.findByRole("button", { name: "New Task" }));
+    fireEvent.change(screen.getByPlaceholderText("Task title (e.g. Implement OAuth refresh)"), {
+      target: { value: "Harden OAuth Refresh" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Goal and implementation constraints…"), {
+      target: { value: "Rotate refresh tokens safely" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Acceptance criteria…"), {
+      target: { value: "All auth tests pass" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Task" }));
+
+    expect(await screen.findByText("Harden OAuth Refresh")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Copy Handoff Markdown" }));
+    expect(onCopy).toHaveBeenCalledWith(
+      expect.stringContaining("# Handoff: Harden OAuth Refresh (rev 1)"),
+      "Copied handoff Markdown to clipboard.",
+    );
+
+    // Record a review finding and import it into Code's unified line comments
+    fireEvent.click(screen.getByRole("button", { name: "Record Review" }));
+    fireEvent.change(screen.getByPlaceholderText("Line number (optional)"), { target: { value: "18" } });
+    fireEvent.change(screen.getByPlaceholderText("Review finding or requested change…"), {
+      target: { value: "Verify token expiry skew" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Result" }));
+
+    const importBtn = await screen.findByRole("button", { name: "Import to Code Comments" });
+    fireEvent.click(importBtn);
+    expect(await screen.findByText("Imported to Code Comments")).toBeVisible();
+    const comments = loadLineComments("repo-handoff", "src/auth.ts");
+    expect(comments).toHaveLength(1);
+    expect(comments[0]?.line).toBe(18);
+    expect(comments[0]?.text).toContain("Verify token expiry skew");
+
+    // Record a test result
+    fireEvent.click(screen.getByRole("button", { name: "Record Test" }));
+    fireEvent.change(screen.getByPlaceholderText("Test command (e.g. pnpm test)"), {
+      target: { value: "pnpm test auth" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Result" }));
+    expect(await screen.findByText("pnpm test auth")).toBeVisible();
+
+    // Advance HEAD commit -> task & previous evidence show "Based on older version"
+    rerender(
+      <CodeReviewAgentsPanel
+        projectId="proj-1"
+        projectName="NodalStudio"
+        repoKey="repo-handoff"
+        worktreePath="/tmp/worktree-a"
+        activePath="src/auth.ts"
+        changedPaths={[]}
+        baseCommit="1111111111"
+        targetCommit="3333333333"
+        api={mockCodeApi()}
+        onCopy={onCopy}
+      />,
+    );
+    expect((await screen.findAllByText("Based on older version")).length).toBeGreaterThanOrEqual(2);
+    window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
   });
 });

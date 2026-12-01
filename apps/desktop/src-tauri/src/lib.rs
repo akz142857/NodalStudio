@@ -2515,6 +2515,8 @@ pub fn run() {
                 commands::agent_models::test_agent_connection,
                 commands::agent_models::send_agent_chat_completion,
                 commands::agent_models::cancel_agent_chat_request,
+                commands::agent_tools::detect_native_agent_tools,
+                commands::agent_tools::launch_native_agent_tool,
                 code_view::search::search_code_review_content,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
