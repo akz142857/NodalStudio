@@ -637,7 +637,7 @@ pub(crate) async fn run_agent_cli_turn(
 }
 
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
 pub(crate) fn cancel_agent_cli_turn(
     state: State<'_, AgentCliState>,
     request_id: String,

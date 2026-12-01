@@ -5,11 +5,11 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "mac-app-store"))]
 use std::path::{Path, PathBuf};
-#[cfg(not(feature = "mac-app-store"))]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 use std::process::Stdio;
 #[cfg(not(feature = "mac-app-store"))]
 use std::sync::OnceLock;
-#[cfg(not(feature = "mac-app-store"))]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

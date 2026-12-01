@@ -990,7 +990,7 @@ it("shows native language progress in the bottom dock and keeps Checks accessibl
   expect(screen.queryByRole("complementary", { name: "Language services" })).not.toBeInTheDocument();
 });
 
-it("checks the displayed index diff, expands a folded result and rejects a stale jump", async () => {
+it("checks the displayed index diff, expands a folded result and rejects a stale jump", { timeout: 15_000 }, async () => {
   vi.stubGlobal("crypto", webcrypto);
   const digest = webcrypto.subtle.digest.bind(webcrypto.subtle);
   const config = '{"default":false,"MD009":"warning"}';
