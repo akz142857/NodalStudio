@@ -90,6 +90,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 22px;
 }
 
 .agents-workspace-section h3 {
@@ -611,6 +612,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 20px;
 }
 
 .agents-workspace-dock-header h3 {
@@ -682,7 +684,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-height: 18px;
   font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
   color: var(--ds-secondary);
 }
 
