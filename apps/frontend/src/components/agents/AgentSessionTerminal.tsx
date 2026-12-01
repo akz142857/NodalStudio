@@ -8,10 +8,11 @@ import { parseTerminalError, type TerminalPlatform } from "../../platform/termin
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
 import { readTerminalFontFamily, readTerminalTheme } from "../terminal/terminal-theme";
 
-const TOOL_CLI_COMMAND: Record<Exclude<AgentNativeTool, "antigravity">, string> = {
+const TOOL_CLI_COMMAND: Record<AgentNativeTool, string> = {
   codex: "codex",
   claude_code: "claude",
   gemini_cli: "gemini",
+  antigravity: "agy",
   opencode: "opencode",
 };
 
@@ -31,7 +32,7 @@ export function AgentSessionTerminal({
   onCopyFallback,
 }: {
   terminalApi?: TerminalPlatform;
-  tool: Exclude<AgentNativeTool, "antigravity">;
+  tool: AgentNativeTool;
   cwd: string;
   visible: boolean;
   colorMode?: "light" | "dark";

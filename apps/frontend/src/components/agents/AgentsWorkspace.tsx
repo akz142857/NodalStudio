@@ -10,7 +10,6 @@ import {
 import { parseAgentError } from "../../platform/agent-models";
 import {
   detectNativeAgentTools,
-  launchNativeAgentTool,
   type NativeAgentToolStatus,
 } from "../../platform/agent-tools";
 import type { CodeReviewPlatform, CodeReviewProject } from "../../platform/code-review";
@@ -80,10 +79,6 @@ interface LiveTurnStream {
   prompt: string;
   text: string;
   toolsUsed: string[];
-}
-
-function isCliTool(tool: AgentNativeTool): tool is Exclude<AgentNativeTool, "antigravity"> {
-  return tool !== "antigravity";
 }
 
 function buildContextPromptSuffix(params: {
@@ -269,7 +264,7 @@ export function AgentsWorkspace({
   }, []);
 
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
-    const preferredOrder: AgentNativeTool[] = ["codex", "claude_code", "gemini_cli", "opencode", "antigravity"];
+    const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "gemini_cli", "opencode"];
     for (const id of preferredOrder) {
       if (nativeTools.some((tool) => tool.id === id && tool.available)) {
         return id;
@@ -385,7 +380,7 @@ export function AgentsWorkspace({
 
   async function executeStreamingTurn(params: {
     session: AgentRoleRecord;
-    tool: Exclude<AgentNativeTool, "antigravity">;
+    tool: AgentNativeTool;
     userMessage: string;
   }) {
     if (!activeWorktreePath) return;
@@ -517,29 +512,12 @@ export function AgentsWorkspace({
     setHandoffNote("");
     setHandoffOpen(false);
 
-    if (isCliTool(handoffTool) && activeWorktreePath && viewMode === "chat") {
+    if (activeWorktreePath && viewMode === "chat") {
       await executeStreamingTurn({
         session: nextSession,
         tool: handoffTool,
         userMessage: combinedPrompt,
       });
-    } else if (handoffTool === "antigravity" && activeWorktreePath) {
-      try {
-        const res = await launchNativeAgentTool("antigravity", activeWorktreePath);
-        showToast(res.message, "ok");
-      } catch (error) {
-        showToast(parseAgentError(error).message, "error");
-      }
-    }
-  }
-
-  async function handleOpenAntigravityApp() {
-    if (!activeWorktreePath) return;
-    try {
-      const res = await launchNativeAgentTool("antigravity", activeWorktreePath);
-      showToast(res.message, "ok");
-    } catch (error) {
-      showToast(parseAgentError(error).message, "error");
     }
   }
 
@@ -596,7 +574,6 @@ export function AgentsWorkspace({
   const hasDbSelection = dbSelection.selectedViewIds.length > 0
     || dbSelection.selectedTableIds.length > 0
     || dbSelection.selectedOntologyIds.length > 0;
-  const cliSessionsToKeepAlive = effectiveSessions.filter((s) => isCliTool(s.nativeTool ?? defaultNativeTool));
   const starterPrompts = [
     t("agentsWorkspace.starter.plan"),
     t("agentsWorkspace.starter.review"),
@@ -734,28 +711,26 @@ export function AgentsWorkspace({
               ))}
             </select>
 
-            {isCliTool(activeTool) && (
-              <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "chat"}
-                  onClick={() => setViewMode("chat")}
-                >
-                  {t("agentsWorkspace.viewModeChat")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "terminal"}
-                  onClick={() => setViewMode("terminal")}
-                >
-                  {t("agentsWorkspace.viewModeTerminal")}
-                </button>
-              </div>
-            )}
+            <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "chat"}
+                onClick={() => setViewMode("chat")}
+              >
+                {t("agentsWorkspace.viewModeChat")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "terminal"}
+                onClick={() => setViewMode("terminal")}
+              >
+                {t("agentsWorkspace.viewModeTerminal")}
+              </button>
+            </div>
 
-            {isCliTool(activeTool) && viewMode === "terminal" && (
+            {viewMode === "terminal" && (
               <Button type="button" size="small" onClick={handleInjectIntoTerminal}>
                 {t("agentsWorkspace.injectContext")}
               </Button>
@@ -857,22 +832,9 @@ export function AgentsWorkspace({
                 </Button>
               </div>
             </div>
-          ) : activeTool === "antigravity" ? (
-            <div className="agents-workspace-empty-stage">
-              <div className="agents-workspace-empty-icon" aria-hidden="true">
-                <ActionIcon name="ai" />
-              </div>
-              <h3>Google Antigravity</h3>
-              <p>{t("agentsWorkspace.antigravityAppNote")}</p>
-              <div className="agents-workspace-empty-actions">
-                <Button type="button" variant="primary" size="small" onClick={() => void handleOpenAntigravityApp()}>
-                  {t("agentsWorkspace.openAntigravityApp")}
-                </Button>
-              </div>
-            </div>
           ) : (
             <>
-              {/* Streaming Apple-Native Chat Mode (Default for Codex / Claude Code / OpenCode) */}
+              {/* Streaming Apple-Native Chat Mode (Default for Codex / Antigravity / Claude Code / Gemini CLI / OpenCode) */}
               {viewMode === "chat" && (
                 <div className="agents-chat-studio">
                   <div className="agents-chat-stream">
@@ -1027,9 +989,8 @@ export function AgentsWorkspace({
               )}
 
               {/* Optional Embedded Live Terminal Mode (kept alive when opened) */}
-              {viewMode === "terminal" && cliSessionsToKeepAlive.map((session) => {
+              {viewMode === "terminal" && effectiveSessions.map((session) => {
                 const tool = session.nativeTool ?? defaultNativeTool;
-                if (!isCliTool(tool)) return null;
                 return (
                   <AgentSessionTerminal
                     key={`${session.id}:${tool}:${activeWorktreePath}`}

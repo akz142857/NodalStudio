@@ -184,9 +184,11 @@ pub(crate) fn build_cli_args(
             args.extend(["--".into(), prompt.into()]);
         }
         AgentNativeToolKind::Antigravity => {
-            return Err(
-                "unsupported_tool::Google Antigravity runs as a desktop application; select Codex, Claude Code, or OpenCode for inline streaming sessions.".into(),
-            );
+            args.extend(["-p".into(), "--output-format".into(), "stream-json".into()]);
+            if let Some(sid) = validated_sid {
+                args.extend(["--resume".into(), sid.into()]);
+            }
+            args.extend(["--".into(), prompt.into()]);
         }
     }
     Ok(args)
@@ -357,6 +359,8 @@ pub(crate) fn parse_cli_output_line(
     if let Some(session_id) = val
         .get("session_id")
         .or_else(|| val.get("sessionID"))
+        .or_else(|| val.get("conversation_id"))
+        .or_else(|| val.get("conversationId"))
         .or_else(|| val.get("thread_id"))
         .and_then(|v| v.as_str())
         .and_then(|s| validate_provider_session_id(s).ok())
@@ -371,11 +375,12 @@ pub(crate) fn parse_cli_output_line(
     }
 
     match tool {
-        AgentNativeToolKind::ClaudeCode => parse_claude_json(request_id, &val, &mut events),
+        AgentNativeToolKind::ClaudeCode | AgentNativeToolKind::Antigravity => {
+            parse_claude_json(request_id, &val, &mut events);
+        }
         AgentNativeToolKind::Codex => parse_codex_json(request_id, &val, &mut events),
         AgentNativeToolKind::GeminiCli => parse_gemini_json(request_id, &val, &mut events),
         AgentNativeToolKind::Opencode => parse_opencode_json(request_id, &val, &mut events),
-        AgentNativeToolKind::Antigravity => {}
     }
 
     events
@@ -640,6 +645,12 @@ mod tests {
             build_cli_args(AgentNativeToolKind::Opencode, "test", Some("oc_9")).unwrap();
         assert!(opencode_args.contains(&"--session".to_string()));
         assert_eq!(opencode_args[opencode_args.len() - 2], "--");
+
+        let agy_args =
+            build_cli_args(AgentNativeToolKind::Antigravity, "review diff", Some("conv_7")).unwrap();
+        assert!(agy_args.contains(&"--resume".to_string()));
+        assert!(agy_args.contains(&"stream-json".to_string()));
+        assert_eq!(agy_args[agy_args.len() - 2], "--");
     }
 
     #[test]
