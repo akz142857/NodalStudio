@@ -8,6 +8,7 @@ export interface SegmentedOption<T extends string> {
   /** Native tooltip, typically the reason a segment is disabled. */
   title?: string;
   ariaKeyShortcuts?: string;
+  shortcutBadge?: string;
 }
 
 interface SegmentedProps<T extends string> {
@@ -18,6 +19,8 @@ interface SegmentedProps<T extends string> {
   onChange: (value: T) => void;
   /** Extra class on the container, for per-instance sizing. */
   className?: string;
+  /** Shows floating keycap shortcut badges (e.g. when holding Command/Ctrl). */
+  showShortcutBadges?: boolean;
 }
 
 /**
@@ -32,6 +35,7 @@ export function Segmented<T extends string>({
   options,
   onChange,
   className,
+  showShortcutBadges = false,
 }: SegmentedProps<T>) {
   const enabled = options.filter((option) => !option.disabled);
   const focusValue = enabled.some((option) => option.value === value) ? value : enabled[0]?.value;
@@ -69,6 +73,11 @@ export function Segmented<T extends string>({
         >
           {option.icon && <ActionIcon name={option.icon} />}
           {option.label}
+          {showShortcutBadges && option.shortcutBadge && !option.disabled && (
+            <kbd className="segmented-shortcut-badge" aria-hidden="true">
+              {option.shortcutBadge}
+            </kbd>
+          )}
         </button>
       ))}
     </div>

@@ -221,9 +221,9 @@ impl Default for AppearanceSettings {
             high_contrast_relations: false,
             color_blind_palette: false,
             left_sidebar_expanded: true,
-            left_sidebar_width: 272,
+            left_sidebar_width: 322,
             right_sidebar_expanded: false,
-            right_sidebar_width: 300,
+            right_sidebar_width: 280,
             restore_sidebar_state: true,
         }
     }

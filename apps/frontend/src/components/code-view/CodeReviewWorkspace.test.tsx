@@ -716,6 +716,10 @@ it("uses Code shortcuts for navigation and keeps untitled text out of project fi
   expect(tabs.getByRole("button", { name: "main.py" })).toHaveAttribute("aria-current", "true");
   shortcut("next-tab");
   expect(tabs.getByRole("button", { name: "Untitled-1" })).toHaveAttribute("aria-current", "true");
+  act(() => { window.dispatchEvent(new CustomEvent("nodalstudio:code-select-tab", { cancelable: true, detail: { index: 0, last: false } })); });
+  expect(tabs.getByRole("button", { name: "main.py" })).toHaveAttribute("aria-current", "true");
+  act(() => { window.dispatchEvent(new CustomEvent("nodalstudio:code-select-tab", { cancelable: true, detail: { index: 8, last: true } })); });
+  expect(tabs.getByRole("button", { name: "Untitled-1" })).toHaveAttribute("aria-current", "true");
   fireEvent.click(tabs.getByRole("button", { name: "main.py" }));
   await screen.findByRole("textbox", { name: "main.py" });
   fireEvent.click(tabs.getByRole("button", { name: "Untitled-1" }));

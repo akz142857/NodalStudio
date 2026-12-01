@@ -218,6 +218,44 @@ function LockFileIcon() {
   );
 }
 
+export function CodeFolderIcon({ open = false, className }: { open?: boolean; className?: string }) {
+  const classes = ["code-file-icon", "code-folder-icon", className].filter(Boolean).join(" ");
+  if (open) {
+    return (
+      <svg className={classes} aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16" fill="none">
+        <path
+          d="M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.08 4.1H12.75C13.58 4.1 14.25 4.77 14.25 5.6V6.25H3.85C3.13 6.25 2.51 6.75 2.36 7.45L1.75 10.25V4.25Z"
+          fill="currentColor"
+          fillOpacity="0.22"
+          stroke="currentColor"
+          strokeWidth="1.2"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M2.45 7.4C2.58 6.79 3.12 6.35 3.74 6.35H13.52C14.22 6.35 14.74 7 14.58 7.68L13.68 11.75C13.54 12.37 12.99 12.8 12.36 12.8H3.06C2.28 12.8 1.69 12.1 1.84 11.34L2.45 7.4Z"
+          fill="currentColor"
+          fillOpacity="0.32"
+          stroke="currentColor"
+          strokeWidth="1.2"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg className={classes} aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M1.75 4.25C1.75 3.42 2.42 2.75 3.25 2.75H6.15C6.53 2.75 6.89 2.9 7.16 3.17L8.08 4.1H12.75C13.58 4.1 14.25 4.77 14.25 5.6V11.75C14.25 12.58 13.58 13.25 12.75 13.25H3.25C2.42 13.25 1.75 12.58 1.75 11.75V4.25Z"
+        fill="currentColor"
+        fillOpacity="0.22"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function CodeFileIcon({ path }: { path: string }) {
   const filename = (path.replaceAll("\\", "/").split("/").pop() ?? path).toLowerCase();
   const ext = fileExtension(filename);

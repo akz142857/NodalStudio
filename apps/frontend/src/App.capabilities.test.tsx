@@ -81,15 +81,18 @@ describe("App capability integration", () => {
       const navigation = within(screen.getByRole("group", { name: "View mode" }));
       const code = navigation.getByRole("button", { name: "Code" });
       const terminal = navigation.getByRole("button", { name: "Terminal" });
-      expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+5");
-      expect(terminal).toHaveAttribute("aria-keyshortcuts", "Meta+6");
+      const agents = navigation.getByRole("button", { name: "Agents" });
+      expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+4");
+      expect(terminal).toHaveAttribute("aria-keyshortcuts", "Meta+5");
+      expect(agents).toHaveAttribute("aria-keyshortcuts", "Meta+6");
       fireEvent.keyDown(document.body, { key: "P", metaKey: true, shiftKey: true });
       const palette = within(screen.getByRole("dialog", { name: "Command palette" }));
-      expect(palette.getByRole("option", { name: "Code Review" })).toHaveTextContent("⌘5");
-      expect(palette.getByRole("option", { name: "Terminal" })).toHaveTextContent("⌘6");
+      expect(palette.getByRole("option", { name: "Code Review" })).toHaveTextContent("⌘4");
+      expect(palette.getByRole("option", { name: "Terminal" })).toHaveTextContent("⌘5");
+      expect(palette.getByRole("option", { name: "Open Agents" })).toHaveTextContent("⌘6");
       fireEvent.keyDown(palette.getByRole("combobox"), { key: "Escape" });
       const headerToggle = screen.getByRole("button", { name: /collapse left sidebar/i });
-      expect(fireEvent.keyDown(document.body, { key: "5", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(document.body, { key: "4", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.queryByRole("combobox", { name: "Search schema" })).not.toBeInTheDocument();
       const review = await screen.findByRole("region", { name: "Code Review" });
@@ -132,7 +135,7 @@ describe("App capability integration", () => {
       fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
       const draft = await screen.findByRole("textbox", { name: "Untitled-1" });
       draft.focus();
-      expect(fireEvent.keyDown(draft, { key: "6", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(draft, { key: "5", metaKey: true })).toBe(false);
       expect(terminal).toHaveAttribute("aria-pressed", "true");
       const terminalInput = await screen.findByRole("textbox", { name: "Terminal input" });
       terminalInput.focus();
@@ -143,9 +146,11 @@ describe("App capability integration", () => {
       const details = screen.getByRole("complementary", { name: "Session details" });
       expect(detailsToggle).toHaveAttribute("aria-controls", details.id);
       expect(detailsToggle).toHaveAccessibleName("Hide Terminal details");
-      expect(fireEvent.keyDown(terminalInput, { key: "5", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(terminalInput, { key: "4", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.getByRole("button", { name: "Show Code sidebar" })).toHaveAttribute("aria-expanded", "false");
+      expect(fireEvent.keyDown(document.body, { key: "6", metaKey: true })).toBe(false);
+      expect(agents).toHaveAttribute("aria-pressed", "true");
     } finally {
       Reflect.deleteProperty(platform, "codeReview");
       Reflect.deleteProperty(platform, "terminal");
@@ -306,38 +311,45 @@ describe("App capability integration", () => {
     expect(button.querySelector(".connection-folder-badge")).not.toBeInTheDocument();
   });
   it.each([
-    { platform: "MacIntel", modifier: "metaKey", shortcut: "Meta", hint: "⌘2" },
-    { platform: "Win32", modifier: "ctrlKey", shortcut: "Control", hint: "Ctrl+2" },
-  ])("switches workspaces from the SQL editor on $platform", async ({ platform, modifier, shortcut, hint }) => {
+    { platform: "MacIntel", modifier: "metaKey", modifierKey: "Meta", shortcut: "Meta", hint: "⌘2" },
+    { platform: "Win32", modifier: "ctrlKey", modifierKey: "Control", shortcut: "Control", hint: "Ctrl+2" },
+  ])("switches workspaces from the SQL editor on $platform", async ({ platform, modifier, modifierKey, shortcut, hint }) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
     await mount("desktop");
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
-    expect(fireEvent.keyDown(document.body, { key: "2", [modifier]: true })).toBe(true);
     expect(navigation.queryByRole("button", { name: "Ontology" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Load PostgreSQL fixture" }));
     const model = navigation.getByRole("button", { name: "Model" });
-    const ontology = navigation.getByRole("button", { name: "Ontology" });
     const database = navigation.getByRole("button", { name: "Database" });
     const query = navigation.getByRole("button", { name: "Query" });
+    const agents = navigation.getByRole("button", { name: "Agents" });
     expect(model).toHaveAttribute("aria-keyshortcuts", `${shortcut}+1`);
-    expect(ontology).toHaveAttribute("aria-keyshortcuts", `${shortcut}+2`);
-    expect(database).toHaveAttribute("aria-keyshortcuts", `${shortcut}+3`);
-    expect(query).toHaveAttribute("aria-keyshortcuts", `${shortcut}+4`);
-    expect(fireEvent.keyDown(document.body, { key: "3", [modifier]: true })).toBe(false);
+    expect(database).toHaveAttribute("aria-keyshortcuts", `${shortcut}+2`);
+    expect(query).toHaveAttribute("aria-keyshortcuts", `${shortcut}+3`);
+    expect(agents).toHaveAttribute("aria-keyshortcuts", `${shortcut}+6`);
+    expect(fireEvent.keyDown(document.body, { key: "2", [modifier]: true })).toBe(false);
     expect(database).toHaveAttribute("aria-pressed", "true");
-    expect(fireEvent.keyDown(document.body, { key: "4", [modifier]: true })).toBe(false);
+    expect(fireEvent.keyDown(document.body, { key: "3", [modifier]: true })).toBe(false);
     expect(query).toHaveAttribute("aria-pressed", "true");
     const editor = await screen.findByRole("textbox", { name: "SQL editor" });
     expect(fireEvent.keyDown(editor, { key: "2", [modifier === "metaKey" ? "ctrlKey" : "metaKey"]: true })).toBe(true);
     expect(fireEvent.keyDown(editor, { key: "2", [modifier]: true })).toBe(false);
-    expect(ontology).toHaveAttribute("aria-pressed", "true");
+    expect(database).toHaveAttribute("aria-pressed", "true");
     expect(fireEvent.keyDown(document.body, { key: "1", [modifier]: true })).toBe(false);
     expect(model).toHaveAttribute("aria-pressed", "true");
     fireEvent.keyDown(document.body, { key: "P", [modifier]: true, shiftKey: true });
-    const option = screen.getByRole("option", { name: "Open Ontology" });
+    const option = screen.getByRole("option", { name: "Open Database" });
     expect(option).toHaveTextContent(hint);
     fireEvent.click(option);
-    expect(ontology).toHaveAttribute("aria-pressed", "true");
+    expect(database).toHaveAttribute("aria-pressed", "true");
+
+    // Holding Command/Ctrl reveals floating shortcut badges on top-level workspace tabs.
+    fireEvent.keyDown(window, { key: modifierKey, [modifier]: true });
+    await waitFor(() => {
+      expect(database.querySelector(".segmented-shortcut-badge")).toHaveTextContent(hint);
+    });
+    fireEvent.keyUp(window, { key: modifierKey });
+    expect(database.querySelector(".segmented-shortcut-badge")).not.toBeInTheDocument();
   });
   it("leaves the browser’s numbered tab shortcut available in the web viewer", async () => {
     await mount("web");
@@ -402,7 +414,7 @@ describe("App capability integration", () => {
     fireEvent.keyDown(options().getByRole("combobox"), { key: "Escape" });
 
     fireEvent.click(screen.getByRole("button", { name: "Load PostgreSQL fixture" }));
-    fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
     openPalette();
     expect(options().getByRole("option", { name: "Refresh schema" })).toHaveTextContent(/(?:⌘|Ctrl\+)R/);
     expect(options().queryByRole("option", { name: /fit.*canvas/i })).not.toBeInTheDocument();

@@ -2464,6 +2464,7 @@ pub fn run() {
                 get_runtime_info,
                 #[cfg(target_os = "macos")]
                 get_system_accent,
+                startup_window::set_window_theme_background,
                 purchase::get_purchase_status,
                 purchase::restore_app_purchase,
                 purchase::open_app_store,

@@ -1,6 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
+import { useResolvedTheme } from "../../design-system/theme";
 import { useI18n } from "../../i18n";
 import {
   cancelAgentCliTurn,
@@ -12,11 +13,23 @@ import {
   detectNativeAgentTools,
   type NativeAgentToolStatus,
 } from "../../platform/agent-tools";
-import type { CodeReviewPlatform, CodeReviewProject } from "../../platform/code-review";
+import type {
+  CodeFinderAction,
+  CodeFinderTarget,
+  CodeReviewPlatform,
+  CodeReviewProject,
+} from "../../platform/code-review";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
+import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
+import { IconButton } from "../IconButton";
+import { SidebarRail } from "../SidebarRail";
+import type { SchemaObjectMenuAction } from "../SchemaObjectMenu";
+import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "../code-view/CodeProjectsPanel";
+import "../code-view/code-review.css";
+import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   createLeadAgent,
@@ -110,27 +123,47 @@ function buildContextPromptSuffix(params: {
 export function AgentsWorkspace({
   codeReview,
   terminal,
+  terminalSettings,
+  codeNavigation,
+  allowFinder = false,
+  allowFinderReveal = allowFinder,
+  visible = true,
   snapshot,
   semantics,
   ontologyDefinitions = [],
   sidebarId,
   sidebarOpen = true,
+  setSidebarOpen,
   contextDockId,
   contextDockOpen = true,
+  onOpenInTerminal,
 }: {
   codeReview?: CodeReviewPlatform;
   terminal?: TerminalPlatform;
+  terminalSettings?: TerminalSettings;
+  codeNavigation?: TerminalCodeNavigation;
+  allowFinder?: boolean;
+  allowFinderReveal?: boolean;
+  visible?: boolean;
   snapshot?: DatabaseSnapshot;
   semantics?: SemanticBundle;
   ontologyDefinitions?: readonly ConfirmedDefinition[];
   sidebarId?: string;
   sidebarOpen?: boolean;
+  setSidebarOpen?: (open: boolean) => void;
   contextDockId?: string;
   contextDockOpen?: boolean;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const colorMode = useResolvedTheme();
+  const queryClient = useQueryClient();
+  const [sidebarView, setSidebarView] = useState<"projects" | "sessions">("projects");
+  const [leftWidth, setLeftWidth] = useState(280);
+  const [dockWidth, setDockWidth] = useState(280);
+  const [projectFilter, setProjectFilter] = useState("");
+  const projectScrollTopRef = useRef(0);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(LEAD_AGENT_ID);
   const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
@@ -201,7 +234,14 @@ export function AgentsWorkspace({
     retry: false,
   });
 
-  const savedProjects = savedProjectsQuery.data?.projects ?? [];
+  const catalogEntries = savedProjectsQuery.data?.projects;
+  const savedProjects = useMemo(() => {
+    if (!catalogEntries) return [];
+    const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
+    return [...catalogEntries].sort((a, b) => collator.compare(a.name, b.name)
+      || collator.compare(a.path, b.path) || a.id.localeCompare(b.id));
+  }, [catalogEntries, locale]);
+  const savedGroups = savedProjectsQuery.data?.groups ?? [];
   const activeWorktreePath = activeProject?.savedProjectId
     ? (savedProjects.find((p) => p.id === activeProject.savedProjectId)?.path ?? null)
     : null;
@@ -346,18 +386,74 @@ export function AgentsWorkspace({
     showToast(notice ?? t("codeReview.copied"), "ok");
   }, [showToast, t]);
 
-  async function handleSelectProject(savedId: string) {
-    if (!codeReview?.projects) return;
-    await codeReview.projects.open(savedId);
-    void currentProjectQuery.refetch();
-  }
+  const library = codeReview?.projects;
+  const finder = allowFinder ? codeReview?.finder : undefined;
+  const finderReveal = allowFinderReveal ? codeReview?.finder : undefined;
 
-  async function handleOpenProjectFolder() {
-    if (!codeReview) return;
-    const chosen = await codeReview.choose();
-    if (chosen) {
-      await Promise.all([savedProjectsQuery.refetch(), currentProjectQuery.refetch()]);
+  const {
+    mutate: manageProject,
+    mutateAsync: manageProjectAsync,
+    isPending: projectBusy,
+    error: projectActionError,
+    variables: lastProjectAction,
+  } = useMutation({
+    mutationFn: async (input: ProjectAction) => {
+      if (!codeReview) return undefined;
+      if (input.kind === "add") return codeReview.choose();
+      if (input.kind === "open") return library?.open(input.id);
+      if (input.kind === "relocate") return library?.relocate(input.id);
+      if (input.kind === "remove") return library?.remove(input.id);
+      if (input.kind === "pin") await library?.pin(input.id, input.pinned);
+      if (input.kind === "group") await library?.editGroups(input.input);
+      if (input.kind === "pasteProjects" && finder) {
+        try {
+          const result = await finder.addProjects();
+          if (result.added) showToast(t("codeReview.files.pastedCount", { count: result.added }), "ok");
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+        }
+      }
+      return undefined;
+    },
+    onSuccess: async (result, input) => {
+      if (result || input.kind === "remove") {
+        queryClient.setQueryData(codeReviewKeys.current, result ?? null);
+      }
+      if (library) await queryClient.invalidateQueries({ queryKey: codeReviewKeys.projects });
+    },
+  });
+
+  const runFinder = useCallback(async (target: CodeFinderTarget, action: CodeFinderAction) => {
+    const native = action === "reveal" ? finderReveal : finder;
+    if (!native) return;
+    try {
+      const result = await native.act(target, action);
+      if (action === "copy") showToast(t("codeReview.copied"), "ok");
+      if (action === "paste" && result.added) {
+        showToast(t("codeReview.files.pastedCount", { count: result.added }), "ok");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
     }
+  }, [finder, finderReveal, showToast, t]);
+
+  const hasFinderMenu = Boolean(finder || finderReveal || onOpenInTerminal);
+  const projectFinderActions = useCallback((id: string): SchemaObjectMenuAction[] => {
+    const target: CodeFinderTarget = { kind: "project", id };
+    const saved = savedProjects.find((entry) => entry.id === id);
+    const showTerminal = Boolean(onOpenInTerminal && saved);
+    return [
+      ...(finderReveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: () => void runFinder(target, "reveal") }] : []),
+      ...(showTerminal ? [{ label: t("codeReview.files.openInTerminal"), separatorBefore: !finderReveal, run: () => { if (saved) onOpenInTerminal?.({ cwd: saved.path }); } }] : []),
+      ...(finder ? [
+        { label: t("codeReview.files.copyItem"), run: () => void runFinder(target, "copy") },
+        { label: t("codeReview.files.pasteItem"), run: () => void runFinder(target, "paste") },
+      ] : []),
+    ];
+  }, [finder, finderReveal, onOpenInTerminal, runFinder, savedProjects, t]);
+
+  function handleOpenProjectFolder() {
+    manageProject({ kind: "add" });
   }
 
   async function handleChangeSessionTool(nextTool: AgentNativeTool) {
@@ -597,98 +693,149 @@ export function AgentsWorkspace({
   return (
     <section
       className="agents-workspace ds-surface"
+      hidden={!visible}
       data-sidebar-open={sidebarOpen ? "true" : "false"}
       data-dock-open={contextDockOpen ? "true" : "false"}
       aria-label={t("agentsWorkspace.title")}
     >
-      {/* Left Column: Projects & Sessions */}
-      {sidebarOpen && (
-        <aside id={sidebarId} className="agents-workspace-sidebar" aria-label={t("agentsWorkspace.projectsTitle")}>
-          <header className="agents-workspace-sidebar-header">
-            <div className="agents-workspace-brand">
-              <ActionIcon name="ai" />
-              <h2>{t("agentsWorkspace.title")}</h2>
-            </div>
-            <Button type="button" size="small" onClick={() => void handleOpenProjectFolder()}>
-              + {t("agentsWorkspace.openProject")}
-            </Button>
-          </header>
-
-          <div className="agents-workspace-section">
-            <h3>{t("agentsWorkspace.activeProject")}</h3>
-            {savedProjects.length > 0 ? (
-              <ul className="agents-workspace-projects">
-                {savedProjects.map((entry) => {
-                  const isSelected = activeProject?.savedProjectId === entry.id;
-                  return (
-                    <li key={entry.id}>
-                      <button
-                        type="button"
-                        className="agents-workspace-project-btn"
-                        aria-current={isSelected ? "true" : undefined}
-                        onClick={() => void handleSelectProject(entry.id)}
-                      >
-                        <ActionIcon name="folder" />
-                        <span className="agents-workspace-project-name">{entry.name}</span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p className="agents-workspace-hint">
-                {activeProject ? activeProject.name : t("agentsWorkspace.noProjectHint")}
-              </p>
-            )}
-          </div>
-
-          <div className="agents-workspace-section agents-workspace-tasks-section">
-            <div className="agents-workspace-section-head">
-              <h3>{t("agentsWorkspace.sessionsTitle")}</h3>
-              <button
-                type="button"
-                className="agents-workspace-link-btn"
-                onClick={() => void handleNewBlankSession()}
+      {/* Left Column: Activity Rail + Active Panel (Projects / Sessions), matching Code mode */}
+      <div className="agents-workspace-left code-review ds-surface">
+        <nav className="code-review-activity" aria-label={t("agentsWorkspace.projectsTitle")}>
+          {(
+            [
+              { id: "projects" as const, icon: "folder" as const, label: t("codeReview.projects.title") },
+              { id: "sessions" as const, icon: "comment" as const, label: t("agentsWorkspace.sessionsTitle"), count: effectiveSessions.length > 1 ? effectiveSessions.length : undefined },
+            ]
+          ).map((item) => {
+            const isActive = sidebarOpen && sidebarView === item.id;
+            return (
+              <IconButton
+                key={item.id}
+                className="code-review-tool code-review-activity-button"
+                icon={item.icon}
+                label={item.label}
+                aria-pressed={isActive}
+                aria-controls={sidebarId}
+                onClick={() => {
+                  if (isActive && setSidebarOpen) {
+                    setSidebarOpen(false);
+                  } else {
+                    setSidebarView(item.id);
+                    setSidebarOpen?.(true);
+                  }
+                }}
               >
-                + {t("agentsWorkspace.newSession")}
-              </button>
-            </div>
+                {item.count !== undefined && (
+                  <span className="code-review-activity-count" aria-hidden="true">
+                    {item.count > 99 ? "99+" : item.count}
+                  </span>
+                )}
+              </IconButton>
+            );
+          })}
+        </nav>
 
-            <ul className="agents-workspace-session-list" role="tablist" aria-label={t("agentsWorkspace.sessionsTitle")}>
-              {effectiveSessions.map((session) => {
-                const isSelected = session.id === activeSession.id;
-                const tool = session.nativeTool ?? defaultNativeTool;
-                const liveRunning = liveTurn?.sessionId === session.id || cliStatusBySession[session.id] === "running";
-                return (
-                  <li key={session.id} className="agents-workspace-session-row" data-selected={isSelected ? "true" : "false"}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={isSelected}
-                      className="agents-workspace-session-btn"
-                      onClick={() => setSelectedSessionId(session.id)}
-                    >
-                      <span className="agents-workspace-session-top">
-                        <span className="agents-workspace-session-title">{session.label}</span>
-                        {liveRunning && <span className="agents-workspace-live-dot" aria-hidden="true" />}
-                      </span>
-                      <span className="agents-workspace-session-tool">{NATIVE_TOOL_LABELS[tool]}</span>
-                    </button>
-                    {!session.isLead && (
-                      <button
-                        type="button"
-                        className="agents-workspace-agent-remove"
-                        aria-label={`${t("agentsWorkspace.closeSession")}: ${session.label}`}
-                        onClick={() => void handleCloseSession(session.id)}
-                      >
-                        ×
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
+        <aside
+          id={sidebarId}
+          className="agents-workspace-sidebar"
+          style={{ width: leftWidth }}
+          hidden={!sidebarOpen}
+          aria-label={sidebarView === "projects" ? t("codeReview.projects.title") : t("agentsWorkspace.sessionsTitle")}
+        >
+          {sidebarView === "projects" ? (
+            library ? (
+              <CodeProjectsPanel
+                projects={savedProjects}
+                groups={savedGroups}
+                currentId={activeProject?.savedProjectId}
+                failedId={String(projectActionError) === "codeReviewSavedProjectUnavailable" && lastProjectAction?.kind === "open" ? lastProjectAction.id : undefined}
+                busy={projectBusy}
+                loading={savedProjectsQuery.isPending}
+                loadFailed={savedProjectsQuery.isError}
+                finderActions={hasFinderMenu ? projectFinderActions : undefined}
+                allowPasteProjects={Boolean(finder)}
+                filter={projectFilter}
+                onFilterChange={setProjectFilter}
+                scrollTopRef={projectScrollTopRef}
+                onRetry={() => { void savedProjectsQuery.refetch(); }}
+                onAction={manageProject}
+                onActionAsync={manageProjectAsync}
+              />
+            ) : (
+              <header className="code-review-header">
+                <h2>{t("agentsWorkspace.title")}</h2>
+                <div className="code-review-header-actions">
+                  <IconButton
+                    className="code-review-tool"
+                    icon="add"
+                    label={t("agentsWorkspace.openProject")}
+                    onClick={() => handleOpenProjectFolder()}
+                  />
+                </div>
+              </header>
+            )
+          ) : (
+            <>
+              <header className="code-review-header">
+                {library && activeProject ? (
+                  <CodeProjectSwitcher
+                    name={activeProject.name}
+                    currentId={activeProject.savedProjectId}
+                    projects={savedProjects}
+                    busy={projectBusy}
+                    onAction={manageProject}
+                    onManage={() => setSidebarView("projects")}
+                  />
+                ) : (
+                  <h2 className="code-review-project-name">{t("agentsWorkspace.sessionsTitle")}</h2>
+                )}
+                <div className="code-review-header-actions">
+                  <IconButton
+                    className="code-review-tool"
+                    icon="add"
+                    label={t("agentsWorkspace.newSession")}
+                    onClick={() => void handleNewBlankSession()}
+                  />
+                </div>
+              </header>
+              <div className="agents-workspace-sessions-body">
+                <ul className="agents-workspace-session-list" role="tablist" aria-label={t("agentsWorkspace.sessionsTitle")}>
+                  {effectiveSessions.map((session) => {
+                    const isSelected = session.id === activeSession.id;
+                    const tool = session.nativeTool ?? defaultNativeTool;
+                    const liveRunning = liveTurn?.sessionId === session.id || cliStatusBySession[session.id] === "running";
+                    return (
+                      <li key={session.id} className="agents-workspace-session-row" data-selected={isSelected ? "true" : "false"}>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          className="agents-workspace-session-btn"
+                          onClick={() => setSelectedSessionId(session.id)}
+                        >
+                          <span className="agents-workspace-session-top">
+                            <span className="agents-workspace-session-title">{session.label}</span>
+                            {liveRunning && <span className="agents-workspace-live-dot" aria-hidden="true" />}
+                          </span>
+                          <span className="agents-workspace-session-tool">{NATIVE_TOOL_LABELS[tool]}</span>
+                        </button>
+                        {!session.isLead && (
+                          <button
+                            type="button"
+                            className="agents-workspace-agent-remove"
+                            aria-label={`${t("agentsWorkspace.closeSession")}: ${session.label}`}
+                            onClick={() => void handleCloseSession(session.id)}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            </>
+          )}
 
           {toast && (
             <div className="agents-workspace-toast" data-kind={toast.kind} role="status">
@@ -696,7 +843,18 @@ export function AgentsWorkspace({
             </div>
           )}
         </aside>
-      )}
+        {sidebarOpen && (
+          <SidebarRail
+            side="left"
+            expanded
+            width={leftWidth}
+            minWidth={220}
+            maxWidth={420}
+            onResize={setLeftWidth}
+            onToggle={() => setSidebarOpen?.(false)}
+          />
+        )}
+      </div>
 
       {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
       <div className="agents-workspace-main">
@@ -1011,7 +1169,10 @@ export function AgentsWorkspace({
                     terminalApi={terminal}
                     tool={tool}
                     cwd={activeWorktreePath}
-                    visible={session.id === activeSession.id}
+                    visible={visible && session.id === activeSession.id}
+                    settings={terminalSettings}
+                    colorMode={colorMode}
+                    codeNavigation={codeNavigation}
                     pendingInject={injectBySession[session.id] ?? null}
                     onStatusChange={(nextStatus) =>
                       setCliStatusBySession((prev) => ({ ...prev, [session.id]: nextStatus }))
@@ -1025,9 +1186,24 @@ export function AgentsWorkspace({
         </div>
       </div>
 
-      {/* Right Column: Collapsible Shared Context Dock (Database + Code, 0px layout shift) */}
+      {/* Right Column: Collapsible Shared Context Dock (Database + Code, resizable) */}
       {contextDockOpen && (
-        <aside id={contextDockId} className="agents-workspace-dock" aria-label={t("agentsWorkspace.contextDockTitle")}>
+        <div className="agents-workspace-right">
+          <SidebarRail
+            side="right"
+            expanded
+            width={dockWidth}
+            minWidth={220}
+            maxWidth={480}
+            onResize={setDockWidth}
+            onToggle={() => {}}
+          />
+          <aside
+            id={contextDockId}
+            className="agents-workspace-dock"
+            style={{ width: dockWidth }}
+            aria-label={t("agentsWorkspace.contextDockTitle")}
+          >
           <section className="agents-workspace-dock-group">
             <header className="agents-workspace-dock-header">
               <h3>{t("agentsWorkspace.dbContextTitle")}</h3>
@@ -1204,6 +1380,7 @@ export function AgentsWorkspace({
             </div>
           </section>
         </aside>
+        </div>
       )}
     </section>
   );

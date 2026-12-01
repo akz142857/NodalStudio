@@ -86,6 +86,9 @@ export class TauriPlatform implements NodalStudioPlatform {
       void getCurrentWindow().close().catch(() => {});
     }));
   }
+  setWindowThemeBackground(light: boolean): Promise<void> {
+    return invoke<void>("set_window_theme_background", { light }).catch(() => {});
+  }
   readonly codeReview: CodeReviewPlatform = {
     current: () => invoke("get_code_review_project"),
     choose: () => invoke("choose_code_review_project"),

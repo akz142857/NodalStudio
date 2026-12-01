@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
-import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebLinksAddon } from "@xterm/addon-web-links";
-import { WebglAddon } from "@xterm/addon-webgl";
+import type { Terminal } from "@xterm/xterm";
+import type { FitAddon } from "@xterm/addon-fit";
+import type { SearchAddon } from "@xterm/addon-search";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { CodeFileOpenRequest } from "../../platform/code-review";
@@ -12,14 +9,14 @@ import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { formatCommandShortcut, matchesCodeShortcut, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
-import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
+import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
 import type {
   FocusDirection,
@@ -33,6 +30,7 @@ export interface TerminalHostActions {
   onSplit: (paneId: string, side: SplitSide) => void;
   onRenameActiveTab: () => void;
   onCycleTab: (delta: 1 | -1) => void;
+  onSelectTabByIndex?: (index: number, selectLastIfFewer?: boolean) => void;
   onFocusAdjacent: (direction: FocusDirection) => void;
   onToggleZoom: (paneId: string) => void;
 }
@@ -90,7 +88,7 @@ export function TerminalPane({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
-  const webglAddonRef = useRef<WebglAddon | null>(null);
+  const webglAddonRef = useRef<{ dispose: () => void } | null>(null);
   const commandHistoryRef = useRef<ReturnType<typeof createTerminalCommandHistory> | null>(null);
   const copyModeRef = useRef<ReturnType<typeof createTerminalCopyMode>>(undefined);
   const copyBarRef = useRef<HTMLDivElement>(null);
@@ -185,56 +183,29 @@ export function TerminalPane({
       void api.openUrl(uri).catch(() => {});
     };
 
-    const term = new Terminal({
-      allowProposedApi: true,
-      cursorStyle: initialSettings.cursorStyle,
-      cursorWidth: initialSettings.cursorWidth ?? 1,
-      cursorBlink: initialSettings.cursorBlink,
-      cursorInactiveStyle: initialSettings.cursorInactiveStyle ?? "outline",
-      fontFamily: readTerminalFontFamily(initialSettings.fontFamily),
-      fontSize: Math.min(28, Math.max(10, initialSettings.fontSize + fontSizeDeltaRef.current)),
-      lineHeight: 1.25,
-      scrollback: initialSettings.scrollback,
-      macOptionIsMeta: Boolean(initialSettings.optionAsMeta),
-      macOptionClickForcesSelection: true,
-      // Apply to ANSI and true-color foregrounds against each cell's background.
-      minimumContrastRatio: 4.5,
-      theme: readTerminalTheme(initialSettings.palette, {
-        cursorColor: initialSettings.cursorColor,
-        cursorTextColor: initialSettings.cursorTextColor,
-      }),
-      linkHandler: {
-        activate: openLinkWithModifier,
-      },
-    });
-
-    const fitAddon = new FitAddon();
-    const searchAddon = new SearchAddon();
-    const unicodeAddon = new Unicode11Addon();
-    const webLinksAddon = new WebLinksAddon(openLinkWithModifier);
-
-    term.loadAddon(fitAddon);
-    term.loadAddon(searchAddon);
-    term.loadAddon(unicodeAddon);
-    term.loadAddon(webLinksAddon);
-    term.unicode.activeVersion = "11";
-
-    try {
-      term.open(container);
-      try {
-        fitAddon.fit();
-      } catch {
-        // Container may have zero size before becoming visible
-      }
-    } catch {
-      // jsdom or headless environment without full canvas APIs
-    }
+    const { term, fitAddon, searchAddon } = createTerminalInstance(
+      container,
+      initialSettings,
+      fontSizeDeltaRef.current,
+      openLinkWithModifier,
+    );
 
     terminalRef.current = term;
     fitRef.current = fitAddon;
     searchRef.current = searchAddon;
 
     const disposables: { dispose: () => void }[] = [];
+    const preserveSelectionOnRightClick = (event: globalThis.MouseEvent) => {
+      const isContextClick = event.button === 2 || (apple && event.button === 0 && event.ctrlKey);
+      if (isContextClick && term.hasSelection()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    container.addEventListener("mousedown", preserveSelectionOnRightClick, true);
+    disposables.push({
+      dispose: () => container.removeEventListener("mousedown", preserveSelectionOnRightClick, true),
+    });
     const history = createTerminalCommandHistory(term, (lastCommandExitCode) => {
       onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode });
     });
@@ -441,7 +412,25 @@ export function TerminalPane({
     };
 
     term.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown" || event.isComposing || event.keyCode === 229) return true;
+      if (event.isComposing || event.keyCode === 229) return true;
+      // Block keydown, keypress, and keyup for tab shortcuts so WebKit/xterm never leaks digits to the PTY.
+      const tabDigit = tabIndexShortcutDigit(event, apple);
+      if (tabDigit !== null) {
+        event.preventDefault();
+        if (event.type === "keydown" && !event.repeat) {
+          hostActionsRef.current.onSelectTabByIndex?.(tabDigit - 1, tabDigit === 9);
+        }
+        return false;
+      }
+      const bracketDir = tabCycleBracketDirection(event, apple);
+      if (bracketDir !== null) {
+        event.preventDefault();
+        if (event.type === "keydown" && !event.repeat) {
+          hostActionsRef.current.onCycleTab(bracketDir);
+        }
+        return false;
+      }
+      if (event.type !== "keydown") return true;
       // Let the workspace receive the shortcut from any focus target, including xterm.
       if (matchesCodeShortcut(event, terminalNewTabShortcut(apple), apple)) return false;
       const key = event.key.toLowerCase();
@@ -768,12 +757,7 @@ export function TerminalPane({
   // terminal colors via OSC, and font changes and refits must preserve them.
   useEffect(() => {
     const term = terminalRef.current;
-    if (term) {
-      term.options.theme = readTerminalTheme(settings.palette, {
-        cursorColor: settings.cursorColor,
-        cursorTextColor: settings.cursorTextColor,
-      });
-    }
+    if (term) applyTerminalTheme(term, settings);
   }, [settings.palette, settings.cursorColor, settings.cursorTextColor, colorMode]);
 
   useEffect(() => {
@@ -783,17 +767,7 @@ export function TerminalPane({
   useEffect(() => {
     const term = terminalRef.current;
     if (!term) return;
-    term.options.fontFamily = readTerminalFontFamily(settings.fontFamily);
-    term.options.fontSize = Math.min(28, Math.max(10, settings.fontSize + fontSizeDeltaRef.current));
-    term.options.cursorStyle = settings.cursorStyle;
-    term.options.cursorWidth = settings.cursorWidth ?? 1;
-    term.options.cursorBlink = settings.cursorBlink;
-    term.options.cursorInactiveStyle = settings.cursorInactiveStyle ?? "outline";
-    term.options.macOptionIsMeta = Boolean(settings.optionAsMeta);
-    term.options.scrollback = settings.scrollback;
-    if (typeof term.refresh === "function" && term.rows > 0) {
-      term.refresh(0, term.rows - 1);
-    }
+    applyTerminalSettings(term, settings, fontSizeDeltaRef.current);
     if (visible && hostRef.current?.offsetWidth) {
       try {
         fitRef.current?.fit();
@@ -826,19 +800,7 @@ export function TerminalPane({
       return;
     }
     if (webglAddonRef.current) return;
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl.dispose();
-        if (webglAddonRef.current === webgl) {
-          webglAddonRef.current = null;
-        }
-      });
-      term.loadAddon(webgl);
-      webglAddonRef.current = webgl;
-    } catch {
-      // Fallback to xterm's standard renderer (e.g. jsdom or WebGL context limit)
-    }
+    webglAddonRef.current = attachTerminalWebgl(term);
     return () => {
       webglAddonRef.current?.dispose();
       webglAddonRef.current = null;

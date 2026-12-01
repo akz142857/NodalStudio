@@ -14,7 +14,7 @@ export type OpsFilter =
   | { kind: "tag"; tagId: string };
 
 const SIDEBAR_WIDTH_KEY = "nodalstudio:terminal:ops-sidebar-width";
-export const OPS_SIDEBAR_DEFAULT_WIDTH = 264;
+export const OPS_SIDEBAR_DEFAULT_WIDTH = 322;
 export const OPS_SIDEBAR_MIN_WIDTH = 216;
 export const OPS_SIDEBAR_MAX_WIDTH = 420;
 

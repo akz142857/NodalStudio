@@ -177,11 +177,11 @@ pub(crate) fn build_cli_args(
             args.extend(["--".into(), prompt.into()]);
         }
         AgentNativeToolKind::Antigravity => {
-            args.extend(["-p".into(), "--output-format".into(), "stream-json".into()]);
+            args.extend(["--output-format".into(), "stream-json".into()]);
             if let Some(sid) = validated_sid {
                 args.extend(["--resume".into(), sid.into()]);
             }
-            args.extend(["--".into(), prompt.into()]);
+            args.push(format!("-p={prompt}"));
         }
     }
     Ok(args)
@@ -295,6 +295,62 @@ fn parse_opencode_json(request_id: &str, val: &serde_json::Value, events: &mut V
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn parse_antigravity_json(
+    request_id: &str,
+    val: &serde_json::Value,
+    events: &mut Vec<AgentCliEventPayload>,
+) {
+    let Some(event_name) = val.get("event").and_then(|v| v.as_str()) else {
+        parse_claude_json(request_id, val, events);
+        return;
+    };
+
+    if event_name == "step_update" {
+        let step = val.get("step_update").unwrap_or(val);
+        let step_type = step.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+        if step_type != "user_input"
+            && let Some(text) = step.get("text_delta").and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            events.push(delta_event(request_id, text.into()));
+        }
+        if let Some(tool_name) = step.get("tool_name").and_then(|v| v.as_str())
+            && !tool_name.is_empty()
+        {
+            events.push(tool_event(request_id, tool_name.into()));
+        }
+    } else if event_name == "result" {
+        let result = val.get("result").unwrap_or(val);
+        let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(status, "ERROR" | "FAILED" | "CANCELLED") {
+            let msg = result
+                .get("error")
+                .or_else(|| result.get("message"))
+                .or_else(|| result.get("response"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Antigravity turn failed.");
+            events.push(AgentCliEventPayload {
+                request_id: request_id.into(),
+                kind: "error".into(),
+                text: Some(msg.into()),
+                tool_name: None,
+                provider_session_id: None,
+            });
+        } else if let Some(response) = result.get("response").and_then(|v| v.as_str())
+            && !response.is_empty()
+        {
+            events.push(AgentCliEventPayload {
+                request_id: request_id.into(),
+                kind: "done".into(),
+                text: Some(response.into()),
+                tool_name: None,
+                provider_session_id: None,
+            });
+        }
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) fn parse_cli_output_line(
     request_id: &str,
     tool: AgentNativeToolKind,
@@ -315,6 +371,7 @@ pub(crate) fn parse_cli_output_line(
         .or_else(|| val.get("conversation_id"))
         .or_else(|| val.get("conversationId"))
         .or_else(|| val.get("thread_id"))
+        .or_else(|| val.get("result").and_then(|r| r.get("conversation_id")))
         .and_then(|v| v.as_str())
         .and_then(|s| validate_provider_session_id(s).ok())
     {
@@ -328,9 +385,8 @@ pub(crate) fn parse_cli_output_line(
     }
 
     match tool {
-        AgentNativeToolKind::ClaudeCode | AgentNativeToolKind::Antigravity => {
-            parse_claude_json(request_id, &val, &mut events);
-        }
+        AgentNativeToolKind::ClaudeCode => parse_claude_json(request_id, &val, &mut events),
+        AgentNativeToolKind::Antigravity => parse_antigravity_json(request_id, &val, &mut events),
         AgentNativeToolKind::Codex => parse_codex_json(request_id, &val, &mut events),
         AgentNativeToolKind::Opencode => parse_opencode_json(request_id, &val, &mut events),
     }
@@ -599,10 +655,17 @@ mod tests {
         assert_eq!(opencode_args[opencode_args.len() - 2], "--");
 
         let agy_args =
-            build_cli_args(AgentNativeToolKind::Antigravity, "review diff", Some("conv_7")).unwrap();
-        assert!(agy_args.contains(&"--resume".to_string()));
-        assert!(agy_args.contains(&"stream-json".to_string()));
-        assert_eq!(agy_args[agy_args.len() - 2], "--");
+            build_cli_args(AgentNativeToolKind::Antigravity, "- review diff", Some("conv_7")).unwrap();
+        assert_eq!(
+            agy_args,
+            vec![
+                "--output-format",
+                "stream-json",
+                "--resume",
+                "conv_7",
+                "-p=- review diff",
+            ]
+        );
     }
 
     #[test]
@@ -626,6 +689,23 @@ mod tests {
         let oc_ev = parse_cli_output_line("req_3", AgentNativeToolKind::Opencode, opencode_line);
         assert!(oc_ev.iter().any(|e| e.provider_session_id.as_deref() == Some("oc_7")));
         assert!(oc_ev.iter().any(|e| e.text.as_deref() == Some("Checked")));
+
+        let agy_init = r#"{"event":"init","conversation_id":"conv-123","init":{"cwd":"/tmp"}}"#;
+        let agy_ev1 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_init);
+        assert!(agy_ev1.iter().any(|e| e.kind == "session" && e.provider_session_id.as_deref() == Some("conv-123")));
+
+        let agy_delta = r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ok\n"}}"#;
+        let agy_ev2 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_delta);
+        assert!(agy_ev2.iter().any(|e| e.kind == "delta" && e.text.as_deref() == Some("ok\n")));
+
+        let agy_tool = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"view_file"}}"#;
+        let agy_ev3 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_tool);
+        assert!(agy_ev3.iter().any(|e| e.kind == "tool" && e.tool_name.as_deref() == Some("view_file")));
+
+        let agy_result = r#"{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"ok\n"}}"#;
+        let agy_ev4 = parse_cli_output_line("req_5", AgentNativeToolKind::Antigravity, agy_result);
+        assert!(agy_ev4.iter().any(|e| e.kind == "session" && e.provider_session_id.as_deref() == Some("conv-123")));
+        assert!(agy_ev4.iter().any(|e| e.kind == "done" && e.text.as_deref() == Some("ok\n")));
     }
 
     #[test]

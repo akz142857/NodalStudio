@@ -114,7 +114,15 @@ type ReviewContext = {
   showNote: boolean;
 };
 
+type WorkspaceViewMemory = {
+  showProjects: boolean;
+  projectFilter: string;
+  projectScrollTop: number;
+  changesView: CodeChangesView;
+};
+
 const reviewContexts = new WeakMap<CodeReviewPlatform, Map<string, ReviewContext>>();
+const workspaceViewMemories = new WeakMap<CodeReviewPlatform, WorkspaceViewMemory>();
 
 function activeLanguageWorkspace(status: CodeLanguageStatus | undefined) {
   const workspaces = status?.state === "workspaces" ? status.workspaces : [];
@@ -177,8 +185,9 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   const client = useQueryClient();
   const [layoutStore] = useState(createCodeReviewStore);
   const workspace = useRef<HTMLElement>(null);
-  const [projectFilter, setProjectFilter] = useState("");
-  const projectScrollTopRef = useRef(0);
+  const [rememberedWorkspace] = useState(() => workspaceViewMemories.get(api));
+  const [projectFilter, setProjectFilter] = useState(rememberedWorkspace?.projectFilter ?? "");
+  const projectScrollTopRef = useRef(rememberedWorkspace?.projectScrollTop ?? 0);
   const project = useQuery({ queryKey: codeReviewKeys.current, queryFn: () => api.current(), retry: false, staleTime: Infinity });
   const library = api.projects;
   const extensionsApi = useMemo(() => {
@@ -189,8 +198,21 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   const finderReveal = allowFinderReveal ? api.finder : undefined;
   const projects = useQuery({ queryKey: codeReviewKeys.projects, queryFn: () => library?.list() ?? Promise.resolve({ projects: [], groups: [] }),
     enabled: Boolean(library), retry: false, staleTime: Infinity });
-  const [showProjects, setShowProjects] = useState(false);
-  const [changesView, setChangesView] = useState<CodeChangesView>("local");
+  const [showProjects, setShowProjects] = useState(
+    rememberedWorkspace?.showProjects ?? Boolean(library && !fileOpenRequest),
+  );
+  const [changesView, setChangesView] = useState<CodeChangesView>(rememberedWorkspace?.changesView ?? "local");
+  useLayoutEffect(() => {
+    workspaceViewMemories.set(api, {
+      showProjects,
+      projectFilter,
+      projectScrollTop: projectScrollTopRef.current,
+      changesView,
+    });
+  }, [api, changesView, projectFilter, showProjects]);
+  useEffect(() => {
+    if (fileOpenRequest) setShowProjects(false);
+  }, [fileOpenRequest]);
   const [worktreeFocus, setWorktreeFocus] = useState<string>();
   const worktreeSwitch = useMutation({
     networkMode: "always",
@@ -1302,6 +1324,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     open(next);
     return true;
   };
+  const selectTabByIndexRef = useRef<(index: number, selectLastIfFewer?: boolean) => boolean>(() => false);
+  selectTabByIndexRef.current = (index: number, selectLastIfFewer = false) => {
+    if (!openTabs.length) return false;
+    const target = selectLastIfFewer && openTabs.length < 9
+      ? openTabs[openTabs.length - 1]
+      : openTabs[index];
+    if (!target) return false;
+    pendingFocus.current = "tab";
+    open(target);
+    return true;
+  };
   const shortcutActions = useRef<Partial<Record<CodeShortcut, () => void | boolean>>>({});
   useLayoutEffect(() => {
     const showProjectView = (next: NavigatorView, available: boolean) => {
@@ -1387,7 +1420,15 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.addEventListener(name, run);
       return { name, run };
     });
-    return () => listeners.forEach(({ name, run }) => window.removeEventListener(name, run));
+    const onSelectTab = (event: Event) => {
+      const detail = (event as CustomEvent<{ index: number; last?: boolean }>).detail;
+      if (detail && selectTabByIndexRef.current(detail.index, detail.last)) event.preventDefault();
+    };
+    window.addEventListener("nodalstudio:code-select-tab", onSelectTab);
+    return () => {
+      window.removeEventListener("nodalstudio:code-select-tab", onSelectTab);
+      listeners.forEach(({ name, run }) => window.removeEventListener(name, run));
+    };
   }, []);
 
   const query = filter.trim().toLocaleLowerCase();

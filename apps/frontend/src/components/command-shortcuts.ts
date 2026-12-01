@@ -1,10 +1,10 @@
 export const WORKSPACE_SHORTCUTS = [
   ["navigation.openModel", "Mod+1"],
-  ["navigation.openOntology", "Mod+2"],
-  ["navigation.openDatabase", "Mod+3"],
-  ["navigation.openQuery", "Mod+4"],
-  ["navigation.openCode", "Mod+5"],
-  ["navigation.openTerminal", "Mod+6"],
+  ["navigation.openDatabase", "Mod+2"],
+  ["navigation.openQuery", "Mod+3"],
+  ["navigation.openCode", "Mod+4"],
+  ["navigation.openTerminal", "Mod+5"],
+  ["navigation.openAgents", "Mod+6"],
 ] as const;
 export const QUERY_SAVE_SHORTCUT = "Mod+S";
 export const terminalNewTabShortcut = (apple: boolean) => apple ? "Mod+T" : "Ctrl+Shift+T";
@@ -50,6 +50,23 @@ export function matchesCodeShortcut(event: KeyboardEvent, binding: string, mac: 
 
 export function usesAppleKeyboard() {
   return /Mac|iPhone|iPad/i.test(navigator.platform);
+}
+
+export function tabIndexShortcutDigit(event: KeyboardEvent, apple = usesAppleKeyboard()): number | null {
+  const matchesModifier = apple
+    ? event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+    : event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  if (!matchesModifier) return null;
+  if (/^[1-9]$/.test(event.key)) return Number(event.key);
+  const match = /^Digit([1-9])$/.exec(event.code);
+  return match ? Number(match[1]) : null;
+}
+
+export function tabCycleBracketDirection(event: KeyboardEvent, apple = usesAppleKeyboard()): -1 | 1 | null {
+  if (!apple || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey) return null;
+  if (event.code === "BracketLeft" || event.key === "[" || event.key === "{") return -1;
+  if (event.code === "BracketRight" || event.key === "]" || event.key === "}") return 1;
+  return null;
 }
 
 export function formatCommandShortcut(binding: string, mac = usesAppleKeyboard()): string {

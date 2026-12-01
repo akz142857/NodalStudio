@@ -37,9 +37,10 @@ import { DatabaseExportDialog, type DatabaseExportTarget } from "./components/Da
 import { SchemaReportExportAction } from "./components/SchemaReportExportAction";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
+import { useResolvedTheme } from "./design-system/theme";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import type { OpenQueryRequest } from "./components/query/QueryPage";
 import { QuickQueryDock } from "./components/query/QuickQueryDock";
@@ -101,8 +102,8 @@ type PanelPreference = {
   width: number;
 };
 
-const LEFT_PANEL_DEFAULT: PanelPreference = { expanded: true, width: 272 };
-const RIGHT_PANEL_DEFAULT: PanelPreference = { expanded: false, width: 300 };
+const LEFT_PANEL_DEFAULT: PanelPreference = { expanded: true, width: 322 };
+const RIGHT_PANEL_DEFAULT: PanelPreference = { expanded: false, width: 280 };
 const LEFT_PANEL_LIMITS = { min: 220, max: 480 };
 const RIGHT_PANEL_LIMITS = { min: 240, max: 520 };
 
@@ -118,6 +119,10 @@ const emptySemantics: SemanticBundle = {
 
 export function App() {
   useSystemAccent();
+  const resolvedColorMode = useResolvedTheme();
+  useEffect(() => {
+    void platform.setWindowThemeBackground?.(resolvedColorMode === "light");
+  }, [resolvedColorMode]);
   const queryClient = useQueryClient();
   const [snapshot, setSnapshot] = useState<DatabaseSnapshot>();
   const [historyPreview, setHistoryPreview] = useState(false);
@@ -208,6 +213,7 @@ export function App() {
   const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(true);
   const agentsContextDockId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
+  const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
   const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
   const terminalRequestSeq = useRef(0);
@@ -719,9 +725,9 @@ export function App() {
       const appearance = {
         ...settings.app.appearance,
         leftSidebarExpanded: leftPanel.expanded,
-        leftSidebarWidth: leftPanel.width,
+        leftSidebarWidth: Math.round(leftPanel.width),
         rightSidebarExpanded: rightPanel.expanded,
-        rightSidebarWidth: rightPanel.width,
+        rightSidebarWidth: Math.round(rightPanel.width),
       };
       if (JSON.stringify(appearance) === JSON.stringify(settings.app.appearance)) return;
       const next = { ...settings.app, appearance };
@@ -1215,17 +1221,17 @@ export function App() {
   const queryUnavailable = runtime.data?.kind === "web" || Boolean(snapshot && !querySupported);
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
-  const [[modelLabel, modelKey], [ontologyLabel, ontologyKey], [databaseLabel, databaseKey],
-    [queryLabel, queryKey], [codeLabel, codeKey], [terminalLabel, terminalKey]] = WORKSPACE_SHORTCUTS;
+  const [[modelLabel, modelKey], [databaseLabel, databaseKey], [queryLabel, queryKey],
+    [codeLabel, codeKey], [terminalLabel, terminalKey], [agentsLabel, agentsKey]] = WORKSPACE_SHORTCUTS;
   const modelShortcut = desktopShortcuts ? modelKey : undefined;
-  const ontologyShortcut = ontologySnapshot ? ontologyKey : undefined;
   const databaseShortcut = desktopShortcuts ? databaseKey : undefined;
   const queryShortcut = desktopShortcuts && !queryUnavailable ? queryKey : undefined;
   const codeWorkspaceShortcut = hasCodeWorkspace ? codeKey : undefined;
   const terminalWorkspaceShortcut = hasTerminalWorkspace ? terminalKey : undefined;
+  const agentsShortcut = desktopShortcuts ? agentsKey : undefined;
   const workspaceBindings = [
-    ["open-model", modelShortcut], ["open-ontology", ontologyShortcut], ["open-database", databaseShortcut],
-    ["open-query", queryShortcut], ["open-code", codeWorkspaceShortcut], ["open-terminal", terminalWorkspaceShortcut],
+    ["open-model", modelShortcut], ["open-database", databaseShortcut], ["open-query", queryShortcut],
+    ["open-code", codeWorkspaceShortcut], ["open-terminal", terminalWorkspaceShortcut], ["open-agents", agentsShortcut],
   ] as const;
   const workspaceShortcuts = desktopShortcuts ? WORKSPACE_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
   const appShortcut = (binding?: string) => activeAppShortcut(binding, mode === "query", workspaceShortcuts);
@@ -1258,7 +1264,7 @@ export function App() {
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
-    enabled: hasCodeWorkspace && mode === "terminal",
+    enabled: hasCodeWorkspace && (mode === "terminal" || mode === "agents"),
     staleTime: 5_000,
   });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
@@ -1294,7 +1300,7 @@ export function App() {
   }
   const codeProjectId = activeCodeProject.data?.id;
   const resolveCodeFile = platform.codeReview?.resolveFilePath;
-  const terminalCodeNavigation: TerminalCodeNavigation | undefined = mode === "terminal" && hasCodeWorkspace && codeProjectId && resolveCodeFile
+  const terminalCodeNavigation: TerminalCodeNavigation | undefined = (mode === "terminal" || mode === "agents") && hasCodeWorkspace && codeProjectId && resolveCodeFile
     ? {
         resolve: async (target, cwd) => {
           const path = await resolveCodeFile(codeProjectId, target.path, cwd);
@@ -1315,14 +1321,16 @@ export function App() {
       available: mode === "code" || Boolean(snapshot), shortcut: appShortcut(bindings.focusSearch) },
     { id: "open-model", group: "view", icon: "canvas", label: t(modelLabel), keywords: "ER diagram 关系图",
       shortcut: modelShortcut },
-    { id: "open-ontology", group: "view", icon: "relationships", label: t(ontologyLabel), keywords: "business definitions 业务口径",
-      available: Boolean(ontologySnapshot), shortcut: ontologyShortcut },
+    { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
+      available: Boolean(ontologySnapshot) },
     { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows 浏览数据", shortcut: databaseShortcut },
     { id: "open-query", group: "view", icon: "viewer", label: t(queryLabel), keywords: "SQL editor 编辑器", available: !queryUnavailable, shortcut: queryShortcut },
     { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
       available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
     { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
       available: hasTerminalWorkspace, shortcut: terminalWorkspaceShortcut },
+    { id: "open-agents", group: "view", icon: "ai", label: t(agentsLabel), keywords: "agent ai codex claude antigravity opencode 智能体 助手",
+      shortcut: agentsShortcut },
     { id: "toggle-left", group: "view", icon: "list", label: t("navigation.toggleLeftSidebar"), keywords: "collapse expand sidebar 展开 收起 导航",
       shortcut: appShortcut(bindings.toggleLeftSidebar) },
     { id: "toggle-right", group: "view", icon: workspaceInspector ? "sidebarRight" : "split",
@@ -1360,6 +1368,7 @@ export function App() {
     setLocateRequest(undefined);
     setSearchOpen(false);
     if (next !== "code") setCodeFileOpenRequest(undefined);
+    if (next === "agents") setAgentsMounted(true);
     setMode(next);
   }
 
@@ -1374,6 +1383,7 @@ export function App() {
       case "open-query": return switchWorkspace("query");
       case "open-code": return openCodeReview();
       case "open-terminal": return openTerminal();
+      case "open-agents": return switchWorkspace("agents");
       case "search":
         if (mode === "code") { window.dispatchEvent(new Event("nodalstudio:code-find")); return; }
         return openSchemaSearch();
@@ -1450,12 +1460,65 @@ export function App() {
   }, []);
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
+  const [workspaceShortcutBadgesVisible, setWorkspaceShortcutBadgesVisible] = useState(false);
+  useEffect(() => {
+    if (!desktopShortcuts || ddlPreviewOpen || commandPaletteOpen) {
+      setWorkspaceShortcutBadgesVisible(false);
+      return;
+    }
+    const modifierKey = appleKeyboard ? "Meta" : "Control";
+    let revealTimer: number | undefined;
+    const hide = () => {
+      if (revealTimer !== undefined) {
+        window.clearTimeout(revealTimer);
+        revealTimer = undefined;
+      }
+      setWorkspaceShortcutBadgesVisible(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || document.querySelector("dialog[open], [aria-modal='true']")) {
+        hide();
+        return;
+      }
+      const soloModifier = appleKeyboard
+        ? event.key === "Meta" && !event.ctrlKey && !event.altKey && !event.shiftKey
+        : event.key === "Control" && !event.metaKey && !event.altKey && !event.shiftKey;
+      if (soloModifier) {
+        if (!event.repeat && revealTimer === undefined) {
+          revealTimer = window.setTimeout(() => {
+            revealTimer = undefined;
+            setWorkspaceShortcutBadgesVisible(true);
+          }, 120);
+        }
+        return;
+      }
+      if (!/^[1-6]$/.test(event.key)) hide();
+    };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === modifierKey || (appleKeyboard ? !event.metaKey : !event.ctrlKey)) hide();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") hide();
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("keyup", handleKeyUp, true);
+    window.addEventListener("blur", hide);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      hide();
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("keyup", handleKeyUp, true);
+      window.removeEventListener("blur", hide);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [appleKeyboard, commandPaletteOpen, ddlPreviewOpen, desktopShortcuts]);
+
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
       if (ddlPreviewOpen || commandPaletteOpen || event.defaultPrevented || event.isComposing) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
-      const inTerminal = mode === "terminal" && Boolean(target?.closest(".xterm"));
+      const inTerminal = (mode === "terminal" || mode === "agents") && Boolean(target?.closest(".xterm"));
       if (inTerminal && event.keyCode === 229) return;
       if (mode === "terminal" && event.keyCode !== 229 && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
         event.preventDefault();
@@ -1470,7 +1533,11 @@ export function App() {
       if (mode === "code" && !["Meta", "Control", "Shift", "Alt"].includes(event.key)) codeChord.current = 0;
       if (!event.metaKey && !event.ctrlKey) {
         if (inTerminal) return;
-        const codeWhileEditing = mode === "code" && (/^F\d+$/.test(event.key) || matchesCodeShortcut(event, CODE_SHORTCUTS["word-wrap"], appleKeyboard));
+        const codeWhileEditing = mode === "code" && (
+          /^F\d+$/.test(event.key)
+          || matchesCodeShortcut(event, CODE_SHORTCUTS["word-wrap"], appleKeyboard)
+          || (!appleKeyboard && tabIndexShortcutDigit(event, false) !== null)
+        );
         if (!codeWhileEditing
           && target?.closest("input, textarea, select, [contenteditable='true']")) return;
         if (event.key === "Enter" && target?.closest("button, a[href], summary, [role='button'], [role='tab'], [role='option']")) return;
@@ -1495,7 +1562,7 @@ export function App() {
       if (inTerminal) {
         if (matchesCodeShortcut(event, "Mod+B", appleKeyboard)) {
           event.preventDefault();
-          if (!event.repeat) setTerminalSidebarExpanded((expanded) => !expanded);
+          if (!event.repeat) runWorkspaceCommand("toggle-left");
           return;
         }
         const settingsBinding = appShortcut(bindings.openSettings);
@@ -1533,6 +1600,22 @@ export function App() {
         return;
       }
       if (mode !== "code" || event.repeat) return;
+      const codeTabDigit = tabIndexShortcutDigit(event, appleKeyboard);
+      if (codeTabDigit !== null) {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("nodalstudio:code-select-tab", {
+          cancelable: true,
+          detail: { index: codeTabDigit - 1, last: codeTabDigit === 9 },
+        }));
+        return;
+      }
+      const codeBracketDir = tabCycleBracketDirection(event, appleKeyboard);
+      if (codeBracketDir !== null) {
+        if (dispatchCodeShortcut(codeBracketDir < 0 ? "previous-tab" : "next-tab")) {
+          event.preventDefault();
+        }
+        return;
+      }
       if (matchesCodeShortcut(event, "Mod+K", appleKeyboard)) {
         codeChord.current = performance.now() + 1500;
         event.preventDefault();
@@ -1596,6 +1679,7 @@ export function App() {
         <Segmented
           label={t("navigation.viewMode")}
           value={viewMode}
+          showShortcutBadges={workspaceShortcutBadgesVisible}
           onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
           options={[
             { value: "explore", label: t("navigation.model"), ...workspaceShortcutHint(t(modelLabel), modelShortcut) },
@@ -1609,7 +1693,7 @@ export function App() {
             },
             ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title"), ...workspaceShortcutHint(t(codeLabel), codeWorkspaceShortcut) }] : []),
             ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title"), ...workspaceShortcutHint(t(terminalLabel), terminalWorkspaceShortcut) }] : []),
-            { value: "agents" as const, label: t("agentsWorkspace.title") },
+            { value: "agents" as const, label: t("agentsWorkspace.title"), ...workspaceShortcutHint(t(agentsLabel), agentsShortcut) },
           ]}
         />
         {mode === "terminal" || mode === "agents" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search">
@@ -1818,6 +1902,29 @@ export function App() {
               />
             </Suspense>
           ) : null}
+          {agentsMounted ? (
+            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+              <AgentsWorkspace
+                codeReview={platform.codeReview}
+                terminal={hasTerminalWorkspace ? platform.terminal : undefined}
+                terminalSettings={settings.app.terminal}
+                codeNavigation={terminalCodeNavigation}
+                allowFinder={runtime.data?.codeFinderActions === true}
+                allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
+                visible={mode === "agents"}
+                snapshot={snapshot}
+                semantics={semantics}
+                ontologyDefinitions={queryOntology.data ?? []}
+                sidebarId={agentsSidebarId}
+                sidebarOpen={agentsSidebarExpanded}
+                setSidebarOpen={setAgentsSidebarExpanded}
+                contextDockId={agentsContextDockId}
+                contextDockOpen={agentsContextDockExpanded}
+                onOpenModelSettings={() => openSettings("model-connections")}
+                onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
+              />
+            </Suspense>
+          ) : null}
           {snapshot && quickQueryRelation && mode !== "terminal" && <QuickQueryDock
             key={JSON.stringify([snapshot.sourceId, activeProfile?.updatedAt])}
             platform={platform} snapshot={snapshot} relation={quickQueryRelation} reset={quickQueryView.reset}
@@ -1873,23 +1980,7 @@ export function App() {
               if (table) locateSearchResult({ schema: table.key.schema, table, matchingColumns: [] });
               return Boolean(table);
             }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
-          ) : mode === "agents" ? (
-            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
-              <AgentsWorkspace
-                codeReview={platform.codeReview}
-                terminal={hasTerminalWorkspace ? platform.terminal : undefined}
-                snapshot={snapshot}
-                semantics={semantics}
-                ontologyDefinitions={queryOntology.data ?? []}
-                sidebarId={agentsSidebarId}
-                sidebarOpen={agentsSidebarExpanded}
-                contextDockId={agentsContextDockId}
-                contextDockOpen={agentsContextDockExpanded}
-                onOpenModelSettings={() => openSettings("model-connections")}
-                onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
-              />
-            </Suspense>
-          ) : mode === "terminal" ? null : mode === "code" ? (
+          ) : mode === "agents" || mode === "terminal" ? null : mode === "code" ? (
             hasCodeWorkspace && platform.codeReview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <CodeReviewWorkspace api={platform.codeReview} sidebarId={codeSidebarId} searchAnchor={codeSearchAnchor}
                 sidebarOpen={codeSidebarExpanded} setSidebarOpen={setCodeSidebarExpanded}
@@ -2222,7 +2313,7 @@ export function App() {
   );
 }
 
-type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-query" | "open-code" | "open-terminal" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
+type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-query" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
   | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities";
 
 const COMMAND_PALETTE_SHORTCUT = "Mod+Shift+P";
@@ -2235,6 +2326,7 @@ function workspaceShortcutHint(label: string, shortcut?: string) {
   return shortcut ? {
     title: `${label} (${formatCommandShortcut(shortcut)})`,
     ariaKeyShortcuts: shortcut.replace("Mod", usesAppleKeyboard() ? "Meta" : "Control"),
+    shortcutBadge: formatCommandShortcut(shortcut),
   } : undefined;
 }
 

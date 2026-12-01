@@ -1,12 +1,33 @@
 use tauri::utils::config::WindowConfig;
+use tauri::window::Color;
 use tauri::{
-    App, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, WebviewWindow,
+    App, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Theme, WebviewWindow,
 };
+
+fn theme_background_color(theme: Option<Theme>) -> Color {
+    match theme {
+        Some(Theme::Light) => Color(0xf7, 0xf8, 0xfa, 0xff),
+        _ => Color(0x17, 0x1a, 0x20, 0xff),
+    }
+}
+
+pub(crate) fn apply_window_background(window: &WebviewWindow, theme: Option<Theme>) {
+    let color = theme_background_color(theme);
+    let _ = window.set_theme(theme);
+    let _ = window.set_background_color(Some(color));
+}
+
+#[tauri::command]
+pub(crate) fn set_window_theme_background(window: WebviewWindow, light: bool) {
+    let theme = if light { Theme::Light } else { Theme::Dark };
+    apply_window_background(&window, Some(theme));
+}
 
 pub(super) fn show_main_window(app: &App) -> tauri::Result<()> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
+    apply_window_background(&window, window.theme().ok());
     if let Some(config) = app
         .config()
         .app

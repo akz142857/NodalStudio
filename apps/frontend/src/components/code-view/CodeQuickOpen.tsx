@@ -7,6 +7,7 @@ import type { CodeDefinitionPosition, CodeReviewPlatform, CodeSearchMatch } from
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { Segmented } from "../Segmented";
+import { CodeFileIcon } from "./CodeFileIcon";
 import { appUiScale, revealListItem } from "../popup-layout";
 import { usePopupPointerFocus } from "../use-popup-pointer-focus";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -185,7 +186,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
         tabIndex={onRevealInFinder ? -1 : undefined}
         onContextMenu={onRevealInFinder ? (event) => contextMenu.showFinder(event, path, () => onRevealInFinder(path)) : undefined}>
         <div className="code-content-path" title={path} aria-hidden="true">
-          <ActionIcon name="document" /><span>{inPopup ? path : path.slice(path.lastIndexOf("/") + 1)}</span>
+          <CodeFileIcon path={path} /><span>{inPopup ? path : path.slice(path.lastIndexOf("/") + 1)}</span>
         </div>
         {matches.map((match) => {
           const hit = hitIndex.get(match)!;
@@ -367,7 +368,7 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
               tabIndex={onRevealInFinder ? -1 : undefined}
               onContextMenu={onRevealInFinder ? (event) => contextMenu.showFinder(event, path, () => onRevealInFinder(path)) : undefined}
               onMouseDown={(event) => event.preventDefault()} onClick={() => open(path)}>
-              <ActionIcon name="document" />
+              <CodeFileIcon path={path} />
               <strong>{path.slice(path.lastIndexOf("/") + 1)}</strong>
               <span>{path}</span>
             </li>)}

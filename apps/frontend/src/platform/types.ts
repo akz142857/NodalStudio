@@ -665,6 +665,7 @@ export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecut
 export interface NodalStudioPlatform {
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
   onNativeNewTerminalTabShortcut?(callback: () => void): Promise<() => void>;
+  setWindowThemeBackground?(light: boolean): Promise<void>;
   readonly codeView?: CodeViewPlatform;
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
   readonly terminal?: import("./terminal").TerminalPlatform;

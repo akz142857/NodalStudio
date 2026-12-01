@@ -936,13 +936,18 @@ function SettingsContent({
               {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.codeShortcuts")}>
                 {[
                   ...codeShortcutRows,
+                  ...(usesAppleKeyboard() ? [
+                    ["settings.codeShortcut.previous", "Mod+Shift+["] as const,
+                    ["settings.codeShortcut.next", "Mod+Shift+]"] as const,
+                  ] : []),
+                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"] as const,
                   ["codeReview.definitionBack", usesAppleKeyboard() ? CODE_SHORTCUTS["definition-back"] : "Alt+ArrowLeft"] as const,
                   ...(usesAppleKeyboard() ? [["settings.codeShortcut.closeWindow", "Mod+Shift+W"] as const] : []),
                   ...(runtime.codeExtensions === "full" || runtime.codeExtensions === "syntax"
                     ? [["codeReview.extensions.title", CODE_SHORTCUTS.extensions] as const] : []),
                   ...(runtime.codeExtensions === "full" ? debugShortcutRows : []),
                 ].filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
-                  .map(([label, ...keys]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
+                  .map(([label, ...keys], index) => <div className="setting-row setting-static settings-workspace-shortcut" key={`${label}-${index}`}>
                     <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
                   </div>)}
               </SettingsGroup>}
@@ -950,6 +955,9 @@ function SettingsContent({
                 {([
                   ["settings.terminalShortcut.newTab", terminalNewTabShortcut(usesAppleKeyboard())],
                   ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
+                  ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
+                  ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
+                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"],
                   ["settings.terminalShortcut.splitRight", usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D"],
                   ["settings.terminalShortcut.splitDown", usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E"],
                   ["settings.terminalShortcut.renameTab", usesAppleKeyboard() ? "Mod+R" : "Ctrl+Shift+R"],

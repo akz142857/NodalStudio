@@ -315,6 +315,14 @@ describe("TerminalWorkspace", () => {
       sendKey(0, "}", { code: "BracketRight", shiftKey: true });
       expect(secondTab).toHaveAttribute("aria-selected", "true");
 
+      sendKey(1, "1", { metaKey: false, ctrlKey: true });
+      expect(firstTab).toHaveAttribute("aria-selected", "true");
+      const leakedKeypress = new KeyboardEvent("keypress", { key: "1", ctrlKey: true, cancelable: true });
+      expect(keyboardHandlers[1](leakedKeypress)).toBe(false);
+      expect(leakedKeypress.defaultPrevented).toBe(true);
+      sendKey(0, "9", { metaKey: false, ctrlKey: true });
+      expect(secondTab).toHaveAttribute("aria-selected", "true");
+
       sendKey(1, "w");
       sendKey(0, "w", { repeat: true });
       expect(screen.getAllByRole("tab")).toEqual([firstTab]);
