@@ -36,6 +36,7 @@ export function CodeReviewCommentsPanel({
   onOpenReviewNote,
   onOpenFile,
   onCopy,
+  onSendToAgent,
 }: {
   reviewKey: string;
   reviewNotes: readonly ProjectReviewNoteEntry[];
@@ -44,6 +45,7 @@ export function CodeReviewCommentsPanel({
   onOpenReviewNote: (path: string) => void;
   onOpenFile: (path: string) => void;
   onCopy: (text: string, notice?: string) => void;
+  onSendToAgent?: (prompt: string, notice?: string) => void;
 }) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<CommentsFilter>("all");
@@ -116,8 +118,7 @@ export function CodeReviewCommentsPanel({
     [visibleGroups],
   );
 
-  function copyAllAsMarkdown() {
-    if (!visibleGroups.length) return;
+  function buildCommentsMarkdown(): string {
     const sections: string[] = [];
     for (const group of visibleGroups) {
       const lines: string[] = [`### \`${group.path}\``];
@@ -131,9 +132,23 @@ export function CodeReviewCommentsPanel({
       }
       sections.push(lines.join("\n"));
     }
+    return sections.join("\n\n");
+  }
+
+  function copyAllAsMarkdown() {
+    if (!visibleGroups.length) return;
     onCopy(
-      sections.join("\n\n"),
+      buildCommentsMarkdown(),
       t("codeReview.commentsPanel.copiedAll", { count: visibleCount }),
+    );
+  }
+
+  function sendAllToAgent() {
+    if (!visibleGroups.length || !onSendToAgent) return;
+    const prompt = `${t("codeReview.commentsPanel.agentPromptLead", { count: visibleCount })}\n\n${buildCommentsMarkdown()}`;
+    onSendToAgent(
+      prompt,
+      t("codeReview.commentsPanel.sentToAgent", { count: visibleCount }),
     );
   }
 
@@ -152,8 +167,16 @@ export function CodeReviewCommentsPanel({
   return (
     <section className="code-comments-panel" aria-label={title}>
       <header className="code-review-header">
-        <h2>{title}</h2>
         <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: title })}>
+          {onSendToAgent && (
+            <IconButton
+              icon="ai"
+              className="code-review-tool"
+              label={t("codeReview.commentsPanel.sendToAgent")}
+              disabled={visibleCount === 0}
+              onClick={sendAllToAgent}
+            />
+          )}
           <IconButton
             icon="copy"
             className="code-review-tool"

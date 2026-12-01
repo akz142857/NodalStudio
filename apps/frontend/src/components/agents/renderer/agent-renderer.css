@@ -1,0 +1,542 @@
+/* ==========================================================================
+   Agent Canvas Rendering Engine — Apple Editorial Typography, Syntax, Diffs & Callouts
+   ========================================================================== */
+
+.agent-renderer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--ds-text);
+  font-size: var(--ds-text-body);
+  line-height: 1.68;
+  overflow-wrap: anywhere;
+}
+
+.agent-renderer-p {
+  margin: 0;
+}
+
+.agent-renderer-h {
+  margin: 6px 0 0;
+  font-weight: var(--ds-weight-emphasis);
+  letter-spacing: -0.012em;
+  line-height: 1.35;
+  color: var(--ds-text);
+}
+
+.agent-renderer-h1 {
+  font-size: var(--ds-text-title);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ds-separator);
+}
+
+.agent-renderer-h2 {
+  font-size: var(--ds-text-subheading);
+}
+
+.agent-renderer-h3 {
+  font-size: var(--ds-text-heading);
+}
+
+.agent-renderer-h4,
+.agent-renderer-h5,
+.agent-renderer-h6 {
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+}
+
+.agent-renderer-inline-code {
+  padding: 1px 5px;
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-subtle);
+  border: 1px solid var(--ds-separator);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-text);
+}
+
+.ds-surface .agent-renderer-file-ref {
+  display: inline;
+  min-height: 0;
+  padding: 1px 6px;
+  border-radius: var(--ds-radius-small);
+  border: 1px solid color-mix(in srgb, var(--ds-accent-fill) 28%, transparent);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  vertical-align: baseline;
+}
+
+.ds-surface .agent-renderer-file-ref:hover {
+  border-color: var(--ds-accent-fill);
+  background: var(--ds-selection);
+  color: var(--ds-selection-text);
+}
+
+.ds-surface .agent-renderer-table-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  height: auto;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: var(--ds-radius-small);
+  border: 1px solid color-mix(in srgb, var(--ds-positive-fill) 32%, transparent);
+  background: color-mix(in srgb, var(--ds-positive-fill) 10%, transparent);
+  color: var(--ds-positive-fill);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: 1.4;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast), border-color var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.ds-surface .agent-renderer-table-ref svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.ds-surface .agent-renderer-table-ref code {
+  font: inherit;
+  color: inherit;
+}
+
+.ds-surface .agent-renderer-table-ref:hover {
+  background: color-mix(in srgb, var(--ds-positive-fill) 18%, transparent);
+  border-color: var(--ds-positive-fill);
+}
+
+.agent-renderer-link {
+  color: var(--ds-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agent-renderer-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+/* Lists & Task Checklists */
+.agent-renderer-list {
+  margin: 0;
+  padding-inline-start: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agent-renderer-list li::marker {
+  color: var(--ds-tertiary);
+}
+
+.agent-renderer-task-item {
+  list-style: none;
+  margin-inline-start: -20px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.agent-renderer-task-box {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--ds-radius-small);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-on-accent);
+  transform: translateY(2px);
+}
+
+.agent-renderer-task-box[data-checked="true"] {
+  border-color: var(--ds-accent-fill);
+  background: var(--ds-accent-fill);
+}
+
+.agent-renderer-task-box svg {
+  width: 10px;
+  height: 10px;
+}
+
+/* Quotes & GitHub-style Callouts */
+.agent-renderer-quote {
+  margin: 0;
+  padding: 6px 14px;
+  border-inline-start: 3px solid var(--ds-border);
+  color: var(--ds-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-renderer-quote p {
+  margin: 0;
+}
+
+.agent-renderer-callout {
+  padding: 10px 14px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-renderer-callout[data-kind="note"],
+.agent-renderer-callout[data-kind="important"] {
+  border-color: color-mix(in srgb, var(--ds-accent-fill) 30%, transparent);
+  background: var(--ds-accent-soft);
+}
+
+.agent-renderer-callout[data-kind="tip"] {
+  border-color: color-mix(in srgb, var(--ds-positive-fill) 32%, transparent);
+  background: var(--ds-positive-soft);
+}
+
+.agent-renderer-callout[data-kind="warning"] {
+  border-color: color-mix(in srgb, var(--ds-warning) 36%, transparent);
+  background: var(--ds-warning-soft);
+}
+
+.agent-renderer-callout[data-kind="caution"] {
+  border-color: color-mix(in srgb, var(--ds-danger-fill) 36%, transparent);
+  background: var(--ds-danger-soft);
+}
+
+.agent-renderer-callout-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.agent-renderer-callout-head svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.agent-renderer-callout[data-kind="note"] .agent-renderer-callout-head,
+.agent-renderer-callout[data-kind="important"] .agent-renderer-callout-head {
+  color: var(--ds-accent);
+}
+
+.agent-renderer-callout[data-kind="tip"] .agent-renderer-callout-head {
+  color: var(--ds-positive);
+}
+
+.agent-renderer-callout[data-kind="warning"] .agent-renderer-callout-head {
+  color: var(--ds-warning);
+}
+
+.agent-renderer-callout[data-kind="caution"] .agent-renderer-callout-head {
+  color: var(--ds-danger);
+}
+
+.agent-renderer-callout-body p {
+  margin: 0;
+  font-size: var(--ds-text-control);
+  line-height: 1.55;
+}
+
+/* Tables */
+.agent-renderer-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+}
+
+.agent-renderer-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--ds-text-control);
+}
+
+.agent-renderer-table th {
+  padding: 8px 12px;
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+  font-weight: var(--ds-weight-emphasis);
+  border-bottom: 1px solid var(--ds-separator);
+  white-space: nowrap;
+}
+
+.agent-renderer-table td {
+  padding: 8px 12px;
+  border-top: 1px solid var(--ds-separator);
+  vertical-align: top;
+}
+
+.agent-renderer-table tbody tr:first-child td {
+  border-top: 0;
+}
+
+.agent-renderer-hr {
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--ds-separator);
+}
+
+/* Specialized Code & Unified Diff Cards */
+.agent-code-card {
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+  overflow: hidden;
+}
+
+.agent-code-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 6px 12px;
+  border-bottom: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+}
+
+.agent-code-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.agent-code-card-lang {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.agent-code-card-lines {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-code-card-live {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-positive-fill);
+  animation: agent-renderer-pulse 1.2s ease-in-out infinite;
+}
+
+.agent-code-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ds-surface .agent-code-card-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+}
+
+.ds-surface .agent-code-card-btn--accent {
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+  border-color: color-mix(in srgb, var(--ds-accent) 26%, transparent);
+}
+
+.ds-surface .agent-code-card-btn--accent:hover {
+  background: var(--ds-selection);
+  color: var(--ds-selection-text);
+  border-color: var(--ds-accent);
+}
+
+.ds-surface .agent-code-card-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.ds-surface .agent-code-card-btn:hover,
+.ds-surface .agent-code-card-btn[aria-pressed="true"] {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.agent-code-card-body {
+  overflow-x: auto;
+  padding: 8px 0;
+}
+
+.agent-code-pre {
+  margin: 0;
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: 1.58;
+  color: var(--ds-text);
+}
+
+.agent-code-row,
+.agent-diff-line {
+  display: grid;
+  grid-template-columns: 3.1rem minmax(0, 1fr);
+  padding: 0 12px 0 0;
+  min-width: max-content;
+}
+
+.agent-code-card[data-wrapped="true"] .agent-code-row,
+.agent-code-card[data-wrapped="true"] .agent-diff-line {
+  min-width: 0;
+}
+
+.agent-code-card[data-wrapped="true"] .agent-code-line-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-code-gutter {
+  padding-inline-end: 12px;
+  text-align: right;
+  user-select: none;
+  color: var(--ds-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-code-line-text {
+  white-space: pre;
+}
+
+/* Unified Diff Tints */
+.agent-diff-lines {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: 1.58;
+}
+
+.agent-diff-line[data-kind="add"] {
+  background: var(--ds-positive-soft);
+  color: var(--ds-positive);
+}
+
+.agent-diff-line[data-kind="del"] {
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+}
+
+.agent-diff-line[data-kind="hunk"] {
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agent-diff-line[data-kind="meta"] {
+  color: var(--ds-tertiary);
+}
+
+/* Lezer Class Highlighter Token Mapping -> Nodal Studio Semantic Palette */
+.agent-code-pre .tok-keyword,
+.agent-code-pre .tok-controlKeyword,
+.agent-code-pre .tok-definitionKeyword,
+.agent-code-pre .tok-moduleKeyword {
+  color: var(--ds-syntax-keyword);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agent-code-pre .tok-string,
+.agent-code-pre .tok-string2 {
+  color: var(--ds-syntax-string);
+}
+
+.agent-code-pre .tok-number,
+.agent-code-pre .tok-bool,
+.agent-code-pre .tok-atom,
+.agent-code-pre .tok-null {
+  color: var(--ds-syntax-number);
+}
+
+.agent-code-pre .tok-comment,
+.agent-code-pre .tok-lineComment,
+.agent-code-pre .tok-blockComment {
+  color: var(--ds-tertiary);
+  font-style: italic;
+}
+
+.agent-code-pre .tok-typeName,
+.agent-code-pre .tok-className,
+.agent-code-pre .tok-namespace {
+  color: var(--ds-syntax-type);
+}
+
+.agent-code-pre .tok-variableName2,
+.agent-code-pre .tok-propertyName,
+.agent-code-pre .tok-function {
+  color: var(--ds-syntax-function);
+}
+
+.agent-code-card-footer {
+  border-top: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+  display: flex;
+  justify-content: center;
+}
+
+.ds-surface .agent-code-card-expand {
+  width: 100%;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+}
+
+.ds-surface .agent-code-card-expand:hover {
+  background: var(--ds-hover);
+}
+
+/* Live Streaming Caret */
+.agent-renderer-caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-accent-fill);
+  animation: agent-renderer-pulse 900ms ease-in-out infinite;
+}
+
+@keyframes agent-renderer-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-code-card-live,
+  .agent-renderer-caret {
+    animation: none;
+  }
+}

@@ -1,7 +1,7 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
 mod process;
 mod session;
-mod shell;
+pub(crate) mod shell;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1217,5 +1217,19 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[test]
+    fn identifies_leaked_npm_launcher_env_keys() {
+        assert!(super::shell::is_leaked_launcher_env_key("npm_config_prefix"));
+        assert!(super::shell::is_leaked_launcher_env_key("NPM_CONFIG_PREFIX"));
+        assert!(super::shell::is_leaked_launcher_env_key("npm_execpath"));
+        assert!(super::shell::is_leaked_launcher_env_key("npm_lifecycle_event"));
+        assert!(super::shell::is_leaked_launcher_env_key("npm_package_name"));
+        assert!(super::shell::is_leaked_launcher_env_key("PNPM_SCRIPT_SRC_DIR"));
+        assert!(super::shell::is_leaked_launcher_env_key("INIT_CWD"));
+        assert!(!super::shell::is_leaked_launcher_env_key("npm_config_registry"));
+        assert!(!super::shell::is_leaked_launcher_env_key("NVM_DIR"));
+        assert!(!super::shell::is_leaked_launcher_env_key("PATH"));
     }
 }

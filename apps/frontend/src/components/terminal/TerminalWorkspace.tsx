@@ -42,6 +42,7 @@ export interface TerminalWorkspaceProps {
   settings?: TerminalSettings;
   activeProjectName?: string;
   codeNavigation?: TerminalCodeNavigation;
+  onSendToAgent?: (prompt: string, notice?: string) => void;
   openRequest?: TerminalOpenRequest;
   onConsumeOpenRequest?: (id: number) => void;
 }
@@ -62,6 +63,7 @@ export function TerminalWorkspace({
   settings = DEFAULT_TERMINAL_SETTINGS,
   activeProjectName,
   codeNavigation,
+  onSendToAgent,
   openRequest,
   onConsumeOpenRequest,
 }: TerminalWorkspaceProps) {
@@ -132,19 +134,72 @@ export function TerminalWorkspace({
     };
   }, [api, visible]);
 
-  // Consume explicit Open-in-Terminal requests from Code mode (directory tree / saved projects)
+  // Consume explicit Open-in-Terminal requests from Code mode or Agents mode (optionally pasting a command without executing)
   const consumedRequestIdRef = useRef<number | undefined>(undefined);
+  const pendingCommandRef = useRef<{ paneId: string; command: string } | null>(null);
+
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
     consumedRequestIdRef.current = openRequest.id;
     initializedRef.current = true;
-    store.getState().createTab({
+    const sanitizedCommand = openRequest.command?.replace(/[\r\n]+$/, "").trim();
+    const state = store.getState();
+
+    if (sanitizedCommand) {
+      const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
+      const currentPane = currentTab ? state.panes[currentTab.activePaneId] : undefined;
+      const canReuseActivePane = Boolean(
+        currentPane
+          && !currentPane.sshHostId
+          && currentPane.sessionKind !== "ssh"
+          && currentPane.status === "running"
+          && (!openRequest.cwd || currentPane.cwd === openRequest.cwd || currentPane.requestedCwd === openRequest.cwd),
+      );
+      if (canReuseActivePane && currentPane) {
+        const controller = controllersRef.current.get(currentPane.paneId);
+        if (controller) {
+          controller.pasteText(sanitizedCommand);
+          controller.focus();
+          onConsumeOpenRequest?.(openRequest.id);
+          return;
+        }
+      }
+    }
+
+    state.createTab({
       cwd: openRequest.cwd,
       relativePath: openRequest.relativePath,
       customTitle: openRequest.title,
     });
+    if (sanitizedCommand) {
+      const nextState = store.getState();
+      const createdTab = nextState.tabs.find((tab) => tab.id === nextState.activeTabId);
+      if (createdTab) {
+        pendingCommandRef.current = {
+          paneId: createdTab.activePaneId,
+          command: sanitizedCommand,
+        };
+      }
+    }
     onConsumeOpenRequest?.(openRequest.id);
   }, [openRequest, onConsumeOpenRequest, store]);
+
+  useEffect(() => {
+    const pending = pendingCommandRef.current;
+    if (!pending || !visible) return;
+    const pane = panes[pending.paneId];
+    if (!pane || pane.status !== "running") return;
+    const timer = window.setTimeout(() => {
+      const current = pendingCommandRef.current;
+      if (!current || current.paneId !== pending.paneId) return;
+      const controller = controllersRef.current.get(pending.paneId);
+      if (!controller) return;
+      pendingCommandRef.current = null;
+      controller.pasteText(current.command);
+      controller.focus();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [panes, visible]);
 
   // Clear attention badge when returning to Terminal mode on the active tab
   useEffect(() => {
@@ -564,6 +619,7 @@ export function TerminalWorkspace({
                         isZoomed={tab.zoomedPaneId === pane.paneId}
                         searchOpen={searchPaneId === pane.paneId}
                         codeNavigation={codeNavigation}
+                        onSendToAgent={onSendToAgent}
                         hostActions={hostActions}
                         registerController={registerController}
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
@@ -612,6 +668,30 @@ export function TerminalWorkspace({
             <dd><code>{activePane.cwd}</code></dd>
           </>}
         </dl> : <p>{t("terminal.emptyTitle")}</p>}
+        {onSendToAgent && activePane && activePane.lastCommandExitCode !== undefined && activePane.lastCommandExitCode !== 0 && (
+          <div className="terminal-details-agent-action">
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => {
+                const raw = controllersRef.current.get(activePane.paneId)?.getLastCommandOutput?.()?.trim() ?? "";
+                const clipped = raw.length > 8000 ? `…\n${raw.slice(-8000)}` : raw;
+                const meta = [
+                  activePane.cwd ? `${t("terminal.detailsDirectory")}: \`${activePane.cwd}\`` : "",
+                  `${t("terminal.detailsCommandExitCode")}: \`${activePane.lastCommandExitCode}\``,
+                ].filter(Boolean).join(" · ");
+                const prompt = clipped
+                  ? `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}\n\n\`\`\`text\n${clipped}\n\`\`\``
+                  : `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}`;
+                onSendToAgent(prompt, t("terminal.paneMenu.sentToAgent"));
+              }}
+            >
+              <ActionIcon name="ai" />
+              <span>{t("terminal.paneMenu.sendCommandOutputToAgent")}</span>
+            </Button>
+          </div>
+        )}
       </aside>}
 
       {tabMenu && menuTab && (

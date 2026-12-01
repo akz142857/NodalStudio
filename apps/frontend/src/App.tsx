@@ -2,6 +2,7 @@ import { useOntologyDefinitions } from "./components/ontology/use-ontology-defin
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
+import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
 import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
@@ -215,8 +216,10 @@ export function App() {
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
+  const [agentPromptRequest, setAgentPromptRequest] = useState<AgentPromptRequest | undefined>(undefined);
   const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
   const terminalRequestSeq = useRef(0);
+  const agentPromptSeq = useRef(0);
   const leftSidebarToggle = useRef<HTMLButtonElement>(null);
   const rightSidebarToggle = useRef<HTMLButtonElement>(null);
   const [rightPanel, restoreRightPanel] = useState(RIGHT_PANEL_DEFAULT);
@@ -1290,13 +1293,63 @@ export function App() {
     setTerminalMounted(true);
     switchWorkspace("terminal");
   }
-  function openTerminalAt(target: { cwd?: string; relativePath?: string; title?: string }) {
+  function openTerminalAt(target: { cwd?: string; relativePath?: string; title?: string; command?: string }) {
     if (!hasTerminalWorkspace) return;
     terminalRequestSeq.current += 1;
     setTerminalOpenRequest({ id: terminalRequestSeq.current, ...target });
     setToolsOpen(false);
     setTerminalMounted(true);
     switchWorkspace("terminal");
+  }
+  function openAgentSqlInQuery(sql: string) {
+    if (queryUnavailable) return;
+    setQueryDraftSeed(undefined);
+    setOpenQueryRequest({
+      id: Date.now(),
+      sql,
+      sourceId: snapshot?.sourceId,
+      kind: "new",
+    });
+    setQuerySubView("sql");
+    switchWorkspace("query");
+  }
+  function openDatabaseFromAgents() {
+    setLeftPanel((current) => ({ ...current, expanded: true }));
+    switchWorkspace("database");
+  }
+  function sendPromptToAgent(request: Omit<AgentPromptRequest, "id">) {
+    agentPromptSeq.current += 1;
+    setAgentPromptRequest({ id: agentPromptSeq.current, ...request });
+    setToolsOpen(false);
+    setAgentsMounted(true);
+    switchWorkspace("agents");
+  }
+  function findSnapshotTableByRef(ref: { schema: string; name: string }): TableDefinition | undefined {
+    return snapshot?.schemas
+      .find((schema) => schema.name === ref.schema)
+      ?.tables.find((table) => table.key.name === ref.name);
+  }
+  function locateTableFromAgents(ref: { schema: string; name: string }) {
+    const table = findSnapshotTableByRef(ref);
+    if (table) locateTable(table);
+  }
+  function openTableInDatabaseFromAgents(ref: { schema: string; name: string }) {
+    const table = findSnapshotTableByRef(ref);
+    if (table) openTable(table);
+  }
+  function askAgentAboutTables(
+    tableKeys: readonly { schema: string; name: string }[],
+    source: "model" | "database",
+  ) {
+    const ids = [...new Set(tableKeys.map((key) => `${key.schema}.${key.name}`))];
+    if (ids.length === 0) return;
+    const listText = ids.map((id) => `\`${id}\``).join("、");
+    sendPromptToAgent({
+      source,
+      mountTableIds: ids,
+      prompt: t("agentsWorkspace.tableAgentPromptLead", { tables: listText }),
+      notice: t("agentsWorkspace.sentTablesToAgent", { count: ids.length }),
+    });
   }
   const codeProjectId = activeCodeProject.data?.id;
   const resolveCodeFile = platform.codeReview?.resolveFilePath;
@@ -1854,6 +1907,7 @@ export function App() {
                 onExportTable={postgresExport ? (table) => setDatabaseExport({ snapshot, target: { kind: "tableData", table } }) : undefined}
                 onDumpSchema={postgresDump ? (schema, dumpMode) => setDatabaseExport({ snapshot, target: { kind: "sqlDump", schema, mode: dumpMode } }) : undefined}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
+                onAskAgent={desktopShortcuts ? (table) => askAgentAboutTables([table.key], mode === "database" ? "database" : "model") : undefined}
               />
             ) : null}
           </ConnectionPanel>
@@ -1895,6 +1949,7 @@ export function App() {
                 settings={settings.app.terminal}
                 activeProjectName={activeCodeProject.data?.name}
                 codeNavigation={terminalCodeNavigation}
+                onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "terminal-output", prompt, notice }) : undefined}
                 openRequest={terminalOpenRequest}
                 onConsumeOpenRequest={(id) =>
                   setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
@@ -1923,6 +1978,16 @@ export function App() {
                 contextDockOpen={agentsContextDockExpanded}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
+                onOpenSqlInQuery={!queryUnavailable ? openAgentSqlInQuery : undefined}
+                onRunInTerminal={hasTerminalWorkspace ? ({ command, cwd }) => openTerminalAt({ command, cwd }) : undefined}
+                onOpenDatabaseMode={openDatabaseFromAgents}
+                onOpenCodeMode={hasCodeWorkspace ? openCodeReview : undefined}
+                onLocateTable={snapshot ? locateTableFromAgents : undefined}
+                onOpenTableInDatabase={snapshot && querySupported && !historyPreview ? openTableInDatabaseFromAgents : undefined}
+                promptRequest={agentPromptRequest}
+                onConsumePromptRequest={(id) =>
+                  setAgentPromptRequest((current) => (current?.id === id ? undefined : current))
+                }
               />
             </Suspense>
           ) : null}
@@ -1995,7 +2060,8 @@ export function App() {
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
                 fileOpenRequest={codeFileOpenRequest}
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
-                onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined} />
+                onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
+                onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "code-comments", prompt, notice }) : undefined} />
             </Suspense> : null
           ) : mode === "database" ? (
             snapshot && databaseDocument ? <ObjectDocument key={JSON.stringify([snapshot.sourceId, databaseDocument.key])} snapshot={snapshot}
@@ -2076,6 +2142,7 @@ export function App() {
                 if ("query" in outcome) setSavedQueryCatalog({ sourceId, queries: listSavedQueries(sourceId) });
                 return outcome;
               } : undefined}
+              onSendToAgent={desktopShortcuts ? ({ kind, prompt, notice }) => sendPromptToAgent({ source: kind, prompt, notice }) : undefined}
             />
             </Suspense>
           ) : mode === "changes" && !changeSet ? (
@@ -2131,6 +2198,7 @@ export function App() {
                 colorBlindPalette={settings.app.appearance.colorBlindPalette}
                 renderDegradeThreshold={settings.app.advanced.renderDegradeThreshold}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
+                onAskAgent={desktopShortcuts ? (keys) => askAgentAboutTables(keys, "model") : undefined}
                 onValidateLogicalRelationship={runtime.data?.kind === "desktop" ? (input) => platform.validateLogicalRelationship(input) : undefined}
                 onCreateLogicalRelationship={runtime.data?.kind === "desktop" ? createLogicalRelationship : undefined}
                 onUpdateLogicalRelationship={runtime.data?.kind === "desktop" ? updateLogicalRelationship : undefined}
@@ -2224,6 +2292,7 @@ export function App() {
             }}
             historyPreview={historyPreview}
             onOpenQuery={querySupported && !historyPreview && !historicalSelection ? openTableInQuery : undefined}
+            onAskAgent={desktopShortcuts && !historyPreview && !historicalSelection ? (table) => askAgentAboutTables([table.key], "model") : undefined}
             onOpenSettings={openSettings}
             onSelectSnapshot={handleHistorySnapshot}
             onCompareSnapshots={handleComparison}

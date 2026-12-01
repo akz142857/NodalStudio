@@ -1,0 +1,344 @@
+/* ==========================================================================
+   Agent Avatar System — Silhouettes, Palettes, Expressions & Apple HIG Picker
+   ========================================================================== */
+
+.agent-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 0;
+  --avatar-bg: hsl(258deg 90% 66%);
+  --avatar-eyes: hsl(255deg 33% 11%);
+}
+
+.agent-avatar--xs {
+  width: 20px;
+  height: 20px;
+}
+
+.agent-avatar--sm {
+  width: 22px;
+  height: 22px;
+}
+
+.agent-avatar--md {
+  width: 34px;
+  height: 34px;
+}
+
+.agent-avatar--lg {
+  width: 46px;
+  height: 46px;
+}
+
+.agent-avatar--xl {
+  width: 58px;
+  height: 58px;
+}
+
+.agent-avatar-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.agent-avatar-body {
+  fill: var(--avatar-bg);
+}
+
+.agent-avatar-eyes {
+  fill: var(--avatar-eyes);
+}
+
+.agent-avatar-eye-stroke {
+  fill: none;
+  stroke: var(--avatar-eyes);
+  stroke-width: 2.3;
+  stroke-linecap: round;
+}
+
+.agent-avatar-brow-stroke {
+  fill: none;
+  stroke: var(--avatar-eyes);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.agent-avatar--is-running .agent-avatar-svg {
+  animation: agent-avatar-breathe 2s ease-in-out infinite;
+}
+
+@keyframes agent-avatar-breathe {
+  0%, 100% {
+    transform: translateY(0);
+  }
+
+  50% {
+    transform: translateY(-1px);
+  }
+}
+
+/* Color Palettes */
+.agent-avatar--violet {
+  --avatar-bg: hsl(258deg 91% 69%);
+  --avatar-eyes: hsl(257deg 42% 14%);
+}
+
+.agent-avatar--blue {
+  --avatar-bg: hsl(208deg 97% 55%);
+  --avatar-eyes: hsl(212deg 60% 13%);
+}
+
+.agent-avatar--teal {
+  --avatar-bg: hsl(169deg 70% 42%);
+  --avatar-eyes: hsl(168deg 49% 10%);
+}
+
+.agent-avatar--pink {
+  --avatar-bg: hsl(335deg 92% 58%);
+  --avatar-eyes: hsl(333deg 54% 11%);
+}
+
+.agent-avatar--amber {
+  --avatar-bg: hsl(38deg 92% 50%);
+  --avatar-eyes: hsl(36deg 73% 10%);
+}
+
+.agent-avatar--coral {
+  --avatar-bg: hsl(0deg 84% 60%);
+  --avatar-eyes: hsl(0deg 54% 11%);
+}
+
+.agent-avatar--slate {
+  --avatar-bg: hsl(216deg 7% 56%);
+  --avatar-eyes: hsl(216deg 9% 10%);
+}
+
+/* Status & Star Badges */
+.agent-avatar-badge {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--ds-radius-pill);
+  box-shadow: 0 0 0 2px var(--ds-sidebar);
+}
+
+.agent-avatar--sm .agent-avatar-badge,
+.agent-avatar--xs .agent-avatar-badge {
+  box-shadow: 0 0 0 1.5px var(--ds-sidebar);
+}
+
+.agent-avatar--lg .agent-avatar-badge,
+.agent-avatar--xl .agent-avatar-badge {
+  box-shadow: 0 0 0 2px var(--ds-surface);
+}
+
+.agent-avatar-badge--star {
+  width: 13px;
+  height: 13px;
+  background: var(--ds-warning, hsl(38deg 92% 50%));
+  color: var(--ds-on-accent, hsl(0deg 0% 100%));
+}
+
+.agent-avatar--sm .agent-avatar-badge--star {
+  width: 10px;
+  height: 10px;
+}
+
+.agent-avatar--lg .agent-avatar-badge--star {
+  width: 16px;
+  height: 16px;
+}
+
+.agent-avatar--xl .agent-avatar-badge--star {
+  width: 18px;
+  height: 18px;
+}
+
+.agent-avatar-badge--star svg {
+  width: 8px;
+  height: 8px;
+  fill: currentColor;
+}
+
+.agent-avatar--sm .agent-avatar-badge--star svg {
+  width: 6px;
+  height: 6px;
+}
+
+.agent-avatar--lg .agent-avatar-badge--star svg {
+  width: 10px;
+  height: 10px;
+}
+
+.agent-avatar--xl .agent-avatar-badge--star svg {
+  width: 11px;
+  height: 11px;
+}
+
+.agent-avatar-badge--running {
+  width: 9px;
+  height: 9px;
+  background: var(--ds-positive-fill, hsl(160deg 84% 39%));
+  animation: agent-avatar-pulse 1.5s ease-in-out infinite;
+}
+
+.agent-avatar-badge--unread {
+  width: 9px;
+  height: 9px;
+  background: var(--ds-accent-fill);
+}
+
+.agent-avatar-badge--error {
+  width: 9px;
+  height: 9px;
+  background: var(--ds-danger-fill, hsl(0deg 84% 60%));
+}
+
+@keyframes agent-avatar-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  50% {
+    transform: scale(1.22);
+    opacity: 0.72;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-avatar--is-running .agent-avatar-svg,
+  .agent-avatar-badge--running {
+    animation: none;
+  }
+}
+
+/* Apple HIG Progressive-Disclosure Identity Picker */
+.agent-avatar-picker {
+  padding: 12px 14px;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+}
+
+.agent-avatar-picker-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.agent-avatar-picker-field {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-avatar-picker-label {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  font-weight: var(--ds-weight-medium);
+  white-space: nowrap;
+}
+
+.agent-avatar-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.agent-avatar-picker-color-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-avatar-picker-row--colors {
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.ds-surface .agent-avatar-picker-random {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid var(--ds-separator);
+  background: var(--ds-surface);
+  color: var(--ds-secondary);
+}
+
+.ds-surface .agent-avatar-picker-random svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ds-surface .agent-avatar-picker-random:hover {
+  border-color: var(--ds-accent);
+  color: var(--ds-text);
+  background: var(--ds-surface);
+}
+
+/* Explicitly reset .ds-surface button min-height/padding so chips stay crisp squares */
+.ds-surface .agent-avatar-picker-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background-color var(--ds-motion-fast), border-color var(--ds-motion-fast), transform var(--ds-motion-fast);
+}
+
+.ds-surface .agent-avatar-picker-chip:hover {
+  background: var(--ds-hover);
+}
+
+.ds-surface .agent-avatar-picker-chip[data-selected="true"] {
+  border-color: var(--ds-accent-fill);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow);
+}
+
+/* Explicitly reset min-height/padding so color swatches are always true circles */
+.ds-surface .agent-avatar-color-swatch {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--ds-text) 14%, transparent);
+  background: var(--avatar-bg);
+  transition: transform var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
+}
+
+.ds-surface .agent-avatar-color-swatch:hover {
+  background: var(--avatar-bg);
+  transform: scale(1.1);
+}
+
+.ds-surface .agent-avatar-color-swatch[data-selected="true"] {
+  border-color: transparent;
+  box-shadow: 0 0 0 2px var(--ds-subtle), 0 0 0 4px var(--ds-accent-fill);
+}

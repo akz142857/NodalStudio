@@ -1,17 +1,16 @@
 //! Curated `TextMate` data embedded in the application.
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 use serde::Serialize;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tauri::{AppHandle, State};
 use uuid::Uuid;
 
 use super::{
-    CHANGED, Capability, Extension, GrammarDependency, MAX_ENTRY, PackageSource, Receipt,
-    ReviewState, STORAGE, UNSUPPORTED, enable_for_project, install_staged, installation,
-    with_storage_write,
+    CHANGED, Capability, DISABLED, Extension, GrammarDependency, Language, PackageSource, Prepared,
+    Receipt, ReviewState, STORAGE, UNSUPPORTED, with_storage_write,
 };
+
+const BUNDLED_DISABLED_DIR: &str = ".bundled-syntax-disabled";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -321,60 +320,112 @@ pub(super) fn grammar_dependencies(id: &str, sha256: &str) -> &'static [GrammarD
     }
 }
 
+pub(super) fn bundled_source(id: &str) -> Option<&'static SyntaxSource> {
+    CATALOG.iter().find(|item| item.id == id)
+}
+
 fn syntax_source(id: &str) -> Result<&'static SyntaxSource, String> {
+    bundled_source(id).ok_or_else(|| UNSUPPORTED.into())
+}
+
+pub(super) fn is_bundled_disabled(root: &Path, key: &str, id: &str) -> bool {
+    root.join(BUNDLED_DISABLED_DIR)
+        .join(key)
+        .join(id)
+        .exists()
+}
+
+pub(super) fn set_bundled_enabled(
+    root: &Path,
+    key: &str,
+    id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let dir = root.join(BUNDLED_DISABLED_DIR).join(key);
+    let marker = dir.join(id);
+    if enabled {
+        if let Err(error) = fs::remove_file(&marker)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(STORAGE.into());
+        }
+    } else {
+        fs::create_dir_all(&dir).map_err(|_| STORAGE)?;
+        fs::File::create(&marker).map_err(|_| STORAGE)?;
+    }
+    Ok(())
+}
+
+pub(super) fn bundled_extension(source: &SyntaxSource, enabled: bool) -> Extension {
+    let publisher = source
+        .id
+        .split_once('.')
+        .map_or("builtin", |(pub_name, _)| pub_name);
+    Extension {
+        id: source.id.into(),
+        publisher: publisher.into(),
+        name: source.name.into(),
+        description: String::new(),
+        version: source.version.into(),
+        engine: "*".into(),
+        enabled,
+        capability: Capability::Syntax,
+        languages: vec![Language {
+            id: source.language.into(),
+            aliases: vec![source.name.into()],
+            filenames: source.filenames.iter().map(|&s| s.to_owned()).collect(),
+            filename_patterns: source
+                .filename_patterns
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            extensions: source.extensions.iter().map(|&s| s.to_owned()).collect(),
+        }],
+        receipt: Receipt {
+            file_name: format!("{}.tmLanguage.json", source.language),
+            sha256: source.sha256.into(),
+            source: PackageSource::BundledSyntax,
+        },
+    }
+}
+
+pub(super) fn list_bundled_extensions(root: &Path, key: &str) -> Vec<Extension> {
     CATALOG
         .iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| UNSUPPORTED.into())
+        .map(|source| bundled_extension(source, !is_bundled_disabled(root, key, source.id)))
+        .collect()
+}
+
+pub(super) fn prepare_bundled_syntax(
+    root: &Path,
+    key: &str,
+    id: &str,
+    sha256: &str,
+    language: &str,
+) -> Result<Prepared, String> {
+    let source = syntax_source(id)?;
+    if source.sha256 != sha256 {
+        return Err(CHANGED.into());
+    }
+    if is_bundled_disabled(root, key, source.id) {
+        return Err(DISABLED.into());
+    }
+    if source.language != language {
+        return Err(UNSUPPORTED.into());
+    }
+    let grammar = std::str::from_utf8(source.grammar)
+        .map_err(|_| CHANGED)?
+        .to_owned();
+    Ok(Prepared::Syntax {
+        scope_name: source.scope.into(),
+        grammar,
+        dependencies: grammar_dependencies(source.id, source.sha256),
+    })
 }
 
 fn enable_syntax(root: &Path, key: &str, source: &SyntaxSource) -> Result<Extension, String> {
-    let destination = root.join(source.id);
-    if destination.exists() {
-        let mut item = installation(&destination, key)?;
-        if item.capability != Capability::Syntax {
-            return Err(UNSUPPORTED.into());
-        }
-        enable_for_project(&destination, key)?;
-        item.enabled = true;
-        return Ok(item);
-    }
-
-    let grammar: Value = serde_json::from_slice(source.grammar).map_err(|_| CHANGED)?;
-    if source.grammar.len() as u64 > MAX_ENTRY
-        || format!("{:x}", Sha256::digest(source.grammar)) != source.sha256
-        || grammar["scopeName"] != source.scope
-        || !grammar["patterns"].is_array()
-    {
-        return Err(CHANGED.into());
-    }
-
-    let (publisher, name) = source.id.split_once('.').ok_or(CHANGED)?;
-    let stage = tempfile::tempdir_in(root).map_err(|_| STORAGE)?;
-    let content = stage.path().join("extension");
-    fs::create_dir(&content).map_err(|_| STORAGE)?;
-    fs::write(content.join("grammar.json"), source.grammar).map_err(|_| STORAGE)?;
-    let manifest = json!({
-        "publisher": publisher, "name": name, "displayName": source.name,
-        "version": source.version, "engines": { "vscode": "*" },
-        "contributes": {
-            "languages": [{ "id": source.language, "aliases": [source.name], "extensions": source.extensions,
-                "filenames": source.filenames, "filenamePatterns": source.filename_patterns }],
-            "grammars": [{ "language": source.language, "scopeName": source.scope, "path": "grammar.json" }]
-        }
-    });
-    fs::write(content.join("package.json"), manifest.to_string()).map_err(|_| STORAGE)?;
-    let receipt = Receipt {
-        file_name: format!("{}.tmLanguage.json", source.language),
-        sha256: source.sha256.into(),
-        source: PackageSource::BundledSyntax,
-    };
-    let receipt = serde_json::to_vec(&receipt).map_err(|_| STORAGE)?;
-    fs::write(stage.path().join("installation.json"), receipt).map_err(|_| STORAGE)?;
-    let grammar = installation(stage.path(), key)?;
-    let installed = install_staged(root, stage.path(), key, grammar)?;
-    let _ = stage.keep();
-    Ok(installed)
+    set_bundled_enabled(root, key, source.id, true)?;
+    Ok(bundled_extension(source, true))
 }
 
 #[tauri::command]
@@ -399,7 +450,8 @@ pub(crate) async fn enable_bundled_code_syntax(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_view::extensions::usable_grammar;
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn only_bundled_syntax_ids_are_accepted() {
@@ -409,36 +461,58 @@ mod tests {
     }
 
     #[test]
-    fn bundled_grammars_enable_offline_and_keep_project_settings_independent() {
+    fn bundled_grammars_are_enabled_by_default_and_can_toggle_per_project() {
         let root = tempfile::tempdir().unwrap();
-        for source in CATALOG {
-            let installed = enable_syntax(root.path(), "project-a", source).unwrap();
-            assert_eq!(installed.capability, Capability::Syntax);
-            assert!(installed.enabled);
-            let destination = root.path().join(source.id);
-            assert!(!installation(&destination, "project-b").unwrap().enabled);
-            let content = destination.join("extension");
-            assert_eq!(
-                fs::read(content.join("grammar.json")).unwrap(),
-                source.grammar
-            );
-            let manifest = super::super::manifest(&content).unwrap();
-            assert!(usable_grammar(&manifest, &content, source.language).is_some());
-            let [language] = installed.languages.as_slice() else {
+        let all = list_bundled_extensions(root.path(), "project-a");
+        assert_eq!(all.len(), CATALOG.len());
+        for (source, item) in CATALOG.iter().zip(all.iter()) {
+            assert_eq!(item.capability, Capability::Syntax);
+            assert!(item.enabled);
+            assert_eq!(format!("{:x}", Sha256::digest(source.grammar)), source.sha256);
+            let [language] = item.languages.as_slice() else {
                 panic!("expected one language in {}", source.id);
             };
             assert_eq!(language.filenames, source.filenames);
             assert_eq!(language.filename_patterns, source.filename_patterns);
+            let prepared = prepare_bundled_syntax(
+                root.path(),
+                "project-a",
+                source.id,
+                source.sha256,
+                source.language,
+            )
+            .unwrap();
+            assert!(matches!(prepared, Prepared::Syntax { .. }));
             for dependency in grammar_dependencies(source.id, source.sha256) {
                 let grammar: Value = serde_json::from_str(dependency.grammar).unwrap();
                 assert_eq!(grammar["scopeName"], dependency.scope_name);
             }
-            assert!(
-                enable_syntax(root.path(), "project-b", source)
-                    .unwrap()
-                    .enabled
-            );
-            assert!(installation(&destination, "project-a").unwrap().enabled);
         }
+
+        // Disabling in project-a does not disable project-b.
+        let sample = &CATALOG[0];
+        set_bundled_enabled(root.path(), "project-a", sample.id, false).unwrap();
+        assert!(is_bundled_disabled(root.path(), "project-a", sample.id));
+        assert!(!is_bundled_disabled(root.path(), "project-b", sample.id));
+        assert!(prepare_bundled_syntax(
+            root.path(),
+            "project-a",
+            sample.id,
+            sample.sha256,
+            sample.language,
+        )
+        .is_err());
+
+        // Re-enabling restores syntax preparation.
+        let restored = enable_syntax(root.path(), "project-a", sample).unwrap();
+        assert!(restored.enabled);
+        assert!(prepare_bundled_syntax(
+            root.path(),
+            "project-a",
+            sample.id,
+            sample.sha256,
+            sample.language,
+        )
+        .is_ok());
     }
 }

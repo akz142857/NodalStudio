@@ -51,6 +51,7 @@ export interface TerminalPaneProps {
   isZoomed: boolean;
   searchOpen: boolean;
   codeNavigation?: TerminalCodeNavigation;
+  onSendToAgent?: (prompt: string, notice?: string) => void;
   hostActions: TerminalHostActions;
   registerController: (paneId: string, controller: TerminalPaneController | null) => void;
   onFocusPane: (paneId: string) => void;
@@ -73,6 +74,7 @@ export function TerminalPane({
   isZoomed,
   searchOpen,
   codeNavigation,
+  onSendToAgent,
   hostActions,
   registerController,
   onFocusPane,
@@ -578,6 +580,7 @@ export function TerminalPane({
       pasteText: (text: string) => term.paste(text),
       selectAll: () => term.selectAll(),
       openSearch: () => onSearchOpenChangeRef.current(paneIdRef.current, true),
+      getLastCommandOutput: () => commandHistoryRef.current?.copyLastOutput(),
     };
     registerController(pane.paneId, controller);
 
@@ -1037,6 +1040,30 @@ export function TerminalPane({
   const copyText = (text: string | undefined) => {
     if (text && navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).catch(() => {});
   };
+  const sendOutputToAgent = (rawText: string, kind: "selection" | "command") => {
+    if (!onSendToAgent) return;
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    const MAX_LOG_CHARS = 8000;
+    const clipped = trimmed.length > MAX_LOG_CHARS
+      ? `…\n${trimmed.slice(-MAX_LOG_CHARS)}`
+      : trimmed;
+    const metaParts: string[] = [];
+    if (pane.cwd) metaParts.push(`${t("terminal.detailsDirectory")}: \`${pane.cwd}\``);
+    if (kind === "command" && pane.lastCommandExitCode !== undefined) {
+      metaParts.push(`${t("terminal.detailsCommandExitCode")}: \`${pane.lastCommandExitCode}\``);
+    }
+    const lead = t(
+      kind === "command"
+        ? "terminal.paneMenu.agentCommandLead"
+        : "terminal.paneMenu.agentSelectionLead",
+    );
+    const metaBlock = metaParts.length > 0 ? `\n\n${metaParts.join(" · ")}` : "";
+    onSendToAgent(
+      `${lead}${metaBlock}\n\n\`\`\`text\n${clipped}\n\`\`\``,
+      t("terminal.paneMenu.sentToAgent"),
+    );
+  };
   const menuPath = paneMenu?.path;
   const menuCodeFile = paneMenu?.codeFile;
   const commandActions = paneMenu?.commandActions;
@@ -1047,6 +1074,13 @@ export function TerminalPane({
       disabled: !paneMenu?.selection,
       run: () => copyText(paneMenu?.selection),
     },
+    ...(onSendToAgent && paneMenu?.selection?.trim() ? [{
+      label: t("terminal.paneMenu.sendSelectionToAgent"),
+      leading: <ActionIcon name="ai" />,
+      run: () => {
+        if (paneMenu.selection) sendOutputToAgent(paneMenu.selection, "selection");
+      },
+    }] : []),
     ...(menuPath ? [{ label: t("terminal.paneMenu.copyPath"), run: () => copyText(menuPath.path) }] : []),
     ...(menuPath?.line === undefined ? [] : [{
       label: t("terminal.paneMenu.copyLocation"),
@@ -1087,6 +1121,15 @@ export function TerminalPane({
       { label: t("terminal.paneMenu.previousCommand"), disabled: !commandActions.previous, run: () => commandHistoryRef.current?.navigate(-1), separatorBefore: true },
       { label: t("terminal.paneMenu.nextCommand"), disabled: !commandActions.next, run: () => commandHistoryRef.current?.navigate(1) },
       { label: t("terminal.paneMenu.copyCommandOutput"), disabled: !commandActions.copy, run: () => copyText(commandHistoryRef.current?.copyLastOutput()) },
+      ...(onSendToAgent ? [{
+        label: t("terminal.paneMenu.sendCommandOutputToAgent"),
+        leading: <ActionIcon name="ai" />,
+        disabled: !commandActions.copy,
+        run: () => {
+          const out = commandHistoryRef.current?.copyLastOutput();
+          if (out) sendOutputToAgent(out, "command");
+        },
+      }] : []),
     ] : []),
     {
       label: t("terminal.paneMenu.clear"),

@@ -14,6 +14,7 @@ interface TableStructureProps {
   table: TableDefinition;
   snapshot?: DatabaseSnapshot;
   onOpenQuery?: (table: TableDefinition) => void;
+  onAskAgent?: (table: TableDefinition) => void;
   onOpenCode?: (key: import("../platform").ObjectKey) => void;
   onShowColumnSource?: (name: string) => void;
   focusedEvidence?: TableAiEvidence;
@@ -33,7 +34,7 @@ interface TableKnowledgeFormProps {
  * Split from the knowledge form because the inspector shows one or the other —
  * structure is read-only and comes from the snapshot, the form is authored.
  */
-export function TableStructure({ table, snapshot, onOpenQuery, columnFocus, focusedEvidence, onOpenObject, onShowColumnSource, onOpenCode }: TableStructureProps) {
+export function TableStructure({ table, snapshot, onOpenQuery, onAskAgent, columnFocus, focusedEvidence, onOpenObject, onShowColumnSource, onOpenCode }: TableStructureProps) {
   const { t: bt } = useI18n();
   const structure = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -69,6 +70,7 @@ export function TableStructure({ table, snapshot, onOpenQuery, columnFocus, focu
         <div className="table-structure-columns-heading">
           <h3>{bt("business.columnsDetail")}</h3>
           {onOpenCode && <button type="button" className="inspector-query-button" onClick={() => onOpenCode(table.key)}>{bt("codeView.related")}</button>}
+          {onAskAgent ? <button type="button" className="inspector-query-button" onClick={() => onAskAgent(table)}>{bt("business.askAgent")}</button> : null}
           {onOpenQuery ? <button type="button" className="inspector-query-button" onClick={() => onOpenQuery(table)}>{bt("business.previewRowsInQuery")}</button> : null}
         </div>
         <div className="inspector-columns">

@@ -171,7 +171,7 @@ interface CodeFileOpenProps {
 }
 
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", onOpenInTerminal, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -180,6 +180,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
+  onSendToAgent?: (prompt: string, notice?: string) => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
@@ -404,6 +405,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
+        onSendToAgent={onSendToAgent}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
       : panel ? <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}>
         {(rail) => <>
@@ -458,7 +460,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest, onSendToAgent }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
   choose: React.ReactNode;
   layoutStore: CodeReviewStore;
   refreshRef: RefObject<(() => void) | undefined>;
@@ -471,6 +473,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   worktreeBusy: boolean;
   focusWorktree: boolean;
   onSwitchWorktree?: (path: string) => void;
+  onSendToAgent?: (prompt: string, notice?: string) => void;
   projectSwitcher?: React.ReactNode;
   finderMenu?: FinderMenu;
   revealInFinder?: RevealInFinder;
@@ -1943,7 +1946,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               const entry = allScoped.find((item) => item.path === path);
               open(path, entry ? "diff" : "source", entry?.comparison);
             }}
-            onCopy={copy} />
+            onCopy={copy}
+            onSendToAgent={onSendToAgent} />
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}

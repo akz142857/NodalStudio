@@ -611,6 +611,19 @@ pub(crate) fn is_blocked_user_env_key(key: &str) -> bool {
         )
 }
 
+#[cfg(any(not(feature = "mac-app-store"), test))]
+pub(crate) fn is_leaked_launcher_env_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "npm_config_prefix"
+        || lower == "npm_execpath"
+        || lower == "npm_node_execpath"
+        || lower == "npm_command"
+        || lower == "pnpm_script_src_dir"
+        || lower == "init_cwd"
+        || lower.starts_with("npm_lifecycle_")
+        || lower.starts_with("npm_package_")
+}
+
 pub(crate) fn build_command(
     program: &str,
     args: &[String],
@@ -620,6 +633,18 @@ pub(crate) fn build_command(
     trusted_env: Option<&HashMap<String, String>>,
 ) -> CommandBuilder {
     let mut command = CommandBuilder::new(program);
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        // Strip npm/pnpm script launcher variables (notably `npm_config_prefix`,
+        // which breaks `nvm` when the app is launched via `pnpm` or `npm`).
+        for (key, _) in std::env::vars_os() {
+            if let Some(name) = key.to_str()
+                && is_leaked_launcher_env_key(name)
+            {
+                command.env_remove(&key);
+            }
+        }
+    }
     #[cfg(feature = "mac-app-store")]
     {
         command.env_clear();

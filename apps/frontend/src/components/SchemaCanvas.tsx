@@ -161,6 +161,7 @@ export interface SchemaCanvasProps {
   relationshipBatchApi?: import("../platform/relationship-batches").RelationshipBatchApi;
   onClearSearch?: () => void;
   onAddTablesToDomain?: (domainId: string, tableKeys: ObjectKey[]) => Promise<DomainGroup>;
+  onAskAgent?: (tableKeys: readonly ObjectKey[]) => void;
 }
 
 export function SchemaCanvas(props: SchemaCanvasProps) {
@@ -215,6 +216,7 @@ function SchemaCanvasInner({
   relationshipBatchApi,
   onClearSearch,
   onAddTablesToDomain,
+  onAskAgent,
 }: SchemaCanvasProps) {
   const { t: bt } = useI18n();
   const eventBt = useEventTranslator(bt);
@@ -954,6 +956,7 @@ function SchemaCanvasInner({
         readOnlyReason={readOnlyPreview ? bt("business.dDLPreviewsCannotEditBusinessSemanticsOrBecomeDatabase") : changeSet ? bt("business.comparisonDiagramsAreReadOnlyOpenDatabaseToEdit") : runtimeKind === "web" ? bt("business.sharedDiagramsAreReadOnly") : temporaryViewKind || temporaryViewLabel ? bt("business.temporaryDiagramsCannotEditBusinessDomains") : undefined}
         onAddTablesToDomain={readOnlyPreview || changeSet || runtimeKind === "web" || temporaryViewKind || temporaryViewLabel ? undefined : onAddTablesToDomain}
         layoutActions={layoutActions("selection")}
+        onAskAgent={onAskAgent && selectedTableKeys.length > 0 ? () => onAskAgent(selectedTableKeys) : undefined}
         onClear={() => setNodes((current) => current.map((node) => node.selected ? { ...node, selected: false } : node))} />
     </> : undefined}
         navigationControls={<div inert={exportRendering}><CanvasNavigationControls /></div>}

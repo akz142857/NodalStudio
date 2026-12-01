@@ -21,9 +21,10 @@ export interface DiagramSelectionActionsProps {
   onAddTablesToDomain?: (domainId: string, tableKeys: ObjectKey[]) => Promise<DomainGroup>;
   layoutActions?: ReactNode;
   createViewAction?: ReactNode;
+  onAskAgent?: () => void;
 }
 
-export function DiagramSelectionActions({ inline = false, snapshot, selectedCount, selectedTableKeys, domainGroups, disabled, readOnlyReason, onClear, boxSelectionActive, onToggleBoxSelection, onAddTablesToDomain, layoutActions, createViewAction }: DiagramSelectionActionsProps) {
+export function DiagramSelectionActions({ inline = false, snapshot, selectedCount, selectedTableKeys, domainGroups, disabled, readOnlyReason, onClear, boxSelectionActive, onToggleBoxSelection, onAddTablesToDomain, layoutActions, createViewAction, onAskAgent }: DiagramSelectionActionsProps) {
   const { t: bt, locale } = useI18n();
   const [domainId, setDomainId] = useState("");
   const groups = domainGroups.filter((group) => group.sourceId === snapshot.sourceId);
@@ -51,6 +52,17 @@ export function DiagramSelectionActions({ inline = false, snapshot, selectedCoun
       <strong className="diagram-selected-count">{inline ? bt("business.selectedTables") : bt("business.tableSelected", { value0: selectedCount, value1: locale === "zh-CN" ? "" : (selectedCount === 1 ? "" : "s") })}</strong>
       {createViewAction}
       {layoutActions}
+      {onAskAgent ? (
+        <button
+          type="button"
+          className="diagram-ask-agent"
+          disabled={disabled || busy || selectedTableKeys.length === 0}
+          onClick={onAskAgent}
+        >
+          <ActionIcon name="ai" />
+          <span>{bt("business.askAgent")}</span>
+        </button>
+      ) : null}
       <DiagramToolbarMenu inline={inline} label={bt("business.businessDomainDetail")} title={domainReason} disabled={disabled || Boolean(readOnlyReason) || !groups.length || !onAddTablesToDomain}>
           <select aria-label={bt("business.existingBusinessDomain")} value={group ? domainId : ""} disabled={disabled || busy || !groups.length || !onAddTablesToDomain} onChange={(event) => setDomainId(event.target.value)}>
             <option value="">{bt("business.chooseBusinessDomain")}</option>

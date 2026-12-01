@@ -68,9 +68,10 @@ interface QueryPageProps {
   savedQueries?: readonly SavedQuery[];
   onOpenProjectFile?: (path: string) => void;
   onSaveQuery?: (name: string, sql: string, id?: string) => SaveQueryOutcome;
+  onSendToAgent?: (payload: { kind: "query-sql" | "query-error"; prompt: string; notice?: string }) => void;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent }: QueryPageProps) {
   const { t: bt } = useI18n();
   const seedId = draftSeed?.sourceId === snapshot?.sourceId && draftSeed?.snapshotId === snapshot?.id
     ? draftSeed?.id : undefined;
@@ -593,6 +594,39 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     : currentOpen?.kind ? bt(session.draft.trim() ? "savedQueries.draftPreserved" : "savedQueries.openEditor")
     : bt(session.draft.trim() ? "business.replaceItAppendTheGeneratedTableQueryOrKeep" : "business.openTheGeneratedReadOnlyQueryInTheEditor");
 
+  const dialectLabel = snapshot?.database.databaseType === "postgreSql"
+    ? "PostgreSQL"
+    : snapshot?.database.databaseType === "mySql"
+      ? "MySQL"
+      : snapshot?.database.databaseType === "sqlite"
+        ? "SQLite"
+        : "SQL";
+
+  function sendSqlToAgent(intent: "ask" | "debug") {
+    if (!onSendToAgent) return;
+    const sqlText = (editorRef.current?.getExecutableSql() || session.draft).trim();
+    const errorText = session.outcome === "failed" ? (session.message ?? "").trim() : "";
+    if (!sqlText && !errorText) return;
+    const isDebug = intent === "debug" || Boolean(errorText);
+    const parts: string[] = [
+      bt(isDebug ? "queryExecution.agentDebugLead" : "queryExecution.agentAskLead", {
+        dialect: dialectLabel,
+        database: snapshot?.database.name ?? "SQL",
+      }),
+    ];
+    if (sqlText) {
+      parts.push(`\`\`\`sql\n${sqlText}\n\`\`\``);
+    }
+    if (errorText) {
+      parts.push(`${bt("queryExecution.agentErrorLabel")}\n\`\`\`text\n${errorText}\n\`\`\``);
+    }
+    onSendToAgent({
+      kind: isDebug ? "query-error" : "query-sql",
+      prompt: parts.join("\n\n"),
+      notice: bt(isDebug ? "queryExecution.sentErrorToAgent" : "queryExecution.sentSqlToAgent"),
+    });
+  }
+
   return <section ref={pageRef} className="query-page" aria-label={bt("business.queryWorkspace")} data-focus-output={focusOutput || undefined} style={{ "--query-output-height": outputHeight } as CSSProperties} onKeyDownCapture={(event) => {
     if (event.target instanceof Element && event.target.closest("dialog")) return;
     if (!(event.metaKey || event.ctrlKey) || event.altKey || event.nativeEvent.isComposing) return;
@@ -663,9 +697,13 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         title={bt("savedQueries.renameNamed", { value0: savedQuery.name })} aria-label={bt("savedQueries.renameNamed", { value0: savedQuery.name })} onClick={openNameDialog}>
         <span>{savedQuery.name}</span><ActionIcon name="edit" />
       </button>}
-      {!showingOntology && (Boolean(ontologyScopeKey && ontology?.entries.length) || (!drafting && (onSaveQuery || onOpenProjectFile))) && <div className="query-editor-actions">
+      {!showingOntology && (Boolean(ontologyScopeKey && ontology?.entries.length) || (!drafting && (onSaveQuery || onOpenProjectFile || onSendToAgent))) && <div className="query-editor-actions">
         {ontologyScopeKey && ontology?.entries.length ? <button type="button" className="query-editor-action"
           disabled={executing || editorBlocked} onClick={() => setOntologyChoice({ scopeKey: ontologyScopeKey })}>{bt("ontology.useDefinition")}</button> : null}
+        {onSendToAgent && !drafting && session.draft.trim() ? <button type="button" className="query-editor-action"
+          onClick={() => sendSqlToAgent("ask")}>
+          <ActionIcon name="ai" /><span>{bt("queryExecution.askAgent")}</span>
+        </button> : null}
         {onSaveQuery && !drafting && <button type="button" className="query-editor-action query-save-action" disabled={!canSave}
           aria-label={bt("savedQueries.save")} aria-keyshortcuts={appleKeyboard ? "Meta+S" : "Control+S"} title={`${bt("savedQueries.save")} (${saveShortcut})`} onClick={requestSave}>
           <ActionIcon name="save" /><span>{bt("savedQueries.save")}</span><kbd aria-hidden="true">{saveShortcut}</kbd>
@@ -708,6 +746,12 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         }}>{tab.label}{tab.count !== undefined ? <span className="query-tab-count">{tab.count}</span> : null}</button>)}</div>
         <span className="query-result-summary" role="status">{outputSummary}</span>
         <div className="query-pane-actions">
+          {onSendToAgent && session.outcome === "failed" && !showingResult ? (
+            <button type="button" className="query-add-to-canvas" onClick={() => sendSqlToAgent("debug")}>
+              <ActionIcon name="ai" />
+              <span>{bt("queryExecution.debugWithAgent")}</span>
+            </button>
+          ) : null}
           {canOpenCanvas && snapshot && lastExecutionRefs?.sourceId === sourceId && lastExecutionRefs.refs.length > 0 && !lastExecutionRefs.refs[0]?.turnId && showingResult ? (
             <button type="button" className="query-add-to-canvas" onClick={() => {
               const refs = lastExecutionRefs.refs;

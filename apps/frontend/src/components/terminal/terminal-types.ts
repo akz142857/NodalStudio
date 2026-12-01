@@ -30,6 +30,7 @@ export interface TerminalOpenRequest {
   cwd?: string;
   relativePath?: string;
   title?: string;
+  command?: string;
 }
 
 export interface TerminalPaneModel {
@@ -89,4 +90,5 @@ export interface TerminalPaneController {
   pasteText(text: string): void;
   selectAll(): void;
   openSearch(): void;
+  getLastCommandOutput?(): string | undefined;
 }

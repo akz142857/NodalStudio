@@ -504,6 +504,13 @@ pub(crate) async fn run_agent_cli_turn(
         };
 
         let mut cmd = tokio::process::Command::new(&binary);
+        for (key, _) in std::env::vars_os() {
+            if let Some(name) = key.to_str()
+                && crate::terminal::shell::is_leaked_launcher_env_key(name)
+            {
+                cmd.env_remove(&key);
+            }
+        }
         cmd.args(&args)
             .current_dir(worktree_trimmed)
             .stdin(Stdio::null())

@@ -438,6 +438,29 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
   return blocks;
 }
 
+export function MarkdownContent({
+  text,
+  onCopy,
+  className = "",
+}: {
+  text: string;
+  onCopy: (text: string) => void;
+  className?: string;
+}) {
+  const { t } = useI18n();
+  const copyLabel = t("codeReview.copy");
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const rendered = useMemo(
+    () => renderBlocks(normalized.split("\n"), "md", onCopy, copyLabel),
+    [normalized, onCopy, copyLabel],
+  );
+  return (
+    <div className={`code-review-markdown-content ${className}`.trim()}>
+      {rendered}
+    </div>
+  );
+}
+
 export function CodeMarkdownPreview({
   text,
   viewSwitcher,

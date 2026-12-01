@@ -122,6 +122,10 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
   const installError = extensionErrorMessage(mutation.error);
   const unsupported = syntaxOnly ? "codeReview.extensions.syntaxOnly" : "codeReview.extensions.unsupported";
   const refreshingExtensions = refreshing || availableSyntax.isFetching || projectPaths.isFetching || marketRefreshing;
+  const installedItems = useMemo(
+    () => (syntaxOnly ? items : items.filter((item) => item.source !== "bundledSyntax")),
+    [items, syntaxOnly],
+  );
   const enableableSyntax = availableSyntax.data?.filter((source) => items.every((item) => item.id !== source.id || !item.enabled)) ?? [];
   const hasMarket = Boolean(market);
   const recommendations = useMemo(() =>
@@ -163,16 +167,33 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
   }
 
   function syntaxRow(source: CodeSyntaxSource, reason?: string) {
-    const enabled = items.some((item) => item.id === source.id && item.enabled);
+    const existing = items.find((item) => item.id === source.id);
+    const enabled = Boolean(existing?.enabled);
+    const canDisable = !syntaxOnly && Boolean(existing && existing.source === "bundledSyntax" && enabled);
     return <li key={source.id} className="code-extension-row">
       <span className="code-extension-copy">
         <strong className="code-extension-line">{source.name}</strong>
-        <span className="code-extension-meta">{reason ?? source.version}</span>
+        <span className="code-extension-meta">
+          {reason ?? `${source.version} · ${t(enabled ? "codeReview.extensions.activeSyntax" : "codeReview.extensions.disabled")}`}
+        </span>
       </span>
-      <Button size="small" disabled={refreshingExtensions || loadError || enabled || enableSyntax.isPending}
-        aria-label={t(enabled ? "codeReview.extensions.syntaxEnabled" : "codeReview.extensions.enableSyntaxLabel", { name: source.name })}
-        onClick={() => enableSyntax.mutate(source.id)}>
-        {t(enabled ? "codeReview.extensions.activeSyntax" : "codeReview.extensions.enable")}
+      <Button
+        size="small"
+        disabled={refreshingExtensions || loadError || (enabled && !canDisable) || enableSyntax.isPending || mutation.isPending}
+        aria-label={t(
+          canDisable
+            ? "codeReview.extensions.disable"
+            : enabled
+              ? "codeReview.extensions.syntaxEnabled"
+              : "codeReview.extensions.enableSyntaxLabel",
+          { name: source.name },
+        )}
+        onClick={() => {
+          if (canDisable) mutation.mutate({ id: source.id, action: "disable" });
+          else enableSyntax.mutate(source.id);
+        }}
+      >
+        {t(canDisable ? "codeReview.extensions.disable" : enabled ? "codeReview.extensions.activeSyntax" : "codeReview.extensions.enable")}
       </Button>
     </li>;
   }
@@ -270,7 +291,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
           })}
         </ul>}
       </ExtensionGroup>}
-      {!searching && <ExtensionGroup label={t(syntaxOnly ? "codeReview.extensions.projectSyntax" : "codeReview.extensions.installedTab")} count={loading || loadError ? undefined : items.length}
+      {!searching && <ExtensionGroup label={t(syntaxOnly ? "codeReview.extensions.projectSyntax" : "codeReview.extensions.installedTab")} count={loading || loadError ? undefined : installedItems.length}
         expanded={installedOpen} toggle={() => setInstalledOpen((value) => !value)}>
         {loading && <p role="status">{t("navigation.loadingWorkspace")}</p>}
         {loadError && <p role="alert">{t("codeReview.extensions.storage")}{" "}
@@ -280,11 +301,11 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
           updates.data.failed === 1 ? "codeReview.extensions.marketPartialOne" : "codeReview.extensions.marketPartial",
           { count: updates.data.failed },
         )}</p>}
-        {updates.isSuccess && !updates.data.failed && !updates.data.updates.some((update) => items.some((item) =>
+        {updates.isSuccess && !updates.data.failed && !updates.data.updates.some((update) => installedItems.some((item) =>
           item.id === update.id && item.sha256 === update.installedSha256)) && <p role="status">{t("codeReview.extensions.marketUpToDate")}</p>}
-        {!loading && !loadError && !items.length && <p>{t(syntaxOnly ? "codeReview.extensions.noSyntaxImported" : "codeReview.extensions.empty")}</p>}
-        {items.length > 0 && <ul className="code-extension-list code-extension-installed-list">
-          {items.map((item) => {
+        {!loading && !loadError && !installedItems.length && <p>{t(syntaxOnly ? "codeReview.extensions.noSyntaxImported" : "codeReview.extensions.empty")}</p>}
+        {installedItems.length > 0 && <ul className="code-extension-list code-extension-installed-list">
+          {installedItems.map((item) => {
             const activity = activities.find((candidate) => candidate.id === item.id);
             const update = updates.data?.updates.find((candidate) => candidate.id === item.id && candidate.installedSha256 === item.sha256);
             const status = item.capability === "unsupported" ? "unsupportedStatus"
@@ -302,6 +323,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
         </ul>}
       </ExtensionGroup>}
       {!searching && syntaxCatalog && <ExtensionGroup label={t("codeReview.extensions.syntaxCatalog")}
+        count={availableSyntax.data?.length}
         expanded={catalogOpen} toggle={() => setCatalogOpen((value) => !value)}>
         {catalogOpen && <>
           {availableSyntax.isPending && <p role="status">{t("navigation.loadingWorkspace")}</p>}

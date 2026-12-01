@@ -51,6 +51,7 @@ interface InspectorPanelProps {
   onApplyView: (view: SavedView | undefined) => void;
   historyPreview?: boolean;
   onOpenQuery?: (table: TableDefinition) => void;
+  onAskAgent?: (table: TableDefinition) => void;
   onOpenCode?: (key: import("../platform").ObjectKey) => void;
   onOpenSettings: (category: "ai" | "cloud" | "git") => void;
   onSelectSnapshot: (snapshot: DatabaseSnapshot, latest: boolean) => void;
@@ -100,6 +101,7 @@ export function InspectorPanel({
   onApplyView,
   historyPreview,
   onOpenQuery,
+  onAskAgent,
   onOpenCode,
   onOpenSettings,
   onSelectSnapshot,
@@ -203,7 +205,7 @@ export function InspectorPanel({
               <pre>{focusedEvidence.detail}</pre>
               <button type="button" onClick={() => setSegment("ai")}>{bt("business.backToAIExplanation")}</button>
             </section> : null}
-            <TableStructure onOpenCode={onOpenCode} onOpenObject={onOpenObject} snapshot={snapshot} table={evidenceTable || selectedTable} columnFocus={focusedEvidence ? undefined : columnFocus} focusedEvidence={focusedEvidence} onOpenQuery={historicalSelection || historyPreview ? undefined : onOpenQuery} />
+            <TableStructure onOpenCode={onOpenCode} onOpenObject={onOpenObject} snapshot={snapshot} table={evidenceTable || selectedTable} columnFocus={focusedEvidence ? undefined : columnFocus} focusedEvidence={focusedEvidence} onAskAgent={historicalSelection || historyPreview ? undefined : onAskAgent} onOpenQuery={historicalSelection || historyPreview ? undefined : onOpenQuery} />
           </>
         ) : (
           <dl className="snapshot-summary">

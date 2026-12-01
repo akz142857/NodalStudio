@@ -40,6 +40,7 @@ interface SchemaTreeProps {
   onExportTable?: (table: TableDefinition) => void;
   onDumpSchema?: (schema: string, mode: DumpMode) => void;
   onOpenQuery?: (table: TableDefinition) => void;
+  onAskAgent?: (table: TableDefinition) => void;
 }
 
 type OpenState = Record<string, boolean>;
@@ -144,7 +145,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
 });
 
 /** Filtering expands matches without changing the user's normal disclosure state. */
-export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onOpenTable, onOpenView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, navigation, selectedObject, onOpenObject, onCloseObject }: SchemaTreeProps) {
+export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onOpenTable, onOpenView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onCloseObject }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
   const TYPE_LABEL = { tables: bt("business.tables"), views: bt("business.views"), materializedViews: bt("objects.materializedViews"), enums: bt("business.enums"), functions: bt("objects.functions"), procedures: bt("objects.procedures"), triggers: bt("objects.triggers"), events: bt("objects.events") } as const;
@@ -250,6 +251,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
           ? [{ label: bt("databaseExport.wizard"), run: () => onExportTable(menuObject) }] : []),
         { label: bt("business.locateInDiagram"), run: () => chooseTable(menuObject) },
         ...(onOpenQuery ? [{ label: bt("business.openReadOnlyQuery"), run: () => onOpenQuery(menuObject) }] : []),
+        ...(onAskAgent ? [{ label: bt("business.askAgentAboutTable"), leading: <ActionIcon name="ai" />, run: () => onAskAgent(menuObject) }] : []),
       ] : "values" in menuObject ? [{ label: bt("business.showEnumDetails"), run: () => openObject(menuObject.key) }]
         : "arguments" in menuObject ? [{ label: bt("objects.showDetails"), run: () => openObject(menuObject.key) }]
         : [

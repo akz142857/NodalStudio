@@ -719,7 +719,13 @@ pub(crate) async fn list_code_extensions(
         let mut items: Vec<_> = installed_paths(root)?
             .into_iter()
             .filter_map(|path| installation(&path, key).ok())
+            .filter(|item| !matches!(item.receipt.source, PackageSource::BundledSyntax))
             .collect();
+        for bundled in syntax_catalog::list_bundled_extensions(root, key) {
+            if !items.iter().any(|item| item.id == bundled.id) {
+                items.push(bundled);
+            }
+        }
         items.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(items)
     })
@@ -764,6 +770,24 @@ pub(crate) async fn change_code_extension(
     let project = state.project(project_id)?;
     with_storage_write(app, &state, project_id, move |root, key| {
         let path = root.join(&id);
+        let disk_user_extension = path.exists()
+            && installation(&path, key)
+                .map(|item| !matches!(item.receipt.source, PackageSource::BundledSyntax))
+                .unwrap_or(false);
+        if !disk_user_extension
+            && let Some(source) = syntax_catalog::bundled_source(&id)
+        {
+            return match action {
+                ExtensionAction::Enable => {
+                    syntax_catalog::set_bundled_enabled(root, key, &id, true)?;
+                    Ok(Some(syntax_catalog::bundled_extension(source, true)))
+                }
+                ExtensionAction::Disable | ExtensionAction::Uninstall => {
+                    syntax_catalog::set_bundled_enabled(root, key, &id, false)?;
+                    Ok(Some(syntax_catalog::bundled_extension(source, false)))
+                }
+            };
+        }
         if matches!(action, ExtensionAction::Uninstall) {
             #[cfg(not(feature = "code-syntax-only"))]
             let parsed = installation(&path, key).ok();
@@ -830,7 +854,14 @@ pub(crate) async fn prepare_code_extension(
         return Err(INVALID.into());
     }
     with_storage_read(app, &state, project_id, move |root, key| {
-        let path = root.join(id);
+        let path = root.join(&id);
+        let disk_user_extension = path.exists()
+            && installation(&path, key)
+                .map(|item| !matches!(item.receipt.source, PackageSource::BundledSyntax))
+                .unwrap_or(false);
+        if !disk_user_extension && syntax_catalog::bundled_source(&id).is_some() {
+            return syntax_catalog::prepare_bundled_syntax(root, key, &id, &sha256, &language);
+        }
         let item = installation(&path, key)?;
         if item.receipt.sha256 != sha256 {
             return Err(CHANGED.into());
