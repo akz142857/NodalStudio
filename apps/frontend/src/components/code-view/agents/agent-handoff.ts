@@ -37,8 +37,9 @@ export function buildHandoffMarkdown(params: {
   nextAction: string;
   worktreePath?: string | null;
   contextPaths?: readonly string[];
+  databaseContextMarkdown?: string;
 }): string {
-  const { projectName, task, roleLabel, nextAction, worktreePath, contextPaths } = params;
+  const { projectName, task, roleLabel, nextAction, worktreePath, contextPaths, databaseContextMarkdown } = params;
   const lines: string[] = [
     `# Handoff: ${task.title} (rev ${task.revision})`,
     "",
@@ -61,6 +62,9 @@ export function buildHandoffMarkdown(params: {
   const files = contextPaths && contextPaths.length > 0 ? contextPaths : task.contextPaths;
   if (files.length > 0) {
     lines.push("", "## Context Files", ...files.map((p) => `- \`${p}\``));
+  }
+  if (databaseContextMarkdown?.trim()) {
+    lines.push("", "## Database Context", databaseContextMarkdown.trim());
   }
   if (nextAction.trim()) {
     lines.push("", "## Next Action", nextAction.trim());

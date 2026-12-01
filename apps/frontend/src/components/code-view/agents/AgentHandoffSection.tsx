@@ -39,6 +39,10 @@ export function AgentHandoffSection({
   baseCommit,
   targetCommit,
   runs,
+  controlledTaskId,
+  onSelectTaskId,
+  databaseContextMarkdown,
+  hideTaskSelector = false,
   onCopy,
   onOpenInTerminal,
 }: {
@@ -52,12 +56,21 @@ export function AgentHandoffSection({
   baseCommit: string | null;
   targetCommit: string | null;
   runs: readonly AgentRunRecord[];
+  controlledTaskId?: string;
+  onSelectTaskId?: (taskId: string) => void;
+  databaseContextMarkdown?: string;
+  hideTaskSelector?: boolean;
   onCopy: (text: string, notice?: string) => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
   const { t } = useI18n();
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
-  const [selectedTaskId, setSelectedTaskId] = useState<string>("");
+  const [internalTaskId, setInternalTaskId] = useState<string>("");
+  const selectedTaskId = controlledTaskId !== undefined ? controlledTaskId : internalTaskId;
+  const setSelectedTaskId = (nextId: string) => {
+    setInternalTaskId(nextId);
+    onSelectTaskId?.(nextId);
+  };
   const [tools, setTools] = useState<NativeAgentToolStatus[]>([]);
   const [selectedTool, setSelectedTool] = useState<AgentNativeTool>("codex");
   const [editingTask, setEditingTask] = useState<AgentTaskRecord | null>(null);
@@ -92,7 +105,7 @@ export function AgentHandoffSection({
       if (!active) return;
       setTasks(taskList);
       setTools(detected);
-      setSelectedTaskId((current) => (
+      setInternalTaskId((current) => (
         current && taskList.some((item) => item.id === current)
           ? current
           : (taskList[0]?.id ?? "")
@@ -191,6 +204,7 @@ export function AgentHandoffSection({
       nextAction: t("codeReview.agents.handoff.nextActionHint", { role: roleLabel }),
       worktreePath: worktreePath ?? activeTask.deviceWorktreePath,
       contextPaths: activePath ? [activePath, ...changedPaths.filter((p) => p !== activePath).slice(0, 10)] : changedPaths.slice(0, 10),
+      databaseContextMarkdown,
     });
     onCopy(md, t("codeReview.agents.handoff.copiedMarkdown"));
   }
@@ -359,26 +373,33 @@ export function AgentHandoffSection({
 
   return (
     <div className="code-agents-handoff">
-      <div className="code-agents-handoff-header">
-        <select
-          aria-label={t("codeReview.agents.handoff.selectTask")}
-          value={selectedTaskId}
-          onChange={(e) => setSelectedTaskId(e.currentTarget.value)}
-        >
-          {tasks.length === 0 ? (
-            <option value="">{t("codeReview.agents.handoff.noTasks")}</option>
-          ) : (
-            tasks.map((item) => (
-              <option key={item.id} value={item.id}>
-                {`${item.title} (rev ${item.revision})`}
-              </option>
-            ))
-          )}
-        </select>
-        <Button type="button" size="small" onClick={startNewTask}>
-          {t("codeReview.agents.handoff.newTask")}
-        </Button>
-      </div>
+      {!hideTaskSelector && (
+        <div className="code-agents-handoff-header">
+          <select
+            aria-label={t("codeReview.agents.handoff.selectTask")}
+            value={selectedTaskId}
+            onChange={(e) => setSelectedTaskId(e.currentTarget.value)}
+          >
+            {tasks.length === 0 ? (
+              <option value="">{t("codeReview.agents.handoff.noTasks")}</option>
+            ) : (
+              tasks.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {`${item.title} (rev ${item.revision})`}
+                </option>
+              ))
+            )}
+          </select>
+          <Button type="button" size="small" onClick={startNewTask}>
+            {t("codeReview.agents.handoff.newTask")}
+          </Button>
+        </div>
+      )}
+      {databaseContextMarkdown?.trim() && (
+        <div className="code-agents-notice" data-kind="ok" role="status">
+          {t("agentsWorkspace.dbContextMounted", { chars: databaseContextMarkdown.length })}
+        </div>
+      )}
 
       {editingTask && (
         <div className="code-agents-task-editor">

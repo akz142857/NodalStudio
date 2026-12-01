@@ -443,7 +443,15 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
                   onChange={(e) => setEditing({ ...editing, defaultModel: e.currentTarget.value })}
                 />
                 <datalist id="agent-conn-model-suggestions">
-                  {defaultModelsForProvider(editing.provider).map((m) => (
+                  {[
+                    ...new Set([
+                      ...defaultModelsForProvider(editing.provider),
+                      ...editing.availableModelsText
+                        .split(",")
+                        .map((m) => m.trim())
+                        .filter(Boolean),
+                    ]),
+                  ].map((m) => (
                     <option key={m} value={m} />
                   ))}
                 </datalist>

@@ -1,0 +1,322 @@
+import type { ConfirmedDefinition } from "../../platform/ontology-types";
+import type {
+  DatabaseInfo,
+  DatabaseSnapshot,
+  LogicalRelationship,
+  ObjectAnnotation,
+  SavedView,
+  SemanticBundle,
+  TableDefinition,
+} from "../../platform/types";
+import type { AgentContextItemSummary } from "../code-view/agents/agent-types";
+
+export const MAX_DB_CONTEXT_CHARS = 12_000;
+
+export interface AgentDbContextSelection {
+  selectedViewIds: string[];
+  selectedTableIds: string[];
+  selectedOntologyIds: string[];
+  includeVirtualRelationships: boolean;
+}
+
+export const EMPTY_DB_CONTEXT_SELECTION: AgentDbContextSelection = {
+  selectedViewIds: [],
+  selectedTableIds: [],
+  selectedOntologyIds: [],
+  includeVirtualRelationships: true,
+};
+
+export interface CompiledAgentDbContext {
+  markdown: string;
+  summary: AgentContextItemSummary[];
+  charCount: number;
+  truncated: boolean;
+  selectedTableCount: number;
+  logicalDatabaseName: string | null;
+}
+
+export function formatTableId(schema: string, name: string): string {
+  return `${schema}.${name}`;
+}
+
+/**
+ * Return only a logical database name — never expose absolute local paths (e.g. SQLite file paths)
+ * or connection strings / credentials.
+ */
+export function sanitizeLogicalDatabaseName(
+  name: string | null | undefined,
+  databaseType: DatabaseInfo["databaseType"],
+): string {
+  const raw = (name ?? "").trim();
+  if (!raw) return databaseType;
+  if (databaseType === "sqlite" || raw.includes("/") || raw.includes("\\")) {
+    const parts = raw.split(/[\\/]+/).filter(Boolean);
+    return parts[parts.length - 1] ?? "sqlite";
+  }
+  return raw;
+}
+
+export function listSnapshotTables(snapshot: DatabaseSnapshot | undefined): TableDefinition[] {
+  if (!snapshot) return [];
+  return snapshot.schemas.flatMap((schema) => schema.tables);
+}
+
+function resolveViewTableIds(
+  view: SavedView,
+  tableMap: ReadonlyMap<string, TableDefinition>,
+  activeLogicalRelationships: readonly LogicalRelationship[],
+): string[] {
+  const result = new Set<string>();
+  const frontier = new Set<string>();
+  for (const key of view.rootTableKeys) {
+    const id = formatTableId(key.schema, key.name);
+    if (tableMap.has(id)) {
+      result.add(id);
+      frontier.add(id);
+    }
+  }
+  const depth = Math.max(0, Math.min(view.relationshipDepth, 2));
+  for (let hop = 0; hop < depth && frontier.size > 0; hop += 1) {
+    const nextFrontier = new Set<string>();
+    for (const id of frontier) {
+      const table = tableMap.get(id);
+      if (table) {
+        for (const fk of table.foreignKeys) {
+          const refId = formatTableId(fk.referencedSchema, fk.referencedTable);
+          if (tableMap.has(refId) && !result.has(refId)) {
+            result.add(refId);
+            nextFrontier.add(refId);
+          }
+        }
+      }
+      for (const rel of activeLogicalRelationships) {
+        const srcId = formatTableId(rel.source.schema, rel.source.table);
+        const tgtId = formatTableId(rel.target.schema, rel.target.table);
+        if (srcId === id && tableMap.has(tgtId) && !result.has(tgtId)) {
+          result.add(tgtId);
+          nextFrontier.add(tgtId);
+        } else if (tgtId === id && tableMap.has(srcId) && !result.has(srcId)) {
+          result.add(srcId);
+          nextFrontier.add(srcId);
+        }
+      }
+    }
+    frontier.clear();
+    for (const nextId of nextFrontier) frontier.add(nextId);
+  }
+  return [...result];
+}
+
+function formatTableMarkdown(
+  table: TableDefinition,
+  annotation: ObjectAnnotation | undefined,
+): string {
+  const id = formatTableId(table.key.schema, table.key.name);
+  const pkSet = new Set(table.primaryKey?.columns ?? []);
+  const lines: string[] = [`- **${id}**`];
+
+  const metaNotes: string[] = [];
+  if (annotation?.description?.trim()) metaNotes.push(annotation.description.trim());
+  else if (table.comment?.trim()) metaNotes.push(table.comment.trim());
+  if (annotation?.tags && annotation.tags.length > 0) {
+    metaNotes.push(`tags: ${annotation.tags.join(", ")}`);
+  }
+  if (metaNotes.length > 0) {
+    lines[0] += ` — ${metaNotes.join(" | ")}`;
+  }
+
+  for (const col of table.columns) {
+    const flags: string[] = [col.formattedType || col.typeName];
+    if (pkSet.has(col.name)) flags.push("PK");
+    if (!col.nullable) flags.push("NOT NULL");
+    const comment = col.comment?.trim() ? ` — ${col.comment.trim()}` : "";
+    lines.push(`  - \`${col.name}\` (${flags.join(", ")})${comment}`);
+  }
+
+  for (const fk of table.foreignKeys) {
+    lines.push(
+      `  - FK \`${fk.columns.join(", ")}\` -> \`${fk.referencedSchema}.${fk.referencedTable}(${fk.referencedColumns.join(", ")})\``,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function formatOntologyMarkdown(entry: ConfirmedDefinition): string {
+  const def = entry.definition;
+  const orderTable = formatTableId(def.order.table.schema, def.order.table.name);
+  const payTable = formatTableId(def.payment.table.schema, def.payment.table.name);
+  const lines = [
+    `- **${def.name}** (rev ${entry.revision}, tz: ${def.timeZone})`,
+    `  - Order: \`${orderTable}.${def.order.idColumn}\` (${def.order.name})`,
+    `  - Payment: \`${payTable}.${def.payment.orderIdColumn}\` -> status \`${def.payment.statusColumn} = '${def.payment.successValue}'\`, time \`${def.payment.paidAtColumn}\``,
+  ];
+  return lines.join("\n");
+}
+
+/**
+ * Compile explicitly selected database schema metadata, virtual relationships, and confirmed
+ * ontology definitions into a compact Markdown block with strict privacy and token-budget guards.
+ *
+ * Opt-in only: returns empty output if the user has not selected any views, tables, or ontology entries.
+ */
+export function compileAgentDatabaseContext(params: {
+  snapshot: DatabaseSnapshot | undefined;
+  semantics: SemanticBundle | undefined;
+  ontologyDefinitions?: readonly ConfirmedDefinition[];
+  selection: AgentDbContextSelection;
+  maxChars?: number;
+}): CompiledAgentDbContext {
+  const {
+    snapshot,
+    semantics,
+    ontologyDefinitions = [],
+    selection,
+    maxChars = MAX_DB_CONTEXT_CHARS,
+  } = params;
+
+  if (!snapshot) {
+    return {
+      markdown: "",
+      summary: [],
+      charCount: 0,
+      truncated: false,
+      selectedTableCount: 0,
+      logicalDatabaseName: null,
+    };
+  }
+
+  const logicalDbName = sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType);
+  const hasAnySelection = selection.selectedViewIds.length > 0
+    || selection.selectedTableIds.length > 0
+    || selection.selectedOntologyIds.length > 0;
+
+  if (!hasAnySelection) {
+    return {
+      markdown: "",
+      summary: [],
+      charCount: 0,
+      truncated: false,
+      selectedTableCount: 0,
+      logicalDatabaseName: logicalDbName,
+    };
+  }
+
+  const allTables = listSnapshotTables(snapshot);
+  const tableMap = new Map<string, TableDefinition>(
+    allTables.map((table) => [formatTableId(table.key.schema, table.key.name), table]),
+  );
+  const annotationMap = new Map<string, ObjectAnnotation>(
+    (semantics?.annotations ?? [])
+      .filter((ann) => ann.objectKey.kind === "table")
+      .map((ann) => [formatTableId(ann.objectKey.schema, ann.objectKey.name), ann]),
+  );
+  const activeLogicalRels = (semantics?.logicalRelationships ?? []).filter((rel) => rel.status === "active");
+
+  const selectedViews = (semantics?.savedViews ?? []).filter((view) =>
+    selection.selectedViewIds.includes(view.id),
+  );
+  const resolvedTableIds = new Set<string>();
+  for (const view of selectedViews) {
+    for (const id of resolveViewTableIds(view, tableMap, activeLogicalRels)) {
+      resolvedTableIds.add(id);
+    }
+  }
+  for (const id of selection.selectedTableIds) {
+    if (tableMap.has(id)) resolvedTableIds.add(id);
+  }
+
+  const selectedOntology = ontologyDefinitions.filter((entry) =>
+    selection.selectedOntologyIds.includes(entry.id),
+  );
+
+  if (resolvedTableIds.size === 0 && selectedOntology.length === 0) {
+    return {
+      markdown: "",
+      summary: [],
+      charCount: 0,
+      truncated: false,
+      selectedTableCount: 0,
+      logicalDatabaseName: logicalDbName,
+    };
+  }
+
+  const sections: string[] = [
+    `### Database: ${logicalDbName} (${snapshot.database.databaseType})`,
+    "_Schema metadata & confirmed semantics only — no table row data or credentials._",
+  ];
+
+  if (selectedViews.length > 0) {
+    sections.push(
+      "#### Model Views",
+      ...selectedViews.map(
+        (view) => `- **${view.name}** (${view.rootTableKeys.map((k) => `${k.schema}.${k.name}`).join(", ")})`,
+      ),
+    );
+  }
+
+  const orderedTableIds = [...resolvedTableIds].sort();
+  if (orderedTableIds.length > 0) {
+    sections.push("#### Tables");
+    for (const id of orderedTableIds) {
+      const table = tableMap.get(id);
+      if (!table) continue;
+      sections.push(formatTableMarkdown(table, annotationMap.get(id)));
+    }
+  }
+
+  if (selection.includeVirtualRelationships && resolvedTableIds.size > 0) {
+    const relevantRels = activeLogicalRels.filter((rel) => {
+      const srcId = formatTableId(rel.source.schema, rel.source.table);
+      const tgtId = formatTableId(rel.target.schema, rel.target.table);
+      return resolvedTableIds.has(srcId) || resolvedTableIds.has(tgtId);
+    });
+    if (relevantRels.length > 0) {
+      sections.push("#### Virtual Relationships");
+      for (const rel of relevantRels) {
+        const src = `${rel.source.schema}.${rel.source.table}(${rel.source.columns.join(", ")})`;
+        const tgt = `${rel.target.schema}.${rel.target.table}(${rel.target.columns.join(", ")})`;
+        const note = rel.note?.trim() ? ` — ${rel.note.trim()}` : "";
+        sections.push(`- \`${src}\` -> \`${tgt}\` [${rel.cardinality}${rel.name ? `, ${rel.name}` : ""}]${note}`);
+      }
+    }
+  }
+
+  if (selectedOntology.length > 0) {
+    sections.push("#### Confirmed Ontology Definitions");
+    for (const entry of selectedOntology) {
+      sections.push(formatOntologyMarkdown(entry));
+    }
+  }
+
+  const rawMarkdown = sections.join("\n\n");
+  const budget = Math.max(0, Math.min(MAX_DB_CONTEXT_CHARS, maxChars));
+  const truncated = rawMarkdown.length > budget;
+  const suffix = "\n...(truncated)";
+  const markdown = truncated
+    ? `${rawMarkdown.slice(0, Math.max(0, budget - suffix.length))}${suffix}`
+    : rawMarkdown;
+
+  const summaryParts: string[] = [];
+  if (selectedViews.length > 0) summaryParts.push(`${selectedViews.length} view(s)`);
+  if (orderedTableIds.length > 0) summaryParts.push(`${orderedTableIds.length} table(s)`);
+  if (selectedOntology.length > 0) summaryParts.push(`${selectedOntology.length} ontology`);
+
+  const summary: AgentContextItemSummary[] = [
+    {
+      kind: "database",
+      path: `${logicalDbName}: ${summaryParts.join(", ")}`,
+      truncated,
+      charCount: markdown.length,
+    },
+  ];
+
+  return {
+    markdown,
+    summary,
+    charCount: markdown.length,
+    truncated,
+    selectedTableCount: orderedTableIds.length,
+    logicalDatabaseName: logicalDbName,
+  };
+}

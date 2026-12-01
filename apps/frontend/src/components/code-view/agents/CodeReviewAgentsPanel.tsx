@@ -10,6 +10,7 @@ import {
   type AgentChatMessage,
 } from "../../../platform/agent-models";
 import type { CodeReviewPlatform } from "../../../platform/code-review";
+import type { CompiledAgentDbContext } from "../../agents/agent-db-context";
 import { IconButton } from "../../IconButton";
 import { AgentContextPreviewDialog, type PreparedAgentSend } from "./AgentContextPreviewDialog";
 import { AgentHandoffSection } from "./AgentHandoffSection";
@@ -47,6 +48,13 @@ export function CodeReviewAgentsPanel({
   baseCommit,
   targetCommit,
   api,
+  controlledRoleKey,
+  onSelectRoleKey,
+  controlledTaskId,
+  onSelectTaskId,
+  databaseContext,
+  controlledIncludeChangedSummary,
+  hideRoleTabs = false,
   onCopy,
   onOpenModelSettings,
   onOpenInTerminal,
@@ -61,6 +69,13 @@ export function CodeReviewAgentsPanel({
   baseCommit: string | null;
   targetCommit: string | null;
   api: CodeReviewPlatform;
+  controlledRoleKey?: AgentRoleKey;
+  onSelectRoleKey?: (key: AgentRoleKey) => void;
+  controlledTaskId?: string;
+  onSelectTaskId?: (taskId: string) => void;
+  databaseContext?: CompiledAgentDbContext;
+  controlledIncludeChangedSummary?: boolean;
+  hideRoleTabs?: boolean;
   onCopy: (text: string, notice?: string) => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
@@ -71,14 +86,21 @@ export function CodeReviewAgentsPanel({
   const [secretStatuses, setSecretStatuses] = useState<Record<string, boolean>>({});
   const [savedRoles, setSavedRoles] = useState<AgentRoleRecord[]>([]);
   const [runs, setRuns] = useState<AgentRunRecord[]>([]);
-  const [selectedRoleKey, setSelectedRoleKey] = useState<AgentRoleKey>("plan");
+  const [internalRoleKey, setInternalRoleKey] = useState<AgentRoleKey>("plan");
+  const selectedRoleKey = controlledRoleKey ?? internalRoleKey;
+  const setSelectedRoleKey = (key: AgentRoleKey) => {
+    setInternalRoleKey(key);
+    onSelectRoleKey?.(key);
+  };
 
   // Per-run selection (starts from role default; editing creates a one-time override).
   const [selectedConnectionId, setSelectedConnectionId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [prompt, setPrompt] = useState("");
   const [includeActiveFile, setIncludeActiveFile] = useState(true);
-  const [includeChangedSummary, setIncludeChangedSummary] = useState(true);
+  const [internalIncludeChangedSummary, setInternalIncludeChangedSummary] = useState(true);
+  const includeChangedSummary = controlledIncludeChangedSummary ?? internalIncludeChangedSummary;
+  const setIncludeChangedSummary = (next: boolean) => setInternalIncludeChangedSummary(next);
 
   const [prepared, setPrepared] = useState<PreparedAgentSend | null>(null);
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
@@ -186,7 +208,24 @@ export function CodeReviewAgentsPanel({
     const contextBlocks: string[] = [];
     let usedChars = 0;
 
-    if (includeActiveFile && activePath) {
+    if (databaseContext && databaseContext.markdown.trim()) {
+      const budget = Math.max(0, MAX_TOTAL_CONTEXT_CHARS - usedChars);
+      const truncated = databaseContext.truncated || databaseContext.markdown.length > budget;
+      const slice = databaseContext.markdown.length > budget
+        ? databaseContext.markdown.slice(0, budget)
+        : databaseContext.markdown;
+      usedChars += slice.length;
+      for (const item of databaseContext.summary) {
+        contextSummary.push({
+          ...item,
+          truncated: item.truncated || truncated,
+          charCount: slice.length,
+        });
+      }
+      contextBlocks.push(slice);
+    }
+
+    if (includeActiveFile && activePath && usedChars < MAX_TOTAL_CONTEXT_CHARS) {
       try {
         const fileRes = await api.file(projectId, activePath, false);
         const text = fileRes.after?.state === "text" ? fileRes.after.text : "";
@@ -245,6 +284,7 @@ export function CodeReviewAgentsPanel({
     const initialRun: AgentRunRecord = {
       id: runId,
       repoKey,
+      taskId: controlledTaskId || null,
       roleId: currentRole.id,
       roleLabel: roleLabels[selectedRoleKey],
       mode: "model_api",
@@ -366,23 +406,25 @@ export function CodeReviewAgentsPanel({
           </button>
         </div>
 
-        <div className="code-agents-roles" role="tablist" aria-label={t("codeReview.agents.rolesLabel")}>
-          {DEFAULT_AGENT_ROLE_KEYS.map((roleKey) => (
-            <button
-              key={roleKey}
-              type="button"
-              role="tab"
-              aria-selected={selectedRoleKey === roleKey}
-              className="code-agents-role-chip"
-              onClick={() => {
-                setSelectedRoleKey(roleKey);
-                setStatusNotice(null);
-              }}
-            >
-              {roleLabels[roleKey]}
-            </button>
-          ))}
-        </div>
+        {!hideRoleTabs && (
+          <div className="code-agents-roles" role="tablist" aria-label={t("codeReview.agents.rolesLabel")}>
+            {DEFAULT_AGENT_ROLE_KEYS.map((roleKey) => (
+              <button
+                key={roleKey}
+                type="button"
+                role="tab"
+                aria-selected={selectedRoleKey === roleKey}
+                className="code-agents-role-chip"
+                onClick={() => {
+                  setSelectedRoleKey(roleKey);
+                  setStatusNotice(null);
+                }}
+              >
+                {roleLabels[roleKey]}
+              </button>
+            ))}
+          </div>
+        )}
 
         {panelTab === "handoff" ? (
           <AgentHandoffSection
@@ -396,6 +438,10 @@ export function CodeReviewAgentsPanel({
             baseCommit={baseCommit}
             targetCommit={targetCommit}
             runs={runs}
+            controlledTaskId={controlledTaskId}
+            onSelectTaskId={onSelectTaskId}
+            databaseContextMarkdown={databaseContext?.markdown}
+            hideTaskSelector={layout === "workspace"}
             onCopy={onCopy}
             onOpenInTerminal={onOpenInTerminal}
           />
@@ -469,28 +515,35 @@ export function CodeReviewAgentsPanel({
               </p>
             )}
 
-            <div className="code-agents-context-checks">
-              {activePath && (
-                <label className="code-agents-check">
-                  <input
-                    type="checkbox"
-                    checked={includeActiveFile}
-                    onChange={(e) => setIncludeActiveFile(e.currentTarget.checked)}
-                  />
-                  <span>{t("codeReview.agents.includeActiveFile", { path: activePath.split("/").at(-1) ?? activePath })}</span>
-                </label>
-              )}
-              {changedPaths.length > 0 && (
-                <label className="code-agents-check">
-                  <input
-                    type="checkbox"
-                    checked={includeChangedSummary}
-                    onChange={(e) => setIncludeChangedSummary(e.currentTarget.checked)}
-                  />
-                  <span>{t("codeReview.agents.includeChangedFiles", { count: changedPaths.length })}</span>
-                </label>
-              )}
-            </div>
+            {(activePath || (changedPaths.length > 0 && controlledIncludeChangedSummary === undefined) || Boolean(databaseContext?.markdown.trim())) && (
+              <div className="code-agents-context-checks">
+                {databaseContext?.markdown.trim() && (
+                  <span className="code-agents-override-pill">
+                    {t("agentsWorkspace.dbContextMounted", { chars: databaseContext.charCount })}
+                  </span>
+                )}
+                {activePath && (
+                  <label className="code-agents-check">
+                    <input
+                      type="checkbox"
+                      checked={includeActiveFile}
+                      onChange={(e) => setIncludeActiveFile(e.currentTarget.checked)}
+                    />
+                    <span>{t("codeReview.agents.includeActiveFile", { path: activePath.split("/").at(-1) ?? activePath })}</span>
+                  </label>
+                )}
+                {changedPaths.length > 0 && controlledIncludeChangedSummary === undefined && (
+                  <label className="code-agents-check">
+                    <input
+                      type="checkbox"
+                      checked={includeChangedSummary}
+                      onChange={(e) => setIncludeChangedSummary(e.currentTarget.checked)}
+                    />
+                    <span>{t("codeReview.agents.includeChangedFiles", { count: changedPaths.length })}</span>
+                  </label>
+                )}
+              </div>
+            )}
 
             <textarea
               className="code-agents-prompt"

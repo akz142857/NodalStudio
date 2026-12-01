@@ -69,7 +69,7 @@ export interface AgentTestEvidence {
 }
 
 export interface AgentContextItemSummary {
-  kind: "file" | "diff" | "note";
+  kind: "file" | "diff" | "note" | "database";
   path?: string;
   truncated: boolean;
   charCount: number;
