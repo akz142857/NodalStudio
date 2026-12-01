@@ -88,6 +88,7 @@ const paths = {
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3.5 9h17M3.5 15h17M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" /></>,
   code: <path d="m8 8-4 4 4 4m8-8 4 4-4 4m-5.5 2 3-12" />,
   bolt: <path d="M13 2.5 5 13.5h6l-1 8 9-11h-6l1-8Z" />,
+  comment: <><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L3.5 20.5l1.4-4.7A8.4 8.4 0 0 1 4 11.5a8.5 8.5 0 1 1 17 0Z" /><path d="M8.5 10.5h7M8.5 14h4.5" /></>,
 } satisfies Record<string, ReactNode>;
 
 export type ActionIconName = keyof typeof paths;

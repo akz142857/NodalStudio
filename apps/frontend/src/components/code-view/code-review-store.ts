@@ -17,7 +17,7 @@ export interface CodeReviewLayoutState {
 export function createCodeReviewStore() {
   return createStore<CodeReviewLayoutState>((set) => ({
     sidebarWidth: codeReviewSidebarMinWidth,
-    outlineWidth: 224,
+    outlineWidth: 280,
     dockSizes: { checks: 300, note: 270, languages: 225, debug: 330 },
     setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
     setOutlineWidth: (outlineWidth) => set({ outlineWidth }),

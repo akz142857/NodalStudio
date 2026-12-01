@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
 const savedQuery = z.object({ id: z.string(), name: z.string(), sql: z.string() });
 export type SavedQuery = z.infer<typeof savedQuery>;
@@ -26,7 +27,14 @@ export function saveNamedQuery(sourceId: string, name: string, sql: string, id?:
     const index = queries.findIndex((entry) => entry.id === query.id);
     if (index < 0) queries.push(query);
     else queries[index] = query;
-    localStorage.setItem(keyFor(sourceId), JSON.stringify(queries));
+    const raw = JSON.stringify(queries);
+    localStorage.setItem(keyFor(sourceId), raw);
+    syncWorkspaceRecordInBackground({
+      entityType: "saved_query",
+      scopeKey: sourceId,
+      recordKey: "list",
+      payloadJson: raw,
+    });
     return { query };
   } catch {
     return { error: "storageError" };
@@ -37,8 +45,19 @@ export function deleteNamedQuery(sourceId: string, id: string): boolean {
   try {
     const key = keyFor(sourceId);
     const queries = read(sourceId).filter((query) => query.id !== id);
-    if (queries.length) localStorage.setItem(key, JSON.stringify(queries));
-    else localStorage.removeItem(key);
+    if (queries.length) {
+      const raw = JSON.stringify(queries);
+      localStorage.setItem(key, raw);
+      syncWorkspaceRecordInBackground({
+        entityType: "saved_query",
+        scopeKey: sourceId,
+        recordKey: "list",
+        payloadJson: raw,
+      });
+    } else {
+      localStorage.removeItem(key);
+      deleteWorkspaceRecordInBackground("saved_query", sourceId, "list");
+    }
     return true;
   } catch {
     return false;

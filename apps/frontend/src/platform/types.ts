@@ -208,7 +208,7 @@ export type PortableConnection = Pick<DataSourceProfile, "displayName" | "databa
   ssh: Pick<NonNullable<ConnectionSecurity["ssh"]>, "host" | "port" | "username" | "authentication"> | null;
 };
 
-export type ConnectionSyncExtraKind = "sshHost" | "modelView" | "modelRelationship";
+export type ConnectionSyncExtraKind = "sshHost" | "modelView" | "modelRelationship" | "workspaceRecord";
 
 export interface ConnectionSyncExtraRow {
   kind: ConnectionSyncExtraKind;
@@ -224,6 +224,7 @@ export interface ConnectionSyncScope {
   sshHosts: boolean;
   modelViews: boolean;
   modelRelationships: boolean;
+  workspaceRecords?: boolean;
 }
 
 export interface ConnectionSyncLocalCounts {
@@ -231,6 +232,7 @@ export interface ConnectionSyncLocalCounts {
   sshHosts: number;
   modelViews: number;
   modelRelationships: number;
+  workspaceRecords?: number;
 }
 
 export interface ConnectionSyncPreview {
@@ -663,6 +665,7 @@ export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecut
 export interface NodalStudioPlatform {
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
   onNativeNewTerminalTabShortcut?(callback: () => void): Promise<() => void>;
+  setWindowThemeBackground?(light: boolean): Promise<void>;
   readonly codeView?: CodeViewPlatform;
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
   readonly terminal?: import("./terminal").TerminalPlatform;

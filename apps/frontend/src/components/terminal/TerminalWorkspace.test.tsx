@@ -250,7 +250,7 @@ describe("TerminalWorkspace", () => {
     });
     expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
       .toEqual([["early-query", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"]]);
-    expect(mocks.ack).toHaveBeenCalledExactlyOnceWith("early-query", query.length);
+    await waitFor(() => expect(mocks.ack).toHaveBeenCalledExactlyOnceWith("early-query", query.length));
   });
 
   it("sends the first keystroke immediately and batches later IME text and Return in order", async () => {
@@ -315,10 +315,60 @@ describe("TerminalWorkspace", () => {
       sendKey(0, "}", { code: "BracketRight", shiftKey: true });
       expect(secondTab).toHaveAttribute("aria-selected", "true");
 
+      sendKey(1, "1", { metaKey: false, ctrlKey: true });
+      expect(firstTab).toHaveAttribute("aria-selected", "true");
+      const leakedKeypress = new KeyboardEvent("keypress", { key: "1", ctrlKey: true, cancelable: true });
+      expect(keyboardHandlers[1](leakedKeypress)).toBe(false);
+      expect(leakedKeypress.defaultPrevented).toBe(true);
+      sendKey(0, "9", { metaKey: false, ctrlKey: true });
+      expect(secondTab).toHaveAttribute("aria-selected", "true");
+
       sendKey(1, "w");
       sendKey(0, "w", { repeat: true });
       expect(screen.getAllByRole("tab")).toEqual([firstTab]);
       expect(mocks.write).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("supports iTerm2-style macOS line editing, font zoom, and Option-as-Meta setting", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      const { rerender } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      const liveOptions = terminalOptions[0];
+      expect(liveOptions.macOptionIsMeta).toBe(false);
+
+      const press = (key: string, modifiers: KeyboardEventInit) => {
+        const event = new KeyboardEvent("keydown", { key, cancelable: true, ...modifiers });
+        expect(keyboardHandlers[0](event)).toBe(false);
+        expect(event.defaultPrevented).toBe(true);
+      };
+
+      press("ArrowLeft", { altKey: true });
+      press("ArrowRight", { altKey: true });
+      press("Delete", { altKey: true });
+      press("ArrowLeft", { metaKey: true });
+      press("ArrowRight", { metaKey: true });
+      press("Backspace", { metaKey: true });
+      await waitFor(() => {
+        const combined = mocks.write.mock.calls.map(([, data]) => inputText(data)).join("");
+        expect(combined).toBe("\x1bb\x1bf\x1bd\x01\x05\x15");
+      });
+
+      press("=", { metaKey: true, code: "Equal" });
+      expect(liveOptions.fontSize).toBe(14);
+      press("-", { metaKey: true, code: "Minus" });
+      expect(liveOptions.fontSize).toBe(13);
+      press("-", { metaKey: true, code: "Minus" });
+      expect(liveOptions.fontSize).toBe(12);
+      press("0", { metaKey: true });
+      expect(liveOptions.fontSize).toBe(13);
+
+      rerender(<Harness api={api} settings={{ ...defaultAppSettings().terminal!, optionAsMeta: true }} />);
+      expect(liveOptions.macOptionIsMeta).toBe(true);
     } finally {
       platform.mockRestore();
     }

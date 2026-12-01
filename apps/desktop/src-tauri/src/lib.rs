@@ -2389,6 +2389,8 @@ pub fn run() {
         .manage(connection_sync::folder::FolderRuntime::default())
         .manage(updates::UpdateState::default())
         .manage(table_understanding::TableAiState::default())
+        .manage(commands::agent_models::AgentModelState::default())
+        .manage(commands::agent_cli_driver::AgentCliState::default())
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
         .manage(code_view::review::ReviewState::default())
@@ -2462,6 +2464,7 @@ pub fn run() {
                 get_runtime_info,
                 #[cfg(target_os = "macos")]
                 get_system_accent,
+                startup_window::set_window_theme_background,
                 purchase::get_purchase_status,
                 purchase::restore_app_purchase,
                 purchase::open_app_store,
@@ -2497,7 +2500,27 @@ pub fn run() {
                 code_view::review::restore_code_review_files,
                 code_view::review::list_code_review_directory,
                 code_view::review::create_code_review_entry,
+                code_view::review::rename_code_review_entry,
+                code_view::review::delete_code_review_entry,
+                code_view::review::move_code_review_entry,
+                code_view::review::code_review_entry_absolute_path,
+                code_view::review::read_code_review_media,
                 code_view::review::list_code_review_paths,
+                commands::workspace_records::list_workspace_records,
+                commands::workspace_records::upsert_workspace_record,
+                commands::workspace_records::batch_upsert_workspace_records,
+                commands::workspace_records::delete_workspace_record,
+                commands::agent_models::save_agent_connection_secret,
+                commands::agent_models::clear_agent_connection_secret,
+                commands::agent_models::get_agent_connection_secret_statuses,
+                commands::agent_models::list_agent_connection_models,
+                commands::agent_models::test_agent_connection,
+                commands::agent_models::send_agent_chat_completion,
+                commands::agent_models::cancel_agent_chat_request,
+                commands::agent_tools::detect_native_agent_tools,
+                commands::agent_tools::launch_native_agent_tool,
+                commands::agent_cli_driver::run_agent_cli_turn,
+                commands::agent_cli_driver::cancel_agent_cli_turn,
                 code_view::search::search_code_review_content,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
@@ -2736,6 +2759,7 @@ pub fn run() {
                 code_view::review::close_on_exit(app);
                 ops::close_on_exit(app);
                 terminal::close_on_exit(app);
+                commands::agent_cli_driver::close_on_exit(app);
             }
             database_export::handle_app_event(app, event);
         });

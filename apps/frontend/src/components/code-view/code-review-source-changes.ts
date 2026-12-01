@@ -1,6 +1,6 @@
-import { Chunk } from "@codemirror/merge";
-import { Text, type Extension } from "@codemirror/state";
-import { Decoration, gutter, GutterMarker, ViewPlugin, type DecorationSet, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { Chunk, getChunks } from "@codemirror/merge";
+import { RangeSetBuilder, StateField, Text, type EditorState, type Extension } from "@codemirror/state";
+import { Decoration, EditorView, gutter, GutterMarker, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { reviewDiffConfig } from "./code-review-checks";
 
 export type SourceChangeKind = "added" | "modified" | "deleted";
@@ -60,7 +60,129 @@ function changeAtLine(changes: readonly SourceChange[], line: number): SourceCha
   return change && change.from <= line ? change : undefined;
 }
 
-export function sourceChangeDecorations(changes: readonly SourceChange[]): Extension {
+export interface HunkNavigationOptions {
+  previousLabel: string;
+  nextLabel: string;
+  onNavigate: (targetLine: number) => void;
+}
+
+class HunkNavigationWidget extends WidgetType {
+  constructor(
+    readonly index: number,
+    readonly total: number,
+    readonly prevLine: number,
+    readonly nextLine: number,
+    readonly kind: SourceChangeKind,
+    readonly options: HunkNavigationOptions,
+  ) {
+    super();
+  }
+
+  eq(other: HunkNavigationWidget): boolean {
+    return this.index === other.index
+      && this.total === other.total
+      && this.prevLine === other.prevLine
+      && this.nextLine === other.nextLine
+      && this.kind === other.kind
+      && this.options.previousLabel === other.options.previousLabel
+      && this.options.nextLabel === other.options.nextLabel;
+  }
+
+  toDOM(): HTMLElement {
+    const bar = document.createElement("div");
+    bar.className = "cm-hunk-nav-bar";
+    bar.dataset.kind = this.kind;
+
+    const counter = document.createElement("span");
+    counter.className = "cm-hunk-nav-counter";
+    counter.textContent = `${this.index + 1} / ${this.total}`;
+    bar.append(counter);
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "cm-hunk-nav-btn";
+    prevBtn.textContent = "↑";
+    prevBtn.title = this.options.previousLabel;
+    prevBtn.setAttribute("aria-label", `${this.options.previousLabel} (${this.index + 1}/${this.total})`);
+    prevBtn.disabled = this.total < 2;
+    prevBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.options.onNavigate(this.prevLine);
+    });
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "cm-hunk-nav-btn";
+    nextBtn.textContent = "↓";
+    nextBtn.title = this.options.nextLabel;
+    nextBtn.setAttribute("aria-label", `${this.options.nextLabel} (${this.index + 1}/${this.total})`);
+    nextBtn.disabled = this.total < 2;
+    nextBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.options.onNavigate(this.nextLine);
+    });
+
+    bar.append(prevBtn, nextBtn);
+    return bar;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function buildHunkNavDecorations(
+  state: EditorState,
+  hunks: readonly { from: number; kind: SourceChangeKind }[],
+  options: HunkNavigationOptions,
+): DecorationSet {
+  if (!hunks.length) return Decoration.none;
+  const builder = new RangeSetBuilder<Decoration>();
+  const total = hunks.length;
+  for (let i = 0; i < total; i += 1) {
+    const hunk = hunks[i];
+    if (hunk.from < 1 || hunk.from > state.doc.lines) continue;
+    const prevLine = hunks[(i - 1 + total) % total].from;
+    const nextLine = hunks[(i + 1) % total].from;
+    const lineFrom = state.doc.line(hunk.from).from;
+    builder.add(
+      lineFrom,
+      lineFrom,
+      Decoration.widget({
+        widget: new HunkNavigationWidget(i, total, prevLine, nextLine, hunk.kind, options),
+        block: true,
+        side: -1,
+      }),
+    );
+  }
+  return builder.finish();
+}
+
+export function diffHunkNavigationExtension(options: HunkNavigationOptions): Extension {
+  const compute = (state: EditorState): DecorationSet => {
+    const chunks = getChunks(state)?.chunks ?? [];
+    if (!chunks.length) return Decoration.none;
+    const hunks = chunks.map((chunk) => ({
+      from: state.doc.lineAt(Math.min(state.doc.length, chunk.fromB)).number,
+      kind: chunk.fromB === chunk.toB ? "deleted" as const : chunk.fromA === chunk.toA ? "added" as const : "modified" as const,
+    }));
+    return buildHunkNavDecorations(state, hunks, options);
+  };
+  return StateField.define<DecorationSet>({
+    create: compute,
+    update(value, tr) {
+      return tr.docChanged ? compute(tr.state) : value;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+}
+
+export function sourceChangeDecorations(
+  changes: readonly SourceChange[],
+  hunkNav?: HunkNavigationOptions,
+): Extension {
   const lineBackgrounds = (view: EditorView) => {
     const ranges = [];
     const doc = view.state.doc;
@@ -82,7 +204,14 @@ export function sourceChangeDecorations(changes: readonly SourceChange[]): Exten
       if (update.docChanged || update.viewportChanged) this.decorations = lineBackgrounds(update.view);
     }
   }, { decorations: (value) => value.decorations });
-  return [highlight, gutter({
+  const navField = hunkNav ? [StateField.define<DecorationSet>({
+    create: (state) => buildHunkNavDecorations(state, changes, hunkNav),
+    update(value, tr) {
+      return tr.docChanged ? buildHunkNavDecorations(tr.state, changes, hunkNav) : value;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  })] : [];
+  return [highlight, ...navField, gutter({
     class: "cm-source-changes",
     lineMarker: (view, block) => {
       const change = changeAtLine(changes, view.state.doc.lineAt(block.from).number);

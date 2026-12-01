@@ -86,6 +86,9 @@ export class TauriPlatform implements NodalStudioPlatform {
       void getCurrentWindow().close().catch(() => {});
     }));
   }
+  setWindowThemeBackground(light: boolean): Promise<void> {
+    return invoke<void>("set_window_theme_background", { light }).catch(() => {});
+  }
   readonly codeReview: CodeReviewPlatform = {
     current: () => invoke("get_code_review_project"),
     choose: () => invoke("choose_code_review_project"),
@@ -110,6 +113,11 @@ export class TauriPlatform implements NodalStudioPlatform {
     restoreFiles: (projectId, input) => invoke("restore_code_review_files", { projectId, input }),
     directory: (projectId, path, compact) => invoke("list_code_review_directory", { projectId, path, compact }),
     createEntry: (projectId, directory, name, kind) => invoke("create_code_review_entry", { projectId, directory, name, kind }),
+    renameEntry: (projectId, path, newName) => invoke("rename_code_review_entry", { projectId, path, newName }),
+    deleteEntry: (projectId, path) => invoke("delete_code_review_entry", { projectId, path }),
+    moveEntry: (projectId, sourcePath, targetDirectory) => invoke("move_code_review_entry", { projectId, sourcePath, targetDirectory }),
+    entryAbsolutePath: (projectId, path) => invoke("code_review_entry_absolute_path", { projectId, path }),
+    readMedia: (projectId, path) => invoke("read_code_review_media", { projectId, path }),
     paths: (projectId) => invoke("list_code_review_paths", { projectId }),
     searchContent: (projectId, query) => invoke("search_code_review_content", { projectId, query }),
     resolveFilePath: (projectId, path, cwd) => invoke("resolve_code_review_file_path", { projectId, path, cwd }),
@@ -172,9 +180,11 @@ export class TauriPlatform implements NodalStudioPlatform {
     },
     write: (sessionId, data) => {
       const bytes = typeof data === "string"
-        ? Array.from(terminalTextEncoder.encode(data))
-        : Array.from(data);
-      return invoke("terminal_write", { sessionId, data: bytes });
+        ? terminalTextEncoder.encode(data)
+        : data;
+      return invoke("terminal_write", bytes, {
+        headers: { "x-nodal-session-id": sessionId },
+      });
     },
     resize: (sessionId, cols, rows) => invoke("terminal_resize", { sessionId, cols, rows }),
     ack: (sessionId, bytes) => invoke("terminal_ack", { sessionId, bytes }),

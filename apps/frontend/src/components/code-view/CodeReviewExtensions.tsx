@@ -39,7 +39,7 @@ function ExtensionGroup({ label, count, expanded, toggle, children }: {
 }
 
 export function CodeReviewExtensions({ api, projectId, items, loading, loadError, refreshing = false, retry, activities, onUpdate,
-  loadPaths, offline, syntaxOnly = false, active = true }: {
+  loadPaths, offline, syntaxOnly = false, active = true, markdownPreviewEnabled = true, onToggleMarkdownPreview }: {
   api: CodeExtensionPlatform;
   projectId: string;
   items: CodeExtension[];
@@ -53,9 +53,12 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
   offline: boolean;
   syntaxOnly?: boolean;
   active?: boolean;
+  markdownPreviewEnabled?: boolean;
+  onToggleMarkdownPreview?: () => void;
 }) {
   const { t } = useI18n();
   const client = useQueryClient();
+  const [builtinOpen, setBuiltinOpen] = useState(true);
   const [installedOpen, setInstalledOpen] = useState(true);
   const [recommendedOpen, setRecommendedOpen] = useState(true);
   const [catalogOpen, setCatalogOpen] = useState(false);
@@ -228,6 +231,22 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
     )}</p>}
     {(mutation.isPending || updates.isPending) && <p className="code-extension-feedback" role="status">{t("navigation.loadingWorkspace")}</p>}
     <div className="code-extension-sections">
+      {!searching && onToggleMarkdownPreview && <ExtensionGroup label={t("codeReview.extensions.builtinGroup")} count={1}
+        expanded={builtinOpen} toggle={() => setBuiltinOpen((value) => !value)}>
+        <ul className="code-extension-list">
+          <li className="code-extension-row">
+            <span className="code-extension-copy">
+              <strong className="code-extension-line">{t("codeReview.extensions.markdownPreviewName")}</strong>
+              <span className="code-extension-meta">
+                {markdownPreviewEnabled ? t("codeReview.extensions.markdownPreviewDesc") : t("codeReview.extensions.disabled")}
+              </span>
+            </span>
+            <Button size="small" aria-pressed={markdownPreviewEnabled} onClick={onToggleMarkdownPreview}>
+              {t(markdownPreviewEnabled ? "codeReview.extensions.disable" : "codeReview.extensions.enable")}
+            </Button>
+          </li>
+        </ul>
+      </ExtensionGroup>}
       {!searching && (syntaxCatalog || market) && <ExtensionGroup label={t("codeReview.extensions.projectRecommended")}
         expanded={recommendedOpen} toggle={() => setRecommendedOpen((value) => !value)}>
         {(projectPaths.isFetching || availableSyntax.isFetching) && !recommendations.length

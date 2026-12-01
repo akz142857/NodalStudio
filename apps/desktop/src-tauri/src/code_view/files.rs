@@ -339,10 +339,191 @@ pub(super) fn create_review_entry(
     Ok(relative)
 }
 
+pub(super) fn rename_review_entry(
+    root: &Dir,
+    path: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    const INVALID_NAME: &str = "codeReviewEntryInvalidName";
+    const FAILED: &str = "codeReviewEntryRenameFailed";
+    if new_name.contains('/') || new_name.trim().is_empty() || new_name.len() > 255 {
+        return Err(INVALID_NAME.into());
+    }
+    let source = review_relative_path(path, false).map_err(|_| FAILED)?;
+    let old_name = source.file_name().and_then(|n| n.to_str()).ok_or(FAILED)?;
+    if old_name == new_name {
+        return Ok(path.to_owned());
+    }
+    let parent_rel = source.parent().ok_or(FAILED)?;
+    let next_relative = if parent_rel.as_os_str().is_empty() {
+        new_name.to_owned()
+    } else {
+        format!(
+            "{}/{new_name}",
+            parent_rel.to_string_lossy().replace('\\', "/")
+        )
+    };
+    review_relative_path(&next_relative, false).map_err(|_| INVALID_NAME)?;
+    let parent = open_nested_directory(root, parent_rel).map_err(|_| FAILED)?;
+    let source_meta = parent.symlink_metadata(old_name).map_err(|_| FAILED)?;
+    if let Ok(target_meta) = parent.symlink_metadata(new_name) {
+        let same_entry = root_identity(&source_meta) == root_identity(&target_meta)
+            && !parent
+                .entries()
+                .map_err(|_| FAILED)?
+                .flatten()
+                .any(|entry| entry.file_name().to_str() == Some(new_name));
+        if !same_entry {
+            return Err("codeReviewEntryExists".into());
+        }
+    }
+    parent
+        .rename(old_name, &parent, new_name)
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => "codeReviewEntryExists".to_owned(),
+            _ => FAILED.to_owned(),
+        })?;
+    Ok(next_relative)
+}
+
+pub(super) fn delete_review_entry(root: &Dir, path: &str) -> Result<(), String> {
+    const FAILED: &str = "codeReviewEntryDeleteFailed";
+    let target = review_relative_path(path, false).map_err(|_| FAILED)?;
+    let name = target.file_name().and_then(|n| n.to_str()).ok_or(FAILED)?;
+    let parent_rel = target.parent().ok_or(FAILED)?;
+    let parent = open_nested_directory(root, parent_rel).map_err(|_| FAILED)?;
+    let meta = parent.symlink_metadata(name).map_err(|_| FAILED)?;
+    if meta.is_dir() {
+        parent.remove_dir_all(name).map_err(|_| FAILED.to_owned())
+    } else {
+        parent.remove_file(name).map_err(|_| FAILED.to_owned())
+    }
+}
+
+pub(super) fn move_review_entry(
+    root: &Dir,
+    source_path: &str,
+    target_directory: &str,
+) -> Result<String, String> {
+    const FAILED: &str = "codeReviewEntryMoveFailed";
+    let source = review_relative_path(source_path, false).map_err(|_| FAILED)?;
+    let target_dir_rel = review_relative_path(target_directory, true).map_err(|_| FAILED)?;
+    let name = source.file_name().and_then(|n| n.to_str()).ok_or(FAILED)?;
+    if target_directory == source_path || target_directory.starts_with(&format!("{source_path}/")) {
+        return Err(FAILED.into());
+    }
+    let next_relative = if target_directory.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{target_directory}/{name}")
+    };
+    if next_relative == source_path {
+        return Ok(next_relative);
+    }
+    review_relative_path(&next_relative, false).map_err(|_| FAILED)?;
+    let src_parent =
+        open_nested_directory(root, source.parent().ok_or(FAILED)?).map_err(|_| FAILED)?;
+    let dst_dir = open_nested_directory(root, &target_dir_rel).map_err(|_| FAILED)?;
+    if dst_dir.symlink_metadata(name).is_ok() {
+        return Err("codeReviewEntryExists".into());
+    }
+    src_parent
+        .rename(name, &dst_dir, name)
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => "codeReviewEntryExists".to_owned(),
+            _ => FAILED.to_owned(),
+        })?;
+    Ok(next_relative)
+}
+
 pub(super) fn read_nested(root: &Dir, path: &Path, limit: u64) -> io::Result<String> {
     let parent = path.parent().ok_or_else(denied)?;
     let dir = open_nested_directory(root, parent)?;
     read_file(&dir, Path::new(path.file_name().ok_or_else(denied)?), limit)
+}
+
+#[derive(Debug)]
+pub(super) struct ReviewMedia {
+    pub(super) kind: &'static str,
+    pub(super) mime: &'static str,
+    pub(super) size: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+fn review_media_spec(path: &Path) -> Option<(&'static str, &'static str, u64)> {
+    const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+    const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
+    const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
+    const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("image", "image/png", MAX_IMAGE_BYTES)),
+        "jpg" | "jpeg" => Some(("image", "image/jpeg", MAX_IMAGE_BYTES)),
+        "gif" => Some(("image", "image/gif", MAX_IMAGE_BYTES)),
+        "webp" => Some(("image", "image/webp", MAX_IMAGE_BYTES)),
+        "bmp" => Some(("image", "image/bmp", MAX_IMAGE_BYTES)),
+        "ico" => Some(("image", "image/x-icon", MAX_IMAGE_BYTES)),
+        "avif" => Some(("image", "image/avif", MAX_IMAGE_BYTES)),
+        "svg" => Some(("image", "image/svg+xml", MAX_IMAGE_BYTES)),
+        "mp4" | "m4v" => Some(("video", "video/mp4", MAX_VIDEO_BYTES)),
+        "webm" => Some(("video", "video/webm", MAX_VIDEO_BYTES)),
+        "mov" => Some(("video", "video/quicktime", MAX_VIDEO_BYTES)),
+        "ogv" => Some(("video", "video/ogg", MAX_VIDEO_BYTES)),
+        "mp3" => Some(("audio", "audio/mpeg", MAX_AUDIO_BYTES)),
+        "wav" => Some(("audio", "audio/wav", MAX_AUDIO_BYTES)),
+        "ogg" => Some(("audio", "audio/ogg", MAX_AUDIO_BYTES)),
+        "m4a" => Some(("audio", "audio/mp4", MAX_AUDIO_BYTES)),
+        "flac" => Some(("audio", "audio/flac", MAX_AUDIO_BYTES)),
+        "aac" => Some(("audio", "audio/aac", MAX_AUDIO_BYTES)),
+        "pdf" => Some(("pdf", "application/pdf", MAX_PDF_BYTES)),
+        _ => None,
+    }
+}
+
+pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, String> {
+    const UNAVAILABLE: &str = "codeReviewUnavailable";
+    let relative = review_relative_path(path, false).map_err(|_| UNAVAILABLE)?;
+    let (kind, mime, max_bytes) =
+        review_media_spec(&relative).ok_or_else(|| "codeReviewMediaUnsupported".to_owned())?;
+    let parent_rel = relative.parent().ok_or(UNAVAILABLE)?;
+    let filename = Path::new(relative.file_name().ok_or(UNAVAILABLE)?);
+    let directory = open_nested_directory(root, parent_rel).map_err(|_| UNAVAILABLE)?;
+    let before = directory
+        .symlink_metadata(filename)
+        .map_err(|_| UNAVAILABLE)?;
+    if !before.is_file() {
+        return Err(UNAVAILABLE.into());
+    }
+    if before.len() > max_bytes {
+        return Err("codeReviewMediaTooLarge".into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = directory
+        .open_with(filename, &options)
+        .map_err(|_| UNAVAILABLE)?;
+    if !file.metadata().map_err(|_| UNAVAILABLE)?.is_file() {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNAVAILABLE)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("codeReviewMediaTooLarge".into());
+    }
+    let size = bytes.len() as u64;
+    Ok(ReviewMedia {
+        kind,
+        mime,
+        size,
+        bytes,
+    })
 }
 
 pub(super) fn read_file(directory: &Dir, filename: &Path, max_size: u64) -> io::Result<String> {
@@ -548,8 +729,15 @@ pub(super) fn open_in_default_editor(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = path;
-        Err(ERROR.into())
+        let status = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|_| ERROR.to_owned())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ERROR.into())
+        }
     }
 }
 
@@ -627,5 +815,83 @@ mod creation_tests {
         let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
         assert!(create_review_entry(&dir, "link", "outside", NewEntryKind::Folder).is_err());
         assert!(!outside.path().join("outside").exists());
+    }
+
+    #[test]
+    fn renames_moves_and_deletes_review_entries_safely() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        create_review_entry(&dir, "", "src", NewEntryKind::Folder).unwrap();
+        create_review_entry(&dir, "", "dest", NewEntryKind::Folder).unwrap();
+        create_review_entry(&dir, "src", "old.ts", NewEntryKind::File).unwrap();
+        std::fs::write(root.path().join("src/old.ts"), "export const x = 1;").unwrap();
+
+        assert_eq!(
+            rename_review_entry(&dir, "src/old.ts", "renamed.ts").unwrap(),
+            "src/renamed.ts"
+        );
+        assert!(root.path().join("src/renamed.ts").exists());
+        assert!(!root.path().join("src/old.ts").exists());
+
+        assert_eq!(
+            rename_review_entry(&dir, "src/renamed.ts", "../escape.ts").unwrap_err(),
+            "codeReviewEntryInvalidName"
+        );
+        assert_eq!(
+            rename_review_entry(&dir, "src/renamed.ts", ".git").unwrap_err(),
+            "codeReviewEntryInvalidName"
+        );
+
+        assert_eq!(
+            move_review_entry(&dir, "src/renamed.ts", "dest").unwrap(),
+            "dest/renamed.ts"
+        );
+        assert!(root.path().join("dest/renamed.ts").exists());
+        assert!(!root.path().join("src/renamed.ts").exists());
+
+        // Refuses moving a folder into itself or a descendant.
+        assert_eq!(
+            move_review_entry(&dir, "dest", "dest").unwrap_err(),
+            "codeReviewEntryMoveFailed"
+        );
+        create_review_entry(&dir, "dest", "nested", NewEntryKind::Folder).unwrap();
+        assert_eq!(
+            move_review_entry(&dir, "dest", "dest/nested").unwrap_err(),
+            "codeReviewEntryMoveFailed"
+        );
+
+        delete_review_entry(&dir, "dest/renamed.ts").unwrap();
+        assert!(!root.path().join("dest/renamed.ts").exists());
+        delete_review_entry(&dir, "dest").unwrap();
+        assert!(!root.path().join("dest").exists());
+    }
+
+    #[test]
+    fn reads_supported_media_files_and_rejects_unsupported_or_escape_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        std::fs::write(root.path().join("icon.png"), png_bytes).unwrap();
+        std::fs::write(root.path().join("doc.pdf"), b"%PDF-1.7\n").unwrap();
+        std::fs::write(root.path().join("raw.bin"), [0u8, 1, 2, 3]).unwrap();
+
+        let png = read_review_media(&dir, "icon.png").unwrap();
+        assert_eq!(png.kind, "image");
+        assert_eq!(png.mime, "image/png");
+        assert_eq!(png.size, png_bytes.len() as u64);
+        assert_eq!(png.bytes, png_bytes);
+
+        let pdf = read_review_media(&dir, "doc.pdf").unwrap();
+        assert_eq!(pdf.kind, "pdf");
+        assert_eq!(pdf.mime, "application/pdf");
+
+        assert_eq!(
+            read_review_media(&dir, "raw.bin").unwrap_err(),
+            "codeReviewMediaUnsupported"
+        );
+        assert_eq!(
+            read_review_media(&dir, "../icon.png").unwrap_err(),
+            "codeReviewUnavailable"
+        );
     }
 }

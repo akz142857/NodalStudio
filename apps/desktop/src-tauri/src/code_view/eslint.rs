@@ -343,14 +343,16 @@ fn discover(project: &Project, path: &str) -> Result<Tool, String> {
         metadata.ctime(),
         metadata.ctime_nsec(),
     );
+    let config_digest = cached_file_digest(&config, MAX_INPUT, CONFIG)?;
     let mut identity = Sha256::new();
     identity.update(serde_json::to_vec(&(&node, &entry, &cwd, &config, stamp)).map_err(|_| TOOL)?);
     identity.update(Sha256::digest(manifest));
     identity.update(cached_file_digest(&entry, MAX_INPUT, TOOL)?);
+    identity.update(config_digest);
     let tool_id = format!("{:x}", identity.finalize());
     let mut context = Sha256::new();
     context.update(&tool_id);
-    context.update(cached_file_digest(&config, MAX_INPUT, CONFIG)?);
+    context.update(config_digest);
     Ok(Tool {
         file,
         node,

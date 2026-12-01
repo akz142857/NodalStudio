@@ -10,7 +10,6 @@ import { Decoration, EditorView, highlightActiveLine, highlightActiveLineGutter,
 import { sqlHighlightStyle } from "../../design-system/sql-highlight";
 import { useI18n, type Translate } from "../../i18n";
 import type { CodeDefinitionPosition, CodeDocumentHighlightRange, CodeExtension, CodeExtensionPlatform } from "../../platform/code-review";
-import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
 import { codeDefinitionLinks } from "./code-definition-links";
@@ -19,12 +18,15 @@ import type { CheckedFile } from "./use-code-review-checks";
 import { codeFileType, fileExtension, supportsCodeNavigation } from "./code-review-file-types";
 import { createCodeFindPanel } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
-import { sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
+import { diffHunkNavigationExtension, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
+import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, type LineComment } from "./code-review-line-comments";
+import { lineCommentExtension } from "./code-review-line-comment-extension";
 import { trackReaderScopes, type ReaderScope } from "./code-review-sticky-scroll";
 import { pythonDebugSourceExtension, type PythonDebugSource } from "./python-debug-source";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 import type { ExtensionActivity } from "./CodeReviewExtensions";
 import { useExtensionSyntax } from "./use-extension-syntax";
+export { CodeFileIcon } from "./CodeFileIcon";
 
 export interface CodeReaderHandle {
   openFind: () => void;
@@ -219,10 +221,6 @@ export interface DefinitionGesture {
   viewport: ReadingPosition;
 }
 
-export function CodeFileIcon({ path }: { path: string }) {
-  return <ActionIcon name={codeFileType(path) ? "codeDocument" : "document"} />;
-}
-
 function diagnosticSpan(doc: EditorState["doc"], range: CheckRange) {
   const line = doc.line(range.line + 1);
   const from = range.column === undefined ? line.from : line.from + range.column;
@@ -248,7 +246,7 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
 }
 
 export function CodeReviewReader({ path, text, original, sourceBaseline, sourceFileChange, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
-  onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false }: {
+  onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false }: {
   path: string;
   text: string;
   original?: string;
@@ -272,6 +270,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   outline?: ReactNode;
   checkResult?: CheckedFile;
   projectId?: string;
+  reviewKey?: string;
   extensionsApi?: CodeExtensionPlatform;
   extensions?: CodeExtension[];
   onSyntaxActivity?: (path: string, activity: ExtensionActivity) => void;
@@ -286,6 +285,8 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const phrases = useRef(new Compartment());
   const contributedSyntax = useRef(new Compartment());
   const sourceChangesSlot = useRef(new Compartment());
+  const diffHunkNavSlot = useRef(new Compartment());
+  const lineCommentsSlot = useRef(new Compartment());
   const debuggerSlot = useRef(new Compartment());
   const wrapping = useRef(new Compartment());
   const translator = useRef(t);
@@ -293,11 +294,37 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const contextMenu = useCodeContextMenu();
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const [scopes, setScopes] = useState<ReaderScope[]>([]);
+  const commentScope = reviewKey || projectId || "default";
+  const [commentState, setCommentState] = useState<{ key: string; items: LineComment[] }>(() => ({
+    key: `${commentScope}\0${path}`,
+    items: loadLineComments(commentScope, path),
+  }));
+  const currentCommentKey = `${commentScope}\0${path}`;
+  useEffect(() => {
+    const sync = () => setCommentState({ key: currentCommentKey, items: loadLineComments(commentScope, path) });
+    window.addEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+  }, [commentScope, currentCommentKey, path]);
+  const lineComments = useMemo(
+    () => (commentState.key === currentCommentKey ? commentState.items : loadLineComments(commentScope, path)),
+    [commentScope, commentState, currentCommentKey, path],
+  );
+  const [composerState, setComposerState] = useState<{ key: string; line: number | null }>({ key: currentCommentKey, line: null });
+  const composerLine = composerState.key === currentCommentKey ? composerState.line : null;
   const normalizedText = useMemo(() => normalizeReviewText(text), [text]);
   const normalizedOriginal = useMemo(() => original === undefined ? undefined : normalizeReviewText(original), [original]);
   const doc = useMemo(() => Text.of(normalizedText.split("\n")), [normalizedText]);
   const changes = useMemo(() => sourceChanges(doc, sourceBaseline === undefined ? undefined : normalizeReviewText(sourceBaseline), sourceFileChange),
     [doc, sourceBaseline, sourceFileChange]);
+  const changesRef = useRef(changes);
+  const goToReaderLine = useCallback((line: number, y: "center" | "start") => {
+    const view = editor.current;
+    if (!view || line > view.state.doc.lines) return;
+    expandCheckLine(view, line);
+    const anchor = view.state.doc.line(line).from;
+    view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y }) });
+    view.focus();
+  }, []);
   const syntax = useExtensionSyntax(extensionsApi, extensions, projectId, path, normalizedText, onSyntaxActivity);
   const tokens = syntax?.tokens;
   const language = useReaderLanguage(fileExtension(path));
@@ -306,7 +333,8 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   useLayoutEffect(() => {
     translator.current = t;
     location.current = { readPosition, onPosition, onDefinition, onReferences, onBack };
-  }, [t, readPosition, onPosition, onDefinition, onReferences, onBack]);
+    changesRef.current = changes;
+  }, [t, readPosition, onPosition, onDefinition, onReferences, onBack, changes]);
   useImperativeHandle(readerRef, () => ({
     openFind: () => { if (editor.current) openSearchPanel(editor.current); },
     openGoToLine: () => { if (editor.current) openLinePrompt(editor.current); },
@@ -331,10 +359,13 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     const { readPosition: restore, onPosition: remember } = location.current;
     const saved = restore();
     const document = normalizedText;
+    const autoFirstChange = !saved && normalizedOriginal === undefined && changesRef.current.length > 0
+      ? doc.line(Math.min(changesRef.current[0].from, doc.lines)).from
+      : undefined;
     const selection = saved ? {
       anchor: Math.min(saved.anchor, document.length),
       head: Math.min(saved.head, document.length),
-    } : undefined;
+    } : autoFirstChange !== undefined ? { anchor: autoFirstChange, head: autoFirstChange } : undefined;
     const updateCursor = (state: EditorState) => {
       const head = state.selection.main.head;
       const line = state.doc.lineAt(head);
@@ -362,8 +393,10 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
           debuggerSlot.current.of([]),
           wrapping.current.of([]),
           lineNumbers(),
+          lineCommentsSlot.current.of([]),
           ...(normalizedOriginal === undefined ? [foldGutter(), highlightActiveLine(), highlightActiveLineGutter()] : []),
           sourceChangesSlot.current.of([]),
+          diffHunkNavSlot.current.of([]),
           stickyScroll,
           EditorView.scrollMargins.of(() => ({ top: sticky.current?.offsetHeight ?? 0 })),
           EditorView.updateListener.of((update) => { if (update.selectionSet) updateCursor(update.state); }),
@@ -423,8 +456,54 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
 
   useLayoutEffect(() => {
     const view = editor.current;
-    if (view) view.dispatch({ effects: sourceChangesSlot.current.reconfigure(changes.length ? sourceChangeDecorations(changes) : []) });
-  }, [canNavigate, changes, definitionAt, doc, highlightsAvailable, language, normalizedOriginal, normalizedText, path]);
+    if (!view) return;
+    const hunkNav = {
+      previousLabel: t("codeReview.previous"),
+      nextLabel: t("codeReview.next"),
+      onNavigate: (line: number) => goToReaderLine(line, "center"),
+    };
+    view.dispatch({
+      effects: [
+        sourceChangesSlot.current.reconfigure(changes.length ? sourceChangeDecorations(changes, hunkNav) : []),
+        diffHunkNavSlot.current.reconfigure(normalizedOriginal !== undefined ? diffHunkNavigationExtension(hunkNav) : []),
+      ],
+    });
+  }, [canNavigate, changes, definitionAt, doc, goToReaderLine, highlightsAvailable, language, normalizedOriginal, normalizedText, path, t]);
+
+  useLayoutEffect(() => {
+    const view = editor.current;
+    if (!view) return;
+    view.dispatch({
+      effects: lineCommentsSlot.current.reconfigure(
+        lineCommentExtension({
+          comments: lineComments,
+          composerLine,
+          labels: {
+            addTrigger: (line) => t("codeReview.lineComment.addOnLine", { line }),
+            placeholder: t("codeReview.lineComment.placeholder"),
+            cancel: t("codeReview.cancel"),
+            submit: t("codeReview.lineComment.submit"),
+            lineBadge: (line) => t("codeReview.lineComment.lineBadge", { line }),
+            copy: t("codeReview.copy"),
+            delete: t("codeReview.lineComment.delete"),
+          },
+          onOpenComposer: (line) => setComposerState({ key: currentCommentKey, line }),
+          onCloseComposer: () => setComposerState({ key: currentCommentKey, line: null }),
+          onSubmitComment: (line, body) => {
+            const scope = normalizedOriginal !== undefined ? "worktree" : "file_bookmark";
+            const next = addLineComment(commentScope, path, line, body, scope);
+            setCommentState({ key: currentCommentKey, items: next });
+            setComposerState({ key: currentCommentKey, line: null });
+          },
+          onDeleteComment: (id) => {
+            const next = deleteLineComment(commentScope, path, id);
+            setCommentState({ key: currentCommentKey, items: next });
+          },
+          onCopyComment: (comment) => onCopy(`${path}:${comment.line} — ${comment.text}`),
+        }),
+      ),
+    });
+  }, [canNavigate, commentScope, composerLine, currentCommentKey, definitionAt, doc, highlightsAvailable, language, lineComments, normalizedOriginal, normalizedText, onCopy, path, t]);
 
   useLayoutEffect(() => {
     const view = editor.current;
@@ -489,15 +568,6 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     view.focus();
     onArrival();
   }, [arrival, changes, language, normalizedText, onArrival]);
-
-  function goToReaderLine(line: number, y: "center" | "start") {
-    const view = editor.current;
-    if (!view || line > view.state.doc.lines) return;
-    expandCheckLine(view, line);
-    const anchor = view.state.doc.line(line).from;
-    view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y }) });
-    view.focus();
-  }
 
   function goToChange(direction: "previous" | "next") {
     const view = editor.current;

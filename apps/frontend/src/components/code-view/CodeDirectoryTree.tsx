@@ -7,6 +7,7 @@ import type {
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
+import { CodeFileIcon, CodeFolderIcon } from "./CodeFileIcon";
 import type { ReadingMode } from "./code-review-checks";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { treeEntryKey, type ChangedPaths, type TreeEntry } from "./code-directory-tree-utils";
@@ -159,7 +160,9 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
           onClick={() => entry.directory ? onToggle(paths) : onOpen(entry.path, onDisk ? "source" : "diff", { preview: true })}
           onDoubleClick={entry.directory ? undefined : () => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}>
           <span className="code-review-disclosure">{entry.directory && <ActionIcon name={isOpen ? "chevronDown" : "chevronRight"} />}</span>
-          <ActionIcon className={entry.directory ? "code-review-folder-icon" : undefined} name={entry.directory ? "folder" : "document"} />
+          {entry.directory
+            ? <CodeFolderIcon open={isOpen} className="code-review-folder-icon" />
+            : <CodeFileIcon path={entry.path} />}
           {compacted ? <span className="code-review-compact-name" aria-hidden="true">
             <span className="code-review-filename code-review-compact-prefix">{names.slice(0, -1).map((name, index) => <Fragment key={paths[index]}>
               {index ? " / " : ""}<span data-code-folder-path={paths[index]}>{name}</span>

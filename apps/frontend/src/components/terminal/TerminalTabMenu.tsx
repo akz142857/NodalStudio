@@ -133,10 +133,22 @@ export function TerminalTabMenu({
       return;
     }
     const items = Array.from(
-      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled), [role="radio"]:not(:disabled)'),
     );
     if (!items.length) return;
-    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    const active = document.activeElement as HTMLButtonElement | null;
+    const index = active ? items.indexOf(active) : -1;
+    if (active?.getAttribute("role") === "radio" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      const radios = items.filter((item) => item.getAttribute("role") === "radio");
+      const radioIndex = radios.indexOf(active);
+      if (radioIndex >= 0 && radios.length > 1) {
+        event.preventDefault();
+        const nextRadio = radios[(radioIndex + (event.key === "ArrowRight" ? 1 : -1) + radios.length) % radios.length];
+        focusMenuItem(event.currentTarget, nextRadio);
+        event.stopPropagation();
+        return;
+      }
+    }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;

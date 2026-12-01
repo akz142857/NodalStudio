@@ -7,14 +7,16 @@ import type {
   CodeChangeComparison, CodeDefinitionPosition, CodeDefinitionTarget, CodeExtension, CodeExtensionPlatform,
   CodeReviewChange, CodeReviewDocument, CodeReviewPlatform, CodeReviewProject, CodeReviewVersion,
 } from "../../platform/code-review";
-import { ActionIcon } from "../ActionIcon";
+import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { Segmented } from "../Segmented";
+import { CodeMarkdownPreview } from "./CodeMarkdownPreview";
+import { CodeMediaPreview } from "./CodeMediaPreview";
 import { CodeFileIcon, CodeReviewReader, type CodeReaderHandle, type DefinitionArrival, type DefinitionGesture, type ReadingPosition } from "./CodeReviewReader";
 import { CodeReviewOutline } from "./CodeReviewOutline";
 import type { ExtensionActivity } from "./CodeReviewExtensions";
 import { checkTargetProblem, isEslintSource, normalizeReviewText, type EslintAvailability, type ReadingMode } from "./code-review-checks";
 import type { CheckedFile, DisplayedCheckTarget } from "./use-code-review-checks";
-import { supportsCodeNavigation } from "./code-review-file-types";
+import { fileExtension, isMarkdownPreviewable, previewableMediaKind, supportsCodeNavigation } from "./code-review-file-types";
 import { reviewHistory, reviewNoteDraft, saveReviewDraft, saveReviewNote, type ReviewNote } from "./code-review-notes";
 import { versionReviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -29,7 +31,7 @@ export type RenderStatus = (status?: NoteStatus) => ReactNode;
 
 export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, onRevealInFinder, onRevealFolderInFinder, gitControls,
   onDefinition, allowLanguageTools, eslintAvailability, onBack, arrival, onArrival, showOutline, locateOutline, renderOutline, renderDock, renderStatus,
-  checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview }: {
+  checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview, markdownPreviewEnabled = true, markdownView: controlledMarkdownView, onMarkdownViewChange }: {
   api: CodeReviewPlatform;
   project: CodeReviewProject;
   path: string;
@@ -40,6 +42,9 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   baselineCommit?: string | null;
   branchReviewKey?: string;
   previousReview?: boolean;
+  markdownPreviewEnabled?: boolean;
+  markdownView?: "preview" | "source";
+  onMarkdownViewChange?: (next: "preview" | "source") => void;
   gitControls?: (current: boolean) => ReactNode;
   readPosition: (key: string) => ReadingPosition | undefined;
   savePosition: (key: string, position: ReadingPosition) => void;
@@ -71,7 +76,13 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const { t } = useI18n();
   const client = useQueryClient();
   const contextMenu = useCodeContextMenu();
-  const lastPosition = useRef<ReadingPosition | undefined>(undefined);
+  const lastPosition = useRef<{ key: string; position: ReadingPosition } | undefined>(undefined);
+  const [localMarkdownView, setLocalMarkdownView] = useState<"preview" | "source">("preview");
+  const markdownView = controlledMarkdownView ?? localMarkdownView;
+  const setMarkdownView = (next: "preview" | "source") => {
+    setLocalMarkdownView(next);
+    onMarkdownViewChange?.(next);
+  };
   const compare = Boolean(change);
   const scope = change?.comparison;
   const readComparison = () => branchReviewKey && api.branchFile ? api.branchFile(project.id, path)
@@ -122,10 +133,16 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const showingOriginal = source.state === "missing" && original !== undefined;
   const fullText = textFor(source) ?? (showingOriginal ? original : undefined);
   const diff = diffAvailable && mode === "diff";
-  const viewSwitcher = diffAvailable || (readWorkingTree && file.isError) ? <Segmented label={t("codeReview.readerMode")} value={diff ? "diff" : "source"}
-    className="code-review-view-mode" onChange={onModeChange}
-    options={[{ value: "diff", label: t("codeReview.diff"), icon: "diff" }, { value: "source", label: t("codeReview.source"), icon: "codeDocument" }]} /> : undefined;
   const displayPath = dependency?.path ?? path;
+  const mediaKind = !dependency && !branchReviewKey && !previousReview ? previewableMediaKind(displayPath) : undefined;
+  const isSvgText = mediaKind === "image" && fileExtension(displayPath) === "svg" && fullText !== undefined;
+  const canPreviewMarkdown = Boolean(markdownPreviewEnabled && isMarkdownPreviewable(displayPath) && fullText !== undefined);
+  const canPreviewTextVisual = canPreviewMarkdown || isSvgText;
+  const canPreviewBinaryMedia = Boolean(
+    mediaKind && !diff && fullText === undefined
+    && (source.state === "binary" || source.state === "tooLarge")
+    && api.readMedia,
+  );
   const parts = displayPath.replaceAll("\\", "/").split("/").filter(Boolean);
   const filename = parts.pop() ?? displayPath;
   const positionKey = JSON.stringify([path, diff ? scope ?? "diff" : "source", ...(branchReviewKey ? [branchReviewKey] : previousReview && diff ? ["previous"] : [])]);
@@ -193,6 +210,26 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
     && target.evidence === checkTarget.evidence && target.indexOnly === checkTarget.indexOnly && target.comparison === checkTarget.comparison;
   const checkResult = !checkProblem ? checkFiles?.find((item) => item.status === "checked" && matchesCheck(item.target)) : undefined;
   const safeArrival = arrival && "check" in arrival && !matchesCheck({ ...arrival.check, path }) ? undefined : arrival;
+  const previewing = canPreviewTextVisual && !diff && !safeArrival && markdownView === "preview";
+  const activeViewMode: "diff" | "preview" | "source" = diff ? "diff" : previewing ? "preview" : "source";
+  const viewOptions: { value: "diff" | "preview" | "source"; label: string; icon: ActionIconName }[] = [];
+  if (diffAvailable || (readWorkingTree && file.isError)) {
+    viewOptions.push({ value: "diff", label: t("codeReview.diff"), icon: "diff" });
+  }
+  if (canPreviewTextVisual) {
+    viewOptions.push({ value: "preview", label: t("codeReview.preview"), icon: "report" });
+  }
+  viewOptions.push({ value: "source", label: t("codeReview.source"), icon: "codeDocument" });
+  const viewSwitcher = viewOptions.length > 1 ? <Segmented label={t("codeReview.readerMode")} value={activeViewMode}
+    className="code-review-view-mode" onChange={(next) => {
+      if (next === "diff") {
+        onModeChange("diff");
+      } else {
+        setMarkdownView(next);
+        if (mode !== "source") onModeChange("source");
+      }
+    }}
+    options={viewOptions} /> : undefined;
   const inspector = renderOutline(outline);
   const dock = renderDock(branchReviewKey || previousReview ? undefined : { target: checkTarget, text: readerText, problem: checkProblem }, note);
   const status = renderStatus(noteStatus);
@@ -201,14 +238,26 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
     {mode === "diff" && document.executableChangedTo !== undefined && <p className="code-review-status" role="status">
       {t(document.executableChangedTo ? "codeReview.gitReview.executable" : "codeReview.gitReview.nonExecutable")}
     </p>}
-    {diff || fullText !== undefined ? <CodeReviewReader path={displayPath} original={diff ? (original ?? "") : undefined}
+    {previewing && isSvgText && fullText !== undefined ? <CodeMediaPreview
+      api={api} projectId={project.id} path={path} filename={filename} kind="image" inlineSvg={fullText}
+      viewSwitcher={viewSwitcher} heading={heading} outline={inspector} dock={dock} footer={status}
+      comparison={comparison} onRefresh={onRefresh} onRevealInFinder={onRevealInFinder} />
+      : previewing && fullText !== undefined ? <CodeMarkdownPreview
+      text={fullText} viewSwitcher={viewSwitcher} heading={heading} onCopy={onCopy}
+      outline={inspector} dock={dock} footer={status} comparison={comparison} />
+      : canPreviewBinaryMedia && mediaKind ? <CodeMediaPreview
+      api={api} projectId={project.id} path={path} filename={filename} kind={mediaKind}
+      heading={heading} outline={inspector} dock={dock} footer={status}
+      comparison={comparison} onRefresh={onRefresh} onRevealInFinder={onRevealInFinder} />
+      : diff || fullText !== undefined ? <CodeReviewReader path={displayPath} original={diff ? (original ?? "") : undefined}
       sourceBaseline={!diff && change && !showingOriginal ? original : undefined}
       sourceFileChange={!diff && change ? showingOriginal ? "deleted" : before?.state === "missing" ? "added" : undefined : undefined}
       text={readerText} onCopy={onCopy} onRevealInFinder={onRevealInFinder} viewSwitcher={viewSwitcher} heading={heading}
       fallbackCopy={after.state === "missing" && diff ? original : undefined} footer={status} dock={dock} comparison={comparison}
-      readPosition={() => readPosition(positionKey) ?? lastPosition.current}
+      reviewKey={reviewKey}
+      readPosition={() => readPosition(positionKey) ?? (lastPosition.current?.key === positionKey ? lastPosition.current.position : undefined)}
       onPosition={(position) => {
-        lastPosition.current = position;
+        lastPosition.current = { key: positionKey, position };
         savePosition(positionKey, position);
       }}
       onDefinition={onDefinition && liveSource ? (gesture) => onDefinition(gesture, diff ? "diff" : "source") : undefined}

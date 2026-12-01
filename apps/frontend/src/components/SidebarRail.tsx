@@ -98,13 +98,13 @@ export function SidebarRail({
           return;
         }
         if (!currentDrag.toggled) {
-          onResizeRef.current(clamp(nextWidth, minWidth, maxWidth));
+          onResizeRef.current(Math.round(clamp(nextWidth, minWidth, maxWidth)));
         }
         return;
       }
 
       if (nextWidth >= REVEAL_THRESHOLD) {
-        onResizeRef.current(clamp(nextWidth, minWidth, maxWidth));
+        onResizeRef.current(Math.round(clamp(nextWidth, minWidth, maxWidth)));
         if (!currentDrag.toggled) {
           currentDrag.toggled = true;
           onToggleRef.current();

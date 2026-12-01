@@ -1,4 +1,5 @@
 import type { NoteStatus } from "./CodeFileReview";
+import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
 export type TabGroupColor = "blue" | "purple" | "green" | "amber" | "red";
 
@@ -66,6 +67,12 @@ export function loadPreviewModePreference(): boolean {
 export function savePreviewModePreference(enabled: boolean): void {
   try {
     localStorage.setItem(PREVIEW_MODE_STORAGE_KEY, String(enabled));
+    syncWorkspaceRecordInBackground({
+      entityType: "user_preference",
+      scopeKey: "global",
+      recordKey: PREVIEW_MODE_STORAGE_KEY,
+      payloadJson: JSON.stringify({ value: String(enabled) }),
+    });
   } catch {
     // ignore storage failures
   }

@@ -156,11 +156,11 @@ describe("SettingsPage", () => {
 
     expect(screen.getByText(/already assigned to Open Settings/)).toBeVisible();
     expect(screen.getByRole("group", { name: "Workspace navigation" })).toHaveTextContent("Open Query");
-    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+4" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+3" } });
     expect(screen.getByText(/already assigned to Open Query/)).toBeVisible();
-    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+5" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+4" } });
     expect(screen.getByText(/already assigned to Open Code/)).toBeVisible();
-    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+6" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+5" } });
     expect(screen.getByText(/already assigned to Open Terminal/)).toBeVisible();
     expect(onUpdateApp).not.toHaveBeenCalled();
   });

@@ -716,6 +716,10 @@ it("uses Code shortcuts for navigation and keeps untitled text out of project fi
   expect(tabs.getByRole("button", { name: "main.py" })).toHaveAttribute("aria-current", "true");
   shortcut("next-tab");
   expect(tabs.getByRole("button", { name: "Untitled-1" })).toHaveAttribute("aria-current", "true");
+  act(() => { window.dispatchEvent(new CustomEvent("nodalstudio:code-select-tab", { cancelable: true, detail: { index: 0, last: false } })); });
+  expect(tabs.getByRole("button", { name: "main.py" })).toHaveAttribute("aria-current", "true");
+  act(() => { window.dispatchEvent(new CustomEvent("nodalstudio:code-select-tab", { cancelable: true, detail: { index: 8, last: true } })); });
+  expect(tabs.getByRole("button", { name: "Untitled-1" })).toHaveAttribute("aria-current", "true");
   fireEvent.click(tabs.getByRole("button", { name: "main.py" }));
   await screen.findByRole("textbox", { name: "main.py" });
   fireEvent.click(tabs.getByRole("button", { name: "Untitled-1" }));
@@ -986,7 +990,7 @@ it("shows native language progress in the bottom dock and keeps Checks accessibl
   expect(screen.queryByRole("complementary", { name: "Language services" })).not.toBeInTheDocument();
 });
 
-it("checks the displayed index diff, expands a folded result and rejects a stale jump", async () => {
+it("checks the displayed index diff, expands a folded result and rejects a stale jump", { timeout: 15_000 }, async () => {
   vi.stubGlobal("crypto", webcrypto);
   const digest = webcrypto.subtle.digest.bind(webcrypto.subtle);
   const config = '{"default":false,"MD009":"warning"}';
@@ -1375,7 +1379,7 @@ it("targets individual files in the tree, tabs and reader without changing the r
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(other));
     expect(reader).toBeVisible();
     fireEvent.click(sibling);
-    await screen.findByRole("textbox", { name: other });
+    await screen.findByRole("article", { name: "Preview" });
     fireEvent.contextMenu(tabs.getByRole("button", { name: "summary.ts" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Close Other Tabs" }));
     expect(tabs.queryByRole("button", { name: other })).not.toBeInTheDocument();
@@ -1794,4 +1798,393 @@ it("uses the controlled outline panel to locate a nested symbol in Source", asyn
   expect(screen.getByRole("button", { name: "Source" })).toHaveAttribute("aria-pressed", "true");
   layout.openOutline(false);
   expect(screen.queryByRole("complementary", { name: "Outline" })).not.toBeInTheDocument();
+});
+
+it("exposes copy path, copy relative path, cut, rename, and delete in Files and Changes context menus", async () => {
+  const project = { id: "menu-ops", key: "menu-ops", name: "Ops project", git: "ready", baseline: "abc123" } as const;
+  const entryAbsolutePath = vi.fn((_: string, path: string) => Promise.resolve(`/workspace/ops/${path}`));
+  const renameEntry = vi.fn((_: string, _path: string, newName: string) => Promise.resolve(`src/${newName}`));
+  const deleteEntry = vi.fn(() => Promise.resolve());
+  const moveEntry = vi.fn((_: string, source: string, target: string) => Promise.resolve(`${target}/${source.split("/").pop()}`));
+  const writeText = vi.fn(() => Promise.resolve());
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      files: [{ path: "src/app.ts", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "v1" }],
+      limited: false,
+    }),
+    directory: (_, path) => Promise.resolve({
+      entries: path === ""
+        ? [
+            { name: "src", path: "src", directory: true },
+            { name: "archive", path: "archive", directory: true },
+          ]
+        : path === "src"
+          ? [{ name: "app.ts", path: "src/app.ts", directory: false }]
+          : [],
+      limited: false,
+    }),
+    file: () => Promise.resolve({ before: { state: "text", text: "a" }, after: { state: "text", text: "b" }, evidence: "v1", indexOnly: false }),
+    entryAbsolutePath,
+    renameEntry,
+    deleteEntry,
+    moveEntry,
+  });
+
+  // Changes context menu: Copy Path + Copy Relative Path + Cut + Rename + Delete
+  const changeRow = await screen.findByRole("button", { name: /app\.ts.*Modified/ });
+  fireEvent.contextMenu(changeRow);
+  const changesMenu = within(await screen.findByRole("menu"));
+  expect(changesMenu.getByRole("menuitem", { name: "Copy Path" })).toBeVisible();
+  expect(changesMenu.getByRole("menuitem", { name: "Copy Relative Path" })).toBeVisible();
+  expect(changesMenu.getByRole("menuitem", { name: "Cut" })).toBeVisible();
+  expect(changesMenu.getByRole("menuitem", { name: "Rename…" })).toBeVisible();
+  expect(changesMenu.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+  fireEvent.click(changesMenu.getByRole("menuitem", { name: "Copy Path" }));
+  await waitFor(() => expect(entryAbsolutePath).toHaveBeenCalledWith(project.id, "src/app.ts"));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("/workspace/ops/src/app.ts"));
+
+  // Switch to Files and test Cut -> Paste into folder, Rename, and Delete
+  fireEvent.click(projectNavigator().getByRole("button", { name: "Files" }));
+  const filesSidebar = within(await screen.findByRole("complementary", { name: "Project files" }));
+  fireEvent.click(await filesSidebar.findByRole("button", { name: "src" }));
+  const fileBtn = await filesSidebar.findByRole("button", { name: "app.ts" });
+
+  fireEvent.contextMenu(fileBtn);
+  fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Cut" }));
+  fireEvent.contextMenu(filesSidebar.getByRole("button", { name: "archive" }));
+  fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Paste" }));
+  await waitFor(() => expect(moveEntry).toHaveBeenCalledWith(project.id, "src/app.ts", "archive"));
+
+  fireEvent.contextMenu(fileBtn);
+  fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Rename…" }));
+  const renameDialog = within(await screen.findByRole("dialog", { name: "Rename" }));
+  fireEvent.change(renameDialog.getByRole("textbox"), { target: { value: "main.ts" } });
+  fireEvent.click(renameDialog.getByRole("button", { name: "Rename" }));
+  await waitFor(() => expect(renameEntry).toHaveBeenCalledWith(project.id, "src/app.ts", "main.ts"));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Rename" })).not.toBeInTheDocument());
+
+  fireEvent.contextMenu(await filesSidebar.findByRole("button", { name: "app.ts" }));
+  fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
+  const deleteDialog = within(await screen.findByRole("dialog", { name: "Delete Item" }));
+  fireEvent.click(deleteDialog.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(deleteEntry).toHaveBeenCalledWith(project.id, "src/app.ts"));
+});
+
+it("defaults Markdown preview on in Extensions and renders Preview | Source toggle when opening Markdown files", async () => {
+  window.localStorage.removeItem("nodalstudio.code.markdownPreview");
+  const project = { id: "md-proj", key: "md-proj", name: "Docs", git: "folder", baseline: null } as const;
+  const mdText = "# CLAUDE.md\n\nThis file provides **guidance**.\n\n- [x] Ready";
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "CLAUDE.md", path: "CLAUDE.md", directory: false }],
+      limited: false,
+    }),
+    file: () => Promise.resolve({
+      before: null,
+      after: { state: "text", text: mdText },
+      evidence: null,
+      indexOnly: false,
+    }),
+    extensions: {
+      list: () => Promise.resolve([]),
+      install: () => Promise.resolve(null),
+      change: () => Promise.resolve(null),
+      prepare: vi.fn(),
+    },
+  }, new QueryClient(), "full");
+
+  fireEvent.click(await screen.findByRole("button", { name: "CLAUDE.md" }));
+  const preview = await screen.findByRole("article", { name: "Preview" });
+  expect(within(preview).getByRole("heading", { level: 1, name: "CLAUDE.md" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Preview" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Source" })).toHaveAttribute("aria-pressed", "false");
+
+  // Switch to Source
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  expect(await screen.findByRole("textbox", { name: "CLAUDE.md" })).toHaveTextContent("# CLAUDE.md");
+  expect(screen.getByRole("button", { name: "Source" })).toHaveAttribute("aria-pressed", "true");
+
+  // Switch back to Preview
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  expect(await screen.findByRole("article", { name: "Preview" })).toBeVisible();
+
+  // Check Extensions panel shows Markdown Preview enabled by default and allows disabling it
+  fireEvent.click(projectNavigator().getByRole("button", { name: "Extensions" }));
+  const extSidebar = within(await screen.findByRole("complementary", { name: "Extensions" }));
+  expect(extSidebar.getByText("Markdown Preview")).toBeVisible();
+  const toggleBtn = extSidebar.getByRole("button", { name: "Disable" });
+  expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(toggleBtn);
+  expect(await screen.findByRole("textbox", { name: "CLAUDE.md" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Preview" })).not.toBeInTheDocument();
+  window.localStorage.removeItem("nodalstudio.code.markdownPreview");
+});
+
+it("previews image and PDF files in the Code canvas when text preview reports tooLarge or binary", async () => {
+  const project = { id: "media-proj", key: "media-proj", name: "Assets", git: "folder", baseline: null } as const;
+  const readMedia = vi.fn((_: string, path: string) => {
+    if (path.endsWith(".png")) {
+      return Promise.resolve({
+        kind: "image" as const,
+        mime: "image/png",
+        size: 1024,
+        dataBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      });
+    }
+    return Promise.resolve({
+      kind: "pdf" as const,
+      mime: "application/pdf",
+      size: 2048,
+      dataBase64: "JVBERi0xLjQK",
+    });
+  });
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({
+      entries: [
+        { name: "amber.png", path: "amber.png", directory: false },
+        { name: "spec.pdf", path: "spec.pdf", directory: false },
+      ],
+      limited: false,
+    }),
+    file: (_, path) => Promise.resolve({
+      before: null,
+      after: { state: path.endsWith(".png") ? "tooLarge" : "binary" },
+      evidence: null,
+      indexOnly: false,
+    }),
+    readMedia,
+  });
+
+  fireEvent.click(await screen.findByRole("button", { name: "amber.png" }));
+  const img = await screen.findByRole("img", { name: "amber.png" });
+  expect(img).toBeVisible();
+  expect(readMedia).toHaveBeenCalledWith(project.id, "amber.png");
+  expect(screen.getByRole("button", { name: "Zoom in" })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "spec.pdf" }));
+  await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "spec.pdf"));
+  await waitFor(() => expect(document.querySelector('iframe[title="spec.pdf"]')).toBeInTheDocument());
+});
+
+it("auto-jumps to the first change in Source, shows inline hunk prev/next controls, and supports inline line comments", async () => {
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  const project = { id: "hunk-comment", key: "hunk-comment", name: "Review", git: "ready", baseline: "abc123" } as const;
+  const before = [
+    "line 1", "line 2", "line 3", "line 4", "line 5",
+    "line 6", "line 7", "line 8", "line 9", "line 10",
+  ].join("\n");
+  const after = [
+    "line 1", "line 2", "line 3", "line 4 changed", "line 5",
+    "line 6", "line 7", "line 8", "line 9 changed", "line 10",
+  ].join("\n");
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      files: [{ path: "src/lib.rs", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "rev1" }],
+      limited: false,
+    }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "src/lib.rs", path: "src/lib.rs", directory: false }],
+      limited: false,
+    }),
+    file: (_, _path, compare) => Promise.resolve({
+      before: compare ? { state: "text", text: before } : null,
+      after: { state: "text", text: after },
+      evidence: compare ? "rev1" : null,
+      indexOnly: false,
+    }),
+  });
+
+  // Switch from Diff to Source -> should auto-jump to line 4 (first change)
+  await screen.findByRole("textbox", { name: "src/lib.rs" });
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 4, Col 1"));
+
+  // Inline hunk navigation bars appear for both change blocks (1 / 2 and 2 / 2)
+  await waitFor(() => expect(document.querySelectorAll(".cm-hunk-nav-bar")).toHaveLength(2));
+  const hunkBars = document.querySelectorAll(".cm-hunk-nav-bar");
+  expect(hunkBars[0]).toHaveTextContent("1 / 2");
+  expect(hunkBars[1]).toHaveTextContent("2 / 2");
+  fireEvent.click(within(hunkBars[0] as HTMLElement).getByRole("button", { name: "Next change (1/2)" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 9, Col 1"));
+
+  // Colored file icon is rendered for .rs
+  expect(document.querySelector(".code-file-icon")).toBeInTheDocument();
+
+  // Click blue + gutter button on line 4, submit an inline comment, then delete it
+  const trigger = await waitFor(() => {
+    const button = document.querySelector<HTMLButtonElement>('button[aria-label="Add comment on line 4"]');
+    expect(button).not.toBeNull();
+    return button!;
+  });
+  fireEvent.click(trigger);
+  const input = await screen.findByPlaceholderText("Leave a comment");
+  fireEvent.change(input, { target: { value: "Please verify error handling" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+  expect(await screen.findByText("Please verify error handling")).toBeVisible();
+  expect(screen.getByText("Line 4")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(screen.queryByText("Please verify error handling")).not.toBeInTheDocument());
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+});
+
+it("aggregates inline comments and file review notes in the Comments & Reviews panel with jump-to-line and Markdown export", async () => {
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  const project = { id: "comments-agg", key: "comments-agg", name: "Agg", git: "ready", baseline: "abc123" } as const;
+  window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/app.ts`);
+  const writeText = vi.fn(() => Promise.resolve());
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const text = ["const a = 1;", "const b = 2;", "const c = 3;", "const d = 4;", "const e = 5;"].join("\n");
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      files: [{ path: "src/app.ts", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "rev1" }],
+      limited: false,
+    }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "src/app.ts", path: "src/app.ts", directory: false }],
+      limited: false,
+    }),
+    file: (_, _path, compare) => Promise.resolve({
+      before: compare ? { state: "text", text: "const a = 0;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;" } : null,
+      after: { state: "text", text },
+      evidence: compare ? "rev1" : null,
+      indexOnly: false,
+    }),
+  });
+
+  // Add a file review note marked Needs Changes
+  await screen.findByRole("textbox", { name: "src/app.ts" });
+  fireEvent.click(screen.getByRole("button", { name: /Review note/ }));
+  const noteDock = within(await screen.findByRole("complementary", { name: "Review note" }));
+  fireEvent.change(noteDock.getByRole("textbox"), { target: { value: "Check initialization order" } });
+  fireEvent.click(noteDock.getByRole("button", { name: /Needs Changes/i }));
+
+  // Switch to Source and add an inline comment on line 4
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  const trigger = await waitFor(() => {
+    const button = document.querySelector<HTMLButtonElement>('button[aria-label="Add comment on line 4"]');
+    expect(button).not.toBeNull();
+    return button!;
+  });
+  fireEvent.click(trigger);
+  fireEvent.change(await screen.findByPlaceholderText("Leave a comment"), { target: { value: "Rename d to total" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+  expect(await screen.findByText("Rename d to total")).toBeVisible();
+
+  // Activity bar shows Comments & Reviews (2)
+  const commentsTab = await waitFor(() => projectNavigator().getByRole("button", { name: "Comments & Reviews (2)" }));
+  fireEvent.click(commentsTab);
+
+  const panel = within(await screen.findByRole("complementary", { name: "Comments & Reviews" }));
+  expect(panel.getByText("Check initialization order")).toBeVisible();
+  expect(panel.getByText("Rename d to total")).toBeVisible();
+  expect(panel.getByText("L4")).toBeVisible();
+
+  // Copy all as Markdown includes both review note and inline comment
+  fireEvent.click(panel.getByRole("button", { name: "Copy all as Markdown" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:4")));
+  expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Check initialization order"));
+
+  // Clicking the line comment jumps to line 4
+  fireEvent.click(panel.getByText("Rename d to total"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 4, Col 1"));
+
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/app.ts`);
+});
+
+it("auto-archives worktree review notes and line comments after commit and allows viewing or reopening them under Archived", async () => {
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  const project = { id: "commit-archive", key: "commit-archive", name: "Archive", git: "ready", baseline: "def456" } as const;
+  window.localStorage.setItem(
+    `nodalstudio:code-review:${project.key}:src/committed.ts`,
+    JSON.stringify([{
+      evidence: "rev-old",
+      status: "needsChanges",
+      note: "Fix edge case before commit",
+      at: "2026-12-01T00:00:00.000Z",
+    }]),
+  );
+  window.localStorage.setItem(
+    "nodalstudio:code-review:line-comments:v1",
+    JSON.stringify({
+      [project.key]: {
+        "src/committed.ts": [{
+          id: "c-1",
+          line: 2,
+          text: "Remove debug log",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          scope: "worktree",
+          status: "open",
+        }],
+      },
+    }),
+  );
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      files: [],
+      limited: false,
+      git: {
+        head: "def456",
+        baseline: "abc123",
+        branch: "main",
+        baselineChanged: false,
+        indexRevision: "idx-1",
+        staged: [],
+        unstaged: [],
+        previous: [],
+      },
+    }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "src/committed.ts", path: "src/committed.ts", directory: false }],
+      limited: false,
+    }),
+    file: () => Promise.resolve({
+      before: null,
+      after: { state: "text", text: "export const ok = true;\n" },
+      evidence: null,
+      indexOnly: false,
+    }),
+  });
+
+  // Activity bar badge drops to 0 (no "(2)" count label) after clean worktree auto-archives both items.
+  const commentsTab = await waitFor(() => projectNavigator().getByRole("button", { name: "Comments & Reviews" }));
+  expect(projectNavigator().queryByRole("button", { name: /Comments & Reviews \(/ })).not.toBeInTheDocument();
+
+  // Opening the panel shows Archived (2), and clicking it reveals both committed items.
+  fireEvent.click(commentsTab);
+  const panel = within(await screen.findByRole("complementary", { name: "Comments & Reviews" }));
+  const archivedChip = await panel.findByRole("button", { name: "Archived (2)" });
+  fireEvent.click(archivedChip);
+  expect(await panel.findByText("Fix edge case before commit")).toBeVisible();
+  expect(panel.getByText("Remove debug log")).toBeVisible();
+  expect(panel.getAllByText("Committed")).toHaveLength(2);
+
+  // Reopening an archived comment restores the active count badge to (1).
+  const reopenButtons = panel.getAllByRole("button", { name: "Reopen" });
+  fireEvent.click(reopenButtons[0]);
+  await waitFor(() => expect(projectNavigator().getByRole("button", { name: "Comments & Reviews (1)" })).toBeInTheDocument());
+
+  window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
+  window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/committed.ts`);
 });

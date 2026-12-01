@@ -2,6 +2,7 @@ import { z } from "zod";
 import { codeQueryHandoffSchema } from "../../platform/code-view";
 import type { QueryExecutionResult } from "../../platform";
 import { setUpdateBlocker } from "../../platform/update-guard";
+import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import type { SavedQuery } from "./saved-queries";
 import { queryAgentStore } from "./query-agent-store";
 import { queryResultStore } from "./query-result-store";
@@ -99,8 +100,19 @@ export function saveQuerySession(sourceId: string, session: QuerySession): boole
   // Persist only the editor draft, never query results or database row contents.
   // The blocker survives QueryPage unmounting when Settings is opened.
   try {
-    if (session.draft || session.previousDraft || session.savedQuery) localStorage.setItem(draftKey(sourceId), JSON.stringify({ draft: session.draft, previousDraft: session.previousDraft, savedQuery: session.savedQuery, origin: session.origin }));
-    else localStorage.removeItem(draftKey(sourceId));
+    if (session.draft || session.previousDraft || session.savedQuery) {
+      const raw = JSON.stringify({ draft: session.draft, previousDraft: session.previousDraft, savedQuery: session.savedQuery, origin: session.origin });
+      localStorage.setItem(draftKey(sourceId), raw);
+      syncWorkspaceRecordInBackground({
+        entityType: "query_draft",
+        scopeKey: sourceId,
+        recordKey: "draft",
+        payloadJson: raw,
+      });
+    } else {
+      localStorage.removeItem(draftKey(sourceId));
+      deleteWorkspaceRecordInBackground("query_draft", sourceId, "draft");
+    }
     setUpdateBlocker(`query-draft:${sourceId}`, undefined);
     return true;
   } catch {

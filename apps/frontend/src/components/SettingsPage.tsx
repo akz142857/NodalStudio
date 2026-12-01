@@ -1,4 +1,5 @@
 import { AiReplyPreferences } from "./settings/AiReplyPreferences";
+import { AgentModelConnectionsSettings } from "./settings/AgentModelConnectionsSettings";
 import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { I18nProvider, useI18n, type Locale, formatDate } from "../i18n";
@@ -48,6 +49,7 @@ const categories = [
   ["history", "History & Storage", "snapshot retention backup cache disk"],
   ["git", "Git", "repository merge driver conflict fingerprint"],
   ["ai", "AI", "provider model context privacy explanation reply preferences instructions language detail terminology"],
+  ["model-connections", "Model Connections", "openai claude anthropic gemini api key model connection agent provider"],
   ["cloud", "Cloud Sync", "iCloud Drive Google Drive connection folder personal team project sync offline queue conflict"],
   ["privacy", "Privacy & Security", "offline diagnostics token keychain log"],
   ["notifications", "Notifications", "schema change conflict warning quiet"],
@@ -61,10 +63,10 @@ export type SettingsCategory = (typeof categories)[number][0];
 
 const categoryIcons: Record<SettingsCategory, ActionIconName> = {
   general: "settings", appearance: "appearance", canvas: "canvas", terminal: "terminal", "data-sources": "database",
-  history: "history", git: "git", ai: "ai", cloud: "cloud", privacy: "shield",
+  history: "history", git: "git", ai: "ai", "model-connections": "ai", cloud: "cloud", privacy: "shield",
   notifications: "bell", shortcuts: "keyboard", updates: "info", capabilities: "grid", advanced: "sliders",
 };
-const categoryMessages = {"general":"settings.category.general","appearance":"settings.category.appearance","canvas":"settings.category.canvas","terminal":"settings.category.terminal","data-sources":"settings.category.data-sources","history":"settings.category.history","git":"settings.category.git","ai":"settings.category.ai","cloud":"settings.category.cloud","privacy":"settings.category.privacy","notifications":"settings.category.notifications","shortcuts":"settings.category.shortcuts","updates":"settings.category.updates","capabilities":"settings.category.capabilities","advanced":"settings.category.advanced"} as const;
+const categoryMessages = {"general":"settings.category.general","appearance":"settings.category.appearance","canvas":"settings.category.canvas","terminal":"settings.category.terminal","data-sources":"settings.category.data-sources","history":"settings.category.history","git":"settings.category.git","ai":"settings.category.ai","model-connections":"settings.category.model-connections","cloud":"settings.category.cloud","privacy":"settings.category.privacy","notifications":"settings.category.notifications","shortcuts":"settings.category.shortcuts","updates":"settings.category.updates","capabilities":"settings.category.capabilities","advanced":"settings.category.advanced"} as const;
 const codeShortcutRows = [
   ["codeReview.menu.close", CODE_SHORTCUTS["close-tab"]],
   ["codeReview.menu.closeAll", CODE_SHORTCUTS["close-all-tabs"]],
@@ -92,11 +94,11 @@ const debugShortcutRows = [
   ["codeReview.debug.stepOut", CODE_SHORTCUTS["debug-step-out"]],
   ["settings.codeShortcut.stopDebug", CODE_SHORTCUTS["debug-stop"]],
 ] as const;
-const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
+const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
 const navigationGroups = [
   { title: "settings.group.workspace", items: categories.slice(0, 6) },
-  { title: "settings.group.services", items: categories.slice(6, 9) },
-  { title: "settings.group.application", items: categories.slice(9) },
+  { title: "settings.group.services", items: categories.slice(6, 10) },
+  { title: "settings.group.application", items: categories.slice(10) },
 ] as const;
 
 type SettingsPageProps = {
@@ -555,11 +557,71 @@ function SettingsContent({
                     onChange={(cursorWidth) => void saveTerminal({ cursorWidth: Number(cursorWidth) })}
                     options={[1, 2, 3, 4, 5].map((width) => [String(width), `${width} px`])} />
                   <ToggleRow label={t("settings.terminal.cursorBlink")} checked={term.cursorBlink} onChange={(cursorBlink) => void saveTerminal({ cursorBlink })} />
+                  <SelectRow
+                    label={t("settings.terminal.cursorInactiveStyle")}
+                    description={t("settings.terminal.cursorInactiveStyleHint")}
+                    value={term.cursorInactiveStyle ?? "outline"}
+                    onChange={(cursorInactiveStyle) => void saveTerminal({ cursorInactiveStyle: cursorInactiveStyle as NonNullable<AppSettings["terminal"]>["cursorInactiveStyle"] })}
+                    options={[
+                      ["outline", t("settings.terminal.cursorInactiveOutline")],
+                      ["none", t("settings.terminal.cursorInactiveNone")],
+                      ["block", t("settings.terminal.cursorBlock")],
+                      ["bar", t("settings.terminal.cursorBar")],
+                      ["underline", t("settings.terminal.cursorUnderline")],
+                    ]}
+                  />
+                  <div className="setting-row">
+                    <span>
+                      <strong>{t("settings.terminal.cursorColor")}</strong>
+                      <small>{t("settings.terminal.cursorColorHint")}</small>
+                    </span>
+                    <span className="terminal-color-control">
+                      <input
+                        type="color"
+                        aria-label={t("settings.terminal.cursorColor")}
+                        value={term.cursorColor || "#007aff"}
+                        onChange={(event) => void saveTerminal({ cursorColor: event.target.value })}
+                      />
+                      <code>{term.cursorColor || t("settings.terminal.colorThemeDefault")}</code>
+                      {term.cursorColor ? (
+                        <Button type="button" size="small" onClick={() => void saveTerminal({ cursorColor: "" })}>
+                          {t("settings.terminal.resetColor")}
+                        </Button>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="setting-row">
+                    <span>
+                      <strong>{t("settings.terminal.cursorTextColor")}</strong>
+                      <small>{t("settings.terminal.cursorTextColorHint")}</small>
+                    </span>
+                    <span className="terminal-color-control">
+                      <input
+                        type="color"
+                        aria-label={t("settings.terminal.cursorTextColor")}
+                        disabled={term.cursorStyle !== "block"}
+                        value={term.cursorTextColor || "#ffffff"}
+                        onChange={(event) => void saveTerminal({ cursorTextColor: event.target.value })}
+                      />
+                      <code>{term.cursorTextColor || t("settings.terminal.colorThemeDefault")}</code>
+                      {term.cursorTextColor ? (
+                        <Button type="button" size="small" onClick={() => void saveTerminal({ cursorTextColor: "" })}>
+                          {t("settings.terminal.resetColor")}
+                        </Button>
+                      ) : null}
+                    </span>
+                  </div>
                 </SettingsGroup>
                 <SettingsGroup title={t("settings.terminal.behaviorGroup")}>
                   <NumberRow label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => void saveTerminal({ scrollback })} />
                   <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => void saveTerminal({ defaultShell })} />
                   <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => void saveTerminal({ copyOnSelect })} />
+                  <ToggleRow
+                    label={t("settings.terminal.optionAsMeta")}
+                    description={t("settings.terminal.optionAsMetaHint")}
+                    checked={Boolean(term.optionAsMeta)}
+                    onChange={(optionAsMeta) => void saveTerminal({ optionAsMeta })}
+                  />
                 </SettingsGroup>
                 {isMas ? (
                   <SettingsGroup title={t("settings.terminal.sandboxGroup")}>
@@ -735,6 +797,10 @@ function SettingsContent({
             </SettingsSection>
           ) : null}
 
+          {visibleCategory === "model-connections" ? (
+            <AgentModelConnectionsSettings offlineMode={app.privacy.offlineMode} />
+          ) : null}
+
           {visibleCategory === "ai" ? (
             <SettingsSection title="AI" disabled={saveState === "saving"} description={t("settings.explanationsAreOptionalAndAlwaysRequireConfirmationBefore")}>
               <StatusCard status={app.privacy.offlineMode ? t("settings.offline") : source?.ai.enabled ? t("settings.configured") : t("settings.off")} label={t("settings.noDatabaseCredentialsOrRowDataAreSent")} />
@@ -870,13 +936,18 @@ function SettingsContent({
               {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.codeShortcuts")}>
                 {[
                   ...codeShortcutRows,
+                  ...(usesAppleKeyboard() ? [
+                    ["settings.codeShortcut.previous", "Mod+Shift+["] as const,
+                    ["settings.codeShortcut.next", "Mod+Shift+]"] as const,
+                  ] : []),
+                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"] as const,
                   ["codeReview.definitionBack", usesAppleKeyboard() ? CODE_SHORTCUTS["definition-back"] : "Alt+ArrowLeft"] as const,
                   ...(usesAppleKeyboard() ? [["settings.codeShortcut.closeWindow", "Mod+Shift+W"] as const] : []),
                   ...(runtime.codeExtensions === "full" || runtime.codeExtensions === "syntax"
                     ? [["codeReview.extensions.title", CODE_SHORTCUTS.extensions] as const] : []),
                   ...(runtime.codeExtensions === "full" ? debugShortcutRows : []),
                 ].filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
-                  .map(([label, ...keys]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
+                  .map(([label, ...keys], index) => <div className="setting-row setting-static settings-workspace-shortcut" key={`${label}-${index}`}>
                     <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
                   </div>)}
               </SettingsGroup>}
@@ -884,6 +955,9 @@ function SettingsContent({
                 {([
                   ["settings.terminalShortcut.newTab", terminalNewTabShortcut(usesAppleKeyboard())],
                   ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
+                  ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
+                  ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
+                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"],
                   ["settings.terminalShortcut.splitRight", usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D"],
                   ["settings.terminalShortcut.splitDown", usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E"],
                   ["settings.terminalShortcut.renameTab", usesAppleKeyboard() ? "Mod+R" : "Ctrl+Shift+R"],

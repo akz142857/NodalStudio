@@ -231,6 +231,18 @@ pub(crate) async fn terminal_spawn(
         .join("terminal");
 
     let outcome = if let Some(ssh_host_id) = input.ssh_host_id {
+        if let Some(app_state) = app.try_state::<crate::AppState>()
+            && crate::effective_settings(&app_state.store, None)
+                .await?
+                .app
+                .privacy
+                .offline_mode
+        {
+            return Err(
+                "Offline mode is enabled. Disable offline mode in Settings before opening SSH terminals."
+                    .to_owned(),
+            );
+        }
         let ops = app.state::<OpsState>();
         let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
         let prepared = prepare_ssh_host(&host).await?;
@@ -283,9 +295,6 @@ pub(crate) async fn terminal_spawn(
         let ssh_program = "ssh";
 
         let host_name = host.name;
-        #[cfg(not(feature = "mac-app-store"))]
-        let extra_env = input.env;
-        #[cfg(feature = "mac-app-store")]
         let extra_env: Option<HashMap<String, String>> = None;
         let cols = input.cols;
         let rows = input.rows;
@@ -440,13 +449,48 @@ pub(crate) async fn terminal_spawn(
     })
 }
 
+fn parse_terminal_write_request(
+    body: &tauri::ipc::InvokeBody,
+    headers: &tauri::http::HeaderMap,
+) -> Result<(Uuid, Vec<u8>), String> {
+    use tauri::ipc::InvokeBody;
+
+    if let InvokeBody::Json(value) = body
+        && value.is_object()
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct JsonWritePayload {
+            session_id: Uuid,
+            data: Vec<u8>,
+        }
+        let payload: JsonWritePayload = serde_json::from_value(value.clone())
+            .map_err(|error| format!("Invalid terminal write payload: {error}"))?;
+        return Ok((payload.session_id, payload.data));
+    }
+
+    let session_id = headers
+        .get("x-nodal-session-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| "Missing terminal session header.".to_owned())?
+        .parse::<Uuid>()
+        .map_err(|_| "Invalid terminal session ID.".to_owned())?;
+    let bytes = match body {
+        InvokeBody::Raw(bytes) => bytes.clone(),
+        // Tauri's postMessage fallback serializes a Uint8Array as a JSON array.
+        InvokeBody::Json(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("Invalid terminal write payload: {error}"))?,
+    };
+    Ok((session_id, bytes))
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn terminal_write(
     state: State<'_, TerminalState>,
-    session_id: Uuid,
-    data: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
+    let (session_id, data) = parse_terminal_write_request(request.body(), request.headers())?;
     let session = state.get(session_id)?;
     tauri::async_runtime::spawn_blocking(move || session.write(&data))
         .await
@@ -582,6 +626,33 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use uuid::Uuid;
+
+    #[test]
+    fn terminal_input_accepts_binary_and_both_json_transports() {
+        use tauri::{http::HeaderMap, ipc::InvokeBody};
+
+        let session_id = Uuid::new_v4();
+        let bytes = "任务\r".as_bytes().to_vec();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-nodal-session-id",
+            session_id.to_string().parse().unwrap(),
+        );
+        for body in [
+            InvokeBody::Raw(bytes.clone()),
+            InvokeBody::Json(serde_json::json!(bytes)),
+            InvokeBody::Json(serde_json::json!({ "sessionId": session_id, "data": bytes })),
+        ] {
+            assert_eq!(
+                super::parse_terminal_write_request(&body, &headers).unwrap(),
+                (session_id, bytes.clone())
+            );
+        }
+        let body = InvokeBody::Json(serde_json::json!([1, 2]));
+        assert!(super::parse_terminal_write_request(&body, &HeaderMap::new()).is_err());
+        let invalid = InvokeBody::Json(serde_json::json!([256]));
+        assert!(super::parse_terminal_write_request(&invalid, &headers).is_err());
+    }
 
     #[test]
     fn list_profiles_returns_at_least_one_default() {

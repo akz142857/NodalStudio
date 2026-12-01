@@ -184,3 +184,7 @@
   .connection-folder-path, .connection-folder-times dd { text-align: start; }
 }
 .settings-section .settings-operation-error { color: var(--ds-danger); overflow-wrap: anywhere; }
+.terminal-color-control { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--ds-space-2); }
+.terminal-color-control input[type="color"] { width: 28px; height: 24px; padding: 1px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-small); background: var(--ds-field); cursor: pointer; }
+.terminal-color-control input[type="color"]:disabled { opacity: 0.45; cursor: not-allowed; }
+.terminal-color-control code { color: var(--ds-secondary); font-size: var(--ds-text-caption); }

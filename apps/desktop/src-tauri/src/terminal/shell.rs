@@ -171,8 +171,10 @@ pub(crate) fn list_profiles() -> Vec<ShellProfile> {
 
     for fallback in [
         "/bin/zsh",
+        "/usr/bin/zsh",
         "/opt/homebrew/bin/zsh",
         "/bin/bash",
+        "/usr/bin/bash",
         "/opt/homebrew/bin/bash",
         "/opt/homebrew/bin/fish",
         "/usr/local/bin/fish",
@@ -592,11 +594,20 @@ pub(crate) fn is_blocked_user_env_key(key: &str) -> bool {
             upper.as_str(),
             "SSH_ASKPASS"
                 | "SSH_ASKPASS_REQUIRE"
+                | "SSH_AUTH_SOCK"
                 | "BASH_ENV"
                 | "ENV"
                 | "ZDOTDIR"
                 | "IFS"
                 | "PROMPT_COMMAND"
+                | "HOME"
+                | "PATH"
+                | "DISPLAY"
+                | "NODE_OPTIONS"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
         )
 }
 

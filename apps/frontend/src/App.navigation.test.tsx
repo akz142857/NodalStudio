@@ -182,7 +182,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     fireEvent.click(screen.getByRole("button", { name: `Load ${engine} object fixture` }));
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
     const tree = within(screen.getByRole("region", { name: "Database structure" }));
-    expect(tree.getByRole("button", { name: /^Queries/ })).toBeVisible();
+    expect(tree.getByRole("navigation", { name: "Queries" })).toBeVisible();
     if (engine === "MySQL") {
       fireEvent.click(tree.getByRole("button", { name: /^Events/ }));
       fireEvent.click(tree.getByRole("button", { name: "fixture_event" }));
@@ -209,14 +209,13 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     const execute = vi.spyOn(platform, "executeReadonlyQuery");
     fireEvent.click(screen.getByRole("button", { name: "Load SQLite object fixture" }));
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Queries/ }));
     fireEvent.click(screen.getByRole("button", { name: "New Query" }));
     fireEvent.click(await screen.findByRole("button", { name: "Open" }, { timeout: 5000 }));
     const editor = await screen.findByRole("textbox", { name: "SQL editor" });
     const editorView = EditorView.findFromDOM(editor)!;
     const saveShortcut = { key: "s", metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() };
     act(() => editorView.dispatch({ changes: { from: 0, insert: "SELECT 7;" } }));
-    expect(screen.getByRole("button", { name: "Queries (0)" })).toBeVisible();
+    expect(within(screen.getByRole("navigation", { name: "Queries" })).queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save Query" })).toHaveAttribute("aria-keyshortcuts", usesAppleKeyboard() ? "Meta+S" : "Control+S");
     fireEvent.keyDown(editor, saveShortcut);
     const dialog = within(screen.getByRole("dialog", { name: "Save Query" }));
@@ -243,7 +242,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(screen.getByRole("button", { name: "Orders check" })).toBeVisible();
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Delete Orders check" }));
-    expect(screen.getByRole("button", { name: "Queries (0)" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 8;");
     fireEvent.keyDown(screen.getByRole("textbox", { name: "SQL editor" }), saveShortcut);
     const newName = within(screen.getByRole("dialog", { name: "Save Query" }));
@@ -253,7 +252,6 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 9;");
     fireEvent.click(screen.getByRole("button", { name: "Load MySQL object fixture" }));
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Queries/ }));
     expect(screen.queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
     clearQuerySessions();
   });
@@ -601,7 +599,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     const readOnly = vi.spyOn(platform, "executeReadonlyQuery");
     fireEvent.click(screen.getByRole("button", { name: "Load SQLite fixture" }));
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
-    expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Model", "Ontology", "Database", "Query"]);
+    expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Model", "Database", "Query", "Agents"]);
     const tree = within(screen.getByRole("region", { name: "Database structure" }));
     fireEvent.change(tree.getByRole("searchbox"), { target: { value: "main.orders" } });
     fireEvent.click(tree.getByRole("button", { name: /^orders/ }));

@@ -9,7 +9,7 @@ export function defaultAppSettings(): AppSettings {
     schemaVersion: 1,
     legacyStorageMigrationVersion: 0,
     general: { language: "system", theme: "system", uiScalePercent: 110, startPage: "lastDataSource", reopenLastWorkspace: true, confirmBeforeQuit: true, dateTimeFormat: "local", lastSourceId: null, lastViewMode: "explore" },
-    appearance: { density: "comfortable", uiFontSize: 13, nodeFontSize: 12, monospaceFontSize: 11, reduceMotion: false, highContrastRelations: false, colorBlindPalette: false, leftSidebarExpanded: true, leftSidebarWidth: 272, rightSidebarExpanded: false, rightSidebarWidth: 300, restoreSidebarState: true },
+    appearance: { density: "comfortable", uiFontSize: 13, nodeFontSize: 12, monospaceFontSize: 11, reduceMotion: false, highContrastRelations: false, colorBlindPalette: false, leftSidebarExpanded: true, leftSidebarWidth: 322, rightSidebarExpanded: false, rightSidebarWidth: 280, restoreSidebarState: true },
     canvas: { showSchema: true, showTableComments: true, showColumnTypes: true, showColumnNullable: true, showColumnDefaults: false, showColumnComments: true, showKeyBadges: true, indexes: "expanded", maxInitialColumns: 60, showDeclaredRelationships: true, showInferredRelationships: true, fieldLevelEdges: true, showRelationNames: false, showCardinality: false, showReferentialActions: false, relationshipHighlightDepth: 1, edgeStyle: "orthogonal", layoutDirection: "leftToRight", nodeSpacing: 70, layerSpacing: 110, edgeSpacing: 24, restorePersonalLayout: true, largeModelThreshold: 500 },
     connectionDefaults: { databaseEngine: "postgreSql", sslMode: "disable" },
     history: { capturePolicy: "onChange", retention: "forever", retentionValue: 100, preserveHighRisk: true, storageWarningMegabytes: 1024 },
@@ -17,7 +17,7 @@ export function defaultAppSettings(): AppSettings {
     notifications: { schemaChanges: "highRisk", gitConflicts: true, cloudFailures: true, storageWarnings: true, updateAvailable: true, systemNotifications: false, quietHoursEnabled: false, quietHoursStart: "22:00", quietHoursEnd: "08:00" },
     shortcuts: { bindings: { openSettings: "Mod+,", focusSearch: "Mod+F", refreshSchema: "Mod+R", toggleLeftSidebar: "Mod+Shift+L", toggleRightInspector: "Mod+Shift+I", fitCanvas: "F", focusSelectedTable: "Enter", relayoutCanvas: "Mod+Shift+R" } },
     updates: { automaticChecks: true, channel: "stable", customFeedUrl: null },
-    terminal: { fontFamily: "", fontSize: 13, cursorStyle: "block", cursorWidth: 1, cursorBlink: true, palette: "application", scrollback: 5000, defaultShell: "", copyOnSelect: false, defaultCwd: "", customHomeDir: "", useUserShellConfig: false },
+    terminal: { fontFamily: "", fontSize: 13, cursorStyle: "block", cursorWidth: 1, cursorBlink: true, cursorInactiveStyle: "outline", cursorColor: "", cursorTextColor: "", palette: "application", scrollback: 5000, defaultShell: "", copyOnSelect: false, optionAsMeta: false, defaultCwd: "", customHomeDir: "", useUserShellConfig: false },
     advanced: { performanceMetrics: false, layoutWorkerTimeoutMs: 15_000, renderDegradeThreshold: 500, betaFeatures: false, experimentalFeatures: { largeModelVirtualization: false, relationshipInferenceV2: false }, extensions: { environmentDrift: true, migrationProvenance: true, codeLineage: true } },
   };
 }

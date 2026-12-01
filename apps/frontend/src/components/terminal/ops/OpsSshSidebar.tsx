@@ -247,7 +247,8 @@ export function OpsSshSidebar({
           onDoubleClick={() => onOpenSsh(host, false)}
           onContextMenu={(event) => showHostContextMenu(event, host)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               onOpenSsh(host, false);
             } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {

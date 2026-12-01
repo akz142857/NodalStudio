@@ -11,6 +11,7 @@ import type {
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { setUpdateBlocker } from "../../platform/update-guard";
+import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import type { SchemaObjectMenuAction } from "../SchemaObjectMenu";
@@ -24,6 +25,19 @@ import { PythonDebugPanel } from "./PythonDebugPanel";
 import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
+import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
+import {
+  archiveCommittedLineComments,
+  isLineCommentOpen,
+  LINE_COMMENTS_CHANGED_EVENT,
+  listProjectLineComments,
+} from "./code-review-line-comments";
+import {
+  archiveCommittedReviewNotes,
+  isReviewNoteOpen,
+  listProjectReviewNotes,
+  REVIEW_NOTES_CHANGED_EVENT,
+} from "./code-review-notes";
 import { DirectoryTree, FileViewOptions } from "./CodeDirectoryTree";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
 import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
@@ -31,7 +45,7 @@ import { normalizeReviewText, type CheckFinding, type EslintAvailability, type R
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
 import { CodePanelDivider } from "./CodePanelDivider";
-import { CodeNewEntryDialog } from "./CodeNewEntryDialog";
+import { CodeNewEntryDialog, CodeRenameEntryDialog } from "./CodeNewEntryDialog";
 import { CodeChangesNavigation, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
@@ -75,7 +89,7 @@ const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refres
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
 type CodeSearchProps = { searchAnchor?: RefObject<HTMLButtonElement | null> };
-type ProjectView = "changes" | "files" | "search" | "extensions";
+type ProjectView = "changes" | "files" | "search" | "comments" | "extensions";
 type NavigatorView = "projects" | ProjectView;
 type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
@@ -90,6 +104,7 @@ type ReviewContext = {
   view: ProjectView;
   expanded: ReadonlySet<string>;
   modes: ReadonlyMap<string, ReadingMode>;
+  markdownViews?: ReadonlyMap<string, "preview" | "source">;
   comparisonChoices: ReadonlyMap<string, CodeChangeComparison | null>;
   positions: Map<string, ReadingPosition>;
   recent: string[];
@@ -99,7 +114,15 @@ type ReviewContext = {
   showNote: boolean;
 };
 
+type WorkspaceViewMemory = {
+  showProjects: boolean;
+  projectFilter: string;
+  projectScrollTop: number;
+  changesView: CodeChangesView;
+};
+
 const reviewContexts = new WeakMap<CodeReviewPlatform, Map<string, ReviewContext>>();
+const workspaceViewMemories = new WeakMap<CodeReviewPlatform, WorkspaceViewMemory>();
 
 function activeLanguageWorkspace(status: CodeLanguageStatus | undefined) {
   const workspaces = status?.state === "workspaces" ? status.workspaces : [];
@@ -162,8 +185,9 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   const client = useQueryClient();
   const [layoutStore] = useState(createCodeReviewStore);
   const workspace = useRef<HTMLElement>(null);
-  const [projectFilter, setProjectFilter] = useState("");
-  const projectScrollTopRef = useRef(0);
+  const [rememberedWorkspace] = useState(() => workspaceViewMemories.get(api));
+  const [projectFilter, setProjectFilter] = useState(rememberedWorkspace?.projectFilter ?? "");
+  const projectScrollTopRef = useRef(rememberedWorkspace?.projectScrollTop ?? 0);
   const project = useQuery({ queryKey: codeReviewKeys.current, queryFn: () => api.current(), retry: false, staleTime: Infinity });
   const library = api.projects;
   const extensionsApi = useMemo(() => {
@@ -174,8 +198,23 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   const finderReveal = allowFinderReveal ? api.finder : undefined;
   const projects = useQuery({ queryKey: codeReviewKeys.projects, queryFn: () => library?.list() ?? Promise.resolve({ projects: [], groups: [] }),
     enabled: Boolean(library), retry: false, staleTime: Infinity });
-  const [showProjects, setShowProjects] = useState(false);
-  const [changesView, setChangesView] = useState<CodeChangesView>("local");
+  const [showProjects, setShowProjects] = useState(
+    rememberedWorkspace?.showProjects ?? Boolean(library && !fileOpenRequest),
+  );
+  const [changesView, setChangesView] = useState<CodeChangesView>(rememberedWorkspace?.changesView ?? "local");
+  useLayoutEffect(() => {
+    workspaceViewMemories.set(api, {
+      showProjects,
+      projectFilter,
+      projectScrollTop: projectScrollTopRef.current,
+      changesView,
+    });
+  }, [api, changesView, projectFilter, showProjects]);
+  const [prevFileOpenRequest, setPrevFileOpenRequest] = useState(fileOpenRequest);
+  if (fileOpenRequest !== prevFileOpenRequest) {
+    setPrevFileOpenRequest(fileOpenRequest);
+    if (fileOpenRequest) setShowProjects(false);
+  }
   const [worktreeFocus, setWorktreeFocus] = useState<string>();
   const worktreeSwitch = useMutation({
     networkMode: "always",
@@ -529,10 +568,37 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [groupEditor, setGroupEditor] = useState<GroupEditorTarget>();
   const closedTabs = useRef<string[]>([]);
   const [wordWrap, setWordWrap] = useState(false);
+  const [markdownPreviewEnabled, setMarkdownPreviewEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem("nodalstudio.code.markdownPreview") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const toggleMarkdownPreview = useCallback(() => {
+    setMarkdownPreviewEnabled((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem("nodalstudio.code.markdownPreview", String(next));
+        syncWorkspaceRecordInBackground({
+          entityType: "user_preference",
+          scopeKey: "global",
+          recordKey: "nodalstudio.code.markdownPreview",
+          payloadJson: JSON.stringify({ value: String(next) }),
+        });
+      } catch { /* ignore storage errors */ }
+      return next;
+    });
+  }, []);
   const [selected, setSelected] = useState(remembered?.selected);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
   const draftCount = useRef(remembered?.draftCount ?? 0);
   const [newEntry, setNewEntry] = useState<{ directory: string; kind: CodeNewEntryKind }>();
+  const [cutEntry, setCutEntry] = useState<string>();
+  const [renameEntry, setRenameEntry] = useState<string>();
+  const [deleteEntry, setDeleteEntry] = useState<string>();
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState(false);
   const [discardTabs, setDiscardTabs] = useState<readonly string[]>();
   const [restoreRequest, setRestoreRequest] = useState<{
     indexRevision: string;
@@ -552,6 +618,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [focusedTreeKey, setFocusedTreeKey] = useState<string>();
   const contextMenu = useCodeContextMenu();
   const [modes, setModes] = useState<ReadonlyMap<string, ReadingMode>>(() => remembered?.modes ?? new Map());
+  const [markdownViews, setMarkdownViews] = useState<ReadonlyMap<string, "preview" | "source">>(() => remembered?.markdownViews ?? new Map());
+  const [lineCommentRevision, setLineCommentRevision] = useState(0);
+  useEffect(() => {
+    const sync = () => setLineCommentRevision((current) => current + 1);
+    window.addEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
+  }, []);
   const [externalFiles, setExternalFiles] = useState<ReadonlyMap<string, CodeDefinitionTarget>>(() => new Map());
   const [returnPoints, setReturnPoints] = useState<ReturnPoint[]>([]);
   const [arrival, setArrival] = useState<{ key: string; destination: DefinitionArrival }>();
@@ -568,10 +641,23 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const toggleCompactFolders = () => {
     const enabled = !compactFolders;
     setCompactFolders(enabled);
-    try { localStorage.setItem(compactFoldersKey, String(enabled)); } catch { /* The current workspace can still use the setting. */ }
+    try {
+      localStorage.setItem(compactFoldersKey, String(enabled));
+      syncWorkspaceRecordInBackground({
+        entityType: "user_preference",
+        scopeKey: "global",
+        recordKey: compactFoldersKey,
+        payloadJson: JSON.stringify({ value: String(enabled) }),
+      });
+    } catch { /* The current workspace can still use the setting. */ }
   };
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => remembered?.expanded ?? new Set());
-  const [, setNoteRevision] = useState(0);
+  const [noteRevision, setNoteRevision] = useState(0);
+  useEffect(() => {
+    const sync = () => setNoteRevision((current) => current + 1);
+    window.addEventListener(REVIEW_NOTES_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(REVIEW_NOTES_CHANGED_EVENT, sync);
+  }, []);
   const activityBar = useRef<HTMLElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -692,6 +778,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       view: projectView,
       expanded,
       modes,
+      markdownViews,
       comparisonChoices,
       positions: positions.current,
       recent: recentFiles,
@@ -700,7 +787,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       showHidden,
       showNote: dock === "note" && Boolean(active),
     });
-  }, [active, api, comparisonChoices, contentQuery, dock, drafts, expanded, filter, firstChange, modes, project.key, projectView, recentFiles, showHidden, tabState]);
+  }, [active, api, comparisonChoices, contentQuery, dock, drafts, expanded, filter, firstChange, markdownViews, modes, project.key, projectView, recentFiles, showHidden, tabState]);
 
   useEffect(() => {
     const file = checkRun?.files.find((item) => item.target.path === active && item.status === "checked");
@@ -1239,8 +1326,19 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     open(next);
     return true;
   };
+  const selectTabByIndexRef = useRef<(index: number, selectLastIfFewer?: boolean) => boolean>(() => false);
   const shortcutActions = useRef<Partial<Record<CodeShortcut, () => void | boolean>>>({});
   useLayoutEffect(() => {
+    selectTabByIndexRef.current = (index: number, selectLastIfFewer = false) => {
+      if (!openTabs.length) return false;
+      const target = selectLastIfFewer && openTabs.length < 9
+        ? openTabs[openTabs.length - 1]
+        : openTabs[index];
+      if (!target) return false;
+      pendingFocus.current = "tab";
+      open(target);
+      return true;
+    };
     const showProjectView = (next: NavigatorView, available: boolean) => {
       if (!available) return false;
       setView(next);
@@ -1324,7 +1422,15 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.addEventListener(name, run);
       return { name, run };
     });
-    return () => listeners.forEach(({ name, run }) => window.removeEventListener(name, run));
+    const onSelectTab = (event: Event) => {
+      const detail = (event as CustomEvent<{ index: number; last?: boolean }>).detail;
+      if (detail && selectTabByIndexRef.current(detail.index, detail.last)) event.preventDefault();
+    };
+    window.addEventListener("nodalstudio:code-select-tab", onSelectTab);
+    return () => {
+      window.removeEventListener("nodalstudio:code-select-tab", onSelectTab);
+      listeners.forEach(({ name, run }) => window.removeEventListener(name, run));
+    };
   }, []);
 
   const query = filter.trim().toLocaleLowerCase();
@@ -1409,8 +1515,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const next = scope !== "all" && active ? byScope[scope].get(active) : undefined;
     if (next?.comparison) selectComparison(next.path, next.comparison);
   }
-  const copy = (text: string) => {
-    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
+  const copy = (text: string, noticeText?: string) => {
+    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(noticeText ?? t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
   };
   const revealFile = (path: string) => {
     const segments = path.split("/");
@@ -1420,12 +1526,70 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     setView("files");
     setReveal({ path });
   };
+  const copyAbsolutePath = (relPath: string) => {
+    if (!api.entryAbsolutePath) {
+      copy(relPath);
+      return;
+    }
+    void api.entryAbsolutePath(project.id, relPath)
+      .then((absolute) => copy(absolute))
+      .catch(() => setNotice(t("codeReview.files.actionFailed")));
+  };
+  const pasteCutEntry = (targetDirectory: string) => {
+    if (!cutEntry || !api.moveEntry) return;
+    const sourcePath = cutEntry;
+    void api.moveEntry(project.id, sourcePath, targetDirectory)
+      .then((nextPath) => {
+        setCutEntry(undefined);
+        refreshProject();
+        if (nextPath !== sourcePath) {
+          closeTabs(openTabs.filter((tabPath) => tabPath === sourcePath || tabPath.startsWith(`${sourcePath}/`)), true);
+        }
+        revealFile(nextPath);
+      })
+      .catch((error: unknown) => {
+        setNotice(t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"));
+      });
+  };
+  const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean): SchemaObjectMenuAction[] => {
+    const canCut = Boolean(api.moveEntry && targetPath);
+    const canPasteCut = Boolean(cutEntry && api.moveEntry && cutEntry !== targetPath && !pasteDirectory.startsWith(`${cutEntry}/`));
+    const canRename = Boolean(api.renameEntry && targetPath);
+    const canDelete = Boolean(api.deleteEntry && targetPath);
+    const pathActions: SchemaObjectMenuAction[] = [
+      ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(targetPath) }] : []),
+      ...(targetPath ? [{ label: t("codeReview.menu.copyRelativePath"), separatorBefore: !api.entryAbsolutePath, run: () => copy(targetPath) }] : []),
+    ];
+    const cutPasteActions: SchemaObjectMenuAction[] = [
+      ...(canCut ? [{
+        label: t("codeReview.files.cutItem"),
+        separatorBefore: true,
+        run: () => {
+          setCutEntry(targetPath);
+          setNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }));
+        },
+      }] : []),
+      ...(canPasteCut ? [{
+        label: t(isFolder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
+        run: () => pasteCutEntry(pasteDirectory),
+      }] : []),
+    ];
+    const renameDeleteActions: SchemaObjectMenuAction[] = [
+      ...(canRename ? [{ label: t("codeReview.files.renameItem"), separatorBefore: true, run: () => setRenameEntry(targetPath) }] : []),
+      ...(canDelete ? [{ label: t("codeReview.files.deleteItem"), separatorBefore: !canRename, run: () => { setDeleteError(false); setDeleteEntry(targetPath); } }] : []),
+    ];
+    return [...pathActions, ...cutPasteActions, ...renameDeleteActions];
+  };
   const createActions = (directory: string): SchemaObjectMenuAction[] => api.createEntry ? [
     { label: t("codeReview.files.newFile"), run: () => setNewEntry({ directory, kind: "file" }) },
     { label: t("codeReview.files.newFolder"), run: () => setNewEntry({ directory, kind: "folder" }) },
   ] : [];
   const folderMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => {
-    const actions = [...createActions(path), ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? [])];
+    const actions = [
+      ...createActions(path),
+      ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? []),
+      ...entryEditActions(path, path, true),
+    ];
     if (actions.length) contextMenu.show(event, path ? basename(path) : project.name, actions);
   };
   const tabStatusByPath = useMemo(() => {
@@ -1503,8 +1667,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const diskActions = draft || external || edited?.kind === "deleted"
       ? reveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: reveal }] : []
       : finderMenu?.({ kind: "entry", projectId: project.id, path: key }, true) ?? [];
+    const useEntryEditActions = !draft && !external && edited?.kind !== "deleted" && (source === "tree" || source === "changes");
     contextMenu.show(event, path, [
-      ...(!draft && !external && edited?.kind !== "deleted" ? [{ label: t("codeReview.menu.openSource"), run: () => open(key, "source") }] : []),
+      ...(!draft && !external && edited?.kind !== "deleted" ? [{ label: t("codeReview.menu.openSource"), run: () => {
+        setMarkdownViews((current) => current.get(key) === "source" ? current : new Map(current).set(key, "source"));
+        open(key, "source");
+      } }] : []),
       ...(edited ? [{ label: t("codeReview.menu.openDiff"), run: () => open(key, "diff", edited.comparison) }] : []),
       ...(edited?.evidence ? [{ label: t("codeReview.menu.openNote"), run: () => { open(key, "diff", edited.comparison); setDock("note"); } }] : []),
       ...(source === "tree" && !draft && !external ? createActions(folderName(key)).map((action, index) => ({
@@ -1521,10 +1689,18 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         leading: <ActionIcon name="undo" />,
         disabled: gitBusy || worktreeBusy, run: () => requestRestore(restoreEntries),
       }] : []),
-      ...(!draft ? [{ label: t(external ? "codeReview.menu.copyPath" : "codeReview.menu.copyRelativePath"),
-        separatorBefore: Boolean(edited || !external), run: () => copy(path) }] : []),
+      ...(!draft && external ? [{ label: t("codeReview.menu.copyPath"),
+        separatorBefore: Boolean(edited), run: () => copy(path) }] : []),
       ...(!draft && !external && source !== "tree" ? [{ label: t("codeReview.menu.reveal"), run: () => revealFile(key) }] : []),
       ...diskActions,
+      ...(useEntryEditActions
+        ? entryEditActions(key, folderName(key), false)
+        : !draft && !external
+          ? [
+              ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(key) }] : []),
+              { label: t("codeReview.menu.copyRelativePath"), separatorBefore: !api.entryAbsolutePath, run: () => copy(key) },
+            ]
+          : []),
       ...(tab ? [
         {
           label: t(isPinned ? "codeReview.tabs.unpin" : "codeReview.tabs.pin"),
@@ -1640,18 +1816,61 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     [changed],
   );
 
+  const commentsReviewKey = branchReviewKey ?? project.key;
+  const lastObservedHeadRef = useRef<{ projectKey: string; head: string | null } | null>(null);
+  useEffect(() => {
+    if (!changes.data || changes.isPending || branchView || historical) return;
+    const headSha = changes.data.git?.head ?? null;
+    const prev = lastObservedHeadRef.current;
+    const headChanged = Boolean(
+      prev
+      && prev.projectKey === project.key
+      && headSha
+      && prev.head
+      && headSha !== prev.head,
+    );
+    const baselineSha = changes.data.git?.baseline ?? project.baseline ?? null;
+    const baselineAdvanced = Boolean(
+      (!prev || prev.projectKey !== project.key)
+      && headSha
+      && baselineSha
+      && headSha !== baselineSha,
+    );
+    lastObservedHeadRef.current = { projectKey: project.key, head: headSha };
+    if (!headChanged && !baselineAdvanced) return;
+    const activePaths = new Set(allScoped.map((entry) => entry.path));
+    archiveCommittedReviewNotes(project.key, activePaths, headSha);
+    archiveCommittedLineComments(project.key, activePaths, headSha);
+  }, [allScoped, branchView, changes.data, changes.isPending, historical, project.baseline, project.key]);
+
+  const projectReviewNotes = useMemo(() => {
+    void noteRevision;
+    return listProjectReviewNotes(commentsReviewKey);
+  }, [commentsReviewKey, noteRevision]);
+  const projectLineComments = useMemo(() => {
+    void lineCommentRevision;
+    return listProjectLineComments(commentsReviewKey);
+  }, [commentsReviewKey, lineCommentRevision]);
+  const totalCommentsCount = useMemo(
+    () => projectReviewNotes.filter((entry) => isReviewNoteOpen(entry.latest)).length
+      + Object.values(projectLineComments).reduce((sum, items) => sum + items.filter(isLineCommentOpen).length, 0),
+    [projectLineComments, projectReviewNotes],
+  );
+
   const refreshButton = <IconButton icon="refresh" className="code-review-tool" label={t(changesBusy ? "codeReview.refreshing" : "codeReview.refresh")}
     disabled={changesBusy} aria-busy={changesBusy || undefined} onClick={refreshProject} />;
   const viewLabels = {
     projects: t("codeReview.projects.title"),
     files: t("codeReview.files"), search: t("codeReview.searchResults"),
-    changes: t("codeReview.changesLabel"), extensions: t("codeReview.extensions.title"),
+    changes: t("codeReview.changesLabel"), comments: t("codeReview.commentsPanel.title"),
+    extensions: t("codeReview.extensions.title"),
   };
   const activitiesAvailable: { view: NavigatorView; icon: ActionIconName }[] = [];
   if (projectsPanel) activitiesAvailable.push({ view: "projects", icon: "folder" });
   activitiesAvailable.push({ view: "files", icon: "documents" });
   if (api.searchContent) activitiesAvailable.push({ view: "search", icon: "search" });
   if (canCompare) activitiesAvailable.push({ view: "changes", icon: "git" });
+  activitiesAvailable.push({ view: "comments", icon: "comment" });
   if (extensionsApi) activitiesAvailable.push({ view: "extensions", icon: "extensions" });
   const activities: ExtensionActivity[] = [];
   if (syntaxActivity && syntaxActivity.path === active) activities.push(syntaxActivity.activity);
@@ -1683,11 +1902,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <nav ref={activityBar} className="code-review-activity" aria-label={t("codeReview.navigatorMode")} onKeyDown={navigateActivityBar}>
           {activitiesAvailable.map(({ view: target, icon }) => {
             const isActive = sidebarOpen && view === target;
-            const count = target === "changes" && changes.data ? allScoped.length : undefined;
+            const count = target === "changes" && changes.data ? allScoped.length
+              : target === "comments" && totalCommentsCount > 0 ? totalCommentsCount : undefined;
             const shortcut = target === "files" ? CODE_SHORTCUTS.files : target === "search" ? CODE_SHORTCUTS["project-search"]
               : target === "changes" ? CODE_SHORTCUTS.changes : target === "extensions" ? CODE_SHORTCUTS.extensions : undefined;
+            const buttonLabel = target === "changes" && count !== undefined
+              ? t("codeReview.changes", { count })
+              : target === "comments" && count !== undefined
+                ? t("codeReview.commentsPanel.countLabel", { count })
+                : viewLabels[target];
             return <IconButton key={target} className="code-review-tool code-review-activity-button" icon={icon}
-              label={count === undefined ? viewLabels[target] : t("codeReview.changes", { count })}
+              label={buttonLabel}
               description={shortcut ? formatCommandShortcut(shortcut) : undefined}
               aria-pressed={isActive} aria-controls={sidebarId} onClick={() => {
                 setView(target);
@@ -1700,9 +1925,29 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <aside ref={sidebar} id={sidebarId} className="code-review-sidebar"
           aria-label={view === "files" ? t("codeReview.projectFiles") : viewLabels[view]} hidden={!sidebarOpen}>
           {view === "projects" ? projectsPanel
+          : view === "comments" ? <CodeReviewCommentsPanel
+            reviewKey={commentsReviewKey}
+            reviewNotes={projectReviewNotes}
+            lineCommentsByPath={projectLineComments}
+            onOpenLineComment={(path, line) => {
+              setMarkdownViews((current) => current.get(path) === "source" ? current : new Map(current).set(path, "source"));
+              setArrival({ key: path, destination: { position: { line: line - 1, character: 0 } } });
+              open(path, "source");
+            }}
+            onOpenReviewNote={(path) => {
+              const entry = allScoped.find((item) => item.path === path);
+              open(path, entry ? "diff" : "source", entry?.comparison);
+              setDock("note");
+            }}
+            onOpenFile={(path) => {
+              const entry = allScoped.find((item) => item.path === path);
+              open(path, entry ? "diff" : "source", entry?.comparison);
+            }}
+            onCopy={copy} />
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}
+            markdownPreviewEnabled={markdownPreviewEnabled} onToggleMarkdownPreview={toggleMarkdownPreview}
             activities={activities} loadPaths={api.paths} offline={extensionsOffline} syntaxOnly={syntaxExtensionsOnly} active={sidebarOpen} onUpdate={(id, item) => {
               if (!item?.enabled || extensions.some((installed) => installed.id === id && installed.sha256 !== item.sha256)) {
                 checks.clearExtension(id);
@@ -1777,7 +2022,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               <DirectoryTree api={api} project={project} path="" active={active}
                 focusedKey={focusedTreeKey} onFocusRow={setFocusedTreeKey}
                 onOpen={(path, mode, options) => open(path, mode, undefined, options)} onFileMenu={fileMenu}
-                onFolderMenu={finderMenu || api.createEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
+                onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
                 compact={compactFolders ? showHidden ? "all" : "visible" : undefined}
                 changedPaths={changedPaths} expanded={expanded} onToggle={(paths) => setExpanded((current) => {
                   const next = new Set(current);
@@ -1880,6 +2125,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             outline={renderOutline()} dock={renderDock()} footer={renderStatus()} readerRef={readerRef} />
           : active ? <FileReview key={active}
             api={api} project={project} path={active} dependency={dependency} change={change} mode={readingMode}
+            markdownPreviewEnabled={markdownPreviewEnabled}
+            markdownView={markdownViews.get(active) ?? "preview"}
+            onMarkdownViewChange={(next) => setMarkdownViews((current) => {
+              if (current.get(active) === next) return current;
+              return new Map(current).set(active, next);
+            })}
             branchReviewKey={change ? branchReviewKey : undefined} previousReview={historical && Boolean(change)}
             onRevealInFinder={revealFileInFinder(active, dependency)} onRevealFolderInFinder={dependency ? undefined : revealEntry}
             allowLanguageTools={allowDefinitions} eslintAvailability={eslintAvailability}
@@ -1934,6 +2185,45 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         revealFile(path);
         if (newEntry.kind === "file") open(path, "source");
       }} />}
+    {renameEntry && api.renameEntry && <CodeRenameEntryDialog
+      currentName={basename(renameEntry)}
+      path={renameEntry}
+      rename={(nextName) => api.renameEntry!(project.id, renameEntry, nextName)}
+      onDismiss={() => setRenameEntry(undefined)}
+      onRenamed={(nextPath) => {
+        const oldPath = renameEntry;
+        setRenameEntry(undefined);
+        if (cutEntry && (cutEntry === oldPath || cutEntry.startsWith(`${oldPath}/`))) setCutEntry(undefined);
+        refreshProject();
+        if (nextPath !== oldPath) {
+          closeTabs(openTabs.filter((tabPath) => tabPath === oldPath || tabPath.startsWith(`${oldPath}/`)), true);
+        }
+        revealFile(nextPath);
+      }} />}
+    {deleteEntry && api.deleteEntry && <ModalSurface label={t("codeReview.files.deleteTitle")} onDismiss={() => { if (!deleteBusy) setDeleteEntry(undefined); }}>
+      <div className="code-definition-dialog ds-surface">
+        <h2>{t("codeReview.files.deleteTitle")}</h2>
+        <p>{t("codeReview.files.deleteDetail", { path: deleteEntry })}</p>
+        {deleteError && <p role="alert">{t("codeReview.files.deleteFailed")}</p>}
+        <div className="code-review-note-actions">
+          <Button data-modal-focus disabled={deleteBusy} onClick={() => setDeleteEntry(undefined)}>{t("codeReview.cancel")}</Button>
+          <Button variant="danger" busy={deleteBusy} onClick={() => {
+            const targetPath = deleteEntry;
+            setDeleteBusy(true);
+            setDeleteError(false);
+            void api.deleteEntry!(project.id, targetPath)
+              .then(() => {
+                setDeleteEntry(undefined);
+                if (cutEntry && (cutEntry === targetPath || cutEntry.startsWith(`${targetPath}/`))) setCutEntry(undefined);
+                closeTabs(openTabs.filter((tabPath) => tabPath === targetPath || tabPath.startsWith(`${targetPath}/`)), true);
+                refreshProject();
+              })
+              .catch(() => setDeleteError(true))
+              .finally(() => setDeleteBusy(false));
+          }}>{t("codeReview.files.deleteConfirm")}</Button>
+        </div>
+      </div>
+    </ModalSurface>}
     {(api.paths || api.searchContent) && <CodeQuickOpen api={api} projectId={project.id} visible={Boolean(quickOpen)} anchor={searchAnchor}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
       onRevealInFinder={revealEntry}

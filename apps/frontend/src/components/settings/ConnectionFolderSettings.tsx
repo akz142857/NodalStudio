@@ -15,6 +15,7 @@ import { ActionIcon } from "../ActionIcon";
 import { ConnectionMergeRows, ExtraMergeRows } from "../ConnectionSync";
 import { connectionSyncError, isValidSyncPassphrase, type ConnectionSyncErrorMessage } from "../connection-sync-messages";
 import { SelectRow, SettingsGroup, SettingsSection, ToggleRow } from "./SettingsControls";
+import { rehydrateWorkspaceRecordsFromSqlite } from "../../platform/workspace-records";
 
 const providers = { iCloud: "iCloud Drive", googleDrive: "Google Drive" } as const;
 const providerOptions = Object.entries(providers);
@@ -23,6 +24,7 @@ const defaultScope: ConnectionSyncScope = {
   sshHosts: true,
   modelViews: true,
   modelRelationships: true,
+  workspaceRecords: false,
 };
 
 export function ConnectionFolderSettings({
@@ -170,6 +172,7 @@ export function ConnectionFolderSettings({
       setMessage(t(input ? "connectionFolder.enabled" : "connectionFolder.merged"));
       await onDataSourcesChanged();
       await onReload?.();
+      await rehydrateWorkspaceRecordsFromSqlite();
       window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
     });
   }
@@ -248,6 +251,13 @@ export function ConnectionFolderSettings({
         checked={scope.modelRelationships}
         disabled={busy}
         onChange={(checked) => updateScope("modelRelationships", checked)}
+      />
+      <ToggleRow
+        label={t("connectionFolder.scopeWorkspaceRecords")}
+        description={scopeDescription(t("connectionFolder.scopeWorkspaceRecordsDescription"), status?.localCounts?.workspaceRecords)}
+        checked={scope.workspaceRecords ?? false}
+        disabled={busy}
+        onChange={(checked) => updateScope("workspaceRecords", checked)}
       />
       <SelectRow
         label={t("connectionFolder.conflictStrategy")}

@@ -127,9 +127,55 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
     }
 }
 
+const OFFLINE_SSH_ERROR: &str =
+    "Offline mode is enabled. Disable offline mode in Settings before connecting over SSH.";
+
+async fn is_offline_mode(app: &AppHandle) -> Result<bool, String> {
+    let Some(app_state) = app.try_state::<crate::AppState>() else {
+        return Ok(false);
+    };
+    let effective = crate::effective_settings(&app_state.store, None).await?;
+    Ok(effective.app.privacy.offline_mode)
+}
+
+async fn ensure_online(app: &AppHandle) -> Result<(), String> {
+    if is_offline_mode(app).await? {
+        return Err(OFFLINE_SSH_ERROR.to_owned());
+    }
+    Ok(())
+}
+
+fn can_reuse_saved_secret(saved: &SshHostProfile, candidate: &SshHostProfile) -> bool {
+    saved.id == candidate.id
+        && saved.host == candidate.host
+        && saved.port == candidate.port
+        && saved.username == candidate.username
+        && saved.auth == candidate.auth
+}
+
 pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        if let Some(app_state) = app_handle.try_state::<crate::AppState>() {
+            let mut rx = app_state.subscribe_offline();
+            let app_for_watch = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    if rx.wait_for(|offline| *offline).await.is_err() {
+                        break;
+                    }
+                    if let Some(ops_state) = app_for_watch.try_state::<OpsState>() {
+                        ops_state.tunnels.disconnect_all(Some(&app_for_watch));
+                    }
+                    if rx.wait_for(|offline| !*offline).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        if is_offline_mode(&app_handle).await.unwrap_or(false) {
+            return;
+        }
         let Ok(path) = catalog_path(&app_handle) else {
             return;
         };
@@ -399,6 +445,7 @@ pub(crate) async fn ops_connect_tunnel(
     state: State<'_, OpsState>,
     host_id: Uuid,
 ) -> Result<HostTunnelRuntime, String> {
+    ensure_online(&app).await?;
     let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
     state.tunnels.connect(app, &host, &all_hosts).await
 }
@@ -443,6 +490,7 @@ pub(crate) async fn ops_test_host(
     state: State<'_, OpsState>,
     input: SaveSshHostInput,
 ) -> Result<SshTestResult, String> {
+    ensure_online(&app).await?;
     let all_hosts = {
         let _guard = state
             .catalog_lock
@@ -453,9 +501,13 @@ pub(crate) async fn ops_test_host(
     };
 
     let host_id = input.profile.id;
+    let saved_matches = all_hosts
+        .iter()
+        .find(|saved| saved.id == host_id)
+        .is_some_and(|saved| can_reuse_saved_secret(saved, &input.profile));
     let secret = if let Some(typed) = input.secret.filter(|value| !value.is_empty()) {
         Some(typed)
-    } else if input.clear_secret {
+    } else if input.clear_secret || !saved_matches {
         None
     } else {
         tauri::async_runtime::spawn_blocking(move || credentials::load_secret(host_id))
@@ -667,5 +719,44 @@ Host prod-api
         let mut valid_multi_jump = sample_host();
         valid_multi_jump.proxy_jump_raw = Some("jump1@10.0.0.1:22,jump2@10.0.0.2:2222".to_owned());
         assert!(validate_test_input(&valid_multi_jump, None).is_none());
+    }
+
+    #[test]
+    fn saved_secret_reuse_requires_exact_target_identity() {
+        let saved = sample_host();
+        assert!(super::can_reuse_saved_secret(&saved, &saved));
+
+        let mut modified_host = saved.clone();
+        modified_host.host = "attacker.example".to_owned();
+        assert!(!super::can_reuse_saved_secret(&saved, &modified_host));
+
+        let mut modified_port = saved.clone();
+        modified_port.port = 2222;
+        assert!(!super::can_reuse_saved_secret(&saved, &modified_port));
+
+        let mut modified_user = saved.clone();
+        modified_user.username = "other".to_owned();
+        assert!(!super::can_reuse_saved_secret(&saved, &modified_user));
+    }
+
+    #[test]
+    fn ipv6_tunnel_hosts_are_bracketed_and_agent_forwarding_disabled() {
+        let host = sample_host();
+        let args = build_test_args(&host, std::slice::from_ref(&host), false);
+        assert!(args.contains(&"ForwardAgent=no".to_owned()));
+
+        let ipv6_rule = PortForwardRule {
+            id: Uuid::new_v4(),
+            name: "IPv6".to_owned(),
+            kind: PortForwardKind::Local,
+            enabled: true,
+            bind_host: "::1".to_owned(),
+            bind_port: 8080,
+            target_host: Some("::1".to_owned()),
+            target_port: Some(80),
+        };
+        let (flag, spec) = super::tunnel::format_forward_flag(&ipv6_rule).unwrap();
+        assert_eq!(flag, "-L");
+        assert_eq!(spec, "[::1]:8080:[::1]:80");
     }
 }

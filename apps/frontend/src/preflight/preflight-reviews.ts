@@ -1,4 +1,5 @@
 import type { DatabaseSnapshot } from "../platform";
+import { syncWorkspaceRecordInBackground } from "../platform/workspace-records";
 import type { PreflightFinding } from "./schema-preflight";
 
 export interface PreflightReview { reason: string; evidence: string }
@@ -18,7 +19,14 @@ export function loadPreflightReviews(snapshot: DatabaseSnapshot): PreflightRevie
   }));
 }
 export function savePreflightReviews(snapshot: DatabaseSnapshot, reviews: PreflightReviews): void {
-  localStorage.setItem(storageKey(snapshot), JSON.stringify(reviews));
+  const raw = JSON.stringify(reviews);
+  localStorage.setItem(storageKey(snapshot), raw);
+  syncWorkspaceRecordInBackground({
+    entityType: "preflight_review",
+    scopeKey: JSON.stringify([snapshot.sourceId, snapshot.fingerprint]),
+    recordKey: "reviews",
+    payloadJson: raw,
+  });
 }
 export function findingReview(finding: PreflightFinding, reviews: PreflightReviews): PreflightReview | undefined {
   const review = reviews[finding.id];
