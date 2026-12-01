@@ -90,7 +90,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 22px;
+  height: 24px;
 }
 
 .agents-workspace-section h3 {
@@ -598,6 +598,7 @@
   border-left: 1px solid var(--ds-border);
   background: var(--ds-sidebar);
   overflow-y: auto;
+  scrollbar-gutter: stable;
   min-height: 0;
 }
 
@@ -612,7 +613,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 20px;
+  height: 24px;
 }
 
 .agents-workspace-dock-header h3 {
@@ -630,6 +631,12 @@
   font: inherit;
   font-size: var(--ds-text-caption);
   cursor: pointer;
+}
+
+.agents-workspace-link-btn[data-hidden="true"],
+.agents-workspace-count[data-hidden="true"] {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .agents-workspace-dock-card {

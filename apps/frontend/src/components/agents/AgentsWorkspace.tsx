@@ -1091,15 +1091,16 @@ export function AgentsWorkspace({
           <section className="agents-workspace-dock-group">
             <header className="agents-workspace-dock-header">
               <h3>{t("agentsWorkspace.dbContextTitle")}</h3>
-              {hasDbSelection && (
-                <button
-                  type="button"
-                  className="agents-workspace-link-btn"
-                  onClick={() => setDbSelection(EMPTY_DB_CONTEXT_SELECTION)}
-                >
-                  {t("agentsWorkspace.dbContextClear")}
-                </button>
-              )}
+              <button
+                type="button"
+                className="agents-workspace-link-btn"
+                data-hidden={hasDbSelection ? "false" : "true"}
+                disabled={!hasDbSelection}
+                tabIndex={hasDbSelection ? 0 : -1}
+                onClick={() => setDbSelection(EMPTY_DB_CONTEXT_SELECTION)}
+              >
+                {t("agentsWorkspace.dbContextClear")}
+              </button>
             </header>
 
             {!snapshot ? (
@@ -1159,11 +1160,12 @@ export function AgentsWorkspace({
                   <div className="agents-workspace-dock-sub">
                     <div className="agents-workspace-section-head">
                       <h4>{t("agentsWorkspace.dbContextTables")}</h4>
-                      {dbSelection.selectedTableIds.length > 0 && (
-                        <span className="agents-workspace-count">
-                          {t("agentsWorkspace.selectedTablesCount", { count: dbSelection.selectedTableIds.length })}
-                        </span>
-                      )}
+                      <span
+                        className="agents-workspace-count"
+                        data-hidden={dbSelection.selectedTableIds.length > 0 ? "false" : "true"}
+                      >
+                        {t("agentsWorkspace.selectedTablesCount", { count: dbSelection.selectedTableIds.length })}
+                      </span>
                     </div>
                     <input
                       type="search"
