@@ -2389,6 +2389,7 @@ pub fn run() {
         .manage(connection_sync::folder::FolderRuntime::default())
         .manage(updates::UpdateState::default())
         .manage(table_understanding::TableAiState::default())
+        .manage(commands::agent_models::AgentModelState::default())
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
         .manage(code_view::review::ReviewState::default())
@@ -2507,6 +2508,13 @@ pub fn run() {
                 commands::workspace_records::upsert_workspace_record,
                 commands::workspace_records::batch_upsert_workspace_records,
                 commands::workspace_records::delete_workspace_record,
+                commands::agent_models::save_agent_connection_secret,
+                commands::agent_models::clear_agent_connection_secret,
+                commands::agent_models::get_agent_connection_secret_statuses,
+                commands::agent_models::list_agent_connection_models,
+                commands::agent_models::test_agent_connection,
+                commands::agent_models::send_agent_chat_completion,
+                commands::agent_models::cancel_agent_chat_request,
                 code_view::search::search_code_review_content,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,

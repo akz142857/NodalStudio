@@ -1,5 +1,6 @@
 //! Tauri command groups split out of the crate root by domain.
 
+pub(crate) mod agent_models;
 pub(crate) mod ai;
 pub(crate) mod backup;
 pub(crate) mod cloud;

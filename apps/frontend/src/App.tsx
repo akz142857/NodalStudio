@@ -1859,6 +1859,7 @@ export function App() {
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
                 fileOpenRequest={codeFileOpenRequest}
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
+                onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined} />
             </Suspense> : null
           ) : mode === "ontology" ? (
