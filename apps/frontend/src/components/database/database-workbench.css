@@ -1,0 +1,274 @@
+.database-workbench {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--ds-window);
+}
+
+.database-workbench[hidden] {
+  display: none;
+}
+
+.db-workbench-tabbar {
+  display: flex;
+  align-items: stretch;
+  gap: var(--ds-space-2);
+  min-height: var(--ds-toolbar-height);
+  padding: 0 var(--ds-space-2);
+  background: var(--ds-sidebar);
+  border-bottom: 1px solid var(--ds-border);
+  flex-shrink: 0;
+}
+
+.db-workbench-tabbar[data-connection-environment="production"] {
+  border-bottom-color: var(--ds-danger);
+}
+
+.db-workbench-tablist {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.db-workbench-tablist::-webkit-scrollbar {
+  display: none;
+}
+
+.db-workbench-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  max-width: 220px;
+  min-width: 88px;
+  padding: 0 var(--ds-space-2);
+  color: var(--ds-secondary);
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--ds-separator);
+  font-size: var(--ds-text-control);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  transition: background var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.db-workbench-tab:hover {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.db-workbench-tab[data-active] {
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  box-shadow: var(--ds-selection-underline);
+}
+
+.db-workbench-tab:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
+
+.db-workbench-tab-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: var(--ds-space-1) 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.db-workbench-tab-trigger:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
+
+.db-workbench-tab-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--ds-tertiary);
+}
+
+.db-workbench-tab[data-active] .db-workbench-tab-icon {
+  color: var(--ds-accent);
+}
+
+.db-workbench-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-workbench-tab[data-preview] .db-workbench-tab-title {
+  font-style: italic;
+}
+
+.db-tab-dirty-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-warning);
+}
+
+.db-tab-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-small);
+  background: transparent;
+  color: var(--ds-tertiary);
+  cursor: pointer;
+  opacity: 0.72;
+}
+
+.db-tab-close:hover,
+.db-tab-close:focus-visible {
+  background: var(--ds-control);
+  color: var(--ds-text);
+  opacity: 1;
+}
+
+.db-tab-close > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.db-workbench-tabbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  flex: 0 0 auto;
+  padding: var(--ds-space-1) 0;
+}
+
+.db-workbench-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  height: var(--ds-control-height-small);
+  padding: 0 var(--ds-space-2);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-control);
+  color: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.db-workbench-action-btn:hover {
+  background: var(--ds-hover);
+}
+
+.db-workbench-action-btn:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-offset);
+}
+
+.db-workbench-action-btn > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.db-workbench-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.db-workbench-body > .table-data-workspace,
+.db-workbench-body > .query-page,
+.db-workbench-body > .object-document {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.db-workbench-empty-actions {
+  display: inline-flex;
+  gap: var(--ds-space-2);
+  margin-top: var(--ds-space-3);
+}
+
+.db-workbench-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--ds-overlay);
+  z-index: var(--ds-layer-popover);
+}
+
+.db-workbench-dialog {
+  width: min(440px, calc(100vw - var(--ds-space-6)));
+  padding: var(--ds-dialog-padding);
+  border-radius: var(--ds-radius-dialog);
+  box-shadow: var(--ds-shadow-dialog);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-3);
+}
+
+.db-workbench-dialog h3 {
+  margin: 0;
+  font-size: var(--ds-text-heading);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.db-workbench-dialog p {
+  margin: 0;
+  font-size: var(--ds-text-body);
+  color: var(--ds-secondary);
+  line-height: var(--ds-leading);
+}
+
+.db-workbench-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ds-space-2);
+  margin-top: var(--ds-space-1);
+}
+
+.model-subview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-1) var(--ds-space-3);
+  background: var(--ds-sidebar);
+  border-bottom: 1px solid var(--ds-border);
+  flex-shrink: 0;
+}
+
+.model-ontology-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}

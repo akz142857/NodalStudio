@@ -57,18 +57,19 @@ describe("business discovery app integration", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "订单" } });
     expect(screen.getByRole("option", { selected: true })).toHaveTextContent("public");
     fireEvent.click(await screen.findByRole("button", { name: "Use in Query" }));
-    expect(await screen.findByRole("tab", { name: "AI canvas" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByLabelText("Question")).toHaveValue("");
+    expect(await screen.findByRole("tab", { name: "AI Canvas" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByLabelText("Question")).toHaveValue("");
     expect(screen.getByLabelText("Query conversation")).toHaveTextContent("订单");
     expect(screen.getByRole("region", { name: "AI canvas artifacts" })).toHaveTextContent("public.orders");
     expect(screen.getByRole("button", { name: /^Run/ })).toBeDisabled();
   });
-  it("keeps Query mounted under relationship browsing and opens a new search seed in Draft query", async () => {
+  it("keeps Database SQL tab mounted under relationship browsing and opens a new search seed in AI Canvas", async () => {
     mount();
     await screen.findByText("Discovery runtime");
     fireEvent.click(screen.getByRole("button", { name: "Load business fixture" }));
-    fireEvent.click(screen.getByRole("button", { name: "Query" }));
-    const editorTab = await screen.findByRole("tab", { name: "SQL editor" });
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
+    const editorTab = await screen.findByRole("tab", { name: "SQL 1" });
     const search = screen.getByRole("combobox", { name: "Search schema" });
     fireEvent.change(search, { target: { value: "orders" } });
     fireEvent.click(screen.getByRole("button", { name: "View relationships" }));
@@ -76,13 +77,13 @@ describe("business discovery app integration", () => {
     expect(back).toHaveFocus();
     expect(editorTab.closest("[inert]")).not.toBeNull();
     fireEvent.keyDown(back, { key: "Escape" });
-    expect(screen.getByRole("tab", { name: "SQL editor" })).toBe(editorTab);
+    expect(screen.getByRole("tab", { name: "SQL 1" })).toBe(editorTab);
     expect(search).toHaveFocus();
     expect(search).toHaveAttribute("aria-expanded", "false");
     fireEvent.change(search, { target: { value: "customers" } });
     fireEvent.click(await screen.findByRole("button", { name: "Use in Query" }));
-    expect(screen.getByRole("tab", { name: "AI canvas" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByLabelText("Query conversation")).toHaveTextContent("customers");
+    expect(await screen.findByRole("tab", { name: "AI Canvas" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByLabelText("Query conversation")).toHaveTextContent("customers");
   });
   it("keeps the query action out of stale snapshots and removes the separate entry", async () => {
     mount("newer-snapshot"); await screen.findByText("Discovery runtime"); fireEvent.click(screen.getByRole("button", { name: "Load business fixture" }));

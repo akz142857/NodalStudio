@@ -1,13 +1,13 @@
 export const WORKSPACE_SHORTCUTS = [
   ["navigation.openModel", "Mod+1"],
   ["navigation.openDatabase", "Mod+2"],
-  ["navigation.openQuery", "Mod+3"],
-  ["navigation.openCode", "Mod+4"],
-  ["navigation.openTerminal", "Mod+5"],
-  ["navigation.openAgents", "Mod+6"],
+  ["navigation.openCode", "Mod+3"],
+  ["navigation.openTerminal", "Mod+4"],
+  ["navigation.openAgents", "Mod+5"],
 ] as const;
 export const QUERY_SAVE_SHORTCUT = "Mod+S";
 export const terminalNewTabShortcut = (apple: boolean) => apple ? "Mod+T" : "Ctrl+Shift+T";
+export const databaseNewTabShortcut = () => "Mod+T";
 export const CODE_SHORTCUTS = {
   "new-draft": "Mod+N",
   "close-tab": "Mod+W",

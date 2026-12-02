@@ -1,0 +1,54 @@
+import { describe, expect, it } from "vitest";
+import {
+  CODE_SHORTCUTS,
+  databaseNewTabShortcut,
+  formatCommandShortcut,
+  matchesCodeShortcut,
+  tabCycleBracketDirection,
+  tabIndexShortcutDigit,
+  terminalNewTabShortcut,
+  WORKSPACE_SHORTCUTS,
+} from "./command-shortcuts";
+
+describe("command-shortcuts", () => {
+  it("defines 5 orthogonal top-level workspace shortcuts (Mod+1 through Mod+5)", () => {
+    expect(WORKSPACE_SHORTCUTS).toEqual([
+      ["navigation.openModel", "Mod+1"],
+      ["navigation.openDatabase", "Mod+2"],
+      ["navigation.openCode", "Mod+3"],
+      ["navigation.openTerminal", "Mod+4"],
+      ["navigation.openAgents", "Mod+5"],
+    ]);
+  });
+
+  it("formats workspace and tab shortcuts for macOS and non-Apple keyboards without colliding with reopen-tab", () => {
+    expect(formatCommandShortcut("Mod+2", true)).toBe("⌘2");
+    expect(formatCommandShortcut("Mod+2", false)).toBe("Ctrl+2");
+    expect(formatCommandShortcut("Mod+Shift+T", true)).toBe("⇧⌘T");
+    expect(databaseNewTabShortcut()).toBe("Mod+T");
+    expect(databaseNewTabShortcut()).not.toBe(CODE_SHORTCUTS["reopen-tab"]);
+    expect(terminalNewTabShortcut(true)).toBe("Mod+T");
+
+    const ctrlT = new KeyboardEvent("keydown", { key: "t", ctrlKey: true });
+    const ctrlShiftT = new KeyboardEvent("keydown", { key: "t", ctrlKey: true, shiftKey: true });
+    expect(matchesCodeShortcut(ctrlT, databaseNewTabShortcut(), false)).toBe(true);
+    expect(matchesCodeShortcut(ctrlT, CODE_SHORTCUTS["reopen-tab"], false)).toBe(false);
+    expect(matchesCodeShortcut(ctrlShiftT, databaseNewTabShortcut(), false)).toBe(false);
+    expect(matchesCodeShortcut(ctrlShiftT, CODE_SHORTCUTS["reopen-tab"], false)).toBe(true);
+  });
+
+  it("recognizes tab index and bracket cycling shortcuts", () => {
+    const ctrl2 = new KeyboardEvent("keydown", { key: "2", code: "Digit2", ctrlKey: true });
+    expect(tabIndexShortcutDigit(ctrl2, true)).toBe(2);
+    expect(tabIndexShortcutDigit(ctrl2, false)).toBeNull();
+
+    const alt3 = new KeyboardEvent("keydown", { key: "3", code: "Digit3", altKey: true });
+    expect(tabIndexShortcutDigit(alt3, false)).toBe(3);
+
+    const prevBracket = new KeyboardEvent("keydown", { key: "[", code: "BracketLeft", metaKey: true, shiftKey: true });
+    const nextBracket = new KeyboardEvent("keydown", { key: "]", code: "BracketRight", metaKey: true, shiftKey: true });
+    expect(tabCycleBracketDirection(prevBracket, true)).toBe(-1);
+    expect(tabCycleBracketDirection(nextBracket, true)).toBe(1);
+    expect(matchesCodeShortcut(new KeyboardEvent("keydown", { key: "t", metaKey: true, shiftKey: true }), "Mod+Shift+T", true)).toBe(true);
+  });
+});

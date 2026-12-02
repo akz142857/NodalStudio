@@ -182,6 +182,18 @@ export const capabilityMessages = {
       "web-mysql": "capabilities.readOnlyQuery.webPostgres.scope"
     }
   },
+  "database-workbench": {
+    "name": "capabilities.databaseWorkbench.name",
+    "category": "capabilities.databaseConnection.category",
+    "targets": {
+      "desktop-sqlite": "capabilities.databaseWorkbench.desktop.scope",
+      "web-sqlite": "capabilities.databaseWorkbench.web.scope",
+      "desktop-postgres": "capabilities.databaseWorkbench.desktop.scope",
+      "desktop-mysql": "capabilities.databaseWorkbench.desktop.scope",
+      "web-postgres": "capabilities.databaseWorkbench.web.scope",
+      "web-mysql": "capabilities.databaseWorkbench.web.scope"
+    }
+  },
   "event-trigger": {
     "name": "capabilities.eventTrigger.name",
     "category": "capabilities.databaseConnection.category",

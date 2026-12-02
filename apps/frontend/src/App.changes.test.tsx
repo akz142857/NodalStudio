@@ -58,8 +58,8 @@ describe("App schema changes", () => {
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
     await screen.findByText("Desktop runtime");
     fireEvent.click(screen.getByRole("button", { name: `Open ${databaseType} fixture` }));
-    fireEvent.click(screen.getByRole("button", { name: "Query" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Ontology" }));
+    const modelView = within(screen.getByRole("group", { name: "Model view" }));
+    fireEvent.click(modelView.getByRole("button", { name: "Ontology" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "New Definition" })).toBeEnabled(), { timeout: 5_000 });
     expect(listOntology).toHaveBeenCalledWith({ sourceId: fixture.after.sourceId, snapshotId: fixture.after.id });
   });
@@ -71,8 +71,8 @@ describe("App schema changes", () => {
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
     await screen.findByText("Desktop runtime");
     fireEvent.click(screen.getByRole("button", { name: "Open legacy MySQL fixture" }));
-    fireEvent.click(screen.getByRole("button", { name: "Query" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Ontology" }));
+    const modelView = within(screen.getByRole("group", { name: "Model view" }));
+    fireEvent.click(modelView.getByRole("button", { name: "Ontology" }));
     expect(screen.getByText("Ontology requires MySQL 8.0 or later.")).toBeVisible();
     expect(listOntology).not.toHaveBeenCalled();
   });
@@ -184,7 +184,8 @@ describe("App schema changes", () => {
 
     await screen.findByText("Desktop runtime");
     fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
-    fireEvent.click(screen.getByRole("button", { name: "Query" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
     fireEvent.click(await screen.findByRole("button", { name: "Use a business definition" }));
     expect(screen.getByRole("dialog", { name: "Use a business definition" })).toHaveTextContent("paid_at");
     expect(screen.queryByRole("button", { name: "Preview SQL" })).not.toBeInTheDocument();
@@ -203,12 +204,14 @@ describe("App schema changes", () => {
     await screen.findByText("Ontology review closed. Query generation is available.");
     expect(close).toHaveBeenCalledWith(expect.objectContaining({ action: "confirmOntology", text: "verified" }), expect.anything());
 
-    fireEvent.click(screen.getByRole("button", { name: "Query" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
     fireEvent.click(await screen.findByRole("button", { name: "Use a business definition" }));
     expect(screen.getByRole("dialog", { name: "Use a business definition" })).toHaveTextContent(/Confirmed · Revision 2/);
     expect(screen.getByRole("button", { name: "Preview SQL" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Ontology" }));
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    const modelView = within(screen.getByRole("group", { name: "Model view" }));
+    fireEvent.click(modelView.getByRole("button", { name: "Ontology" }));
     expect(await screen.findByText("completed_at", { selector: "code" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Generate SQL" })).toBeEnabled();
     expect(lists).toHaveBeenCalledTimes(2);

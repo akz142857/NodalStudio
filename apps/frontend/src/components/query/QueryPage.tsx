@@ -73,9 +73,15 @@ interface QueryPageProps {
   onOpenProjectFile?: (path: string) => void;
   onSaveQuery?: (name: string, sql: string, id?: string) => SaveQueryOutcome;
   onSendToAgent?: (payload: { kind: "query-sql" | "query-error"; prompt: string; notice?: string }) => void;
+  sessionKeyOverride?: string;
+  workbenchTabMode?: "sql" | "ai-canvas";
+  onDirtyChange?: (dirty: boolean) => void;
+  onSavedQueryChange?: (saved?: Pick<SavedQuery, "id" | "name">) => void;
+  onOpenAiCanvas?: () => void;
+  onOpenSqlFromCanvas?: (sql: string, options?: { title?: string; origin?: DraftOrigin; turnId?: string }) => void;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, readOnlyLock = false, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, readOnlyLock = false, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
   const { t: bt } = useI18n();
   const seedId = draftSeed?.sourceId === snapshot?.sourceId && draftSeed?.snapshotId === snapshot?.id
     ? draftSeed?.id : undefined;
@@ -121,10 +127,14 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const canExploreLocally = Boolean(snapshot && runtimeKind === "desktop" && settings && semantics);
   const canDraftSql = snapshot?.database.databaseType !== "sqlite" && desktopReady && Boolean(settings && semantics);
   const canOpenCanvas = canExploreLocally;
-  const showingOntology = Boolean(ontologyPanel && ontologyActive);
-  const drafting = canOpenCanvas && draftRequested && !showingOntology;
+  const showingOntology = workbenchTabMode ? false : Boolean(ontologyPanel && ontologyActive);
+  const drafting = workbenchTabMode === "ai-canvas"
+    ? canOpenCanvas
+    : workbenchTabMode === "sql"
+      ? false
+      : canOpenCanvas && draftRequested && !showingOntology;
   const nonSqlTab = drafting || showingOntology;
-  const sessionKey = queryWorkspaceKey(sourceId);
+  const sessionKey = sessionKeyOverride ?? queryWorkspaceKey(sourceId);
   const sourceChangedMessage = bt("savedQueries.databaseChanged");
   const [session, setSession] = useState<QuerySession>(() => {
     const saved = loadQuerySession(sessionKey);
@@ -134,7 +144,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       : { ...saved, outputSourceId: sourceId };
   });
   const savedQuery = session.savedQuery;
-  const recoverableWorkspace = snapshot && !session.draft && !session.previousDraft
+  const isDefaultSessionKey = !sessionKeyOverride || sessionKeyOverride === queryWorkspaceKey(sourceId);
+  const recoverableWorkspace = isDefaultSessionKey && snapshot && !session.draft && !session.previousDraft
     ? [unboundQueryWorkspaceKey, legacyQueryWorkspaceKey].find((workspace) => {
       const stored = loadQuerySession(workspace);
       return stored.draft || stored.previousDraft;
@@ -151,7 +162,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const [elapsedMs, setElapsedMs] = useState(0);
   const editorRef = useRef<SqlEditorHandle>(null);
   const activeQuery = useRef<ActiveQueryRun | undefined>(undefined);
-  const previousSourceId = useRef(sourceId);
+  const [previousSession, setPreviousSession] = useState({ sourceId, sessionKey });
   const sourceRevision = useRef(0);
   const stopResizeRef = useRef<(() => void) | undefined>(undefined);
   const projectHandoff = session.origin?.kind === "project" ? session.origin.handoff : undefined;
@@ -178,8 +189,9 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }, [targetKey]);
   if (ddlPreview && !activeDdlPreview) setDdlPreview(undefined);
 
-  if (previousSourceId.current !== sourceId) {
-    previousSourceId.current = sourceId;
+  if (previousSession.sourceId !== sourceId || previousSession.sessionKey !== sessionKey) {
+    const sourceChanged = previousSession.sourceId !== sourceId;
+    setPreviousSession({ sourceId, sessionKey });
     setDrafting(seedId !== undefined);
     setSaveName(undefined);
     setSaveFeedback(undefined);
@@ -191,18 +203,40 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     setLastExecutionRefs(undefined);
     setGeneratedRequest(undefined);
     setOntologyChoice(undefined);
-    setSession(resetQueryOutput(loadQuerySession(sessionKey), sourceId, sourceChangedMessage));
+    const loaded = loadQuerySession(sessionKey);
+    setSession(
+      sourceChanged || loaded.outputSourceId !== sourceId
+        ? resetQueryOutput(loaded, sourceId, sourceChangedMessage)
+        : loaded,
+    );
   } else if (savedQuery && savedQueries && !savedQueries.some((query) => query.id === savedQuery.id)) {
     setSession({ ...session, savedQuery: undefined });
     setSaveName(undefined);
     setSaveFeedback(undefined);
   }
   useEffect(() => { saveQuerySession(sessionKey, session); }, [sessionKey, session]);
+  const matchingSavedQuery = savedQuery ? savedQueries?.find((query) => query.id === savedQuery.id) : undefined;
+  const isDirty = savedQuery
+    ? (matchingSavedQuery ? session.draft !== matchingSavedQuery.sql : Boolean(session.draft.trim()))
+    : Boolean(session.draft.trim());
+  const notifyDirty = useEffectEvent((dirty: boolean) => { onDirtyChange?.(dirty); });
+  useEffect(() => {
+    if (workbenchTabMode === "ai-canvas") return;
+    notifyDirty(isDirty);
+  }, [isDirty, sessionKey, workbenchTabMode]);
+  const notifySavedQuery = useEffectEvent((saved?: Pick<SavedQuery, "id" | "name">) => { onSavedQueryChange?.(saved); });
+  const savedQueryId = savedQuery?.id;
+  const savedQueryName = savedQuery?.name;
+  useEffect(() => {
+    if (workbenchTabMode === "ai-canvas") return;
+    notifySavedQuery(savedQueryId && savedQueryName ? { id: savedQueryId, name: savedQueryName } : undefined);
+  }, [savedQueryId, savedQueryName, sessionKey, workbenchTabMode]);
+  const resultPinOwner = `sql-editor-output:${sessionKey}`;
   useEffect(() => {
     const ids = lastExecutionRefs?.sourceId === sourceId ? lastExecutionRefs.refs.map((r) => r.resultId) : [];
-    queryResultStore.pinResults("sql-editor-output", ids);
-    return () => { queryResultStore.unpinOwner("sql-editor-output"); };
-  }, [lastExecutionRefs, sourceId]);
+    queryResultStore.pinResults(resultPinOwner, ids);
+    return () => { queryResultStore.unpinOwner(resultPinOwner); };
+  }, [lastExecutionRefs, resultPinOwner, sourceId]);
   useEffect(() => {
     if (!snapshot || !desktopReady) return;
     let active = true;
@@ -678,8 +712,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       }}>{bt("savedQueries.recoverUnboundDraft", { database: snapshot.database.name })}</button>
     </div>}
     {!nonSqlTab && appliedDraft && appliedDraft.sourceId === sourceId && appliedDraft.snapshotId === snapshot?.id && session.draft === appliedDraft.sql ? <div className="query-draft-notice" role="status"><span>{bt("business.aIDraftReviewTheSQLThenChooseRunWhen")}</span><button type="button" onClick={() => { setSession((current) => ({ ...current, draft: appliedDraft.previous, origin: appliedDraft.previousOrigin })); setAppliedDraft(undefined); editorRef.current?.focus(); }}>{bt("business.undoReplacement")}</button></div> : null}
-    <div className="query-editor-heading">
-      <div className="query-input-tabs" role="tablist" aria-label={bt("business.queryInput")} onKeyDown={(event) => {
+    {(!workbenchTabMode || drafting || (!nonSqlTab && savedQuery && onSaveQuery) || (!showingOntology && (Boolean(ontologyScopeKey && ontology?.entries.length) || (!drafting && (onSaveQuery || onOpenProjectFile || onSendToAgent))))) && <div className="query-editor-heading">
+      {!workbenchTabMode ? <div className="query-input-tabs" role="tablist" aria-label={bt("business.queryInput")} onKeyDown={(event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const inputTabs: Array<"sql" | "draft" | "ontology"> = ["sql"];
@@ -705,7 +739,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         <button ref={editorTabRef} type="button" role="tab" id={`${editorId}-sql`} aria-controls={`${editorId}-sql-panel`} aria-selected={!nonSqlTab} tabIndex={nonSqlTab ? -1 : 0} onClick={() => { onOntologyActiveChange?.(false); showEditor(); }}>{bt("business.sQLEditor")}</button>
         {canOpenCanvas ? <button ref={draftTabRef} type="button" role="tab" id={`${editorId}-draft`} aria-controls={`${editorId}-draft-panel`} aria-selected={drafting} tabIndex={drafting ? 0 : -1} onClick={() => { onOntologyActiveChange?.(false); setDrafting(true); setFocusOutput(false); }}><ActionIcon name="ai" />{bt("agent.aiCanvasTab")}</button> : null}
         {ontologyPanel ? <button ref={ontologyTabRef} type="button" role="tab" id={`${editorId}-ontology`} aria-controls={`${editorId}-ontology-panel`} aria-selected={showingOntology} tabIndex={showingOntology ? 0 : -1} onClick={() => { setDrafting(false); setFocusOutput(false); onOntologyActiveChange?.(true); }}><ActionIcon name="relationships" />{bt("ontology.title")}</button> : null}
-      </div>
+      </div> : null}
       {drafting && <span className="query-editor-hint">{bt("business.generateADraftThenReviewItInSQLEditor")}</span>}
       {!nonSqlTab && savedQuery && onSaveQuery && <button type="button" className="query-document-name" disabled={!canSave}
         title={bt("savedQueries.renameNamed", { value0: savedQuery.name })} aria-label={bt("savedQueries.renameNamed", { value0: savedQuery.name })} onClick={openNameDialog}>
@@ -727,7 +761,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
             generatedFrom={session.origin?.kind === "ontology" && session.origin.sql === session.draft ? session.origin.target : undefined}
             onOpen={onOpenProjectFile} />}
       </div>}
-    </div>
+    </div>}
     {!nonSqlTab && saveName === undefined && saveFeedback && <div className="query-save-feedback" role={saveFeedback === "saved" ? "status" : "alert"}>
       <ActionIcon name={saveFeedback === "saved" ? "check" : "warning"} />{bt(`savedQueries.${saveFeedback}`)}
     </div>}
@@ -736,13 +770,13 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       {session.origin?.kind === "project" && session.origin.sql !== session.draft ? ` · ${bt("codeView.edited")}` : ""}
     </small>}
     <div className="query-input-pane">
-      <div className="query-editor-pane" role="tabpanel" id={`${editorId}-sql-panel`} aria-labelledby={`${editorId}-sql`} hidden={nonSqlTab}>
+      {workbenchTabMode !== "ai-canvas" ? <div className="query-editor-pane" role={workbenchTabMode ? undefined : "tabpanel"} id={workbenchTabMode ? undefined : `${editorId}-sql-panel`} aria-labelledby={workbenchTabMode ? undefined : `${editorId}-sql`} hidden={nonSqlTab}>
         <SqlEditor key={sessionKey} ref={editorRef} value={session.draft} snapshot={snapshot}
           onChange={(draft) => { setSaveFeedback(undefined); setSession((current) => ({ ...current, draft })); }}
           onSelectionChange={(selection) => setExecutionSelection(selection ? { ...selection, sessionKey } : undefined)}
           onRun={(sqlText) => void run(sqlText)} executing={executing} disabled={!desktopReady || editorBlocked} ddlEngine={ddlEngine} onStop={stopQuery} />
-      </div>
-      {canOpenCanvas && snapshot && settings && semantics ? <div className="query-draft-pane" role="tabpanel" id={`${editorId}-draft-panel`} aria-labelledby={`${editorId}-draft`} hidden={!drafting}><QueryDraftPanel platform={platform} snapshot={snapshot} settings={settings} semantics={semantics} seed={draftSeed} initialTable={selectedTable} canDraftSql={canDraftSql} execution={draftExecution?.sourceId === sourceId && draftExecution.snapshotId === snapshot.id ? draftExecution : undefined} onOpenSettings={() => onOpenAiSettings?.()} onLocateTable={onLocateTable} onLocateColumn={onLocateColumn} onCreateRelationship={onCreateRelationship} ontologyEntries={ontology?.entries} onOpenOntology={(id) => { if (ontologyScopeKey) setOntologyChoice({ scopeKey: ontologyScopeKey, matches: [id] }); }} onReviewOntology={(id) => ontology?.review(id)} onResolveOntology={openMatchingOntology} ontologyLoading={ontology?.loading} onUseSql={(sql, turnId) => setGeneratedRequest({ sourceId, snapshotId: snapshot.id, sql, binding: draftBinding, turnId })} onRunSql={desktopReady ? (sql, turnId) => void runCanvasSql(sql, turnId) : undefined} runningTurnId={runningCanvasTurnId} onStopRun={stopQuery} /></div> : null}
+      </div> : null}
+      {workbenchTabMode !== "sql" && canOpenCanvas && snapshot && settings && semantics ? <div className="query-draft-pane" role={workbenchTabMode ? undefined : "tabpanel"} id={workbenchTabMode ? undefined : `${editorId}-draft-panel`} aria-labelledby={workbenchTabMode ? undefined : `${editorId}-draft`} hidden={!drafting}><QueryDraftPanel platform={platform} snapshot={snapshot} settings={settings} semantics={semantics} seed={draftSeed} initialTable={selectedTable} canDraftSql={canDraftSql} execution={draftExecution?.sourceId === sourceId && draftExecution.snapshotId === snapshot.id ? draftExecution : undefined} onOpenSettings={() => onOpenAiSettings?.()} onLocateTable={onLocateTable} onLocateColumn={onLocateColumn} onCreateRelationship={onCreateRelationship} ontologyEntries={ontology?.entries} onOpenOntology={(id) => { if (ontologyScopeKey) setOntologyChoice({ scopeKey: ontologyScopeKey, matches: [id] }); }} onReviewOntology={(id) => ontology?.review(id)} onResolveOntology={openMatchingOntology} ontologyLoading={ontology?.loading} onUseSql={(sql, turnId) => { if (onOpenSqlFromCanvas) onOpenSqlFromCanvas(sql, { turnId }); else setGeneratedRequest({ sourceId, snapshotId: snapshot.id, sql, binding: draftBinding, turnId }); }} onRunSql={desktopReady ? (sql, turnId) => void runCanvasSql(sql, turnId) : undefined} runningTurnId={runningCanvasTurnId} onStopRun={stopQuery} /></div> : null}
       {ontologyPanel ? <div className="query-ontology-pane" role="tabpanel" id={`${editorId}-ontology-panel`} aria-labelledby={`${editorId}-ontology`} hidden={!showingOntology}>{ontologyPanel}</div> : null}
     </div>
     <div className="query-result-resizer" hidden={nonSqlTab} role="separator" aria-label={bt("business.resizeQueryResults")} aria-orientation="horizontal" aria-valuemin={120} aria-valuemax={650} aria-valuenow={session.resultHeight} tabIndex={0} onMouseDown={beginResultResize} onKeyDown={(event) => {
@@ -785,7 +819,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
                 trace: [],
               });
               queryAgentStore.selectTurn(sourceId, created.turnId);
-              setDrafting(true);
+              if (onOpenAiCanvas) onOpenAiCanvas();
+              else setDrafting(true);
             }}>
               <ActionIcon name="ai" />
               <span>{bt("agent.addResultToCanvas")}</span>
@@ -808,7 +843,15 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       onUse={(draft, target) => {
         if (activeOntologyScope.current !== ontologyScopeKey) return;
         setOntologyChoice(undefined);
-        loadRequestedQuery(draft.sql, false, { kind: "ontology", sql: draft.sql, target });
+        const origin: DraftOrigin = { kind: "ontology", sql: draft.sql, target };
+        if (workbenchTabMode === "ai-canvas" && onOpenSqlFromCanvas) {
+          const definitionName = draft.definitionName
+            || ontology.entries.find((entry) => entry.id === target.id)?.definition.name;
+          onOpenSqlFromCanvas(draft.sql, { title: definitionName, origin });
+          closeOpen();
+          return;
+        }
+        loadRequestedQuery(draft.sql, false, origin);
       }} />}
     {saveName !== undefined && onSaveQuery && !pendingOpen ? <ModalSurface label={bt(savedQuery ? "savedQueries.rename" : "savedQueries.save")} onDismiss={closeSaveQuery}><div className="query-dialog-backdrop" role="presentation"><form className="query-dialog query-name-dialog ds-surface" onSubmit={(event) => { event.preventDefault(); persistQuery(saveName); }}>
       <h3>{bt(savedQuery ? "savedQueries.rename" : "savedQueries.save")}</h3>

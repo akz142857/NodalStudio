@@ -6,7 +6,6 @@ import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
 import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
-import { capabilityMessages } from "./i18n/capabilities";
 import { I18nProvider, useI18n, useEventTranslator } from "./i18n";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -23,29 +22,27 @@ import { IconButton } from "./components/IconButton";
 import { ConnectionFolderToolbarButton } from "./components/ConnectionFolderToolbarButton";
 import type { ConnectionSyncErrorMessage } from "./components/connection-sync-messages";
 import { useOperation } from "./components/use-operation";
-import { currentCapabilityTarget, resolveCapability } from "./platform/capabilities";
+import { resolveCapability } from "./platform/capabilities";
 import { SchemaCanvas, type CanvasLocateRequest } from "./components/SchemaCanvas";
 import { ChangesEmptyState } from "./components/ChangesEmptyState";
 import { SchemaChangesPanel } from "./components/SchemaChangesPanel";
 import { SchemaChangesDiagram } from "./components/SchemaChangesDiagram";
 import { SchemaTree } from "./components/SchemaTree";
-import { SqliteTableWorkspace } from "./components/SqliteTableWorkspace";
 import { useTableRowCounts } from "./components/use-table-row-counts";
 import { DEFAULT_ROW_PANEL_WIDTH, clearTableDataPreferences, readRowPanelWidth, saveRowPanelWidth } from "./platform/table-data-preferences";
-import { TableDataPreview } from "./components/TableDataPreview";
 import { TableDdlDialog } from "./components/TableDdlDialog";
 import { EmptyState } from "./design-system/EmptyState";
 import { DatabaseExportDialog, type DatabaseExportTarget } from "./components/DatabaseExportDialog";
+import { DatabaseWorkbench } from "./components/database/DatabaseWorkbench";
+import { createDatabaseWorkbenchStore, useDatabaseWorkbenchStore } from "./components/database/database-workbench-store";
 import { SchemaReportExportAction } from "./components/SchemaReportExportAction";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
 import { useResolvedTheme } from "./design-system/theme";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewTabShortcut, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
-import type { OpenQueryRequest } from "./components/query/QueryPage";
-import { QuickQueryDock } from "./components/query/QuickQueryDock";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
 import { isSavedConnection, isServerConnection, propagateServerSafetyToChildren } from "./platform/database-server";
@@ -57,8 +54,8 @@ import { domainMembershipAddition } from "./graph/table-selection";
 import { collectModelTableChanges, modelTableKey } from "./graph/model-table-changes";
 import { getPlatform } from "./platform";
 import { schemaDdlTarget, schemaDdlTargetKey, type SchemaDdlTarget } from "./platform/schema-ddl";
-import { sqliteTableSourceKey, type SqliteTableTarget } from "./platform/sqlite-table";
-import { ontologyDefinitionsKey, requiresNewerMySqlForOntology } from "./platform/ontology-types";
+import { sqliteTableSourceKey } from "./platform/sqlite-table";
+import { ontologyDefinitionsKey, requiresNewerMySqlForOntology, type ConfirmedDefinition } from "./platform/ontology-types";
 import type {
   AppSettings,
   CaptureSnapshotResult,
@@ -66,7 +63,6 @@ import type {
   DataSourceSettings,
   DatabaseSnapshot,
   EffectiveSettings,
-  QueryExecutionResult,
   SavedView,
   SchemaChangeSet,
   SemanticBundle,
@@ -83,7 +79,6 @@ import { UpdateBanner } from "./components/settings/UpdateBanner";
 
 const platform = getPlatform();
 const SettingsPage = lazy(() => import("./components/SettingsPage").then((module) => ({ default: module.SettingsPage })));
-const QueryPage = lazy(() => import("./components/query/QueryPage").then((module) => ({ default: module.QueryPage })));
 const ChangeReviewWorkspace = lazy(() => import("./components/change-review/ChangeReviewWorkspace").then((module) => ({ default: module.ChangeReviewWorkspace })));
 const OntologyWorkspace = lazy(() => import("./components/ontology/OntologyWorkspace").then((module) => ({ default: module.OntologyWorkspace })));
 const CodeReviewWorkspace = lazy(() => import("./components/code-view/CodeReviewWorkspace").then((module) => ({ default: module.CodeReviewWorkspace })));
@@ -91,8 +86,7 @@ const TerminalWorkspace = lazy(() => import("./components/terminal/TerminalWorks
 const AgentsWorkspace = lazy(() => import("./components/agents/AgentsWorkspace").then((module) => ({ default: module.AgentsWorkspace })));
 const DdlImportPanel = lazy(() => import("./components/DdlImportPanel").then((module) => ({ default: module.DdlImportPanel })));
 
-type ViewMode = "explore" | "database" | "query" | "changes" | "code" | "terminal" | "agents";
-type OpenSqliteTable = { target: SqliteTableTarget; binding: string; key: string; retain?: boolean };
+type ViewMode = "explore" | "database" | "changes" | "code" | "terminal" | "agents";
 type AppNotice = { id: string; title: string; message: string; createdAt: string; settingsCategory?: SettingsCategory };
 
 function noticeReason(reason: unknown): string {
@@ -131,13 +125,14 @@ export function App() {
   const latestWorkspace = useRef<{ snapshot: DatabaseSnapshot; view?: SavedView } | undefined>(undefined);
   const [changeSet, setChangeSet] = useState<SchemaChangeSet>();
   const [mode, setMode] = useState<ViewMode>("explore");
-  const [querySubView, setQuerySubView] = useState<"sql" | "ontology">("sql");
+  const [modelSubView, setModelSubView] = useState<"er" | "ontology">("er");
+  const [workbenchStore] = useState(createDatabaseWorkbenchStore);
   const viewMode = mode === "changes" ? "explore" : mode;
   const [preflightOpen, restorePreflightOpen] = useState(false);
   const [preflightMounted, setPreflightMounted] = useState(false);
   const [preflightDetailsExpanded, setPreflightDetailsExpanded] = useState(true);
   const [preflightDetailHost, setPreflightDetailHost] = useState<HTMLDivElement | null>(null);
-  const setPreflightOpen = useCallback((open: boolean) => { if (open) { setPreflightMounted(true); setMode("explore"); } restorePreflightOpen(open); }, []);
+  const setPreflightOpen = useCallback((open: boolean) => { if (open) { setPreflightMounted(true); setModelSubView("er"); setMode("explore"); } restorePreflightOpen(open); }, []);
   const [ddlPreviewOpen, setDdlActive] = useState(false);
   const [ddlMounted, setDdlMounted] = useState(false);
   const ddlTrigger = useRef<HTMLElement | null>(null);
@@ -165,7 +160,6 @@ export function App() {
   const [relationshipSearch, setRelationshipSearch] = useState<{ snapshot: DatabaseSnapshot; mode: ViewMode; table: TableDefinition; question: string }>();
   const [explainRequest, setExplainRequest] = useState(0);
   const [objectDocument, setObjectDocument] = useState<{ snapshot: DatabaseSnapshot; key: ObjectKey }>();
-  const [databaseObjectSelection, setDatabaseObjectSelection] = useState<{ sourceId: string; key: ObjectKey; definition: boolean }>();
   const [selectedTable, setSelectedTable] = useState<TableDefinition>();
   const [columnFocus, setColumnFocus] = useState<{ snapshot: DatabaseSnapshot | undefined; table: TableDefinition; name: string }>();
   const [semanticsSettledSnapshot, setSemanticsSettledSnapshot] = useState<DatabaseSnapshot>();
@@ -256,25 +250,14 @@ export function App() {
   const workspaceTools = useRef<HTMLDivElement>(null);
   const workspaceToolsId = useId();
   const [queryDraftSeed, setQueryDraftSeed] = useState<QueryDraftSeed>();
-  const [openQueryRequest, setOpenQueryRequest] = useState<OpenQueryRequest>();
   const [savedQueryCatalog, setSavedQueryCatalog] = useState<{ sourceId: string; queries: SavedQuery[] }>();
-  const [quickQueryView, setQuickQueryView] = useState<{ scope?: string; result?: { result: QueryExecutionResult; sql: string }; reset: number }>({ reset: 0 });
-  const [sqliteEditors, setSqliteEditors] = useState<OpenSqliteTable[]>([]);
-  const retainSqliteEditor = useCallback((target: SqliteTableTarget, binding: string, retain: boolean) => {
-    const key = JSON.stringify([target.sourceId, binding, target.table]);
-    setSqliteEditors((current) => {
-      const entry = current.find((editor) => editor.key === key);
-      if (!entry || Boolean(entry.retain) === retain) return current;
-      return current.map((editor) => editor === entry ? { ...editor, retain } : editor);
-    });
-  }, []);
   const [rowPanelWidth, setRowPanelWidth] = useState(readRowPanelWidth);
   const resizeRowPanel = useCallback((width: number) => {
     setRowPanelWidth(width);
     saveRowPanelWidth(width);
   }, []);
   const [databaseExport, setDatabaseExport] = useState<{ snapshot: DatabaseSnapshot; target: DatabaseExportTarget }>();
-  const [showTableDdl, setShowTableDdl] = useState<string>();
+  const [tableDdlTarget, setTableDdlTarget] = useState<{ sourceId: string; table: TableDefinition }>();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const codeSearchAnchor = useRef<HTMLButtonElement>(null);
   const autoConnectAttempted = useRef(false);
@@ -330,14 +313,22 @@ export function App() {
     return () => window.removeEventListener("nodalstudio:change-review", openReview);
   }, [setPreflightOpen]);
   const queryCapability = resolveCapability("read-only-query", runtime.data?.kind, snapshot?.database.databaseType);
-  const queryTarget = currentCapabilityTarget(runtime.data?.kind, snapshot?.database.databaseType);
-  const queryScope = queryTarget ? t(capabilityMessages["read-only-query"].targets[queryTarget]) : t("navigation.query.unknown");
   const querySupported = Boolean(snapshot) && queryCapability.status === "supported";
   const sourceId = snapshot?.sourceId;
   const savedQueries = useMemo(() => sourceId
     ? (savedQueryCatalog?.sourceId === sourceId ? savedQueryCatalog.queries : listSavedQueries(sourceId)) : [], [savedQueryCatalog, sourceId]);
-  const databaseObject = useMemo(() => databaseObjectSelection && databaseObjectSelection.sourceId === snapshot?.sourceId
-    ? findDocumentObject(snapshot, databaseObjectSelection.key) : undefined, [databaseObjectSelection, snapshot]);
+  const activeDatabaseTab = useDatabaseWorkbenchStore(workbenchStore, (state) => {
+    if (!sourceId) return undefined;
+    const stack = state.stacksBySource[sourceId];
+    return stack?.activeTabId ? stack.tabs.find((tab) => tab.id === stack.activeTabId) : undefined;
+  });
+  const activeDatabaseTable = useMemo(() => (
+    activeDatabaseTab?.kind === "table" && snapshot
+      ? snapshot.schemas.find((schema) => schema.name === activeDatabaseTab.schema)?.tables.find((table) => table.key.name === activeDatabaseTab.name)
+      : undefined
+  ), [activeDatabaseTab, snapshot]);
+  const activeDatabaseObjectKey = activeDatabaseTab?.kind === "object" ? activeDatabaseTab.key : undefined;
+  const inSqlEditor = mode === "database" && activeDatabaseTab?.kind === "sql";
   const activeProfile = dataSources.find((source) => source.id === snapshot?.sourceId);
   const activeParentServer = activeProfile?.serverSourceId
     ? dataSources.find((source) => source.id === activeProfile.serverSourceId)
@@ -368,25 +359,14 @@ export function App() {
     ? snapshot.schemas.find((schema) => schema.name === selectedTable.key.schema)?.tables.find((table) => table.key.name === selectedTable.key.name)
     : undefined;
   const browsableTable = querySupported && !historyPreview ? currentTable : undefined;
-  const browsableView = querySupported && !historyPreview && databaseObject && "materialized" in databaseObject && !databaseObjectSelection?.definition
-    ? databaseObject : undefined;
-  const databaseDocument = browsableView ? undefined : databaseObject;
-  const previewRelation = browsableView ?? browsableTable;
-  const quickQueryRelation = mode === "database" && !databaseDocument ? previewRelation : undefined;
-  const quickQueryScope = quickQueryRelation && JSON.stringify([sourceId, activeProfile?.updatedAt, quickQueryRelation.key]);
-  const tableDdlScope = mode === "database" && !databaseObject && browsableTable && countProfile ? quickQueryScope : undefined;
-  const openTableDdl = tableDdlScope ? () => setShowTableDdl(tableDdlScope) : undefined;
-  if (showTableDdl && showTableDdl !== tableDdlScope) setShowTableDdl(undefined);
-  if (quickQueryView.scope !== quickQueryScope) setQuickQueryView({ scope: quickQueryScope, reset: 0 });
-  const quickQueryResult = quickQueryView.scope === quickQueryScope ? quickQueryView.result : undefined;
-  const activeSqliteEditor = liveSqlite && browsableTable?.key.schema === "main"
-    && !browsableTable.sqlite?.virtualTable && !browsableTable.sqlite?.columnsUnavailable
-    ? sqliteEditors.find((editor) => editor.target.sourceId === snapshot?.sourceId
-      && editor.binding === sqliteBinding && editor.target.table === browsableTable.key.name) : undefined;
-  const modelInspectorVisible = mode !== "database" && mode !== "code" && mode !== "terminal" && mode !== "agents" && !(mode === "query" && querySubView === "ontology");
+  if (tableDdlTarget && (tableDdlTarget.sourceId !== sourceId || mode !== "database" || !countProfile)) {
+    setTableDdlTarget(undefined);
+  }
   const ontologySnapshot = runtime.data?.kind === "desktop" && !historyPreview ? snapshot : undefined;
   const ontologyRequiresNewerMySql = ontologySnapshot && requiresNewerMySqlForOntology(ontologySnapshot.database);
-  const queryOntologyScope = mode === "query" && ontologySnapshot && !ontologyRequiresNewerMySql
+  const showingModelOntology = mode === "explore" && modelSubView === "ontology" && Boolean(ontologySnapshot);
+  const modelInspectorVisible = mode !== "database" && mode !== "code" && mode !== "terminal" && mode !== "agents" && !showingModelOntology;
+  const queryOntologyScope = (mode === "database" || mode === "agents") && ontologySnapshot && !ontologyRequiresNewerMySql
     ? { sourceId: ontologySnapshot.sourceId, snapshotId: ontologySnapshot.id } : undefined;
   const queryOntology = useOntologyDefinitions(platform, queryOntologyScope);
   const ontologyDefinitionId = ontologySelection?.sourceId === ontologySnapshot?.sourceId ? ontologySelection?.id : undefined;
@@ -453,7 +433,7 @@ export function App() {
   const locateTable = useCallback((table: TableDefinition) => {
     if (!snapshot) return;
     setObjectDocument(undefined);
-    setDatabaseObjectSelection(undefined);
+    setModelSubView("er");
     setMode("explore");
     setRelationshipSearch(undefined);
     setPreflightOpen(false);
@@ -468,7 +448,7 @@ export function App() {
   const locateColumn = useCallback((table: TableDefinition, columnName: string) => {
     if (!snapshot) return;
     setObjectDocument(undefined);
-    setDatabaseObjectSelection(undefined);
+    setModelSubView("er");
     setMode("explore");
     setRelationshipSearch(undefined);
     setPreflightOpen(false);
@@ -493,7 +473,6 @@ export function App() {
   }, [setRightPanel]);
   const inspectTable = useCallback((table: TableDefinition | undefined, columnName?: string) => {
     setSelectedTable(table);
-    setDatabaseObjectSelection(undefined);
     setLocateRequest(undefined);
     setColumnFocus(table && columnName ? { snapshot, table, name: columnName } : undefined);
     if (table && modelTableChanges?.has(modelTableKey(table.key))) revealModelTableChanges();
@@ -547,7 +526,11 @@ export function App() {
       if (!active) return;
       void syncRefreshRef.current();
       void queryClient.invalidateQueries({ queryKey: ["connection-folder-status"] });
-      void rehydrateWorkspaceRecordsFromSqlite();
+      void rehydrateWorkspaceRecordsFromSqlite().then(() => {
+        if (!active) return;
+        const currentSourceId = domainWorkspace.current.snapshot?.sourceId;
+        if (currentSourceId) workbenchStore.getState().ensureSource(currentSourceId);
+      });
       window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
     }).then((dispose) => {
       if (active) unlisten = dispose;
@@ -557,7 +540,7 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [queryClient, runtime.data?.kind]);
+  }, [queryClient, runtime.data?.kind, workbenchStore]);
   const loadSemantics = useCallback(() => {
     if (!snapshot || activeSemanticSession.current !== semanticSession) return Promise.resolve();
     const request = ++semanticRequest.current;
@@ -607,7 +590,7 @@ export function App() {
     const sameSource = snapshot?.sourceId === result.snapshot.sourceId;
     setHistoryPreview(false);
     setSnapshot(result.snapshot);
-    if (!preserveMode || !sameSource) setDatabaseObjectSelection(undefined);
+    workbenchStore.getState().ensureSource(result.snapshot.sourceId);
     setChangeSet(result.changeSet ?? undefined);
     setChangesView("list");
     if (!preserveMode) setMode("explore");
@@ -620,7 +603,7 @@ export function App() {
       setSemanticsSnapshot(undefined);
       setSemanticsSettledSnapshot(undefined);
       setSavedView(undefined);
-      setOpenQueryRequest(undefined);
+      setModelSubView("er");
       setQueryDraftSeed(undefined);
     }
     else if (historyPreview) setSavedView(latestWorkspace.current?.view);
@@ -640,20 +623,19 @@ export function App() {
         createdAt: new Date().toISOString(),
       });
     }
-  }, [publishNotice, settings.app.notifications, settings.source?.refresh.changeNotifications, snapshot?.sourceId, savedView, historyPreview, translate]);
+  }, [publishNotice, settings.app.notifications, settings.source?.refresh.changeNotifications, snapshot?.sourceId, savedView, historyPreview, translate, workbenchStore]);
 
   const clearOpenDatabase = useCallback(() => {
     setSnapshot(undefined);
     setChangeSet(undefined);
     setHistoryPreview(false);
-    setDatabaseObjectSelection(undefined);
+    setModelSubView("er");
     setSelectedTable(undefined);
     setLocateRequest(undefined);
     setSavedView(undefined);
     setSemantics(emptySemantics);
     setSemanticsSnapshot(undefined);
     setSemanticsSettledSnapshot(undefined);
-    setOpenQueryRequest(undefined);
     setQueryDraftSeed(undefined);
     setPreflightOpen(false);
     latestWorkspace.current = undefined;
@@ -713,7 +695,7 @@ export function App() {
         void queryClient.invalidateQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) });
       }
       if (isCurrent() && result.stored && visible.snapshot === snapshot) {
-        handleCapture(result, currentReview || visible.mode === "database" || visible.mode === "explore" || visible.mode === "query");
+        handleCapture(result, currentReview || visible.mode === "database" || visible.mode === "explore");
         if (trigger === "manual") void queryClient.invalidateQueries({ queryKey: ["table-row-estimates", snapshot.sourceId] });
         if (sqliteBinding) void queryClient.invalidateQueries({ queryKey: sqliteTableSourceKey(snapshot.sourceId, sqliteBinding) });
       }
@@ -732,8 +714,16 @@ export function App() {
   }, [refreshActive, runtime.data?.kind, settings.source?.refresh, snapshot]);
 
   useEffect(() => {
-    void hydrateWorkspaceRecordsFromSqlite();
-  }, []);
+    let active = true;
+    void hydrateWorkspaceRecordsFromSqlite().then(() => {
+      if (!active) return;
+      const currentSourceId = domainWorkspace.current.snapshot?.sourceId;
+      if (currentSourceId) workbenchStore.getState().ensureSource(currentSourceId);
+    });
+    return () => {
+      active = false;
+    };
+  }, [workbenchStore]);
 
   useEffect(() => {
     let active = true;
@@ -1150,8 +1140,7 @@ export function App() {
   }
 
   function openLatestModel(latest: DatabaseSnapshot) {
-    setSnapshot(latest); setHistoryPreview(false); setChangeSet(undefined); setMode("explore");
-    setDatabaseObjectSelection(undefined);
+    setSnapshot(latest); setHistoryPreview(false); setChangeSet(undefined); setModelSubView("er"); setMode("explore");
     setSavedView(latestWorkspace.current?.snapshot.sourceId === latest.sourceId ? latestWorkspace.current.view : undefined);
     setQuery(""); setSelectedTable(undefined); setLocateRequest(undefined);
   }
@@ -1162,12 +1151,12 @@ export function App() {
       return;
     }
     rememberLatestWorkspace();
-    setDatabaseObjectSelection(undefined);
     setHistoryPreview(true);
     setSnapshot(historySnapshot);
     setChangeSet(undefined);
     // Viewing an older snapshot is the ordinary canvas with different data, not
     // a mode of its own — "history" never had a branch in the main area.
+    setModelSubView("er");
     setMode("explore");
     setSelectedTable(undefined);
     setLocateRequest(undefined);
@@ -1176,7 +1165,6 @@ export function App() {
 
   function handleComparison(afterSnapshot: DatabaseSnapshot, comparison: SchemaChangeSet) {
     rememberLatestWorkspace();
-    setDatabaseObjectSelection(undefined);
     setHistoryPreview(true);
     setSnapshot(afterSnapshot);
     setChangeSet(comparison);
@@ -1189,24 +1177,27 @@ export function App() {
   }
 
   const openTableInQuery = useCallback((table: TableDefinition) => {
-    if (!querySupported) return;
+    if (!snapshot || !querySupported) return;
     setPreflightOpen(false);
     setLocateRequest(undefined);
     setSearchOpen(false);
     setRelationshipSearch(undefined);
     setQueryDraftSeed(undefined);
-    setOpenQueryRequest({ id: Date.now(), sourceId, sql: tablePreviewSql(table, 100, snapshot?.database.databaseType) });
-    setMode("query");
-  }, [querySupported, snapshot?.database.databaseType, sourceId, setPreflightOpen, setSearchOpen]);
+    workbenchStore.getState().openSqlTab(snapshot.sourceId, {
+      title: table.key.name,
+      sql: tablePreviewSql(table, 100, snapshot.database.databaseType),
+    });
+    setMode("database");
+  }, [querySupported, snapshot, setPreflightOpen, setSearchOpen, workbenchStore]);
 
   function draftFromContext(seed: Omit<QueryDraftSeed, "id">) {
     if (seed.sourceId !== snapshot?.sourceId || seed.snapshotId !== snapshot.id) return;
     setQueryDraftSeed({ ...seed, id: Date.now() });
     setSearchOpen(false);
     setRelationshipSearch(undefined);
-    setOpenQueryRequest(undefined);
     setPreflightOpen(false);
-    setMode("query");
+    workbenchStore.getState().openAiCanvasTab(seed.sourceId, { title: t("databaseWorkbench.aiCanvas") });
+    setMode("database");
   }
 
   function showRelatedTables(table: TableDefinition) {
@@ -1231,43 +1222,34 @@ export function App() {
     setPreflightOpen(false);
     setRelationshipSearch(undefined);
     setQueryDraftSeed(undefined);
-    setOpenQueryRequest({ id: Date.now(), sourceId, sql: query?.sql ?? "", kind: query ? "saved" : "new", savedQuery: query });
-    setQuerySubView("sql");
-    setMode("query");
+    workbenchStore.getState().openSqlTab(
+      sourceId,
+      query ? { savedQuery: { id: query.id, name: query.name }, sql: query.sql } : undefined,
+    );
+    setMode("database");
   }
 
   function deleteSavedQuery(query: SavedQuery) {
     if (!sourceId || !window.confirm(t("savedQueries.confirmDelete", { value0: query.name }))) return;
     if (deleteNamedQuery(sourceId, query.id)) {
       setSavedQueryCatalog({ sourceId, queries: listSavedQueries(sourceId) });
+      workbenchStore.getState().detachSavedQuery(sourceId, query.id);
       const workspace = queryWorkspaceKey(sourceId);
       const session = loadQuerySession(workspace);
       if (session.savedQuery?.id === query.id) saveQuerySession(workspace, { ...session, savedQuery: undefined });
     } else publishNotice({ id: "saved-query-delete", title: t("savedQueries.storageError"), message: query.name, createdAt: new Date().toISOString() });
   }
 
-  function openTable(table: TableDefinition) {
-    if (!snapshot || !querySupported || historyPreview) return;
+  function openTable(table: TableDefinition, pin = false) {
+    if (!snapshot || (runtime.data?.kind === "desktop" && (!querySupported || historyPreview))) return;
     setPreflightOpen(false);
     setLocateRequest(undefined);
     setQueryDraftSeed(undefined);
     setRelationshipSearch(undefined);
-    setOpenQueryRequest(undefined);
-    setDatabaseObjectSelection(undefined);
     setSelectedTable(table);
     setColumnFocus(undefined);
+    workbenchStore.getState().openTableTab(snapshot.sourceId, table.key.schema, table.key.name, { pin });
     setMode("database");
-    if (liveSqlite && sqliteBinding && table.key.schema === "main"
-      && !table.sqlite?.virtualTable && !table.sqlite?.columnsUnavailable) {
-      const target: SqliteTableTarget = { sourceId: snapshot.sourceId, table: table.key.name };
-      const key = JSON.stringify([target.sourceId, sqliteBinding, target.table]);
-      setSqliteEditors((current) => {
-        const retained = current.filter((editor) => editor.key === key || editor.retain);
-        return retained.some((editor) => editor.key === key) ? retained : [...retained, { target, binding: sqliteBinding, key }];
-      });
-    } else {
-      setSqliteEditors((current) => current.some((editor) => !editor.retain) ? current.filter((editor) => editor.retain) : current);
-    }
   }
 
   const documentObject = objectDocument && objectDocument.snapshot === snapshot ? findDocumentObject(snapshot, objectDocument.key) : undefined;
@@ -1280,23 +1262,22 @@ export function App() {
   const queryUnavailable = runtime.data?.kind === "web" || Boolean(snapshot && !querySupported);
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
-  const [[modelLabel, modelKey], [databaseLabel, databaseKey], [queryLabel, queryKey],
+  const [[modelLabel, modelKey], [databaseLabel, databaseKey],
     [codeLabel, codeKey], [terminalLabel, terminalKey], [agentsLabel, agentsKey]] = WORKSPACE_SHORTCUTS;
   const modelShortcut = desktopShortcuts ? modelKey : undefined;
   const databaseShortcut = desktopShortcuts ? databaseKey : undefined;
-  const queryShortcut = desktopShortcuts && !queryUnavailable ? queryKey : undefined;
   const codeWorkspaceShortcut = hasCodeWorkspace ? codeKey : undefined;
   const terminalWorkspaceShortcut = hasTerminalWorkspace ? terminalKey : undefined;
   const agentsShortcut = desktopShortcuts ? agentsKey : undefined;
   const workspaceBindings = [
-    ["open-model", modelShortcut], ["open-database", databaseShortcut], ["open-query", queryShortcut],
+    ["open-model", modelShortcut], ["open-database", databaseShortcut],
     ["open-code", codeWorkspaceShortcut], ["open-terminal", terminalWorkspaceShortcut], ["open-agents", agentsShortcut],
   ] as const;
   const workspaceShortcuts = desktopShortcuts ? WORKSPACE_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
-  const appShortcut = (binding?: string) => activeAppShortcut(binding, mode === "query", workspaceShortcuts);
+  const appShortcut = (binding?: string) => activeAppShortcut(binding, inSqlEditor, workspaceShortcuts);
   const settingsShortcut = appShortcut(bindings.openSettings);
   const refreshAvailable = Boolean(snapshot && runtime.data?.kind === "desktop" && refreshState !== "refreshing");
-  const canvasAvailable = Boolean(snapshot && !preflightOpen && !documentVisible
+  const canvasAvailable = Boolean(snapshot && !preflightOpen && !documentVisible && !showingModelOntology
     && (mode === "explore" || (mode === "changes" && reviewView === "history" && changeSet && changesView === "diagram")));
   const focusCanvasAvailable = canvasAvailable && Boolean(currentTable) && !activeRelationshipSearch;
   const toggleLeftSidebar = useCallback(() => setLeftPanel(value => ({ ...value, expanded: !value.expanded })), []);
@@ -1358,16 +1339,10 @@ export function App() {
     switchWorkspace("terminal");
   }
   function openAgentSqlInQuery(sql: string) {
-    if (queryUnavailable) return;
+    if (!snapshot || queryUnavailable) return;
     setQueryDraftSeed(undefined);
-    setOpenQueryRequest({
-      id: Date.now(),
-      sql,
-      sourceId: snapshot?.sourceId,
-      kind: "new",
-    });
-    setQuerySubView("sql");
-    switchWorkspace("query");
+    workbenchStore.getState().openSqlTab(snapshot.sourceId, { sql });
+    switchWorkspace("database");
   }
   function openDatabaseFromAgents() {
     setLeftPanel((current) => ({ ...current, expanded: true }));
@@ -1433,8 +1408,7 @@ export function App() {
       shortcut: modelShortcut },
     { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
       available: Boolean(ontologySnapshot) },
-    { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows 浏览数据", shortcut: databaseShortcut },
-    { id: "open-query", group: "view", icon: "viewer", label: t(queryLabel), keywords: "SQL editor 编辑器", available: !queryUnavailable, shortcut: queryShortcut },
+    { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows SQL query editor 浏览数据 查询 编辑器", shortcut: databaseShortcut },
     { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
       available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
     { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
@@ -1469,9 +1443,12 @@ export function App() {
   ];
 
   function switchWorkspace(next: Exclude<ViewMode, "changes">) {
-    if (next === "database" && !databaseObject && browsableTable) {
-      openTable(browsableTable);
-      return;
+    if (next === "database" && snapshot) {
+      const stack = workbenchStore.getState().ensureSource(snapshot.sourceId);
+      if (stack.tabs.length === 0 && browsableTable) {
+        openTable(browsableTable);
+        return;
+      }
     }
     setPreflightOpen(false);
     setRelationshipSearch(undefined);
@@ -1487,10 +1464,10 @@ export function App() {
       case "open-model": return switchWorkspace("explore");
       case "open-ontology":
         setOntologySelection(undefined);
-        setQuerySubView("ontology");
-        return switchWorkspace("query");
+        setObjectDocument(undefined);
+        setModelSubView("ontology");
+        return switchWorkspace("explore");
       case "open-database": return switchWorkspace("database");
-      case "open-query": return switchWorkspace("query");
       case "open-code": return openCodeReview();
       case "open-terminal": return openTerminal();
       case "open-agents": return switchWorkspace("agents");
@@ -1540,17 +1517,32 @@ export function App() {
     codeChord.current = 0;
     dispatchCodeShortcut(all ? "close-all-tabs" : "close-tab");
   }
-  function createTerminalTab() {
-    if (mode === "terminal" && hasTerminalWorkspace && !ddlPreviewOpen && !commandPaletteOpen
-      && !document.querySelector("dialog[open], [aria-modal='true'], .xterm:focus-within .composition-view.active")) {
+  function createWorkspaceTab() {
+    if (ddlPreviewOpen || commandPaletteOpen || document.querySelector("dialog[open], [aria-modal='true']")) return;
+    if (mode === "terminal" && hasTerminalWorkspace
+      && !document.querySelector(".xterm:focus-within .composition-view.active")) {
       window.dispatchEvent(new Event("nodalstudio:terminal-new-tab"));
+      return;
+    }
+    if (mode === "database" && desktopShortcuts && querySupported && !historyPreview && snapshot) {
+      window.dispatchEvent(new Event("nodalstudio:database-new-sql-tab"));
     }
   }
-  const nativeNewTerminalTab = useEffectEvent(createTerminalTab);
+  const nativeNewTab = useEffectEvent(createWorkspaceTab);
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
     if (mode === "terminal") {
       if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
         window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      }
+      return;
+    }
+    if (mode === "database") {
+      if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
+        const stack = snapshot ? workbenchStore.getState().stacksBySource[snapshot.sourceId] : undefined;
+        if (stack?.activeTabId) {
+          window.dispatchEvent(new Event("nodalstudio:database-close-tab"));
+          return;
+        }
       }
       return;
     }
@@ -1562,7 +1554,7 @@ export function App() {
   });
   useEffect(() => {
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
-    const unlistenNewTab = platform.onNativeNewTerminalTabShortcut?.(() => nativeNewTerminalTab());
+    const unlistenNewTab = platform.onNativeNewTabShortcut?.(() => nativeNewTab());
     return () => {
       void unlisten?.then((dispose) => dispose(), () => {});
       void unlistenNewTab?.then((dispose) => dispose(), () => {});
@@ -1602,7 +1594,7 @@ export function App() {
         }
         return;
       }
-      if (!/^[1-6]$/.test(event.key)) hide();
+      if (!/^[1-5]$/.test(event.key)) hide();
     };
     const handleKeyUp = (event: KeyboardEvent) => {
       if (event.key === modifierKey || (appleKeyboard ? !event.metaKey : !event.ctrlKey)) hide();
@@ -1632,7 +1624,27 @@ export function App() {
       if (inTerminal && event.keyCode === 229) return;
       if (mode === "terminal" && event.keyCode !== 229 && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
         event.preventDefault();
-        if (!event.repeat) createTerminalTab();
+        if (!event.repeat) createWorkspaceTab();
+        return;
+      }
+      if (mode === "database" && desktopShortcuts && matchesCodeShortcut(event, databaseNewTabShortcut(), appleKeyboard)) {
+        if (querySupported && !historyPreview && snapshot) {
+          event.preventDefault();
+          if (!event.repeat) createWorkspaceTab();
+        }
+        return;
+      }
+      if (mode === "database" && desktopShortcuts && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], appleKeyboard)) {
+        const stack = snapshot ? workbenchStore.getState().stacksBySource[snapshot.sourceId] : undefined;
+        if (stack?.activeTabId) {
+          event.preventDefault();
+          if (!event.repeat) window.dispatchEvent(new Event("nodalstudio:database-close-tab"));
+        }
+        return;
+      }
+      if (mode === "database" && desktopShortcuts && matchesCodeShortcut(event, CODE_SHORTCUTS["reopen-tab"], appleKeyboard)) {
+        event.preventDefault();
+        if (!event.repeat) window.dispatchEvent(new Event("nodalstudio:database-reopen-tab"));
         return;
       }
       if (mode === "code" && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], appleKeyboard)) {
@@ -1643,11 +1655,11 @@ export function App() {
       if (mode === "code" && !["Meta", "Control", "Shift", "Alt"].includes(event.key)) codeChord.current = 0;
       if (!event.metaKey && !event.ctrlKey) {
         if (inTerminal) return;
-        const codeWhileEditing = mode === "code" && (
+        const codeWhileEditing = (mode === "code" && (
           /^F\d+$/.test(event.key)
           || matchesCodeShortcut(event, CODE_SHORTCUTS["word-wrap"], appleKeyboard)
           || (!appleKeyboard && tabIndexShortcutDigit(event, false) !== null)
-        );
+        )) || (mode === "database" && desktopShortcuts && !appleKeyboard && tabIndexShortcutDigit(event, false) !== null);
         if (!codeWhileEditing
           && target?.closest("input, textarea, select, [contenteditable='true']")) return;
         if (event.key === "Enter" && target?.closest("button, a[href], summary, [role='button'], [role='tab'], [role='option']")) return;
@@ -1709,6 +1721,24 @@ export function App() {
         if (!event.repeat) runWorkspaceCommand("toggle-left");
         return;
       }
+      if (mode === "database" && desktopShortcuts && !event.repeat) {
+        const dbTabDigit = tabIndexShortcutDigit(event, appleKeyboard);
+        if (dbTabDigit !== null) {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent("nodalstudio:database-select-tab", {
+            detail: { index: dbTabDigit - 1, last: dbTabDigit === 9 },
+          }));
+          return;
+        }
+        const dbBracketDir = tabCycleBracketDirection(event, appleKeyboard);
+        if (dbBracketDir !== null) {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent("nodalstudio:database-cycle-tab", {
+            detail: { delta: dbBracketDir },
+          }));
+          return;
+        }
+      }
       if (mode !== "code" || event.repeat) return;
       const codeTabDigit = tabIndexShortcutDigit(event, appleKeyboard);
       if (codeTabDigit !== null) {
@@ -1744,16 +1774,14 @@ export function App() {
   });
   const openObjectDocument = useCallback((key: ObjectKey) => {
     if (!snapshot) return;
-    setObjectDocument({ snapshot, key }); setMode("explore"); setPreflightOpen(false); setRelationshipSearch(undefined);
+    setObjectDocument({ snapshot, key }); setModelSubView("er"); setMode("explore"); setPreflightOpen(false); setRelationshipSearch(undefined);
   }, [snapshot, setPreflightOpen]);
   const closeObjectDocument = useCallback(() => setObjectDocument(undefined), []);
-  const openDatabaseObject = useCallback((key: ObjectKey, definition = false) => {
-    if (snapshot) setDatabaseObjectSelection({ sourceId: snapshot.sourceId, key, definition });
-  }, [snapshot]);
-  function closeDatabaseDocument() {
-    if (databaseDocument?.key.kind === "view" && querySupported && !historyPreview) openDatabaseObject(databaseDocument.key);
-    else setDatabaseObjectSelection(undefined);
-  }
+  const openDatabaseObject = useCallback((key: ObjectKey, definition = false, pin = false) => {
+    if (!snapshot) return;
+    workbenchStore.getState().openObjectTab(snapshot.sourceId, key, { showDefinition: definition, pin });
+    setMode("database");
+  }, [snapshot, workbenchStore]);
 
   return (
     <I18nProvider value={i18n}>
@@ -1799,13 +1827,6 @@ export function App() {
           options={[
             { value: "explore", label: t("navigation.model"), ...workspaceShortcutHint(t(modelLabel), modelShortcut) },
             { value: "database", label: t("navigation.database"), ...workspaceShortcutHint(t(databaseLabel), databaseShortcut) },
-            {
-              value: "query",
-              label: t("navigation.query"),
-              disabled: queryUnavailable,
-              title: queryCapability.status === "supported" ? undefined : queryScope,
-              ...workspaceShortcutHint(t(queryLabel), queryShortcut),
-            },
             ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title"), ...workspaceShortcutHint(t(codeLabel), codeWorkspaceShortcut) }] : []),
             ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title"), ...workspaceShortcutHint(t(terminalLabel), terminalWorkspaceShortcut) }] : []),
             { value: "agents" as const, label: t("agentsWorkspace.title"), ...workspaceShortcutHint(t(agentsLabel), agentsShortcut) },
@@ -1933,7 +1954,6 @@ export function App() {
             onActiveConnectionChange={setActiveConnectionId}
             onSourceSaved={(profile) => {
               void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: profile.id }) });
-              setOpenQueryRequest((request) => request?.ontology?.draft.sourceId === profile.id ? undefined : request);
               setDataSources((current) =>
                 propagateServerSafetyToChildren(
                   [...current.filter((source) => source.id !== profile.id), profile],
@@ -1947,9 +1967,9 @@ export function App() {
             onSourceDeleted={(sourceId) => {
               queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId }) });
               clearSavedQueries(sourceId);
+              workbenchStore.getState().removeSource(sourceId);
               setSavedQueryCatalog((catalog) => catalog?.sourceId === sourceId ? undefined : catalog);
               setDataSources((current) => current.filter((source) => source.id !== sourceId));
-              setSqliteEditors((current) => current.filter((editor) => editor.target.sourceId !== sourceId));
               if (snapshot?.sourceId === sourceId) clearOpenDatabase();
             }}
             defaultDatabaseType={settings.app.connectionDefaults.databaseEngine}
@@ -1961,24 +1981,27 @@ export function App() {
               <SchemaTree
                 navigation={runtime.data?.kind === "desktop" && mode === "explore" ? <ModelViewNavigation key={snapshot.id} sourceId={snapshot.sourceId} views={semantics.savedViews} activeView={savedView}
                   disabled={historyPreview || semanticsSnapshot !== snapshot}
-                  onApply={(view) => { setObjectDocument(undefined); setMode("explore"); setPreflightOpen(false); setRelationshipSearch(undefined); setSearchOpen(false); applyView(view); }}
+                  onApply={(view) => { setObjectDocument(undefined); setModelSubView("er"); setMode("explore"); setPreflightOpen(false); setRelationshipSearch(undefined); setSearchOpen(false); applyView(view); }}
                   onDelete={deleteModelView} /> : undefined}
                 snapshot={snapshot}
                 databaseMode={mode === "database"}
-                queriesBeforeObjects={mode === "query" || mode === "database"}
-                savedQueries={(mode === "database" || mode === "query") && querySupported && !historyPreview ? savedQueries : undefined}
+                queriesBeforeObjects={mode === "database"}
+                savedQueries={mode === "database" && querySupported && !historyPreview ? savedQueries : undefined}
                 onOpenSavedQuery={openSavedQuery}
                 onNewQuery={() => openSavedQuery()}
                 onDeleteSavedQuery={deleteSavedQuery}
                 rowCounts={tableRowCounts}
-                selectedTable={selectedTable}
-                selectedObject={mode === "database" ? databaseObject?.key : documentVisible ? documentObject?.key : undefined}
-                onOpenObject={mode === "database" ? openDatabaseObject : openObjectDocument}
-                onCloseObject={mode === "database" ? () => setDatabaseObjectSelection(undefined) : closeObjectDocument}
-                onOpenView={mode === "database" && querySupported && !historyPreview ? (view) => openDatabaseObject(view.key) : undefined}
-                onShowDefinition={mode === "database" ? (key) => openDatabaseObject(key, true) : undefined}
-                onSelectTable={mode === "database" && querySupported && !historyPreview ? openTable : locateTable}
-                onOpenTable={querySupported && !historyPreview ? openTable : undefined}
+                selectedTable={mode === "database" ? activeDatabaseTable : selectedTable}
+                selectedObject={mode === "database" ? activeDatabaseObjectKey : documentVisible ? documentObject?.key : undefined}
+                onOpenObject={mode === "database" ? (key) => openDatabaseObject(key, false, false) : openObjectDocument}
+                onPinObject={mode === "database" ? (key) => openDatabaseObject(key, false, true) : undefined}
+                onCloseObject={mode === "database" ? undefined : closeObjectDocument}
+                onOpenView={mode === "database" && querySupported && !historyPreview ? (view) => openDatabaseObject(view.key, false, false) : undefined}
+                onPinView={mode === "database" && querySupported && !historyPreview ? (view) => openDatabaseObject(view.key, false, true) : undefined}
+                onShowDefinition={mode === "database" ? (key) => openDatabaseObject(key, true, false) : undefined}
+                onSelectTable={mode === "database" && (!desktopShortcuts || (querySupported && !historyPreview)) ? (table) => openTable(table, false) : locateTable}
+                onPinTable={mode === "database" && (!desktopShortcuts || (querySupported && !historyPreview)) ? (table) => openTable(table, true) : undefined}
+                onOpenTable={querySupported && !historyPreview ? (table) => openTable(table, false) : undefined}
                 onExportTable={postgresExport ? (table) => setDatabaseExport({ snapshot, target: { kind: "tableData", table } }) : undefined}
                 onDumpSchema={postgresDump ? (schema, dumpMode) => setDatabaseExport({ snapshot, target: { kind: "sqlDump", schema, mode: dumpMode } }) : undefined}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
@@ -1990,8 +2013,8 @@ export function App() {
         </aside>
         {databaseExport ? <DatabaseExportDialog platform={platform} snapshot={databaseExport.snapshot} target={databaseExport.target}
           onClose={() => setDatabaseExport(undefined)} /> : null}
-        {showTableDdl && tableDdlScope === showTableDdl && browsableTable && countProfile && (
-          <TableDdlDialog platform={platform} profile={countProfile} table={browsableTable} onClose={() => setShowTableDdl(undefined)} />
+        {tableDdlTarget && tableDdlTarget.sourceId === sourceId && countProfile && (
+          <TableDdlDialog platform={platform} profile={countProfile} table={tableDdlTarget.table} onClose={() => setTableDdlTarget(undefined)} />
         )}
 
         {mode !== "code" && mode !== "terminal" && mode !== "agents" && <SidebarRail
@@ -2067,27 +2090,68 @@ export function App() {
               />
             </Suspense>
           ) : null}
-          {snapshot && quickQueryRelation && mode !== "terminal" && <QuickQueryDock
-            key={JSON.stringify([snapshot.sourceId, activeProfile?.updatedAt])}
-            platform={platform} snapshot={snapshot} relation={quickQueryRelation} reset={quickQueryView.reset}
-            onResult={(result, sql) => setQuickQueryView((current) => current.scope === quickQueryScope && current.reset === quickQueryView.reset
-              ? { ...current, result: { result, sql } } : current)} />}
-          {sqliteEditors.map((editor) => {
-            const activeTable = mode === "database" && !databaseObject && activeSqliteEditor?.key === editor.key;
-            const pageVisible = activeTable && !quickQueryResult;
-            const editorProfile = dataSources.find((source) => source.id === editor.target.sourceId);
-            return (
-              <div key={editor.key} className="table-data-host" hidden={!pageVisible}>
-                <SqliteTableWorkspace platform={platform} target={editor.target} binding={editor.binding} activeTable={activeTable} pageVisible={pageVisible}
-                  readOnlyLock={Boolean(editorProfile?.readOnlyLock)}
-                  modelColumns={activeTable ? browsableTable?.columns : undefined}
-                  onShowDdl={activeTable ? openTableDdl : undefined}
-                  onRetainChange={retainSqliteEditor}
-                  panelWidth={rowPanelWidth} onPanelWidthChange={resizeRowPanel} />
-              </div>
-            );
-          })}
+          <DatabaseWorkbench
+            store={workbenchStore}
+            visible={mode === "database"}
+            platform={platform}
+            snapshot={snapshot}
+            runtimeKind={runtime.data?.kind}
+            historyPreview={historyPreview}
+            querySupported={querySupported}
+            liveSqlite={liveSqlite}
+            sqliteBinding={sqliteBinding}
+            activeProfile={activeProfile}
+            countProfile={countProfile}
+            connectionEnvironment={activeEnvironment}
+            readOnlyLock={activeReadOnlyLock}
+            settings={settings}
+            semantics={semantics}
+            savedQueries={savedQueries}
+            ddlTarget={ddlTarget}
+            ontology={queryOntologyScope ? {
+              entries: queryOntology.data ?? [],
+              loading: queryOntology.isPending,
+              reload: () => { void queryOntology.refetch(); },
+              review: (id) => {
+                setOntologyReviewSelection({ sourceId: queryOntologyScope.sourceId, id });
+                setReviewView("review");
+                setMode("changes");
+              },
+            } : undefined}
+            draftSeed={queryDraftSeed}
+            rowPanelWidth={rowPanelWidth}
+            onRowPanelWidthChange={resizeRowPanel}
+            onTableRowCountComplete={countProfile?.databaseType === "postgreSql" ? tableRowCounts?.recordPreview : undefined}
+            onOpenTableDdl={sourceId && countProfile ? (table) => setTableDdlTarget({ sourceId, table }) : undefined}
+            onSchemaDdlCommitted={acceptSchemaDdl}
+            onSaveQuery={sourceId && querySupported && !historyPreview ? (name, sql, id) => {
+              const outcome = saveNamedQuery(sourceId, name, sql, id);
+              if ("query" in outcome) setSavedQueryCatalog({ sourceId, queries: listSavedQueries(sourceId) });
+              return outcome;
+            } : undefined}
+            onOpenAiSettings={() => openSettings("ai")}
+            onLocateTable={locateTable}
+            onLocateColumn={locateColumn}
+            onCreateRelationship={openRelationshipCreate}
+            onSendToAgent={desktopShortcuts ? ({ kind, prompt, notice }) => sendPromptToAgent({ source: kind, prompt, notice }) : undefined}
+          />
           {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
+          {mode === "explore" && ontologySnapshot && !preflightOpen && !documentVisible ? (
+            <div className="model-subview-toolbar">
+              <Segmented
+                label={t("navigation.modelView")}
+                value={modelSubView}
+                onChange={(next) => {
+                  if (next === "ontology") setOntologySelection(undefined);
+                  setModelSubView(next);
+                }}
+                options={[
+                  { value: "er", label: t("navigation.erModel") },
+                  { value: "ontology", label: t("ontology.title") },
+                ]}
+              />
+            </div>
+          ) : null}
           {mode === "changes" ? <div className="changes-view-toolbar">
             <Segmented label={t("navigation.reviewView")} value={reviewView} onChange={setReviewView}
               options={[{ value: "review", label: t("navigation.currentReview") }, { value: "history", label: t("navigation.historyComparison") }]} />
@@ -2117,14 +2181,15 @@ export function App() {
               snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
               onOpenOntology={ontologySnapshot ? (id) => {
                 setOntologySelection({ sourceId: ontologySnapshot.sourceId, id });
-                setQuerySubView("ontology");
-                setMode("query");
+                setObjectDocument(undefined);
+                setModelSubView("ontology");
+                setMode("explore");
               } : undefined} onLocate={(key) => {
               const table = snapshot.schemas.flatMap(s => s.tables).find(t => t.key.schema === key.schema && (t.key.name === key.name || key.name.startsWith(`${t.key.name}.`)));
               if (table) locateSearchResult({ schema: table.key.schema, table, matchingColumns: [] });
               return Boolean(table);
             }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
-          ) : mode === "agents" || mode === "terminal" ? null : mode === "code" ? (
+          ) : mode === "agents" || mode === "terminal" || mode === "database" ? null : mode === "code" ? (
             hasCodeWorkspace && platform.codeReview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <CodeReviewWorkspace api={platform.codeReview} sidebarId={codeSidebarId} searchAnchor={codeSearchAnchor}
                 sidebarOpen={codeSidebarExpanded} setSidebarOpen={setCodeSidebarExpanded}
@@ -2141,90 +2206,43 @@ export function App() {
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                 onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "code-comments", prompt, notice }) : undefined} />
             </Suspense> : null
-          ) : mode === "database" ? (
-            snapshot && databaseDocument ? <ObjectDocument key={JSON.stringify([snapshot.sourceId, databaseDocument.key])} snapshot={snapshot}
-              object={databaseDocument} backLabel={t(databaseDocument.key.kind === "view" && querySupported && !historyPreview ? "objects.openViewData" : "navigation.database")}
-              onClose={closeDatabaseDocument} onSelect={openDatabaseObject} onSelectTable={querySupported && !historyPreview ? openTable : locateTable} />
-            : !databaseObject && activeSqliteEditor && !quickQueryResult ? null : snapshot && previewRelation ? (
-              <TableDataPreview key={JSON.stringify([snapshot.sourceId, activeProfile?.updatedAt, previewRelation.key])}
-                platform={platform} snapshot={snapshot} table={previewRelation} connectionRevision={activeProfile?.updatedAt}
-                onCompleteTableRead={countProfile?.databaseType === "postgreSql" ? tableRowCounts?.recordPreview : undefined}
-                onShowDdl={openTableDdl}
-                quickQuery={quickQueryResult ? { ...quickQueryResult, onReturn: () => setQuickQueryView((current) => ({ scope: current.scope, reset: current.reset + 1 })) } : undefined}
-                onShowDefinition={browsableView && (() => openDatabaseObject(browsableView.key, true))} />
-            ) : <EmptyState className="table-data-empty" icon={<ActionIcon name="grid" />}
-              title={t(runtime.data?.kind === "web" ? "tableData.desktopOnly" : historyPreview ? "tableData.latestModel" : snapshot ? "objects.chooseDatabaseObject" : "tableData.openDatabase")}
-              description={snapshot && !historyPreview && runtime.data?.kind === "desktop" ? t("objects.chooseDatabaseObjectHint") : undefined} />
-          ) : mode === "query" ? (
-            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><QueryPage
-              platform={platform}
-              snapshot={snapshot}
-              runtimeKind={runtime.data?.kind}
-              settings={settings}
-              semantics={semantics}
-              selectedTable={historicalSelection ? undefined : selectedTable}
-              draftSeed={queryDraftSeed}
-              connectionRevision={activeProfile?.updatedAt}
-              onOpenAiSettings={() => openSettings("ai")}
-              onLocateTable={locateTable}
-              onLocateColumn={locateColumn}
-              onCreateRelationship={openRelationshipCreate}
-              ontologyActive={querySubView === "ontology"}
-              onOntologyActiveChange={(active) => {
-                if (active) setOntologySelection(undefined);
-                setQuerySubView(active ? "ontology" : "sql");
-              }}
-              ontologyPanel={ontologySnapshot ? (
-                !ontologyRequiresNewerMySql ? (
-                  <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
-                    <OntologyWorkspace
-                      key={ontologySnapshot.sourceId}
-                      platform={platform}
-                      snapshot={ontologySnapshot}
-                      initialDefinitionId={ontologyDefinitionId}
-                      refreshing={refreshState === "refreshing"}
-                      onRefresh={() => void refreshActive()}
-                      onViewChanges={(id) => {
-                        setOntologyReviewSelection({ sourceId: ontologySnapshot.sourceId, id });
-                        setReviewView("review");
-                        setMode("changes");
-                      }}
-                      onOpenQuery={(draft, target) => {
-                        if (!querySupported || draft.sourceId !== ontologySnapshot.sourceId || draft.snapshotId !== ontologySnapshot.id) return;
-                        setQueryDraftSeed(undefined);
-                        setOpenQueryRequest({ id: Date.now(), sourceId: draft.sourceId, sql: draft.sql, kind: "ontology", ontology: { draft, target } });
-                        setQuerySubView("sql");
-                        setMode("query");
-                      }}
-                    />
-                  </Suspense>
-                ) : (
-                  <EmptyState title={t("ontology.mysqlVersionRequired")} />
-                )
-              ) : undefined}
-              ontology={queryOntologyScope ? {
-                entries: queryOntology.data ?? [], loading: queryOntology.isPending,
-                reload: () => { void queryOntology.refetch(); },
-                review: (id) => {
-                  setOntologyReviewSelection({ sourceId: queryOntologyScope.sourceId, id });
-                  setReviewView("review"); setMode("changes");
-                },
-              } : undefined}
-              ddlTarget={ddlTarget}
-              connectionEnvironment={activeEnvironment}
-              readOnlyLock={activeReadOnlyLock}
-              onSchemaDdlCommitted={acceptSchemaDdl}
-              openRequest={openQueryRequest}
-              onConsumeOpenRequest={() => setOpenQueryRequest(undefined)}
-              savedQueries={savedQueries}
-              onSaveQuery={sourceId && querySupported && !historyPreview ? (name, sql, id) => {
-                const outcome = saveNamedQuery(sourceId, name, sql, id);
-                if ("query" in outcome) setSavedQueryCatalog({ sourceId, queries: listSavedQueries(sourceId) });
-                return outcome;
-              } : undefined}
-              onSendToAgent={desktopShortcuts ? ({ kind, prompt, notice }) => sendPromptToAgent({ source: kind, prompt, notice }) : undefined}
-            />
-            </Suspense>
+          ) : showingModelOntology && ontologySnapshot && !preflightOpen && !documentVisible ? (
+            <div className="model-ontology-host">
+              {!ontologyRequiresNewerMySql ? (
+                <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+                  <OntologyWorkspace
+                    key={ontologySnapshot.sourceId}
+                    platform={platform}
+                    snapshot={ontologySnapshot}
+                    initialDefinitionId={ontologyDefinitionId}
+                    refreshing={refreshState === "refreshing"}
+                    onRefresh={() => void refreshActive()}
+                    onViewChanges={(id) => {
+                      setOntologyReviewSelection({ sourceId: ontologySnapshot.sourceId, id });
+                      setReviewView("review");
+                      setMode("changes");
+                    }}
+                    onOpenQuery={(draft, target) => {
+                      if (!querySupported || draft.sourceId !== ontologySnapshot.sourceId || draft.snapshotId !== ontologySnapshot.id) return;
+                      setQueryDraftSeed(undefined);
+                      const cachedOntology = queryClient.getQueryData<ConfirmedDefinition[]>(
+                        ontologyDefinitionsKey({ sourceId: ontologySnapshot.sourceId, snapshotId: ontologySnapshot.id }),
+                      );
+                      const definitionName = draft.definitionName
+                        || (cachedOntology ?? queryOntology.data)?.find((entry) => entry.id === target.id)?.definition.name;
+                      workbenchStore.getState().openSqlTab(draft.sourceId, {
+                        title: definitionName ?? t("ontology.title"),
+                        sql: draft.sql,
+                        origin: { kind: "ontology", target, sql: draft.sql },
+                      });
+                      setMode("database");
+                    }}
+                  />
+                </Suspense>
+              ) : (
+                <EmptyState title={t("ontology.mysqlVersionRequired")} />
+              )}
+            </div>
           ) : mode === "changes" && !changeSet ? (
             <ChangesEmptyState snapshot={snapshot} desktop={runtime.data?.kind === "desktop"}
               hasPreviousSnapshot={Boolean(recentSnapshots.data?.[1])} loading={recentSnapshots.isPending} error={recentSnapshots.isError}
@@ -2425,13 +2443,12 @@ export function App() {
           onFactoryReset={() => {
             clearQuerySessions();
             clearSavedQueries();
+            workbenchStore.getState().clearAll();
             setSavedQueryCatalog(undefined);
             clearTableDataPreferences();
-            setSqliteEditors([]);
             resizeRowPanel(DEFAULT_ROW_PANEL_WIDTH);
+            setModelSubView("er");
             setMode("explore");
-            setOpenQueryRequest(undefined);
-            setDatabaseObjectSelection(undefined);
             setSnapshot(undefined);
             setChangeSet(undefined);
             setSelectedTable(undefined);
@@ -2451,7 +2468,7 @@ export function App() {
   );
 }
 
-type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-query" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
+type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
   | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities";
 
 const COMMAND_PALETTE_SHORTCUT = "Mod+Shift+P";

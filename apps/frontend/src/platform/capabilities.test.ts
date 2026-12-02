@@ -5,7 +5,7 @@ import type { DatabaseInfo, RuntimeInfo } from "./types";
 describe("declared capability matrix", () => {
   it("defines every feature once, with all six combinations and an explicit scope", () => {
     expect(new Set(capabilityDefinitions.map((definition) => definition.id)).size).toBe(capabilityDefinitions.length);
-    expect(capabilityDefinitions).toHaveLength(24);
+    expect(capabilityDefinitions).toHaveLength(25);
     for (const definition of capabilityDefinitions) {
       expect(Object.keys(definition.targets).sort()).toEqual(capabilityTargets.map((target) => target.id).sort());
       for (const target of capabilityTargets) {

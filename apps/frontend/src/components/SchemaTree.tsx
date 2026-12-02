@@ -33,9 +33,12 @@ interface SchemaTreeProps {
   selectedObject?: ObjectKey;
   onCloseObject?: () => void;
   onOpenObject?: (key: ObjectKey) => void;
+  onPinObject?: (key: ObjectKey) => void;
   onSelectTable: (table: TableDefinition) => void;
+  onPinTable?: (table: TableDefinition) => void;
   onOpenTable?: (table: TableDefinition) => void;
   onOpenView?: (view: ViewDefinition) => void;
+  onPinView?: (view: ViewDefinition) => void;
   onShowDefinition?: (key: ObjectKey) => void;
   onExportTable?: (table: TableDefinition) => void;
   onDumpSchema?: (schema: string, mode: DumpMode) => void;
@@ -83,15 +86,18 @@ function schemaGroups(schema: SchemaDefinition, dialect: DatabaseSnapshot["datab
   )));
 }
 
-const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName, selectedProgram, menuObject, rowCounts, onSelectTable, onOpenObject, onOpenView, onShowMenu, databaseMode }: {
+const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName, selectedProgram, menuObject, rowCounts, onSelectTable, onPinTable, onOpenObject, onPinObject, onOpenView, onPinView, onShowMenu, databaseMode }: {
   objects: readonly SchemaObject[];
   selectedName?: string;
   selectedProgram?: ProgramDefinition;
   menuObject?: SchemaObject;
   rowCounts?: TableRowCounts;
   onSelectTable: (table: TableDefinition) => void;
+  onPinTable?: (table: TableDefinition) => void;
   onOpenObject: (key: ObjectKey) => void;
+  onPinObject?: (key: ObjectKey) => void;
   onOpenView?: (view: ViewDefinition) => void;
+  onPinView?: (view: ViewDefinition) => void;
   onShowMenu: (event: RowEvent, object: MenuObject) => void;
   databaseMode: boolean;
 }) {
@@ -115,6 +121,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
       <button type="button" className="tree-row tree-row-object" title={name}
         aria-current={selected ? "true" : undefined} aria-keyshortcuts={table ? "Shift+F10" : undefined}
         onClick={() => table ? onSelectTable(table) : onOpenView && "materialized" in object ? onOpenView(object) : onOpenObject(object.key)}
+        onDoubleClick={() => table ? onPinTable?.(table) : onPinView && "materialized" in object ? onPinView(object) : onPinObject?.(object.key)}
         onDragStart={"arguments" in object ? undefined : (event) => event.preventDefault()}
         onContextMenu={table ? (event) => onShowMenu(event, table) : undefined}
         onKeyDown={table ? (event) => {
@@ -145,7 +152,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
 });
 
 /** Filtering expands matches without changing the user's normal disclosure state. */
-export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onOpenTable, onOpenView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onCloseObject }: SchemaTreeProps) {
+export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
   const TYPE_LABEL = { tables: bt("business.tables"), views: bt("business.views"), materializedViews: bt("objects.materializedViews"), enums: bt("business.enums"), functions: bt("objects.functions"), procedures: bt("objects.procedures"), triggers: bt("objects.triggers"), events: bt("objects.events") } as const;
@@ -340,7 +347,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
               <TreeDisclosureIcon open={typeOpen} /><ActionIcon name={OBJECT_TYPE_ICONS[type]} /><span className="tree-label">{TYPE_LABEL[type]}</span><small>{objects.length}</small>
             </button>
             {typeOpen ? objects.length > 0 ? <SchemaObjectRows objects={objects} selectedName={selectedName} selectedProgram={selectedProgram} menuObject={groupMenu}
-              rowCounts={type === "tables" ? rowCounts : undefined} onSelectTable={chooseTable} onOpenObject={openObject} onOpenView={onOpenView} onShowMenu={showMenu} databaseMode={databaseMode} />
+              rowCounts={type === "tables" ? rowCounts : undefined} onSelectTable={chooseTable} onPinTable={onPinTable} onOpenObject={openObject} onPinObject={onPinObject} onOpenView={onOpenView} onPinView={onPinView} onShowMenu={showMenu} databaseMode={databaseMode} />
               : <p className="tree-group-empty">{bt("objects.emptyGroup")}</p> : null}
           </div>;
         }) : null}
