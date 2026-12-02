@@ -34,7 +34,7 @@ pub(crate) fn cells_from_row(
     Ok((cells, bytes))
 }
 
-fn cell_from_text(database_type: &str, text: &str, max_cell_bytes: usize) -> QueryCell {
+pub(crate) fn cell_from_text(database_type: &str, text: &str, max_cell_bytes: usize) -> QueryCell {
     match database_type.to_ascii_lowercase().as_str() {
         "bool" => QueryCell::Boolean {
             value: matches!(text, "t" | "true" | "1"),

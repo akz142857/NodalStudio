@@ -111,4 +111,11 @@ describe("WebPlatform", () => {
     await expect(platform.classifySqlStatement()).rejects.toThrow(/desktop app/i);
     await expect(platform.executeWriteSql()).rejects.toThrow(/desktop app/i);
   });
+
+  it("rejects network table row fetch, preview, and save operations in Web Viewer", async () => {
+    const platform = new WebPlatform();
+    await expect(platform.fetchNetworkTableRow()).rejects.toThrow(/desktop app/i);
+    await expect(platform.previewNetworkTableChanges()).rejects.toThrow(/desktop app/i);
+    await expect(platform.saveNetworkTableChanges()).rejects.toThrow(/desktop app/i);
+  });
 });

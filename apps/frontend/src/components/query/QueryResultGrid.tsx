@@ -28,7 +28,9 @@ type ColumnSort = {
   onChange: (sort?: TableSort) => void;
 };
 
-export function QueryResultGrid({ result, platform, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex }: {
+export type QueryRowChangeState = "insert" | "update" | "delete";
+
+export function QueryResultGrid({ result, platform, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result?: QueryExecutionResult;
   platform?: NodalStudioPlatform;
   columnSort?: ColumnSort;
@@ -38,6 +40,10 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
   tablePage?: { rowOffset: number };
   scrollRef?: Ref<HTMLDivElement>;
   focusRowIndex?: number;
+  rowStates?: readonly (QueryRowChangeState | undefined)[];
+  rowStatusLabels?: readonly (string | undefined)[];
+  onActiveRowChange?: (index: number) => void;
+  onRowDoubleClick?: (index: number, columnIndex?: number) => void;
 }) {
   const { t: bt } = useI18n();
   const scope = columnSort ? "table-preview" : result?.queryId;
@@ -46,6 +52,7 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
   const queryWidths = layout.scope === scope ? layout.widths : {};
   return <ResultGrid key={scope} result={result} platform={platform} columnSort={columnSort} columnComments={columnComments} statementTable={statementTable} scrollRef={scrollRef}
     tableRowOffset={tablePage?.rowOffset} focusRowIndex={focusRowIndex}
+    rowStates={rowStates} rowStatusLabels={rowStatusLabels} onActiveRowChange={onActiveRowChange} onRowDoubleClick={onRowDoubleClick}
     columnWidths={result.columns.map(({ name }, index) => tableColumnWidths ? tableColumnWidths.widths.get(name) : queryWidths[index])}
     resizeColumn={(index, width) => {
       if (tableColumnWidths) tableColumnWidths.resize(result.columns[index].name, width);
@@ -53,7 +60,7 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
     }}
     saveColumnWidth={tableColumnWidths && ((index, width) => tableColumnWidths.save(result.columns[index].name, width))} />;
 }
-function ResultGrid({ result, platform, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex }: {
+function ResultGrid({ result, platform, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result: QueryExecutionResult; platform?: NodalStudioPlatform; columnSort?: ColumnSort;
   columnComments?: ReadonlyMap<string, string | null>;
   columnWidths: (number | undefined)[]; resizeColumn: (column: number, width: number) => void;
@@ -62,6 +69,10 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
   tableRowOffset?: number;
   scrollRef?: Ref<HTMLDivElement>;
   focusRowIndex?: number;
+  rowStates?: readonly (QueryRowChangeState | undefined)[];
+  rowStatusLabels?: readonly (string | undefined)[];
+  onActiveRowChange?: (index: number) => void;
+  onRowDoubleClick?: (index: number, columnIndex?: number) => void;
 }) {
   const { t: bt, formatNumber } = useI18n();
   const eventBt = useEventTranslator(bt);
@@ -86,6 +97,7 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
     setHighlightedColumn(undefined);
     setSelected((previous) => range && gridState.selectedRow !== null ? [...new Set([...previous, ...Array.from({ length: Math.abs(index-gridState.selectedRow)+1 }, (_,i) => Math.min(index,gridState.selectedRow!)+i)])].sort((a,b) => a-b) : toggle ? previous.includes(index) ? previous.filter((i) => i !== index) : [...previous,index].sort((a,b) => a-b) : [index]);
     setGridState((current) => ({ ...current, selectedRow: index }));
+    onActiveRowChange?.(index);
   }
   function copyRows() {
     void rowCopy.copy(JSON.stringify({ columns: result.columns, rows: selected.map((i) => result.rows[i].map(resultCellText)) }, null, 2));
@@ -180,15 +192,25 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
         <tbody>{visibleRows.map((row, rowIndex) => {
           const absoluteRowIndex = page * PAGE_SIZE + rowIndex;
           const rowNumber = (tableRowOffset ?? 0) + absoluteRowIndex + 1;
-          return <tr key={absoluteRowIndex} aria-selected={selected.includes(absoluteRowIndex)} data-selected={selected.includes(absoluteRowIndex) || undefined} data-focused-row={validFocus === absoluteRowIndex || undefined}
+          const rowState = rowStates?.[absoluteRowIndex];
+          const rowStatusLabel = rowStatusLabels?.[absoluteRowIndex];
+          return <tr key={absoluteRowIndex} aria-selected={selected.includes(absoluteRowIndex)} data-selected={selected.includes(absoluteRowIndex) || undefined} data-focused-row={validFocus === absoluteRowIndex || undefined} data-change={rowState}
+            aria-description={rowStatusLabel}
             aria-keyshortcuts="Shift+F10" onContextMenu={(event) => openCopyMenu(event, absoluteRowIndex)}
             tabIndex={absoluteRowIndex === (gridState.selectedRow ?? page * PAGE_SIZE) ? 0 : -1}
-            onClick={(event) => selectRow(absoluteRowIndex, event.metaKey || event.ctrlKey, event.shiftKey)} onKeyDown={(event) => {
+            onClick={(event) => selectRow(absoluteRowIndex, event.metaKey || event.ctrlKey, event.shiftKey)}
+            onDoubleClick={() => onRowDoubleClick?.(absoluteRowIndex)}
+            onKeyDown={(event) => {
               if (isDataRowMenuShortcut(event)) openCopyMenu(event, absoluteRowIndex);
               else navigateRows(event, rowIndex);
             }}>
-            <th scope="row" className="query-row-heading"><div className="query-row-selector"><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span></div></th>{row.map((cell, columnIndex) => <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
+            <th scope="row" className="query-row-heading"><div className="query-row-selector"><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
               data-column-selected={highlightedColumn !== undefined && result.columns[columnIndex]?.name === highlightedColumn || undefined}
+              onDoubleClick={(event) => {
+                if (!onRowDoubleClick) return;
+                event.stopPropagation();
+                onRowDoubleClick(absoluteRowIndex, columnIndex);
+              }}
               title={resultCellText(cell)}>{resultCellText(cell)}</td>)}</tr>;
         })}</tbody>
       </table>

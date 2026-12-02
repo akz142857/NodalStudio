@@ -19,7 +19,7 @@ import { ActionIcon } from "../ActionIcon";
 import { ObjectDocument } from "../ObjectDocument";
 import { findDocumentObject } from "../object-document-model";
 import { SqliteTableWorkspace } from "../SqliteTableWorkspace";
-import { TableDataPreview } from "../TableDataPreview";
+import { TableDataPreview, type NetworkTableEditTarget } from "../TableDataPreview";
 import type { QueryDraftSeed } from "../query/QueryDraftPanel";
 import { queryWorkspaceKey } from "../query/query-state";
 import type { SavedQuery, SaveQueryOutcome } from "../query/saved-queries";
@@ -253,6 +253,28 @@ export function DatabaseWorkbench({
     };
   }, []);
 
+  const networkEditTarget = useMemo<NetworkTableEditTarget | undefined>(() => {
+    if (
+      !snapshot
+      || !activeProfile
+      || (activeProfile.databaseType !== "postgreSql" && activeProfile.databaseType !== "mySql")
+      || activeProfile.databaseType !== snapshot.database.databaseType
+      || activeProfile.database !== snapshot.database.name
+    ) {
+      return undefined;
+    }
+    return {
+      host: activeProfile.host,
+      port: activeProfile.port,
+      database: activeProfile.database,
+      username: activeProfile.username,
+      profileUpdatedAt: activeProfile.updatedAt,
+      connectionName: activeProfile.displayName,
+      environment: connectionEnvironment,
+      readOnlyLock,
+    };
+  }, [activeProfile, connectionEnvironment, readOnlyLock, snapshot]);
+
   // Keep visible active and dirty SQLite table editors mounted so uncommitted row changes survive tab/mode switches
   // without firing live table reads while Database mode is hidden.
   const retainedSqliteTabs = useMemo(() => {
@@ -263,9 +285,25 @@ export function DatabaseWorkbench({
       .filter((entry): entry is { tab: DatabaseTableTab; table: TableDefinition } => isEditableSqliteTable(entry.table, liveSqlite, sqliteBinding));
   }, [activeTab?.id, liveSqlite, snapshot, sourceId, sqliteBinding, tabs, visible]);
 
+  // Keep visible active and dirty network table editors mounted so uncommitted row edits survive tab/mode switches.
+  const retainedNetworkTabs = useMemo(() => {
+    if (!sourceId || !snapshot || !isDesktop || !querySupported || historyPreview || snapshot.database.databaseType === "sqlite") {
+      return [];
+    }
+    return tabs
+      .filter((tab): tab is DatabaseTableTab => tab.kind === "table" && ((visible && tab.id === activeTab?.id) || Boolean(tab.dirty)))
+      .map((tab) => ({ tab, table: findTable(snapshot, tab.schema, tab.name) }))
+      .filter((entry): entry is { tab: DatabaseTableTab; table: TableDefinition } => Boolean(entry.table));
+  }, [activeTab?.id, historyPreview, isDesktop, querySupported, snapshot, sourceId, tabs, visible]);
+
   const activeHandledBySqlite = Boolean(
     activeTab?.kind === "table"
     && retainedSqliteTabs.some((entry) => entry.tab.id === activeTab.id),
+  );
+
+  const activeHandledByNetwork = Boolean(
+    activeTab?.kind === "table"
+    && retainedNetworkTabs.some((entry) => entry.tab.id === activeTab.id),
   );
 
   function renderActiveTabBody() {
@@ -315,7 +353,7 @@ export function DatabaseWorkbench({
     }
 
     if (activeTab.kind === "table") {
-      if (activeHandledBySqlite) return null;
+      if (activeHandledBySqlite || activeHandledByNetwork) return null;
       const table = findTable(snapshot, activeTab.schema, activeTab.name);
       if (!table) {
         return (
@@ -344,6 +382,12 @@ export function DatabaseWorkbench({
           snapshot={snapshot}
           table={table}
           connectionRevision={activeProfile?.updatedAt}
+          editTarget={networkEditTarget}
+          runtimeKind={runtimeKind}
+          historyPreview={historyPreview}
+          onDirtyChange={(dirty) => store.getState().setTabDirty(sourceId, activeTab.id, dirty)}
+          panelWidth={rowPanelWidth}
+          onPanelWidthChange={onRowPanelWidthChange}
           onCompleteTableRead={countProfile?.databaseType === "postgreSql" ? onTableRowCountComplete : undefined}
           onShowDdl={countProfile && onOpenTableDdl ? () => onOpenTableDdl(table) : undefined}
         />
@@ -432,6 +476,11 @@ export function DatabaseWorkbench({
             snapshot={snapshot}
             table={docObject}
             connectionRevision={activeProfile?.updatedAt}
+            editTarget={networkEditTarget}
+            runtimeKind={runtimeKind}
+            historyPreview={historyPreview}
+            panelWidth={rowPanelWidth}
+            onPanelWidthChange={onRowPanelWidthChange}
             onShowDefinition={() => store.getState().updateObjectTab(sourceId, activeTab.id, { showDefinition: true })}
           />
         );
@@ -604,6 +653,33 @@ export function DatabaseWorkbench({
                 }}
                 panelWidth={rowPanelWidth}
                 onPanelWidthChange={onRowPanelWidthChange}
+              />
+            </div>
+          );
+        })}
+        {retainedNetworkTabs.map(({ tab, table }) => {
+          const isTabActive = visible && activeTab?.id === tab.id;
+          return (
+            <div
+              key={JSON.stringify([snapshot!.sourceId, activeProfile?.updatedAt, table.key])}
+              className="table-data-host"
+              hidden={!isTabActive}
+            >
+              <TableDataPreview
+                platform={platform}
+                snapshot={snapshot!}
+                table={table}
+                connectionRevision={activeProfile?.updatedAt}
+                editTarget={networkEditTarget}
+                runtimeKind={runtimeKind}
+                historyPreview={historyPreview}
+                onDirtyChange={(dirty) => {
+                  if (sourceId) store.getState().setTabDirty(sourceId, tab.id, dirty);
+                }}
+                panelWidth={rowPanelWidth}
+                onPanelWidthChange={onRowPanelWidthChange}
+                onCompleteTableRead={countProfile?.databaseType === "postgreSql" ? onTableRowCountComplete : undefined}
+                onShowDdl={isTabActive && countProfile && onOpenTableDdl ? () => onOpenTableDdl(table) : undefined}
               />
             </div>
           );

@@ -22,7 +22,9 @@ describe("declared capability matrix", () => {
     expect(resolveCapability("controlled-write-sql", target.runtime, target.database).status).toBe(
       target.runtime === "desktop" && target.database !== "sqlite" ? "supported" : "unavailable",
     );
-    expect(resolveCapability("table-data-edit", target.runtime, target.database).status).toBe(target.id === "desktop-sqlite" ? "supported" : "unavailable");
+    expect(resolveCapability("table-data-edit", target.runtime, target.database).status).toBe(
+      target.runtime === "desktop" ? "supported" : "unavailable",
+    );
   });
   it.each(capabilityTargets.filter((target) => target.runtime === "web"))("keeps Web writes/history/AI unavailable while allowing temporary layouts and local exports for $label", (target) => {
     for (const id of ["semantic-edit", "logical-relationships", "layout-persistence", "snapshot-history", "cloud-publish", "git-workspace", "portable-backup", "ai-explanation"] as const) expect(resolveCapability(id, target.runtime, target.database).status).toBe("unavailable");

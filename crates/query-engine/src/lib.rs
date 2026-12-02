@@ -8,6 +8,7 @@ mod postgres;
 pub mod schema_ddl;
 pub mod sql_risk;
 mod sqlite;
+pub mod table_mutations;
 mod value;
 pub mod write_sql;
 
@@ -24,6 +25,14 @@ pub use sql_risk::{
     SqlRiskLevel, SqlStatementCategory, classify_sql, split_sql_statements,
 };
 pub use sqlite::execute_sqlite_query;
+pub use table_mutations::{
+    NETWORK_TABLE_CHANGE_LIMIT, NetworkCellValue, NetworkColumnMeta, NetworkExpectedField,
+    NetworkFieldUpdate, NetworkInsertField, NetworkKeyPredicate, NetworkRowData,
+    NetworkTableChangesPreview, NetworkTableRowChange, SaveNetworkTableChangesResult,
+    TableMutationError, fetch_network_row_mysql, fetch_network_row_postgres,
+    preview_network_table_changes, save_network_table_changes_mysql,
+    save_network_table_changes_postgres, validate_row_key_lookup, validate_table_changes,
+};
 pub use write_sql::{
     WriteSqlBatchOutcome, WriteSqlError, WriteSqlStatementResult, execute_write_sql_mysql,
     execute_write_sql_postgres,

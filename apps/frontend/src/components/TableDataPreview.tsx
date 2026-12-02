@@ -3,24 +3,135 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { normalizeQueryError } from "../i18n/query-errors";
-import type { DatabaseSnapshot, NodalStudioPlatform, QueryExecutionResult, TableDefinition, ViewDefinition } from "../platform/types";
-import type { TableSort } from "../platform/table-data-preferences";
+import type {
+  ConnectionEnvironment,
+  DatabaseSnapshot,
+  NetworkCellValue,
+  NetworkColumnMeta,
+  NetworkKeyPredicate,
+  NetworkTableChangesInput,
+  NetworkTableChangesPreview,
+  NodalStudioPlatform,
+  QueryCell,
+  QueryExecutionResult,
+  TableDefinition,
+  ViewDefinition,
+} from "../platform/types";
+import { DEFAULT_ROW_PANEL_WIDTH, type TableSort } from "../platform/table-data-preferences";
 import type { TableRowCountTarget } from "../platform/table-row-counts";
 import { TABLE_PREVIEW_ROW_LIMIT, tableCountSql, tablePreviewSql } from "./query/query-format";
 import { readTableUniqueKeys, tableOffsetOrder, tablePagePlan, tablePageResult, tablePrimaryKeyApplies, tableUniqueKeysSql, type TableCursor } from "./query/table-page";
 import { executeTableQuery } from "./query/table-query";
-import { QueryResultGrid } from "./query/QueryResultGrid";
+import { QueryResultGrid, type QueryRowChangeState } from "./query/QueryResultGrid";
+import { resultCellText } from "./query/result-profile";
 import { TableFilterEditor } from "./TableFilterEditor";
 import { TableDataPagination } from "./TableDataPagination";
 import { TableDataFooter } from "./TableDataFooter";
+import { TableDataSplit } from "./TableDataSplit";
 import { IconButton } from "./IconButton";
+import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
+import { NetworkTableEditDialog } from "./database/NetworkTableEditDialog";
+import {
+  assessNetworkTableEditability,
+  buildNetworkColumnMetas,
+  buildNetworkTableChanges,
+  buildRowKeyPredicates,
+  CHANGE_LIMIT,
+  countNetworkDraftChanges,
+  defaultValueKindForType,
+  getCellEditBlockReason,
+  isBooleanDatabaseType,
+  isCellTruncated,
+  isJsonDatabaseType,
+  isNumericDatabaseType,
+  networkCellValueToDisplayQueryCell,
+  networkRowDraftId,
+  networkValuesEqual,
+  queryCellToNetworkValue,
+  rowHasTruncatedCells,
+  type NetworkRowDraft,
+  type NetworkTableEditDisabledReason,
+} from "./database/network-table-draft";
 import { useTableColumnWidths } from "./use-table-column-widths";
 import { useTableFilter } from "./use-table-filter";
 import { useTableSort } from "./use-table-sort";
 import { useTablePagination } from "./use-table-pagination";
 import "./sqlite-table-workspace.css";
 
-export function TableDataPreview({ platform, snapshot, table, onShowDefinition, onShowDdl, onOpenCode, connectionRevision, onCompleteTableRead, quickQuery }: {
+export interface NetworkTableEditTarget {
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  connectionName: string;
+  environment?: ConnectionEnvironment;
+  readOnlyLock?: boolean;
+}
+
+type GridRowItem =
+  | {
+    kind: "existing";
+    id: string;
+    rowNumber: number;
+    key?: NetworkKeyPredicate[];
+    originalCells: QueryCell[];
+    displayCells: QueryCell[];
+    draft?: NetworkRowDraft;
+  }
+  | {
+    kind: "insert";
+    id: string;
+    insertIndex: number;
+    displayCells: QueryCell[];
+    draft: Extract<NetworkRowDraft, { kind: "insert" }>;
+  };
+
+const readOnlyReasonKey: Record<
+  NetworkTableEditDisabledReason,
+  | "networkTableEdit.reason.readOnlyLock"
+  | "networkTableEdit.reason.webViewer"
+  | "networkTableEdit.reason.historyPreview"
+  | "networkTableEdit.reason.view"
+  | "networkTableEdit.reason.foreignTable"
+  | "networkTableEdit.reason.inheritedTable"
+  | "networkTableEdit.reason.noUniqueKey"
+> = {
+  readOnlyLock: "networkTableEdit.reason.readOnlyLock",
+  webViewer: "networkTableEdit.reason.webViewer",
+  historyPreview: "networkTableEdit.reason.historyPreview",
+  view: "networkTableEdit.reason.view",
+  foreignTable: "networkTableEdit.reason.foreignTable",
+  inheritedTable: "networkTableEdit.reason.inheritedTable",
+  noUniqueKey: "networkTableEdit.reason.noUniqueKey",
+};
+
+function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function defaultCellForInsert(): QueryCell {
+  return { kind: "text", value: "DEFAULT", truncated: false };
+}
+
+export function TableDataPreview({
+  platform,
+  snapshot,
+  table,
+  onShowDefinition,
+  onShowDdl,
+  onOpenCode,
+  connectionRevision,
+  onCompleteTableRead,
+  editTarget,
+  runtimeKind,
+  historyPreview,
+  onDirtyChange,
+  panelWidth,
+  onPanelWidthChange,
+}: {
   platform: NodalStudioPlatform;
   snapshot: DatabaseSnapshot;
   table: TableDefinition | ViewDefinition;
@@ -29,7 +140,12 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
   onOpenCode?: (key: import("../platform").ObjectKey) => void;
   connectionRevision?: string;
   onCompleteTableRead?: (target: TableRowCountTarget, count: number) => void;
-  quickQuery?: { result: QueryExecutionResult; sql: string; onReturn: () => void };
+  editTarget?: NetworkTableEditTarget;
+  runtimeKind?: "desktop" | "web";
+  historyPreview?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  panelWidth?: number;
+  onPanelWidthChange?: (width: number) => void;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -39,33 +155,65 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
   const qualifiedName = `${schema}.${name}`;
   const columnWidths = useTableColumnWidths(sourceId, schema, name);
   const columns = "columns" in table ? table.columns : undefined;
-  const columnComments = useMemo(() => new Map(columns?.map(({ name, comment }) => [name, comment])), [columns]);
+  const columnComments = useMemo(() => new Map(columns?.map(({ name: colName, comment }) => [colName, comment])), [columns]);
   const filterId = useId();
+  const rowPanelId = useId();
   const [filterOpen, setFilterOpen] = useState(false);
   const { filter, settings: filterSettings, changeFilter } = useTableFilter(sourceId, schema, name);
   const [sort, setSort] = useTableSort(sourceId, schema, name);
   const pagination = useTablePagination<TableCursor>(sourceId, schema, name);
   const { page: pageNumber, pageSize, start: cursor, confirm, scrollRef } = pagination;
   const pagedTable = "columns" in table && databaseType !== "sqlite" ? { table, dialect: databaseType } : undefined;
+  const [localPanelWidth, setLocalPanelWidth] = useState(DEFAULT_ROW_PANEL_WIDTH);
+  const effectivePanelWidth = panelWidth ?? localPanelWidth;
+  const handlePanelWidthChange = onPanelWidthChange ?? setLocalPanelWidth;
+
   const [lastResult, setLastResult] = useState<{
-    data: QueryExecutionResult; sql: string; sort?: TableSort; page: number; pageSize: number; nextCursor?: TableCursor; hasMore: boolean; offsetPaging: boolean;
+    data: QueryExecutionResult;
+    sql: string;
+    sort?: TableSort;
+    page: number;
+    pageSize: number;
+    nextCursor?: TableCursor;
+    hasMore: boolean;
+    offsetPaging: boolean;
     primaryKeyApplies: boolean;
+    verifiedUniqueKeys: string[][];
   }>();
-  const filterColumns = columns ?? lastResult?.data.columns.map(({ name, databaseType }) => ({ name, typeName: databaseType }));
+
+  // Staged network table edit state
+  const [drafts, setDrafts] = useState<Map<string, NetworkRowDraft>>(() => new Map());
+  const [discardedDrafts, setDiscardedDrafts] = useState<Map<string, NetworkRowDraft>>();
+  const [fullRowCache, setFullRowCache] = useState<Map<string, Record<string, QueryCell>>>(() => new Map());
+  const [loadingFullRowId, setLoadingFullRowId] = useState<string>();
+  const [fullRowError, setFullRowError] = useState<string>();
+  const [selectedRowId, setSelectedRowId] = useState<string>();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [expandedFields, setExpandedFields] = useState<Set<string>>(() => new Set());
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState<string>();
+  const [previewDialog, setPreviewDialog] = useState<{
+    input: NetworkTableChangesInput;
+    preview: NetworkTableChangesPreview;
+  }>();
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string>();
+  const [savedSummary, setSavedSummary] = useState<{ inserted: number; updated: number; deleted: number }>();
+
+  const filterColumns = columns ?? lastResult?.data.columns.map(({ name: colName, databaseType: colType }) => ({ name: colName, typeName: colType }));
   const preview = useQuery({
     queryKey: ["table-data-preview", sourceId, snapshot.id, connectionRevision, schema, name, sort, filter, pageSize, pageNumber, cursor],
-    enabled: !quickQuery,
     queryFn: async ({ signal }) => {
       let typedColumns = filterColumns;
       const limit = pagedTable ? pageSize + 1 : TABLE_PREVIEW_ROW_LIMIT;
       const execute = (sql: string) => executeTableQuery(platform, { sourceId, sql, rowLimit: limit, timeoutMs: 30_000, tableBrowse: true }, signal);
       let plan: ReturnType<typeof tablePagePlan>;
       let primaryKeyApplies = false;
+      let keys: string[][] = [];
       if (pagedTable) {
-        const { table, dialect } = pagedTable;
-        plan = tablePagePlan(table, dialect, sort, cursor);
-        let keys: string[][] = [];
-        if (!plan && table.tableKind !== "foreign" && !(dialect === "postgreSql" && table.includesInheritedRows) && !tablePagePlan(table, dialect)) {
+        const { table: targetTable, dialect } = pagedTable;
+        plan = tablePagePlan(targetTable, dialect, sort, cursor);
+        if (!plan && targetTable.tableKind !== "foreign" && !(dialect === "postgreSql" && targetTable.includesInheritedRows) && !tablePagePlan(targetTable, dialect)) {
           keys = await queryClient.fetchQuery({
             queryKey: ["table-browse-unique-keys", sourceId, snapshot.id, connectionRevision, schema, name],
             staleTime: Infinity,
@@ -73,7 +221,7 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
             queryFn: async ({ signal: catalogSignal }) => {
               try {
                 const result = await executeTableQuery(platform, {
-                  sourceId, sql: tableUniqueKeysSql(table.key, dialect), rowLimit: 5_000, timeoutMs: 10_000, tableBrowse: true,
+                  sourceId, sql: tableUniqueKeysSql(targetTable.key, dialect), rowLimit: 5_000, timeoutMs: 10_000, tableBrowse: true,
                 }, catalogSignal);
                 return readTableUniqueKeys(result);
               } catch (error) {
@@ -83,14 +231,14 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
             },
           });
           signal.throwIfAborted();
-          plan = tablePagePlan(table, dialect, sort, cursor, keys);
+          plan = tablePagePlan(targetTable, dialect, sort, cursor, keys);
         }
-        primaryKeyApplies = tablePrimaryKeyApplies(table, dialect, keys);
+        primaryKeyApplies = tablePrimaryKeyApplies(targetTable, dialect, keys);
       }
       // A restored MySQL view filter needs column types before comparing numbers.
       if (filter && !typedColumns && databaseType === "mySql") {
         const metadata = await execute(tablePreviewSql(table, 0, databaseType));
-        typedColumns = metadata.columns.map(({ name, databaseType }) => ({ name, typeName: databaseType }));
+        typedColumns = metadata.columns.map(({ name: colName, databaseType: colType }) => ({ name: colName, typeName: colType }));
       }
       const useCursor = plan?.usable && (pageNumber === 1 || cursor !== undefined);
       const offsetPaging = Boolean(pagedTable && !useCursor);
@@ -103,7 +251,7 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
       const result = await execute(sql);
       const page = pagedTable ? tablePageResult(result, plan?.aliases, pageSize)
         : { data: result, nextCursor: undefined, hasMore: false };
-      return { ...page, sql, page: pageNumber, pageSize, sort, offsetPaging, primaryKeyApplies };
+      return { ...page, sql, page: pageNumber, pageSize, sort, offsetPaging, primaryKeyApplies, verifiedUniqueKeys: keys };
     },
     networkMode: "always",
     refetchOnWindowFocus: false,
@@ -111,17 +259,44 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
     retry: false,
     gcTime: 0,
   });
+
   if (preview.data && preview.data !== lastResult) setLastResult(preview.data);
   const shownPage = preview.data ?? lastResult;
-  const displayed = quickQuery?.result ?? shownPage?.data;
   const shownPageNumber = shownPage?.page ?? pageNumber;
-  const showPager = !quickQuery && Boolean(pagedTable);
-  const sql = quickQuery?.sql ?? shownPage?.sql;
+  const showPager = Boolean(pagedTable);
+  const sql = shownPage?.sql;
+
+  const editability = useMemo(
+    () => assessNetworkTableEditability({
+      runtimeKind: runtimeKind ?? (editTarget ? "desktop" : "web"),
+      historyPreview,
+      readOnlyLock: editTarget?.readOnlyLock ?? false,
+      databaseType,
+      table,
+      verifiedUniqueKeys: shownPage?.verifiedUniqueKeys,
+    }),
+    [databaseType, editTarget, historyPreview, runtimeKind, shownPage?.verifiedUniqueKeys, table],
+  );
+  const canEdit = Boolean(
+    editTarget
+    && editability.editable
+    && (databaseType === "postgreSql" || databaseType === "mySql"),
+  );
+  const showExplicitReadOnlyReason = Boolean(
+    !canEdit && (editTarget || runtimeKind !== undefined || !("columns" in table)),
+  );
+
+  const isDirty = drafts.size > 0;
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
   useLayoutEffect(() => {
     if (showPager && preview.isSuccess && !preview.isFetching) {
       return confirm(preview.data.page, preview.data.data.rowCount > 0);
     }
   }, [confirm, preview.data, preview.isFetching, preview.isSuccess, showPager]);
+
   useEffect(() => {
     const firstPage = preview.data;
     if (showPager && !filter && preview.isSuccess && !preview.isFetching && firstPage?.page === 1 && !firstPage.hasMore) {
@@ -129,77 +304,905 @@ export function TableDataPreview({ platform, snapshot, table, onShowDefinition, 
     }
   }, [filter, name, onCompleteTableRead, preview.data, preview.isFetching, preview.isSuccess, schema, showPager]);
 
+  const shownData = shownPage?.data;
+  const shownDataColumns = shownData?.columns;
+
+  const columnMetas = useMemo<NetworkColumnMeta[]>(() => {
+    if (shownDataColumns?.length) {
+      return buildNetworkColumnMetas(shownDataColumns, columns);
+    }
+    if (columns?.length) {
+      return columns.map((column) => ({
+        name: column.name,
+        databaseType: column.formattedType || column.typeName || "text",
+        nullable: column.nullable,
+        generated: column.generated,
+      }));
+    }
+    return [];
+  }, [columns, shownDataColumns]);
+
+  const keyColumnSet = useMemo(
+    () => new Set(editability.editable ? editability.keyColumns : []),
+    [editability],
+  );
+
+  const gridRows = useMemo<GridRowItem[]>(() => {
+    const items: GridRowItem[] = [];
+    const baseOffset = showPager && shownPage ? (shownPage.page - 1) * shownPage.pageSize : 0;
+    const rawRows = shownPage?.data.rows ?? [];
+
+    rawRows.forEach((cells, index) => {
+      const key = editability.editable
+        ? buildRowKeyPredicates(editability.keyColumns, columnMetas, cells)
+        : undefined;
+      const id = key ? networkRowDraftId(key) : `readonly:${shownPageNumber}:${index}`;
+      const draft = drafts.get(id);
+      const fullCells = fullRowCache.get(id);
+      const displayCells = columnMetas.map((meta, colIdx) => {
+        if (draft?.kind === "update" && draft.fields.has(meta.name)) {
+          return networkCellValueToDisplayQueryCell(draft.fields.get(meta.name)!);
+        }
+        if (draft?.kind === "delete" && draft.previousFields?.has(meta.name)) {
+          return networkCellValueToDisplayQueryCell(draft.previousFields.get(meta.name)!);
+        }
+        return fullCells?.[meta.name] ?? cells[colIdx] ?? { kind: "null" as const };
+      });
+      items.push({
+        kind: "existing",
+        id,
+        rowNumber: baseOffset + index + 1,
+        key,
+        originalCells: cells,
+        displayCells,
+        draft,
+      });
+    });
+
+    if (canEdit) {
+      let insertIndex = 0;
+      for (const [id, draft] of drafts) {
+        if (draft.kind !== "insert") continue;
+        insertIndex += 1;
+        const displayCells = columnMetas.map((meta) => (
+          draft.fields.has(meta.name)
+            ? networkCellValueToDisplayQueryCell(draft.fields.get(meta.name)!)
+            : defaultCellForInsert()
+        ));
+        items.push({
+          kind: "insert",
+          id,
+          insertIndex,
+          displayCells,
+          draft,
+        });
+      }
+    }
+
+    return items;
+  }, [canEdit, columnMetas, drafts, editability, fullRowCache, showPager, shownPage, shownPageNumber]);
+
+  const displayedResult = useMemo<QueryExecutionResult | undefined>(() => {
+    if (!shownData) return undefined;
+    if (!canEdit || drafts.size === 0) {
+      return shownData;
+    }
+    return {
+      ...shownData,
+      rows: gridRows.map((row) => row.displayCells),
+      rowCount: gridRows.length,
+    };
+  }, [canEdit, drafts.size, gridRows, shownData]);
+
+  const rowStates = useMemo<(QueryRowChangeState | undefined)[] | undefined>(() => {
+    if (!canEdit || drafts.size === 0) return undefined;
+    return gridRows.map((row) => (row.kind === "insert" ? "insert" : row.draft?.kind));
+  }, [canEdit, drafts.size, gridRows]);
+
+  const rowStatusLabels = useMemo<(string | undefined)[] | undefined>(() => {
+    if (!canEdit || drafts.size === 0) return undefined;
+    return gridRows.map((row) => {
+      const kind = row.kind === "insert" ? "insert" : row.draft?.kind;
+      if (!kind) return undefined;
+      return t(`networkTableEdit.rowState.${kind}`);
+    });
+  }, [canEdit, drafts.size, gridRows, t]);
+
+  const counts = useMemo(() => countNetworkDraftChanges(drafts), [drafts]);
+  const pendingCount = counts.total;
+  const atLimit = pendingCount >= CHANGE_LIMIT;
+  const busy = saving || previewing;
+
+  const activeRow = useMemo(() => {
+    if (selectedRowId) {
+      const found = gridRows.find((row) => row.id === selectedRowId);
+      if (found) return found;
+    }
+    return drawerOpen ? gridRows[0] : undefined;
+  }, [drawerOpen, gridRows, selectedRowId]);
+
+  const activeRowIndex = activeRow ? gridRows.indexOf(activeRow) : -1;
+  const canDeleteActiveRow = Boolean(
+    canEdit
+    && !busy
+    && activeRow
+    && (
+      activeRow.kind === "insert"
+      || (activeRow.key && (!atLimit || Boolean(activeRow.draft)))
+    ),
+  );
+
   function reload() {
     pagination.reset({ keepScroll: true });
     if (pageNumber === 1) void preview.refetch();
   }
+
   function changeSort(next?: TableSort) {
     pagination.reset();
     setSort(next);
   }
 
   async function countRows(signal: AbortSignal) {
-    const sql = tableCountSql({ key: table.key, columns }, databaseType, filter);
-    const count = await executeTableQuery(platform, { sourceId, sql, rowLimit: 1, timeoutMs: 15_000, tableBrowse: true }, signal);
+    const countSql = tableCountSql({ key: table.key, columns }, databaseType, filter);
+    const count = await executeTableQuery(platform, { sourceId, sql: countSql, rowLimit: 1, timeoutMs: 15_000, tableBrowse: true }, signal);
     const cell = count.rows[0]?.[0];
     if (cell?.kind !== "text" || cell.truncated) throw new Error(t("tableData.invalidRowCount"));
     return cell.value;
   }
 
+  function handleAddRow() {
+    if (!canEdit || busy || atLimit || !columnMetas.length) return;
+    const id = `new:${typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`}`;
+    setDiscardedDrafts(undefined);
+    setSavedSummary(undefined);
+    setPreviewError(undefined);
+    setDrafts((current) => {
+      const next = new Map(current);
+      next.set(id, { kind: "insert", fields: new Map() });
+      return next;
+    });
+    setSelectedRowId(id);
+    setDrawerOpen(true);
+  }
+
+  function handleToggleDelete(row: GridRowItem) {
+    if (!canEdit || busy) return;
+    setDiscardedDrafts(undefined);
+    setSavedSummary(undefined);
+    setPreviewError(undefined);
+
+    if (row.kind === "insert") {
+      setDrafts((current) => {
+        const next = new Map(current);
+        next.delete(row.id);
+        return next;
+      });
+      return;
+    }
+
+    if (!row.key) return;
+    const rowKey = row.key;
+    setDrafts((current) => {
+      const existingDraft = current.get(row.id);
+      if (!existingDraft && current.size >= CHANGE_LIMIT) return current;
+      const next = new Map(current);
+      if (existingDraft?.kind === "delete") {
+        if (existingDraft.previousFields && existingDraft.previousFields.size > 0) {
+          next.set(row.id, {
+            kind: "update",
+            original: existingDraft.original,
+            fields: new Map(existingDraft.previousFields),
+          });
+        } else {
+          next.delete(row.id);
+        }
+      } else {
+        next.set(row.id, {
+          kind: "delete",
+          original: {
+            key: rowKey,
+            cells: row.originalCells,
+            fullCells: fullRowCache.get(row.id),
+          },
+          previousFields: existingDraft?.kind === "update" ? new Map(existingDraft.fields) : undefined,
+        });
+      }
+      return next;
+    });
+  }
+
+  function handleSetFieldValue(
+    row: GridRowItem,
+    columnMeta: NetworkColumnMeta,
+    columnIndex: number,
+    nextValue: NetworkCellValue | undefined,
+  ) {
+    if (!canEdit || busy || columnMeta.generated) return;
+    setDiscardedDrafts(undefined);
+    setSavedSummary(undefined);
+    setPreviewError(undefined);
+
+    if (row.kind === "insert") {
+      setDrafts((current) => {
+        const existingDraft = current.get(row.id);
+        if (!existingDraft || existingDraft.kind !== "insert") return current;
+        const fields = new Map(existingDraft.fields);
+        if (nextValue === undefined) fields.delete(columnMeta.name);
+        else fields.set(columnMeta.name, nextValue);
+        const next = new Map(current);
+        next.set(row.id, { kind: "insert", fields });
+        return next;
+      });
+      return;
+    }
+
+    if (!row.key) return;
+    const rowKey = row.key;
+    const fullCells = fullRowCache.get(row.id);
+    const originalCell = fullCells?.[columnMeta.name] ?? row.originalCells[columnIndex];
+    const originalValue = queryCellToNetworkValue(originalCell, columnMeta.databaseType);
+
+    setDrafts((current) => {
+      const existingDraft = current.get(row.id);
+      if (existingDraft?.kind === "delete") return current;
+      if (!existingDraft && current.size >= CHANGE_LIMIT) return current;
+      const fields = new Map(existingDraft?.kind === "update" ? existingDraft.fields : undefined);
+      if (nextValue === undefined || networkValuesEqual(nextValue, originalValue)) {
+        fields.delete(columnMeta.name);
+      } else {
+        fields.set(columnMeta.name, nextValue);
+      }
+      const next = new Map(current);
+      if (fields.size === 0) {
+        next.delete(row.id);
+      } else {
+        next.set(row.id, {
+          kind: "update",
+          original: {
+            key: rowKey,
+            cells: row.originalCells,
+            fullCells,
+          },
+          fields,
+        });
+      }
+      return next;
+    });
+  }
+
+  function handleDiscardRow(rowId: string) {
+    setDrafts((current) => {
+      const next = new Map(current);
+      next.delete(rowId);
+      return next;
+    });
+  }
+
+  function handleDiscardAll() {
+    if (drafts.size === 0) return;
+    setDiscardedDrafts(new Map(drafts));
+    setDrafts(new Map());
+    setPreviewError(undefined);
+    setSavedSummary(undefined);
+  }
+
+  function handleUndoDiscard() {
+    if (!discardedDrafts) return;
+    setDrafts(new Map(discardedDrafts));
+    setDiscardedDrafts(undefined);
+  }
+
+  async function handleLoadFullRow(row: Extract<GridRowItem, { kind: "existing" }>) {
+    if (!row.key || (databaseType !== "postgreSql" && databaseType !== "mySql")) return;
+    setLoadingFullRowId(row.id);
+    setFullRowError(undefined);
+    try {
+      const fullRow = await platform.fetchNetworkTableRow({
+        sourceId,
+        databaseType,
+        schema,
+        table: name,
+        key: row.key,
+        columns: columnMetas.map((column) => column.name),
+      });
+      const mapped: Record<string, QueryCell> = {};
+      fullRow.columns.forEach((column, index) => {
+        if (fullRow.cells[index]) mapped[column.name] = fullRow.cells[index];
+      });
+      setFullRowCache((current) => {
+        const next = new Map(current);
+        next.set(row.id, mapped);
+        return next;
+      });
+      setDrafts((current) => {
+        const existingDraft = current.get(row.id);
+        if (!existingDraft || existingDraft.kind === "insert") return current;
+        const next = new Map(current);
+        next.set(row.id, {
+          ...existingDraft,
+          original: {
+            ...existingDraft.original,
+            fullCells: mapped,
+          },
+        });
+        return next;
+      });
+    } catch (error) {
+      setFullRowError(errorMessage(error));
+    } finally {
+      setLoadingFullRowId((current) => (current === row.id ? undefined : current));
+    }
+  }
+
+  async function handlePreviewAndSave() {
+    if (!canEdit || !editTarget || !editability.editable || pendingCount === 0 || pendingCount > CHANGE_LIMIT || busy) return;
+    if (databaseType !== "postgreSql" && databaseType !== "mySql") return;
+    setPreviewing(true);
+    setPreviewError(undefined);
+    setSaveError(undefined);
+    try {
+      const changes = buildNetworkTableChanges(drafts, columnMetas);
+      const input: NetworkTableChangesInput = {
+        sourceId,
+        databaseType,
+        host: editTarget.host,
+        port: editTarget.port,
+        database: editTarget.database,
+        username: editTarget.username,
+        profileUpdatedAt: editTarget.profileUpdatedAt,
+        schema,
+        table: name,
+        keyColumns: editability.keyColumns,
+        columns: columnMetas,
+        changes,
+      };
+      const previewResult = await platform.previewNetworkTableChanges(input);
+      setPreviewDialog({ input, preview: previewResult });
+    } catch (error) {
+      setPreviewError(errorMessage(error));
+    } finally {
+      setPreviewing(false);
+    }
+  }
+
+  async function handleConfirmSave() {
+    if (!previewDialog || saving) return;
+    setSaving(true);
+    setSaveError(undefined);
+    try {
+      const result = await platform.saveNetworkTableChanges(previewDialog.input);
+      setPreviewDialog(undefined);
+      setDrafts(new Map());
+      setDiscardedDrafts(undefined);
+      setFullRowCache(new Map());
+      setFullRowError(undefined);
+      setSavedSummary({
+        inserted: result.inserted,
+        updated: result.updated,
+        deleted: result.deleted,
+      });
+      void preview.refetch();
+    } catch (error) {
+      setSaveError(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function toggleFieldExpand(columnName: string) {
+    setExpandedFields((current) => {
+      const next = new Set(current);
+      if (next.has(columnName)) next.delete(columnName);
+      else next.add(columnName);
+      return next;
+    });
+  }
+
+  const showRowDrawer = Boolean(canEdit && drawerOpen && activeRow && columnMetas.length > 0 && !preview.isError);
+  const activeFullCells = activeRow?.kind === "existing" ? fullRowCache.get(activeRow.id) : undefined;
+  const activeHasTruncated = Boolean(
+    activeRow?.kind === "existing"
+    && rowHasTruncatedCells(activeRow.originalCells, columnMetas, activeFullCells),
+  );
+  const activeAlreadyFetched = Boolean(activeRow?.kind === "existing" && fullRowCache.has(activeRow.id));
+
+  const rowInspector = showRowDrawer && activeRow ? (
+    <section id={rowPanelId} className="table-data-fields inspector-surface" aria-label={t("networkTableEdit.drawer.title")}>
+      <header>
+        <h3>
+          {activeRow.kind === "insert"
+            ? t("networkTableEdit.drawer.newRowTitle", { value0: activeRow.insertIndex })
+            : t("networkTableEdit.drawer.rowTitle", { value0: activeRow.rowNumber })}
+        </h3>
+        <div className="network-drawer-header-actions">
+          {activeRow.kind === "existing" && activeRow.draft?.kind === "update" ? (
+            <button type="button" disabled={busy} onClick={() => handleDiscardRow(activeRow.id)}>
+              {t("networkTableEdit.drawer.discardRow")}
+            </button>
+          ) : null}
+          <button type="button" onClick={() => setDrawerOpen(false)}>
+            {t("networkTableEdit.toolbar.closeDrawer")}
+          </button>
+        </div>
+      </header>
+      <div className="table-data-field-list" key={activeRow.id}>
+        {activeRow.kind === "existing" && !activeRow.key ? (
+          <div className="network-drawer-banner" data-tone="warning" role="status">
+            <span>{t("networkTableEdit.drawer.unidentifiableKey")}</span>
+          </div>
+        ) : null}
+
+        {activeRow.kind === "existing" && activeRow.draft?.kind === "delete" ? (
+          <div className="network-drawer-banner" data-tone="danger" role="status">
+            <span>{t("networkTableEdit.drawer.markedForDeletion")}</span>
+            <div className="network-drawer-banner-actions">
+              <button type="button" disabled={busy} onClick={() => handleToggleDelete(activeRow)}>
+                {t("networkTableEdit.toolbar.undoDelete")}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {activeRow.kind === "existing" && activeRow.key && activeHasTruncated ? (
+          <div className="network-drawer-banner" data-tone="warning" role="status">
+            <span>
+              {t(
+                activeAlreadyFetched
+                  ? "networkTableEdit.drawer.truncatedStillTooLarge"
+                  : "networkTableEdit.drawer.truncatedRowNotice",
+              )}
+            </span>
+            {!activeAlreadyFetched ? (
+              <div className="network-drawer-banner-actions">
+                <button
+                  type="button"
+                  disabled={loadingFullRowId === activeRow.id || busy}
+                  onClick={() => void handleLoadFullRow(activeRow)}
+                >
+                  {loadingFullRowId === activeRow.id
+                    ? t("networkTableEdit.drawer.loadingFullRow")
+                    : t("networkTableEdit.drawer.loadFullRow")}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {fullRowError ? (
+          <div className="network-drawer-banner" data-tone="danger" role="alert">
+            <span>{t("networkTableEdit.drawer.loadFullRowFailed")} {fullRowError}</span>
+          </div>
+        ) : null}
+
+        {columnMetas.map((columnMeta, colIndex) => {
+          const fieldId = `${rowPanelId}-field-${colIndex}`;
+          const isKey = keyColumnSet.has(columnMeta.name);
+          const originalCell = activeRow.kind === "existing"
+            ? (activeFullCells?.[columnMeta.name] ?? activeRow.originalCells[colIndex])
+            : undefined;
+          const stagedValue = activeRow.kind === "insert"
+            ? activeRow.draft.fields.get(columnMeta.name)
+            : activeRow.draft?.kind === "update"
+              ? activeRow.draft.fields.get(columnMeta.name)
+              : undefined;
+          const originalValue = activeRow.kind === "existing"
+            ? queryCellToNetworkValue(originalCell, columnMeta.databaseType)
+            : undefined;
+          const currentValue: NetworkCellValue | undefined = activeRow.kind === "insert"
+            ? stagedValue
+            : (stagedValue ?? originalValue);
+          const isModified = activeRow.kind === "existing" && stagedValue !== undefined;
+
+          const blockReason = activeRow.kind === "insert"
+            ? (columnMeta.generated ? "generated" : getCellEditBlockReason(undefined, columnMeta))
+            : getCellEditBlockReason(originalCell, columnMeta);
+          const rowLocked = (activeRow.kind === "existing" && (!activeRow.key || activeRow.draft?.kind === "delete"))
+            || (atLimit && !activeRow.draft);
+
+          if (blockReason || rowLocked) {
+            const readOnlyDisplay = originalCell?.kind === "binary"
+              ? t("networkTableEdit.drawer.binaryLength", { value0: originalCell.byteLength })
+              : originalCell
+                ? resultCellText(originalCell)
+                : currentValue
+                  ? resultCellText(networkCellValueToDisplayQueryCell(currentValue))
+                  : "DEFAULT";
+            return (
+              <div className="table-data-field" key={columnMeta.name}>
+                <div className="network-field-header">
+                  <strong>{columnMeta.name}</strong>
+                  <small>{columnMeta.databaseType}</small>
+                  {isKey ? <span className="network-field-badge" data-tone="accent">{t("networkTableEdit.drawer.keyBadge")}</span> : null}
+                  {blockReason === "generated" ? <span className="network-field-badge">{t("networkTableEdit.drawer.generatedBadge")}</span> : null}
+                  {blockReason === "binary" ? <span className="network-field-badge">{t("networkTableEdit.drawer.binaryBadge")}</span> : null}
+                  {blockReason === "truncated" ? <span className="network-field-badge" data-tone="warning">{t("networkTableEdit.drawer.truncatedBadge")}</span> : null}
+                </div>
+                <div className="network-field-readonly-box">{readOnlyDisplay}</div>
+                {blockReason === "generated" ? (
+                  <p className="network-field-hint">{t("networkTableEdit.drawer.generatedHint")}</p>
+                ) : null}
+                {blockReason === "binary" ? (
+                  <p className="network-field-hint">{t("networkTableEdit.drawer.binaryHint")}</p>
+                ) : null}
+                {blockReason === "truncated" ? (
+                  <>
+                    <p className="network-field-hint">
+                      {t(
+                        activeAlreadyFetched && isCellTruncated(originalCell)
+                          ? "networkTableEdit.drawer.truncatedStillTooLarge"
+                          : "networkTableEdit.drawer.truncatedHint",
+                      )}
+                    </p>
+                    {activeRow.kind === "existing" && activeRow.key && !activeAlreadyFetched ? (
+                      <div className="network-field-actions">
+                        <button
+                          type="button"
+                          disabled={loadingFullRowId === activeRow.id || busy}
+                          onClick={() => void handleLoadFullRow(activeRow)}
+                        >
+                          {loadingFullRowId === activeRow.id
+                            ? t("networkTableEdit.drawer.loadingFullRow")
+                            : t("networkTableEdit.drawer.loadFullValue")}
+                        </button>
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            );
+          }
+
+          const isBool = isBooleanDatabaseType(columnMeta.databaseType);
+          const isNum = isNumericDatabaseType(columnMeta.databaseType);
+          const isJson = isJsonDatabaseType(columnMeta.databaseType);
+          const valueKind = defaultValueKindForType(columnMeta.databaseType);
+          const isNull = currentValue?.kind === "null";
+          const isDefault = currentValue === undefined || currentValue.kind === "default";
+          const isEmptyText = currentValue?.kind === "text" && currentValue.value === "";
+          const expanded = expandedFields.has(columnMeta.name);
+          const textValue = currentValue && "value" in currentValue ? String(currentValue.value) : "";
+
+          return (
+            <div className="table-data-field" key={columnMeta.name}>
+              <div className="network-field-header">
+                <label htmlFor={fieldId}>{columnMeta.name}</label>
+                <small>{columnMeta.databaseType}</small>
+                {isKey ? <span className="network-field-badge" data-tone="accent">{t("networkTableEdit.drawer.keyBadge")}</span> : null}
+                {!columnMeta.nullable ? <span className="network-field-badge">{t("networkTableEdit.drawer.notNullBadge")}</span> : null}
+                {isModified ? <span className="network-field-badge" data-tone="warning">{t("networkTableEdit.drawer.modifiedBadge")}</span> : null}
+                {isNull ? <span className="network-field-badge" data-tone="muted">{t("networkTableEdit.drawer.nullBadge")}</span> : null}
+                {activeRow.kind === "insert" && isDefault ? <span className="network-field-badge" data-tone="muted">{t("networkTableEdit.drawer.defaultBadge")}</span> : null}
+                {isEmptyText ? <span className="network-field-badge" data-tone="muted">{t("networkTableEdit.drawer.emptyStringBadge")}</span> : null}
+              </div>
+
+              <div className="network-field-input-stack">
+                {isBool ? (
+                  <select
+                    id={fieldId}
+                    className="ds-select"
+                    disabled={busy}
+                    value={
+                      isNull
+                        ? "null"
+                        : isDefault
+                          ? "default"
+                          : currentValue?.kind === "boolean" && currentValue.value
+                            ? "true"
+                            : "false"
+                    }
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      if (next === "default") handleSetFieldValue(activeRow, columnMeta, colIndex, undefined);
+                      else if (next === "null") handleSetFieldValue(activeRow, columnMeta, colIndex, { kind: "null" });
+                      else handleSetFieldValue(activeRow, columnMeta, colIndex, { kind: "boolean", value: next === "true" });
+                    }}
+                  >
+                    {activeRow.kind === "insert" ? <option value="default">{t("networkTableEdit.drawer.defaultBadge")}</option> : null}
+                    {columnMeta.nullable ? <option value="null">NULL</option> : null}
+                    <option value="true">{t("networkTableEdit.drawer.booleanTrue")}</option>
+                    <option value="false">{t("networkTableEdit.drawer.booleanFalse")}</option>
+                  </select>
+                ) : isNum ? (
+                  <input
+                    id={fieldId}
+                    type="text"
+                    inputMode="decimal"
+                    disabled={busy}
+                    value={textValue}
+                    placeholder={isNull ? "NULL" : isDefault ? "DEFAULT" : undefined}
+                    onChange={(event) => {
+                      handleSetFieldValue(activeRow, columnMeta, colIndex, { kind: "number", value: event.target.value });
+                    }}
+                  />
+                ) : (
+                  <textarea
+                    id={fieldId}
+                    rows={expanded ? 8 : isJson ? 3 : 2}
+                    disabled={busy}
+                    value={textValue}
+                    placeholder={isNull ? "NULL" : isDefault ? "DEFAULT" : undefined}
+                    onChange={(event) => {
+                      handleSetFieldValue(
+                        activeRow,
+                        columnMeta,
+                        colIndex,
+                        valueKind === "json"
+                          ? { kind: "json", value: event.target.value }
+                          : { kind: "text", value: event.target.value },
+                      );
+                    }}
+                  />
+                )}
+
+                <div className="network-field-actions">
+                  {columnMeta.nullable ? (
+                    <button
+                      type="button"
+                      disabled={busy || isNull}
+                      onClick={() => handleSetFieldValue(activeRow, columnMeta, colIndex, { kind: "null" })}
+                    >
+                      {t("networkTableEdit.drawer.setNull")}
+                    </button>
+                  ) : null}
+                  {!isBool && !isNum && !isJson ? (
+                    <button
+                      type="button"
+                      disabled={busy || isEmptyText}
+                      onClick={() => handleSetFieldValue(activeRow, columnMeta, colIndex, { kind: "text", value: "" })}
+                    >
+                      {t("networkTableEdit.drawer.setEmpty")}
+                    </button>
+                  ) : null}
+                  {activeRow.kind === "insert" ? (
+                    <button
+                      type="button"
+                      disabled={busy || isDefault}
+                      onClick={() => handleSetFieldValue(activeRow, columnMeta, colIndex, { kind: "default" })}
+                    >
+                      {t("networkTableEdit.drawer.useDefault")}
+                    </button>
+                  ) : null}
+                  {!isBool && !isNum ? (
+                    <button type="button" onClick={() => toggleFieldExpand(columnMeta.name)}>
+                      {t(expanded ? "networkTableEdit.drawer.collapse" : "networkTableEdit.drawer.expand")}
+                    </button>
+                  ) : null}
+                  {isModified ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleSetFieldValue(activeRow, columnMeta, colIndex, originalValue)}
+                    >
+                      {t("networkTableEdit.drawer.resetField")}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  ) : undefined;
+
   return (
     <section className="table-data-workspace ds-surface" aria-label={t("tableData.workspace")}>
       <header className="table-data-toolbar">
-        <div className="table-data-title"><h2 title={qualifiedName}>{qualifiedName}</h2><small>{t(quickQuery ? "tableData.quickQueryResults" : "tableData.readOnlyPreview")}</small></div>
-        <div className="table-data-actions table-data-controls">
-          {onOpenCode && <button type="button" onClick={() => onOpenCode(table.key)}>{t("codeView.related")}</button>}
-          {onOpenCode && "columns" in table && <select aria-label={t("codeView.references")} value="" onChange={(event) => {
-            if (event.target.value) onOpenCode(codeColumnKey(table.key, event.target.value));
-          }}><option value="">{t("business.columnsDetail")}</option>
-            {table.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}
-          </select>}
-          {onShowDefinition && <button type="button" onClick={onShowDefinition}>{t("document.definition")}</button>}
-          {quickQuery ? <button type="button" onClick={quickQuery.onReturn}>{t("tableData.returnToData")}</button> :
+        <div className="table-data-heading">
+          <h2 title={qualifiedName}>{qualifiedName}</h2>
+          {canEdit ? (
+            <>
+              <span className="table-data-mode" data-mode={drawerOpen || pendingCount > 0 ? "write" : "editable"}>
+                {t(drawerOpen || pendingCount > 0 ? "networkTableEdit.badge.editing" : "networkTableEdit.badge.editable")}
+              </span>
+              {editTarget?.environment ? (
+                <ConnectionEnvironmentBadge environment={editTarget.environment} compact />
+              ) : null}
+            </>
+          ) : (
+            <>
+              <span className="table-data-mode" data-mode={editTarget?.readOnlyLock ? "locked" : "read"}>
+                {t(editTarget?.readOnlyLock ? "connectionSafety.readOnlyLocked" : "networkTableEdit.badge.readOnly")}
+              </span>
+              {showExplicitReadOnlyReason && !editability.editable ? (
+                <span className="table-data-readonly-reason" data-readonly-reason={editability.reason}>
+                  {t(readOnlyReasonKey[editability.reason])}
+                </span>
+              ) : null}
+            </>
+          )}
+        </div>
+
+        <div className="table-data-actions">
+          {canEdit ? (
+            <div className="table-data-edit-actions">
+              <button
+                type="button"
+                disabled={busy || atLimit || !columnMetas.length}
+                onClick={handleAddRow}
+              >
+                {t("networkTableEdit.toolbar.addRow")}
+              </button>
+              <button
+                type="button"
+                disabled={!canDeleteActiveRow}
+                onClick={() => { if (activeRow) handleToggleDelete(activeRow); }}
+              >
+                {activeRow?.kind === "insert"
+                  ? t("networkTableEdit.toolbar.removeNewRow")
+                  : activeRow?.draft?.kind === "delete"
+                    ? t("networkTableEdit.toolbar.undoDelete")
+                    : t("networkTableEdit.toolbar.deleteRow")}
+              </button>
+              <button
+                type="button"
+                aria-expanded={showRowDrawer}
+                aria-controls={rowPanelId}
+                disabled={gridRows.length === 0 || preview.isError}
+                onClick={() => {
+                  if (!drawerOpen && !selectedRowId && gridRows[0]) setSelectedRowId(gridRows[0].id);
+                  setDrawerOpen((open) => !open);
+                }}
+              >
+                {t(showRowDrawer ? "networkTableEdit.toolbar.closeDrawer" : "networkTableEdit.toolbar.editRow")}
+              </button>
+              {pendingCount > 0 ? (
+                <>
+                  <span className="table-data-pending-counter" role="status">
+                    {t("networkTableEdit.toolbar.pendingCounts", {
+                      inserted: counts.insertCount,
+                      updated: counts.updateCount,
+                      deleted: counts.deleteCount,
+                    })}
+                  </span>
+                  <button type="button" disabled={busy} onClick={handleDiscardAll}>
+                    {t("networkTableEdit.toolbar.discard")}
+                  </button>
+                  <button
+                    type="button"
+                    className="ds-primary"
+                    disabled={busy || pendingCount === 0 || pendingCount > CHANGE_LIMIT}
+                    onClick={() => void handlePreviewAndSave()}
+                  >
+                    {previewing ? t("networkTableEdit.toolbar.previewing") : t("networkTableEdit.toolbar.previewAndSave")}
+                  </button>
+                </>
+              ) : discardedDrafts ? (
+                <button type="button" onClick={handleUndoDiscard}>
+                  {t("networkTableEdit.toolbar.undoDiscard")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ds-primary"
+                  disabled
+                >
+                  {t("networkTableEdit.toolbar.previewAndSave")}
+                </button>
+              )}
+            </div>
+          ) : null}
+
+          <div className="table-data-actions table-data-controls">
+            {onOpenCode && <button type="button" onClick={() => onOpenCode(table.key)}>{t("codeView.related")}</button>}
+            {onOpenCode && "columns" in table && <select aria-label={t("codeView.references")} value="" onChange={(event) => {
+              if (event.target.value) onOpenCode(codeColumnKey(table.key, event.target.value));
+            }}><option value="">{t("business.columnsDetail")}</option>
+              {table.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}
+            </select>}
+            {onShowDefinition && <button type="button" onClick={onShowDefinition}>{t("document.definition")}</button>}
             <button type="button" aria-expanded={filterOpen} aria-controls={filterId} data-filter-active={Boolean(filter)}
               onClick={() => setFilterOpen(!filterOpen)}>
               {filter ? t("tableData.filterCount", { value0: filter.rules.length }) : t("tableData.filters")}
-            </button>}
-          {!quickQuery && onShowDdl && <button type="button" onClick={onShowDdl}>{t("tableDdl.view")}</button>}
+            </button>
+            {onShowDdl && <button type="button" onClick={onShowDdl}>{t("tableDdl.view")}</button>}
+          </div>
         </div>
       </header>
-      <TableFilterEditor id={filterId} columns={(filterColumns ?? []).map(({ name }) => name)} hidden={Boolean(quickQuery) || !filterOpen}
+
+      {editTarget?.readOnlyLock ? (
+        <p role="status" className="table-data-readonly-lock-note">
+          {t("connectionSafety.readOnlyLockTableHint")}
+        </p>
+      ) : null}
+
+      {savedSummary ? (
+        <p role="status" className="table-data-save-status">
+          {t("networkTableEdit.status.saved", {
+            inserted: savedSummary.inserted,
+            updated: savedSummary.updated,
+            deleted: savedSummary.deleted,
+          })}
+        </p>
+      ) : null}
+
+      {atLimit ? <p role="status">{t("networkTableEdit.status.changeLimit")}</p> : null}
+
+      {previewError ? (
+        <p role="alert">{t("networkTableEdit.status.previewFailed")} {previewError}</p>
+      ) : null}
+
+      <TableFilterEditor id={filterId} columns={(filterColumns ?? []).map(({ name: colName }) => colName)} hidden={!filterOpen}
         applied={filterSettings} busy={preview.isFetching} failed={preview.isError} onChange={(next) => {
           if (changeFilter(next)) pagination.reset();
         }} />
-      {!quickQuery && preview.isFetching && displayed && <p role="status">{t("tableData.updating")}</p>}
-      {!quickQuery && preview.isError && <div className="table-data-feedback">
-        <p role="alert">{t(displayed ? "tableData.updateFailed" : "tableData.loadFailed")} {normalizeQueryError(t, preview.error).message}</p>
+      {preview.isFetching && displayedResult && <p role="status">{t("tableData.updating")}</p>}
+      {preview.isError && <div className="table-data-feedback">
+        <p role="alert">{t(displayedResult ? "tableData.updateFailed" : "tableData.loadFailed")} {normalizeQueryError(t, preview.error).message}</p>
         {sort && <button type="button" onClick={() => changeSort()}>{t("tableData.clearSort")}</button>}
       </div>}
-      {displayed && !quickQuery && !preview.isFetching && !preview.isError && displayed.rowCount === 0 &&
+      {displayedResult && !preview.isFetching && !preview.isError && displayedResult.rowCount === 0 &&
         <p>{t(shownPageNumber > 1 ? "tableData.emptyPage" : filter ? "tableData.noMatches" : "tableData.empty")}</p>}
-      <div className="table-data-preview-result" aria-busy={Boolean(displayed && !quickQuery && preview.isFetching)}>
-        {displayed ? <QueryResultGrid result={displayed} platform={platform}
-          scrollRef={showPager ? scrollRef : undefined}
-          tableColumnWidths={quickQuery ? undefined : columnWidths} columnComments={quickQuery ? undefined : columnComments}
-          statementTable={!quickQuery && pagedTable && pagedTable.table.tableKind !== "foreign"
-            ? { table: shownPage?.primaryKeyApplies ? pagedTable.table : { ...pagedTable.table, primaryKey: null }, dialect: pagedTable.dialect } : undefined}
-          tablePage={showPager && shownPage ? { rowOffset: (shownPage.page - 1) * shownPage.pageSize } : undefined}
-          columnSort={quickQuery ? undefined : { applied: shownPage?.sort, requested: sort, onChange: changeSort }} />
-          : preview.isFetching && <div className="table-data-preview-loading" role="status">
-            <span aria-hidden="true" />
-            {t("tableData.loading")}
-          </div>}
+
+      <div className="table-data-preview-result" aria-busy={Boolean(displayedResult && preview.isFetching)}>
+        <TableDataSplit
+          inspectorId={rowPanelId}
+          inspector={rowInspector}
+          preferredWidth={effectivePanelWidth}
+          onWidthChange={handlePanelWidthChange}
+        >
+          {displayedResult ? <QueryResultGrid
+            result={displayedResult}
+            platform={platform}
+            scrollRef={showPager ? scrollRef : undefined}
+            tableColumnWidths={columnWidths}
+            columnComments={columnComments}
+            statementTable={pagedTable && pagedTable.table.tableKind !== "foreign"
+              ? { table: shownPage?.primaryKeyApplies ? pagedTable.table : { ...pagedTable.table, primaryKey: null }, dialect: pagedTable.dialect } : undefined}
+            tablePage={showPager && shownPage ? { rowOffset: (shownPage.page - 1) * shownPage.pageSize } : undefined}
+            columnSort={{ applied: shownPage?.sort, requested: sort, onChange: changeSort }}
+            focusRowIndex={activeRowIndex >= 0 ? activeRowIndex : undefined}
+            rowStates={rowStates}
+            rowStatusLabels={rowStatusLabels}
+            onActiveRowChange={canEdit ? (index) => {
+              const target = gridRows[index];
+              if (target) setSelectedRowId(target.id);
+            } : undefined}
+            onRowDoubleClick={canEdit ? (index) => {
+              const target = gridRows[index];
+              if (target) {
+                setSelectedRowId(target.id);
+                setDrawerOpen(true);
+              }
+            } : undefined}
+          />
+            : preview.isFetching && <div className="table-data-preview-loading" role="status">
+              <span aria-hidden="true" />
+              {t("tableData.loading")}
+            </div>}
+        </TableDataSplit>
       </div>
+
       <TableDataFooter statement={sql ? { sql } : undefined} reserveStatementSpace={showPager}
-        actions={!quickQuery && <IconButton icon="refresh" label={t(preview.isError ? "tableData.retry" : "tableData.reload")}
-          onClick={preview.isError ? () => void preview.refetch() : reload} disabled={preview.isFetching} />}>
-        {showPager && <TableDataPagination page={shownPageNumber} pageSize={pageSize} busy={preview.isFetching}
+        actions={<IconButton icon="refresh" label={t(preview.isError ? "tableData.retry" : "tableData.reload")}
+          onClick={preview.isError ? () => void preview.refetch() : reload} disabled={preview.isFetching || busy} />}>
+        {showPager && <TableDataPagination page={shownPageNumber} pageSize={pageSize} busy={preview.isFetching || busy}
           canNext={!preview.isError && Boolean(shownPage?.hasMore)} offsetPaging={shownPage?.offsetPaging}
           lastPage={{ scope: JSON.stringify([snapshot.id, filter, sort, pageNumber, pageSize]),
             available: !preview.isError && Boolean(shownPage), count: countRows, goTo: pagination.goToCountedPage }}
           onPageSizeChange={pagination.changePageSize} onJump={pagination.goTo}
           onPrevious={() => pagination.goTo(shownPageNumber - 1)} onNext={() => pagination.next(shownPage?.nextCursor)} />}
       </TableDataFooter>
+
+      {previewDialog && editTarget && (databaseType === "postgreSql" || databaseType === "mySql") ? (
+        <NetworkTableEditDialog
+          connectionName={editTarget.connectionName}
+          schema={schema}
+          table={name}
+          databaseType={databaseType}
+          environment={editTarget.environment}
+          preview={previewDialog.preview}
+          busy={saving}
+          error={saveError}
+          onCancel={() => {
+            if (!saving) {
+              setPreviewDialog(undefined);
+              setSaveError(undefined);
+            }
+          }}
+          onConfirm={() => void handleConfirmSave()}
+        />
+      ) : null}
     </section>
   );
 }

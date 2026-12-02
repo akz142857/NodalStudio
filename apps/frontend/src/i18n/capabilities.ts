@@ -296,8 +296,8 @@ export const capabilityMessages = {
     "targets": {
       "desktop-sqlite": "capabilities.tableEdit.sqlite",
       "web-sqlite": "capabilities.tableEdit.other",
-      "desktop-postgres": "capabilities.tableEdit.other",
-      "desktop-mysql": "capabilities.tableEdit.other",
+      "desktop-postgres": "capabilities.tableEdit.postgres",
+      "desktop-mysql": "capabilities.tableEdit.mysql",
       "web-postgres": "capabilities.tableEdit.other",
       "web-mysql": "capabilities.tableEdit.other"
     }

@@ -904,6 +904,96 @@ export interface WriteAuditLogEntry {
   errorMessage?: string | null;
 }
 
+export type NetworkCellValue =
+  | { kind: "null" }
+  | { kind: "default" }
+  | { kind: "boolean"; value: boolean }
+  | { kind: "number"; value: string }
+  | { kind: "text"; value: string }
+  | { kind: "json"; value: string };
+
+export interface NetworkColumnMeta {
+  name: string;
+  databaseType: string;
+  nullable: boolean;
+  generated?: boolean;
+}
+
+export interface NetworkKeyPredicate {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+}
+
+export interface NetworkInsertField {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+}
+
+export interface NetworkFieldUpdate {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+  originalValue?: NetworkCellValue;
+  skipOptimisticCheck?: boolean;
+}
+
+export interface NetworkExpectedField {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+}
+
+export type NetworkTableRowChange =
+  | { kind: "insert"; fields: NetworkInsertField[] }
+  | { kind: "update"; key: NetworkKeyPredicate[]; fields: NetworkFieldUpdate[] }
+  | { kind: "delete"; key: NetworkKeyPredicate[]; expectedOriginalFields?: NetworkExpectedField[] };
+
+export interface FetchNetworkTableRowInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  schema: string;
+  table: string;
+  key: NetworkKeyPredicate[];
+  columns: string[];
+}
+
+export interface NetworkRowData {
+  columns: QueryColumn[];
+  cells: QueryCell[];
+}
+
+export interface NetworkTableChangesInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  schema: string;
+  table: string;
+  keyColumns: string[];
+  columns: NetworkColumnMeta[];
+  changes: NetworkTableRowChange[];
+}
+
+export interface NetworkTableChangesPreview {
+  statements: string[];
+  insertCount: number;
+  updateCount: number;
+  deleteCount: number;
+}
+
+export interface SaveNetworkTableChangesResult {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  totalAffected: number;
+  durationMs: number;
+}
+
 export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecutionResult; format: "csv" | "json" | "xlsx"; selectedRows: number[] | null; protectFormulas: boolean }
 
 export interface NodalStudioPlatform {
@@ -986,6 +1076,9 @@ export interface NodalStudioPlatform {
   loadSqliteTable(input: import("./sqlite-table").SqliteTableTarget, options: import("./sqlite-table").SqliteTableReadOptions): Promise<import("./sqlite-table").SqliteTableData>;
   countSqliteTableRows(input: import("./sqlite-table").SqliteTableTarget, filter?: import("./table-data-filter").TableFilter): Promise<string>;
   saveSqliteTable(input: import("./sqlite-table").SaveSqliteTableInput): Promise<void>;
+  fetchNetworkTableRow(input: FetchNetworkTableRowInput): Promise<NetworkRowData>;
+  previewNetworkTableChanges(input: NetworkTableChangesInput): Promise<NetworkTableChangesPreview>;
+  saveNetworkTableChanges(input: NetworkTableChangesInput): Promise<SaveNetworkTableChangesResult>;
   cancelQuery(queryId: string): Promise<boolean>;
   listQueryHistory(sourceId: string, limit?: number): Promise<QueryHistoryEntry[]>;
   deleteQueryHistory(sourceId: string, historyId: string): Promise<boolean>;

@@ -1,0 +1,262 @@
+.network-table-edit-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--ds-space-4);
+  background: var(--ds-overlay);
+  z-index: var(--ds-layer-popover);
+}
+
+.network-table-edit-dialog {
+  width: min(680px, calc(100vw - var(--ds-space-6)));
+  max-height: calc(100vh - var(--ds-space-6));
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-3);
+  padding: var(--ds-dialog-padding);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow-dialog);
+}
+
+.network-table-edit-dialog[data-environment="production"] {
+  border-color: var(--ds-danger);
+}
+
+.network-table-edit-dialog-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--ds-space-3);
+}
+
+.network-table-edit-dialog-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ds-radius-group);
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.network-table-edit-dialog-icon[data-prod="true"] {
+  color: var(--ds-danger);
+  background: var(--ds-danger-soft);
+}
+
+.network-table-edit-dialog-icon > svg {
+  width: 20px;
+  height: 20px;
+}
+
+.network-table-edit-dialog-heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  min-width: 0;
+}
+
+.network-table-edit-dialog-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.network-table-edit-dialog-title-row h3 {
+  margin: 0;
+  font-size: var(--ds-text-heading);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.network-table-edit-target-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2) var(--ds-space-4);
+  margin: 0;
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-subtle);
+  font-size: var(--ds-text-caption);
+}
+
+.network-table-edit-target-meta > div {
+  display: flex;
+  align-items: baseline;
+  gap: var(--ds-space-1);
+  min-width: 0;
+}
+
+.network-table-edit-target-meta dt {
+  color: var(--ds-secondary);
+  font-weight: var(--ds-weight-medium);
+}
+
+.network-table-edit-target-meta dd {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  color: var(--ds-text);
+  overflow-wrap: anywhere;
+}
+
+.network-table-edit-target-meta code {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+}
+
+.network-table-edit-dialect-tag {
+  padding: 1px var(--ds-space-1);
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-control);
+  border: 1px solid var(--ds-separator);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.network-table-edit-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-subtle);
+  color: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+}
+
+.network-table-edit-banner > svg {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+}
+
+.network-table-edit-banner[data-tone="danger"] {
+  background: var(--ds-danger-soft);
+  border-color: var(--ds-danger);
+  color: var(--ds-danger);
+}
+
+.network-table-edit-summary-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.network-table-edit-stat {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--ds-space-2);
+  border-radius: var(--ds-radius-pill);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+
+.network-table-edit-stat[data-change="insert"] {
+  color: var(--ds-positive);
+  background: var(--ds-positive-soft);
+  border: 1px solid var(--ds-positive);
+}
+
+.network-table-edit-stat[data-change="update"] {
+  color: var(--ds-warning);
+  background: var(--ds-warning-soft);
+  border: 1px solid var(--ds-warning);
+}
+
+.network-table-edit-stat[data-change="delete"] {
+  color: var(--ds-danger);
+  background: var(--ds-danger-soft);
+  border: 1px solid var(--ds-danger);
+}
+
+.network-table-edit-stat-compact {
+  margin-inline-start: auto;
+  color: var(--ds-secondary);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.network-table-edit-statements-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+}
+
+.network-table-edit-section-header {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-secondary);
+}
+
+.network-table-edit-statement-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  max-height: 280px;
+  overflow: auto;
+}
+
+.network-table-edit-statement-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-field);
+}
+
+.network-table-edit-statement-index {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.network-table-edit-statement-sql {
+  margin: 0;
+  padding: var(--ds-space-2);
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-subtle);
+  border: 1px solid var(--ds-separator);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 140px;
+  overflow: auto;
+  color: var(--ds-text);
+}
+
+.network-table-edit-tx-hint {
+  margin: 0;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: var(--ds-leading);
+}
+
+.network-table-edit-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+  margin-top: var(--ds-space-1);
+}

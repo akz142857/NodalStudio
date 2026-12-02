@@ -280,6 +280,9 @@ export class WebPlatform implements NodalStudioPlatform {
   loadSqliteTable(): Promise<never> { return Promise.reject(new Error("Table data requires the desktop app.")); }
   countSqliteTableRows(): Promise<never> { return Promise.reject(new Error("Table data requires the desktop app.")); }
   saveSqliteTable(): Promise<never> { return Promise.reject(new Error("Table editing requires the desktop app.")); }
+  fetchNetworkTableRow(): Promise<never> { return Promise.reject(new Error("Network table row loading requires the desktop app.")); }
+  previewNetworkTableChanges(): Promise<never> { return Promise.reject(new Error("Network table editing requires the desktop app.")); }
+  saveNetworkTableChanges(): Promise<never> { return Promise.reject(new Error("Network table editing requires the desktop app.")); }
 
   cancelQuery(): Promise<boolean> { return Promise.resolve(false); }
   listQueryHistory(): Promise<[]> { return Promise.resolve([]); }

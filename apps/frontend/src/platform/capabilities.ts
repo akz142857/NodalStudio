@@ -16,7 +16,9 @@ const supported = (scope: string): CapabilityScope => ({ status: "supported", sc
 const partial = (scope: string): CapabilityScope => ({ status: "partial", scope });
 const unavailable = (scope: string): CapabilityScope => ({ status: "unavailable", scope });
 const desktopOnly = unavailable("Requires Desktop. Web Viewer cannot connect to a database or write back to the source workspace.");
-const tableEditUnavailable = unavailable("Table editing requires a local SQLite source in the desktop app.");
+const tableEditWebUnavailable = unavailable("Table editing requires the desktop app. Web Viewer cannot connect to a database or modify table rows.");
+const tableEditPg = supported("Stage row inserts, updates and deletes on Desktop PostgreSQL tables with a primary key or non-null unique key. Saves run in a single transaction with null-safe optimistic locking, deterministic SQL preview confirmation, truncation/binary/generated column protections, and Read-Only Lock enforcement.");
+const tableEditMysql = supported("Stage row inserts, updates and deletes on Desktop MySQL tables with a primary key or non-null unique key. Saves run in a single transaction with null-safe optimistic locking, deterministic SQL preview confirmation, truncation/binary/generated column protections, and Read-Only Lock enforcement.");
 function define<Id extends string>(id: Id, name: string, category: string, pg: CapabilityScope, mysql: CapabilityScope, webPg: CapabilityScope = desktopOnly, webMysql: CapabilityScope = webPg) {
   return { id, name, category, targets: { "desktop-sqlite": sqliteCapability(id, false), "web-sqlite": sqliteCapability(id, true), "desktop-postgres": pg, "desktop-mysql": mysql, "web-postgres": webPg, "web-mysql": webMysql } };
 }
@@ -25,7 +27,7 @@ function sqliteCapability(id: string, web: boolean): CapabilityScope {
   if (id === "controlled-write-sql") return web
     ? unavailable("Web Viewer never connects to the database or executes write SQL. Requires Desktop with a PostgreSQL or MySQL source.")
     : unavailable("SQLite SQL tabs stay read-only; use the staged SQLite Table Editor for safe transactional row edits.");
-  if (id === "table-data-edit") return web ? tableEditUnavailable : supported("Stage row inserts, updates and deletes on ordinary local SQLite tables, then save in one transaction. Existing rows need a non-null primary key and supported scalar values.");
+  if (id === "table-data-edit") return web ? tableEditWebUnavailable : supported("Stage row inserts, updates and deletes on ordinary local SQLite tables, then save in one transaction. Existing rows need a non-null primary key and supported scalar values.");
   if (id === "event-trigger") return unavailable("PostgreSQL event triggers are unavailable for SQLite.");
   if (id === "ddl-import") return unavailable("SQLite SQL-file import is unavailable.");
   if (id === "physical-edit") return unavailable("SQLite schema editing and migrations are unavailable.");
@@ -82,7 +84,7 @@ export const capabilityDefinitions = [
   define("shared-view", "Open a Web share", "Delivery", unavailable("Open share links in the browser Web Viewer. The Desktop workspace does not load a web share."), unavailable("Open share links in the browser Web Viewer. The Desktop workspace does not load a web share."), supported("Read the permitted share using a share token and configured API URL. Limited to the bundle contents; expired/revoked tokens or server/network failures prevent loading.")),
   define("portable-backup", "Portable metadata backup", "Delivery", supported("Desktop preview/export/import of local metadata backups, with source identity/fingerprint and conflict handling. No saved passwords or application rows."), supported("Desktop metadata backup for MySQL snapshots and semantics; does not restore a live MySQL database.")),
   define("ddl-import", "DDL file / clipboard import", "Database", partial("Temporary PostgreSQL file/clipboard preview: ordinary CREATE TABLE, columns, explicit PK/FK and simple indexes. Unsupported statements/regions and omitted options have source diagnostics. No SQL execution, persistent source, history comparison, semantic writes, AI or cloud publish."), partial("Temporary MySQL file/clipboard preview: ordinary CREATE TABLE, columns, table-level FK and simple indexes. Charset/storage options are omitted with warnings; server SQL modes and enforcement are not inferred. ALTER/VIEW/ENUM objects/routines are outside this version."), partial("Parse a PostgreSQL UTF-8 file or clipboard/editor buffer locally with the same bounded subset. A temporary model, not a live/shared database snapshot; no persistence, comparison or writeback."), partial("Parse a MySQL UTF-8 file or clipboard/editor buffer locally with coverage diagnostics. No connection or SQL execution. Preview layout and input disappear when the session closes.")),
-  define("table-data-edit", "Edit table data", "Database", tableEditUnavailable, tableEditUnavailable, tableEditUnavailable),
+  define("table-data-edit", "Edit table data", "Database", tableEditPg, tableEditMysql, tableEditWebUnavailable, tableEditWebUnavailable),
   define("physical-edit", "Physical editing / migration execution", "Database", unavailable("Outside this adoption scope. No physical schema editing or generated migration execution."), unavailable("Outside this adoption scope. No physical schema editing or cross-dialect migration execution."), unavailable("No database connection or physical schema editing.")),
 ] as const;
 export type CapabilityId = (typeof capabilityDefinitions)[number]["id"];

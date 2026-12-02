@@ -41,7 +41,12 @@ import type {
   ExecuteMySqlEventDdlInput,
   ExecuteReadonlyQueryInput,
   ExecuteWriteSqlInput,
+  FetchNetworkTableRowInput,
   MySqlEventSchedulerStatus,
+  NetworkRowData,
+  NetworkTableChangesInput,
+  NetworkTableChangesPreview,
+  SaveNetworkTableChangesResult,
   SqlClassificationReport,
   WriteSqlExecutionResult,
   ExportGitWorkspaceResult,
@@ -504,6 +509,18 @@ export class TauriPlatform implements NodalStudioPlatform {
 
   saveSqliteTable(input: SaveSqliteTableInput): Promise<void> {
     return invoke("save_sqlite_table", { input });
+  }
+
+  fetchNetworkTableRow(input: FetchNetworkTableRowInput): Promise<NetworkRowData> {
+    return invoke<NetworkRowData>("fetch_network_table_row", { input });
+  }
+
+  previewNetworkTableChanges(input: NetworkTableChangesInput): Promise<NetworkTableChangesPreview> {
+    return invoke<NetworkTableChangesPreview>("preview_network_table_changes", { input });
+  }
+
+  saveNetworkTableChanges(input: NetworkTableChangesInput): Promise<SaveNetworkTableChangesResult> {
+    return invoke<SaveNetworkTableChangesResult>("save_network_table_changes", { input });
   }
 
   cancelQuery(queryId: string): Promise<boolean> {
