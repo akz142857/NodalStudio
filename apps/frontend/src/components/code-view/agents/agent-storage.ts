@@ -116,9 +116,7 @@ export function createLeadAgent(
     connectionId: null,
     model: null,
     nativeTool,
-    avatarShape: "circle",
-    avatarColor: "violet",
-    avatarExpression: "calm",
+    avatarId: "taoist-brows",
     presetKey: "lead",
     pinned: true,
     createdBy: "system",
@@ -135,9 +133,7 @@ export function createSpecialistAgent(params: {
   connectionId?: string | null;
   model?: string | null;
   nativeTool?: AgentRoleRecord["nativeTool"];
-  avatarShape?: AgentRoleRecord["avatarShape"];
-  avatarColor?: AgentRoleRecord["avatarColor"];
-  avatarExpression?: AgentRoleRecord["avatarExpression"];
+  avatarId?: AgentRoleRecord["avatarId"];
   presetKey?: AgentRoleRecord["presetKey"];
   pinned?: boolean;
   createdBy?: AgentRoleRecord["createdBy"];
@@ -156,9 +152,7 @@ export function createSpecialistAgent(params: {
     connectionId: mode === "model_api" ? (params.connectionId ?? null) : null,
     model: mode === "model_api" ? (params.model ?? null) : null,
     nativeTool: mode === "native_agent" ? (params.nativeTool ?? "claude_code") : null,
-    ...(params.avatarShape ? { avatarShape: params.avatarShape } : {}),
-    ...(params.avatarColor ? { avatarColor: params.avatarColor } : {}),
-    ...(params.avatarExpression ? { avatarExpression: params.avatarExpression } : {}),
+    ...(params.avatarId ? { avatarId: params.avatarId } : {}),
     ...(params.presetKey ? { presetKey: params.presetKey } : {}),
     ...(params.pinned !== undefined ? { pinned: params.pinned } : {}),
     createdBy: params.createdBy ?? "user",
@@ -214,9 +208,7 @@ export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
     connectionId: role.connectionId ?? null,
     model: role.model?.trim() || null,
     nativeTool: role.nativeTool ?? null,
-    ...(role.avatarShape ? { avatarShape: role.avatarShape } : {}),
-    ...(role.avatarColor ? { avatarColor: role.avatarColor } : {}),
-    ...(role.avatarExpression ? { avatarExpression: role.avatarExpression } : {}),
+    ...(role.avatarId ? { avatarId: role.avatarId } : {}),
     ...(role.presetKey ? { presetKey: role.presetKey } : {}),
     ...(role.pinned !== undefined ? { pinned: role.pinned } : isLead ? { pinned: true } : {}),
     createdBy: role.createdBy ?? (isLead ? "system" : "user"),

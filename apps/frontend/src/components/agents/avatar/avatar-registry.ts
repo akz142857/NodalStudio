@@ -1,90 +1,129 @@
+import cairoKohlSrc from "../../../assets/agent-avatars/cairo-kohl.webp";
+import caramelHalosSrc from "../../../assets/agent-avatars/caramel-halos.webp";
+import jaipurStarSrc from "../../../assets/agent-avatars/jaipur-star.webp";
+import legendAdaSrc from "../../../assets/agent-avatars/legend-ada.webp";
+import legendConfuciusSrc from "../../../assets/agent-avatars/legend-confucius.webp";
+import legendEinsteinSrc from "../../../assets/agent-avatars/legend-einstein.webp";
+import legendGaussSrc from "../../../assets/agent-avatars/legend-gauss.webp";
+import legendLaoziSrc from "../../../assets/agent-avatars/legend-laozi.webp";
+import legendRamanujanSrc from "../../../assets/agent-avatars/legend-ramanujan.webp";
+import nordicMonolithSrc from "../../../assets/agent-avatars/nordic-monolith.webp";
+import oaxacaBraidsSrc from "../../../assets/agent-avatars/oaxaca-braids.webp";
+import origamiSageSrc from "../../../assets/agent-avatars/origami-sage.webp";
+import parisCrescentSrc from "../../../assets/agent-avatars/paris-crescent.webp";
+import peonyOperaSrc from "../../../assets/agent-avatars/peony-opera.webp";
+import seoulPrismSrc from "../../../assets/agent-avatars/seoul-prism.webp";
+import taoistBrowsSrc from "../../../assets/agent-avatars/taoist-brows.webp";
+import turbanVirtuosoSrc from "../../../assets/agent-avatars/turban-virtuoso.webp";
+import veniceCurlSrc from "../../../assets/agent-avatars/venice-curl.webp";
 import type {
-  AgentAvatarColor,
-  AgentAvatarExpression,
-  AgentAvatarShape,
+  AgentAvatarPortraitId,
   AgentPresetKey,
   AgentRoleRecord,
 } from "../../code-view/agents/agent-types";
 import { LEAD_AGENT_ID } from "../../code-view/agents/agent-types";
 
 export interface AgentAvatarIdentity {
-  shape: AgentAvatarShape;
-  color: AgentAvatarColor;
-  expression: AgentAvatarExpression;
+  portraitId: AgentAvatarPortraitId;
 }
 
-export interface AvatarShapeSpec {
-  id: AgentAvatarShape;
-  /** Per-shape anchor offset so eyes sit visually centered on asymmetric silhouettes. */
-  eyeOffsetX: number;
-  eyeOffsetY: number;
-  eyeRotateDeg: number;
+export interface AvatarPortraitSpec {
+  id: AgentAvatarPortraitId;
+  src: string;
+  motionSrc?: string;
+  label: string;
+  isHidden?: boolean;
 }
 
-export interface AvatarColorSpec {
-  id: AgentAvatarColor;
-  tokenClass: string;
-}
-
-export interface AvatarExpressionSpec {
-  id: AgentAvatarExpression;
-}
+const HIDDEN_AVATARS_STORAGE_KEY = "nodalstudio:agents:hidden-avatars-unlocked";
 
 /**
- * Central registry for all agent silhouettes.
- * To add or tune a shape, update this table and `renderAvatarSilhouette` in `AgentAvatar.tsx`.
+ * Standard 12 original global studio portrait avatars.
+ * To add a portrait, drop a 256x256 WebP (and optional 256x256 silent MP4) in `assets/agent-avatars/`.
  */
-export const AVATAR_SHAPE_REGISTRY: readonly AvatarShapeSpec[] = [
-  { id: "circle", eyeOffsetX: 0, eyeOffsetY: 0, eyeRotateDeg: -10 },
-  { id: "squircle", eyeOffsetX: 0, eyeOffsetY: 0, eyeRotateDeg: -8 },
-  { id: "diamond", eyeOffsetX: 0, eyeOffsetY: 0, eyeRotateDeg: -6 },
-  { id: "clover", eyeOffsetX: 0, eyeOffsetY: 0.4, eyeRotateDeg: -8 },
-  { id: "triangle", eyeOffsetX: 0.2, eyeOffsetY: 2.2, eyeRotateDeg: -4 },
-  { id: "pill", eyeOffsetX: 0, eyeOffsetY: 0, eyeRotateDeg: -12 },
+export const AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
+  { id: "taoist-brows", src: taoistBrowsSrc, label: "Taoist Brows" },
+  { id: "origami-sage", src: origamiSageSrc, label: "Origami Sage" },
+  { id: "turban-virtuoso", src: turbanVirtuosoSrc, label: "Turban Virtuoso" },
+  { id: "paris-crescent", src: parisCrescentSrc, label: "Paris Crescent" },
+  { id: "nordic-monolith", src: nordicMonolithSrc, label: "Nordic Monolith" },
+  { id: "caramel-halos", src: caramelHalosSrc, label: "Caramel Halos" },
+  { id: "peony-opera", src: peonyOperaSrc, label: "Peony Opera" },
+  { id: "jaipur-star", src: jaipurStarSrc, label: "Jaipur Star" },
+  { id: "seoul-prism", src: seoulPrismSrc, label: "Seoul Prism" },
+  { id: "oaxaca-braids", src: oaxacaBraidsSrc, label: "Oaxaca Braids" },
+  { id: "venice-curl", src: veniceCurlSrc, label: "Venice Curl" },
+  { id: "cairo-kohl", src: cairoKohlSrc, label: "Cairo Kohl" },
 ];
 
 /**
- * Central registry for avatar color palettes (styled via HSL CSS custom properties in `agent-avatar.css`).
+ * 6 unlockable Secret Legend portraits — playful exaggerated homages to iconic thinkers
+ * across cultures (unlocked via easter egg in the profile sheet).
  */
-export const AVATAR_COLOR_REGISTRY: readonly AvatarColorSpec[] = [
-  { id: "violet", tokenClass: "agent-avatar--violet" },
-  { id: "blue", tokenClass: "agent-avatar--blue" },
-  { id: "teal", tokenClass: "agent-avatar--teal" },
-  { id: "pink", tokenClass: "agent-avatar--pink" },
-  { id: "amber", tokenClass: "agent-avatar--amber" },
-  { id: "coral", tokenClass: "agent-avatar--coral" },
-  { id: "slate", tokenClass: "agent-avatar--slate" },
+export const HIDDEN_AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
+  { id: "legend-einstein", src: legendEinsteinSrc, label: "Relativity Cloud", isHidden: true },
+  { id: "legend-gauss", src: legendGaussSrc, label: "Gauss", isHidden: true },
+  { id: "legend-laozi", src: legendLaoziSrc, label: "Laozi", isHidden: true },
+  { id: "legend-confucius", src: legendConfuciusSrc, label: "Confucius", isHidden: true },
+  { id: "legend-ada", src: legendAdaSrc, label: "Ada Lovelace", isHidden: true },
+  { id: "legend-ramanujan", src: legendRamanujanSrc, label: "Ramanujan", isHidden: true },
 ];
 
-/**
- * Central registry for facial expressions.
- */
-export const AVATAR_EXPRESSION_REGISTRY: readonly AvatarExpressionSpec[] = [
-  { id: "calm" },
-  { id: "happy" },
-  { id: "focused" },
-  { id: "wink" },
-  { id: "curious" },
+export const ALL_AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
+  ...AVATAR_PORTRAIT_REGISTRY,
+  ...HIDDEN_AVATAR_PORTRAIT_REGISTRY,
 ];
 
-export const AGENT_AVATAR_SHAPES: readonly AgentAvatarShape[] = AVATAR_SHAPE_REGISTRY.map((s) => s.id);
-export const AGENT_AVATAR_COLORS: readonly AgentAvatarColor[] = AVATAR_COLOR_REGISTRY.map((c) => c.id);
-export const AGENT_AVATAR_EXPRESSIONS: readonly AgentAvatarExpression[] = AVATAR_EXPRESSION_REGISTRY.map((e) => e.id);
+export const AGENT_AVATAR_PORTRAIT_IDS: readonly AgentAvatarPortraitId[] =
+  AVATAR_PORTRAIT_REGISTRY.map((item) => item.id);
+
+export const HIDDEN_AVATAR_PORTRAIT_IDS: readonly AgentAvatarPortraitId[] =
+  HIDDEN_AVATAR_PORTRAIT_REGISTRY.map((item) => item.id);
+
+const PORTRAIT_BY_ID = new Map<AgentAvatarPortraitId, AvatarPortraitSpec>(
+  ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => [item.id, item]),
+);
+
+export function isValidPortraitId(value: unknown): value is AgentAvatarPortraitId {
+  return typeof value === "string" && PORTRAIT_BY_ID.has(value as AgentAvatarPortraitId);
+}
+
+export function isHiddenPortraitId(value: unknown): boolean {
+  return isValidPortraitId(value) && PORTRAIT_BY_ID.get(value)?.isHidden === true;
+}
+
+export function isHiddenAvatarsUnlocked(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(HIDDEN_AVATARS_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function unlockHiddenAvatars(): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(HIDDEN_AVATARS_STORAGE_KEY, "1");
+    }
+  } catch {
+    // Ignore storage failures in restricted environments.
+  }
+}
 
 /**
  * Default visual identity for each built-in engineering role preset.
  */
 export const PRESET_AVATAR_IDENTITIES: Record<Exclude<AgentPresetKey, "custom">, AgentAvatarIdentity> = {
-  lead: { shape: "circle", color: "violet", expression: "calm" },
-  architect: { shape: "clover", color: "teal", expression: "curious" },
-  developer: { shape: "circle", color: "blue", expression: "focused" },
-  reviewer: { shape: "diamond", color: "pink", expression: "wink" },
-  tester: { shape: "squircle", color: "amber", expression: "happy" },
-  database: { shape: "triangle", color: "coral", expression: "focused" },
+  lead: { portraitId: "taoist-brows" },
+  architect: { portraitId: "origami-sage" },
+  developer: { portraitId: "turban-virtuoso" },
+  reviewer: { portraitId: "paris-crescent" },
+  tester: { portraitId: "nordic-monolith" },
+  database: { portraitId: "caramel-halos" },
 };
 
-export function getAvatarShapeSpec(shape: AgentAvatarShape): AvatarShapeSpec {
-  return AVATAR_SHAPE_REGISTRY.find((item) => item.id === shape) ?? AVATAR_SHAPE_REGISTRY[0];
+export function getAvatarPortraitSpec(portraitId: AgentAvatarPortraitId): AvatarPortraitSpec {
+  return PORTRAIT_BY_ID.get(portraitId) ?? AVATAR_PORTRAIT_REGISTRY[0];
 }
 
 function hashString(value: string): number {
@@ -96,50 +135,64 @@ function hashString(value: string): number {
 }
 
 /**
- * Resolves a complete visual identity (shape + color + expression) for any agent role.
+ * Resolves a portrait identity for any agent role, smoothly migrating legacy records
+ * without a valid `avatarId` via preset mapping or deterministic ID hashing.
  */
 export function resolveAgentIdentity(
-  role: Pick<AgentRoleRecord, "id" | "isLead" | "avatarShape" | "avatarColor" | "avatarExpression" | "presetKey">,
+  role: Pick<AgentRoleRecord, "id" | "isLead" | "avatarId" | "presetKey">,
 ): AgentAvatarIdentity {
+  if (isValidPortraitId(role.avatarId)) {
+    return { portraitId: role.avatarId };
+  }
   const isLead = role.id === LEAD_AGENT_ID || role.isLead === true || role.presetKey === "lead";
   if (isLead) {
-    return {
-      shape: role.avatarShape ?? PRESET_AVATAR_IDENTITIES.lead.shape,
-      color: role.avatarColor ?? PRESET_AVATAR_IDENTITIES.lead.color,
-      expression: role.avatarExpression ?? PRESET_AVATAR_IDENTITIES.lead.expression,
-    };
+    return PRESET_AVATAR_IDENTITIES.lead;
   }
   if (role.presetKey && role.presetKey !== "custom") {
     const preset = PRESET_AVATAR_IDENTITIES[role.presetKey];
     if (preset) {
-      return {
-        shape: role.avatarShape ?? preset.shape,
-        color: role.avatarColor ?? preset.color,
-        expression: role.avatarExpression ?? preset.expression,
-      };
+      return preset;
     }
   }
+  const nonLeadPool = AGENT_AVATAR_PORTRAIT_IDS.filter((id) => id !== PRESET_AVATAR_IDENTITIES.lead.portraitId);
   const h = hashString(role.id || "agent");
   return {
-    shape: role.avatarShape ?? AGENT_AVATAR_SHAPES[(h + 1) % AGENT_AVATAR_SHAPES.length],
-    color: role.avatarColor ?? AGENT_AVATAR_COLORS[(h + 2) % AGENT_AVATAR_COLORS.length],
-    expression: role.avatarExpression ?? AGENT_AVATAR_EXPRESSIONS[h % AGENT_AVATAR_EXPRESSIONS.length],
+    portraitId: nonLeadPool[h % nonLeadPool.length] ?? AGENT_AVATAR_PORTRAIT_IDS[0],
   };
 }
 
 /**
- * Generates a fresh random identity that avoids repeating the current combination.
+ * Picks a fresh random portrait that avoids repeating the current portrait (and prefers
+ * portraits not yet assigned to other active agents when `usedIds` is provided).
+ * Supports `rareHiddenChance` (0..1) for surprise blind-box drops of the 6 Hidden Legends.
  */
-export function randomizeAgentIdentity(current?: Partial<AgentAvatarIdentity>): AgentAvatarIdentity {
-  const pick = <T,>(items: readonly T[], exclude?: T): T => {
-    const pool = exclude !== undefined && items.length > 1
-      ? items.filter((item) => item !== exclude)
-      : items;
-    return pool[Math.floor(Math.random() * pool.length)];
-  };
-  return {
-    shape: pick(AGENT_AVATAR_SHAPES, current?.shape),
-    color: pick(AGENT_AVATAR_COLORS, current?.color),
-    expression: pick(AGENT_AVATAR_EXPRESSIONS, current?.expression),
-  };
+export function randomizeAgentIdentity(
+  current?: Partial<AgentAvatarIdentity>,
+  usedIds?: readonly AgentAvatarPortraitId[],
+  options?: { includeHidden?: boolean; hiddenOnly?: boolean; rareHiddenChance?: number },
+): AgentAvatarIdentity {
+  const triggerHidden =
+    options?.hiddenOnly === true ||
+    (typeof options?.rareHiddenChance === "number" &&
+      options.rareHiddenChance > 0 &&
+      Math.random() < options.rareHiddenChance);
+
+  const poolSource = triggerHidden
+    ? HIDDEN_AVATAR_PORTRAIT_IDS
+    : options?.includeHidden
+      ? [...AGENT_AVATAR_PORTRAIT_IDS, ...HIDDEN_AVATAR_PORTRAIT_IDS]
+      : AGENT_AVATAR_PORTRAIT_IDS;
+
+  const excluded = new Set<AgentAvatarPortraitId>(usedIds ?? []);
+  if (current?.portraitId) {
+    excluded.add(current.portraitId);
+  }
+  const unusedPool = poolSource.filter((id) => !excluded.has(id));
+  if (unusedPool.length > 0) {
+    return { portraitId: unusedPool[Math.floor(Math.random() * unusedPool.length)] };
+  }
+  const fallbackPool = current?.portraitId && poolSource.length > 1
+    ? poolSource.filter((id) => id !== current.portraitId)
+    : poolSource;
+  return { portraitId: fallbackPool[Math.floor(Math.random() * fallbackPool.length)] };
 }

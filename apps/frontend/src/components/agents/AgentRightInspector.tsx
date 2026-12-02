@@ -63,6 +63,10 @@ export interface AgentRightInspectorProps {
   includeChangedSummary: boolean;
   onIncludeChangedSummaryChange: (value: boolean) => void;
   artifacts: SessionArtifacts;
+  viewMode?: "chat" | "terminal";
+  hasMountedContext?: boolean;
+  onInjectIntoTerminal?: () => void;
+  onCopyContext?: () => void;
   onCopy: (text: string) => void;
   onOpenFilePath?: (target: { relativePath: string; line?: number; column?: number }) => void;
   onLocateTable?: (table: AgentTableRef) => void;
@@ -100,6 +104,10 @@ export function AgentRightInspector({
   includeChangedSummary,
   onIncludeChangedSummaryChange,
   artifacts,
+  viewMode = "chat",
+  hasMountedContext = false,
+  onInjectIntoTerminal,
+  onCopyContext,
   onCopy,
   onOpenFilePath,
   onLocateTable,
@@ -652,6 +660,51 @@ export function AgentRightInspector({
           </section>
         )}
       </div>
+
+      {activeTab === "context" && (
+        <footer className="agents-inspector-context-footer">
+          {viewMode === "terminal" ? (
+            <>
+              <Button
+                type="button"
+                variant="primary"
+                size="small"
+                className="agents-inspector-context-inject-btn"
+                disabled={!hasMountedContext || !onInjectIntoTerminal}
+                onClick={() => onInjectIntoTerminal?.()}
+              >
+                <ActionIcon name="terminal" />
+                <span>{t("agentsWorkspace.injectIntoTerminal")}</span>
+              </Button>
+              <span className="agents-inspector-context-hint">
+                {hasMountedContext
+                  ? t("agentsWorkspace.contextFooterTerminalReady")
+                  : t("agentsWorkspace.contextFooterEmpty")}
+              </span>
+            </>
+          ) : (
+            <div className="agents-inspector-context-chat-row">
+              <span className="agents-inspector-context-hint" data-active={hasMountedContext ? "true" : "false"}>
+                {hasMountedContext
+                  ? t("agentsWorkspace.contextFooterAutoAttached")
+                  : t("agentsWorkspace.contextFooterEmpty")}
+              </span>
+              {hasMountedContext && onCopyContext && (
+                <button
+                  type="button"
+                  className="agents-inspector-mini-btn"
+                  aria-label={t("codeReview.copy")}
+                  title={t("codeReview.copy")}
+                  onClick={onCopyContext}
+                >
+                  <ActionIcon name="copy" />
+                  <span>{t("agentsWorkspace.contextFooterCopy")}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </footer>
+      )}
     </aside>
   );
 }

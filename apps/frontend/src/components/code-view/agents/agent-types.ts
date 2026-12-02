@@ -22,29 +22,25 @@ export type AgentRunMode = "model_api" | "native_agent";
 export type AgentNativeTool = "codex" | "claude_code" | "antigravity" | "opencode";
 export type AgentCreatedBy = "system" | "user" | "lead_suggestion";
 
-export type AgentAvatarShape =
-  | "circle"
-  | "squircle"
-  | "diamond"
-  | "clover"
-  | "triangle"
-  | "pill";
-
-export type AgentAvatarColor =
-  | "violet"
-  | "blue"
-  | "teal"
-  | "pink"
-  | "amber"
-  | "coral"
-  | "slate";
-
-export type AgentAvatarExpression =
-  | "calm"
-  | "happy"
-  | "focused"
-  | "wink"
-  | "curious";
+export type AgentAvatarPortraitId =
+  | "taoist-brows"
+  | "origami-sage"
+  | "turban-virtuoso"
+  | "paris-crescent"
+  | "nordic-monolith"
+  | "caramel-halos"
+  | "peony-opera"
+  | "jaipur-star"
+  | "seoul-prism"
+  | "oaxaca-braids"
+  | "venice-curl"
+  | "cairo-kohl"
+  | "legend-einstein"
+  | "legend-gauss"
+  | "legend-laozi"
+  | "legend-confucius"
+  | "legend-ada"
+  | "legend-ramanujan";
 
 export type AgentPresetKey =
   | "lead"
@@ -66,9 +62,7 @@ export interface AgentRoleRecord {
   connectionId: string | null;
   model: string | null;
   nativeTool: AgentNativeTool | null;
-  avatarShape?: AgentAvatarShape;
-  avatarColor?: AgentAvatarColor;
-  avatarExpression?: AgentAvatarExpression;
+  avatarId?: AgentAvatarPortraitId;
   presetKey?: AgentPresetKey;
   pinned?: boolean;
   createdBy?: AgentCreatedBy;

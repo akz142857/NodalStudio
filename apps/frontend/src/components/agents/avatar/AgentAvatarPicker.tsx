@@ -1,118 +1,73 @@
 import { useI18n } from "../../../i18n";
-import { ActionIcon } from "../../ActionIcon";
-import type {
-  AgentAvatarColor,
-  AgentAvatarExpression,
-  AgentAvatarShape,
-} from "../../code-view/agents/agent-types";
 import { AgentAvatar } from "./AgentAvatar";
 import {
-  AGENT_AVATAR_COLORS,
-  AGENT_AVATAR_EXPRESSIONS,
-  AGENT_AVATAR_SHAPES,
-  randomizeAgentIdentity,
+  AVATAR_PORTRAIT_REGISTRY,
+  HIDDEN_AVATAR_PORTRAIT_REGISTRY,
   type AgentAvatarIdentity,
 } from "./avatar-registry";
 
 export interface AgentAvatarPickerProps {
   value: AgentAvatarIdentity;
+  hiddenUnlocked: boolean;
   onChange: (next: AgentAvatarIdentity) => void;
 }
 
 export function AgentAvatarPicker({
   value,
+  hiddenUnlocked,
   onChange,
 }: AgentAvatarPickerProps) {
   const { t } = useI18n();
 
-  const update = (patch: Partial<AgentAvatarIdentity>) => {
-    onChange({ ...value, ...patch });
-  };
-
   return (
-    <div className="agent-avatar-picker" role="region" aria-label={t("agentsWorkspace.rosterChangeAvatar")}>
-      <div className="agent-avatar-picker-rows">
-        <div className="agent-avatar-picker-field">
-          <span className="agent-avatar-picker-label">{t("agentsWorkspace.rosterAvatarShape")}</span>
-          <div
-            className="agent-avatar-picker-row"
-            role="radiogroup"
-            aria-label={t("agentsWorkspace.rosterAvatarShape")}
-          >
-            {AGENT_AVATAR_SHAPES.map((shape: AgentAvatarShape) => (
-              <button
-                key={shape}
-                type="button"
-                role="radio"
-                aria-checked={value.shape === shape}
-                className="agent-avatar-picker-chip"
-                data-selected={value.shape === shape ? "true" : "false"}
-                onClick={() => update({ shape })}
-                aria-label={shape}
-              >
-                <AgentAvatar shape={shape} color={value.color} expression={value.expression} size="xs" />
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="agent-avatar-picker-field">
-          <span className="agent-avatar-picker-label">{t("agentsWorkspace.rosterAvatarExpression")}</span>
-          <div
-            className="agent-avatar-picker-row"
-            role="radiogroup"
-            aria-label={t("agentsWorkspace.rosterAvatarExpression")}
-          >
-            {AGENT_AVATAR_EXPRESSIONS.map((expression: AgentAvatarExpression) => (
-              <button
-                key={expression}
-                type="button"
-                role="radio"
-                aria-checked={value.expression === expression}
-                className="agent-avatar-picker-chip"
-                data-selected={value.expression === expression ? "true" : "false"}
-                onClick={() => update({ expression })}
-                aria-label={expression}
-              >
-                <AgentAvatar shape={value.shape} color={value.color} expression={expression} size="xs" />
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="agent-avatar-picker-field">
-          <span className="agent-avatar-picker-label">{t("agentsWorkspace.rosterAvatarColor")}</span>
-          <div className="agent-avatar-picker-color-wrap">
-            <div
-              className="agent-avatar-picker-row agent-avatar-picker-row--colors"
-              role="radiogroup"
-              aria-label={t("agentsWorkspace.rosterAvatarColor")}
-            >
-              {AGENT_AVATAR_COLORS.map((color: AgentAvatarColor) => (
-                <button
-                  key={color}
-                  type="button"
-                  role="radio"
-                  aria-checked={value.color === color}
-                  className={`agent-avatar-color-swatch agent-avatar--${color}`}
-                  data-selected={value.color === color ? "true" : "false"}
-                  onClick={() => update({ color })}
-                  aria-label={color}
-                />
-              ))}
-            </div>
+    <div
+      className="agent-avatar-picker"
+      role="radiogroup"
+      aria-label={t("agentsWorkspace.rosterChangeAvatar")}
+    >
+      <div className="agent-avatar-picker-grid">
+        {AVATAR_PORTRAIT_REGISTRY.map((portrait) => {
+          const isSelected = value.portraitId === portrait.id;
+          return (
             <button
+              key={portrait.id}
               type="button"
-              className="agent-avatar-picker-random"
-              onClick={() => onChange(randomizeAgentIdentity(value))}
-              aria-label={t("agentsWorkspace.rosterRandomAvatar")}
-              title={t("agentsWorkspace.rosterRandomAvatar")}
+              role="radio"
+              aria-checked={isSelected}
+              className="agent-avatar-picker-tile"
+              data-selected={isSelected ? "true" : "false"}
+              onClick={() => onChange({ portraitId: portrait.id })}
+              aria-label={portrait.label}
+              title={portrait.label}
             >
-              <ActionIcon name="refresh" />
+              <AgentAvatar portraitId={portrait.id} size="md" />
             </button>
-          </div>
-        </div>
+          );
+        })}
       </div>
+
+      {hiddenUnlocked && (
+        <div className="agent-avatar-picker-grid agent-avatar-picker-grid--hidden">
+          {HIDDEN_AVATAR_PORTRAIT_REGISTRY.map((portrait) => {
+            const isSelected = value.portraitId === portrait.id;
+            return (
+              <button
+                key={portrait.id}
+                type="button"
+                role="radio"
+                aria-checked={isSelected}
+                className="agent-avatar-picker-tile agent-avatar-picker-tile--hidden"
+                data-selected={isSelected ? "true" : "false"}
+                onClick={() => onChange({ portraitId: portrait.id })}
+                aria-label={portrait.label}
+                title={portrait.label}
+              >
+                <AgentAvatar portraitId={portrait.id} size="md" />
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

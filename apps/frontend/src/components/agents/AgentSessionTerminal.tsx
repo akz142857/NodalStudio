@@ -14,6 +14,7 @@ import { stripTerminalControlChars } from "./renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
+import { buildInteractiveCliCommand, TOOL_CLI_COMMAND } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
 import { createTerminalInputWriter, listenForTerminalInput } from "../terminal/terminal-input";
 import { terminalPathAtPoint, type TerminalPath } from "../terminal/terminal-paths";
@@ -24,13 +25,6 @@ import {
   clampTerminalFontSize,
   createTerminalInstance,
 } from "../terminal/terminal-xterm-core";
-
-const TOOL_CLI_COMMAND: Record<AgentNativeTool, string> = {
-  codex: "codex",
-  claude_code: "claude",
-  antigravity: "agy",
-  opencode: "opencode",
-};
 
 export interface PendingTerminalInject {
   seq: number;
@@ -66,6 +60,9 @@ export function AgentSessionTerminal({
   colorMode = "light",
   codeNavigation,
   pendingInject,
+  providerSessionId = null,
+  canInjectContext = false,
+  onInjectContext,
   onStatusChange,
   onCopyFallback,
 }: {
@@ -78,6 +75,9 @@ export function AgentSessionTerminal({
   colorMode?: "light" | "dark";
   codeNavigation?: TerminalCodeNavigation;
   pendingInject?: PendingTerminalInject | null;
+  providerSessionId?: string | null;
+  canInjectContext?: boolean;
+  onInjectContext?: () => void;
   onStatusChange?: (status: "starting" | "running" | "exited" | "error") => void;
   onCopyFallback?: (cmd: string) => void;
 }) {
@@ -95,12 +95,14 @@ export function AgentSessionTerminal({
   const lastInjectSeqRef = useRef<number>(0);
   const codeNavRef = useRef(codeNavigation);
   const statusCallbackRef = useRef(onStatusChange);
+  const providerSessionIdRef = useRef(providerSessionId);
 
   useEffect(() => {
     settingsRef.current = settings;
     codeNavRef.current = codeNavigation;
     statusCallbackRef.current = onStatusChange;
-  }, [codeNavigation, onStatusChange, settings]);
+    providerSessionIdRef.current = providerSessionId;
+  }, [codeNavigation, onStatusChange, providerSessionId, settings]);
 
   const [restartToken, setRestartToken] = useState(0);
   const [status, setStatus] = useState<"starting" | "running" | "exited" | "error">("starting");
@@ -388,10 +390,11 @@ export function AgentSessionTerminal({
         setStatus("running");
         statusCallbackRef.current?.("running");
         safeFit();
-        // Auto-launch the selected CLI coding agent inside the session.
+        // Auto-launch the selected CLI coding agent inside the session (resuming the shared chat session when available).
+        const launchCommand = buildInteractiveCliCommand(tool, providerSessionIdRef.current);
         window.setTimeout(() => {
           if (disposed || sessionIdRef.current !== result.sessionId) return;
-          inputWriter.write(`${cliCommand}\r`);
+          inputWriter.write(`${launchCommand}\r`);
         }, 180);
       } catch (err) {
         if (disposed) return;
@@ -429,7 +432,7 @@ export function AgentSessionTerminal({
       fitAddonRef.current = null;
       searchAddonRef.current = null;
     };
-  }, [clearTerminal, cliCommand, cwd, offlineMode, pasteFromClipboard, restartToken, terminalApi]);
+    }, [clearTerminal, cwd, offlineMode, pasteFromClipboard, restartToken, terminalApi, tool]);
 
   // Apply theme updates dynamically without restarting the CLI session.
   useEffect(() => {
@@ -481,7 +484,7 @@ export function AgentSessionTerminal({
     webglAddonRef.current = attachTerminalWebgl(term);
   }, [visible]);
 
-  // Refit & focus when switching back to this session tab.
+  // Refit, repaint & focus when switching back to this kept-alive session tab.
   useEffect(() => {
     if (!visible) return;
     const raf = window.requestAnimationFrame(() => {
@@ -492,7 +495,10 @@ export function AgentSessionTerminal({
         if (sid && term && terminalApi) {
           void terminalApi.resize(sid, term.cols, term.rows).catch(() => undefined);
         }
-        term?.focus();
+        if (term) {
+          term.refresh(0, Math.max(0, term.rows - 1));
+          term.focus();
+        }
       } catch {
         // Ignore transient fit errors.
       }
@@ -599,6 +605,12 @@ export function AgentSessionTerminal({
         label: t("terminal.paneMenu.paste"),
         run: () => { void pasteFromClipboard(); },
       },
+      ...(onInjectContext ? [{
+        label: t("agentsWorkspace.injectContext"),
+        disabled: !canInjectContext,
+        separatorBefore: true,
+        run: () => onInjectContext(),
+      }] : []),
       {
         label: t("terminal.paneMenu.selectAll"),
         run: () => terminalRef.current?.selectAll(),
@@ -612,8 +624,13 @@ export function AgentSessionTerminal({
         label: t("terminal.paneMenu.clear"),
         run: () => clearTerminal(),
       },
+      {
+        label: t("agentsWorkspace.restartSession"),
+        separatorBefore: true,
+        run: () => setRestartToken((n) => n + 1),
+      },
     ];
-  }, [clearTerminal, codeNavigation, paneMenu, pasteFromClipboard, t]);
+  }, [canInjectContext, clearTerminal, codeNavigation, onInjectContext, paneMenu, pasteFromClipboard, t]);
 
   if (!terminalApi) {
     return (
