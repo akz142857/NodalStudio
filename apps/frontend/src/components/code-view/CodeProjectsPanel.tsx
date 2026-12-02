@@ -40,7 +40,9 @@ export function CodeProjectSwitcher({ projects, currentId, name, busy, onAction,
   const label = t("codeReview.projects.switchFromFiles", { name });
   const ordered = [...projects.filter((project) => project.pinned), ...projects.filter((project) => !project.pinned)];
   return <h2 className="code-review-project-name code-review-project-heading">
-    <button type="button" className="code-review-project-trigger" data-code-project-switcher="" title={name}
+    <button type="button" className="code-review-project-trigger" data-code-project-switcher=""
+      data-empty={currentId ? undefined : "true"}
+      title={name}
       aria-label={label} aria-haspopup="menu" aria-expanded={Boolean(anchor)}
       aria-busy={busy || undefined} aria-disabled={busy || undefined}
       onClick={(event) => { if (!busy) setAnchor(anchor ? undefined : event.currentTarget); }}
@@ -50,22 +52,39 @@ export function CodeProjectSwitcher({ projects, currentId, name, busy, onAction,
           setAnchor(event.currentTarget);
         }
       }}>
-      <span>{name}</span><ActionIcon name="chevronDown" />
+      <ActionIcon name="folder" className="code-review-project-trigger-icon" />
+      <span>{name}</span>
+      <ActionIcon name="chevronDown" className="code-review-project-trigger-caret" />
     </button>
     {anchor && <SchemaObjectMenu anchor={anchor} name={label} showName={false} align="start" className="code-review-project-menu"
       actions={[
         ...ordered.map((project, index) => {
           const location = projectLocation(project, projects);
+          const isCurrent = currentId === project.id;
           return {
             id: project.id,
             label: location ? `${project.name} · ${location}` : project.name,
             description: project.path,
-            checked: currentId === project.id,
+            checked: isCurrent,
+            leading: <ActionIcon name={isCurrent ? "folderOpen" : "folder"} />,
+            trailing: isCurrent
+              ? <span className="code-project-menu-check" aria-hidden="true"><ActionIcon name="check" /></span>
+              : undefined,
             separatorBefore: !project.pinned && ordered[index - 1]?.pinned,
-            run: () => { if (currentId !== project.id) onAction({ kind: "open", id: project.id, fromFiles: true }); },
+            run: () => { if (!isCurrent) onAction({ kind: "open", id: project.id, fromFiles: true }); },
           };
         }),
-        { label: t("codeReview.projects.manage"), separatorBefore: ordered.length > 0, run: onManage },
+        {
+          label: t("codeReview.projects.add"),
+          leading: <ActionIcon name="add" />,
+          separatorBefore: ordered.length > 0,
+          run: () => onAction({ kind: "add" }),
+        },
+        {
+          label: t("codeReview.projects.manage"),
+          leading: <ActionIcon name="sliders" />,
+          run: onManage,
+        },
       ]} onClose={(restoreFocus) => {
         setAnchor(undefined);
         if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });

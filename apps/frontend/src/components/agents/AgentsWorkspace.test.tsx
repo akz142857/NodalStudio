@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { CodeReviewPlatform } from "../../platform/code-review";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import {
   createLeadAgent,
@@ -68,6 +69,7 @@ const mockSemantics: SemanticBundle = {
 function renderWorkspace(props?: {
   sidebarOpen?: boolean;
   contextDockOpen?: boolean;
+  codeReview?: CodeReviewPlatform;
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
 }) {
@@ -77,6 +79,7 @@ function renderWorkspace(props?: {
   return render(
     <QueryClientProvider client={queryClient}>
       <AgentsWorkspace
+        codeReview={props?.codeReview}
         snapshot={mockSnapshot}
         semantics={mockSemantics}
         ontologyDefinitions={[]}
@@ -154,8 +157,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     fireEvent.change(searchInput, { target: { value: "" } });
     expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(2);
 
-    // Right Context Dock shows connected DB and lets user opt-in to mount a table
+    // Right Inspector opens on Mission Control by default and switches cleanly to Context to mount DB tables
     expect(screen.getByLabelText("Shared Context Dock")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Mission" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     expect(screen.getByText("opsique_harness")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("public.orders"));
     const virtualRelCheckbox = screen.getByLabelText("Include related virtual relationships");
@@ -299,11 +304,12 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.getByText("Mounted 1 table(s) and sent to Agent.")).toBeTruthy();
     expect(screen.getByLabelText("public.orders")).toBeChecked();
 
-    // Right inspector switches between Context, Artifacts, and Changes tabs cleanly
-    fireEvent.click(screen.getByRole("tab", { name: "Artifacts" }));
-    expect(screen.getByText(/Files, database tables, SQL snippets/i)).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    // Right inspector switches cleanly back to Mission Control showing unified Overview, Changes, Steps, Delegations, and Artifacts
+    fireEvent.click(screen.getByRole("tab", { name: "Mission" }));
+    expect(screen.getByText("Overview")).toBeTruthy();
+    expect(screen.getByText("Plan Steps")).toBeTruthy();
+    expect(screen.getByText("Delegations")).toBeTruthy();
+    expect(screen.getByText("Artifacts")).toBeTruthy();
     expect(screen.getByText("Workspace Changes")).toBeTruthy();
   });
 
@@ -316,5 +322,71 @@ describe("AgentsWorkspace Agent Roster", () => {
     // Unsafe characters or leading dashes fall back to bare command
     expect(buildInteractiveCliCommand("codex", "abc; rm -rf /")).toBe("codex");
     expect(buildInteractiveCliCommand("claude_code", "--evil")).toBe("claude");
+  });
+
+  it("exposes Lead Agent Auto/Orchestrate/Direct upward menu and tactile L1/L2/L3 autonomy slider in the composer footer only on the Lead session", async () => {
+    const mockProject = {
+      id: "proj-1",
+      key: "repo-demo",
+      name: "DemoRepo",
+      baseline: null,
+      git: "folder" as const,
+      savedProjectId: "saved-1",
+    };
+    const mockCodeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(mockProject),
+      choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({ files: [], limited: false }),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+      file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+      projects: {
+        list: () => Promise.resolve({
+          projects: [{ id: "saved-1", name: "DemoRepo", path: "/tmp/demo-repo", pinned: false, missing: false }],
+          groups: [],
+        }),
+        open: () => Promise.resolve(mockProject),
+        relocate: () => Promise.resolve(null),
+        remove: () => Promise.resolve(null),
+        pin: () => Promise.resolve(undefined),
+        editGroups: () => Promise.resolve(undefined),
+      },
+    };
+    renderWorkspace({ codeReview: mockCodeReview });
+
+    // Default mode is Auto, autonomy trigger shows Guided (L2), and Quick Prompts button is removed
+    const modeTrigger = await screen.findByRole("button", { name: /Lead Agent operating mode: Auto/ });
+    expect(modeTrigger).toHaveTextContent("Auto");
+    expect(screen.queryByRole("button", { name: "Quick Prompts" })).toBeNull();
+
+    const autonomyTrigger = screen.getByRole("button", { name: /Autonomy level: Guided \(L2\)/ });
+    expect(autonomyTrigger).toHaveTextContent("Guided");
+
+    // Open clean minimal slider popover (no decorative reset button or sparkle dots) and adjust via keyboard & scale buttons
+    fireEvent.click(autonomyTrigger);
+    const slider = screen.getByRole("slider", { name: "Autonomy level" });
+    expect(slider).toHaveAttribute("aria-valuenow", "2");
+    expect(screen.queryByRole("button", { name: /Reset to default/ })).toBeNull();
+    expect(document.querySelector(".agents-autonomy-sparkle")).toBeNull();
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(screen.getByRole("slider", { name: "Autonomy level" })).toHaveAttribute("aria-valuenow", "3");
+    fireEvent.click(screen.getByRole("button", { name: "Guided" }));
+    expect(screen.getByRole("slider", { name: "Autonomy level" })).toHaveAttribute("aria-valuenow", "2");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Open Image-3 style mode menu and switch to Direct -> hides autonomy slider trigger
+    fireEvent.click(modeTrigger);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Direct/ }));
+    expect(screen.getByRole("button", { name: /Lead Agent operating mode: Direct/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Autonomy level:/ })).toBeNull();
+
+    // Switch to Orchestrate -> autonomy slider returns; switching to a specialist hides Lead controls
+    fireEvent.click(screen.getByRole("button", { name: /Lead Agent operating mode: Direct/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Orchestrate/ }));
+    expect(screen.getByRole("button", { name: /Autonomy level: Guided \(L2\)/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Lead Agent operating mode:/ })).toBeNull();
+    });
   });
 });

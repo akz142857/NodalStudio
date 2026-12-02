@@ -6,7 +6,11 @@ import { useI18n } from "../../i18n";
 import {
   cancelAgentCliTurn,
   listenAgentCliTurnEvents,
+  listenAgentOrchestratorEvents,
+  respondAgentOrchestratorDecision,
   runAgentCliTurn,
+  type AutonomyLevel,
+  type OrchestratorMode,
 } from "../../platform/agent-cli-driver";
 import { parseAgentError } from "../../platform/agent-models";
 import {
@@ -59,11 +63,34 @@ import {
   resolveAgentIdentity,
 } from "./avatar";
 import { AgentEnginePicker } from "./AgentEnginePicker";
-import { AgentRightInspector } from "./AgentRightInspector";
+import { AgentMissionReader } from "./AgentMissionReader";
+import { AgentRightInspector, type InspectorTab } from "./AgentRightInspector";
 import {
   AgentProfileSheet,
   type AgentProfileUpdate,
 } from "./AgentProfileSheet";
+import {
+  OrchestratorChatStrip,
+  OrchestratorDecisionDock,
+  TurnToolActivityBar,
+} from "./AgentOrchestrationCards";
+import {
+  AutonomySliderPopover,
+  LeadModeMenuButton,
+} from "./AgentComposerControls";
+import {
+  EMPTY_REPO_ORCHESTRATION_STATE,
+  buildOrchestratorTurnConfig,
+  extractActiveMentionQuery,
+  extractMentionedSpecialists,
+  loadLeadOrchestratorPrefs,
+  loadStoredOrchestrationByRepo,
+  reduceOrchestratorEvent,
+  saveLeadOrchestratorPrefs,
+  saveStoredOrchestrationByRepo,
+  type MissionReaderTarget,
+  type RepoOrchestrationState,
+} from "./agent-orchestration";
 import { extractSessionArtifacts } from "./agent-artifacts";
 import {
   AGENT_ROLE_PRESETS,
@@ -266,9 +293,27 @@ export function AgentsWorkspace({
     () => loadStoredProviderSessions(),
   );
   const [keptTerminals, setKeptTerminals] = useState<MountedTerminalEntry[]>([]);
-  const [liveTurn, setLiveTurn] = useState<LiveTurnStream | null>(null);
-  const liveTurnTextRef = useRef("");
-  const activeRequestIdRef = useRef<string | null>(null);
+  const [liveTurnsByRequestId, setLiveTurnsByRequestId] = useState<Record<string, LiveTurnStream>>({});
+  const liveTurnTextByRequestIdRef = useRef<Record<string, string>>({});
+  const delegatedRunByRequestIdRef = useRef<Record<string, AgentRunRecord>>({});
+  const [orchestratorMode, setOrchestratorMode] = useState<OrchestratorMode>(
+    () => loadLeadOrchestratorPrefs().mode,
+  );
+  const [autonomyLevel, setAutonomyLevel] = useState<AutonomyLevel>(
+    () => loadLeadOrchestratorPrefs().autonomy,
+  );
+  const handleChangeOrchestratorMode = useCallback((nextMode: OrchestratorMode) => {
+    setOrchestratorMode(nextMode);
+    saveLeadOrchestratorPrefs({ mode: nextMode, autonomy: autonomyLevel });
+  }, [autonomyLevel]);
+  const handleChangeAutonomyLevel = useCallback((nextLevel: AutonomyLevel) => {
+    setAutonomyLevel(nextLevel);
+    saveLeadOrchestratorPrefs({ mode: orchestratorMode, autonomy: nextLevel });
+  }, [orchestratorMode]);
+  const [orchestrationByRepo, setOrchestrationByRepo] = useState<Record<string, RepoOrchestrationState>>(
+    () => loadStoredOrchestrationByRepo(),
+  );
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mission");
   const [, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
@@ -301,7 +346,6 @@ export function AgentsWorkspace({
   }, [composerFocusTick]);
 
   // Contextual Apple HIG menus & toolbar engine popover
-  const [quickPromptMenuAnchor, setQuickPromptMenuAnchor] = useState<HTMLElement | null>(null);
   const [forwardMenu, setForwardMenu] = useState<{ replyText: string; anchor: HTMLElement } | null>(null);
   const [enginePopoverOpen, setEnginePopoverOpen] = useState(false);
   const enginePopoverRef = useRef<HTMLDivElement>(null);
@@ -341,6 +385,7 @@ export function AgentsWorkspace({
   const [rosterQuery, setRosterQuery] = useState("");
   const [unreadSessionIds, setUnreadSessionIds] = useState<Record<string, boolean>>({});
   const [editingRole, setEditingRole] = useState<AgentRoleRecord | null>(null);
+  const [missionReader, setMissionReader] = useState<MissionReaderTarget | null>(null);
   const [rosterRollTickById, setRosterRollTickById] = useState<Record<string, number>>({});
   const [rosterMenu, setRosterMenu] = useState<
     | { role: AgentRoleRecord; x: number; y: number; anchor?: never }
@@ -457,7 +502,18 @@ export function AgentsWorkspace({
     };
   }, [repoKey]);
 
-  // Subscribe to real-time NDJSON streaming events from Rust CLI driver.
+  const repoKeyRef = useRef(repoKey);
+  const baseCommitRef = useRef(baseCommit);
+  const targetCommitRef = useRef(targetCommit);
+  const leadLabelRef = useRef("");
+
+  useEffect(() => {
+    repoKeyRef.current = repoKey;
+    baseCommitRef.current = baseCommit;
+    targetCommitRef.current = targetCommit;
+  }, [baseCommit, repoKey, targetCommit]);
+
+  // Subscribe to real-time NDJSON streaming events from Rust CLI driver (supports concurrent Lead + Specialist turns).
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -465,41 +521,54 @@ export function AgentsWorkspace({
       if (disposed) return;
       if (ev.kind === "session" && ev.providerSessionId) {
         const sid = ev.providerSessionId;
-        setLiveTurn((current) => {
-          if (!current || current.requestId !== ev.requestId) return current;
+        setLiveTurnsByRequestId((prev) => {
+          const current = prev[ev.requestId];
+          if (!current) return prev;
           const toolKey = current.sessionToolKey;
           queueMicrotask(() => {
             if (disposed) return;
-            setProviderSessionIdBySession((prev) => (
-              prev[toolKey] === sid ? prev : { ...prev, [toolKey]: sid }
-            ));
+            setProviderSessionIdBySession((stored) => {
+              if (stored[toolKey] === sid) return stored;
+              const next = { ...stored, [toolKey]: sid };
+              saveStoredProviderSessions(next);
+              return next;
+            });
           });
-          return current;
+          return prev;
         });
         return;
       }
-      if (activeRequestIdRef.current === ev.requestId) {
-        if (ev.kind === "delta" && ev.text) {
-          liveTurnTextRef.current += ev.text;
-        } else if (ev.kind === "done" && ev.text) {
-          liveTurnTextRef.current = ev.text;
-        }
+      if (ev.kind === "delta" && ev.text) {
+        liveTurnTextByRequestIdRef.current[ev.requestId] =
+          (liveTurnTextByRequestIdRef.current[ev.requestId] ?? "") + ev.text;
+      } else if (ev.kind === "done" && ev.text) {
+        liveTurnTextByRequestIdRef.current[ev.requestId] = ev.text;
       }
-      setLiveTurn((current) => {
-        if (!current || current.requestId !== ev.requestId) return current;
+      setLiveTurnsByRequestId((prev) => {
+        const current = prev[ev.requestId];
+        if (!current) return prev;
         if (ev.kind === "delta" && ev.text) {
-          return { ...current, text: current.text + ev.text };
+          return {
+            ...prev,
+            [ev.requestId]: { ...current, text: current.text + ev.text },
+          };
         }
         if (ev.kind === "done" && ev.text) {
-          return { ...current, text: ev.text };
+          return {
+            ...prev,
+            [ev.requestId]: { ...current, text: ev.text },
+          };
         }
         if (ev.kind === "tool" && ev.toolName) {
           const nextTools = current.toolsUsed.includes(ev.toolName)
             ? current.toolsUsed
             : [...current.toolsUsed.slice(-7), ev.toolName];
-          return { ...current, toolsUsed: nextTools };
+          return {
+            ...prev,
+            [ev.requestId]: { ...current, toolsUsed: nextTools },
+          };
         }
-        return current;
+        return prev;
       });
     }).then((fn) => {
       if (disposed) {
@@ -513,6 +582,149 @@ export function AgentsWorkspace({
       unlisten?.();
     };
   }, []);
+
+  // Subscribe to real-time Multi-Agent MCP Orchestrator events from Rust backend.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenAgentOrchestratorEvents((ev) => {
+      if (disposed) return;
+      setOrchestrationByRepo((prev) => {
+        const next = {
+          ...prev,
+          [ev.repoKey]: reduceOrchestratorEvent(
+            prev[ev.repoKey] ?? EMPTY_REPO_ORCHESTRATION_STATE,
+            ev,
+          ),
+        };
+        saveStoredOrchestrationByRepo(next);
+        return next;
+      });
+      if (
+        ev.kind === "plan_updated"
+        || ev.kind === "delegation_started"
+        || ev.kind === "human_question"
+      ) {
+        setInspectorTab("mission");
+      }
+
+      if (
+        ev.kind === "delegation_started"
+        && ev.requestId
+        && ev.targetRoleId
+        && ev.targetTool
+      ) {
+        const reqId = ev.requestId;
+        const roleId = ev.targetRoleId;
+        const tool = ev.targetTool;
+        const runId = generateAgentRecordId("run");
+        const modeTag = ev.mode === "write"
+          ? t("agentsWorkspace.orchestrator.modeWrite")
+          : ev.mode === "verify"
+            ? t("agentsWorkspace.orchestrator.modeVerify")
+            : t("agentsWorkspace.orchestrator.modeReadOnly");
+        const leadName = leadLabelRef.current || t("agentsWorkspace.leadAgent");
+        const delegatedPrompt = `[${t("agentsWorkspace.orchestrator.delegatedFrom", { lead: leadName })} · ${modeTag}] ${ev.title ?? ""}\n\n${ev.goal ?? ""}`.trim();
+        const scopeKey = workspaceScopeKeyRef.current;
+        const sessionToolKey = `${scopeKey}:${roleId}:${tool}`;
+        const initialRun: AgentRunRecord = {
+          id: runId,
+          repoKey: ev.repoKey,
+          roleId,
+          roleLabel: ev.targetRoleLabel ?? roleId,
+          mode: "native_agent",
+          nativeTool: tool,
+          isOverride: false,
+          connectionId: null,
+          connectionName: NATIVE_TOOL_LABELS[tool],
+          provider: null,
+          model: null,
+          endpointHost: null,
+          baseCommit: baseCommitRef.current,
+          targetCommit: targetCommitRef.current,
+          diffFingerprint: ev.beforeFingerprint ?? null,
+          prompt: delegatedPrompt,
+          contextSummary: [],
+          responseText: null,
+          status: "running",
+          errorCode: null,
+          errorMessage: null,
+          startedAt: new Date().toISOString(),
+          completedAt: null,
+        };
+        delegatedRunByRequestIdRef.current[reqId] = initialRun;
+        liveTurnTextByRequestIdRef.current[reqId] = "";
+        setLiveTurnsByRequestId((prev) => ({
+          ...prev,
+          [reqId]: {
+            requestId: reqId,
+            runId,
+            repoKey: ev.repoKey,
+            workspaceScopeKey: scopeKey,
+            sessionId: roleId,
+            sessionToolKey,
+            tool,
+            prompt: delegatedPrompt,
+            text: "",
+            toolsUsed: [],
+          },
+        }));
+        void saveAgentRun(initialRun);
+      } else if (ev.kind === "delegation_completed" && ev.requestId) {
+        const reqId = ev.requestId;
+        const existingRun = delegatedRunByRequestIdRef.current[reqId];
+        delete delegatedRunByRequestIdRef.current[reqId];
+        const streamedText = liveTurnTextByRequestIdRef.current[reqId] ?? "";
+        delete liveTurnTextByRequestIdRef.current[reqId];
+
+        setLiveTurnsByRequestId((prev) => {
+          if (!prev[reqId]) return prev;
+          const next = { ...prev };
+          delete next[reqId];
+          return next;
+        });
+
+        if (ev.providerSessionId && ev.targetRoleId && ev.targetTool) {
+          const toolKey = `${workspaceScopeKeyRef.current}:${ev.targetRoleId}:${ev.targetTool}`;
+          const sid = ev.providerSessionId;
+          setProviderSessionIdBySession((stored) => {
+            if (stored[toolKey] === sid) return stored;
+            const next = { ...stored, [toolKey]: sid };
+            saveStoredProviderSessions(next);
+            return next;
+          });
+        }
+
+        if (existingRun) {
+          const finalText = ev.artifact?.content || streamedText || null;
+          const isFailed = ev.status === "failed" || Boolean(ev.contractViolation);
+          void saveAgentRun({
+            ...existingRun,
+            status: isFailed ? "failed" : "completed",
+            responseText: finalText,
+            diffFingerprint: ev.afterFingerprint ?? existingRun.diffFingerprint ?? null,
+            errorCode: ev.contractViolation ? "provider_error" : isFailed ? "provider_error" : null,
+            errorMessage: ev.violationReason ?? null,
+            completedAt: new Date().toISOString(),
+          });
+        }
+
+        if (ev.targetRoleId && ev.targetRoleId !== selectedSessionIdRef.current) {
+          setUnreadSessionIds((prev) => ({ ...prev, [ev.targetRoleId!]: true }));
+        }
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [t]);
 
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
     const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "opencode"];
@@ -604,13 +816,29 @@ export function AgentsWorkspace({
     workspaceScopeKeyRef.current = workspaceScopeKey;
   }, [workspaceScopeKey]);
 
-  const isLiveForSession = useCallback(
-    (sessionId: string) => Boolean(
-      liveTurn && liveTurn.workspaceScopeKey === workspaceScopeKey && liveTurn.sessionId === sessionId,
-    ),
-    [liveTurn, workspaceScopeKey],
+  const leadSession = effectiveSessions[0];
+  useEffect(() => {
+    leadLabelRef.current = leadSession?.label ?? "";
+  }, [leadSession?.label]);
+
+  const liveTurnForSession = useCallback(
+    (sessionId: string): LiveTurnStream | null => {
+      for (const turn of Object.values(liveTurnsByRequestId)) {
+        if (turn.workspaceScopeKey === workspaceScopeKey && turn.sessionId === sessionId) {
+          return turn;
+        }
+      }
+      return null;
+    },
+    [liveTurnsByRequestId, workspaceScopeKey],
   );
-  const isLiveActiveSession = isLiveForSession(activeSession.id);
+
+  const isLiveForSession = useCallback(
+    (sessionId: string) => liveTurnForSession(sessionId) !== null,
+    [liveTurnForSession],
+  );
+  const activeSessionLiveTurn = liveTurnForSession(activeSession.id);
+  const isLiveActiveSession = activeSessionLiveTurn !== null;
 
   const latestRunBySessionId = useMemo(() => {
     const map = new Map<string, AgentRunRecord>();
@@ -626,16 +854,17 @@ export function AgentsWorkspace({
   const rosterPreviewBySessionId = useMemo(() => {
     const map = new Map<string, string>();
     for (const session of effectiveSessions) {
-      const isLive = isLiveForSession(session.id);
-      const liveToolName = isLive && liveTurn
-        ? liveTurn.toolsUsed[liveTurn.toolsUsed.length - 1] ?? null
+      const sessionLive = liveTurnForSession(session.id);
+      const isLive = sessionLive !== null;
+      const liveToolName = sessionLive
+        ? sessionLive.toolsUsed[sessionLive.toolsUsed.length - 1] ?? null
         : null;
       map.set(
         session.id,
         deriveAgentRosterPreview({
           role: session,
           latestRun: latestRunBySessionId.get(session.id),
-          liveText: isLive && liveTurn ? liveTurn.text : null,
+          liveText: sessionLive ? sessionLive.text : null,
           liveToolName,
           isLiveRunning: isLive,
           labels: {
@@ -649,7 +878,7 @@ export function AgentsWorkspace({
       );
     }
     return map;
-  }, [effectiveSessions, isLiveForSession, latestRunBySessionId, liveTurn, t]);
+  }, [effectiveSessions, latestRunBySessionId, liveTurnForSession, t]);
 
   const filteredSessions = useMemo(() => {
     const q = rosterQuery.trim().toLowerCase();
@@ -708,11 +937,62 @@ export function AgentsWorkspace({
     for (const run of sessionRuns) {
       if (run.responseText) texts.push(run.responseText);
     }
-    if (isLiveActiveSession && liveTurn?.text) {
-      texts.push(liveTurn.text);
+    if (isLiveActiveSession && activeSessionLiveTurn?.text) {
+      texts.push(activeSessionLiveTurn.text);
     }
     return extractSessionArtifacts(texts, knownTables);
-  }, [isLiveActiveSession, knownTables, liveTurn, sessionRuns]);
+  }, [activeSessionLiveTurn, isLiveActiveSession, knownTables, sessionRuns]);
+
+  const repoOrchestration = orchestrationByRepo[repoKey] ?? EMPTY_REPO_ORCHESTRATION_STATE;
+  const activePlan = repoOrchestration.activePlanId
+    ? repoOrchestration.plansById[repoOrchestration.activePlanId] ?? null
+    : null;
+  const pendingPlanApproval = useMemo(
+    () => repoOrchestration.decisions.find(
+      (d) => d.kind === "plan_approval" && !d.resolved && d.planId === activePlan?.id,
+    ) ?? null,
+    [activePlan?.id, repoOrchestration.decisions],
+  );
+  const humanQuestions = useMemo(
+    () => repoOrchestration.decisions.filter((d) => d.kind === "human_question"),
+    [repoOrchestration.decisions],
+  );
+  const activeVerdict = activePlan ? repoOrchestration.verdictsByPlanId[activePlan.id] ?? null : null;
+
+  const isLeadActiveSession = Boolean(activeSession.isLead || activeSession.id === LEAD_AGENT_ID);
+  const activeMention = useMemo(
+    () => (isLeadActiveSession && orchestratorMode !== "direct"
+      ? extractActiveMentionQuery(activeDraft)
+      : null),
+    [activeDraft, isLeadActiveSession, orchestratorMode],
+  );
+  const mentionCandidates = useMemo(() => {
+    if (!activeMention) return [];
+    const q = activeMention.query.trim().toLowerCase();
+    return effectiveSessions
+      .filter((s) => s.id !== LEAD_AGENT_ID && !s.isLead)
+      .filter((s) => !q || s.label.toLowerCase().includes(q) || (s.presetKey ?? "").toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [activeMention, effectiveSessions]);
+
+  const handleInsertMention = useCallback((role: AgentRoleRecord) => {
+    if (!activeMention) return;
+    const prefix = activeDraft.slice(0, activeMention.startIndex);
+    const nextText = `${prefix}@${role.label} `;
+    setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: nextText }));
+    composerRef.current?.focus();
+  }, [activeDraft, activeMention, activeSessionKey]);
+
+  const handleOrchestratorDecision = useCallback(async (decisionId: string, approved: boolean, answer?: string) => {
+    const ok = await respondAgentOrchestratorDecision({
+      decisionId,
+      approved,
+      answer: answer ?? null,
+    });
+    if (!ok) {
+      showToast(t("agentsWorkspace.orchestrator.decisionAnswered"), "ok");
+    }
+  }, [showToast, t]);
 
   const compiledDbContext = useMemo(
     () => compileAgentDatabaseContext({
@@ -746,6 +1026,7 @@ export function AgentsWorkspace({
       setDraftBySession((prev) => ({ ...prev, [targetSessionKey]: prompt }));
       setComposerFocusTick((n) => n + 1);
       if (mountTableIds && mountTableIds.length > 0 && targetSourceId) {
+        setInspectorTab("context");
         setDbSelectionBySource((prev) => {
           const current = prev[targetSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
           const merged = [...new Set([...current.selectedTableIds, ...mountTableIds])];
@@ -954,8 +1235,9 @@ export function AgentsWorkspace({
 
   async function handleCloseSession(sessionId: string) {
     if (sessionId === LEAD_AGENT_ID) return;
-    if (liveTurn && liveTurn.repoKey === repoKey && liveTurn.sessionId === sessionId) {
-      void cancelAgentCliTurn(liveTurn.requestId);
+    const runningForClosed = liveTurnForSession(sessionId);
+    if (runningForClosed && runningForClosed.repoKey === repoKey) {
+      void cancelAgentCliTurn(runningForClosed.requestId);
     }
     const closedScopePrefix = `${sessionScopeKey(sessionId)}:`;
     setKeptTerminals((prev) => prev.filter((item) => item.sessionId !== sessionId));
@@ -1063,7 +1345,7 @@ export function AgentsWorkspace({
       return;
     }
     const cleanPrompt = params.userMessage.trim();
-    if (!cleanPrompt || liveTurn) return;
+    if (!cleanPrompt || liveTurnForSession(params.session.id)) return;
 
     // Auto-title a brand-new unnamed agent from its first message (Apple Notes style)
     let activeRole = params.session;
@@ -1078,7 +1360,15 @@ export function AgentsWorkspace({
     const requestId = generateAgentRecordId("cli");
     const runId = generateAgentRecordId("run");
     const startedAt = new Date().toISOString();
-    const fullPrompt = cleanPrompt + buildContextPromptSuffix({
+    const isLeadOrchestrated = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID)
+      && orchestratorMode !== "direct";
+    const mentionedSpecialists = isLeadOrchestrated
+      ? extractMentionedSpecialists(cleanPrompt, effectiveSessions)
+      : [];
+    const mentionHint = mentionedSpecialists.length > 0
+      ? `\n\n[Explicit target specialist(s) requested via @mention: ${mentionedSpecialists.map((m) => `${m.label} (id=${m.id})`).join(", ")}. You MUST dispatch to them via nodal_step_dispatch.]`
+      : "";
+    const fullPrompt = cleanPrompt + mentionHint + buildContextPromptSuffix({
       changedPaths,
       includeChanged: includeChangedSummary,
       databaseContextMarkdown: compiledDbContext.markdown,
@@ -1111,30 +1401,49 @@ export function AgentsWorkspace({
 
     const scopedSessionKey = sessionScopeKey(params.session.id);
     const sessionToolKey = `${scopedSessionKey}:${params.tool}`;
-    activeRequestIdRef.current = requestId;
-    liveTurnTextRef.current = "";
+    liveTurnTextByRequestIdRef.current[requestId] = "";
     setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: "" }));
-    setLiveTurn({
-      requestId,
-      runId,
-      repoKey,
-      workspaceScopeKey,
-      sessionId: params.session.id,
-      sessionToolKey,
-      tool: params.tool,
-      prompt: cleanPrompt,
-      text: "",
-      toolsUsed: [],
-    });
+    setLiveTurnsByRequestId((prev) => ({
+      ...prev,
+      [requestId]: {
+        requestId,
+        runId,
+        repoKey,
+        workspaceScopeKey,
+        sessionId: params.session.id,
+        sessionToolKey,
+        tool: params.tool,
+        prompt: cleanPrompt,
+        text: "",
+        toolsUsed: [],
+      },
+    }));
     await saveAgentRun(initialRun);
 
     try {
+      const orchestrationConfig = isLeadOrchestrated
+        ? buildOrchestratorTurnConfig({
+          repoKey,
+          leadSession: activeRole,
+          sessions: effectiveSessions,
+          nativeTools,
+          defaultNativeTool,
+          providerSessionIdBySession,
+          sessionScopeKey,
+          orchestratorMode,
+          autonomyLevel,
+          preferCrossEngineReview: true,
+          contextFiles: includeChangedSummary ? changedPaths : [],
+        })
+        : null;
+
       const result = await runAgentCliTurn({
         requestId,
         tool: params.tool,
         worktreePath: activeWorktreePath,
         prompt: fullPrompt,
         providerSessionId: providerSessionIdBySession[sessionToolKey] ?? null,
+        orchestration: orchestrationConfig,
       });
       if (result.providerSessionId) {
         setProviderSessionIdBySession((prev) => {
@@ -1151,7 +1460,7 @@ export function AgentsWorkspace({
         await saveAgentRun({
           ...initialRun,
           status: "failed",
-          responseText: result.content || liveTurnTextRef.current || null,
+          responseText: result.content || liveTurnTextByRequestIdRef.current[requestId] || null,
           errorCode: "provider_error",
           errorMessage: message,
           completedAt: result.completedAt,
@@ -1174,7 +1483,7 @@ export function AgentsWorkspace({
       await saveAgentRun({
         ...initialRun,
         status: parsed.code === "cancelled" ? "cancelled" : "failed",
-        responseText: liveTurnTextRef.current || null,
+        responseText: liveTurnTextByRequestIdRef.current[requestId] || null,
         errorCode: parsed.code,
         errorMessage: parsed.message,
         completedAt: new Date().toISOString(),
@@ -1183,9 +1492,13 @@ export function AgentsWorkspace({
       setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
       showToast(parsed.message, "error");
     } finally {
-      activeRequestIdRef.current = null;
-      liveTurnTextRef.current = "";
-      setLiveTurn(null);
+      delete liveTurnTextByRequestIdRef.current[requestId];
+      setLiveTurnsByRequestId((prev) => {
+        if (!prev[requestId]) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
       window.clearTimeout(scrollTimerRef.current);
       scrollTimerRef.current = window.setTimeout(() => {
         if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
@@ -1234,37 +1547,6 @@ export function AgentsWorkspace({
     handleSelectSession(created.id);
     insertPromptAndFocus(buildForwardReviewPrompt(replyText), created.id);
     setForwardMenu(null);
-  }
-
-  function buildQuickPromptActions(): SchemaObjectMenuAction[] {
-    const actions: SchemaObjectMenuAction[] = [
-      {
-        label: changedPaths.length > 0
-          ? t("agentsWorkspace.quickPrompt.reviewBranchCount", { count: changedPaths.length })
-          : t("agentsWorkspace.quickPrompt.reviewBranch"),
-        run: () => insertPromptAndFocus(t("agentsWorkspace.quickPromptText.reviewBranch")),
-      },
-      {
-        label: t("agentsWorkspace.quickPrompt.planFeature"),
-        run: () => insertPromptAndFocus(t("agentsWorkspace.quickPromptText.planFeature")),
-      },
-      {
-        label: t("agentsWorkspace.quickPrompt.debugFix"),
-        run: () => insertPromptAndFocus(t("agentsWorkspace.quickPromptText.debugFix")),
-      },
-      {
-        label: t("agentsWorkspace.quickPrompt.writeTests"),
-        run: () => insertPromptAndFocus(t("agentsWorkspace.quickPromptText.writeTests")),
-      },
-    ];
-    if (snapshot) {
-      actions.push({
-        label: t("agentsWorkspace.quickPrompt.reviewSchema"),
-        separatorBefore: true,
-        run: () => insertPromptAndFocus(t("agentsWorkspace.quickPromptText.reviewSchema")),
-      });
-    }
-    return actions;
   }
 
   const installedTools = AGENT_NATIVE_TOOLS.filter((id) =>
@@ -1442,10 +1724,10 @@ export function AgentsWorkspace({
           ) : (
             <>
               <header className="code-review-header">
-                {library && activeProject ? (
+                {library ? (
                   <CodeProjectSwitcher
-                    name={activeProject.name}
-                    currentId={activeProject.savedProjectId}
+                    name={activeProject?.name ?? t("agentsWorkspace.selectProjectShort")}
+                    currentId={activeProject?.savedProjectId ?? null}
                     projects={savedProjects}
                     busy={projectBusy}
                     onAction={manageProject}
@@ -1725,6 +2007,28 @@ export function AgentsWorkspace({
               }}
             />
           )}
+          {missionReader && (
+            <AgentMissionReader
+              target={missionReader}
+              onChangeTarget={setMissionReader}
+              onDismiss={() => setMissionReader(null)}
+              plan={activePlan}
+              delegations={repoOrchestration.delegations}
+              sessions={effectiveSessions}
+              toolLabels={NATIVE_TOOL_LABELS}
+              pendingPlanApproval={pendingPlanApproval}
+              verdict={activeVerdict}
+              onApprovePlan={(decisionId) => void handleOrchestratorDecision(decisionId, true)}
+              onRejectPlan={(decisionId, feedback) => void handleOrchestratorDecision(decisionId, false, feedback)}
+              onJumpToSession={(roleId) => handleSelectSession(roleId)}
+              onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
+              onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
+              knownTables={knownTables}
+              onLocateTable={onLocateTable}
+              onOpenSqlInQuery={onOpenSqlInQuery}
+              onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
+            />
+          )}
           {!activeWorktreePath ? (
             <div className="agents-workspace-empty-stage">
               <div className="agents-workspace-empty-icon" aria-hidden="true">
@@ -1817,12 +2121,14 @@ export function AgentsWorkspace({
                         <div className="agents-chat-messages">
                           {sessionRuns.map((run) => {
                             const isLiveThisRun = Boolean(
-                              liveTurn
-                              && liveTurn.runId === run.id
-                              && liveTurn.repoKey === repoKey
-                              && liveTurn.sessionId === activeSession.id,
+                              activeSessionLiveTurn
+                              && activeSessionLiveTurn.runId === run.id
+                              && activeSessionLiveTurn.repoKey === repoKey
+                              && activeSessionLiveTurn.sessionId === activeSession.id,
                             );
-                            const replyText = isLiveThisRun && liveTurn ? liveTurn.text : (run.responseText ?? "");
+                            const replyText = isLiveThisRun && activeSessionLiveTurn
+                              ? activeSessionLiveTurn.text
+                              : (run.responseText ?? "");
                             return (
                               <div key={run.id} className="agents-chat-turn">
                                 <div className="agents-chat-bubble-user">
@@ -1836,14 +2142,8 @@ export function AgentsWorkspace({
                                       {t(`codeReview.agents.status.${run.status}`)}
                                     </span>
                                   </div>
-                                  {isLiveThisRun && liveTurn && liveTurn.toolsUsed.length > 0 && (
-                                    <div className="agents-workspace-context-pills">
-                                      {liveTurn.toolsUsed.map((toolName) => (
-                                        <span key={toolName} className="agents-workspace-context-pill">
-                                          {toolName}
-                                        </span>
-                                      ))}
-                                    </div>
+                                  {isLiveThisRun && activeSessionLiveTurn && activeSessionLiveTurn.toolsUsed.length > 0 && (
+                                    <TurnToolActivityBar toolsUsed={activeSessionLiveTurn.toolsUsed} />
                                   )}
                                   {replyText ? (
                                     <AgentContentCanvas
@@ -1857,9 +2157,9 @@ export function AgentsWorkspace({
                                       onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
                                       className="agents-chat-markdown"
                                     />
-                                  ) : isLiveThisRun && liveTurn ? (
+                                  ) : isLiveThisRun && activeSessionLiveTurn ? (
                                     <p className="agents-chat-thinking">
-                                      {t("agentsWorkspace.streamingThinking", { tool: NATIVE_TOOL_LABELS[liveTurn.tool] })}
+                                      {t("agentsWorkspace.streamingThinking", { tool: NATIVE_TOOL_LABELS[activeSessionLiveTurn.tool] })}
                                     </p>
                                   ) : null}
                                   {run.errorMessage && (
@@ -1895,6 +2195,17 @@ export function AgentsWorkspace({
                               </div>
                             );
                           })}
+                          {isLeadActiveSession && (
+                            <OrchestratorChatStrip
+                              plan={activePlan}
+                              delegations={repoOrchestration.delegations}
+                              sessions={effectiveSessions}
+                              toolLabels={NATIVE_TOOL_LABELS}
+                              verdict={activeVerdict}
+                              onOpenPlanReader={() => setMissionReader({ kind: "plan" })}
+                              onJumpToSession={(roleId) => handleSelectSession(roleId)}
+                            />
+                          )}
                           <div ref={streamEndRef} />
                         </div>
                       )}
@@ -1903,6 +2214,47 @@ export function AgentsWorkspace({
 
                     {/* Docked Apple Composer (shares scroll container width for exact edge alignment) */}
                     <div className="agents-chat-composer-wrap">
+                      <OrchestratorDecisionDock
+                        plan={activePlan}
+                        toolLabels={NATIVE_TOOL_LABELS}
+                        pendingApproval={pendingPlanApproval}
+                        pendingQuestions={humanQuestions}
+                        onApprovePlan={(decisionId) => void handleOrchestratorDecision(decisionId, true)}
+                        onRejectPlan={(decisionId, feedback) => void handleOrchestratorDecision(decisionId, false, feedback)}
+                        onRespondQuestion={(decisionId, answer) => void handleOrchestratorDecision(decisionId, true, answer)}
+                        onOpenFullPlan={() => setMissionReader({ kind: "plan" })}
+                      />
+                      {mentionCandidates.length > 0 && (
+                        <div
+                          className="agents-orch-mention-menu"
+                          role="listbox"
+                          aria-label={t("agentsWorkspace.orchestrator.mentionHint")}
+                        >
+                          {mentionCandidates.map((candidate) => {
+                            const identity = resolveAgentIdentity(candidate);
+                            const candidateTool = candidate.nativeTool ?? defaultNativeTool;
+                            return (
+                              <button
+                                key={candidate.id}
+                                type="button"
+                                role="option"
+                                aria-selected={false}
+                                className="agents-orch-mention-item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  handleInsertMention(candidate);
+                                }}
+                              >
+                                <AgentAvatar portraitId={identity.portraitId} size="xs" />
+                                <span className="agents-orch-mention-name">{candidate.label}</span>
+                                <span className="agents-orch-mention-tool">
+                                  {NATIVE_TOOL_SHORT_LABELS[candidateTool]}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <div className="agents-chat-composer-card">
                       {(compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
                         <div className="agents-workspace-context-pills">
@@ -1931,9 +2283,14 @@ export function AgentsWorkspace({
                         }}
                         onKeyDown={(e) => {
                           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === "Tab" && mentionCandidates.length > 0) {
+                            e.preventDefault();
+                            handleInsertMention(mentionCandidates[0]);
+                            return;
+                          }
                           if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
-                            if (activeDraft.trim() && !liveTurn && !offlineMode) {
+                            if (activeDraft.trim() && !activeSessionLiveTurn && !offlineMode) {
                               void executeStreamingTurn({
                                 session: activeSession,
                                 tool: activeTool,
@@ -1946,49 +2303,50 @@ export function AgentsWorkspace({
 
                       <div className="agents-chat-composer-footer">
                         <div className="agents-chat-composer-left">
-                          <button
-                            type="button"
-                            className="agents-chat-quick-prompt-btn"
-                            aria-haspopup="menu"
-                            aria-expanded={Boolean(quickPromptMenuAnchor)}
-                            onClick={(event) => {
-                              const target = event.currentTarget;
-                              setQuickPromptMenuAnchor((current) => (current ? null : target));
-                            }}
-                          >
-                            <ActionIcon name="ai" />
-                            <span>{t("agentsWorkspace.quickPromptButton")}</span>
-                          </button>
+                          {isLeadActiveSession && (
+                            <LeadModeMenuButton
+                              value={orchestratorMode}
+                              onChange={handleChangeOrchestratorMode}
+                            />
+                          )}
                           {offlineMode && (
                             <span className="agents-chat-sub-hint">
                               {t("settings.modelConnections.offlineWarning")}
                             </span>
                           )}
                         </div>
-                        {isLiveActiveSession && liveTurn ? (
-                          <Button
-                            type="button"
-                            variant="danger"
-                            size="small"
-                            onClick={() => void cancelAgentCliTurn(liveTurn.requestId)}
-                          >
-                            {t("agentsWorkspace.stopRun")}
-                          </Button>
-                        ) : (
-                          <Button
-                            type="button"
-                            variant="primary"
-                            size="small"
-                            disabled={offlineMode || Boolean(liveTurn) || !activeDraft.trim()}
-                            onClick={() => void executeStreamingTurn({
-                              session: activeSession,
-                              tool: activeTool,
-                              userMessage: activeDraft,
-                            })}
-                          >
-                            {t("agentsWorkspace.sendMessage")}
-                          </Button>
-                        )}
+                        <div className="agents-chat-composer-right">
+                          {isLeadActiveSession && orchestratorMode !== "direct" && (
+                            <AutonomySliderPopover
+                              value={autonomyLevel}
+                              onChange={handleChangeAutonomyLevel}
+                            />
+                          )}
+                          {isLiveActiveSession && activeSessionLiveTurn ? (
+                            <Button
+                              type="button"
+                              variant="danger"
+                              size="small"
+                              onClick={() => void cancelAgentCliTurn(activeSessionLiveTurn.requestId)}
+                            >
+                              {t("agentsWorkspace.stopRun")}
+                            </Button>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="small"
+                              disabled={offlineMode || Boolean(activeSessionLiveTurn) || !activeDraft.trim()}
+                              onClick={() => void executeStreamingTurn({
+                                session: activeSession,
+                                tool: activeTool,
+                                userMessage: activeDraft,
+                              })}
+                            >
+                              {t("agentsWorkspace.sendMessage")}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     </div>
                     </div>
@@ -2040,6 +2398,8 @@ export function AgentsWorkspace({
           <AgentRightInspector
             id={contextDockId ?? "agents-context-dock"}
             width={dockWidth}
+            activeTab={inspectorTab}
+            onActiveTabChange={setInspectorTab}
             snapshot={snapshot}
             logicalDbName={logicalDbName}
             savedViews={savedViews}
@@ -2047,6 +2407,15 @@ export function AgentsWorkspace({
             filteredTables={filteredTables}
             tableFilter={tableFilter}
             onTableFilterChange={setTableFilter}
+            sessions={effectiveSessions}
+            toolLabels={NATIVE_TOOL_LABELS}
+            activePlan={activePlan}
+            delegations={repoOrchestration.delegations}
+            pendingPlanApproval={pendingPlanApproval}
+            humanQuestions={humanQuestions}
+            activeVerdict={activeVerdict}
+            onOpenMissionReader={setMissionReader}
+            onJumpToSession={(roleId) => handleSelectSession(roleId)}
             dbSelection={dbSelection}
             onDbSelectionChange={setDbSelection}
             onToggleViewId={toggleViewId}
@@ -2092,17 +2461,6 @@ export function AgentsWorkspace({
           showName={false}
           actions={buildRosterMenuActions(rosterMenu.role)}
           onClose={() => setRosterMenu(null)}
-        />
-      )}
-
-      {quickPromptMenuAnchor && (
-        <SchemaObjectMenu
-          anchor={quickPromptMenuAnchor}
-          align="start"
-          name={t("agentsWorkspace.quickPromptButton")}
-          showName={false}
-          actions={buildQuickPromptActions()}
-          onClose={() => setQuickPromptMenuAnchor(null)}
         />
       )}
 

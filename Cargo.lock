@@ -2564,6 +2564,7 @@ name = "nodalstudio-desktop"
 version = "1.7.10"
 dependencies = [
  "ai-context",
+ "axum",
  "base64 0.22.1",
  "block2",
  "cap-fs-ext",
@@ -2575,6 +2576,7 @@ dependencies = [
  "git-workspace",
  "git2",
  "glob",
+ "hex",
  "keyring",
  "mysql-adapter",
  "objc2",

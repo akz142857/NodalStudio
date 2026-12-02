@@ -2391,6 +2391,7 @@ pub fn run() {
         .manage(table_understanding::TableAiState::default())
         .manage(commands::agent_models::AgentModelState::default())
         .manage(commands::agent_cli_driver::AgentCliState::default())
+        .manage(commands::agent_orchestrator_mcp::AgentOrchestratorState::default())
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
         .manage(code_view::review::ReviewState::default())
@@ -2521,6 +2522,9 @@ pub fn run() {
                 commands::agent_tools::launch_native_agent_tool,
                 commands::agent_cli_driver::run_agent_cli_turn,
                 commands::agent_cli_driver::cancel_agent_cli_turn,
+                commands::agent_orchestrator_mcp::respond_agent_orchestrator_decision,
+                commands::agent_orchestrator_mcp::get_agent_orchestrator_artifact,
+                commands::agent_orchestrator_mcp::compute_workspace_diff_fingerprint,
                 code_view::search::search_code_review_content,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
@@ -2766,6 +2770,7 @@ pub fn run() {
                 ops::close_on_exit(app);
                 terminal::close_on_exit(app);
                 commands::agent_cli_driver::close_on_exit(app);
+                commands::agent_orchestrator_mcp::close_on_exit(app);
             }
             database_export::handle_app_event(app, event);
         });
