@@ -16,6 +16,9 @@ import seoulPrismSrc from "../../../assets/agent-avatars/seoul-prism.webp";
 import taoistBrowsSrc from "../../../assets/agent-avatars/taoist-brows.webp";
 import turbanVirtuosoSrc from "../../../assets/agent-avatars/turban-virtuoso.webp";
 import veniceCurlSrc from "../../../assets/agent-avatars/venice-curl.webp";
+import type { StaticMessageKey, Translate } from "../../../i18n/messages";
+import { en } from "../../../i18n/messages/en";
+import { zhCN } from "../../../i18n/messages/zh-CN";
 import type {
   AgentAvatarPortraitId,
   AgentPresetKey,
@@ -32,6 +35,7 @@ export interface AvatarPortraitSpec {
   src: string;
   motionSrc?: string;
   label: string;
+  labelKey: StaticMessageKey;
   isHidden?: boolean;
 }
 
@@ -42,18 +46,18 @@ const HIDDEN_AVATARS_STORAGE_KEY = "nodalstudio:agents:hidden-avatars-unlocked";
  * To add a portrait, drop a 256x256 WebP (and optional 256x256 silent MP4) in `assets/agent-avatars/`.
  */
 export const AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
-  { id: "taoist-brows", src: taoistBrowsSrc, label: "Taoist Brows" },
-  { id: "origami-sage", src: origamiSageSrc, label: "Origami Sage" },
-  { id: "turban-virtuoso", src: turbanVirtuosoSrc, label: "Turban Virtuoso" },
-  { id: "paris-crescent", src: parisCrescentSrc, label: "Paris Crescent" },
-  { id: "nordic-monolith", src: nordicMonolithSrc, label: "Nordic Monolith" },
-  { id: "caramel-halos", src: caramelHalosSrc, label: "Caramel Halos" },
-  { id: "peony-opera", src: peonyOperaSrc, label: "Peony Opera" },
-  { id: "jaipur-star", src: jaipurStarSrc, label: "Jaipur Star" },
-  { id: "seoul-prism", src: seoulPrismSrc, label: "Seoul Prism" },
-  { id: "oaxaca-braids", src: oaxacaBraidsSrc, label: "Oaxaca Braids" },
-  { id: "venice-curl", src: veniceCurlSrc, label: "Venice Curl" },
-  { id: "cairo-kohl", src: cairoKohlSrc, label: "Cairo Kohl" },
+  { id: "taoist-brows", src: taoistBrowsSrc, label: "Taoist Brows", labelKey: "agentsWorkspace.avatar.taoist-brows" },
+  { id: "origami-sage", src: origamiSageSrc, label: "Origami Sage", labelKey: "agentsWorkspace.avatar.origami-sage" },
+  { id: "turban-virtuoso", src: turbanVirtuosoSrc, label: "Turban Virtuoso", labelKey: "agentsWorkspace.avatar.turban-virtuoso" },
+  { id: "paris-crescent", src: parisCrescentSrc, label: "Paris Crescent", labelKey: "agentsWorkspace.avatar.paris-crescent" },
+  { id: "nordic-monolith", src: nordicMonolithSrc, label: "Nordic Monolith", labelKey: "agentsWorkspace.avatar.nordic-monolith" },
+  { id: "caramel-halos", src: caramelHalosSrc, label: "Caramel Halos", labelKey: "agentsWorkspace.avatar.caramel-halos" },
+  { id: "peony-opera", src: peonyOperaSrc, label: "Peony Opera", labelKey: "agentsWorkspace.avatar.peony-opera" },
+  { id: "jaipur-star", src: jaipurStarSrc, label: "Jaipur Star", labelKey: "agentsWorkspace.avatar.jaipur-star" },
+  { id: "seoul-prism", src: seoulPrismSrc, label: "Seoul Prism", labelKey: "agentsWorkspace.avatar.seoul-prism" },
+  { id: "oaxaca-braids", src: oaxacaBraidsSrc, label: "Oaxaca Braids", labelKey: "agentsWorkspace.avatar.oaxaca-braids" },
+  { id: "venice-curl", src: veniceCurlSrc, label: "Venice Curl", labelKey: "agentsWorkspace.avatar.venice-curl" },
+  { id: "cairo-kohl", src: cairoKohlSrc, label: "Cairo Kohl", labelKey: "agentsWorkspace.avatar.cairo-kohl" },
 ];
 
 /**
@@ -61,12 +65,12 @@ export const AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
  * across cultures (unlocked via easter egg in the profile sheet).
  */
 export const HIDDEN_AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
-  { id: "legend-einstein", src: legendEinsteinSrc, label: "Relativity Cloud", isHidden: true },
-  { id: "legend-gauss", src: legendGaussSrc, label: "Gauss", isHidden: true },
-  { id: "legend-laozi", src: legendLaoziSrc, label: "Laozi", isHidden: true },
-  { id: "legend-confucius", src: legendConfuciusSrc, label: "Confucius", isHidden: true },
-  { id: "legend-ada", src: legendAdaSrc, label: "Ada Lovelace", isHidden: true },
-  { id: "legend-ramanujan", src: legendRamanujanSrc, label: "Ramanujan", isHidden: true },
+  { id: "legend-einstein", src: legendEinsteinSrc, label: "Einstein", labelKey: "agentsWorkspace.avatar.legend-einstein", isHidden: true },
+  { id: "legend-gauss", src: legendGaussSrc, label: "Gauss", labelKey: "agentsWorkspace.avatar.legend-gauss", isHidden: true },
+  { id: "legend-laozi", src: legendLaoziSrc, label: "Laozi", labelKey: "agentsWorkspace.avatar.legend-laozi", isHidden: true },
+  { id: "legend-confucius", src: legendConfuciusSrc, label: "Confucius", labelKey: "agentsWorkspace.avatar.legend-confucius", isHidden: true },
+  { id: "legend-ada", src: legendAdaSrc, label: "Ada Lovelace", labelKey: "agentsWorkspace.avatar.legend-ada", isHidden: true },
+  { id: "legend-ramanujan", src: legendRamanujanSrc, label: "Ramanujan", labelKey: "agentsWorkspace.avatar.legend-ramanujan", isHidden: true },
 ];
 
 export const ALL_AVATAR_PORTRAIT_REGISTRY: readonly AvatarPortraitSpec[] = [
@@ -124,6 +128,38 @@ export const PRESET_AVATAR_IDENTITIES: Record<Exclude<AgentPresetKey, "custom">,
 
 export function getAvatarPortraitSpec(portraitId: AgentAvatarPortraitId): AvatarPortraitSpec {
   return PORTRAIT_BY_ID.get(portraitId) ?? AVATAR_PORTRAIT_REGISTRY[0];
+}
+
+export function getAvatarPortraitLabel(
+  portraitId: AgentAvatarPortraitId,
+  t?: Translate,
+): string {
+  const spec = getAvatarPortraitSpec(portraitId);
+  return t ? t(spec.labelKey) : spec.label;
+}
+
+const DEFAULT_OR_PORTRAIT_AGENT_LABELS = new Set<string>([
+  en["agentsWorkspace.leadAgent"],
+  zhCN["agentsWorkspace.leadAgent"],
+  en["agentsWorkspace.newAgentName"],
+  zhCN["agentsWorkspace.newAgentName"],
+  "Relativity Cloud",
+  ...ALL_AVATAR_PORTRAIT_REGISTRY.flatMap((item) => [
+    item.label,
+    en[item.labelKey],
+    zhCN[item.labelKey],
+  ]),
+]);
+
+/**
+ * Returns true when an agent's current label is empty, a built-in default placeholder
+ * (e.g. "Lead Agent" / "主智能体" / "New Agent" / "新智能体"), or any avatar portrait name.
+ * Used to sync the agent's name automatically when rolling/changing avatars without
+ * overwriting custom user-entered names.
+ */
+export function isDefaultOrPortraitAgentLabel(label: string | null | undefined): boolean {
+  const trimmed = (label ?? "").trim();
+  return trimmed.length === 0 || DEFAULT_OR_PORTRAIT_AGENT_LABELS.has(trimmed);
 }
 
 function hashString(value: string): number {

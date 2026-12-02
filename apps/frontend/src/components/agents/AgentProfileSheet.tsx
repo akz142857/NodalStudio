@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
-import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { NativeAgentToolStatus } from "../../platform/agent-tools";
 import { ActionIcon } from "../ActionIcon";
@@ -14,7 +13,9 @@ import { AgentEnginePicker } from "./AgentEnginePicker";
 import {
   AgentAvatar,
   ALL_AVATAR_PORTRAIT_REGISTRY,
+  getAvatarPortraitLabel,
   getAvatarPortraitSpec,
+  isDefaultOrPortraitAgentLabel,
   isHiddenPortraitId,
   randomizeAgentIdentity,
   resolveAgentIdentity,
@@ -35,12 +36,21 @@ function buildRollSequence(
   const pool = ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.id).filter(
     (id) => id !== startId && id !== targetId,
   );
-  // Fisher-Yates shuffle for varied, non-repeating preview frames
   for (let i = pool.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
     [pool[i], pool[j]] = [pool[j], pool[i]];
   }
   return [...pool.slice(0, intermediateCount), targetId];
+}
+
+function formatBadgeSerial(roleId: string, isLead: boolean): string {
+  if (isLead) return "NO. 01";
+  let hash = 0;
+  for (let i = 0; i < roleId.length; i += 1) {
+    hash = ((hash << 5) - hash + roleId.charCodeAt(i)) | 0;
+  }
+  const num = (Math.abs(hash) % 98) + 2;
+  return `NO. ${String(num).padStart(2, "0")}`;
 }
 
 export interface AgentProfileUpdate {
@@ -90,6 +100,16 @@ export function AgentProfileSheet({
   const [busy, setBusy] = useState(false);
 
   const rollTimersRef = useRef<number[]>([]);
+  const pendingAutoLabelRef = useRef<string | null>(null);
+  const initialPortraitIdRef = useRef<AgentAvatarPortraitId>(identity.portraitId);
+  const drawerRef = useRef<HTMLFormElement | null>(null);
+
+  const isDisplayedLegend = isHiddenPortraitId(displayPortraitId);
+  const displayedPortraitLabel = getAvatarPortraitLabel(displayPortraitId, t);
+  const badgeSerial = useMemo(
+    () => formatBadgeSerial(role.id, isLead),
+    [role.id, isLead],
+  );
 
   const clearRollTimers = useCallback(() => {
     for (const timerId of rollTimersRef.current) {
@@ -100,14 +120,37 @@ export function AgentProfileSheet({
 
   useEffect(() => clearRollTimers, [clearRollTimers]);
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) {
+        event.preventDefault();
+        onDismiss();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [busy, onDismiss]);
+
+  useEffect(() => {
+    drawerRef.current?.focus({ preventScroll: true });
+  }, []);
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (busy) return;
     clearRollTimers();
+    const pendingAutoLabel = pendingAutoLabelRef.current;
+    pendingAutoLabelRef.current = null;
+    const resolvedLabel =
+      pendingAutoLabel
+      ?? (label.trim()
+        || (identity.portraitId !== initialPortraitIdRef.current
+          ? getAvatarPortraitLabel(identity.portraitId, t)
+          : role.label));
     setBusy(true);
     try {
       await onSave({
-        label: label.trim() || role.label,
+        label: resolvedLabel,
         mandate: mandate.trim(),
         nativeTool,
         identity,
@@ -142,15 +185,24 @@ export function AgentProfileSheet({
     if (nextIsHidden) {
       setSeenHidden(true);
     }
+    const shouldSyncLabel = pendingAutoLabelRef.current !== null || isDefaultOrPortraitAgentLabel(label);
+    const nextPortraitLabel = getAvatarPortraitLabel(next.portraitId, t);
+
     // Commit target identity immediately so clicking Done mid-roll saves the exact chosen portrait
     setIdentity(next);
 
     if (isReducedMotionPreferred()) {
+      pendingAutoLabelRef.current = null;
+      if (shouldSyncLabel) {
+        setLabel(nextPortraitLabel);
+      }
       setIsRolling(false);
       setDisplayPortraitId(next.portraitId);
       setLandedKind(nextIsHidden ? "hidden" : "normal");
       return;
     }
+
+    pendingAutoLabelRef.current = shouldSyncLabel ? nextPortraitLabel : null;
 
     const sequence = buildRollSequence(
       displayPortraitId,
@@ -158,7 +210,6 @@ export function AgentProfileSheet({
       ROLL_STEP_DELAYS_MS.length,
     );
 
-    // Pre-warm local WebP images so rapid 55ms ticks render with zero flash
     for (const id of sequence) {
       const img = new Image();
       img.src = getAvatarPortraitSpec(id).src;
@@ -167,7 +218,6 @@ export function AgentProfileSheet({
     setLandedKind(null);
     setIsRolling(true);
 
-    // Step 0 immediately on click for crisp tactile response
     setDisplayPortraitId(sequence[0]);
     setRollTick((tick) => tick + 1);
 
@@ -180,11 +230,15 @@ export function AgentProfileSheet({
         setDisplayPortraitId(portraitId);
         setRollTick((tick) => tick + 1);
         if (isFinalStep) {
+          if (pendingAutoLabelRef.current !== null) {
+            setLabel(pendingAutoLabelRef.current);
+            pendingAutoLabelRef.current = null;
+          }
           setIsRolling(false);
           setLandedKind(nextIsHidden ? "hidden" : "normal");
           const settleTimer = window.setTimeout(() => {
             setLandedKind(null);
-          }, 520);
+          }, 720);
           rollTimersRef.current.push(settleTimer);
         }
       }, elapsed);
@@ -193,123 +247,165 @@ export function AgentProfileSheet({
   }
 
   return (
-    <ModalSurface labelledBy={titleId} onDismiss={() => { if (!busy) onDismiss(); }}>
-      <form
-        className="agent-profile-sheet ds-surface"
-        onSubmit={(event) => void handleSubmit(event)}
+    <div
+      className="agent-profile-drawer-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) {
+          onDismiss();
+        }
+      }}
+    >
+      <div
+        className="agent-badge-assembly"
+        data-legend={isDisplayedLegend ? "true" : "false"}
       >
-        <header className="agent-profile-sheet-header">
-          <h2 id={titleId}>{t("agentsWorkspace.rosterEditAgent")}</h2>
-          <button
-            type="button"
-            className="agent-profile-sheet-close"
-            aria-label={t("agentsWorkspace.rosterClose")}
-            disabled={busy}
-            onClick={onDismiss}
-          >
-            <ActionIcon name="close" />
-          </button>
-        </header>
+        {/* Minimalist lanyard strap & brushed metallic clasp emerging from toolbar seam */}
+        <div className="agent-badge-lanyard" aria-hidden="true">
+          <span className="agent-badge-strap" />
+          <span className="agent-badge-clasp" />
+        </div>
 
-        <div className="agent-profile-sheet-body">
-          {/* Large centered Squircle portrait — decelerating blind-box roll on click */}
-          <div className="agent-profile-hero">
-            <button
-              type="button"
-              className="agent-profile-hero-trigger"
-              data-rolling={isRolling ? "true" : "false"}
-              data-landed={landedKind ?? "none"}
-              onClick={handleRandomizeAvatar}
-            >
-              <span className="agent-profile-hero-avatar-ring">
-                <AgentAvatar
-                  portraitId={displayPortraitId}
-                  size="xxl"
-                  ambient={!isRolling}
-                  rollTick={rollTick}
-                  badge={isLead || pinned ? "star" : null}
-                />
-              </span>
-              <span className="agent-profile-hero-link">
-                <ActionIcon name="refresh" />
-                <span>{t("agentsWorkspace.rosterChangeAvatar")}</span>
-              </span>
-            </button>
+        <form
+          ref={drawerRef}
+          role="dialog"
+          tabIndex={-1}
+          aria-labelledby={titleId}
+          className="agent-profile-sheet agent-badge-card ds-surface"
+          data-legend={isDisplayedLegend ? "true" : "false"}
+          data-landed={landedKind ?? "none"}
+          onSubmit={(event) => void handleSubmit(event)}
+        >
+          {/* Die-cut elliptical lanyard slot punch */}
+          <div className="agent-badge-punch-row" aria-hidden="true">
+            <span className="agent-badge-slot-punch" />
           </div>
 
-          <section className="agent-profile-sheet-group">
-            <label className="agent-profile-sheet-row">
-              <span className="agent-profile-sheet-row-label">{t("agentsWorkspace.sheetFieldName")}</span>
+          <header className="agent-badge-header">
+            <div className="agent-badge-brand">
+              <span className="agent-badge-brand-dot" aria-hidden="true" />
+              <h2 id={titleId} className="agent-badge-brand-text">
+                NODAL STUDIO · PASS
+              </h2>
+            </div>
+            <div className="agent-badge-header-right">
+              <span className="agent-badge-serial">
+                {isDisplayedLegend ? "★ LEGEND" : badgeSerial}
+              </span>
+              <button
+                type="button"
+                className="agent-profile-sheet-close"
+                aria-label={t("agentsWorkspace.rosterClose")}
+                disabled={busy}
+                onClick={onDismiss}
+              >
+                <ActionIcon name="close" />
+              </button>
+            </div>
+          </header>
+
+          <div className="agent-profile-sheet-body agent-badge-body">
+            {/* ID Photo Portrait + 1-click blind-box roll */}
+            <div className="agent-profile-hero">
+              <button
+                type="button"
+                className="agent-profile-hero-trigger"
+                data-rolling={isRolling ? "true" : "false"}
+                data-landed={landedKind ?? "none"}
+                onClick={handleRandomizeAvatar}
+              >
+                <span className="agent-profile-hero-avatar-ring" title={displayedPortraitLabel}>
+                  <AgentAvatar
+                    portraitId={displayPortraitId}
+                    size="xxl"
+                    ambient={!isRolling}
+                    rollTick={rollTick}
+                    badge={isLead || pinned ? "star" : null}
+                  />
+                </span>
+                <span className="agent-profile-hero-link">
+                  <ActionIcon name="refresh" />
+                  <span>{t("agentsWorkspace.rosterChangeAvatar")}</span>
+                </span>
+              </button>
+            </div>
+
+            {/* Printed inline-editable Name & Role Title directly on the badge face */}
+            <div className="agent-badge-identity">
               <input
                 type="text"
-                data-modal-focus
+                className="agent-badge-name-input"
                 value={label}
                 maxLength={60}
-                onChange={(event) => setLabel(event.currentTarget.value)}
+                onChange={(event) => {
+                  pendingAutoLabelRef.current = null;
+                  setLabel(event.currentTarget.value);
+                }}
                 placeholder={t("agentsWorkspace.agentNamePlaceholder")}
+                aria-label={t("agentsWorkspace.sheetFieldName")}
               />
-            </label>
-
-            <label className="agent-profile-sheet-row agent-profile-sheet-row--multiline">
-              <span className="agent-profile-sheet-row-label">{t("agentsWorkspace.sheetFieldMandate")}</span>
               <textarea
                 rows={2}
+                className="agent-badge-mandate-input"
                 value={mandate}
                 maxLength={400}
                 onChange={(event) => setMandate(event.currentTarget.value)}
                 placeholder={t("agentsWorkspace.sheetMandatePlaceholder")}
                 aria-label={t("agentsWorkspace.sheetFieldMandate")}
               />
-            </label>
+            </div>
 
-            {!isLead && (
-              <label className="agent-profile-sheet-row agent-profile-sheet-row--toggle">
-                <span className="agent-profile-sheet-row-label">{t("agentsWorkspace.rosterPinAgent")}</span>
-                <input
-                  type="checkbox"
-                  className="ds-switch"
-                  checked={pinned}
-                  onChange={(event) => setPinned(event.currentTarget.checked)}
-                />
-              </label>
-            )}
-          </section>
+            {/* Perforated badge divider + Engine chip clearance */}
+            <section className="agent-badge-engine-section">
+              <div className="agent-badge-section-bar">
+                <span className="agent-profile-engine-heading">{t("agentsWorkspace.sheetFieldTool")}</span>
+                {!isLead && (
+                  <label className="agent-badge-pin-inline">
+                    <span>{t("agentsWorkspace.rosterPinAgent")}</span>
+                    <input
+                      type="checkbox"
+                      className="ds-switch"
+                      checked={pinned}
+                      onChange={(event) => setPinned(event.currentTarget.checked)}
+                    />
+                  </label>
+                )}
+              </div>
+              <AgentEnginePicker
+                value={nativeTool}
+                toolLabels={toolLabels}
+                nativeTools={nativeTools}
+                onChange={setNativeTool}
+              />
+            </section>
+          </div>
 
-          <section className="agent-profile-engine-section">
-            <span className="agent-profile-engine-heading">{t("agentsWorkspace.sheetFieldTool")}</span>
-            <AgentEnginePicker
-              value={nativeTool}
-              toolLabels={toolLabels}
-              nativeTools={nativeTools}
-              onChange={setNativeTool}
-            />
-          </section>
-        </div>
-
-        <footer className="agent-profile-sheet-footer">
-          <div className="agent-profile-sheet-footer-left">
-            {!isLead && onDelete && (
-              <Button
-                type="button"
-                variant="danger"
-                size="small"
-                disabled={busy}
-                onClick={() => void handleDelete()}
-              >
-                {t("agentsWorkspace.removeAgent")}
+          <footer className="agent-profile-sheet-footer agent-badge-footer">
+            <div className="agent-profile-sheet-footer-left">
+              {!isLead && onDelete ? (
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="small"
+                  disabled={busy}
+                  onClick={() => void handleDelete()}
+                >
+                  {t("agentsWorkspace.removeAgent")}
+                </Button>
+              ) : (
+                <span className="agent-badge-barcode" aria-hidden="true" />
+              )}
+            </div>
+            <div className="agent-profile-sheet-footer-right">
+              <Button type="button" size="small" disabled={busy} onClick={onDismiss}>
+                {t("agentsWorkspace.rosterCancel")}
               </Button>
-            )}
-          </div>
-          <div className="agent-profile-sheet-footer-right">
-            <Button type="button" disabled={busy} onClick={onDismiss}>
-              {t("agentsWorkspace.rosterCancel")}
-            </Button>
-            <Button type="submit" variant="primary" busy={busy}>
-              {t("agentsWorkspace.rosterDone")}
-            </Button>
-          </div>
-        </footer>
-      </form>
-    </ModalSurface>
+              <Button type="submit" variant="primary" size="small" busy={busy}>
+                {t("agentsWorkspace.rosterDone")}
+              </Button>
+            </div>
+          </footer>
+        </form>
+      </div>
+    </div>
   );
 }

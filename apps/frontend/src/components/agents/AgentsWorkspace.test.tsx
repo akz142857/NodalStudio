@@ -2,8 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
-import { resetInMemoryAgentStoreForTests } from "../code-view/agents/agent-storage";
+import {
+  createLeadAgent,
+  resetInMemoryAgentStoreForTests,
+  saveAgentRole,
+} from "../code-view/agents/agent-storage";
 import { buildInteractiveCliCommand } from "./agent-cli-command";
+import { ALL_AVATAR_PORTRAIT_REGISTRY, HIDDEN_AVATAR_PORTRAIT_REGISTRY } from "./avatar";
 import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
 
 const mockSnapshot: DatabaseSnapshot = {
@@ -91,13 +96,15 @@ describe("AgentsWorkspace Agent Roster", () => {
     localStorage.clear();
   });
 
-  it("creates a new agent in 1 click, filters by search, keeps toolbar free of handoff clutter, and mounts DB context", async () => {
+  it("creates a new agent in 1 click named after its avatar, filters by search, keeps toolbar free of handoff clutter, and mounts DB context", async () => {
     renderWorkspace();
 
-    // Default sidebar view opens directly on the Agent Roster with 1 Lead Agent
+    const allPortraitLabels = new Set(ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.label));
+
+    // Default sidebar view opens directly on the Agent Roster with 1 Lead Agent named after its portrait
     const rosterList = screen.getByRole("tablist", { name: "Project Agent Roster" });
     expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(1);
-    expect(screen.getByRole("tab", { name: /Lead Agent/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Taoist Brows/ })).toBeTruthy();
 
     // Top toolbar no longer has the clunky Handoff button
     expect(screen.queryByRole("button", { name: "Handoff" })).toBeNull();
@@ -109,19 +116,41 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(screen.getByRole("button", { name: /Engine: Google Antigravity/ })).toBeTruthy();
     });
 
-    // 1-click "+" immediately creates a New Agent with zero modal friction
+    // 1-click "+" immediately creates a specialist agent named after its rolled portrait
     fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
 
+    let createdAgentName = "";
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: /New Agent/ })).toBeTruthy();
+      const tabs = rosterList.querySelectorAll('[role="tab"]');
+      expect(tabs).toHaveLength(2);
+      const titleEl = tabs[1]?.querySelector(".agents-workspace-roster-title");
+      createdAgentName = titleEl?.textContent?.trim() ?? "";
+      expect(allPortraitLabels.has(createdAgentName)).toBe(true);
+      expect(createdAgentName).not.toBe("Taoist Brows");
     });
 
-    // Search filters the roster
+    // Hover pill opens the hanging Staff ID Pass directly in 1 click (no "..." button)
+    const passBtn = screen.getByRole("button", { name: `View Agent Pass: ${createdAgentName}` });
+    fireEvent.click(passBtn);
+    expect(screen.getByRole("dialog", { name: /NODAL STUDIO/ })).toBeTruthy();
+    expect(screen.getByLabelText("Name")).not.toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // Right-click context menu stays clean & single-level (Pass / Shuffle / Pin / danger Remove)
+    fireEvent.contextMenu(screen.getByRole("tab", { name: new RegExp(createdAgentName) }));
+    expect(screen.getByRole("menuitem", { name: "View Agent Pass" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Shuffle Avatar" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Remove agent" })).toHaveAttribute("data-danger", "true");
+    expect(screen.queryByRole("menuitem", { name: "Engine" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // Search filters the roster by portrait name
     fireEvent.click(screen.getByRole("button", { name: "Search agents" }));
     const searchInput = screen.getByRole("searchbox", { name: "Search agents" });
-    fireEvent.change(searchInput, { target: { value: "New Agent" } });
+    fireEvent.change(searchInput, { target: { value: createdAgentName } });
     expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(1);
-    expect(screen.getByRole("tab", { name: /New Agent/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: new RegExp(createdAgentName) })).toBeTruthy();
     fireEvent.change(searchInput, { target: { value: "" } });
     expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(2);
 
@@ -138,11 +167,11 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
   });
 
-  it("opens the profile sheet from the toolbar identity button, randomizes avatar in 1 click, and selects engine directly", async () => {
+  it("opens the profile sheet from the toolbar identity button, randomizes avatar in 1 click, and allows overriding with a custom name", async () => {
     renderWorkspace();
 
     // Click toolbar identity button directly (no hunting for "..." menu)
-    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Lead Agent/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Taoist Brows/ }));
 
     // Pure 1-click randomize via large hero portrait — no cluttered gallery grid
     expect(screen.queryByRole("radiogroup", { name: "Change Avatar" })).toBeNull();
@@ -161,11 +190,26 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(screen.getByRole("tab", { name: /Claude/ })).toBeTruthy();
       expect(updatedTab.querySelector(".agent-avatar-img")).toBeTruthy();
     });
+
+    // Shuffling avatar on a custom-named agent preserves the user's custom name
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /Tomi/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Shuffle Avatar" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Tomi/ })).toBeTruthy();
+    });
   });
 
-  it("rolls through animated preview portraits and surprises with a hidden legend when clicking Change Avatar", async () => {
+  it("syncs default agent name to the landed portrait name (including hidden legends) when clicking Change Avatar", async () => {
+    // Seed a legacy saved Lead Agent named "Lead Agent" to verify it also syncs on avatar change
+    await saveAgentRole(createLeadAgent("global-workspace", "Lead Agent", "Coordinate project", "codex"));
     renderWorkspace();
 
+    const allPortraitLabels = new Set(ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.label));
+    const hiddenLegendLabels = new Set(HIDDEN_AVATAR_PORTRAIT_REGISTRY.map((item) => item.label));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Edit Profile: Lead Agent/ })).toBeTruthy();
+    });
     fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Lead Agent/ }));
 
     const changeAvatarBtn = screen.getByRole("button", { name: "Change Avatar" });
@@ -182,12 +226,51 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(changeAvatarBtn).toHaveAttribute("data-rolling", "false");
     }, { timeout: 2000 });
 
-    // Confirming saves the chosen hidden legend (or whichever roll hit a hidden legend)
+    const nameInput = screen.getByLabelText<HTMLInputElement>("Name");
+    expect(allPortraitLabels.has(nameInput.value)).toBe(true);
+    expect(nameInput.value).not.toBe("Lead Agent");
+    const rolledName = nameInput.value;
+    // At least if the final roll itself is a hidden legend, it carries the ★ LEGEND serial
+    if (hiddenLegendLabels.has(rolledName)) {
+      expect(screen.getByText("★ LEGEND")).toBeTruthy();
+    }
+
+    // Confirming saves the rolled portrait's name
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
     await waitFor(() => {
-      const leadTab = screen.getByRole("tab", { name: /Lead Agent/ });
+      const leadTab = screen.getByRole("tab", { name: new RegExp(rolledName) });
       expect(leadTab.querySelector(".agent-avatar-img")).toBeTruthy();
+    });
+
+    // Right-click Shuffle Avatar on a portrait-named agent also updates its name to the new portrait
+    fireEvent.contextMenu(screen.getByRole("tab", { name: new RegExp(rolledName) }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Shuffle Avatar" }));
+
+    await waitFor(() => {
+      const rosterList = screen.getByRole("tablist", { name: "Project Agent Roster" });
+      const titleEl = rosterList.querySelector(".agents-workspace-roster-title");
+      const shuffledName = titleEl?.textContent?.trim() ?? "";
+      expect(allPortraitLabels.has(shuffledName)).toBe(true);
+      expect(shuffledName).not.toBe(rolledName);
+    });
+  });
+
+  it("commits the target portrait name when clicking Done mid-roll", async () => {
+    renderWorkspace();
+
+    const allPortraitLabels = new Set(ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.label));
+
+    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Taoist Brows/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Change Avatar" }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+
+    await waitFor(() => {
+      const rosterList = screen.getByRole("tablist", { name: "Project Agent Roster" });
+      const titleEl = rosterList.querySelector(".agents-workspace-roster-title");
+      const savedName = titleEl?.textContent?.trim() ?? "";
+      expect(allPortraitLabels.has(savedName)).toBe(true);
+      expect(savedName).not.toBe("Taoist Brows");
     });
   });
 

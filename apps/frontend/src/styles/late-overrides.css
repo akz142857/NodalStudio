@@ -167,6 +167,30 @@
 .schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-chevron {
   color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent);
 }
+.schema-object-menu .schema-menu-leading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  opacity: 0.78;
+}
+.schema-object-menu .schema-menu-leading svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.schema-object-menu > button:hover:not(:disabled) .schema-menu-leading,
+.schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-leading {
+  opacity: 1;
+}
+.schema-object-menu > button[data-danger="true"] {
+  color: var(--ds-danger);
+}
+.schema-object-menu > button[data-danger="true"]:hover:not(:disabled),
+.schema-object-menu > button[data-danger="true"]:focus-visible:not(:disabled) {
+  color: var(--ds-on-accent);
+  background: var(--ds-danger-fill);
+}
 @media (prefers-reduced-transparency: reduce) {
   .schema-object-menu {
     background: var(--ds-surface);

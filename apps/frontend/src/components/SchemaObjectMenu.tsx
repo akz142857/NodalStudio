@@ -7,6 +7,7 @@ type MenuItem = {
   id?: string;
   label: string;
   disabled?: boolean;
+  danger?: boolean;
   description?: string;
   separatorBefore?: boolean;
   checked?: boolean;
@@ -158,7 +159,8 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, origin, name, actions, 
           if (submenu?.label !== action.label) setSubmenu({ label: action.label, trigger: event.currentTarget, focus: false });
         }}><span className="schema-menu-label">{action.label}</span><span className="schema-menu-chevron" aria-hidden="true">›</span></button>
         : <button type="button" role={action.checked === undefined ? "menuitem" : action.checkbox ? "menuitemcheckbox" : "menuitemradio"}
-          aria-checked={action.checked} disabled={action.disabled} aria-description={action.description} title={action.description}
+          aria-checked={action.checked} disabled={action.disabled} data-danger={action.danger ? "true" : undefined}
+          aria-description={action.description} title={action.description}
           onPointerEnter={() => {
             if (inSubmenu || !submenu || sub.current?.contains(document.activeElement)) return;
             // Give the pointer time to cross a sibling row on its way to the submenu.

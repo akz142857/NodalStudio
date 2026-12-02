@@ -89,6 +89,25 @@ const paths = {
   code: <path d="m8 8-4 4 4 4m8-8 4 4-4 4m-5.5 2 3-12" />,
   bolt: <path d="M13 2.5 5 13.5h6l-1 8 9-11h-6l1-8Z" />,
   comment: <><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L3.5 20.5l1.4-4.7A8.4 8.4 0 0 1 4 11.5a8.5 8.5 0 1 1 17 0Z" /><path d="M8.5 10.5h7M8.5 14h4.5" /></>,
+  agent: (
+    <>
+      <path d="M12 7.5V4.8" />
+      <circle cx="12" cy="3.5" r="1.25" fill="currentColor" stroke="none" />
+      <rect x="4" y="7.5" width="16" height="12.5" rx="4.5" />
+      <path d="M2.2 12.8v2.2M21.8 12.8v2.2" />
+      <circle cx="9.2" cy="13.2" r="1.15" fill="currentColor" stroke="none" />
+      <path d="M13.5 13.5c.55-.85 1.85-.85 2.4 0" />
+      <path d="M9.8 16.6c.7.65 1.45.95 2.2.95s1.5-.3 2.2-.95" />
+    </>
+  ),
+  badge: (
+    <>
+      <rect x="4.5" y="4.5" width="15" height="16.5" rx="2.5" />
+      <path d="M9.5 7.5h5" />
+      <circle cx="12" cy="12.2" r="2" />
+      <path d="M8.6 17.5c.75-1.35 1.95-2 3.4-2s2.65.65 3.4 2" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type ActionIconName = keyof typeof paths;

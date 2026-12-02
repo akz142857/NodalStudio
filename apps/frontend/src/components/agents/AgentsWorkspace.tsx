@@ -52,6 +52,9 @@ import {
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import {
   AgentAvatar,
+  getAvatarPortraitLabel,
+  isDefaultOrPortraitAgentLabel,
+  PRESET_AVATAR_IDENTITIES,
   randomizeAgentIdentity,
   resolveAgentIdentity,
 } from "./avatar";
@@ -338,6 +341,7 @@ export function AgentsWorkspace({
   const [rosterQuery, setRosterQuery] = useState("");
   const [unreadSessionIds, setUnreadSessionIds] = useState<Record<string, boolean>>({});
   const [editingRole, setEditingRole] = useState<AgentRoleRecord | null>(null);
+  const [rosterRollTickById, setRosterRollTickById] = useState<Record<string, number>>({});
   const [rosterMenu, setRosterMenu] = useState<
     | { role: AgentRoleRecord; x: number; y: number; anchor?: never }
     | { role: AgentRoleRecord; anchor: HTMLElement; x?: never; y?: never }
@@ -533,7 +537,7 @@ export function AgentsWorkspace({
       }
       : createLeadAgent(
         repoKey,
-        t("agentsWorkspace.leadAgent"),
+        getAvatarPortraitLabel(PRESET_AVATAR_IDENTITIES.lead.portraitId, t),
         t("agentsWorkspace.leadAgentMandate"),
         defaultNativeTool,
       );
@@ -893,6 +897,7 @@ export function AgentsWorkspace({
 
   function handleSelectSession(sessionId: string) {
     if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
+    setEditingRole(null);
     setSelectedSessionId(sessionId);
     setUnreadSessionIds((prev) => {
       if (!prev[sessionId]) return prev;
@@ -907,7 +912,7 @@ export function AgentsWorkspace({
     const identity = randomizeAgentIdentity(activeAvatar, usedPortraitIds, { rareHiddenChance: 0.18 });
     const created = createSpecialistAgent({
       repoKey,
-      label: t("agentsWorkspace.newAgentName"),
+      label: getAvatarPortraitLabel(identity.portraitId, t),
       mandate: "",
       mode: "native_agent",
       nativeTool: defaultNativeTool,
@@ -916,6 +921,7 @@ export function AgentsWorkspace({
       createdBy: "user",
     });
     await saveAgentRole(created);
+    setRosterRollTickById((prev) => ({ ...prev, [created.id]: (prev[created.id] ?? 0) + 1 }));
     handleSelectSession(created.id);
     switchViewMode("chat");
     setComposerFocusTick((tick) => tick + 1);
@@ -976,40 +982,67 @@ export function AgentsWorkspace({
     }
   }
 
+  function openAgentPass(role: AgentRoleRecord) {
+    setEnginePopoverOpen(false);
+    if (role.id !== activeSession.id) {
+      if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
+      setSelectedSessionId(role.id);
+      setUnreadSessionIds((prev) => {
+        if (!prev[role.id]) return prev;
+        const next = { ...prev };
+        delete next[role.id];
+        return next;
+      });
+    }
+    setEditingRole(role);
+  }
+
+  async function handleQuickRollAvatar(role: AgentRoleRecord) {
+    const currentIdentity = resolveAgentIdentity(role);
+    const usedIds = effectiveSessions
+      .filter((item) => item.id !== role.id)
+      .map((item) => resolveAgentIdentity(item).portraitId);
+    const next = randomizeAgentIdentity(currentIdentity, usedIds, { rareHiddenChance: 0.25 });
+    const updated: AgentRoleRecord = {
+      ...role,
+      avatarId: next.portraitId,
+      ...(isDefaultOrPortraitAgentLabel(role.label)
+        ? { label: getAvatarPortraitLabel(next.portraitId, t) }
+        : {}),
+    };
+    await saveAgentRole(updated);
+    setRosterRollTickById((prev) => ({ ...prev, [role.id]: (prev[role.id] ?? 0) + 1 }));
+    setEditingRole((current) => (current?.id === role.id ? updated : current));
+  }
+
   function buildRosterMenuActions(role: AgentRoleRecord): SchemaObjectMenuAction[] {
     const isLead = role.id === LEAD_AGENT_ID || role.isLead === true;
-    const currentTool = role.nativeTool ?? defaultNativeTool;
     const actions: SchemaObjectMenuAction[] = [
       {
-        label: t("agentsWorkspace.rosterEditAgent"),
-        run: () => setEditingRole(role),
+        label: t("agentsWorkspace.rosterViewPass"),
+        leading: <ActionIcon name="badge" />,
+        run: () => openAgentPass(role),
+      },
+      {
+        label: t("agentsWorkspace.rosterRollAvatar"),
+        leading: <ActionIcon name="refresh" />,
+        run: () => {
+          void handleQuickRollAvatar(role);
+        },
       },
     ];
     if (!isLead) {
       actions.push({
         label: role.pinned ? t("agentsWorkspace.rosterUnpinAgent") : t("agentsWorkspace.rosterPinAgent"),
+        leading: <ActionIcon name="pin" />,
         run: () => {
           void saveAgentRole({ ...role, pinned: !role.pinned });
         },
       });
-    }
-    actions.push({
-      label: t("agentsWorkspace.sheetFieldTool"),
-      separatorBefore: true,
-      children: AGENT_NATIVE_TOOLS.map((toolId) => {
-        const available = nativeTools.some((item) => item.id === toolId && item.available);
-        return {
-          label: available ? NATIVE_TOOL_LABELS[toolId] : `${NATIVE_TOOL_LABELS[toolId]} · ${t("agentsWorkspace.notDetectedBadge")}`,
-          checked: currentTool === toolId,
-          run: () => {
-            void saveAgentRole({ ...role, mode: "native_agent", nativeTool: toolId });
-          },
-        };
-      }),
-    });
-    if (!isLead) {
       actions.push({
         label: t("agentsWorkspace.removeAgent"),
+        leading: <ActionIcon name="trash" />,
+        danger: true,
         separatorBefore: true,
         run: () => {
           void handleCloseSession(role.id);
@@ -1188,7 +1221,7 @@ export function AgentsWorkspace({
     const identity = randomizeAgentIdentity(activeAvatar, usedPortraitIds, { rareHiddenChance: 0.18 });
     const created = createSpecialistAgent({
       repoKey,
-      label: NATIVE_TOOL_LABELS[tool],
+      label: getAvatarPortraitLabel(identity.portraitId, t),
       mandate: t("agentsWorkspace.presetMandate.reviewer"),
       mode: "native_agent",
       nativeTool: tool,
@@ -1197,6 +1230,7 @@ export function AgentsWorkspace({
       createdBy: "user",
     });
     await saveAgentRole(created);
+    setRosterRollTickById((prev) => ({ ...prev, [created.id]: (prev[created.id] ?? 0) + 1 }));
     handleSelectSession(created.id);
     insertPromptAndFocus(buildForwardReviewPrompt(replyText), created.id);
     setForwardMenu(null);
@@ -1335,7 +1369,7 @@ export function AgentsWorkspace({
           {(
             [
               { id: "projects" as const, icon: "folder" as const, label: t("codeReview.projects.title") },
-              { id: "sessions" as const, icon: "comment" as const, label: t("agentsWorkspace.rosterTitle"), count: effectiveSessions.length > 1 ? effectiveSessions.length : undefined },
+              { id: "sessions" as const, icon: "agent" as const, label: t("agentsWorkspace.rosterTitle"), count: effectiveSessions.length > 1 ? effectiveSessions.length : undefined },
             ]
           ).map((item) => {
             const isActive = sidebarOpen && sidebarView === item.id;
@@ -1488,6 +1522,7 @@ export function AgentsWorkspace({
                               : null;
                       const previewSnippet = rosterPreviewBySessionId.get(session.id) ?? "";
                       const isMenuOpen = rosterMenu?.role.id === session.id;
+                      const isPassOpen = editingRole?.id === session.id;
                       return (
                         <li
                           key={session.id}
@@ -1495,6 +1530,7 @@ export function AgentsWorkspace({
                           data-selected={isSelected ? "true" : "false"}
                           data-unread={isUnread ? "true" : "false"}
                           data-menu-open={isMenuOpen ? "true" : "false"}
+                          data-pass-open={isPassOpen ? "true" : "false"}
                           onContextMenu={(event) => {
                             event.preventDefault();
                             setRosterMenu({ role: session, x: event.clientX, y: event.clientY });
@@ -1506,12 +1542,24 @@ export function AgentsWorkspace({
                             aria-selected={isSelected}
                             className="agents-workspace-roster-btn"
                             onClick={() => handleSelectSession(session.id)}
+                            onDoubleClick={() => openAgentPass(session)}
                           >
-                            <AgentAvatar
-                              portraitId={avatar.portraitId}
-                              size="md"
-                              badge={badge}
-                            />
+                            <span
+                              className="agents-workspace-roster-avatar-hit"
+                              onClick={(event) => {
+                                if (!isSelected) return;
+                                event.stopPropagation();
+                                setEnginePopoverOpen(false);
+                                setEditingRole((current) => (current?.id === session.id ? null : session));
+                              }}
+                            >
+                              <AgentAvatar
+                                portraitId={avatar.portraitId}
+                                size="md"
+                                rollTick={rosterRollTickById[session.id]}
+                                badge={badge}
+                              />
+                            </span>
                             <span className="agents-workspace-roster-content">
                               <span className="agents-workspace-roster-top">
                                 <span className="agents-workspace-roster-title">{session.label}</span>
@@ -1522,20 +1570,22 @@ export function AgentsWorkspace({
                           </button>
                           <button
                             type="button"
-                            className="agents-workspace-roster-more-btn"
-                            aria-label={`${t("agentsWorkspace.rosterActionsLabel")}: ${session.label}`}
-                            aria-haspopup="menu"
-                            aria-expanded={isMenuOpen}
+                            className="agents-workspace-roster-pass-btn"
+                            aria-label={`${t("agentsWorkspace.rosterViewPass")}: ${session.label}`}
+                            aria-haspopup="dialog"
+                            aria-expanded={isPassOpen}
+                            data-active={isPassOpen ? "true" : "false"}
                             onClick={(event) => {
                               event.stopPropagation();
-                              if (isMenuOpen) {
-                                setRosterMenu(null);
+                              if (isPassOpen) {
+                                setEditingRole(null);
                               } else {
-                                setRosterMenu({ role: session, anchor: event.currentTarget });
+                                openAgentPass(session);
                               }
                             }}
                           >
-                            <ActionIcon name="more" />
+                            <ActionIcon name="badge" />
+                            <span>{t("agentsWorkspace.rosterPassPill")}</span>
                           </button>
                         </li>
                       );
@@ -1573,8 +1623,14 @@ export function AgentsWorkspace({
               type="button"
               className="agents-workspace-identity-trigger"
               aria-label={`${t("agentsWorkspace.rosterEditAgent")}: ${activeSession.label}`}
+              aria-haspopup="dialog"
+              aria-expanded={editingRole !== null}
+              data-open={editingRole !== null ? "true" : "false"}
               title={activeSession.mandate || t("agentsWorkspace.rosterEditAgent")}
-              onClick={() => setEditingRole(activeSession)}
+              onClick={() => {
+                setEnginePopoverOpen(false);
+                setEditingRole((current) => (current?.id === activeSession.id ? null : activeSession));
+              }}
             >
               <AgentAvatar
                 portraitId={activeAvatar.portraitId}
@@ -1601,7 +1657,10 @@ export function AgentsWorkspace({
                 aria-haspopup="dialog"
                 aria-expanded={enginePopoverOpen}
                 data-available={activeToolAvailable ? "true" : "false"}
-                onClick={() => setEnginePopoverOpen((open) => !open)}
+                onClick={() => {
+                  setEditingRole(null);
+                  setEnginePopoverOpen((open) => !open);
+                }}
               >
                 <span className="agent-profile-engine-dot" aria-hidden="true" />
                 <span>{NATIVE_TOOL_LABELS[activeTool]}</span>
@@ -1651,6 +1710,21 @@ export function AgentsWorkspace({
 
         {/* Session Canvas */}
         <div className="agents-workspace-session-canvas">
+          {editingRole && (
+            <AgentProfileSheet
+              key={editingRole.id}
+              role={editingRole}
+              defaultTool={defaultNativeTool}
+              toolLabels={NATIVE_TOOL_LABELS}
+              nativeTools={nativeTools}
+              onDismiss={() => setEditingRole(null)}
+              onSave={handleProfileSheetSave}
+              onDelete={async (roleId) => {
+                await handleCloseSession(roleId);
+                setEditingRole(null);
+              }}
+            />
+          )}
           {!activeWorktreePath ? (
             <div className="agents-workspace-empty-stage">
               <div className="agents-workspace-empty-icon" aria-hidden="true">
@@ -2040,21 +2114,6 @@ export function AgentsWorkspace({
           showName={false}
           actions={buildForwardMenuActions(forwardMenu.replyText)}
           onClose={() => setForwardMenu(null)}
-        />
-      )}
-
-      {editingRole && (
-        <AgentProfileSheet
-          role={editingRole}
-          defaultTool={defaultNativeTool}
-          toolLabels={NATIVE_TOOL_LABELS}
-          nativeTools={nativeTools}
-          onDismiss={() => setEditingRole(null)}
-          onSave={handleProfileSheetSave}
-          onDelete={async (roleId) => {
-            await handleCloseSession(roleId);
-            setEditingRole(null);
-          }}
         />
       )}
     </section>

@@ -2,6 +2,7 @@ import { useI18n } from "../../../i18n";
 import { AgentAvatar } from "./AgentAvatar";
 import {
   AVATAR_PORTRAIT_REGISTRY,
+  getAvatarPortraitLabel,
   HIDDEN_AVATAR_PORTRAIT_REGISTRY,
   type AgentAvatarIdentity,
 } from "./avatar-registry";
@@ -28,6 +29,7 @@ export function AgentAvatarPicker({
       <div className="agent-avatar-picker-grid">
         {AVATAR_PORTRAIT_REGISTRY.map((portrait) => {
           const isSelected = value.portraitId === portrait.id;
+          const portraitLabel = getAvatarPortraitLabel(portrait.id, t);
           return (
             <button
               key={portrait.id}
@@ -37,8 +39,8 @@ export function AgentAvatarPicker({
               className="agent-avatar-picker-tile"
               data-selected={isSelected ? "true" : "false"}
               onClick={() => onChange({ portraitId: portrait.id })}
-              aria-label={portrait.label}
-              title={portrait.label}
+              aria-label={portraitLabel}
+              title={portraitLabel}
             >
               <AgentAvatar portraitId={portrait.id} size="md" />
             </button>
@@ -50,6 +52,7 @@ export function AgentAvatarPicker({
         <div className="agent-avatar-picker-grid agent-avatar-picker-grid--hidden">
           {HIDDEN_AVATAR_PORTRAIT_REGISTRY.map((portrait) => {
             const isSelected = value.portraitId === portrait.id;
+            const portraitLabel = getAvatarPortraitLabel(portrait.id, t);
             return (
               <button
                 key={portrait.id}
@@ -59,8 +62,8 @@ export function AgentAvatarPicker({
                 className="agent-avatar-picker-tile agent-avatar-picker-tile--hidden"
                 data-selected={isSelected ? "true" : "false"}
                 onClick={() => onChange({ portraitId: portrait.id })}
-                aria-label={portrait.label}
-                title={portrait.label}
+                aria-label={portraitLabel}
+                title={portraitLabel}
               >
                 <AgentAvatar portraitId={portrait.id} size="md" />
               </button>

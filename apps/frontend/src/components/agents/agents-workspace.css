@@ -338,6 +338,8 @@
 
 .agents-workspace-toolbar {
   --agents-topbar-height: max(35px, calc(2.62rem + 1px));
+  position: relative;
+  z-index: 31;
   box-sizing: border-box;
   display: flex;
   align-items: center;
@@ -378,6 +380,10 @@
   background: var(--ds-hover);
 }
 
+.ds-surface .agents-workspace-identity-trigger[data-open="true"] {
+  background: var(--ds-selected-control);
+}
+
 .ds-surface .agents-workspace-identity-trigger strong {
   min-width: 0;
   font-size: var(--ds-text-control);
@@ -393,6 +399,12 @@
   height: 12px;
   color: var(--ds-tertiary);
   flex: none;
+  transition: transform var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.ds-surface .agents-workspace-identity-trigger[data-open="true"] > svg {
+  color: var(--ds-text);
+  transform: rotate(180deg);
 }
 
 .agents-workspace-toolbar-context {
@@ -2132,8 +2144,28 @@
   background: var(--ds-hover);
 }
 
+.agents-workspace-roster-row[data-menu-open="true"] {
+  background: var(--ds-hover);
+  box-shadow: inset 0 0 0 1px var(--ds-border);
+}
+
 .agents-workspace-roster-row[data-selected="true"] {
   background: var(--ds-selection);
+}
+
+.agents-workspace-roster-row[data-selected="true"][data-menu-open="true"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ds-accent-fill) 45%, transparent);
+}
+
+.agents-workspace-roster-avatar-hit {
+  display: inline-flex;
+  flex: none;
+  border-radius: 26%;
+  transition: transform var(--ds-motion-fast);
+}
+
+.agents-workspace-roster-row[data-selected="true"] .agents-workspace-roster-avatar-hit:hover {
+  transform: scale(1.06);
 }
 
 .agents-workspace-roster-row[data-selected="true"] .agent-avatar-badge {
@@ -2222,49 +2254,67 @@
   font-weight: var(--ds-weight-medium);
 }
 
-/* Crisp 22x22 single overflow button on hover/menu-open — never bloated by .ds-surface button */
-.ds-surface .agents-workspace-roster-more-btn {
+/* Hover "Pass / 工牌" pill that seamlessly replaces the engine pill in-place */
+.ds-surface .agents-workspace-roster-pass-btn {
   position: absolute;
-  right: 8px;
-  top: 7px;
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  min-height: 22px;
-  padding: 0;
+  right: 11px;
+  top: 9px;
+  min-width: 0;
+  min-height: 20px;
+  height: 20px;
+  padding: 0 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 0;
-  border-radius: var(--ds-radius-control);
-  background: transparent;
-  color: var(--ds-secondary);
+  gap: 3px;
+  border: 1px solid color-mix(in srgb, var(--ds-text) 12%, transparent);
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  line-height: 1;
+  box-shadow: var(--ds-shadow);
   opacity: 0;
+  transform: scale(0.94);
   pointer-events: none;
-  transition: opacity var(--ds-motion-fast), background-color var(--ds-motion-fast), color var(--ds-motion-fast);
+  transition:
+    opacity var(--ds-motion-fast),
+    transform var(--ds-motion-fast),
+    background-color var(--ds-motion-fast),
+    border-color var(--ds-motion-fast),
+    color var(--ds-motion-fast);
 }
 
-.ds-surface .agents-workspace-roster-more-btn svg {
-  width: 14px;
-  height: 14px;
+.ds-surface .agents-workspace-roster-pass-btn svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
 }
 
-.agents-workspace-roster-row:hover .agents-workspace-roster-more-btn,
-.agents-workspace-roster-row[data-menu-open="true"] .agents-workspace-roster-more-btn,
-.ds-surface .agents-workspace-roster-more-btn:focus-visible {
+.agents-workspace-roster-row:hover .agents-workspace-roster-pass-btn,
+.agents-workspace-roster-row[data-pass-open="true"] .agents-workspace-roster-pass-btn,
+.ds-surface .agents-workspace-roster-pass-btn:focus-visible {
   opacity: 1;
+  transform: scale(1);
   pointer-events: auto;
 }
 
 .agents-workspace-roster-row:hover .agents-workspace-roster-tool,
-.agents-workspace-roster-row[data-menu-open="true"] .agents-workspace-roster-tool {
+.agents-workspace-roster-row[data-pass-open="true"] .agents-workspace-roster-tool {
   opacity: 0;
 }
 
-.ds-surface .agents-workspace-roster-more-btn:hover,
-.agents-workspace-roster-row[data-menu-open="true"] .agents-workspace-roster-more-btn {
-  background: color-mix(in srgb, var(--ds-text) 10%, transparent);
-  color: var(--ds-text);
+.ds-surface .agents-workspace-roster-pass-btn:hover {
+  border-color: var(--ds-accent-fill);
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
+}
+
+.ds-surface .agents-workspace-roster-pass-btn[data-active="true"] {
+  border-color: var(--ds-accent-fill);
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
 }
 
 .agents-workspace-roster-empty {
@@ -2278,49 +2328,277 @@
    Agent Profile Sheet (Apple macOS Sheet / Modal HIG)
    ========================================================================== */
 
-.ds-modal-root:has(> .agent-profile-sheet) {
-  background: var(--ds-overlay);
+/* ==========================================================================
+   Agent Staff ID Badge — Vertical Lanyard Pass Emerging from Toolbar
+   ========================================================================== */
+
+.agent-profile-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--ds-window) 24%, transparent);
+  backdrop-filter: blur(2px);
+  animation: agent-profile-backdrop-in 160ms ease-out both;
 }
 
-.agent-profile-sheet {
+.agent-badge-assembly {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(496px, calc(100% - 36px));
-  max-height: min(720px, calc(100% - 40px));
+  top: 0;
+  left: 16px;
+  width: min(388px, calc(100% - 32px));
+  max-height: calc(100% - 14px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform-origin: 50% 0%;
+  animation: agent-badge-drop-swing 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Minimalist Lanyard Strap & Brushed Metallic Clasp */
+.agent-badge-lanyard {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  margin-bottom: -11px;
+  pointer-events: none;
+}
+
+.agent-badge-strap {
+  width: 22px;
+  height: 9px;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--ds-text) 24%, var(--ds-sidebar)) 0,
+      color-mix(in srgb, var(--ds-text) 24%, var(--ds-sidebar)) 2px,
+      color-mix(in srgb, var(--ds-text) 14%, var(--ds-sidebar)) 2px,
+      color-mix(in srgb, var(--ds-text) 14%, var(--ds-sidebar)) 4px
+    );
+  box-shadow: inset 0 2px 3px hsl(0deg 0% 0% / 22%);
+}
+
+.agent-badge-clasp {
+  width: 30px;
+  height: 11px;
+  border-radius: var(--ds-radius-small);
+  border: 1px solid color-mix(in srgb, var(--ds-text) 24%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--ds-text) 22%, var(--ds-surface)) 0%,
+    color-mix(in srgb, var(--ds-text) 8%, var(--ds-surface)) 55%,
+    color-mix(in srgb, var(--ds-text) 20%, var(--ds-surface)) 100%
+  );
+  box-shadow: 0 2px 4px hsl(0deg 0% 0% / 20%);
+  transition: border-color var(--ds-motion-fast), background var(--ds-motion-fast);
+}
+
+.agent-badge-assembly[data-legend="true"] .agent-badge-clasp {
+  border-color: hsl(42deg 76% 52% / 75%);
+  background: linear-gradient(
+    180deg,
+    hsl(44deg 78% 72%) 0%,
+    hsl(40deg 66% 52%) 58%,
+    hsl(38deg 72% 44%) 100%
+  );
+}
+
+.agent-profile-sheet.agent-badge-card {
+  position: relative;
+  width: 100%;
+  max-height: calc(100% - 14px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--ds-glass-edge);
   border-radius: var(--ds-radius-dialog);
   background: var(--ds-surface);
-  box-shadow: var(--ds-shadow-dialog);
+  box-shadow:
+    var(--ds-shadow-dialog),
+    inset 0 1px 0 color-mix(in srgb, var(--ds-text) 8%, transparent);
+  outline: none;
+  transition: border-color 220ms ease, box-shadow 220ms ease;
 }
 
-.agent-profile-sheet-header {
+.agent-profile-sheet.agent-badge-card[data-legend="true"] {
+  border-color: hsl(42deg 72% 54% / 56%);
+  box-shadow:
+    var(--ds-shadow-dialog),
+    0 0 0 1px hsl(42deg 80% 56% / 20%),
+    inset 0 1px 0 hsl(44deg 90% 72% / 45%);
+}
+
+/* Single Collector's Edition Holographic Foil Sheen on Hidden Legend Land */
+.agent-profile-sheet.agent-badge-card::before {
+  content: "";
+  position: absolute;
+  inset: -40%;
+  z-index: 4;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 38%,
+    hsl(44deg 95% 78% / 26%) 48%,
+    hsl(0deg 0% 100% / 32%) 50%,
+    hsl(44deg 95% 78% / 18%) 53%,
+    transparent 62%
+  );
+  transform: translateX(-120%);
+}
+
+.agent-profile-sheet.agent-badge-card[data-landed="hidden"]::before {
+  animation: agent-badge-foil-sheen 700ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes agent-profile-backdrop-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes agent-badge-drop-swing {
+  0% {
+    transform: translateY(-100%) rotate(-1.6deg);
+    opacity: 0.65;
+  }
+
+  60% {
+    transform: translateY(3px) rotate(0.65deg);
+    opacity: 1;
+  }
+
+  82% {
+    transform: translateY(-1px) rotate(-0.25deg);
+  }
+
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+}
+
+@keyframes agent-badge-foil-sheen {
+  0% {
+    opacity: 0;
+    transform: translateX(-110%);
+  }
+
+  20% {
+    opacity: 1;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translateX(110%);
+  }
+}
+
+:root[data-reduce-motion="true"] .agent-profile-drawer-backdrop,
+:root[data-reduce-motion="true"] .agent-badge-assembly,
+:root[data-reduce-motion="true"] .agent-profile-sheet.agent-badge-card::before {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-profile-drawer-backdrop,
+  .agent-badge-assembly,
+  .agent-profile-sheet.agent-badge-card::before {
+    animation: none;
+  }
+}
+
+/* Die-Cut Lanyard Punch Slot */
+.agent-badge-punch-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--ds-space-3);
-  padding: 16px 24px 14px;
-  border-bottom: 1px solid var(--ds-separator);
+  justify-content: center;
+  padding-top: 9px;
   flex: none;
 }
 
-.agent-profile-sheet-header h2 {
+.agent-badge-slot-punch {
+  width: 44px;
+  height: 7px;
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--ds-text) 14%, transparent);
+  background: color-mix(in srgb, var(--ds-window) 68%, var(--ds-field));
+  box-shadow: inset 0 1px 2px hsl(0deg 0% 0% / 32%);
+}
+
+/* Badge Top Micro-Header Strip */
+.agent-badge-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+  padding: 6px 16px 4px;
+  flex: none;
+}
+
+.agent-badge-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-badge-brand-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-accent-fill);
+  flex: none;
+}
+
+.agent-badge-card[data-legend="true"] .agent-badge-brand-dot {
+  background: hsl(42deg 88% 54%);
+}
+
+.agent-badge-brand-text {
   margin: 0;
-  font-size: var(--ds-text-subheading);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-badge);
   font-weight: var(--ds-weight-emphasis);
-  color: var(--ds-text);
+  letter-spacing: 0.11em;
+  color: var(--ds-tertiary);
+  white-space: nowrap;
+}
+
+.agent-badge-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.agent-badge-serial {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-emphasis);
+  letter-spacing: 0.08em;
+  padding: 2px 6px;
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+}
+
+.agent-badge-card[data-legend="true"] .agent-badge-serial {
+  background: hsl(42deg 88% 54% / 16%);
+  color: hsl(40deg 82% 46%);
 }
 
 .ds-surface .agent-profile-sheet-close {
   flex: none;
-  width: 26px;
-  height: 26px;
-  min-width: 26px;
-  min-height: 26px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -2328,12 +2606,12 @@
   border: 0;
   border-radius: var(--ds-radius-pill);
   background: transparent;
-  color: var(--ds-secondary);
+  color: var(--ds-tertiary);
 }
 
 .ds-surface .agent-profile-sheet-close svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
 }
 
 .ds-surface .agent-profile-sheet-close:hover {
@@ -2341,20 +2619,20 @@
   color: var(--ds-text);
 }
 
-.agent-profile-sheet-body {
+.agent-profile-sheet-body.agent-badge-body {
   flex: 1 1 auto;
   overflow-y: auto;
-  padding: 18px 24px 20px;
+  padding: 8px 18px 14px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .agent-profile-sheet-body > * {
   flex: none;
 }
 
-/* Apple Contacts-style Large Centered Portrait Hero — 1-click randomize */
+/* ID Photo Portrait — Large Centered Squircle with Photo-Paper Rim */
 .agent-profile-hero {
   display: flex;
   justify-content: center;
@@ -2364,8 +2642,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
-  padding: 2px 14px;
+  gap: 6px;
+  padding: 2px 12px;
   border: 0;
   border-radius: var(--ds-radius-group);
   background: transparent;
@@ -2388,6 +2666,10 @@
   transition: transform var(--ds-motion-fast), border-color var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
 }
 
+.agent-badge-card[data-legend="true"] .agent-profile-hero-avatar-ring {
+  border-color: hsl(42deg 80% 54% / 72%);
+}
+
 .ds-surface .agent-profile-hero-trigger:hover .agent-profile-hero-avatar-ring {
   border-color: var(--ds-accent-fill);
   box-shadow: var(--ds-shadow-floating);
@@ -2402,7 +2684,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
+  padding: 2px 9px;
   border-radius: var(--ds-radius-pill);
   color: var(--ds-accent);
   font-size: var(--ds-text-caption);
@@ -2486,84 +2768,135 @@
   }
 }
 
-/* macOS System Settings Grouped Form Container */
-.agent-profile-sheet-group {
-  border: 1px solid var(--ds-separator);
-  border-radius: var(--ds-radius-group);
-  background: var(--ds-field);
-  overflow: hidden;
-}
-
-.agent-profile-sheet-row {
-  display: grid;
-  grid-template-columns: 4.8rem minmax(0, 1fr);
+/* Printed Inline-Editable Name & Mandate directly on the ID Card Face */
+.agent-badge-identity {
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 14px;
-  padding: 10px 16px;
-  min-height: 46px;
+  gap: 3px;
+}
+
+.ds-surface .agent-badge-name-input {
+  width: 100%;
   box-sizing: border-box;
-}
-
-.agent-profile-sheet-row + .agent-profile-sheet-row {
-  border-top: 1px solid var(--ds-separator);
-}
-
-.agent-profile-sheet-row--multiline {
-  align-items: start;
-  padding-top: 12px;
-  padding-bottom: 12px;
-}
-
-.agent-profile-sheet-row--toggle {
-  grid-template-columns: minmax(0, 1fr) auto;
-  cursor: pointer;
-}
-
-.agent-profile-sheet-row-label {
-  font-size: var(--ds-text-control);
-  font-weight: var(--ds-weight-medium);
+  min-height: 34px;
+  height: 34px;
+  padding: 2px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  text-align: center;
+  font-size: var(--ds-text-lead);
+  font-weight: var(--ds-weight-emphasis);
+  letter-spacing: -0.015em;
   color: var(--ds-text);
-  white-space: nowrap;
-}
-
-.agent-profile-sheet-row--multiline .agent-profile-sheet-row-label {
-  padding-top: 5px;
-}
-
-.ds-surface .agent-profile-sheet-row input[type="text"] {
-  width: 100%;
-  box-sizing: border-box;
-  min-height: 30px;
-  height: 30px;
-  border-color: transparent;
-  background: transparent;
-  padding: 4px 8px;
   outline: none;
+  transition: background-color var(--ds-motion-fast), border-color var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
 }
 
-.ds-surface .agent-profile-sheet-row textarea {
+.ds-surface .agent-badge-name-input:hover {
+  background: var(--ds-subtle);
+}
+
+.ds-surface .agent-badge-mandate-input {
   width: 100%;
   box-sizing: border-box;
-  min-height: 54px;
+  min-height: 40px;
   height: auto;
-  border-color: transparent;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-control);
   background: transparent;
-  padding: 5px 8px;
-  line-height: 1.5;
+  text-align: center;
+  font-size: var(--ds-text-caption);
+  line-height: 1.45;
+  color: var(--ds-secondary);
   white-space: pre-wrap;
   overflow-wrap: break-word;
   overflow-x: hidden;
   overflow-y: auto;
   outline: none;
   resize: none;
+  transition: background-color var(--ds-motion-fast), border-color var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
 }
 
-.ds-surface .agent-profile-sheet-row input[type="text"]:focus,
-.ds-surface .agent-profile-sheet-row textarea:focus {
+.ds-surface .agent-badge-mandate-input:hover {
+  background: var(--ds-subtle);
+}
+
+.ds-surface .agent-badge-name-input:focus,
+.ds-surface .agent-badge-mandate-input:focus {
   border-color: var(--ds-accent-fill);
-  background: var(--ds-surface);
+  background: var(--ds-field);
+  color: var(--ds-text);
   outline: none;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-accent-fill) 18%, transparent);
+}
+
+/* Perforated Divider + Compact Engine Clearance Chips */
+.agent-badge-engine-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--ds-separator);
+}
+
+.agent-badge-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+}
+
+.agent-badge-pin-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  cursor: pointer;
+}
+
+.agent-badge-card .agent-profile-engine-grid {
+  gap: 8px;
+}
+
+.ds-surface .agent-badge-card .agent-profile-engine-card {
+  min-height: 48px;
+  padding: 8px 11px;
+}
+
+/* Minimalist Barcode + Badge Footer Strip */
+.agent-profile-sheet-footer.agent-badge-footer {
+  padding: 10px 16px;
+}
+
+.agent-badge-barcode {
+  display: inline-block;
+  width: 68px;
+  height: 16px;
+  opacity: 0.24;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      var(--ds-text) 0,
+      var(--ds-text) 2px,
+      transparent 2px,
+      transparent 4px,
+      var(--ds-text) 4px,
+      var(--ds-text) 5px,
+      transparent 5px,
+      transparent 8px,
+      var(--ds-text) 8px,
+      var(--ds-text) 11px,
+      transparent 11px,
+      transparent 13px,
+      var(--ds-text) 13px,
+      var(--ds-text) 14px,
+      transparent 14px,
+      transparent 17px
+    );
 }
 
 /* Direct-Select Engine Cards (Apple System Settings Tile Picker) */
