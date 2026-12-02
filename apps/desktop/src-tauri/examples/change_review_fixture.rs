@@ -81,6 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let profile = DataSourceProfile {
                 server_source_id: None,
                 connection_sync: None,
+                environment: None,
+                read_only_lock: false,
                 sqlite: None,
                 id: source,
                 display_name: format!("P0 Review {engine:?}"),

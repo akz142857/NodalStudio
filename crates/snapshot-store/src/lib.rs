@@ -31,7 +31,8 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 9;
+const LOCAL_SCHEMA_VERSION: i64 = 10;
+const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
 pub enum SnapshotStoreError {
@@ -142,6 +143,88 @@ pub struct QueryHistoryEntry {
     pub row_count: usize,
     pub status: String,
     pub error_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteAuditOperationKind {
+    WriteSql,
+    MysqlEventDdl,
+    NetworkTableSave,
+    SchemaDdl,
+    SqliteTableSave,
+    CreateDatabase,
+}
+
+impl WriteAuditOperationKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WriteSql => "writeSql",
+            Self::MysqlEventDdl => "mysqlEventDdl",
+            Self::NetworkTableSave => "networkTableSave",
+            Self::SchemaDdl => "schemaDdl",
+            Self::SqliteTableSave => "sqliteTableSave",
+            Self::CreateDatabase => "createDatabase",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteAuditRiskLevel {
+    Safe,
+    Medium,
+    High,
+}
+
+impl WriteAuditRiskLevel {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteAuditStatus {
+    Succeeded,
+    Failed,
+    RolledBack,
+    Cancelled,
+}
+
+impl WriteAuditStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::RolledBack => "rolledBack",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Purely local write audit record. Never synchronized, published, exported to Git, or sent to AI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteAuditLogEntry {
+    pub id: Uuid,
+    pub source_id: Uuid,
+    pub executed_at: String,
+    pub operation_kind: WriteAuditOperationKind,
+    pub risk_level: WriteAuditRiskLevel,
+    pub summary: String,
+    pub statement_preview: Option<String>,
+    pub rows_affected: Option<u64>,
+    pub duration_ms: u64,
+    pub status: WriteAuditStatus,
+    pub error_message: Option<String>,
 }
 
 impl From<&DatabaseSnapshot> for SnapshotSummary {
@@ -1004,6 +1087,13 @@ impl LocalSnapshotStore {
                     .rows_affected();
             }
         }
+        if delete_history || delete_connection {
+            affected += sqlx::query("DELETE FROM write_audit_log WHERE source_id = ?")
+                .bind(&source)
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected();
+        }
         if delete_connection {
             for statement in [
                 "DELETE FROM code_view_bindings WHERE source_id = ?",
@@ -1067,6 +1157,8 @@ impl LocalSnapshotStore {
             "DELETE FROM sync_applied_batches",
             "DELETE FROM sync_pending_reviews",
             "DELETE FROM workspace_records",
+            "DELETE FROM query_history",
+            "DELETE FROM write_audit_log",
             "DELETE FROM data_source_settings",
             "DELETE FROM data_sources",
             "DELETE FROM project_settings",
@@ -2338,6 +2430,145 @@ impl LocalSnapshotStore {
         Ok(result.rows_affected())
     }
 
+    /// Saves a purely local write-audit record and retains at most 500 entries per source.
+    ///
+    /// # Errors
+    /// Returns an error when the local `SQLite` operation fails.
+    pub async fn save_write_audit_log(
+        &self,
+        entry: &WriteAuditLogEntry,
+    ) -> Result<(), SnapshotStoreError> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            r"
+            INSERT INTO write_audit_log (
+                id,
+                source_id,
+                executed_at,
+                operation_kind,
+                risk_level,
+                summary,
+                statement_preview,
+                rows_affected,
+                duration_ms,
+                status,
+                error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ",
+        )
+        .bind(entry.id.to_string())
+        .bind(entry.source_id.to_string())
+        .bind(&entry.executed_at)
+        .bind(entry.operation_kind.as_str())
+        .bind(entry.risk_level.as_str())
+        .bind(&entry.summary)
+        .bind(&entry.statement_preview)
+        .bind(
+            entry
+                .rows_affected
+                .map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
+        )
+        .bind(i64::try_from(entry.duration_ms).unwrap_or(i64::MAX))
+        .bind(entry.status.as_str())
+        .bind(&entry.error_message)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r"
+            DELETE FROM write_audit_log
+            WHERE source_id = ? AND id NOT IN (
+                SELECT id FROM write_audit_log
+                WHERE source_id = ?
+                ORDER BY executed_at DESC, rowid DESC
+                LIMIT ?
+            )
+            ",
+        )
+        .bind(entry.source_id.to_string())
+        .bind(entry.source_id.to_string())
+        .bind(WRITE_AUDIT_LOG_RETENTION_LIMIT)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Lists local write-audit records newest-first for a single data source.
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` access fails or a stored value is invalid.
+    pub async fn list_write_audit_log(
+        &self,
+        source_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<WriteAuditLogEntry>, SnapshotStoreError> {
+        let clamped_limit = i64::from(limit.clamp(1, 500));
+        let rows = sqlx::query(
+            r"
+            SELECT
+                id,
+                source_id,
+                executed_at,
+                operation_kind,
+                risk_level,
+                summary,
+                statement_preview,
+                rows_affected,
+                duration_ms,
+                status,
+                error_message
+            FROM write_audit_log
+            WHERE source_id = ?
+            ORDER BY executed_at DESC, rowid DESC
+            LIMIT ?
+            ",
+        )
+        .bind(source_id.to_string())
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let operation_kind: WriteAuditOperationKind = serde_json::from_value(
+                    serde_json::Value::String(row.get::<String, _>("operation_kind")),
+                )?;
+                let risk_level: WriteAuditRiskLevel = serde_json::from_value(
+                    serde_json::Value::String(row.get::<String, _>("risk_level")),
+                )?;
+                let status: WriteAuditStatus = serde_json::from_value(serde_json::Value::String(
+                    row.get::<String, _>("status"),
+                ))?;
+                Ok(WriteAuditLogEntry {
+                    id: Uuid::parse_str(row.get::<String, _>("id").as_str())?,
+                    source_id: Uuid::parse_str(row.get::<String, _>("source_id").as_str())?,
+                    executed_at: row.get("executed_at"),
+                    operation_kind,
+                    risk_level,
+                    summary: row.get("summary"),
+                    statement_preview: row.get("statement_preview"),
+                    rows_affected: row
+                        .get::<Option<i64>, _>("rows_affected")
+                        .map(|count| u64::try_from(count).unwrap_or(0)),
+                    duration_ms: u64::try_from(row.get::<i64, _>("duration_ms")).unwrap_or(0),
+                    status,
+                    error_message: row.get("error_message"),
+                })
+            })
+            .collect()
+    }
+
+    /// Clears all local write-audit records for one data source.
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` access fails.
+    pub async fn clear_write_audit_log(&self, source_id: Uuid) -> Result<u64, SnapshotStoreError> {
+        let result = sqlx::query("DELETE FROM write_audit_log WHERE source_id = ?")
+            .bind(source_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     async fn initialize(&self) -> Result<(), SnapshotStoreError> {
         let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(&self.pool)
@@ -2418,7 +2649,7 @@ impl LocalSnapshotStore {
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
-        sqlx::query("PRAGMA user_version = 9")
+        sqlx::query("PRAGMA user_version = 10")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -2599,6 +2830,30 @@ impl LocalSnapshotStore {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS write_audit_log (
+                id TEXT PRIMARY KEY NOT NULL,
+                source_id TEXT NOT NULL,
+                executed_at TEXT NOT NULL,
+                operation_kind TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                statement_preview TEXT,
+                rows_affected INTEGER,
+                duration_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                error_message TEXT
+            )
+            ",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS write_audit_log_source_time_idx ON write_audit_log (source_id, executed_at DESC)",
+        )
+        .execute(&self.pool)
+        .await?;
         workspace_records::ensure_workspace_records_schema(&self.pool).await?;
         sync_state::ensure_sync_state_schema(&self.pool).await?;
         Ok(())
@@ -2648,6 +2903,8 @@ mod tests {
         DataSourceProfile {
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             sqlite: None,
             id: source_id,
             display_name: "Imported".into(),
@@ -2922,6 +3179,8 @@ mod tests {
         let profile = DataSourceProfile {
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             sqlite: None,
             id: Uuid::new_v4(),
             display_name: "Local development".into(),
@@ -3559,5 +3818,248 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn saves_lists_clears_and_isolates_local_write_audit_log() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_a = Uuid::new_v4();
+        let source_b = Uuid::new_v4();
+        let first = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id: source_a,
+            executed_at: "2026-12-01T10:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::SchemaDdl,
+            risk_level: WriteAuditRiskLevel::Medium,
+            summary: "Create index on orders".into(),
+            statement_preview: Some("CREATE INDEX idx_orders ON orders(id)".into()),
+            rows_affected: None,
+            duration_ms: 42,
+            status: WriteAuditStatus::Succeeded,
+            error_message: None,
+        };
+        let second = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id: source_a,
+            executed_at: "2026-12-01T11:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::SqliteTableSave,
+            risk_level: WriteAuditRiskLevel::High,
+            summary: "Table users: +1 / ~2 / -0".into(),
+            statement_preview: None,
+            rows_affected: Some(3),
+            duration_ms: 19,
+            status: WriteAuditStatus::Failed,
+            error_message: Some("Database locked".into()),
+        };
+        let other = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id: source_b,
+            executed_at: "2026-12-01T12:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::CreateDatabase,
+            risk_level: WriteAuditRiskLevel::Safe,
+            summary: "Create database analytics".into(),
+            statement_preview: Some("CREATE DATABASE `analytics`".into()),
+            rows_affected: Some(0),
+            duration_ms: 100,
+            status: WriteAuditStatus::RolledBack,
+            error_message: None,
+        };
+
+        store.save_write_audit_log(&first).await.unwrap();
+        store.save_write_audit_log(&second).await.unwrap();
+        store.save_write_audit_log(&other).await.unwrap();
+
+        assert_eq!(
+            store.list_write_audit_log(source_a, 100).await.unwrap(),
+            vec![second.clone(), first.clone()]
+        );
+        assert_eq!(
+            store.list_write_audit_log(source_a, 1).await.unwrap(),
+            vec![second.clone()]
+        );
+        assert_eq!(
+            store.list_write_audit_log(source_b, 100).await.unwrap(),
+            vec![other.clone()]
+        );
+
+        assert_eq!(store.clear_write_audit_log(source_a).await.unwrap(), 2);
+        assert!(
+            store
+                .list_write_audit_log(source_a, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_write_audit_log(source_b, 100).await.unwrap(),
+            vec![other]
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_500_entry_retention_per_source_in_write_audit_log() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_a = Uuid::new_v4();
+        let source_b = Uuid::new_v4();
+
+        let other = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id: source_b,
+            executed_at: "2026-12-01T00:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::WriteSql,
+            risk_level: WriteAuditRiskLevel::Medium,
+            summary: "Other source".into(),
+            statement_preview: None,
+            rows_affected: Some(1),
+            duration_ms: 1,
+            status: WriteAuditStatus::Cancelled,
+            error_message: None,
+        };
+        store.save_write_audit_log(&other).await.unwrap();
+
+        for idx in 0_u32..505 {
+            let entry = WriteAuditLogEntry {
+                id: Uuid::new_v4(),
+                source_id: source_a,
+                executed_at: format!("2026-12-01T00:{:02}:{:02}Z", idx / 60, idx % 60),
+                operation_kind: WriteAuditOperationKind::MysqlEventDdl,
+                risk_level: WriteAuditRiskLevel::Medium,
+                summary: format!("Entry {idx}"),
+                statement_preview: None,
+                rows_affected: None,
+                duration_ms: u64::from(idx),
+                status: WriteAuditStatus::Succeeded,
+                error_message: None,
+            };
+            store.save_write_audit_log(&entry).await.unwrap();
+        }
+
+        let listed = store.list_write_audit_log(source_a, 600).await.unwrap();
+        assert_eq!(listed.len(), 500);
+        assert_eq!(listed[0].summary, "Entry 504");
+        assert_eq!(listed[499].summary, "Entry 5");
+        assert_eq!(
+            store.list_write_audit_log(source_b, 10).await.unwrap(),
+            vec![other]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleans_up_write_audit_log_on_source_deletion_and_factory_reset() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_a = Uuid::new_v4();
+        let source_b = Uuid::new_v4();
+        store.save_data_source(&profile(source_a)).await.unwrap();
+        store.save_data_source(&profile(source_b)).await.unwrap();
+
+        let make_entry = |source_id| WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id,
+            executed_at: "2026-12-01T10:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::NetworkTableSave,
+            risk_level: WriteAuditRiskLevel::Medium,
+            summary: "Table orders: +1 / ~0 / -0".into(),
+            statement_preview: None,
+            rows_affected: Some(1),
+            duration_ms: 10,
+            status: WriteAuditStatus::Succeeded,
+            error_message: None,
+        };
+        store
+            .save_write_audit_log(&make_entry(source_a))
+            .await
+            .unwrap();
+        store
+            .save_write_audit_log(&make_entry(source_b))
+            .await
+            .unwrap();
+
+        store
+            .delete_source_data(source_a, true, false, false)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_write_audit_log(source_a, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_write_audit_log(source_b, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store.factory_reset().await.unwrap();
+        assert!(
+            store
+                .list_write_audit_log(source_b, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn migrates_v9_database_to_v10_and_creates_write_audit_log() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-v9-to-v10-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+
+        // Initialize a current store, then roll back its user_version to 9 and drop write_audit_log.
+        let initial = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let source_id = Uuid::new_v4();
+        let saved_profile = profile(source_id);
+        initial.save_data_source(&saved_profile).await.unwrap();
+        sqlx::query("DROP TABLE write_audit_log")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM local_schema_migrations WHERE version = 10")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 9")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        initial.close().await;
+
+        let migrated = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&migrated.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 10);
+        assert!(database.with_extension("pre-v9.bak").exists());
+        assert_eq!(
+            migrated.get_data_source(source_id).await.unwrap(),
+            Some(saved_profile)
+        );
+
+        let entry = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id,
+            executed_at: "2026-12-02T10:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::SchemaDdl,
+            risk_level: WriteAuditRiskLevel::Medium,
+            summary: "Migrated store audit".into(),
+            statement_preview: Some("CREATE TABLE t (id INT)".into()),
+            rows_affected: None,
+            duration_ms: 5,
+            status: WriteAuditStatus::Succeeded,
+            error_message: None,
+        };
+        migrated.save_write_audit_log(&entry).await.unwrap();
+        assert_eq!(
+            migrated.list_write_audit_log(source_id, 10).await.unwrap(),
+            vec![entry]
+        );
+        migrated.close().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

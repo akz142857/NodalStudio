@@ -3020,6 +3020,8 @@ mod tests {
         let now = Utc::now();
         DataSourceProfile {
             server_source_id: None,
+            environment: None,
+            read_only_lock: false,
             id: Uuid::new_v4(),
             display_name: name.into(),
             host: host.into(),

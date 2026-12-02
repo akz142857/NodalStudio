@@ -362,6 +362,8 @@ async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_c
     let original = DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
+        environment: None,
+        read_only_lock: false,
         sqlite: None,
         id: snapshot.source_id,
         display_name: "Original".into(),
@@ -412,6 +414,8 @@ async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_c
         database_type: candidate.database_type,
         ssl_mode: candidate.ssl_mode,
         security: candidate.security.clone(),
+        environment: None,
+        read_only_lock: false,
     };
     // Introspection fails before any Keychain or persistence write.
     assert!(

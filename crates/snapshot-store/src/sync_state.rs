@@ -348,6 +348,7 @@ impl LocalSnapshotStore {
                 "DELETE FROM saved_views WHERE source_id = ?",
                 "DELETE FROM canvas_layouts WHERE source_id = ?",
                 "DELETE FROM logical_relationships WHERE source_id = ?",
+                "DELETE FROM write_audit_log WHERE source_id = ?",
                 "DELETE FROM data_source_settings WHERE source_id = ?",
                 "DELETE FROM data_sources WHERE id = ?",
             ] {
@@ -588,6 +589,8 @@ mod tests {
         let now = Utc::now();
         let profile = DataSourceProfile {
             server_source_id: None,
+            environment: None,
+            read_only_lock: false,
             id: Uuid::new_v4(),
             display_name: "Synced DB".into(),
             host: "db.example".into(),

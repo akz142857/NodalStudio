@@ -453,6 +453,8 @@ fn profile(source: Uuid) -> schema_model::DataSourceProfile {
     schema_model::DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
+        environment: None,
+        read_only_lock: false,
         sqlite: None,
         id: source,
         display_name: "Original".into(),

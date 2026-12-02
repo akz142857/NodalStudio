@@ -3,13 +3,14 @@ import { ProjectSqlSave } from "../code-view/ProjectSqlSave";
 import { normalizeQueryError, queryErrorMessages } from "../../i18n/query-errors";
 import { useI18n } from "../../i18n";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import type { CaptureSnapshotResult, DatabaseSnapshot, QueryExecutionResult, QueryHistoryEntry, NodalStudioPlatform } from "../../platform";
+import type { CaptureSnapshotResult, ConnectionEnvironment, DatabaseSnapshot, QueryExecutionResult, QueryHistoryEntry, NodalStudioPlatform } from "../../platform";
 import { matchingOntologyDefinitions, type ConfirmedDefinition, type DefinitionRevision, type OntologyQueryDraft } from "../../platform/ontology-types";
 import { ddlEngineNames, schemaDdlTargetKey, type SchemaDdlInput, type SchemaDdlReceipt, type SchemaDdlTarget } from "../../platform/schema-ddl";
 import { QueryRunControls } from "./QueryRunControls";
 import { QueryDraftPanel, type QueryDraftSeed } from "./QueryDraftPanel";
 import type { EffectiveSettings, SemanticBundle, TableDefinition } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
+import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { sanitizeLogicalDatabaseName } from "../agents/agent-db-context";
 import "./query-workspace.css";
 import { QueryHistory } from "./QueryHistory";
@@ -65,6 +66,8 @@ interface QueryPageProps {
   ontologyActive?: boolean;
   onOntologyActiveChange?: (active: boolean) => void;
   ddlTarget?: SchemaDdlTarget;
+  connectionEnvironment?: ConnectionEnvironment;
+  readOnlyLock?: boolean;
   onSchemaDdlCommitted?: (target: SchemaDdlTarget, capture?: CaptureSnapshotResult) => void;
   savedQueries?: readonly SavedQuery[];
   onOpenProjectFile?: (path: string) => void;
@@ -72,7 +75,7 @@ interface QueryPageProps {
   onSendToAgent?: (payload: { kind: "query-sql" | "query-error"; prompt: string; notice?: string }) => void;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, readOnlyLock = false, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent }: QueryPageProps) {
   const { t: bt } = useI18n();
   const seedId = draftSeed?.sourceId === snapshot?.sourceId && draftSeed?.snapshotId === snapshot?.id
     ? draftSeed?.id : undefined;
@@ -152,13 +155,14 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const sourceRevision = useRef(0);
   const stopResizeRef = useRef<(() => void) | undefined>(undefined);
   const projectHandoff = session.origin?.kind === "project" ? session.origin.handoff : undefined;
-  const liveDdlTarget = !projectHandoff && session.origin?.kind !== "unavailable" && desktopReady && ddlTarget?.sourceId === sourceId && ddlTarget.databaseType === snapshot?.database.databaseType
+  const liveDdlTarget = !readOnlyLock && !projectHandoff && session.origin?.kind !== "unavailable" && desktopReady && ddlTarget?.sourceId === sourceId && ddlTarget.databaseType === snapshot?.database.databaseType
     ? ddlTarget : undefined;
   const ddlEngine = liveDdlTarget && ddlEngineNames[liveDdlTarget.databaseType];
   const dialect = snapshot?.database.databaseType ?? "postgreSql";
   const primarySql = executionSelection?.sessionKey === sessionKey && executionSelection.document === session.draft.replace(/\r\n?/g, "\n")
     ? executionSelection.sql : session.draft;
   const executionKind = useMemo(() => planSqlExecution(primarySql, dialect).kind, [primarySql, dialect]);
+  const ddlBlockedByLock = !drafting && !executing && executionKind === "ddl" && Boolean(readOnlyLock);
   const action = drafting || executing || executionKind === "query" || executionKind === "empty" ? "query"
     : executionKind === "ddl" && liveDdlTarget ? "ddl" : "hint";
   const targetKey = liveDdlTarget && schemaDdlTargetKey(liveDdlTarget);
@@ -228,6 +232,10 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     }
     const plan = planSqlExecution(sqlText, dialect);
     const { kind } = plan;
+    if (kind === "ddl" && readOnlyLock) {
+      setSession((current) => ({ ...current, outcome: undefined, message: bt("connectionSafety.readOnlyLockDdlBlocked"), activeTab: "message", outputCollapsed: false }));
+      return;
+    }
     if (kind === "ddl" && liveDdlTarget) {
       setDdlPreview({ ...liveDdlTarget, sql: sqlText });
       return;
@@ -645,15 +653,17 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     void run(key === "r" && event.shiftKey ? editorRef.current?.getCurrentStatementSql() ?? "" : editorRef.current?.getExecutableSql() ?? "");
   }}>
     <header className="query-toolbar">
-      <div className="query-source"><ActionIcon name="database" /><div><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
+      <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={readOnlyLock} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
       <div className="query-toolbar-actions">
-        {action === "ddl" || applyingDdl ? <span className="query-schema-change"><ActionIcon name="warning" />{bt("queryExecution.schemaChange")}</span>
+        {ddlBlockedByLock ? <span className="query-readonly-lock" title={bt("connectionSafety.readOnlyLockDdlBlocked")}><ActionIcon name="lock" />{bt("connectionSafety.readOnlyLocked")}</span>
+          : action === "ddl" || applyingDdl ? <span className="query-schema-change"><ActionIcon name="warning" />{bt("queryExecution.schemaChange")}</span>
           : action === "query" && <>
             <span className="query-readonly" title={bt("business.queriesRunInAReadOnlyTransaction")}><ActionIcon name="shield" />{bt("business.readOnly")}</span>
             <label className="query-limit">{bt("business.rowLimit")}<select value={[100, 500, 1000].includes(session.rowLimit) ? session.rowLimit : "custom"} onChange={(event) => setSession((current) => ({ ...current, rowLimit: event.target.value === "custom" ? 5000 : Number(event.target.value) }))}><option value={100}>100</option><option value={500}>500</option><option value={1000}>1,000</option><option value="custom">{bt("business.custom")}</option></select></label>
             {![100, 500, 1000].includes(session.rowLimit) ? <label className="query-custom-limit"><input aria-label={bt("business.customRowLimit")} type="number" min={1} max={5000} value={session.rowLimit} onChange={(event) => setSession((current) => ({ ...current, rowLimit: Math.min(5000, Math.max(1, Number(event.target.value) || 1)) }))} /></label> : null}
           </>}
-        <QueryRunControls action={action} executing={executing} disabled={!desktopReady || nonSqlTab || editorBlocked}
+        <QueryRunControls action={action} executing={executing} disabled={!desktopReady || nonSqlTab || editorBlocked || ddlBlockedByLock}
+          disabledReason={ddlBlockedByLock ? bt("connectionSafety.readOnlyLockDdlBlocked") : undefined}
           onRun={() => void run(editorRef.current?.getExecutableSql() ?? "")} onRunCurrent={() => void run(editorRef.current?.getCurrentStatementSql() ?? "")} onStop={stopQuery} />
       </div>
     </header>
@@ -788,7 +798,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       {!session.outputCollapsed ? <div className="query-output-body" role="tabpanel" id={`${outputId}-panel`} aria-labelledby={`${outputId}-${activeTab}`} tabIndex={0}>{showingResult ? <QueryResultGrid key={activeResult?.queryId} result={activeResult} platform={platform} /> : activeTab === "message" ? <pre className="query-message">{session.message ?? bt("business.ready")}</pre> : <QueryHistory entries={history} onRestore={(draft) => { showEditor(); setSession((current) => ({ ...current, draft, savedQuery: undefined })); requestAnimationFrame(() => editorRef.current?.focus()); }} onDelete={(id) => updateHistory(platform.deleteQueryHistory(sourceId, id))} onClear={() => { if (window.confirm(bt("business.clearAllLocalQueryHistoryForThisDataSource"))) updateHistory(platform.clearQueryHistory(sourceId)); }} />}</div> : null}
     </section>
 
-    {activeDdlPreview && <SchemaDdlDialog request={activeDdlPreview} onCancel={() => setDdlPreview(undefined)} onConfirm={() => void applyDdl(activeDdlPreview)} />}
+    {activeDdlPreview && <SchemaDdlDialog request={activeDdlPreview} environment={connectionEnvironment} onCancel={() => setDdlPreview(undefined)} onConfirm={() => void applyDdl(activeDdlPreview)} />}
     {(choice || ontologyRequest) && ontology && snapshot && <QueryOntologySheet key={ontologyRequest ? `request:${currentOpen?.id}` : ontologyScopeKey}
       platform={platform} entries={choiceEntries} loading={ontology.loading}
       initialPreview={ontologyRequest ? { id: ontologyRequest.target.id, draft: ontologyRequest.draft } : undefined}

@@ -224,6 +224,7 @@ fn allowed_without_purchase(command: &str) -> bool {
             | "get_change_review"
             | "list_relationship_batches"
             | "list_query_history"
+            | "list_write_audit_log"
             | "compare_snapshots"
             | "compare_environment_snapshots"
             | "list_logical_relationships"

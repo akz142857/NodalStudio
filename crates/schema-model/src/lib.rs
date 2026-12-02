@@ -91,6 +91,14 @@ pub struct SqliteFile {
     pub access_directory: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionEnvironment {
+    Production,
+    Staging,
+    Development,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataSourceProfile {
@@ -101,6 +109,10 @@ pub struct DataSourceProfile {
     /// Local provenance for a database opened from a saved server connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_source_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<ConnectionEnvironment>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_lock: bool,
     pub id: Uuid,
     pub display_name: String,
     pub host: String,
@@ -762,6 +774,47 @@ mod tests {
         assert_eq!(
             serde_json::to_value(DatabaseType::Sqlite).unwrap(),
             "sqlite"
+        );
+    }
+
+    #[test]
+    fn connection_safety_fields_default_for_legacy_json_and_omit_defaults_on_serialize() {
+        let legacy = serde_json::json!({
+            "id": Uuid::nil(),
+            "displayName": "Legacy Prod",
+            "host": "db.internal",
+            "port": 5432,
+            "database": "app",
+            "username": "reader",
+            "databaseType": "postgreSql",
+            "sslMode": "require",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        let mut profile: DataSourceProfile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(profile.environment, None);
+        assert!(!profile.read_only_lock);
+
+        let serialized_default = serde_json::to_value(&profile).unwrap();
+        assert!(serialized_default.get("environment").is_none());
+        assert!(serialized_default.get("readOnlyLock").is_none());
+
+        profile.environment = Some(ConnectionEnvironment::Production);
+        profile.read_only_lock = true;
+        let serialized_explicit = serde_json::to_value(&profile).unwrap();
+        assert_eq!(serialized_explicit["environment"], "production");
+        assert_eq!(serialized_explicit["readOnlyLock"], true);
+
+        let roundtripped: DataSourceProfile = serde_json::from_value(serialized_explicit).unwrap();
+        assert_eq!(roundtripped, profile);
+
+        assert_eq!(
+            serde_json::to_value(ConnectionEnvironment::Staging).unwrap(),
+            "staging"
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionEnvironment::Development).unwrap(),
+            "development"
         );
     }
 }

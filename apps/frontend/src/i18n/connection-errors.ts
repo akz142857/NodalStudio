@@ -9,6 +9,7 @@ const messages = {
   "serverDatabaseCreateTimeout": "serverConnection.createTimeout",
   "serverDatabaseCreateDenied": "serverConnection.createDenied",
   "serverDatabaseReadOnly": "serverConnection.readOnly",
+  "connectionReadOnlyLocked": "connectionSafety.readOnlyLockBlocked",
   "serverConnectionChanged": "serverConnection.changed",
   "tlsHandshake": "connectionErrors.tlsHandshake",
   "unencryptedConnectionRejected": "connectionErrors.unencryptedConnectionRejected",

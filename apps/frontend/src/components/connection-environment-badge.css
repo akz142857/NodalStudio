@@ -1,0 +1,104 @@
+/* Connection environment tier and read-only lock badges. */
+.connection-env-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  flex: none;
+  gap: var(--ds-space-1);
+  margin: 0;
+  vertical-align: middle;
+}
+
+.connection-env-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  margin: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-pill);
+  font-family: var(--ds-font-ui);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1.15;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.connection-env-badges[data-compact="true"] .connection-env-badge {
+  padding: 1px 5px;
+  border-radius: var(--ds-radius-small);
+  font-size: var(--ds-text-badge);
+  line-height: 1.2;
+}
+
+.connection-env-badge[data-environment="production"] {
+  border-color: var(--ds-danger);
+  color: var(--ds-on-accent);
+  background: var(--ds-danger-fill);
+}
+
+.connection-env-badge[data-environment="staging"] {
+  border-color: color-mix(in srgb, var(--ds-warning) 45%, transparent);
+  color: var(--ds-warning);
+  background: var(--ds-warning-soft);
+}
+
+.connection-env-badge[data-environment="development"] {
+  border-color: color-mix(in srgb, var(--ds-accent) 40%, transparent);
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.connection-env-badge-lock {
+  border-color: var(--ds-border);
+  color: var(--ds-secondary);
+  background: var(--ds-subtle);
+}
+
+.connection-env-badge-lock > svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: currentColor;
+}
+
+.connection-env-badges[data-compact="true"] .connection-env-badge-lock > svg {
+  width: 10px;
+  height: 10px;
+}
+
+.connection-env-badge-lock > span {
+  display: inline;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+}
+
+/* Preserve badge legibility when hovered/focused inside the connection switcher menu. */
+.data-source-menu .data-source-menu-list > button:is(:hover, :focus-visible):not(:disabled) .connection-env-badge[data-environment="production"] {
+  color: var(--ds-on-accent);
+  background: var(--ds-danger-fill);
+}
+
+.data-source-menu .data-source-menu-list > button:is(:hover, :focus-visible):not(:disabled) .connection-env-badge[data-environment="staging"] {
+  color: var(--ds-warning);
+  background: var(--ds-warning-soft);
+}
+
+.data-source-menu .data-source-menu-list > button:is(:hover, :focus-visible):not(:disabled) .connection-env-badge[data-environment="development"] {
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.data-source-menu .data-source-menu-list > button:is(:hover, :focus-visible):not(:disabled) .connection-env-badge-lock,
+.data-source-menu .data-source-menu-list > button:is(:hover, :focus-visible):not(:disabled) .connection-env-badge-lock :is(svg, span) {
+  color: var(--ds-secondary);
+  background: var(--ds-subtle);
+}
+
+.data-source-menu .data-source-menu-list > button:is(:hover, :focus-visible):not(:disabled) .connection-env-badge-lock :is(svg, span) {
+  background: transparent;
+}

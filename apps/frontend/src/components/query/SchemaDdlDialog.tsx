@@ -1,11 +1,14 @@
 import { useEffect, useId, useRef } from "react";
 import { useI18n } from "../../i18n";
+import type { ConnectionEnvironment } from "../../platform";
 import { ddlEngineNames, type SchemaDdlInput } from "../../platform/schema-ddl";
 import { Button } from "../../design-system/Button";
 import { ActionIcon } from "../ActionIcon";
+import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 
-export function SchemaDdlDialog({ request, onConfirm, onCancel }: {
+export function SchemaDdlDialog({ request, environment, onConfirm, onCancel }: {
   request: SchemaDdlInput;
+  environment?: ConnectionEnvironment;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -34,7 +37,10 @@ export function SchemaDdlDialog({ request, onConfirm, onCancel }: {
       <header className="query-ddl-header">
         <span><ActionIcon name="warning" /></span>
         <div>
-          <h3 id={title}>{t("schemaDdl.confirmTitle", { value0: ddlEngineNames[request.databaseType] })}</h3>
+          <div className="query-ddl-title-row">
+            <h3 id={title}>{t("schemaDdl.confirmTitle", { value0: ddlEngineNames[request.databaseType] })}</h3>
+            <ConnectionEnvironmentBadge environment={environment} />
+          </div>
           <p id={description}>{t("schemaDdl.confirmDescription")}{request.databaseType === "mySql" && <> {t("schemaDdl.mySqlCommit")}</>}</p>
         </div>
       </header>

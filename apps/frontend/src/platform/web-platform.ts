@@ -17,6 +17,7 @@ import type {
   SnapshotSummary,
   VerifyAndRefreshDataSourceResult,
   NodalStudioPlatform,
+  WriteAuditLogEntry,
   LogicalRelationship,
   IgnoredRelationshipInference,
   RelationshipValidation,
@@ -273,6 +274,8 @@ export class WebPlatform implements NodalStudioPlatform {
   listQueryHistory(): Promise<[]> { return Promise.resolve([]); }
   deleteQueryHistory(): Promise<boolean> { return Promise.resolve(false); }
   clearQueryHistory(): Promise<number> { return Promise.resolve(0); }
+  listWriteAuditLog(): Promise<WriteAuditLogEntry[]> { return Promise.resolve([]); }
+  clearWriteAuditLog(): Promise<number> { return Promise.resolve(0); }
 
   getSemantics(): Promise<SemanticBundle> {
     if (this.bundle) {

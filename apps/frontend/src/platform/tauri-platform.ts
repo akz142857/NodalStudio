@@ -47,6 +47,7 @@ import type {
   RuntimeInfo,
   QueryExecutionResult,
   QueryHistoryEntry,
+  WriteAuditLogEntry,
   SchemaChangeSet,
   SemanticBundle,
   SavedView,
@@ -493,6 +494,14 @@ export class TauriPlatform implements NodalStudioPlatform {
 
   clearQueryHistory(sourceId: string): Promise<number> {
     return invoke<number>("clear_query_history", { input: { sourceId } });
+  }
+
+  listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]> {
+    return invoke<WriteAuditLogEntry[]>("list_write_audit_log", { input: { sourceId, limit } });
+  }
+
+  clearWriteAuditLog(sourceId: string): Promise<number> {
+    return invoke<number>("clear_write_audit_log", { input: { sourceId } });
   }
 
   getSemantics(sourceId: string): Promise<SemanticBundle> {

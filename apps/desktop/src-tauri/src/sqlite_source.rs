@@ -107,7 +107,10 @@ async fn execute_ddl(state: &AppState, input: DdlInput) -> Result<DdlReceipt, St
         .await
         .map_err(|_| "A database snapshot is still being captured. Try again shortly.".to_owned())?
         .map_err(|_| "Unable to lock the SQLite schema workspace.".to_owned())?;
-    let profile = sqlite_profile(state, input.source_id).await?;
+    let profile = crate::write_guard::verify_source_write_allowed(state, input.source_id).await?;
+    if profile.database_type != schema_model::DatabaseType::Sqlite || profile.sqlite.is_none() {
+        return Err("Select a live local SQLite connection to open table data.".into());
+    }
     let file = profile
         .sqlite
         .as_ref()
@@ -115,12 +118,37 @@ async fn execute_ddl(state: &AppState, input: DdlInput) -> Result<DdlReceipt, St
         .ok_or_else(|| {
             "The selected SQLite file changed. Review the statement again.".to_owned()
         })?;
-    {
+    let started = Instant::now();
+    let executed_at = chrono::Utc::now().to_rfc3339();
+    let ddl_result = {
         let _access = access(file)?;
         schema_edit::execute(Path::new(&file.path), &input.sql)
             .await
-            .map_err(|error| error.to_string())?;
-    }
+            .map_err(|error| error.to_string())
+    };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_entry = snapshot_store::WriteAuditLogEntry {
+        id: uuid::Uuid::new_v4(),
+        source_id: profile.id,
+        executed_at,
+        operation_kind: snapshot_store::WriteAuditOperationKind::SchemaDdl,
+        risk_level: snapshot_store::WriteAuditRiskLevel::Medium,
+        summary: format!("SQLite schema DDL on {}", profile.database),
+        statement_preview: Some(crate::write_guard::truncate_statement_preview(
+            &input.sql,
+            crate::write_guard::DEFAULT_STATEMENT_PREVIEW_MAX_CHARS,
+        )),
+        rows_affected: None,
+        duration_ms,
+        status: if ddl_result.is_ok() {
+            snapshot_store::WriteAuditStatus::Succeeded
+        } else {
+            snapshot_store::WriteAuditStatus::Failed
+        },
+        error_message: ddl_result.as_ref().err().cloned(),
+    };
+    crate::write_guard::record_write_audit(state, audit_entry).await;
+    ddl_result?;
     // A failed refresh is reported separately. The schema transaction has committed.
     Ok(
         match capture_after_ddl(state, profile, &input.file_path).await {
@@ -248,9 +276,39 @@ pub async fn save_sqlite_table(
     input: SaveTableInput,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let file = table_file(&state, input.target.source_id).await?;
+    save_table(&state, input).await
+}
+
+async fn save_table(state: &AppState, input: SaveTableInput) -> Result<(), String> {
+    let profile =
+        crate::write_guard::verify_source_write_allowed(state, input.target.source_id).await?;
+    if profile.database_type != schema_model::DatabaseType::Sqlite {
+        return Err("Select a live local SQLite connection to open table data.".into());
+    }
+    let file = profile
+        .sqlite
+        .ok_or_else(|| "Choose a local SQLite database file.".to_owned())?;
+    let (mut inserted, mut updated, mut deleted) = (0_usize, 0_usize, 0_usize);
+    for change in &input.changes {
+        match change {
+            table_data::Change::Insert { .. } => inserted += 1,
+            table_data::Change::Update { .. } => updated += 1,
+            table_data::Change::Delete { .. } => deleted += 1,
+        }
+    }
+    let total_changes = u64::try_from(input.changes.len()).unwrap_or(u64::MAX);
+    // Privacy invariant (R09): row-edit audits store only sanitized counts, never row values.
+    let summary = crate::write_guard::format_table_save_summary(
+        &input.target.table,
+        inserted,
+        updated,
+        deleted,
+    );
+    let source_id = profile.id;
+    let started = Instant::now();
+    let executed_at = chrono::Utc::now().to_rfc3339();
     // The worker owns the file grant through commit/rollback and connection shutdown.
-    tokio::spawn(async move {
+    let result = tokio::spawn(async move {
         let _access = access(&file)?;
         table_data::save(
             Path::new(&file.path),
@@ -262,7 +320,27 @@ pub async fn save_sqlite_table(
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|_| "Unable to complete the SQLite table save.".to_owned())?
+    .map_err(|_| "Unable to complete the SQLite table save.".to_owned())?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_entry = snapshot_store::WriteAuditLogEntry {
+        id: uuid::Uuid::new_v4(),
+        source_id,
+        executed_at,
+        operation_kind: snapshot_store::WriteAuditOperationKind::SqliteTableSave,
+        risk_level: snapshot_store::WriteAuditRiskLevel::Medium,
+        summary,
+        statement_preview: None,
+        rows_affected: result.is_ok().then_some(total_changes),
+        duration_ms,
+        status: if result.is_ok() {
+            snapshot_store::WriteAuditStatus::Succeeded
+        } else {
+            snapshot_store::WriteAuditStatus::Failed
+        },
+        error_message: result.as_ref().err().cloned(),
+    };
+    crate::write_guard::record_write_audit(state, audit_entry).await;
+    result
 }
 
 async fn run(
@@ -496,6 +574,8 @@ mod tests {
         DataSourceProfile {
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             id: uuid::Uuid::new_v4(),
             display_name: "Local".into(),
             host: String::new(),
@@ -739,12 +819,19 @@ mod tests {
                 database_type: DatabaseType::Sqlite,
                 ssl_mode: SslMode::Disable,
                 security: ConnectionSecurity::default(),
+                environment: Some(schema_model::ConnectionEnvironment::Production),
+                read_only_lock: true,
                 ssh_password: None,
                 ssh_key_passphrase: None,
             };
             let saved = crate::save_data_source_using(input, &state).await.unwrap();
             assert_eq!(saved.display_name, "Renamed locally");
             assert_eq!(saved.database, original.database);
+            assert_eq!(
+                saved.environment,
+                Some(schema_model::ConnectionEnvironment::Production)
+            );
+            assert!(saved.read_only_lock);
             assert_eq!(
                 state
                     .store
@@ -886,5 +973,146 @@ mod tests {
         bad_folder.sqlite.as_mut().unwrap().access_directory =
             Some(dir.path().join("missing").to_string_lossy().into());
         assert!(test(bad_folder).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_only_lock_blocks_sqlite_ddl_and_table_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.sqlite");
+        let mut db = sqlx::SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, secret TEXT)")
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        let mut locked = profile(&path);
+        locked.read_only_lock = true;
+        let state = app_state(&locked).await;
+
+        let ddl_err = execute_ddl(
+            &state,
+            DdlInput {
+                source_id: locked.id,
+                file_path: path.to_string_lossy().into_owned(),
+                sql: "CREATE TABLE blocked (id INTEGER PRIMARY KEY)".into(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(ddl_err, crate::write_guard::READ_ONLY_LOCK_MESSAGE);
+
+        let table_data = table_data::load(&path, "items", &table_data::ReadOptions::default())
+            .await
+            .unwrap();
+        let loaded_json = serde_json::to_value(&table_data).unwrap();
+        let version = loaded_json["version"].as_str().unwrap().to_owned();
+        let change: table_data::Change = serde_json::from_value(serde_json::json!({
+            "kind": "insert",
+            "fields": [
+                { "column": 0, "value": { "kind": "integer", "value": "1" } },
+                { "column": 1, "value": { "kind": "text", "value": "TOP_SECRET_VALUE" } }
+            ]
+        }))
+        .unwrap();
+        let save_err = save_table(
+            &state,
+            SaveTableInput {
+                target: TableInput {
+                    source_id: locked.id,
+                    table: "items".into(),
+                },
+                version,
+                changes: vec![change],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(save_err, crate::write_guard::READ_ONLY_LOCK_MESSAGE);
+        assert!(
+            state
+                .store
+                .list_write_audit_log(locked.id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_table_save_audit_records_only_sanitized_counts_never_row_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        let mut db = sqlx::SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        db.execute("CREATE TABLE secrets (id INTEGER PRIMARY KEY, payload TEXT)")
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        let profile = profile(&path);
+        let state = app_state(&profile).await;
+        let table_data = table_data::load(&path, "secrets", &table_data::ReadOptions::default())
+            .await
+            .unwrap();
+        let loaded_json = serde_json::to_value(&table_data).unwrap();
+        let version = loaded_json["version"].as_str().unwrap().to_owned();
+        let secret_sentinel = "SUPER_CONFIDENTIAL_ROW_VALUE_42";
+        let change: table_data::Change = serde_json::from_value(serde_json::json!({
+            "kind": "insert",
+            "fields": [
+                { "column": 0, "value": { "kind": "integer", "value": "1" } },
+                { "column": 1, "value": { "kind": "text", "value": secret_sentinel } }
+            ]
+        }))
+        .unwrap();
+
+        save_table(
+            &state,
+            SaveTableInput {
+                target: TableInput {
+                    source_id: profile.id,
+                    table: "secrets".into(),
+                },
+                version,
+                changes: vec![change],
+            },
+        )
+        .await
+        .unwrap();
+
+        let audits = state
+            .store
+            .list_write_audit_log(profile.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        let audit = &audits[0];
+        assert_eq!(
+            audit.operation_kind,
+            snapshot_store::WriteAuditOperationKind::SqliteTableSave
+        );
+        assert_eq!(
+            audit.risk_level,
+            snapshot_store::WriteAuditRiskLevel::Medium
+        );
+        assert_eq!(audit.status, snapshot_store::WriteAuditStatus::Succeeded);
+        assert_eq!(audit.rows_affected, Some(1));
+        assert_eq!(audit.summary, "Table secrets: +1 / ~0 / -0");
+        assert!(audit.statement_preview.is_none());
+        assert!(audit.error_message.is_none());
+        let serialized = serde_json::to_string(audit).unwrap();
+        assert!(!serialized.contains(secret_sentinel));
     }
 }

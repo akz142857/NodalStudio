@@ -84,12 +84,13 @@ function changesForSave(drafts: Map<string, Draft>): SqliteRowChange[] {
   });
 }
 
-export function SqliteTableWorkspace({ platform, target, binding, activeTable, pageVisible = true, modelColumns, onShowDdl, onRetainChange, panelWidth, onPanelWidthChange }: {
+export function SqliteTableWorkspace({ platform, target, binding, activeTable, pageVisible = true, readOnlyLock = false, modelColumns, onShowDdl, onRetainChange, panelWidth, onPanelWidthChange }: {
   platform: NodalStudioPlatform;
   target: SqliteTableTarget;
   binding: string;
   activeTable: boolean;
   pageVisible?: boolean;
+  readOnlyLock?: boolean;
   modelColumns?: readonly Pick<ColumnDefinition, "name" | "comment">[];
   onShowDdl?: () => void;
   onRetainChange?: (target: SqliteTableTarget, binding: string, retain: boolean) => void;
@@ -158,7 +159,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
     ?? Math.min(260, Math.max(140, column.name.length * 8 + 50))) ?? [];
   const schemaChanged = Boolean(batch && data && batch.version !== data.version);
   const atLimit = pendingCount >= CHANGE_LIMIT;
-  const editingReady = !saving && !schemaChanged && (pendingView || (Boolean(data) && !table.isFetching && !table.isError));
+  const editingReady = !readOnlyLock && !saving && !schemaChanged && (pendingView || (Boolean(data) && !table.isFetching && !table.isError));
 
   const existing: EditorRow[] = (data?.rows ?? []).map((original, index) => {
     const id = original.identity ? `pk:${JSON.stringify(original.identity.key)}` : `readonly:${shownOffset}:${index}`;
@@ -171,8 +172,8 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
   const inserted = pendingRows.filter((row) => !row.original).map((row, index) => ({ ...row, number: index + 1 }));
   const rows = pendingView ? pendingRows : [...existing, ...inserted];
   const active = rows.find((row) => row.id === selected) ?? (rowPanel ? rows[0] : undefined);
-  const editing = rowPanel === "edit";
-  const showRowPanel = Boolean(rowPanel && active);
+  const editing = !readOnlyLock && rowPanel === "edit";
+  const showRowPanel = Boolean((rowPanel === "details" || editing) && active);
   const visibleDraft = (id: string) => pendingView || !schemaChanged ? drafts?.get(id) : undefined;
   const activeDraft = active && visibleDraft(active.id);
   const activeEditable = Boolean(active?.original?.identity || (active && !active.original))
@@ -285,7 +286,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
   }
 
   async function save() {
-    if (!batch || schemaChanged || table.isFetching || saveInProgress.current) return;
+    if (readOnlyLock || !batch || schemaChanged || table.isFetching || saveInProgress.current) return;
     saveInProgress.current = true;
     setSaving(true);
     setSaveError(undefined);
@@ -374,8 +375,12 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
       <header className="table-data-toolbar">
         <div className="table-data-heading">
           <h2 title={target.table}>{target.table}</h2>
-          <span className="table-data-mode" data-mode={editing ? "write" : "read"} title={t(editing ? "tableData.writeModeHint" : "tableData.readModeHint")}>
-            {t(editing ? "tableData.writeMode" : "tableData.readMode")}
+          <span
+            className="table-data-mode"
+            data-mode={readOnlyLock ? "locked" : editing ? "write" : "read"}
+            title={t(readOnlyLock ? "connectionSafety.readOnlyLockTableHint" : editing ? "tableData.writeModeHint" : "tableData.readModeHint")}
+          >
+            {t(readOnlyLock ? "connectionSafety.readOnlyLocked" : editing ? "tableData.writeMode" : "tableData.readMode")}
           </span>
         </div>
         <div className="table-data-actions table-data-controls">
@@ -386,11 +391,18 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
           {onShowDdl && <button type="button" onClick={onShowDdl}>{t("tableDdl.view")}</button>}
           {!editing && <button type="button" aria-expanded={rowPanel === "details" && showRowPanel} aria-controls={rowPanelId} disabled={!rows.length}
             onClick={() => setRowPanel(rowPanel === "details" ? undefined : "details")}>{t("tableData.rowDetails")}</button>}
-          <button type="button" onClick={() => setRowPanel(editing ? undefined : "edit")} disabled={saving || (!editing && !editingReady)}>
+          <button
+            type="button"
+            onClick={() => { if (!readOnlyLock) setRowPanel(editing ? undefined : "edit"); }}
+            disabled={readOnlyLock || saving || (!editing && !editingReady)}
+            title={readOnlyLock ? t("connectionSafety.readOnlyLockTableHint") : undefined}
+          >
             {t(editing ? "tableData.doneEditing" : "tableData.editData")}
           </button>
         </div>
       </header>
+
+      {readOnlyLock && <p role="status" className="table-data-readonly-lock-note">{t("connectionSafety.readOnlyLockTableHint")}</p>}
 
       {activeTable && <TableFilterEditor id={filterId} columns={(data?.columns ?? modelColumns ?? []).map(({ name }) => name)}
         hidden={pendingView || !filterOpen} applied={filterSettings} busy={table.isFetching} failed={table.isError}
@@ -468,14 +480,15 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
       <TableDataFooter statement={!pendingView && data?.statement ? {
         sql: data.statement, sqlite: true, preview: `SELECT … FROM main.${quoteIdentifier(target.table, "sqlite")}`,
       } : undefined} actions={<>
-        <IconButton icon="add" label={t("tableData.addRow")} onClick={addRow} disabled={!editingReady || atLimit} />
+        <IconButton icon="add" label={t("tableData.addRow")} description={readOnlyLock ? t("connectionSafety.readOnlyLockTableHint") : undefined} onClick={addRow} disabled={!editingReady || atLimit} />
         <IconButton icon={activeDraft?.kind === "delete" ? "undo" : "remove"}
           label={t(activeDraft?.kind === "delete" ? "tableData.undoDelete" : active && !active.original ? "tableData.removeNew" : "tableData.deleteRow")}
+          description={readOnlyLock ? t("connectionSafety.readOnlyLockTableHint") : undefined}
           disabled={!editingReady || !activeEditable || (!selected && !editing)} onClick={() => { if (active) toggleDelete(active); }} />
         <IconButton icon="refresh" label={t(table.isError ? "tableData.retry" : "tableData.reload")} onClick={reload} disabled={saving || table.isFetching} />
         {pendingCount > 0 ? <>
-          <IconButton icon="check" label={t(saving ? "tableData.saving" : "tableData.save")} onClick={() => void save()}
-            disabled={saving || table.isFetching || schemaChanged} className="table-data-footer-save" />
+          <IconButton icon="check" label={t(saving ? "tableData.saving" : "tableData.save")} description={readOnlyLock ? t("connectionSafety.readOnlyLockTableHint") : undefined} onClick={() => void save()}
+            disabled={readOnlyLock || saving || table.isFetching || schemaChanged} className="table-data-footer-save" />
           <IconButton icon="close" label={t("tableData.discard")} onClick={discard} disabled={saving} />
           <button type="button" className="ds-button" data-variant="ghost" aria-label={t("tableData.pendingOnly")}
             aria-pressed={pendingView} disabled={saving} onClick={() => setShowPending(!pendingView)}>

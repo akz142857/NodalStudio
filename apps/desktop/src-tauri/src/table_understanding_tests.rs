@@ -734,6 +734,8 @@ async fn prepared_response_is_stale_when_endpoint_changes_even_with_identical_sn
     let profile = schema_model::DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
+        environment: None,
+        read_only_lock: false,
         sqlite: None,
         id: source,
         display_name: "Same model, different endpoint".into(),

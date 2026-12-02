@@ -1798,4 +1798,30 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     await waitFor(() => expect(screen.getByTestId("navigation-ready")).toHaveTextContent("true"));
     expect(screen.getByTestId("locate-request")).toHaveTextContent("public.orders");
   });
+
+  it("displays prominent PROD and RO badges in the topbar for a production read-only-locked profile", async () => {
+    const platform = getPlatform();
+    const prodProfile: DataSourceProfile = {
+      id: reportSnapshot.sourceId,
+      displayName: "RDS Prod",
+      databaseType: "postgreSql",
+      database: reportSnapshot.database.name,
+      host: "prod.db.internal",
+      port: 5432,
+      username: "readonly",
+      sslMode: "require",
+      environment: "production",
+      readOnlyLock: true,
+      createdAt: reportSnapshot.capturedAt,
+      updatedAt: reportSnapshot.capturedAt,
+    };
+    vi.spyOn(platform, "listDataSources").mockResolvedValue([prodProfile]);
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Load navigation fixture" }));
+
+    const safety = await screen.findByTestId("topbar-connection-safety");
+    expect(within(safety).getByText("PROD")).toBeVisible();
+    expect(within(safety).getByText("RO")).toBeVisible();
+    expect(safety.closest("header.topbar")).toHaveAttribute("data-connection-environment", "production");
+  });
 });

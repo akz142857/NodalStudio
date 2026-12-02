@@ -161,6 +161,8 @@ export interface DatabaseSnapshot {
 
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
 
+export type ConnectionEnvironment = "production" | "staging" | "development";
+
 export interface ConnectionSecurity {
   tls: { caCertificate?: string | null; clientCertificate?: string | null; clientKey?: string | null };
   ssh?: { host: string; port: number; username: string; authentication: "agent" | "privateKey" | "password"; privateKey?: string | null; knownHosts?: string | null } | null;
@@ -182,6 +184,8 @@ export interface SaveDataSourceInput {
   databaseType: "postgreSql" | "mySql" | "sqlite";
   sslMode: SslMode;
   security?: ConnectionSecurity;
+  environment?: ConnectionEnvironment;
+  readOnlyLock?: boolean;
 }
 
 export interface DataSourceProfile {
@@ -197,6 +201,8 @@ export interface DataSourceProfile {
   databaseType: "postgreSql" | "mySql" | "sqlite";
   sslMode: SslMode;
   security?: ConnectionSecurity;
+  environment?: ConnectionEnvironment;
+  readOnlyLock?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -717,6 +723,32 @@ export interface QueryHistoryEntry {
   errorKind: QueryErrorKind | null;
 }
 
+export type WriteAuditOperationKind =
+  | "writeSql"
+  | "mysqlEventDdl"
+  | "networkTableSave"
+  | "schemaDdl"
+  | "sqliteTableSave"
+  | "createDatabase";
+
+export type WriteAuditRiskLevel = "safe" | "medium" | "high";
+
+export type WriteAuditStatus = "succeeded" | "failed" | "rolledBack" | "cancelled";
+
+export interface WriteAuditLogEntry {
+  id: string;
+  sourceId: string;
+  executedAt: string;
+  operationKind: WriteAuditOperationKind;
+  riskLevel: WriteAuditRiskLevel;
+  summary: string;
+  statementPreview?: string | null;
+  rowsAffected?: number | null;
+  durationMs: number;
+  status: WriteAuditStatus;
+  errorMessage?: string | null;
+}
+
 export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecutionResult; format: "csv" | "json" | "xlsx"; selectedRows: number[] | null; protectFormulas: boolean }
 
 export interface NodalStudioPlatform {
@@ -799,6 +831,8 @@ export interface NodalStudioPlatform {
   listQueryHistory(sourceId: string, limit?: number): Promise<QueryHistoryEntry[]>;
   deleteQueryHistory(sourceId: string, historyId: string): Promise<boolean>;
   clearQueryHistory(sourceId: string): Promise<number>;
+  listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]>;
+  clearWriteAuditLog(sourceId: string): Promise<number>;
   getSemantics(sourceId: string): Promise<SemanticBundle>;
   previewRelationshipBatch(input: import("./relationship-batches").ReviewRequest): Promise<import("./relationship-batches").ReviewPreview>;
   applyRelationshipBatch(input: import("./relationship-batches").ApplyReviewBatch): Promise<import("./relationship-batches").ReviewBatch>;

@@ -147,6 +147,8 @@ pub(crate) async fn duplicate_data_source(
                 origin_id: id,
                 ..identity
             }),
+        environment: original.environment,
+        read_only_lock: original.read_only_lock,
         id,
         display_name: format!("{} copy", original.display_name),
         host: original.host,

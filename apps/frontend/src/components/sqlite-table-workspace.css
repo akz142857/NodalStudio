@@ -92,6 +92,19 @@
   color: var(--ds-warning);
   background: var(--ds-warning-soft);
 }
+.table-data-mode[data-mode="locked"] {
+  border-color: var(--ds-border);
+  color: var(--ds-secondary);
+  background: var(--ds-subtle);
+}
+.table-data-readonly-lock-note {
+  margin: 0;
+  padding: var(--ds-space-2) 14px;
+  border-bottom: 1px solid var(--ds-separator);
+  color: var(--ds-secondary);
+  background: var(--ds-subtle);
+  font-size: var(--ds-text-caption);
+}
 .table-data-title small { color: var(--ds-secondary); }
 .table-data-controls {
   gap: 3px;

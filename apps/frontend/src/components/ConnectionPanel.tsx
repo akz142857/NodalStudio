@@ -9,7 +9,7 @@ import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { DataSourcePicker } from "./DataSourcePicker";
 import { DatabaseServerBrowser, type DatabaseCatalogResult } from "./DatabaseServerBrowser";
 import { SearchSelect } from "./SearchSelect";
-import { isSavedConnection, isServerConnection, isServerConnectionForm, lastServerDatabase, rememberServerDatabase } from "../platform/database-server";
+import { isSavedConnection, isServerConnection, isServerConnectionForm, lastServerDatabase, propagateServerSafetyToChildren, rememberServerDatabase } from "../platform/database-server";
 import { translateConnectionFailure } from "../i18n/connection-errors";
 import { ConnectionSourceContext } from "./connection-source-context";
 import { ActionIcon } from "./ActionIcon";
@@ -17,6 +17,7 @@ import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
 import "./model-navigation.css";
 import type {
+  ConnectionEnvironment,
   ConnectionSecurity,
   DataSourceProfile,
   CaptureSnapshotResult,
@@ -67,6 +68,8 @@ function newConnectionForm(
     databaseType,
     port: databaseType === "mySql" ? 3306 : 5432,
     sslMode,
+    environment: undefined,
+    readOnlyLock: false,
   };
 }
 
@@ -85,6 +88,9 @@ function newConnectionIssue(input: SaveDataSourceInput, namedDatabase: boolean, 
   if (namedDatabase && !input.database.trim()) return { field: "connection-database", message: t("connectionSetup.databaseRequired") };
 }
 
+// Only endpoint, file-path, and transport settings require re-testing against a live
+// database. Local metadata (displayName, environment, readOnlyLock) saves directly
+// without live verification or password re-entry.
 function connectionDetailsDiffer(
   profile: DataSourceProfile,
   form: SaveDataSourceInput,
@@ -340,10 +346,12 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
       const mapped = serverForm ? undefined : await platform.saveAndMapDataSource(form, sourceId);
       const profile = mapped?.profile ?? await platform.saveDataSource({ ...form, id: form.id ?? sourceId });
       onSourceSaved?.(profile);
-      setProfiles((current) => [
-        profile,
-        ...current.filter((item) => item.id !== profile.id),
-      ]);
+      setProfiles((current) =>
+        propagateServerSafetyToChildren(
+          [profile, ...current.filter((item) => item.id !== profile.id)],
+          profile,
+        ),
+      );
       if (isServerConnection(profile)) {
         selectServer(profile, requiresLiveVerification);
         if (!editingProfile) setServerBrowser({ server: profile, mode: "first" });
@@ -371,10 +379,12 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
       const result = await platform.verifyAndRefreshDataSource(form);
       const profile = result.profile;
       onSourceSaved?.(profile);
-      setProfiles((current) => [
-        profile,
-        ...current.filter((item) => item.id !== profile.id),
-      ]);
+      setProfiles((current) =>
+        propagateServerSafetyToChildren(
+          [profile, ...current.filter((item) => item.id !== profile.id)],
+          profile,
+        ),
+      );
       onSnapshot(result.capture);
       setOpenError((current) => current?.profile.id === profile.id ? undefined : current);
       setForm((current) => ({ ...current, id: profile.id, password: "", sshPassword: "", sshKeyPassphrase: "" }));
@@ -503,7 +513,14 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
   }
 
   function openEditDialog(profile: DataSourceProfile) {
-    setForm({ ...profile, password: "", sshPassword: "", sshKeyPassphrase: "" });
+    setForm({
+      ...profile,
+      environment: profile.environment,
+      readOnlyLock: Boolean(profile.readOnlyLock),
+      password: "",
+      sshPassword: "",
+      sshKeyPassphrase: "",
+    });
     setEditingProfile(profile);
     setError(undefined);
     setTestState({ status: "idle" });
@@ -605,8 +622,8 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
             validateSelection={catalog?.state === "ready"}
             disabled={!enabled || (pending && !pendingDatabase) || activeServer.connectionSync?.pending}
             busy={Boolean(databaseStatus)} loading={!catalog || catalog.state === "loading"} describedBy={databaseStatus ? databaseStatusId : undefined}
-            labelAction={<Button variant="ghost" size="small" className="source-database-add" aria-label={bt("serverConnection.newDatabase")} title={bt("serverConnection.newDatabase")}
-              disabled={!enabled || pending || Boolean(databaseStatus) || activeServer.connectionSync?.pending} onClick={() => setServerBrowser({ server: activeServer, mode: "create" })}><ActionIcon name="add" /></Button>}
+            labelAction={<Button variant="ghost" size="small" className="source-database-add" aria-label={bt("serverConnection.newDatabase")} title={activeServer.readOnlyLock ? bt("connectionSafety.readOnlyLockCreateDatabaseHint") : bt("serverConnection.newDatabase")}
+              disabled={!enabled || pending || Boolean(databaseStatus) || activeServer.connectionSync?.pending || Boolean(activeServer.readOnlyLock)} onClick={() => setServerBrowser({ server: activeServer, mode: "create" })}><ActionIcon name="add" /></Button>}
             onOpen={() => void loadDatabases(activeServer)}
             emptyMessage={catalog?.state === "error" ? translateConnectionFailure(catalog.failure, bt)
               : catalog?.state !== "ready" ? bt("serverConnection.loading") : bt(databaseOptions.length ? "serverConnection.noSearchResults" : "serverConnection.noDatabases")}
@@ -848,6 +865,45 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
                       </div>}
                     </>
                   )}
+                  <div className="connection-sheet-group">
+                    <div className="connection-sheet-row">
+                      <label htmlFor="connection-environment">{bt("connectionSafety.environment")}</label>
+                      <select
+                        id="connection-environment"
+                        value={form.environment ?? ""}
+                        aria-describedby="connection-environment-help"
+                        onChange={(event) => {
+                          const value = event.target.value as ConnectionEnvironment | "";
+                          updateField("environment", value || undefined);
+                        }}
+                        disabled={!enabled || pending}
+                      >
+                        <option value="">{bt("connectionSafety.environmentNone")}</option>
+                        <option value="development">{bt("connectionSafety.environmentDevelopment")}</option>
+                        <option value="staging">{bt("connectionSafety.environmentStaging")}</option>
+                        <option value="production">{bt("connectionSafety.environmentProduction")}</option>
+                      </select>
+                      <p id="connection-environment-help" className="connection-field-help">
+                        {bt("connectionSafety.environmentHelp")}
+                      </p>
+                    </div>
+                    <div className="connection-sheet-row connection-ssh-toggle-row">
+                      <label className="connection-ssh-toggle">
+                        <input
+                          id="connection-read-only-lock"
+                          type="checkbox"
+                          checked={Boolean(form.readOnlyLock)}
+                          aria-describedby="connection-read-only-lock-help"
+                          onChange={(event) => updateField("readOnlyLock", event.target.checked)}
+                          disabled={!enabled || pending}
+                        />
+                        {bt("connectionSafety.readOnlyLock")}
+                      </label>
+                      <p id="connection-read-only-lock-help" className="connection-field-help">
+                        {bt("connectionSafety.readOnlyLockHelp")}
+                      </p>
+                    </div>
+                  </div>
                   {editingProfile && !editingServer && !requiresLiveVerification && testState.status === "idle" && (
                     <div className="connection-live-action">
                       <div>

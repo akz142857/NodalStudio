@@ -307,6 +307,8 @@ mod tests {
         let mut profile = DataSourceProfile {
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             sqlite: None,
             id: source,
             display_name: "Original".into(),

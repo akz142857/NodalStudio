@@ -172,6 +172,8 @@ impl SyncEntry {
         let now = Utc::now();
         DataSourceProfile {
             server_source_id: None,
+            environment: None,
+            read_only_lock: false,
             id: Uuid::new_v4(),
             connection_sync: Some(ConnectionSyncIdentity {
                 origin_id: self.origin_id,
@@ -1010,6 +1012,8 @@ mod tests {
         let now = Utc::now();
         DataSourceProfile {
             server_source_id: None,
+            environment: None,
+            read_only_lock: false,
             id: Uuid::new_v4(),
             connection_sync: None,
             display_name: "Production test".into(),

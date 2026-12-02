@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { DataSourceProfile, NodalStudioPlatform } from "../platform";
 import { ActionIcon } from "./ActionIcon";
+import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
 import { ConnectionSync } from "./ConnectionSync";
 import { connectionFailure } from "./connection-test-state";
 
@@ -89,7 +90,10 @@ export function ConnectionManager({ profiles, activeConnectionId, pending, platf
           return <div className="connection-manager-row" key={profile.id}>
             <ActionIcon name="database" />
             <div>
-              <strong title={profile.displayName}>{profile.displayName}</strong>
+              <div className="connection-manager-title-row">
+                <strong title={profile.displayName}>{profile.displayName}</strong>
+                <ConnectionEnvironmentBadge environment={profile.environment} readOnlyLock={profile.readOnlyLock} compact />
+              </div>
               <span title={details}>{details}{profile.id === activeConnectionId ? bt("business.current") : ""}</span>
               {pendingSetup ? <span>{bt("connectionSync.pendingSetup")}</span> : null}
             </div>

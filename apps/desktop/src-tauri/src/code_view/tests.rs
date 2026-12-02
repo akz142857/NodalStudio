@@ -372,6 +372,8 @@ async fn captured_source(
         sqlite: None,
         connection_sync: None,
         server_source_id: None,
+        environment: None,
+        read_only_lock: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };

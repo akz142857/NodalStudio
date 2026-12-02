@@ -193,6 +193,8 @@ mod tests {
             ssl_mode: SslMode::Require,
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             sqlite: None,
             security: schema_model::ConnectionSecurity::default(),
             created_at: now,

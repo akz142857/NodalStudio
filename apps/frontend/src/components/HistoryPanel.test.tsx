@@ -121,6 +121,8 @@ function platformMock(compareSnapshots: NodalStudioPlatform["compareSnapshots"])
     listQueryHistory: vi.fn(),
     deleteQueryHistory: vi.fn(),
     clearQueryHistory: vi.fn(),
+    listWriteAuditLog: vi.fn(),
+    clearWriteAuditLog: vi.fn(),
     getSemantics: vi.fn(),
     listLogicalRelationships: vi.fn(),
     validateLogicalRelationship: vi.fn(),

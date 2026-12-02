@@ -609,6 +609,8 @@ mod tests {
         DataSourceProfile {
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             id: snapshot.source_id,
             display_name: "Sales".into(),
             database_type: DatabaseType::PostgreSql,

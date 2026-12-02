@@ -12,6 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ModelViewNavigation } from "./components/ModelViewNavigation";
 import { ConnectionPanel } from "./components/ConnectionPanel";
+import { ConnectionEnvironmentBadge } from "./components/ConnectionEnvironmentBadge";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
 import { Segmented } from "./components/Segmented";
@@ -47,7 +48,7 @@ import type { OpenQueryRequest } from "./components/query/QueryPage";
 import { QuickQueryDock } from "./components/query/QuickQueryDock";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
-import { isSavedConnection, isServerConnection } from "./platform/database-server";
+import { isSavedConnection, isServerConnection, propagateServerSafetyToChildren } from "./platform/database-server";
 import { clearSavedQueries, deleteNamedQuery, listSavedQueries, saveNamedQuery, type SavedQuery } from "./components/query/saved-queries";
 import type { SchemaSearchResult } from "./graph/schema-search";
 import { GlobalSearch } from "./components/GlobalSearch";
@@ -338,6 +339,16 @@ export function App() {
   const databaseObject = useMemo(() => databaseObjectSelection && databaseObjectSelection.sourceId === snapshot?.sourceId
     ? findDocumentObject(snapshot, databaseObjectSelection.key) : undefined, [databaseObjectSelection, snapshot]);
   const activeProfile = dataSources.find((source) => source.id === snapshot?.sourceId);
+  const activeParentServer = activeProfile?.serverSourceId
+    ? dataSources.find((source) => source.id === activeProfile.serverSourceId)
+    : undefined;
+  const activeEnvironment = activeProfile?.environment ?? activeParentServer?.environment;
+  const activeReadOnlyLock = Boolean(activeProfile?.readOnlyLock || activeParentServer?.readOnlyLock);
+  const activeConnectionProfile = activeConnectionId
+    ? dataSources.find((source) => source.id === activeConnectionId)
+    : undefined;
+  const headerEnvironment = activeEnvironment ?? activeConnectionProfile?.environment;
+  const headerReadOnlyLock = activeProfile ? activeReadOnlyLock : Boolean(activeConnectionProfile?.readOnlyLock);
   const hasSavedConnections = dataSources.some(isSavedConnection);
   const countProfile = activeProfile && querySupported && !historyPreview && activeProfile.databaseType === snapshot?.database.databaseType
     && (activeProfile.databaseType === "sqlite" ||
@@ -346,11 +357,11 @@ export function App() {
   const tableRowCounts = useTableRowCounts(platform, countProfile, leftPanel.expanded);
   const sqliteBinding = activeProfile?.sqlite?.path;
   const ddlTarget = useMemo(() => {
-    if (runtime.data?.kind !== "desktop" || historyPreview || !snapshot || !activeProfile
+    if (runtime.data?.kind !== "desktop" || historyPreview || !snapshot || !activeProfile || activeReadOnlyLock
       || activeProfile.databaseType !== snapshot.database.databaseType
       || (activeProfile.databaseType !== "sqlite" && activeProfile.database !== snapshot.database.name)) return undefined;
     return schemaDdlTarget(activeProfile);
-  }, [runtime.data?.kind, historyPreview, snapshot, activeProfile]);
+  }, [runtime.data?.kind, historyPreview, snapshot, activeProfile, activeReadOnlyLock]);
   const liveSqlite = !historyPreview && Boolean(sqliteBinding)
     && resolveCapability("table-data-edit", runtime.data?.kind, snapshot?.database.databaseType).status === "supported";
   const currentTable = snapshot && selectedTable
@@ -1747,7 +1758,12 @@ export function App() {
   return (
     <I18nProvider value={i18n}>
     <main inert={ddlPreviewOpen || undefined} aria-hidden={ddlPreviewOpen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`}>
-      <header className="topbar" data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined} data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}>
+      <header
+        className="topbar"
+        data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
+        data-connection-environment={mode !== "code" && mode !== "terminal" && mode !== "agents" ? headerEnvironment : undefined}
+        data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}
+      >
         {(mode !== "terminal" || terminalOps) && (
           <HeaderSidebarToggle
             side="left"
@@ -1808,6 +1824,14 @@ export function App() {
           canOpenInQuery={Boolean(querySupported && snapshot && recentSnapshots.data?.[0] === snapshot.id)}
           onLocate={locateSearchResult} onShowRelated={showRelatedTables} onOpenInQuery={openSearchResultInQuery} />}
         <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")}>
+          {mode !== "code" && mode !== "terminal" && mode !== "agents" && (headerEnvironment === "production" || headerReadOnlyLock) ? (
+            <div className="topbar-connection-safety" data-testid="topbar-connection-safety">
+              <ConnectionEnvironmentBadge
+                environment={headerEnvironment}
+                readOnlyLock={headerReadOnlyLock}
+              />
+            </div>
+          ) : null}
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && <div className="workspace-tools" ref={workspaceTools} data-open={toolsOpen || undefined}
             onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setToolsOpen(false); }}
             onKeyDown={(event) => {
@@ -1910,7 +1934,12 @@ export function App() {
             onSourceSaved={(profile) => {
               void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: profile.id }) });
               setOpenQueryRequest((request) => request?.ontology?.draft.sourceId === profile.id ? undefined : request);
-              setDataSources((current) => [...current.filter((source) => source.id !== profile.id), profile]);
+              setDataSources((current) =>
+                propagateServerSafetyToChildren(
+                  [...current.filter((source) => source.id !== profile.id), profile],
+                  profile,
+                ),
+              );
             }}
             onSourceOpenStart={beginSourceOpen}
             onRefresh={snapshot && !historyPreview ? () => void refreshActive() : undefined}
@@ -2046,9 +2075,11 @@ export function App() {
           {sqliteEditors.map((editor) => {
             const activeTable = mode === "database" && !databaseObject && activeSqliteEditor?.key === editor.key;
             const pageVisible = activeTable && !quickQueryResult;
+            const editorProfile = dataSources.find((source) => source.id === editor.target.sourceId);
             return (
               <div key={editor.key} className="table-data-host" hidden={!pageVisible}>
                 <SqliteTableWorkspace platform={platform} target={editor.target} binding={editor.binding} activeTable={activeTable} pageVisible={pageVisible}
+                  readOnlyLock={Boolean(editorProfile?.readOnlyLock)}
                   modelColumns={activeTable ? browsableTable?.columns : undefined}
                   onShowDdl={activeTable ? openTableDdl : undefined}
                   onRetainChange={retainSqliteEditor}
@@ -2180,6 +2211,8 @@ export function App() {
                 },
               } : undefined}
               ddlTarget={ddlTarget}
+              connectionEnvironment={activeEnvironment}
+              readOnlyLock={activeReadOnlyLock}
               onSchemaDdlCommitted={acceptSchemaDdl}
               openRequest={openQueryRequest}
               onConsumeOpenRequest={() => setOpenQueryRequest(undefined)}
