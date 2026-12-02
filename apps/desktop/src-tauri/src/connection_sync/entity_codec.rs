@@ -442,7 +442,11 @@ impl OpsCatalogMutations {
 /// Verifies that an incoming `EntityChange::entity_id` matches the canonical identifier inside `payload`.
 /// Prevents a forged delta from spoofing `entity_id` to bypass `SecurityMergeGate` diff checks while
 /// overwriting a different local entity ID (e.g. an `SshHost` with a different `payload.id`).
-pub(super) fn entity_id_matches_payload(kind: EntityKind, entity_id: &str, payload: &Value) -> bool {
+pub(super) fn entity_id_matches_payload(
+    kind: EntityKind,
+    entity_id: &str,
+    payload: &Value,
+) -> bool {
     match kind {
         EntityKind::Connection => Uuid::parse_str(entity_id).is_ok_and(|id| !id.is_nil()),
         EntityKind::SshTag
@@ -547,7 +551,8 @@ pub(super) fn stage_entity_upsert(
                     p.server_source_id.is_none()
                         && p.connection_sync.is_none()
                         && !origin_map.contains_key(&p.id)
-                        && SyncEntry::for_export(p).is_some_and(|e| e.connection == entry.connection)
+                        && SyncEntry::for_export(p)
+                            .is_some_and(|e| e.connection == entry.connection)
                 })
                 .cloned()
             {
@@ -934,18 +939,18 @@ fn decode_workspace_record_inbound(
     });
     let local_payload = existing.and_then(|r| serde_json::from_str::<Value>(&r.payload_json).ok());
 
-    let keep_confirmed_host =
-        if entity_type == "agent_connection" && !assessment.clear_agent_confirmed_host {
-            let local_origin = local_payload
-                .as_ref()
-                .and_then(extract_agent_endpoint)
-                .and_then(normalized_url_origin);
-            let remote_origin = extract_agent_endpoint(remote_payload)
-                .and_then(normalized_url_origin);
-            local_origin.is_some() && local_origin == remote_origin
-        } else {
-            false
-        };
+    let keep_confirmed_host = if entity_type == "agent_connection"
+        && !assessment.clear_agent_confirmed_host
+    {
+        let local_origin = local_payload
+            .as_ref()
+            .and_then(extract_agent_endpoint)
+            .and_then(normalized_url_origin);
+        let remote_origin = extract_agent_endpoint(remote_payload).and_then(normalized_url_origin);
+        local_origin.is_some() && local_origin == remote_origin
+    } else {
+        false
+    };
 
     let sanitized_payload = sanitize_workspace_payload_inbound(
         entity_type,
@@ -1115,8 +1120,8 @@ pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload:
         EntityKind::WorkspaceRecord => {
             let entity_type = payload.get("entityType").and_then(Value::as_str);
             let record_key = payload.get("recordKey").and_then(Value::as_str);
-            let valid_type = entity_type
-                .is_some_and(|t| ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&t));
+            let valid_type =
+                entity_type.is_some_and(|t| ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&t));
             let valid_pref = entity_type
                 .zip(record_key)
                 .is_some_and(|(et, rk)| is_allowed_user_pref_key(et, rk));

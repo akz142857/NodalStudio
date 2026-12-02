@@ -530,8 +530,7 @@ fn scan_remote_folder(
         if files_processed >= MAX_FILES_PER_CYCLE {
             break;
         }
-        if covered_batches.contains(&ckpt_entry.id)
-            || absorbed_checkpoints.contains(&ckpt_entry.id)
+        if covered_batches.contains(&ckpt_entry.id) || absorbed_checkpoints.contains(&ckpt_entry.id)
         {
             if latest_checkpoint_id.is_none() {
                 latest_checkpoint_id = Some(ckpt_entry.id);
@@ -1869,8 +1868,7 @@ fn build_setup_preview_rows(
                 }
             }
             EntityKind::SshHost => {
-                let (title, detail) =
-                    summarize_entity(kind, &entity_id, None, Some(payload));
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
                 extra_rows.push(ExtraPreviewRow {
                     kind: ExtraKind::SshHost,
                     title,
@@ -1879,8 +1877,7 @@ fn build_setup_preview_rows(
                 });
             }
             EntityKind::ModelView => {
-                let (title, detail) =
-                    summarize_entity(kind, &entity_id, None, Some(payload));
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
                 extra_rows.push(ExtraPreviewRow {
                     kind: ExtraKind::ModelView,
                     title,
@@ -1889,8 +1886,7 @@ fn build_setup_preview_rows(
                 });
             }
             EntityKind::ModelRelationship => {
-                let (title, detail) =
-                    summarize_entity(kind, &entity_id, None, Some(payload));
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
                 extra_rows.push(ExtraPreviewRow {
                     kind: ExtraKind::ModelRelationship,
                     title,
@@ -1899,8 +1895,7 @@ fn build_setup_preview_rows(
                 });
             }
             EntityKind::WorkspaceRecord => {
-                let (title, detail) =
-                    summarize_entity(kind, &entity_id, None, Some(payload));
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
                 extra_rows.push(ExtraPreviewRow {
                     kind: ExtraKind::WorkspaceRecord,
                     title,
@@ -2431,10 +2426,8 @@ async fn resolve_sync_pending_reviews_locked(
                     let (applied_ref, persisted_payload) = match staged {
                         Some((ref_id, canonical)) => {
                             if review.entity_kind == EntityKind::Connection
-                                && let (Ok(local_uuid), Ok(origin_uuid)) = (
-                                    Uuid::parse_str(&ref_id),
-                                    Uuid::parse_str(&review.entity_id),
-                                )
+                                && let (Ok(local_uuid), Ok(origin_uuid)) =
+                                    (Uuid::parse_str(&ref_id), Uuid::parse_str(&review.entity_id))
                             {
                                 origin_map.insert(local_uuid, origin_uuid);
                             }
@@ -3647,11 +3640,7 @@ mod tests {
         assert_eq!(status.security_count, 1);
         // Forged SshHost with mismatched entity_id was dropped completely!
         let states_after = store_b.list_sync_entity_states().await.unwrap();
-        assert!(
-            states_after
-                .iter()
-                .all(|s| s.entity_kind != "ssh_host")
-        );
+        assert!(states_after.iter().all(|s| s.entity_kind != "ssh_host"));
         // Bulk apply MUST refuse to auto-approve security-boundary reviews!
         let token = status.pending_id.clone().unwrap();
         let bulk_err = apply_connection_folder_updates_locked(&token, None, &store_b, &rt_b)

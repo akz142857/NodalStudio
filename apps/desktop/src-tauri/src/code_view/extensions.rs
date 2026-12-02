@@ -788,9 +788,7 @@ pub(crate) async fn change_code_extension(
     with_storage_write(app, &state, project_id, move |root, key| {
         let path = root.join(&id);
         let disk_user_extension = is_disk_user_extension(&path, key);
-        if !disk_user_extension
-            && let Some(source) = syntax_catalog::bundled_source(&id)
-        {
+        if !disk_user_extension && let Some(source) = syntax_catalog::bundled_source(&id) {
             return match action {
                 ExtensionAction::Enable => {
                     syntax_catalog::set_bundled_enabled(root, key, source.id, true)?;

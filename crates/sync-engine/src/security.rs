@@ -111,10 +111,7 @@ pub fn normalized_url_origin(raw_url: &str) -> Option<(String, String, u16)> {
         return None;
     };
     // Reject control chars or whitespace inside URL.
-    if rest
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     // Split authority on `/`, `\`, `?`, `#` (matching WHATWG URL parser!).
@@ -482,7 +479,11 @@ mod tests {
                 Some(&tampered),
                 &[],
             );
-            assert_eq!(blocked.action, SecurityAction::RequireUserApproval, "{evil}");
+            assert_eq!(
+                blocked.action,
+                SecurityAction::RequireUserApproval,
+                "{evil}"
+            );
             assert!(blocked.clear_agent_confirmed_host, "{evil}");
         }
     }
