@@ -144,6 +144,9 @@ export interface AgentRunRecord {
   prompt: string;
   contextSummary: AgentContextItemSummary[];
   responseText: string | null;
+  thinkingText?: string | null;
+  toolsUsed?: string[];
+  durationMs?: number | null;
   reviewFinding?: AgentReviewFinding | null;
   testEvidence?: AgentTestEvidence | null;
   status: AgentRunStatus;

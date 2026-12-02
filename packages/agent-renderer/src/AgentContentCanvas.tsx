@@ -1,8 +1,9 @@
 import { Fragment, useMemo, type ReactNode } from "react";
-import { useI18n } from "../../../i18n";
-import { ActionIcon } from "../../ActionIcon";
 import { parseAgentDocument, type AgentDocBlock, type CalloutKind } from "./block-parser";
 import { CodeBlockCard } from "./CodeBlockCard";
+import { DiagramBlockCard } from "./DiagramBlockCard";
+import { useAgentRendererHost, type RendererIconName } from "./host-adapter";
+import { ImageBlockCard } from "./ImageBlockCard";
 import "./agent-renderer.css";
 
 const MAX_INLINE_DEPTH = 6;
@@ -94,6 +95,7 @@ export interface AgentContentCanvasProps {
   onLocateTable?: (table: AgentTableRef) => void;
   onOpenSqlInQuery?: (sql: string) => void;
   onRunInTerminal?: (command: string) => void;
+  worktreePath?: string | null;
   className?: string;
 }
 
@@ -171,6 +173,7 @@ interface InlineHandlers {
   onOpenFilePath?: AgentContentCanvasProps["onOpenFilePath"];
   onLocateTable?: AgentContentCanvasProps["onLocateTable"];
   tableLookup: TableLookup | null;
+  renderIcon: (name: RendererIconName) => ReactNode;
 }
 
 function renderInline(
@@ -179,18 +182,81 @@ function renderInline(
   handlers: InlineHandlers,
   depth = 0,
 ): ReactNode[] {
-  const { onOpenFilePath, onLocateTable, tableLookup } = handlers;
+  const { onOpenFilePath, onLocateTable, tableLookup, renderIcon } = handlers;
   if (depth >= MAX_INLINE_DEPTH || !text) return [text];
   const nodes: ReactNode[] = [];
   let cursor = 0;
   let tokenIndex = 0;
 
   while (cursor < text.length) {
-    // Backslash escape
-    if (text[cursor] === "\\" && cursor + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|]/.test(text[cursor + 1])) {
+    // Backslash escape (including \$ for literal currency)
+    if (text[cursor] === "\\" && cursor + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|$]/.test(text[cursor + 1])) {
       nodes.push(text[cursor + 1]);
       cursor += 2;
       continue;
+    }
+
+    // Inline image ![alt](src) inside a paragraph — avoid stray `!` or raw base64 text
+    if (text[cursor] === "!" && text[cursor + 1] === "[") {
+      const closeBracket = findBalancedEnd(text, cursor + 1, "[", "]");
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = findBalancedEnd(text, closeBracket + 1, "(", ")");
+        if (closeParen !== -1) {
+          const alt = text.slice(cursor + 2, closeBracket).trim();
+          const rawDest = text.slice(closeBracket + 2, closeParen).trim();
+          const rawUrl = rawDest.startsWith("<") && rawDest.includes(">")
+            ? rawDest.slice(1, rawDest.indexOf(">")).trim()
+            : rawDest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+          const localTarget = parseLocalLinkRef(rawUrl);
+          if (localTarget) {
+            const label = alt || localTarget.relativePath.split(/[\\/]/).pop() || localTarget.relativePath;
+            if (onOpenFilePath) {
+              nodes.push(
+                <button
+                  key={`${keyPrefix}-imgf-${tokenIndex++}`}
+                  type="button"
+                  className="agent-renderer-file-ref"
+                  title={rawUrl}
+                  onClick={() => onOpenFilePath(localTarget)}
+                >
+                  <code>{label}</code>
+                </button>,
+              );
+            } else {
+              nodes.push(
+                <code key={`${keyPrefix}-imgc-${tokenIndex++}`} className="agent-renderer-inline-code" title={rawUrl}>
+                  {label}
+                </code>,
+              );
+            }
+            cursor = closeParen + 1;
+            continue;
+          }
+          const href = safeHref(rawUrl);
+          if (href) {
+            nodes.push(
+              <a
+                key={`${keyPrefix}-imga-${tokenIndex++}`}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="agent-renderer-link"
+              >
+                {alt || rawUrl}
+              </a>,
+            );
+            cursor = closeParen + 1;
+            continue;
+          }
+          nodes.push(
+            <code key={`${keyPrefix}-imgd-${tokenIndex++}`} className="agent-renderer-inline-code">
+              {alt || "image"}
+            </code>,
+          );
+          cursor = closeParen + 1;
+          continue;
+        }
+      }
     }
 
     // Inline code (`...`) — auto-links repo file references and live database tables
@@ -224,7 +290,7 @@ function renderInline(
                 title={`${tableMatch.schema}.${tableMatch.name}`}
                 onClick={() => onLocateTable(tableMatch)}
               >
-                <ActionIcon name="table" />
+                {renderIcon("table")}
                 <code>{code}</code>
               </button>,
             );
@@ -327,6 +393,88 @@ function renderInline(
       }
     }
 
+    // Inline double-dollar math ($$...$$) inside prose
+    if (text.startsWith("$$", cursor) && cursor + 3 < text.length) {
+      const closeDouble = text.indexOf("$$", cursor + 2);
+      if (closeDouble !== -1 && closeDouble > cursor + 2) {
+        const inner = text.slice(cursor + 2, closeDouble).trim();
+        if (inner && !inner.includes("\n")) {
+          nodes.push(
+            <span key={`${keyPrefix}-dm-${tokenIndex++}`} className="agent-renderer-math-inline">
+              {inner}
+            </span>,
+          );
+          cursor = closeDouble + 2;
+          continue;
+        }
+      }
+      // Avoid falling through to single-$ parsing on a dangling $$
+      nodes.push("$$");
+      cursor += 2;
+      continue;
+    }
+
+    // Inline math ($...$, strictly guarding against currency ranges, shell vars, and template literals)
+    if (
+      text[cursor] === "$"
+      && text[cursor + 1] !== "$"
+      && text[cursor + 1] !== " "
+      && cursor + 2 < text.length
+    ) {
+      const prevChar = cursor > 0 ? text[cursor - 1] : "";
+      if (!/[A-Za-z0-9\\]/.test(prevChar)) {
+        let close = -1;
+        for (let scan = cursor + 1; scan < text.length; scan += 1) {
+          if (text[scan] === "\n") break;
+          if (text[scan] === "\\" && scan + 1 < text.length) {
+            scan += 1;
+            continue;
+          }
+          if (text[scan] === "$") {
+            close = scan;
+            break;
+          }
+        }
+        const nextChar = close !== -1 ? (text[close + 1] ?? "") : "";
+        if (
+          close > cursor + 1
+          && text[close - 1] !== " "
+          && !/[A-Za-z0-9_{$]/.test(nextChar)
+        ) {
+          const inner = text.slice(cursor + 1, close);
+          const looksLikeCurrencyOrTemplate =
+            inner.startsWith("{")
+            || /^\d[\d,.]*(?:[kKmMbB%]|[-–~/,+(]|$)/.test(inner);
+          if (!looksLikeCurrencyOrTemplate) {
+            nodes.push(
+              <span key={`${keyPrefix}-m-${tokenIndex++}`} className="agent-renderer-math-inline">
+                {inner}
+              </span>,
+            );
+            cursor = close + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Inline numeric citation badge ([1], [2], etc.; excludes [0], array indexing, and reference links)
+    if (text[cursor] === "[") {
+      const prevChar = cursor > 0 ? text[cursor - 1] : "";
+      if (!/[A-Za-z0-9_$\])]/.test(prevChar)) {
+        const citeMatch = /^\[([1-9]\d?)\](?!\(|\[|:|\.[A-Za-z_]|[A-Za-z0-9_=])/.exec(text.slice(cursor));
+        if (citeMatch) {
+          nodes.push(
+            <sup key={`${keyPrefix}-cite-${tokenIndex++}`} className="agent-renderer-citation">
+              {citeMatch[1]}
+            </sup>,
+          );
+          cursor += citeMatch[0].length;
+          continue;
+        }
+      }
+    }
+
     // Italic (*...*)
     if (text[cursor] === "*" && text[cursor + 1] !== "*" && text[cursor + 1] !== " ") {
       const close = text.indexOf("*", cursor + 1);
@@ -343,7 +491,7 @@ function renderInline(
 
     // Consume plain text until next potential marker
     let next = cursor + 1;
-    while (next < text.length && !/[\\`*_[~]/.test(text[next])) {
+    while (next < text.length && !/[\\`*_[~$!]/.test(text[next])) {
       next += 1;
     }
     nodes.push(text.slice(cursor, next));
@@ -368,6 +516,112 @@ function calloutIcon(kind: CalloutKind): "info" | "ai" | "warning" | "error" {
   }
 }
 
+interface NestedListGroup {
+  ordered: boolean;
+  start: number;
+  entries: NestedListEntry[];
+}
+
+interface NestedListEntry {
+  text: string;
+  checked?: boolean;
+  children: NestedListGroup[];
+}
+
+function buildNestedListTree(
+  items: ReadonlyArray<{ text: string; checked?: boolean; depth?: number; ordered?: boolean }>,
+  rootOrdered: boolean,
+  rootStart: number,
+): NestedListGroup {
+  const root: NestedListGroup = { ordered: rootOrdered, start: rootStart, entries: [] };
+  const stack: Array<{ depth: number; group: NestedListGroup }> = [{ depth: 0, group: root }];
+
+  for (const item of items) {
+    const depth = Math.max(0, item.depth ?? 0);
+    const ordered = item.ordered ?? rootOrdered;
+    while (stack.length > 1 && depth < stack[stack.length - 1].depth) {
+      stack.pop();
+    }
+    const top = stack[stack.length - 1];
+    if (depth > top.depth) {
+      const parentEntry = top.group.entries[top.group.entries.length - 1];
+      if (parentEntry) {
+        const lastChild = parentEntry.children[parentEntry.children.length - 1];
+        if (lastChild && lastChild.ordered === ordered) {
+          const entry: NestedListEntry = { text: item.text, checked: item.checked, children: [] };
+          lastChild.entries.push(entry);
+          stack.push({ depth, group: lastChild });
+          continue;
+        }
+        const childGroup: NestedListGroup = {
+          ordered,
+          start: 1,
+          entries: [{ text: item.text, checked: item.checked, children: [] }],
+        };
+        parentEntry.children.push(childGroup);
+        stack.push({ depth, group: childGroup });
+        continue;
+      }
+    } else if (depth === top.depth && top.group.ordered !== ordered && stack.length > 1) {
+      stack.pop();
+      const parentTop = stack[stack.length - 1];
+      const parentEntry = parentTop.group.entries[parentTop.group.entries.length - 1];
+      if (parentEntry) {
+        const siblingGroup: NestedListGroup = {
+          ordered,
+          start: 1,
+          entries: [{ text: item.text, checked: item.checked, children: [] }],
+        };
+        parentEntry.children.push(siblingGroup);
+        stack.push({ depth, group: siblingGroup });
+        continue;
+      }
+    }
+    top.group.entries.push({ text: item.text, checked: item.checked, children: [] });
+  }
+
+  return root;
+}
+
+function renderListGroup(
+  group: NestedListGroup,
+  keyPrefix: string,
+  handlers: InlineHandlers,
+  nested = false,
+): ReactNode {
+  const ListTag = group.ordered ? "ol" : "ul";
+  return (
+    <ListTag
+      key={keyPrefix}
+      className={`agent-renderer-list ${group.ordered ? "agent-renderer-list--ordered" : ""} ${nested ? "agent-renderer-list--nested" : ""}`}
+      start={group.ordered && group.start !== 1 ? group.start : undefined}
+    >
+      {group.entries.map((entry, idx) => (
+        <li
+          key={`${keyPrefix}-li-${idx}`}
+          className={entry.checked !== undefined ? "agent-renderer-task-item" : undefined}
+        >
+          <span className="agent-renderer-list-item-row">
+            {entry.checked !== undefined && (
+              <span
+                className="agent-renderer-task-box"
+                data-checked={entry.checked ? "true" : "false"}
+                aria-hidden="true"
+              >
+                {entry.checked && handlers.renderIcon("check")}
+              </span>
+            )}
+            <span>{renderInline(entry.text, `${keyPrefix}-it-${idx}`, handlers)}</span>
+          </span>
+          {entry.children.map((child, childIdx) =>
+            renderListGroup(child, `${keyPrefix}-li-${idx}-c-${childIdx}`, handlers, true),
+          )}
+        </li>
+      ))}
+    </ListTag>
+  );
+}
+
 function renderBlock(
   block: AgentDocBlock,
   index: number,
@@ -376,6 +630,9 @@ function renderBlock(
   onOpenSqlInQuery: AgentContentCanvasProps["onOpenSqlInQuery"],
   onRunInTerminal: AgentContentCanvasProps["onRunInTerminal"],
   calloutLabels: Record<CalloutKind, string>,
+  disclosureLabels: { thinking: string; details: string },
+  worktreePath: string | null | undefined,
+  nestingDepth = 0,
 ): ReactNode {
   const key = `b-${index}`;
   switch (block.type) {
@@ -421,11 +678,88 @@ function renderBlock(
           onCopy={onCopy}
         />
       );
+    case "diagram":
+      return (
+        <DiagramBlockCard
+          key={key}
+          code={block.code}
+          unclosed={block.unclosed}
+          onCopy={onCopy}
+        />
+      );
+    case "image":
+      return (
+        <ImageBlockCard
+          key={key}
+          alt={block.alt}
+          src={block.src}
+          worktreePath={worktreePath}
+          onOpenFilePath={handlers.onOpenFilePath}
+        />
+      );
+    case "math":
+      return (
+        <div key={key} className="agent-renderer-math-block">
+          <code>{block.expression}</code>
+        </div>
+      );
+    case "disclosure": {
+      const label = block.summary
+        || (block.kind === "thinking" ? disclosureLabels.thinking : disclosureLabels.details);
+      const renderedBody = block.body
+        ? block.kind === "details" && nestingDepth < 2
+          ? parseAgentDocument(block.body).map((nestedBlock, nestedIdx) =>
+              renderBlock(
+                nestedBlock,
+                nestedIdx,
+                onCopy,
+                handlers,
+                onOpenSqlInQuery,
+                onRunInTerminal,
+                calloutLabels,
+                disclosureLabels,
+                worktreePath,
+                nestingDepth + 1,
+              ),
+            )
+          : block.body
+              .split(/\n{2,}/)
+              .map((para) => para.trim())
+              .filter(Boolean)
+              .map((para, paraIdx) => (
+                <p key={`${key}-db-${paraIdx}`}>
+                  {para.split("\n").map((line, lineIdx) => (
+                    <Fragment key={`${key}-dbl-${paraIdx}-${lineIdx}`}>
+                      {lineIdx > 0 && <br />}
+                      {renderInline(line, `${key}-di-${paraIdx}-${lineIdx}`, handlers)}
+                    </Fragment>
+                  ))}
+                </p>
+              ))
+        : null;
+      return (
+        <details
+          key={key}
+          className="agent-renderer-disclosure"
+          data-kind={block.kind}
+          open={block.unclosed || undefined}
+        >
+          <summary className="agent-renderer-disclosure-summary">
+            <span>{label}</span>
+          </summary>
+          {renderedBody && (
+            <div className="agent-renderer-disclosure-body">
+              {renderedBody}
+            </div>
+          )}
+        </details>
+      );
+    }
     case "callout":
       return (
         <aside key={key} className="agent-renderer-callout" data-kind={block.kind}>
           <div className="agent-renderer-callout-head">
-            <ActionIcon name={calloutIcon(block.kind)} />
+            {handlers.renderIcon(calloutIcon(block.kind))}
             <span>{calloutLabels[block.kind]}</span>
           </div>
           {block.lines.length > 0 && (
@@ -450,32 +784,8 @@ function renderBlock(
         </blockquote>
       );
     case "list": {
-      const ListTag = block.ordered ? "ol" : "ul";
-      return (
-        <ListTag
-          key={key}
-          className={`agent-renderer-list ${block.ordered ? "agent-renderer-list--ordered" : ""}`}
-          start={block.ordered && block.start !== 1 ? block.start : undefined}
-        >
-          {block.items.map((item, itemIdx) => (
-            <li
-              key={`${key}-li-${itemIdx}`}
-              className={item.checked !== undefined ? "agent-renderer-task-item" : undefined}
-            >
-              {item.checked !== undefined && (
-                <span
-                  className="agent-renderer-task-box"
-                  data-checked={item.checked ? "true" : "false"}
-                  aria-hidden="true"
-                >
-                  {item.checked && <ActionIcon name="check" />}
-                </span>
-              )}
-              <span>{renderInline(item.text, `${key}-it-${itemIdx}`, handlers)}</span>
-            </li>
-          ))}
-        </ListTag>
-      );
+      const tree = buildNestedListTree(block.items, block.ordered, block.start);
+      return renderListGroup(tree, key, handlers);
     }
     case "table":
       return (
@@ -520,22 +830,21 @@ export function AgentContentCanvas({
   onLocateTable,
   onOpenSqlInQuery,
   onRunInTerminal,
+  worktreePath,
   className,
 }: AgentContentCanvasProps) {
-  const { t } = useI18n();
+  const { messages, renderIcon } = useAgentRendererHost();
   const blocks = useMemo(() => parseAgentDocument(text), [text]);
   const tableLookup = useMemo(() => buildTableLookup(knownTables), [knownTables]);
   const handlers = useMemo<InlineHandlers>(
-    () => ({ onOpenFilePath, onLocateTable, tableLookup }),
-    [onLocateTable, onOpenFilePath, tableLookup],
+    () => ({ onOpenFilePath, onLocateTable, tableLookup, renderIcon }),
+    [onLocateTable, onOpenFilePath, renderIcon, tableLookup],
   );
-  const calloutLabels: Record<CalloutKind, string> = useMemo(() => ({
-    note: t("agentsWorkspace.renderer.callout.note"),
-    tip: t("agentsWorkspace.renderer.callout.tip"),
-    important: t("agentsWorkspace.renderer.callout.important"),
-    warning: t("agentsWorkspace.renderer.callout.warning"),
-    caution: t("agentsWorkspace.renderer.callout.caution"),
-  }), [t]);
+  const calloutLabels: Record<CalloutKind, string> = messages.callout;
+  const disclosureLabels = useMemo(() => ({
+    thinking: messages.thoughtSummary,
+    details: messages.detailsSummary,
+  }), [messages.detailsSummary, messages.thoughtSummary]);
 
   return (
     <div
@@ -543,7 +852,17 @@ export function AgentContentCanvas({
       data-streaming={isStreaming ? "true" : "false"}
     >
       {blocks.map((block, index) =>
-        renderBlock(block, index, onCopy, handlers, onOpenSqlInQuery, onRunInTerminal, calloutLabels),
+        renderBlock(
+          block,
+          index,
+          onCopy,
+          handlers,
+          onOpenSqlInQuery,
+          onRunInTerminal,
+          calloutLabels,
+          disclosureLabels,
+          worktreePath,
+        ),
       )}
       {isStreaming && <span className="agent-renderer-caret" aria-hidden="true" />}
     </div>

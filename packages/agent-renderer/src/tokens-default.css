@@ -1,0 +1,105 @@
+/* ==========================================================================
+   Standalone Apple HIG Flat Editorial Design Tokens for @nodalstudio/agent-renderer
+   Import this stylesheet in external host apps that do not already define --ds-* tokens.
+   ========================================================================== */
+
+:where(:root, .agent-renderer-root) {
+  --ds-font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  --ds-text-control: 13px;
+  --ds-text-caption: 11.5px;
+  --ds-weight-medium: 500;
+  --ds-weight-emphasis: 600;
+
+  --ds-radius-small: 4px;
+  --ds-radius-control: 7px;
+  --ds-radius-dialog: 12px;
+  --ds-radius-pill: 9999px;
+  --ds-motion-fast: 140ms ease;
+  --ds-layer-popover: 100;
+
+  --ds-focus-ring: 2px solid var(--ds-accent);
+  --ds-focus-inset: -2px;
+
+  /* Light mode semantic tokens (WCAG AA verified) */
+  --ds-window: hsl(220deg 14% 96%);
+  --ds-surface: hsl(0deg 0% 100%);
+  --ds-subtle: hsl(220deg 14% 97%);
+  --ds-field: hsl(0deg 0% 100%);
+  --ds-hover: hsl(220deg 14% 93%);
+  --ds-border: hsl(220deg 12% 82%);
+  --ds-separator: hsl(220deg 12% 90%);
+
+  --ds-text: hsl(220deg 18% 12%);
+  --ds-secondary: hsl(220deg 10% 38%);
+  --ds-tertiary: hsl(220deg 8% 48%);
+
+  --ds-accent: hsl(212deg 92% 42%);
+  --ds-accent-fill: hsl(212deg 94% 48%);
+  --ds-accent-soft: hsl(212deg 92% 48% / 11%);
+  --ds-on-accent: hsl(0deg 0% 100%);
+
+  --ds-positive: hsl(142deg 68% 30%);
+  --ds-positive-soft: hsl(142deg 68% 30% / 11%);
+  --ds-warning: hsl(34deg 88% 36%);
+  --ds-warning-soft: hsl(34deg 88% 36% / 12%);
+  --ds-danger: hsl(0deg 76% 44%);
+  --ds-danger-soft: hsl(0deg 76% 44% / 11%);
+
+  /* Syntax highlighting tokens */
+  --ds-syntax-keyword: hsl(280deg 64% 44%);
+  --ds-syntax-string: hsl(142deg 60% 30%);
+  --ds-syntax-comment: hsl(220deg 8% 52%);
+  --ds-syntax-number: hsl(26deg 82% 40%);
+  --ds-syntax-type: hsl(198deg 78% 34%);
+  --ds-syntax-function: hsl(214deg 84% 42%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(:root, .agent-renderer-root) {
+    --ds-window: hsl(222deg 15% 11%);
+    --ds-surface: hsl(222deg 14% 14%);
+    --ds-subtle: hsl(222deg 14% 17%);
+    --ds-field: hsl(222deg 14% 18%);
+    --ds-hover: hsl(222deg 12% 22%);
+    --ds-border: hsl(222deg 11% 28%);
+    --ds-separator: hsl(222deg 11% 22%);
+
+    --ds-text: hsl(220deg 16% 92%);
+    --ds-secondary: hsl(220deg 10% 68%);
+    --ds-tertiary: hsl(220deg 8% 56%);
+
+    --ds-accent: hsl(212deg 96% 66%);
+    --ds-accent-fill: hsl(212deg 92% 54%);
+    --ds-accent-soft: hsl(212deg 96% 66% / 16%);
+
+    --ds-positive: hsl(142deg 64% 58%);
+    --ds-positive-soft: hsl(142deg 64% 58% / 16%);
+    --ds-warning: hsl(38deg 92% 62%);
+    --ds-warning-soft: hsl(38deg 92% 62% / 16%);
+    --ds-danger: hsl(0deg 84% 66%);
+    --ds-danger-soft: hsl(0deg 84% 66% / 16%);
+
+    --ds-syntax-keyword: hsl(286deg 72% 72%);
+    --ds-syntax-string: hsl(142deg 58% 62%);
+    --ds-syntax-comment: hsl(220deg 10% 54%);
+    --ds-syntax-number: hsl(32deg 88% 68%);
+    --ds-syntax-type: hsl(196deg 76% 64%);
+    --ds-syntax-function: hsl(212deg 92% 70%);
+  }
+}
+
+.ds-modal-root {
+  padding: 0;
+  border: 0;
+  max-width: none;
+  max-height: none;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
+.ds-modal-root::backdrop {
+  background: transparent;
+}

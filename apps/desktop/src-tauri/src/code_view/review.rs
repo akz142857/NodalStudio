@@ -53,13 +53,60 @@ const LANGUAGE_OFFLINE: &str = "codeReviewLanguageOffline";
 #[derive(Default)]
 pub(crate) struct ReviewState(Mutex<ReviewSession>);
 
-#[cfg(not(feature = "mac-app-store"))]
 impl ReviewState {
     pub(crate) fn active_project_root(&self) -> Option<PathBuf> {
         self.0
             .lock()
             .ok()
             .and_then(|session| session.project.as_ref().map(|project| project.root.clone()))
+    }
+
+    /// Resolves a caller-supplied workspace path against backend-authorized project roots
+    /// (the active Code Review project and saved projects in `ProjectCatalog`).
+    /// Never trusts an arbitrary caller-supplied path outside registered workspaces.
+    pub(crate) fn authorized_project_root(
+        &self,
+        app: &AppHandle,
+        requested: Option<&str>,
+    ) -> Option<PathBuf> {
+        let active = self.active_project_root();
+        let req_raw = requested.map(str::trim).filter(|s| !s.is_empty());
+        let Some(req_str) = req_raw else {
+            return active;
+        };
+        if req_str.starts_with("\\\\") || req_str.starts_with("//") {
+            return None;
+        }
+        let req_path = Path::new(req_str);
+        if req_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+
+        let mut authorized_roots = Vec::new();
+        if let Some(root) = active {
+            authorized_roots.push(root);
+        }
+        if let Ok(file) = app
+            .path()
+            .app_data_dir()
+            .map(|dir| dir.join("code-review-projects.json"))
+            && let Ok(_lock) = CATALOG_LOCK.lock()
+            && let Ok(catalog) = ProjectCatalog::load(&file)
+        {
+            authorized_roots.extend(catalog.roots());
+        }
+
+        let req_norm = crate::file_access::normalize_path(req_path);
+        for root in authorized_roots {
+            let root_norm = crate::file_access::normalize_path(&root);
+            if crate::file_access::is_same_or_descendant(&req_norm, &root_norm) {
+                return Some(req_norm);
+            }
+        }
+        None
     }
 }
 

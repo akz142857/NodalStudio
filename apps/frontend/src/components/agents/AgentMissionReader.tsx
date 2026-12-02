@@ -37,6 +37,7 @@ export interface AgentMissionReaderProps {
   onLocateTable?: (table: AgentTableRef) => void;
   onOpenSqlInQuery?: (sql: string) => void;
   onRunInTerminal?: (command: string) => void;
+  worktreePath?: string | null;
 }
 
 export function AgentMissionReader({
@@ -58,11 +59,42 @@ export function AgentMissionReader({
   onLocateTable,
   onOpenSqlInQuery,
   onRunInTerminal,
+  worktreePath,
 }: AgentMissionReaderProps) {
   const { t } = useI18n();
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showRejectInput, setShowRejectInput] = useState(false);
-  const [rejectDraft, setRejectDraft] = useState("");
+
+  const activeDelegationForArtifact = target.kind === "artifact"
+    ? delegations.find((d) => d.artifact?.id === target.artifactId) ?? null
+    : null;
+  const activeArtifact = activeDelegationForArtifact?.artifact ?? null;
+
+  const activeApproval = pendingPlanApproval && !pendingPlanApproval.resolved
+    ? pendingPlanApproval
+    : null;
+
+  const approvalScopeKey = `${target.kind}:${activeApproval?.decisionId ?? ""}`;
+  const [rejectState, setRejectState] = useState<{
+    scope: string;
+    open: boolean;
+    draft: string;
+  }>({ scope: approvalScopeKey, open: false, draft: "" });
+  const showRejectInput = rejectState.scope === approvalScopeKey && rejectState.open;
+  const rejectDraft = rejectState.scope === approvalScopeKey ? rejectState.draft : "";
+  const setShowRejectInput = (next: boolean) => {
+    setRejectState((prev) => ({
+      scope: approvalScopeKey,
+      open: next,
+      draft: prev.scope === approvalScopeKey ? prev.draft : "",
+    }));
+  };
+  const setRejectDraft = (next: string) => {
+    setRejectState((prev) => ({
+      scope: approvalScopeKey,
+      open: prev.scope === approvalScopeKey ? prev.open : true,
+      draft: next,
+    }));
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -80,15 +112,6 @@ export function AgentMissionReader({
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [isFullscreen, onDismiss]);
-
-  const activeDelegationForArtifact = target.kind === "artifact"
-    ? delegations.find((d) => d.artifact?.id === target.artifactId) ?? null
-    : null;
-  const activeArtifact = activeDelegationForArtifact?.artifact ?? null;
-
-  const activeApproval = pendingPlanApproval && !pendingPlanApproval.resolved
-    ? pendingPlanApproval
-    : null;
 
   const deliverableArtifacts = delegations
     .filter((d) => d.artifact !== null)
@@ -216,6 +239,7 @@ export function AgentMissionReader({
           {target.kind === "artifact" && activeArtifact ? (
             <div className="agents-mission-reader-markdown">
               <AgentContentCanvas
+                key={activeArtifact.id}
                 text={activeArtifact.content}
                 isStreaming={false}
                 onCopy={onCopy}
@@ -224,6 +248,7 @@ export function AgentMissionReader({
                 onLocateTable={onLocateTable}
                 onOpenSqlInQuery={onOpenSqlInQuery}
                 onRunInTerminal={onRunInTerminal}
+                worktreePath={worktreePath}
                 className="agents-chat-markdown"
               />
             </div>

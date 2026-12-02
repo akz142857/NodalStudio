@@ -15,6 +15,14 @@
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
+    "paths": {
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "@nodalstudio/agent-renderer": ["../../packages/agent-renderer/src/index.ts"],
+      "@nodalstudio/agent-renderer/core": ["../../packages/agent-renderer/src/core.ts"],
+      "@nodalstudio/agent-renderer/styles.css": ["../../packages/agent-renderer/src/agent-renderer.css"],
+      "@nodalstudio/agent-renderer/tokens.css": ["../../packages/agent-renderer/src/tokens-default.css"]
+    },
     "types": ["vitest/globals", "@testing-library/jest-dom"]
   },
   "include": ["src"]

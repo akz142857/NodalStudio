@@ -304,13 +304,14 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.getByText("Mounted 1 table(s) and sent to Agent.")).toBeTruthy();
     expect(screen.getByLabelText("public.orders")).toBeChecked();
 
-    // Right inspector switches cleanly back to Mission Control showing unified Overview, Changes, Steps, Delegations, and Artifacts
+    // Right inspector switches cleanly back to Mission Control showing Overview standby card and Workspace Changes (without dead empty 0-count sections)
     fireEvent.click(screen.getByRole("tab", { name: "Mission" }));
     expect(screen.getByText("Overview")).toBeTruthy();
-    expect(screen.getByText("Plan Steps")).toBeTruthy();
-    expect(screen.getByText("Delegations")).toBeTruthy();
-    expect(screen.getByText("Artifacts")).toBeTruthy();
+    expect(screen.getByText("No Active Mission")).toBeTruthy();
     expect(screen.getByText("Workspace Changes")).toBeTruthy();
+    expect(screen.queryByText("Plan Steps")).toBeNull();
+    expect(screen.queryByText("Delegations")).toBeNull();
+    expect(screen.queryByText("Artifacts")).toBeNull();
   });
 
   it("builds safe interactive CLI resume commands for shared chat/terminal sessions", () => {

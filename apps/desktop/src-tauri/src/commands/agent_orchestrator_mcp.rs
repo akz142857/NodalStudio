@@ -1981,6 +1981,7 @@ async fn handle_tool_ask_human(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_lines)]
 async fn handle_tool_task_verdict(
     state: &McpInner,
     ctx: &OrchestratorContext,

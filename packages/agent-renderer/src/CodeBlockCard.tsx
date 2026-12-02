@@ -1,16 +1,12 @@
-import type { LanguageSupport } from "@codemirror/language";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useI18n } from "../../../i18n";
-import { ActionIcon } from "../../ActionIcon";
+import { useAgentRendererHost } from "./host-adapter";
 import {
   formatCodeLanguageLabel,
-  getCachedLanguageSupport,
-  highlightCodeToLines,
   isShellLanguage,
   isSqlLanguage,
-  loadLanguageSupport,
   sanitizeShellSnippet,
-} from "./syntax-highlighter";
+  type HighlightedSegment,
+} from "./shell-utils";
 
 const COLLAPSE_LINE_THRESHOLD = 28;
 
@@ -26,12 +22,21 @@ export interface CodeBlockCardProps {
 
 function classifyDiffLine(line: string): "add" | "del" | "hunk" | "meta" | "ctx" {
   if (line.startsWith("@@")) return "hunk";
-  if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ")) {
+  if (
+    line.startsWith("+++ ")
+    || line.startsWith("--- ")
+    || line.startsWith("diff --git ")
+    || line.startsWith("index ")
+  ) {
     return "meta";
   }
   if (line.startsWith("+")) return "add";
   if (line.startsWith("-")) return "del";
   return "ctx";
+}
+
+function plainCodeToLines(code: string): HighlightedSegment[][] {
+  return code.split("\n").map((line) => (line ? [{ text: line }] : []));
 }
 
 export function CodeBlockCard({
@@ -43,51 +48,56 @@ export function CodeBlockCard({
   onOpenSqlInQuery,
   onRunInTerminal,
 }: CodeBlockCardProps) {
-  const { t } = useI18n();
+  const { messages, renderIcon, highlighter } = useAgentRendererHost();
   const normalizedLang = language.trim().toLowerCase();
-  const [loadedSupport, setLoadedSupport] = useState<{ lang: string; support: LanguageSupport | null }>({
-    lang: normalizedLang,
-    support: isDiff ? null : getCachedLanguageSupport(normalizedLang),
-  });
+  const highlightKey = `${normalizedLang}\0${code}`;
+
+  const [asyncHighlight, setAsyncHighlight] = useState<{
+    key: string;
+    lines: HighlightedSegment[][] | null;
+  }>({ key: "", lines: null });
+
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
-  const [prevCodeKey, setPrevCodeKey] = useState(`${normalizedLang}:${code.length}`);
-  const codeKey = `${normalizedLang}:${code.length}`;
-  if (codeKey !== prevCodeKey) {
-    setPrevCodeKey(codeKey);
-    if (expanded) setExpanded(false);
-  }
 
   useEffect(() => () => {
     window.clearTimeout(copyTimerRef.current);
   }, []);
 
-  const support = isDiff
-    ? null
-    : loadedSupport.lang === normalizedLang
-      ? loadedSupport.support
-      : getCachedLanguageSupport(normalizedLang);
+  const syncHighlightedLines = useMemo(() => {
+    if (isDiff || unclosed || !normalizedLang || !highlighter?.highlightSync) {
+      return null;
+    }
+    return highlighter.highlightSync(code, normalizedLang);
+  }, [code, highlighter, isDiff, normalizedLang, unclosed]);
 
   useEffect(() => {
-    if (isDiff || !normalizedLang || getCachedLanguageSupport(normalizedLang)) return;
+    if (isDiff || unclosed || !normalizedLang || syncHighlightedLines || !highlighter?.highlightAsync) {
+      return;
+    }
     let active = true;
-    void loadLanguageSupport(normalizedLang).then((next) => {
+    void highlighter.highlightAsync(code, normalizedLang).then((lines) => {
       if (active) {
-        setLoadedSupport({ lang: normalizedLang, support: next });
+        setAsyncHighlight({ key: highlightKey, lines });
       }
     });
     return () => {
       active = false;
     };
-  }, [isDiff, normalizedLang]);
+  }, [code, highlightKey, highlighter, isDiff, normalizedLang, syncHighlightedLines, unclosed]);
 
   const rawLines = useMemo(() => code.split("\n"), [code]);
-  const highlightedLines = useMemo(
-    () => (isDiff ? null : highlightCodeToLines(code, unclosed ? null : support)),
-    [code, isDiff, support, unclosed],
-  );
+  const highlightedLines = useMemo(() => {
+    if (isDiff) return null;
+    if (syncHighlightedLines) return syncHighlightedLines;
+    if (asyncHighlight.key === highlightKey && asyncHighlight.lines) {
+      return asyncHighlight.lines;
+    }
+    return plainCodeToLines(code);
+  }, [asyncHighlight, code, highlightKey, isDiff, syncHighlightedLines]);
+
   const trimmedSql = useMemo(() => (isSqlLanguage(normalizedLang) ? code.trim() : ""), [code, normalizedLang]);
   const sanitizedShell = useMemo(
     () => (isShellLanguage(normalizedLang) ? sanitizeShellSnippet(code) : ""),
@@ -95,6 +105,8 @@ export function CodeBlockCard({
   );
 
   const lineCount = rawLines.length;
+  const codeScopeKey = `${normalizedLang}:${code.length}`;
+  const expanded = expandedKey === codeScopeKey;
   const collapsible = !unclosed && lineCount > COLLAPSE_LINE_THRESHOLD;
   const visibleLimit = collapsible && !expanded ? COLLAPSE_LINE_THRESHOLD : lineCount;
 
@@ -110,7 +122,7 @@ export function CodeBlockCard({
       <header className="agent-code-card-header">
         <div className="agent-code-card-meta">
           <span className="agent-code-card-lang">
-            {isDiff ? t("codeReview.diff") : formatCodeLanguageLabel(language)}
+            {isDiff ? messages.diff : formatCodeLanguageLabel(language)}
           </span>
           <span className="agent-code-card-lines">{lineCount}L</span>
           {unclosed && (
@@ -124,8 +136,8 @@ export function CodeBlockCard({
               className="agent-code-card-btn agent-code-card-btn--accent"
               onClick={() => onOpenSqlInQuery(trimmedSql)}
             >
-              <ActionIcon name="database" />
-              <span>{t("agentsWorkspace.renderer.openInQuery")}</span>
+              {renderIcon("database")}
+              <span>{messages.openInQuery}</span>
             </button>
           )}
           {!isDiff && !unclosed && sanitizedShell && onRunInTerminal && (
@@ -134,8 +146,8 @@ export function CodeBlockCard({
               className="agent-code-card-btn agent-code-card-btn--accent"
               onClick={() => onRunInTerminal(sanitizedShell)}
             >
-              <ActionIcon name="terminal" />
-              <span>{t("agentsWorkspace.renderer.sendToTerminal")}</span>
+              {renderIcon("terminal")}
+              <span>{messages.sendToTerminal}</span>
             </button>
           )}
           <button
@@ -144,22 +156,22 @@ export function CodeBlockCard({
             aria-pressed={wrapped}
             onClick={() => setWrapped((v) => !v)}
           >
-            {t("agentsWorkspace.renderer.wrap")}
+            {messages.wrap}
           </button>
           <button
             type="button"
             className="agent-code-card-btn"
             onClick={handleCopyClick}
           >
-            <ActionIcon name={copied ? "check" : "copy"} />
-            <span>{copied ? t("agentsWorkspace.renderer.copied") : t("codeReview.copy")}</span>
+            {renderIcon(copied ? "check" : "copy")}
+            <span>{copied ? messages.copied : messages.copy}</span>
           </button>
         </div>
       </header>
 
       <div className="agent-code-card-body">
         {isDiff ? (
-          <div className="agent-diff-lines" role="region" aria-label={t("codeReview.diff")}>
+          <div className="agent-diff-lines" role="region" aria-label={messages.diff}>
             {rawLines.slice(0, visibleLimit).map((line, index) => (
               <div key={index} className="agent-diff-line" data-kind={classifyDiffLine(line)}>
                 <span className="agent-code-gutter" aria-hidden="true">{index + 1}</span>
@@ -192,11 +204,11 @@ export function CodeBlockCard({
           <button
             type="button"
             className="agent-code-card-expand"
-            onClick={() => setExpanded((v) => !v)}
+            onClick={() => setExpandedKey((prev) => (prev === codeScopeKey ? null : codeScopeKey))}
           >
             {expanded
-              ? t("agentsWorkspace.renderer.collapseCode")
-              : t("agentsWorkspace.renderer.expandCode", { count: lineCount - COLLAPSE_LINE_THRESHOLD })}
+              ? messages.collapseCode
+              : messages.expandCode(lineCount - COLLAPSE_LINE_THRESHOLD)}
           </button>
         </footer>
       )}

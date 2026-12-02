@@ -219,11 +219,7 @@ export function extractSessionArtifacts(
   const tasks: ExtractedChecklistItem[] = [];
   const taskIndexByText = new Map<string, number>();
 
-  for (let tIdx = 0; tIdx < texts.length; tIdx += 1) {
-    const raw = texts[tIdx];
-    if (!raw || !raw.trim()) continue;
-    const blocks = parseAgentDocument(raw);
-
+  const scanBlocks = (blocks: ReturnType<typeof parseAgentDocument>, tIdx: number, depth: number) => {
     for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
       const block = blocks[bIdx];
       switch (block.type) {
@@ -239,6 +235,27 @@ export function extractSessionArtifacts(
             scanTextForTableRefs(line, tableLookup, tables, seenTables);
           }
           break;
+        case "disclosure":
+          if (block.kind === "details" && depth < 2) {
+            if (block.summary) {
+              scanTextForFileRefs(block.summary, files, seenFiles);
+              scanTextForTableRefs(block.summary, tableLookup, tables, seenTables);
+            }
+            if (block.body) {
+              scanBlocks(parseAgentDocument(block.body), tIdx, depth + 1);
+            }
+          }
+          break;
+        case "image": {
+          const src = block.src.trim();
+          if (
+            src
+            && !/^(?:data:|blob:|https?:|mailto:|javascript:)/i.test(src)
+          ) {
+            scanTextForFileRefs(`[${block.alt || "image"}](${src})`, files, seenFiles);
+          }
+          break;
+        }
         case "table":
           for (const h of block.headers) {
             scanTextForFileRefs(h, files, seenFiles);
@@ -268,7 +285,7 @@ export function extractSessionArtifacts(
                 } else {
                   taskIndexByText.set(normalizedTask, tasks.length);
                   tasks.push({
-                    id: `task-${tIdx}-${bIdx}-${iIdx}`,
+                    id: `task-${tIdx}-${depth}-${bIdx}-${iIdx}`,
                     text: normalizedTask,
                     checked: item.checked,
                   });
@@ -293,7 +310,7 @@ export function extractSessionArtifacts(
             if (!seenSql.has(trimmed)) {
               seenSql.add(trimmed);
               sqlBlocks.push({
-                id: `sql-${tIdx}-${bIdx}`,
+                id: `sql-${tIdx}-${depth}-${bIdx}`,
                 language: formatCodeLanguageLabel(block.language),
                 sql: trimmed,
                 preview: firstMeaningfulLine(trimmed),
@@ -304,7 +321,7 @@ export function extractSessionArtifacts(
             if (sanitized && !seenCmds.has(sanitized)) {
               seenCmds.add(sanitized);
               commands.push({
-                id: `cmd-${tIdx}-${bIdx}`,
+                id: `cmd-${tIdx}-${depth}-${bIdx}`,
                 language: formatCodeLanguageLabel(block.language),
                 command: sanitized,
                 preview: firstMeaningfulLine(sanitized),
@@ -317,6 +334,12 @@ export function extractSessionArtifacts(
           break;
       }
     }
+  };
+
+  for (let tIdx = 0; tIdx < texts.length; tIdx += 1) {
+    const raw = texts[tIdx];
+    if (!raw || !raw.trim()) continue;
+    scanBlocks(parseAgentDocument(raw), tIdx, 0);
   }
 
   const slicedFiles = files.slice(0, 32);

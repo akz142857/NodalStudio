@@ -1,0 +1,1084 @@
+/* ==========================================================================
+   Agent Canvas Rendering Engine — Apple Editorial Typography, Syntax, Diffs & Callouts
+   ========================================================================== */
+
+.agent-renderer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--ds-text);
+  font-size: var(--ds-text-control);
+  line-height: 1.68;
+  overflow-wrap: anywhere;
+}
+
+.agent-renderer-p {
+  margin: 0;
+}
+
+.agent-renderer-h {
+  margin: 8px 0 0;
+  font-weight: var(--ds-weight-emphasis);
+  letter-spacing: -0.012em;
+  line-height: 1.35;
+  color: var(--ds-text);
+}
+
+.agent-renderer-h1 {
+  font-size: var(--ds-text-subheading);
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--ds-separator);
+}
+
+.agent-renderer-h2 {
+  font-size: var(--ds-text-heading);
+}
+
+.agent-renderer-h3 {
+  font-size: var(--ds-text-body);
+}
+
+.agent-renderer-h4,
+.agent-renderer-h5,
+.agent-renderer-h6 {
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+}
+
+.agent-renderer-inline-code {
+  padding: 1px 5px;
+  border-radius: var(--ds-radius-small);
+  background: color-mix(in srgb, var(--ds-text) 5.5%, transparent);
+  border: 0;
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-text);
+}
+
+.ds-surface .agent-renderer-file-ref,
+.agent-renderer .agent-renderer-file-ref {
+  display: inline;
+  min-height: 0;
+  padding: 1px 5px;
+  border-radius: var(--ds-radius-small);
+  border: 0;
+  background: color-mix(in srgb, var(--ds-accent) 9%, transparent);
+  color: var(--ds-accent);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.ds-surface .agent-renderer-file-ref:hover,
+.agent-renderer .agent-renderer-file-ref:hover {
+  background: color-mix(in srgb, var(--ds-accent) 16%, transparent);
+  color: var(--ds-accent);
+}
+
+.ds-surface .agent-renderer-table-ref,
+.agent-renderer .agent-renderer-table-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  height: auto;
+  padding: 1px 5px;
+  margin: 0 1px;
+  border-radius: var(--ds-radius-small);
+  border: 0;
+  background: color-mix(in srgb, var(--ds-positive) 10%, transparent);
+  color: var(--ds-positive);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: 1.4;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.ds-surface .agent-renderer-table-ref svg,
+.agent-renderer .agent-renderer-table-ref svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.ds-surface .agent-renderer-table-ref code,
+.agent-renderer .agent-renderer-table-ref code {
+  font: inherit;
+  color: inherit;
+}
+
+.ds-surface .agent-renderer-table-ref:hover,
+.agent-renderer .agent-renderer-table-ref:hover {
+  background: color-mix(in srgb, var(--ds-positive) 17%, transparent);
+}
+
+.agent-renderer-link {
+  color: var(--ds-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agent-renderer-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+/* Lists & Task Checklists */
+.agent-renderer-list {
+  margin: 0;
+  padding-inline-start: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agent-renderer-list li::marker {
+  color: var(--ds-tertiary);
+}
+
+.agent-renderer-list--nested {
+  margin-top: 4px;
+  padding-inline-start: 18px;
+}
+
+.agent-renderer-list-item-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.agent-renderer-task-item {
+  list-style: none;
+  margin-inline-start: -20px;
+}
+
+.agent-renderer-list--nested > .agent-renderer-task-item {
+  margin-inline-start: -18px;
+}
+
+.agent-renderer-task-box {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--ds-radius-small);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-on-accent);
+  transform: translateY(2px);
+}
+
+.agent-renderer-task-box[data-checked="true"] {
+  border-color: var(--ds-accent-fill);
+  background: var(--ds-accent-fill);
+}
+
+.agent-renderer-task-box svg {
+  width: 10px;
+  height: 10px;
+}
+
+/* Quotes & GitHub-style Callouts */
+.agent-renderer-quote {
+  margin: 0;
+  padding: 2px 12px;
+  border-inline-start: 2px solid color-mix(in srgb, var(--ds-text) 18%, transparent);
+  color: var(--ds-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-renderer-quote p {
+  margin: 0;
+}
+
+.agent-renderer-callout {
+  padding: 9px 12px;
+  border-radius: var(--ds-radius-control);
+  border: 0;
+  border-inline-start: 3px solid var(--ds-border);
+  background: color-mix(in srgb, var(--ds-text) 3.5%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-renderer-callout[data-kind="note"],
+.agent-renderer-callout[data-kind="important"] {
+  border-inline-start-color: var(--ds-accent-fill);
+  background: color-mix(in srgb, var(--ds-accent-fill) 6%, transparent);
+}
+
+.agent-renderer-callout[data-kind="tip"] {
+  border-inline-start-color: var(--ds-positive-fill);
+  background: color-mix(in srgb, var(--ds-positive-fill) 7%, transparent);
+}
+
+.agent-renderer-callout[data-kind="warning"] {
+  border-inline-start-color: var(--ds-warning);
+  background: color-mix(in srgb, var(--ds-warning) 8%, transparent);
+}
+
+.agent-renderer-callout[data-kind="caution"] {
+  border-inline-start-color: var(--ds-danger-fill);
+  background: color-mix(in srgb, var(--ds-danger-fill) 7%, transparent);
+}
+
+.agent-renderer-callout-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.agent-renderer-callout-head svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.agent-renderer-callout[data-kind="note"] .agent-renderer-callout-head,
+.agent-renderer-callout[data-kind="important"] .agent-renderer-callout-head {
+  color: var(--ds-accent);
+}
+
+.agent-renderer-callout[data-kind="tip"] .agent-renderer-callout-head {
+  color: var(--ds-positive);
+}
+
+.agent-renderer-callout[data-kind="warning"] .agent-renderer-callout-head {
+  color: var(--ds-warning);
+}
+
+.agent-renderer-callout[data-kind="caution"] .agent-renderer-callout-head {
+  color: var(--ds-danger);
+}
+
+.agent-renderer-callout-body p {
+  margin: 0;
+  font-size: var(--ds-text-control);
+  line-height: 1.55;
+}
+
+/* Tables */
+.agent-renderer-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface);
+}
+
+.agent-renderer-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--ds-text-control);
+}
+
+.agent-renderer-table th {
+  padding: 7px 11px;
+  background: color-mix(in srgb, var(--ds-text) 3%, transparent);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  border-bottom: 1px solid var(--ds-separator);
+  white-space: nowrap;
+}
+
+.agent-renderer-table td {
+  padding: 7px 11px;
+  border-top: 1px solid var(--ds-separator);
+  vertical-align: top;
+}
+
+.agent-renderer-table tbody tr:first-child td {
+  border-top: 0;
+}
+
+.agent-renderer-hr {
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--ds-separator);
+}
+
+/* Specialized Code & Unified Diff Cards */
+.agent-code-card {
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-text) 2%, var(--ds-surface));
+  overflow: hidden;
+}
+
+.agent-code-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px 5px 12px;
+  border-bottom: 1px solid var(--ds-separator);
+  background: color-mix(in srgb, var(--ds-text) 3.5%, transparent);
+}
+
+.agent-code-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.agent-code-card-lang {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.agent-code-card-lines {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-code-card-live {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-positive-fill);
+  animation: agent-renderer-pulse 1.2s ease-in-out infinite;
+}
+
+.agent-code-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ds-surface .agent-code-card-btn,
+.agent-code-card-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+}
+
+.ds-surface .agent-code-card-btn svg,
+.agent-code-card-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.ds-surface .agent-code-card-btn:hover,
+.ds-surface .agent-code-card-btn[aria-pressed="true"],
+.agent-code-card-btn:hover,
+.agent-code-card-btn[aria-pressed="true"] {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.ds-surface .agent-code-card-btn--accent,
+.agent-code-card-btn--accent {
+  color: var(--ds-accent);
+  background: color-mix(in srgb, var(--ds-accent) 10%, transparent);
+  border: 0;
+}
+
+.ds-surface .agent-code-card-btn--accent:hover,
+.agent-code-card-btn--accent:hover {
+  background: color-mix(in srgb, var(--ds-accent) 17%, transparent);
+  color: var(--ds-accent);
+}
+
+.agent-code-card-body {
+  overflow-x: auto;
+  padding: 8px 0;
+}
+
+.agent-code-pre {
+  margin: 0;
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: 1.58;
+  color: var(--ds-text);
+}
+
+.agent-code-row,
+.agent-diff-line {
+  display: grid;
+  grid-template-columns: 3.1rem minmax(0, 1fr);
+  padding: 0 12px 0 0;
+  min-width: max-content;
+}
+
+.agent-code-card[data-wrapped="true"] .agent-code-row,
+.agent-code-card[data-wrapped="true"] .agent-diff-line {
+  min-width: 0;
+}
+
+.agent-code-card[data-wrapped="true"] .agent-code-line-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-code-gutter {
+  padding-inline-end: 12px;
+  text-align: right;
+  user-select: none;
+  color: var(--ds-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-code-line-text {
+  white-space: pre;
+}
+
+/* Unified Diff Tints */
+.agent-diff-lines {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: 1.58;
+}
+
+.agent-diff-line[data-kind="add"] {
+  background: var(--ds-positive-soft);
+  color: var(--ds-positive);
+}
+
+.agent-diff-line[data-kind="del"] {
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+}
+
+.agent-diff-line[data-kind="hunk"] {
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agent-diff-line[data-kind="meta"] {
+  color: var(--ds-tertiary);
+}
+
+/* Lezer Class Highlighter Token Mapping -> Nodal Studio Semantic Palette */
+.agent-code-pre .tok-keyword,
+.agent-code-pre .tok-controlKeyword,
+.agent-code-pre .tok-definitionKeyword,
+.agent-code-pre .tok-moduleKeyword {
+  color: var(--ds-syntax-keyword);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agent-code-pre .tok-string,
+.agent-code-pre .tok-string2 {
+  color: var(--ds-syntax-string);
+}
+
+.agent-code-pre .tok-number,
+.agent-code-pre .tok-bool,
+.agent-code-pre .tok-atom,
+.agent-code-pre .tok-null {
+  color: var(--ds-syntax-number);
+}
+
+.agent-code-pre .tok-comment,
+.agent-code-pre .tok-lineComment,
+.agent-code-pre .tok-blockComment {
+  color: var(--ds-tertiary);
+  font-style: italic;
+}
+
+.agent-code-pre .tok-typeName,
+.agent-code-pre .tok-className,
+.agent-code-pre .tok-namespace {
+  color: var(--ds-syntax-type);
+}
+
+.agent-code-pre .tok-variableName2,
+.agent-code-pre .tok-propertyName,
+.agent-code-pre .tok-function {
+  color: var(--ds-syntax-function);
+}
+
+.agent-code-card-footer {
+  border-top: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+  display: flex;
+  justify-content: center;
+}
+
+.ds-surface .agent-code-card-expand,
+.agent-code-card-expand {
+  width: 100%;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+}
+
+.ds-surface .agent-code-card-expand:hover,
+.agent-code-card-expand:hover {
+  background: var(--ds-hover);
+}
+
+.ds-surface .agent-code-card-expand:focus-visible,
+.agent-code-card-expand:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
+
+/* Live Streaming Caret */
+.agent-renderer-caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-accent-fill);
+  animation: agent-renderer-pulse 900ms ease-in-out infinite;
+}
+
+@keyframes agent-renderer-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.25;
+  }
+}
+
+:root[data-reduce-motion="true"] .agent-code-card-live,
+:root[data-reduce-motion="true"] .agent-renderer-caret,
+:root[data-reduce-motion="true"] .agent-thinking-block[data-streaming="true"] .agent-thinking-dot {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-code-card-live,
+  .agent-renderer-caret,
+  .agent-thinking-block[data-streaming="true"] .agent-thinking-dot {
+    animation: none;
+  }
+}
+
+/* ==========================================================================
+   Unified Content Blocks: Thinking, Disclosure, Math, Citations, Diagrams & Images
+   ========================================================================== */
+
+.agent-thinking-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ds-surface .agent-thinking-toggle,
+.agent-thinking-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 7px 0 6px;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.ds-surface .agent-thinking-toggle:hover,
+.agent-thinking-toggle:hover {
+  background: color-mix(in srgb, var(--ds-text) 5%, transparent);
+  color: var(--ds-text);
+}
+
+.agent-thinking-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-tertiary);
+  flex: none;
+}
+
+.agent-thinking-block[data-streaming="true"] .agent-thinking-dot {
+  background: var(--ds-accent-fill);
+  animation: agent-renderer-pulse 1.1s ease-in-out infinite;
+}
+
+.agent-thinking-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ds-tertiary);
+  transition: transform var(--ds-motion-fast);
+}
+
+.agent-thinking-chevron svg {
+  width: 11px;
+  height: 11px;
+}
+
+.agent-thinking-chevron[data-open="true"] {
+  transform: rotate(180deg);
+}
+
+.agent-thinking-body {
+  padding: 6px 12px;
+  border-inline-start: 2px solid var(--ds-separator);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  line-height: 1.58;
+}
+
+.agent-thinking-body p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Inline & Display Math + Citation Badges + Disclosure */
+.agent-renderer-math-inline {
+  padding: 0 4px;
+  border-radius: var(--ds-radius-small);
+  background: color-mix(in srgb, var(--ds-text) 4%, transparent);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-text);
+}
+
+.agent-renderer-math-block {
+  padding: 10px 14px;
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-text) 3%, transparent);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.agent-renderer-math-block code {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-control);
+  color: var(--ds-text);
+  white-space: pre;
+}
+
+.agent-renderer-citation {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  margin-inline: 1px;
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-accent-fill) 11%, transparent);
+  color: var(--ds-accent);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1;
+  vertical-align: super;
+}
+
+.agent-renderer-disclosure {
+  border-inline-start: 2px solid var(--ds-separator);
+  padding-inline-start: 10px;
+}
+
+.agent-renderer-disclosure-summary {
+  cursor: pointer;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-secondary);
+  user-select: none;
+  padding: 2px 6px;
+  margin-inline-start: -6px;
+  border-radius: var(--ds-radius-small);
+}
+
+.agent-renderer-disclosure-summary:hover {
+  color: var(--ds-text);
+  background: var(--ds-hover);
+}
+
+.agent-renderer-disclosure-body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: 1.55;
+}
+
+.agent-renderer-disclosure-body p {
+  margin: 0;
+}
+
+/* Native Offline SVG Diagrams (Flowchart / Sequence / ER / State) */
+.agent-diagram-card {
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-text) 1.5%, var(--ds-surface));
+  overflow: hidden;
+}
+
+.agent-diagram-stage {
+  padding: 14px 12px;
+  overflow-x: auto;
+  display: flex;
+}
+
+.agent-diagram-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  margin: auto;
+}
+
+.agent-diagram-node rect,
+.agent-diagram-node polygon,
+.agent-diagram-node ellipse,
+.agent-diagram-node path {
+  fill: var(--ds-surface);
+  stroke: var(--ds-border);
+  stroke-width: 1.3;
+}
+
+.agent-diagram-node--decision polygon {
+  fill: color-mix(in srgb, var(--ds-accent) 9%, var(--ds-surface));
+  stroke: color-mix(in srgb, var(--ds-accent) 52%, var(--ds-border));
+}
+
+.agent-diagram-node--db path,
+.agent-diagram-node--db ellipse {
+  fill: color-mix(in srgb, var(--ds-positive) 8%, var(--ds-surface));
+  stroke: color-mix(in srgb, var(--ds-positive) 48%, var(--ds-border));
+}
+
+.agent-diagram-node--terminal circle {
+  fill: var(--ds-text);
+  stroke: var(--ds-surface);
+  stroke-width: 2;
+}
+
+.agent-diagram-node text {
+  fill: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agent-diagram-edge path,
+.agent-diagram-edge line {
+  fill: none;
+  stroke: var(--ds-secondary);
+}
+
+.agent-diagram-arrow {
+  fill: var(--ds-secondary);
+}
+
+.agent-diagram-edge-label rect {
+  fill: var(--ds-surface);
+  stroke: var(--ds-border);
+  stroke-width: 1;
+}
+
+.agent-diagram-edge-label text,
+.agent-diagram-seq-label {
+  fill: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agent-diagram-lifeline {
+  stroke: var(--ds-border);
+  stroke-dasharray: 4 4;
+  stroke-width: 1;
+}
+
+.agent-diagram-er-box {
+  fill: var(--ds-surface);
+  stroke: none;
+}
+
+.agent-diagram-er-head {
+  fill: color-mix(in srgb, var(--ds-accent) 10%, var(--ds-surface));
+  stroke: none;
+}
+
+.agent-diagram-er-sep {
+  stroke: var(--ds-separator);
+  stroke-width: 1;
+}
+
+.agent-diagram-er-frame {
+  fill: none;
+  stroke: var(--ds-border);
+  stroke-width: 1.3;
+}
+
+.agent-diagram-er-title {
+  fill: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agent-diagram-er-attr {
+  fill: var(--ds-secondary);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+}
+
+/* Inline Image Preview + Fullscreen Lightbox */
+.agent-image-card {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ds-surface .agent-image-trigger,
+.agent-image-trigger {
+  padding: 0;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-text) 2%, var(--ds-surface));
+  overflow: hidden;
+  cursor: zoom-in;
+  display: inline-flex;
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.agent-image-img {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+}
+
+.agent-image-caption {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agent-image-fallback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-text) 2.5%, transparent);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agent-image-fallback svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.agent-image-fallback-copy {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.agent-image-fallback-copy strong {
+  color: var(--ds-text);
+  font-weight: var(--ds-weight-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-image-fallback-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--ds-layer-popover, 100);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 46px 24px 20px;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--ds-window) 64%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.agent-lightbox-sheet {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--ds-text) 10%, var(--ds-separator));
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+}
+
+.agent-lightbox-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--ds-separator);
+  font-size: var(--ds-text-control);
+  color: var(--ds-text);
+}
+
+.agent-lightbox-head strong {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-lightbox-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ds-surface .agent-lightbox-close,
+.agent-lightbox-close {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--ds-radius-pill);
+  background: transparent;
+  color: var(--ds-tertiary);
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.ds-surface .agent-lightbox-close:hover,
+.agent-lightbox-close:hover {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.ds-surface .agent-lightbox-close svg,
+.agent-lightbox-close svg {
+  width: 13px;
+  height: 13px;
+}
+
+.agent-lightbox-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 24px;
+  display: flex;
+}
+
+.agent-lightbox-img {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--ds-radius-control);
+}
+
+
+/* Default built-in Tool Trace Bar (when host does not provide renderToolTrace) */
+.agent-tool-trace {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agent-tool-trace-label {
+  font-weight: var(--ds-weight-medium);
+}
+
+.agent-tool-trace-items {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.agent-tool-trace-pill {
+  padding: 1px 6px;
+  border-radius: var(--ds-radius-small);
+  background: color-mix(in srgb, var(--ds-text) 5%, transparent);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agent-tool-trace-more {
+  color: var(--ds-tertiary);
+}
+
+/* Standalone fallbacks for turn error and image fallback link */
+.agents-chat-error {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-danger) 8%, transparent);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-danger);
+}
+
+.agents-orch-inline-link {
+  flex: none;
+  border: 0;
+  padding: 2px 6px;
+  border-radius: var(--ds-radius-small);
+  background: transparent;
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+}
+
+.agents-orch-inline-link:hover {
+  background: var(--ds-accent-soft);
+}

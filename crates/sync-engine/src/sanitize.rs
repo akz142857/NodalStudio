@@ -169,6 +169,18 @@ pub fn canonical_digest(value: &Value) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+const MAX_SYNC_THINKING_CHARS: usize = 4_096;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 /// Outbound sanitization for `workspace_records` `payload_json` before leaving the device.
 /// Rejects malformed JSON by returning `None`.
 pub fn sanitize_workspace_payload_outbound(
@@ -193,6 +205,13 @@ pub fn sanitize_workspace_payload_outbound(
                 obj.insert("deviceWorktreePath".into(), Value::Null);
             }
         }
+        "agent_run" => {
+            // Keep verbose chain-of-thought reasoning device-local so large thinking traces
+            // cannot push sync delta batches or checkpoints over size limits.
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("thinkingText");
+            }
+        }
         _ => {}
     }
     Some(canonicalize_json(&val))
@@ -206,6 +225,8 @@ pub fn sanitize_workspace_payload_outbound(
 ///   otherwise forces `confirmedHost = null`, and forces canonical `credentialRef`.
 /// - For `agent_task`: NEVER trusts remote `deviceWorktreePath`; preserves local path if present,
 ///   otherwise forces `null`.
+/// - For `agent_run`: preserves local `thinkingText` when present, otherwise caps any remote
+///   `thinkingText` to `MAX_SYNC_THINKING_CHARS`.
 pub fn sanitize_workspace_payload_inbound(
     entity_type: &str,
     record_key: &str,
@@ -240,6 +261,26 @@ pub fn sanitize_workspace_payload_inbound(
                     .and_then(Value::as_str)
                     .map_or(Value::Null, |path| Value::String(path.to_owned()));
                 obj.insert("deviceWorktreePath".into(), local_path);
+            }
+        }
+        "agent_run" => {
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(local_thinking) = local_payload
+                    .and_then(|loc| loc.get("thinkingText"))
+                    .and_then(Value::as_str)
+                {
+                    obj.insert(
+                        "thinkingText".into(),
+                        Value::String(local_thinking.to_owned()),
+                    );
+                } else if let Some(remote_thinking) =
+                    obj.get("thinkingText").and_then(Value::as_str)
+                {
+                    obj.insert(
+                        "thinkingText".into(),
+                        Value::String(truncate_chars(remote_thinking, MAX_SYNC_THINKING_CHARS)),
+                    );
+                }
             }
         }
         _ => {}
@@ -346,5 +387,44 @@ mod tests {
         let a = json!({"b": 2, "a": {"y": 1, "x": 0}});
         let b = json!({"a": {"x": 0, "y": 1}, "b": 2});
         assert_eq!(canonical_digest(&a), canonical_digest(&b));
+    }
+
+    #[test]
+    fn agent_run_sanitization_strips_outbound_thinking_and_preserves_local_on_inbound() {
+        let raw = json!({
+            "id": "run_1",
+            "thinkingText": "very long local trace",
+            "toolsUsed": ["read_file"],
+            "durationMs": 1200
+        })
+        .to_string();
+        let outbound = sanitize_workspace_payload_outbound("agent_run", "run_1", &raw).unwrap();
+        assert!(outbound.get("thinkingText").is_none());
+        assert_eq!(outbound["durationMs"], 1200);
+
+        let local = json!({ "id": "run_1", "thinkingText": "local trace" });
+        let inbound = sanitize_workspace_payload_inbound(
+            "agent_run",
+            "run_1",
+            &outbound,
+            Some(&local),
+            false,
+        );
+        assert_eq!(inbound["thinkingText"], "local trace");
+
+        let oversized_remote = json!({
+            "id": "run_2",
+            "thinkingText": "x".repeat(MAX_SYNC_THINKING_CHARS + 500)
+        });
+        let inbound_capped = sanitize_workspace_payload_inbound(
+            "agent_run",
+            "run_2",
+            &oversized_remote,
+            None,
+            false,
+        );
+        let capped_str = inbound_capped["thinkingText"].as_str().unwrap();
+        assert!(capped_str.chars().count() <= MAX_SYNC_THINKING_CHARS + 1);
+        assert!(capped_str.ends_with('…'));
     }
 }

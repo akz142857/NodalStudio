@@ -327,23 +327,52 @@ export async function listAgentRuns(repoKey: string): Promise<AgentRunRecord[]> 
   return parsed.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
 
+export const MAX_PERSISTED_THINKING_CHARS = 24_000;
+const MAX_PERSISTED_TOOLS = 20;
+
+function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
+  let thinkingText = run.thinkingText;
+  if (typeof thinkingText === "string") {
+    const trimmed = thinkingText.trim();
+    if (!trimmed) {
+      thinkingText = undefined;
+    } else if (trimmed.length > MAX_PERSISTED_THINKING_CHARS) {
+      thinkingText = `${trimmed.slice(0, MAX_PERSISTED_THINKING_CHARS)}…`;
+    } else {
+      thinkingText = trimmed;
+    }
+  }
+  const toolsUsed = Array.isArray(run.toolsUsed) && run.toolsUsed.length > 0
+    ? run.toolsUsed.slice(0, MAX_PERSISTED_TOOLS)
+    : undefined;
+  if (thinkingText === run.thinkingText && toolsUsed === run.toolsUsed) {
+    return run;
+  }
+  return {
+    ...run,
+    thinkingText,
+    toolsUsed,
+  };
+}
+
 export async function saveAgentRun(run: AgentRunRecord): Promise<void> {
+  const sanitized = sanitizeRunForPersistence(run);
   if (!isDesktopRecordStoreAvailable()) {
-    let map = memoryRuns.get(run.repoKey);
+    let map = memoryRuns.get(sanitized.repoKey);
     if (!map) {
       map = new Map();
-      memoryRuns.set(run.repoKey, map);
+      memoryRuns.set(sanitized.repoKey, map);
     }
-    map.set(run.id, run);
+    map.set(sanitized.id, sanitized);
     notifyAgentRecordsChanged();
     return;
   }
   await upsertWorkspaceRecord({
     entityType: "agent_run",
-    scopeKey: run.repoKey,
-    recordKey: run.id,
-    status: run.status === "completed" ? "resolved" : "open",
-    payloadJson: JSON.stringify(run),
+    scopeKey: sanitized.repoKey,
+    recordKey: sanitized.id,
+    status: sanitized.status === "completed" ? "resolved" : "open",
+    payloadJson: JSON.stringify(sanitized),
   });
   notifyAgentRecordsChanged();
 }

@@ -37,6 +37,7 @@
     "@json-render/core": "^0.21.3",
     "@json-render/react": "^0.21.3",
     "@lezer/highlight": "^1.2.3",
+    "@nodalstudio/agent-renderer": "workspace:*",
     "@tanstack/react-query": "^5.90.21",
     "@tauri-apps/api": "^2.10.1",
     "@xterm/addon-fit": "^0.11.0",

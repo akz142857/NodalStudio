@@ -1,13 +1,16 @@
 //! Structured streaming CLI driver for locally installed coding agents
 //! (`claude`, `codex`, `opencode`) — reuses local subscriptions with zero API keys.
 
+use base64::Engine as _;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 #[cfg(not(feature = "mac-app-store"))]
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "mac-app-store"))]
 use std::collections::HashMap;
-#[cfg(not(feature = "mac-app-store"))]
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 #[cfg(not(feature = "mac-app-store"))]
 use std::process::Stdio;
 #[cfg(not(feature = "mac-app-store"))]
@@ -93,7 +96,7 @@ pub(crate) struct RunAgentCliTurnInput {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentCliEventPayload {
     pub request_id: String,
-    pub kind: String, // "session" | "delta" | "tool" | "done" | "error"
+    pub kind: String, // "session" | "delta" | "thinking" | "tool" | "done" | "error"
     pub text: Option<String>,
     pub tool_name: Option<String>,
     pub provider_session_id: Option<String>,
@@ -105,8 +108,43 @@ pub(crate) struct AgentCliTurnResult {
     pub request_id: String,
     pub provider_session_id: Option<String>,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_used: Vec<String>,
     pub exit_code: Option<i32>,
     pub completed_at: String,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Default)]
+struct CliParseState {
+    saw_claude_thinking_delta: bool,
+    saw_claude_text_delta: bool,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+const MAX_TURN_THINKING_CHARS: usize = 24_000;
+#[cfg(not(feature = "mac-app-store"))]
+const MAX_TURN_TOOLS: usize = 20;
+
+#[cfg(not(feature = "mac-app-store"))]
+fn append_bounded_thinking(buf: &mut String, buf_chars: &mut usize, chunk: &str) {
+    if chunk.is_empty() || *buf_chars >= MAX_TURN_THINKING_CHARS {
+        return;
+    }
+    let remaining = MAX_TURN_THINKING_CHARS - *buf_chars;
+    let mut count = 0usize;
+    for ch in chunk.chars() {
+        if count >= remaining {
+            buf.push('…');
+            *buf_chars = MAX_TURN_THINKING_CHARS;
+            return;
+        }
+        buf.push(ch);
+        count += 1;
+    }
+    *buf_chars += count;
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -114,6 +152,17 @@ fn delta_event(request_id: &str, text: String) -> AgentCliEventPayload {
     AgentCliEventPayload {
         request_id: request_id.into(),
         kind: "delta".into(),
+        text: Some(text),
+        tool_name: None,
+        provider_session_id: None,
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn thinking_event(request_id: &str, text: String) -> AgentCliEventPayload {
+    AgentCliEventPayload {
+        request_id: request_id.into(),
+        kind: "thinking".into(),
         text: Some(text),
         tool_name: None,
         provider_session_id: None,
@@ -366,26 +415,54 @@ pub(crate) fn prepare_cli_launch(
 fn parse_claude_json(
     request_id: &str,
     val: &serde_json::Value,
+    state: &mut CliParseState,
     events: &mut Vec<AgentCliEventPayload>,
 ) {
-    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if kind == "content_block_delta"
-        && let Some(text) = val
+    let raw_kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let inner = if raw_kind == "stream_event" {
+        val.get("event").unwrap_or(val)
+    } else {
+        val
+    };
+    let kind = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "content_block_delta" {
+        if let Some(thinking) = inner
+            .get("delta")
+            .and_then(|d| d.get("thinking"))
+            .and_then(|t| t.as_str())
+            && !thinking.is_empty()
+        {
+            state.saw_claude_thinking_delta = true;
+            events.push(thinking_event(request_id, thinking.into()));
+        }
+        if let Some(text) = inner
             .get("delta")
             .and_then(|d| d.get("text"))
             .and_then(|t| t.as_str())
-        && !text.is_empty()
-    {
-        events.push(delta_event(request_id, text.into()));
+            && !text.is_empty()
+        {
+            state.saw_claude_text_delta = true;
+            events.push(delta_event(request_id, text.into()));
+        }
     } else if kind == "assistant"
-        && let Some(items) = val
+        && let Some(items) = inner
             .get("message")
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_array())
     {
         for item in items {
             let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if item_type == "text"
+            if item_type == "thinking"
+                && !state.saw_claude_thinking_delta
+                && let Some(thinking) = item
+                    .get("thinking")
+                    .or_else(|| item.get("text"))
+                    .and_then(|v| v.as_str())
+                && !thinking.is_empty()
+            {
+                events.push(thinking_event(request_id, format!("{thinking}\n")));
+            } else if item_type == "text"
+                && !state.saw_claude_text_delta
                 && let Some(text) = item.get("text").and_then(|v| v.as_str())
                 && !text.is_empty()
             {
@@ -396,8 +473,11 @@ fn parse_claude_json(
                 events.push(tool_event(request_id, name.into()));
             }
         }
+        // Reset per-assistant-message delta flags for subsequent multi-step tool turns.
+        state.saw_claude_thinking_delta = false;
+        state.saw_claude_text_delta = false;
     } else if kind == "result"
-        && let Some(result_text) = val.get("result").and_then(|v| v.as_str())
+        && let Some(result_text) = inner.get("result").and_then(|v| v.as_str())
         && !result_text.is_empty()
     {
         events.push(AgentCliEventPayload {
@@ -421,7 +501,33 @@ fn parse_codex_json(
         && let Some(item) = val.get("item")
     {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if (item_type == "agent_message" || item_type == "message")
+        if item_type == "reasoning" {
+            let direct = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let summary = direct.or_else(|| {
+                item.get("summary").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            entry
+                                .as_str()
+                                .or_else(|| entry.get("text").and_then(|t| t.as_str()))
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            });
+            if let Some(reasoning_text) = summary
+                && !reasoning_text.is_empty()
+            {
+                events.push(thinking_event(request_id, format!("{reasoning_text}\n")));
+            }
+        } else if (item_type == "agent_message" || item_type == "message")
             && let Some(text) = item.get("text").and_then(|v| v.as_str())
             && !text.is_empty()
         {
@@ -476,7 +582,17 @@ fn parse_opencode_json(
 ) {
     if let Some(part) = val.get("part") {
         let part_type = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if part_type == "text"
+        if matches!(part_type, "reasoning" | "thinking")
+            && let Some(text) = part.get("text").and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            let formatted = if text.ends_with('\n') {
+                text.to_owned()
+            } else {
+                format!("{text}\n")
+            };
+            events.push(thinking_event(request_id, formatted));
+        } else if part_type == "text"
             && let Some(text) = part.get("text").and_then(|v| v.as_str())
             && !text.is_empty()
         {
@@ -497,21 +613,45 @@ fn parse_opencode_json(
 fn parse_antigravity_json(
     request_id: &str,
     val: &serde_json::Value,
+    state: &mut CliParseState,
     events: &mut Vec<AgentCliEventPayload>,
 ) {
     let Some(event_name) = val.get("event").and_then(|v| v.as_str()) else {
-        parse_claude_json(request_id, val, events);
+        parse_claude_json(request_id, val, state, events);
         return;
     };
 
     if event_name == "step_update" {
         let step = val.get("step_update").unwrap_or(val);
-        let step_type = step.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+        let step_type = step
+            .get("step_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_thought_step = step_type.contains("thought")
+            || step_type.contains("thinking")
+            || step_type.contains("reasoning");
+        let mut emitted_thought = false;
+        if let Some(thought) = step
+            .get("thought_delta")
+            .or_else(|| step.get("thinking_delta"))
+            .and_then(|v| v.as_str())
+            && !thought.is_empty()
+        {
+            events.push(thinking_event(request_id, thought.into()));
+            emitted_thought = true;
+        }
         if step_type != "user_input"
             && let Some(text) = step.get("text_delta").and_then(|v| v.as_str())
             && !text.is_empty()
         {
-            events.push(delta_event(request_id, text.into()));
+            if is_thought_step {
+                if !emitted_thought {
+                    events.push(thinking_event(request_id, text.into()));
+                }
+            } else {
+                events.push(delta_event(request_id, text.into()));
+            }
         }
         if let Some(tool_name) = step.get("tool_name").and_then(|v| v.as_str())
             && !tool_name.is_empty()
@@ -550,10 +690,11 @@ fn parse_antigravity_json(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-pub(crate) fn parse_cli_output_line(
+fn parse_cli_output_line_with_state(
     request_id: &str,
     tool: AgentNativeToolKind,
     line: &str,
+    state: &mut CliParseState,
 ) -> Vec<AgentCliEventPayload> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -584,13 +725,25 @@ pub(crate) fn parse_cli_output_line(
     }
 
     match tool {
-        AgentNativeToolKind::ClaudeCode => parse_claude_json(request_id, &val, &mut events),
-        AgentNativeToolKind::Antigravity => parse_antigravity_json(request_id, &val, &mut events),
+        AgentNativeToolKind::ClaudeCode => parse_claude_json(request_id, &val, state, &mut events),
+        AgentNativeToolKind::Antigravity => {
+            parse_antigravity_json(request_id, &val, state, &mut events);
+        }
         AgentNativeToolKind::Codex => parse_codex_json(request_id, &val, &mut events),
         AgentNativeToolKind::Opencode => parse_opencode_json(request_id, &val, &mut events),
     }
 
     events
+}
+
+#[cfg(test)]
+pub(crate) fn parse_cli_output_line(
+    request_id: &str,
+    tool: AgentNativeToolKind,
+    line: &str,
+) -> Vec<AgentCliEventPayload> {
+    let mut state = CliParseState::default();
+    parse_cli_output_line_with_state(request_id, tool, line, &mut state)
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -821,8 +974,12 @@ pub(crate) async fn execute_cli_turn_internal(
 
     let mut reader = BufReader::new(stdout).lines();
     let mut accumulated = String::new();
+    let mut accumulated_thinking = String::new();
+    let mut accumulated_thinking_chars: usize = 0;
+    let mut tools_used: Vec<String> = Vec::new();
     let mut fallback_done_text: Option<String> = None;
     let mut latest_session_id = provider_session_id;
+    let mut parse_state = CliParseState::default();
 
     loop {
         tokio::select! {
@@ -844,12 +1001,22 @@ pub(crate) async fn execute_cli_turn_internal(
             next_line = reader.next_line() => {
                 match next_line {
                     Ok(Some(line)) => {
-                        for ev in parse_cli_output_line(&request_id, tool, &line) {
+                        for ev in parse_cli_output_line_with_state(&request_id, tool, &line, &mut parse_state) {
                             if let Some(ref sid) = ev.provider_session_id {
                                 latest_session_id = Some(sid.clone());
                             }
                             if ev.kind == "delta" && let Some(ref txt) = ev.text {
                                 accumulated.push_str(txt);
+                            } else if ev.kind == "thinking" && let Some(ref txt) = ev.text {
+                                append_bounded_thinking(
+                                    &mut accumulated_thinking,
+                                    &mut accumulated_thinking_chars,
+                                    txt,
+                                );
+                            } else if ev.kind == "tool" && let Some(ref name) = ev.tool_name {
+                                if !tools_used.contains(name) && tools_used.len() < MAX_TURN_TOOLS {
+                                    tools_used.push(name.clone());
+                                }
                             } else if ev.kind == "done" && let Some(ref txt) = ev.text {
                                 fallback_done_text = Some(txt.clone());
                             }
@@ -912,10 +1079,13 @@ pub(crate) async fn execute_cli_turn_internal(
     // Keep temp MCP config files alive until child process has exited.
     drop(prepared);
 
+    let thinking_trimmed = accumulated_thinking.trim().to_owned();
     Ok(AgentCliTurnResult {
         request_id,
         provider_session_id: latest_session_id,
         content: final_content,
+        thinking_text: (!thinking_trimmed.is_empty()).then_some(thinking_trimmed),
+        tools_used,
         exit_code: status.code(),
         completed_at: Utc::now().to_rfc3339(),
     })
@@ -1009,6 +1179,336 @@ pub(crate) fn cancel_agent_cli_turn(
         }
         Ok(false)
     }
+}
+
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const PREVIEW_ACCESS_DENIED: &str =
+    "permission_denied::Image preview is restricted to authorized project workspaces.";
+
+fn preview_image_extension_allowed(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
+fn sniff_preview_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err("invalid_input::Malformed percent-encoding in image URI.".into());
+            }
+            let Some(hi) = hex_nibble(bytes[idx + 1]) else {
+                return Err("invalid_input::Malformed percent-encoding in image URI.".into());
+            };
+            let Some(lo) = hex_nibble(bytes[idx + 2]) else {
+                return Err("invalid_input::Malformed percent-encoding in image URI.".into());
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err("invalid_input::Invalid NUL byte in image path.".into());
+            }
+            out.push(decoded);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid_input::Invalid UTF-8 in image URI.".into())
+}
+
+fn parse_preview_image_path(image_path: &str) -> Result<PathBuf, String> {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return Err("invalid_input::Image path is empty.".into());
+    }
+    // Strip URL fragment and query before path/extension handling.
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_hash.split('?').next().unwrap_or(without_hash);
+    if without_query.is_empty() {
+        return Err("invalid_input::Image path is empty.".into());
+    }
+
+    let lower = without_query.to_ascii_lowercase();
+    let parsed_str = if lower.starts_with("file://") {
+        let rest = &without_query[7..];
+        let path_part = if let Some(after_local) = rest.strip_prefix('/') {
+            // `file:///path` -> `/path`
+            format!("/{after_local}")
+        } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+            // `file://localhost/path` -> `/path`
+            rest[9..].to_owned()
+        } else {
+            return Err(PREVIEW_ACCESS_DENIED.into());
+        };
+        let mut decoded = percent_decode_utf8(&path_part)?;
+        // Strip leading `/` before Windows drive letters (`file:///C:/...` -> `C:/...`).
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded.remove(0);
+        }
+        decoded
+    } else {
+        if without_query.starts_with("\\\\") || without_query.starts_with("//") {
+            return Err(PREVIEW_ACCESS_DENIED.into());
+        }
+        without_query.to_owned()
+    };
+
+    if parsed_str.contains('\0') {
+        return Err("invalid_input::Invalid NUL byte in image path.".into());
+    }
+    Ok(PathBuf::from(parsed_str))
+}
+
+fn normalize_slashes_for_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn strip_root_prefix_lexically(candidate: &Path, root: &Path) -> Option<PathBuf> {
+    let cand_str = normalize_slashes_for_prefix(candidate);
+    let root_str = normalize_slashes_for_prefix(root);
+    if root_str.is_empty() {
+        return None;
+    }
+    let root_bytes = root_str.as_bytes();
+    let is_windows_drive =
+        root_bytes.len() >= 2 && root_bytes[0].is_ascii_alphabetic() && root_bytes[1] == b':';
+    let matched_len = if is_windows_drive {
+        let cand_lower = cand_str.to_ascii_lowercase();
+        let root_lower = root_str.to_ascii_lowercase();
+        let prefix = format!("{root_lower}/");
+        if cand_lower.starts_with(&prefix) {
+            Some(root_str.len() + 1)
+        } else {
+            None
+        }
+    } else {
+        let prefix = if root_str == "/" {
+            "/".to_owned()
+        } else {
+            format!("{root_str}/")
+        };
+        if cand_str.starts_with(&prefix) {
+            Some(prefix.len())
+        } else {
+            None
+        }
+    };
+    matched_len.map(|len| PathBuf::from(&cand_str[len..]))
+}
+
+fn resolve_relative_preview_path(root: &Path, parsed: &Path) -> Result<PathBuf, String> {
+    let rel_raw = if parsed.is_absolute() {
+        let normalized_root = crate::file_access::normalize_path(root);
+        strip_root_prefix_lexically(parsed, root)
+            .or_else(|| strip_root_prefix_lexically(parsed, &normalized_root))
+            .ok_or_else(|| PREVIEW_ACCESS_DENIED.to_string())?
+    } else {
+        parsed.to_path_buf()
+    };
+
+    let mut clean_parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in rel_raw.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => clean_parts.push(part.to_os_string()),
+            Component::ParentDir => {
+                if clean_parts.pop().is_none() {
+                    return Err(PREVIEW_ACCESS_DENIED.into());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PREVIEW_ACCESS_DENIED.into());
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        return Err("invalid_input::Preview target is not a regular file.".into());
+    }
+    let mut out = PathBuf::new();
+    for part in clean_parts {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn open_root_nofollow(path: &Path) -> std::io::Result<Dir> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(Dir::from_std_file(std::fs::File::from(fd)))
+}
+
+#[cfg(windows)]
+fn open_root_nofollow(path: &Path) -> std::io::Result<Dir> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Root directory access denied",
+        ));
+    }
+    Ok(Dir::from_std_file(file))
+}
+
+fn open_nested_dir_nofollow(root: &Dir, relative_parent: &Path) -> Result<Dir, String> {
+    let mut current = root
+        .try_clone()
+        .map_err(|_| PREVIEW_ACCESS_DENIED.to_string())?;
+    for component in relative_parent.components() {
+        let Component::Normal(segment) = component else {
+            return Err(PREVIEW_ACCESS_DENIED.into());
+        };
+        let meta = current
+            .symlink_metadata(segment)
+            .map_err(|_| "not_found::Preview image file was not found.".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PREVIEW_ACCESS_DENIED.into());
+        }
+        current = current
+            .open_dir(segment)
+            .map_err(|_| PREVIEW_ACCESS_DENIED.to_string())?;
+    }
+    Ok(current)
+}
+
+fn read_preview_image_data_uri_in_root(root: &Path, image_path: &str) -> Result<String, String> {
+    let parsed = parse_preview_image_path(image_path)?;
+    let relative = resolve_relative_preview_path(root, &parsed)?;
+    if !preview_image_extension_allowed(&relative) {
+        return Err("invalid_input::Unsupported image format for preview.".into());
+    }
+
+    let _access = crate::file_access::access(root)?;
+    let root_canon = crate::file_access::normalize_path(root);
+    let root_dir =
+        open_root_nofollow(&root_canon).map_err(|_| PREVIEW_ACCESS_DENIED.to_string())?;
+
+    let parent_rel = relative.parent().unwrap_or_else(|| Path::new(""));
+    let filename = relative
+        .file_name()
+        .ok_or_else(|| "invalid_input::Preview target is not a regular file.".to_string())?;
+    let parent_dir = open_nested_dir_nofollow(&root_dir, parent_rel)?;
+
+    let before = parent_dir
+        .symlink_metadata(filename)
+        .map_err(|_| "not_found::Preview image file was not found.".to_string())?;
+    if before.file_type().is_symlink() {
+        return Err(PREVIEW_ACCESS_DENIED.into());
+    }
+    if !before.is_file() {
+        return Err("invalid_input::Preview target is not a regular file.".into());
+    }
+    if before.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return Err("invalid_input::Image exceeds the 8 MB inline preview limit.".into());
+    }
+
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = parent_dir
+        .open_with(filename, &options)
+        .map_err(|_| "io_error::Failed to open preview image file.".to_string())?;
+    let open_meta = file
+        .metadata()
+        .map_err(|_| "io_error::Failed to inspect preview image metadata.".to_string())?;
+    if !open_meta.is_file() {
+        return Err("invalid_input::Preview target is not a regular file.".into());
+    }
+
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(before.len().min(MAX_PREVIEW_IMAGE_BYTES)).unwrap_or(0));
+    file.take(MAX_PREVIEW_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "io_error::Failed to read preview image file.".to_string())?;
+    if bytes.len() as u64 > MAX_PREVIEW_IMAGE_BYTES {
+        return Err("invalid_input::Image exceeds the 8 MB inline preview limit.".into());
+    }
+
+    let Some(sniffed_mime) = sniff_preview_image_mime(&bytes) else {
+        return Err("invalid_input::Unsupported image format for preview.".into());
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{sniffed_mime};base64,{encoded}"))
+}
+
+#[tauri::command]
+pub(crate) async fn read_agent_preview_image(
+    app: AppHandle,
+    review: State<'_, crate::code_view::review::ReviewState>,
+    worktree_path: Option<String>,
+    image_path: String,
+) -> Result<String, String> {
+    let authorized_root = review
+        .authorized_project_root(&app, worktree_path.as_deref())
+        .ok_or_else(|| PREVIEW_ACCESS_DENIED.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        read_preview_image_data_uri_in_root(&authorized_root, &image_path)
+    })
+    .await
+    .map_err(|_| "internal::Failed to read preview image.".to_string())?
 }
 
 #[cfg(test)]
@@ -1202,5 +1702,141 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "OPENCODE_CONFIG_CONTENT" && v.contains("nodal_orchestrator"))
         );
+    }
+
+    #[test]
+    fn parses_thinking_events_for_claude_codex_opencode_and_antigravity() {
+        let claude = parse_cli_output_line(
+            "req_t",
+            AgentNativeToolKind::ClaudeCode,
+            r#"{"type":"content_block_delta","delta":{"thinking":"Inspecting schema..."}}"#,
+        );
+        assert!(
+            claude
+                .iter()
+                .any(|e| e.kind == "thinking" && e.text.as_deref() == Some("Inspecting schema..."))
+        );
+
+        let codex = parse_cli_output_line(
+            "req_t",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"Checking SQL index"}}"#,
+        );
+        assert!(codex.iter().any(|e| {
+            e.kind == "thinking" && e.text.as_deref() == Some("Checking SQL index\n")
+        }));
+
+        let opencode = parse_cli_output_line(
+            "req_t",
+            AgentNativeToolKind::Opencode,
+            r#"{"part":{"type":"reasoning","text":"Analyzing diff"}}"#,
+        );
+        assert!(
+            opencode
+                .iter()
+                .any(|e| e.kind == "thinking" && e.text.as_deref() == Some("Analyzing diff\n"))
+        );
+
+        // Antigravity uppercase step_type + dedupe when both thought_delta and text_delta exist
+        let agy_upper = parse_cli_output_line(
+            "req_t",
+            AgentNativeToolKind::Antigravity,
+            r#"{"event":"step_update","step_update":{"step_type":"PLANNER_THOUGHT","text_delta":"Weighing options"}}"#,
+        );
+        assert!(
+            agy_upper
+                .iter()
+                .any(|e| e.kind == "thinking" && e.text.as_deref() == Some("Weighing options"))
+        );
+        let agy_both = parse_cli_output_line(
+            "req_t",
+            AgentNativeToolKind::Antigravity,
+            r#"{"event":"step_update","step_update":{"step_type":"THOUGHT","thought_delta":"Once","text_delta":"Once"}}"#,
+        );
+        assert_eq!(agy_both.iter().filter(|e| e.kind == "thinking").count(), 1);
+
+        // Claude stream_event envelope + trailing assistant snapshot must not duplicate thinking
+        let mut claude_state = CliParseState::default();
+        let ev1 = parse_cli_output_line_with_state(
+            "req_t",
+            AgentNativeToolKind::ClaudeCode,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"thinking":"Step 1"}}}"#,
+            &mut claude_state,
+        );
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].kind, "thinking");
+        let ev2 = parse_cli_output_line_with_state(
+            "req_t",
+            AgentNativeToolKind::ClaudeCode,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Step 1"},{"type":"tool_use","name":"Read"}]}}"#,
+            &mut claude_state,
+        );
+        assert!(ev2.iter().all(|e| e.kind != "thinking"));
+        assert!(
+            ev2.iter()
+                .any(|e| e.kind == "tool" && e.tool_name.as_deref() == Some("Read"))
+        );
+    }
+
+    #[test]
+    fn reads_safe_workspace_preview_images_and_rejects_disallowed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_bytes: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let png_path = dir.path().join("shot.png");
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let cjk_path = dir.path().join("截图 1.png");
+        std::fs::write(&cjk_path, png_bytes).unwrap();
+        let spoofed_png = dir.path().join("fake.png");
+        std::fs::write(&spoofed_png, b"not actually a png").unwrap();
+        let svg_path = dir.path().join("icon.svg");
+        std::fs::write(&svg_path, b"<svg></svg>").unwrap();
+        let dir_as_png = dir.path().join("folder.png");
+        std::fs::create_dir(&dir_as_png).unwrap();
+
+        let uri = read_preview_image_data_uri_in_root(dir.path(), "shot.png?v=1#dark").unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
+
+        // Percent-encoded UTF-8 CJK + space file:// URI with uppercase scheme
+        let root_str = dir.path().to_string_lossy().replace('\\', "/");
+        let encoded_cjk = format!("FILE://{root_str}/%E6%88%AA%E5%9B%BE%201.png");
+        let cjk_uri = read_preview_image_data_uri_in_root(dir.path(), &encoded_cjk).unwrap();
+        assert!(cjk_uri.starts_with("data:image/png;base64,"));
+
+        // Spoofed extension fails magic-byte verification
+        assert!(read_preview_image_data_uri_in_root(dir.path(), "fake.png").is_err());
+
+        // Non-regular file reports distinct error
+        let dir_err = read_preview_image_data_uri_in_root(dir.path(), "folder.png").unwrap_err();
+        assert!(dir_err.contains("not a regular file"));
+
+        // SVG files are blocked from data-URI img previews for strict CSP script safety
+        assert!(read_preview_image_data_uri_in_root(dir.path(), "icon.svg").is_err());
+
+        // Out-of-root paths, traversal, UNC, and remote file:// authorities are blocked uniformly
+        let out_err = read_preview_image_data_uri_in_root(dir.path(), "/etc/hosts").unwrap_err();
+        assert!(out_err.starts_with("permission_denied::"));
+        let trav_err =
+            read_preview_image_data_uri_in_root(dir.path(), "../../etc/passwd.png").unwrap_err();
+        assert!(trav_err.starts_with("permission_denied::"));
+        let unc_err =
+            read_preview_image_data_uri_in_root(dir.path(), r"\\evil\share\a.png").unwrap_err();
+        assert!(unc_err.starts_with("permission_denied::"));
+        let remote_file_err =
+            read_preview_image_data_uri_in_root(dir.path(), "file://evil.example/a.png")
+                .unwrap_err();
+        assert!(remote_file_err.starts_with("permission_denied::"));
+
+        // Symlink escaping the workspace root is blocked via FollowSymlinks::No
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().unwrap();
+            let outside_png = outside_dir.path().join("secret.png");
+            std::fs::write(&outside_png, png_bytes).unwrap();
+            let link_path = dir.path().join("escape.png");
+            std::os::unix::fs::symlink(&outside_png, &link_path).unwrap();
+            let sym_err =
+                read_preview_image_data_uri_in_root(dir.path(), "escape.png").unwrap_err();
+            assert!(sym_err.starts_with("permission_denied::"));
+        }
     }
 }

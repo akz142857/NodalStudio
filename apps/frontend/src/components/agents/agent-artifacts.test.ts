@@ -99,4 +99,28 @@ describe("extractSessionArtifacts", () => {
       result.files.length + result.tables.length + result.sqlBlocks.length + result.commands.length + result.tasks.length,
     );
   });
+
+  it("extracts artifacts nested inside <details> disclosures and standalone local image blocks", () => {
+    const doc = [
+      "<details><summary>See `src/db.ts:12`</summary>",
+      "Check `src/index.ts:44`.",
+      "",
+      "```sql",
+      "SELECT id FROM public.orders;",
+      "```",
+      "</details>",
+      "",
+      "![Verification](screenshots/verify.png)",
+      "![Inline](data:image/png;base64,AAAA)",
+    ].join("\n");
+
+    const result = extractSessionArtifacts([doc], [{ schema: "public", name: "orders" }]);
+    expect(result.files.map((f) => f.relativePath)).toEqual([
+      "src/db.ts",
+      "src/index.ts",
+      "screenshots/verify.png",
+    ]);
+    expect(result.sqlBlocks).toHaveLength(1);
+    expect(result.tables).toEqual([{ key: "public.orders", schema: "public", name: "orders" }]);
+  });
 });

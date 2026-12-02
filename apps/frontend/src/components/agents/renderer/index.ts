@@ -1,26 +1,42 @@
 export {
-  AgentContentCanvas,
-  type AgentContentCanvasProps,
-  type AgentTableRef,
-} from "./AgentContentCanvas";
-export {
-  CodeBlockCard,
-  type CodeBlockCardProps,
-} from "./CodeBlockCard";
-export {
-  parseAgentDocument,
-  type AgentDocBlock,
-  type CalloutKind,
-  type ListItemNode,
-} from "./block-parser";
-export {
+  buildTurnMessageBlocks,
+  estimateTextWidth,
   formatCodeLanguageLabel,
-  getCachedLanguageSupport,
-  highlightCodeToLines,
+  formatTurnDuration,
   isShellLanguage,
   isSqlLanguage,
-  loadLanguageSupport,
+  parseAgentDocument,
+  parseMermaidDiagram,
   sanitizeShellSnippet,
   stripTerminalControlChars,
+  truncateSvgLabel,
+  type AgentContentCanvasProps,
+  type AgentDocBlock,
+  type AgentMessageBlock,
+  type AgentRendererHostAdapter,
+  type AgentRendererMessages,
+  type AgentTableRef,
+  type AgentTurnRendererProps,
+  type AgentTurnRunInput,
+  type CalloutKind,
+  type CodeBlockCardProps,
+  type CodeHighlighterAdapter,
   type HighlightedSegment,
+  type ListItemNode,
+  type LiveTurnSnapshot,
+  type ParsedMermaidDiagram,
+  type RendererIconName,
+} from "@nodalstudio/agent-renderer";
+export {
+  AgentContentCanvas,
+  AgentTurnRenderer,
+  CodeBlockCard,
+  DiagramBlockCard,
+  ImageBlockCard,
+  NodalRendererProvider,
+} from "./NodalRendererAdapter";
+export {
+  getCachedLanguageSupport,
+  highlightCodeToLines,
+  loadLanguageSupport,
 } from "./syntax-highlighter";

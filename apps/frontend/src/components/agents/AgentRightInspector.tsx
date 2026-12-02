@@ -42,10 +42,96 @@ const CHANGE_KIND_BADGE: Record<CodeReviewChange["kind"], string> = {
   conflict: "!",
 };
 
-function splitPathParts(fullPath: string): { name: string; dir: string } {
-  const idx = Math.max(fullPath.lastIndexOf("/"), fullPath.lastIndexOf("\\"));
-  if (idx === -1) return { name: fullPath, dir: "" };
-  return { name: fullPath.slice(idx + 1), dir: fullPath.slice(0, idx) };
+function normalizeSlashes(fullPath: string): string {
+  return fullPath.replace(/\\/g, "/");
+}
+
+function toCanonicalRepoPath(
+  fullPath: string,
+  worktreePath?: string | null,
+): string {
+  let display = normalizeSlashes(fullPath).trim().replace(/^file:\/\//i, "");
+  if (worktreePath) {
+    const base = normalizeSlashes(worktreePath).replace(/\/+$/, "");
+    if (base) {
+      const isWinDrive = /^[A-Za-z]:\//.test(base);
+      if (isWinDrive) {
+        if (display.toLowerCase().startsWith(`${base.toLowerCase()}/`)) {
+          display = display.slice(base.length + 1);
+        }
+      } else if (display.startsWith(`${base}/`)) {
+        display = display.slice(base.length + 1);
+      }
+    }
+  }
+  while (display.startsWith("./")) {
+    display = display.slice(2);
+  }
+  return display;
+}
+
+function formatDisplayPath(
+  fullPath: string,
+  worktreePath?: string | null,
+): { name: string; dir: string } {
+  let display = toCanonicalRepoPath(fullPath, worktreePath);
+  display = display
+    .replace(/^\/Users\/[^/]+\//, "~/")
+    .replace(/^\/home\/[^/]+\//, "~/");
+  const idx = display.lastIndexOf("/");
+  if (idx === -1) return { name: display, dir: "" };
+  const name = display.slice(idx + 1);
+  let dir = display.slice(0, idx);
+  const leadingSlash = dir.startsWith("/");
+  const segments = dir.split("/").filter(Boolean);
+  if (dir.length > 34 && segments.length > 3) {
+    dir = `${leadingSlash ? "/" : ""}${segments[0]}/…/${segments.slice(-2).join("/")}`;
+  }
+  return { name, dir };
+}
+
+interface GroupedArtifactFile {
+  canonicalKey: string;
+  relativePath: string;
+  basename: string;
+  displayDir: string;
+  locations: Array<{ key: string; line?: number; column?: number }>;
+}
+
+function groupArtifactFiles(
+  files: SessionArtifacts["files"],
+  worktreePath?: string | null,
+): GroupedArtifactFile[] {
+  const byPath = new Map<string, GroupedArtifactFile>();
+  for (const file of files) {
+    const canonical = toCanonicalRepoPath(file.relativePath, worktreePath);
+    const mapKey = /^[A-Za-z]:\//.test(canonical) ? canonical.toLowerCase() : canonical;
+    const existing = byPath.get(mapKey);
+    if (existing) {
+      if (
+        file.line !== undefined
+        && !existing.locations.some((loc) => loc.line === file.line)
+      ) {
+        existing.locations.push({ key: file.key, line: file.line, column: file.column });
+      }
+    } else {
+      const parts = formatDisplayPath(file.relativePath, worktreePath);
+      byPath.set(mapKey, {
+        canonicalKey: mapKey,
+        relativePath: canonical || file.relativePath,
+        basename: parts.name || file.basename,
+        displayDir: parts.dir,
+        locations: [{ key: file.key, line: file.line, column: file.column }],
+      });
+    }
+  }
+  for (const group of byPath.values()) {
+    // Keep numbered line references ahead of bare file refs so `:line` badges and row click-to-line work reliably
+    group.locations.sort(
+      (a, b) => (a.line ?? Number.POSITIVE_INFINITY) - (b.line ?? Number.POSITIVE_INFINITY),
+    );
+  }
+  return Array.from(byPath.values());
 }
 
 export interface AgentRightInspectorProps {
@@ -71,6 +157,7 @@ export interface AgentRightInspectorProps {
   compiledDbCharCount: number;
   compiledDbTruncated: boolean;
   projectName: string;
+  worktreePath?: string | null;
   branchName: string | null;
   targetCommit: string | null;
   changedFiles: readonly CodeReviewChange[];
@@ -124,6 +211,7 @@ export function AgentRightInspector({
   compiledDbCharCount,
   compiledDbTruncated,
   projectName,
+  worktreePath,
   branchName,
   targetCommit,
   changedFiles,
@@ -164,8 +252,8 @@ export function AgentRightInspector({
   };
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  // Expandable drill-downs inside Mission Control card
-  const [changesExpanded, setChangesExpanded] = useState(false);
+  // Expandable drill-downs inside Mission Control
+  const [changesExpanded, setChangesExpanded] = useState(true);
   const [stepsExpanded, setStepsExpanded] = useState(true);
   const [delegationsExpanded, setDelegationsExpanded] = useState(true);
   const [artifactsExpanded, setArtifactsExpanded] = useState(true);
@@ -178,15 +266,163 @@ export function AgentRightInspector({
   const orchestratorArtifacts = delegations
     .filter((d) => d.artifact !== null)
     .map((d) => d.artifact!);
-  const totalArtifactsCount = orchestratorArtifacts.length + artifacts.totalCount;
+  const groupedArtifactFiles = groupArtifactFiles(artifacts.files, worktreePath);
+  const totalArtifactsCount = orchestratorArtifacts.length
+    + groupedArtifactFiles.length
+    + artifacts.tables.length
+    + artifacts.sqlBlocks.length
+    + artifacts.commands.length
+    + artifacts.tasks.length;
   const runningDelegationsCount = delegations.filter((d) => d.status === "running").length;
   const openQuestions = humanQuestions.filter((q) => !q.resolved);
   const completedPlanSteps = activePlan
     ? activePlan.steps.filter((s) => s.state === "completed").length
     : 0;
+  const isCompletelyIdle = !activePlan
+    && delegations.length === 0
+    && changedFiles.length === 0
+    && totalArtifactsCount === 0;
   const missionAttentionCount = (pendingPlanApproval && !pendingPlanApproval.resolved ? 1 : 0)
     + openQuestions.length
     + runningDelegationsCount;
+
+  const workspaceChangesGroup = (
+    <section className="agents-mission-group">
+      {changedFiles.length > 0 ? (
+        <>
+          <header className="agents-mission-group-head">
+            <button
+              type="button"
+              className="agents-mission-group-toggle agents-mission-group-toggle--inline"
+              aria-expanded={changesExpanded}
+              onClick={() => setChangesExpanded((prev) => !prev)}
+            >
+              <span className="agents-mission-group-title">
+                {t("agentsWorkspace.inspectorChangesTitle")}
+              </span>
+              <span className="agents-mission-group-count" data-tone="accent">
+                {changedFiles.length}
+              </span>
+              <span className="agents-mission-chevron" data-open={changesExpanded ? "true" : "false"} aria-hidden="true">
+                <ActionIcon name="chevronDown" />
+              </span>
+            </button>
+            {onRefreshChanges && (
+              <button
+                type="button"
+                className="agents-mission-head-icon-btn"
+                title={t("agentsWorkspace.inspectorRefreshChanges")}
+                aria-label={t("agentsWorkspace.inspectorRefreshChanges")}
+                onClick={onRefreshChanges}
+              >
+                <ActionIcon name="refresh" />
+              </button>
+            )}
+          </header>
+
+          {changesExpanded && (
+            <div className="agents-mission-group-card">
+              <div className="agents-mission-changes-scroll">
+                {changedFiles.map((file) => {
+                  const parts = formatDisplayPath(file.path, worktreePath);
+                  return (
+                    <div key={file.path} className="agents-mission-grouped-item">
+                      <button
+                        type="button"
+                        className="agents-mission-list-row"
+                        disabled={!onOpenFilePath}
+                        title={file.path}
+                        aria-label={`${file.kind}: ${file.path}`}
+                        onClick={() => onOpenFilePath?.({ relativePath: file.path })}
+                      >
+                        <span className="agents-mission-change-tile" data-kind={file.kind} aria-hidden="true">
+                          {CHANGE_KIND_BADGE[file.kind]}
+                        </span>
+                        <span className="agents-mission-row-copy">
+                          <span className="agents-mission-row-title">{parts.name}</span>
+                          {parts.dir && <span className="agents-mission-row-sub">{parts.dir}</span>}
+                        </span>
+                        {onOpenFilePath && (
+                          <span className="agents-mission-row-chevron" aria-hidden="true">
+                            <ActionIcon name="chevronRight" />
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="agents-mission-card-footer">
+                {onOpenCodeMode && (
+                  <button
+                    type="button"
+                    className="agents-mission-footer-btn"
+                    title={t("agentsWorkspace.inspectorReviewInCode")}
+                    onClick={onOpenCodeMode}
+                  >
+                    <ActionIcon name="code" />
+                    <span>{t("agentsWorkspace.inspectorReviewInCodeShort")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="agents-mission-footer-btn agents-mission-footer-btn--accent"
+                  title={t("agentsWorkspace.inspectorReviewWithAgent")}
+                  onClick={onReviewChangesWithAgent}
+                >
+                  <ActionIcon name="ai" />
+                  <span>{t("agentsWorkspace.inspectorReviewWithAgentShort")}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <header className="agents-mission-group-head">
+            <span className="agents-mission-group-title">
+              {t("agentsWorkspace.inspectorChangesTitle")}
+            </span>
+            {onRefreshChanges && (
+              <button
+                type="button"
+                className="agents-mission-head-icon-btn"
+                title={t("agentsWorkspace.inspectorRefreshChanges")}
+                aria-label={t("agentsWorkspace.inspectorRefreshChanges")}
+                onClick={onRefreshChanges}
+              >
+                <ActionIcon name="refresh" />
+              </button>
+            )}
+          </header>
+          <div className="agents-mission-group-card">
+            <div className="agents-mission-empty-row">
+              <span className="agents-mission-leading-tile" aria-hidden="true">
+                <ActionIcon name="diff" />
+              </span>
+              <span className="agents-mission-empty-copy">
+                {t("agentsWorkspace.inspectorChangesEmpty")}
+              </span>
+            </div>
+            {onOpenCodeMode && (
+              <div className="agents-mission-card-footer">
+                <button
+                  type="button"
+                  className="agents-mission-footer-btn"
+                  title={t("agentsWorkspace.inspectorReviewInCode")}
+                  onClick={onOpenCodeMode}
+                >
+                  <ActionIcon name="code" />
+                  <span>{t("agentsWorkspace.inspectorReviewInCodeShort")}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
 
   const tabs: ReadonlyArray<{ key: InspectorTab; label: string; count: number }> = [
     { key: "mission", label: t("agentsWorkspace.inspectorTab.mission"), count: missionAttentionCount },
@@ -251,482 +487,436 @@ export function AgentRightInspector({
       >
         {activeTab === "mission" && (
           <div className="agents-mission-stack">
-            {/* Group 1: Overview (Mission Summary, Verdict, Workspace Changes) */}
-            <section className="agents-mission-group">
-              <header className="agents-mission-group-head">
-                <span className="agents-mission-group-title">
-                  {t("agentsWorkspace.mission.overviewTitle")}
-                </span>
-                {activePlan && (
-                  <span
-                    className="agents-mission-status-label"
-                    data-tone={
-                      activePlan.status === "accepted"
-                        ? "ok"
-                        : activePlan.status === "awaiting_approval"
-                          ? "warn"
-                          : activePlan.status === "blocked" || activePlan.status === "needs_changes"
-                            ? "danger"
-                            : "accent"
-                    }
-                  >
-                    <span className="agents-mission-status-dot" aria-hidden="true" />
-                    <span>{planStatusLabel(activePlan.status, activePlan.approved, t)}</span>
+            {/* Group 1: Overview (only shown when a Mission Plan exists or the inspector is completely idle) */}
+            {(activePlan || isCompletelyIdle) && (
+              <section className="agents-mission-group">
+                <header className="agents-mission-group-head">
+                  <span className="agents-mission-group-title">
+                    {t("agentsWorkspace.mission.overviewTitle")}
                   </span>
-                )}
-              </header>
-
-              <div className="agents-mission-group-card">
-                {activePlan && (
-                  <div className="agents-mission-card-slot">
-                    <button
-                      type="button"
-                      className="agents-mission-plan-row"
-                      onClick={() => onOpenMissionReader?.({ kind: "plan" })}
+                  {activePlan ? (
+                    <span
+                      className="agents-mission-status-label"
+                      data-tone={
+                        activePlan.status === "accepted"
+                          ? "ok"
+                          : activePlan.status === "awaiting_approval"
+                            ? "warn"
+                            : activePlan.status === "blocked" || activePlan.status === "needs_changes"
+                              ? "danger"
+                              : "accent"
+                      }
                     >
+                      <span className="agents-mission-status-dot" aria-hidden="true" />
+                      <span>{planStatusLabel(activePlan.status, activePlan.approved, t)}</span>
+                    </span>
+                  ) : (
+                    <span className="agents-mission-status-label" data-tone="neutral">
+                      <span className="agents-mission-status-dot" aria-hidden="true" />
+                      <span>{t("agentsWorkspace.mission.idleBadge")}</span>
+                    </span>
+                  )}
+                </header>
+
+                <div className="agents-mission-group-card">
+                  {activePlan ? (
+                    <>
+                      <div className="agents-mission-card-slot">
+                        <button
+                          type="button"
+                          className="agents-mission-plan-row"
+                          onClick={() => onOpenMissionReader?.({ kind: "plan" })}
+                        >
+                          <span className="agents-mission-leading-tile agents-mission-leading-tile--accent" aria-hidden="true">
+                            <ActionIcon name="ai" />
+                          </span>
+                          <span className="agents-mission-row-copy">
+                            <strong className="agents-mission-plan-title">{activePlan.title}</strong>
+                            <span className="agents-mission-row-sub">
+                              {activePlan.autonomyLevel}
+                              {activePlan.acceptanceCriteria.length > 0
+                                ? ` · ${t("agentsWorkspace.orchestrator.criteriaCount", { count: activePlan.acceptanceCriteria.length })}`
+                                : ""}
+                              {activePlan.constraints.length > 0
+                                ? ` · ${t("agentsWorkspace.orchestrator.constraintsCount", { count: activePlan.constraints.length })}`
+                                : ""}
+                            </span>
+                          </span>
+                          <span className="agents-mission-row-chevron" aria-hidden="true">
+                            <ActionIcon name="chevronRight" />
+                          </span>
+                        </button>
+
+                        {((pendingPlanApproval && !pendingPlanApproval.resolved) || openQuestions.length > 0) && (
+                          <div className="agents-mission-card-inset">
+                            <button
+                              type="button"
+                              className="agents-mission-attention-pill"
+                              onClick={() => onOpenMissionReader?.({ kind: "plan" })}
+                            >
+                              <span className="agents-orch-inline-dot" data-tone="warn" />
+                              <span>{t("agentsWorkspace.orchestrator.approveInChatHint")}</span>
+                              <span className="agents-mission-row-chevron" aria-hidden="true">
+                                <ActionIcon name="chevronRight" />
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {activeVerdict && (
+                        <div className="agents-mission-card-inset agents-mission-card-inset--verdict">
+                          <button
+                            type="button"
+                            className="agents-mission-verdict"
+                            data-verdict={activeVerdict.verdict}
+                            onClick={() => onOpenMissionReader?.({ kind: "plan" })}
+                          >
+                            <div className="agents-mission-verdict-head">
+                              <span className="agents-mission-verdict-title">
+                                <ActionIcon name={activeVerdict.verdict === "accepted" ? "check" : "info"} />
+                                <strong>{t(`agentsWorkspace.orchestrator.verdict.${activeVerdict.verdict}`)}</strong>
+                              </span>
+                              {activeVerdict.diffFingerprint && (
+                                <code className="agents-mission-fp">{activeVerdict.diffFingerprint.slice(0, 8)}</code>
+                              )}
+                            </div>
+                            <p className="agents-mission-verdict-summary">
+                              {activeVerdict.summary}
+                            </p>
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="agents-mission-idle-card">
                       <span className="agents-mission-leading-tile agents-mission-leading-tile--accent" aria-hidden="true">
                         <ActionIcon name="ai" />
                       </span>
-                      <span className="agents-mission-row-copy">
-                        <strong className="agents-mission-plan-title">{activePlan.title}</strong>
-                        <span className="agents-mission-row-sub">
-                          {activePlan.autonomyLevel}
-                          {activePlan.acceptanceCriteria.length > 0
-                            ? ` · ${t("agentsWorkspace.orchestrator.criteriaCount", { count: activePlan.acceptanceCriteria.length })}`
-                            : ""}
-                          {activePlan.constraints.length > 0
-                            ? ` · ${t("agentsWorkspace.orchestrator.constraintsCount", { count: activePlan.constraints.length })}`
-                            : ""}
-                        </span>
-                      </span>
-                      <span className="agents-mission-row-chevron" aria-hidden="true">
-                        <ActionIcon name="chevronRight" />
-                      </span>
-                    </button>
+                      <div className="agents-mission-idle-copy">
+                        <strong>{t("agentsWorkspace.mission.idleTitle")}</strong>
+                        <p>{t("agentsWorkspace.mission.idleHint")}</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
 
-                    {((pendingPlanApproval && !pendingPlanApproval.resolved) || openQuestions.length > 0) && (
-                      <div className="agents-mission-card-inset">
+            {/* When there's no active mission, promote Workspace Changes directly to top */}
+            {!activePlan && workspaceChangesGroup}
+
+            {/* Group 2: Plan Steps (only shown when plan has steps) */}
+            {activePlan && activePlan.steps.length > 0 && (
+              <section className="agents-mission-group">
+                <button
+                  type="button"
+                  className="agents-mission-group-toggle"
+                  aria-expanded={stepsExpanded}
+                  onClick={() => setStepsExpanded((prev) => !prev)}
+                >
+                  <span className="agents-mission-group-title">
+                    {t("agentsWorkspace.mission.stepsTitle")}
+                  </span>
+                  <span className="agents-mission-group-count">
+                    {`${completedPlanSteps}/${activePlan.steps.length}`}
+                  </span>
+                  <span className="agents-mission-chevron" data-open={stepsExpanded ? "true" : "false"} aria-hidden="true">
+                    <ActionIcon name="chevronDown" />
+                  </span>
+                </button>
+
+                {stepsExpanded && (
+                  <ul className="agents-mission-group-card agents-mission-grouped-list">
+                    {activePlan.steps.map((step) => {
+                      const role = sessions.find((s) => s.id === step.assigneeRoleId);
+                      const identity = role ? resolveAgentIdentity(role) : null;
+                      const tone = step.contractViolation || step.state === "failed"
+                        ? "danger"
+                        : step.stale
+                          ? "warn"
+                          : step.state === "completed"
+                            ? "ok"
+                            : step.state === "running"
+                              ? "accent"
+                              : "neutral";
+                      const stateText = stepStateLabel(step.state, step.stale, t);
+                      return (
+                        <li key={step.id} className="agents-mission-grouped-item">
+                          <button
+                            type="button"
+                            className="agents-mission-list-row"
+                            title={t("agentsWorkspace.orchestrator.jumpToAgent")}
+                            onClick={() => onJumpToSession?.(step.assigneeRoleId)}
+                          >
+                            {identity ? (
+                              <AgentAvatar
+                                portraitId={identity.portraitId}
+                                size="xs"
+                                badge={step.state === "running" ? "running" : null}
+                              />
+                            ) : (
+                              <span className="agents-mission-leading-tile" aria-hidden="true">
+                                <span className="agents-orch-inline-dot" data-tone={tone} />
+                              </span>
+                            )}
+                            <span className="agents-mission-row-copy">
+                              <span className="agents-mission-row-title">{step.title}</span>
+                              <span className="agents-mission-row-sub">
+                                {step.assigneeLabel}
+                                {step.assigneeTool ? ` · ${toolLabels[step.assigneeTool]}` : ""}
+                                {" · "}
+                                {stepModeLabel(step.mode, t)}
+                                {step.crossEngine ? ` · ${t("agentsWorkspace.orchestrator.crossEngineBadge")}` : ""}
+                              </span>
+                            </span>
+                            {tone === "ok" ? (
+                              <span className="agents-mission-state-check" title={stateText} aria-label={stateText}>
+                                <ActionIcon name="check" />
+                              </span>
+                            ) : tone === "neutral" ? (
+                              <span className="agents-mission-state-ring" title={stateText} aria-label={stateText} />
+                            ) : (
+                              <span className="agents-mission-state-text" data-tone={tone}>
+                                <span className="agents-mission-status-dot" aria-hidden="true" />
+                                <span>{stateText}</span>
+                              </span>
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {/* Group 3: Delegations (only shown when delegations exist) */}
+            {delegations.length > 0 && (
+              <section className="agents-mission-group">
+                <button
+                  type="button"
+                  className="agents-mission-group-toggle"
+                  aria-expanded={delegationsExpanded}
+                  onClick={() => setDelegationsExpanded((prev) => !prev)}
+                >
+                  <span className="agents-mission-group-title">
+                    {t("agentsWorkspace.mission.delegationsTitle")}
+                  </span>
+                  <span
+                    className="agents-mission-group-count"
+                    data-tone={runningDelegationsCount > 0 ? "accent" : undefined}
+                  >
+                    {delegations.length}
+                  </span>
+                  <span className="agents-mission-chevron" data-open={delegationsExpanded ? "true" : "false"} aria-hidden="true">
+                    <ActionIcon name="chevronDown" />
+                  </span>
+                </button>
+
+                {delegationsExpanded && (
+                  <ul className="agents-mission-group-card agents-mission-grouped-list">
+                    {[...delegations].reverse().map((delegation) => {
+                      const role = sessions.find((s) => s.id === delegation.targetRoleId);
+                      const identity = role ? resolveAgentIdentity(role) : null;
+                      const isReadOnlyCheck = delegation.mode === "read_only" || delegation.mode === "verify";
+                      const unchangedVerified = isReadOnlyCheck
+                        && delegation.status === "completed"
+                        && !delegation.contractViolation
+                        && delegation.beforeFingerprint
+                        && delegation.afterFingerprint === delegation.beforeFingerprint;
+                      const tone = delegation.contractViolation || delegation.status === "failed"
+                        ? "danger"
+                        : delegation.status === "completed"
+                          ? "ok"
+                          : "accent";
+                      const stateText = stepStateLabel(delegation.status, false, t);
+                      return (
+                        <li key={delegation.delegationId} className="agents-mission-grouped-item">
+                          <button
+                            type="button"
+                            className="agents-mission-list-row"
+                            title={t("agentsWorkspace.orchestrator.jumpToAgent")}
+                            onClick={() => onJumpToSession?.(delegation.targetRoleId)}
+                          >
+                            {identity ? (
+                              <AgentAvatar
+                                portraitId={identity.portraitId}
+                                size="xs"
+                                badge={delegation.status === "running" ? "running" : null}
+                              />
+                            ) : (
+                              <span className="agents-mission-leading-tile" aria-hidden="true">
+                                <ActionIcon name="agent" />
+                              </span>
+                            )}
+                            <span className="agents-mission-row-copy">
+                              <span className="agents-mission-row-title">
+                                {delegation.title || delegation.targetRoleLabel}
+                              </span>
+                              <span className="agents-mission-row-sub">
+                                {delegation.targetRoleLabel} · {toolLabels[delegation.targetTool]} · {stepModeLabel(delegation.mode, t)}
+                                {unchangedVerified ? ` · ${t("agentsWorkspace.orchestrator.zeroMutationVerified")}` : ""}
+                              </span>
+                            </span>
+                            {tone === "ok" ? (
+                              <span className="agents-mission-state-check" title={stateText} aria-label={stateText}>
+                                <ActionIcon name="check" />
+                              </span>
+                            ) : (
+                              <span className="agents-mission-state-text" data-tone={tone}>
+                                <span className="agents-mission-status-dot" aria-hidden="true" />
+                                <span>{stateText}</span>
+                              </span>
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {/* When an active mission exists, show Workspace Changes cleanly below execution groups */}
+            {activePlan && workspaceChangesGroup}
+
+            {/* Group 4: Artifacts (only shown when artifacts exist) */}
+            {totalArtifactsCount > 0 && (
+              <section className="agents-mission-group">
+                <button
+                  type="button"
+                  className="agents-mission-group-toggle"
+                  aria-expanded={artifactsExpanded}
+                  onClick={() => setArtifactsExpanded((prev) => !prev)}
+                >
+                  <span className="agents-mission-group-title">
+                    {t("agentsWorkspace.inspectorTab.artifacts")}
+                  </span>
+                  <span className="agents-mission-group-count">
+                    {totalArtifactsCount}
+                  </span>
+                  <span className="agents-mission-chevron" data-open={artifactsExpanded ? "true" : "false"} aria-hidden="true">
+                    <ActionIcon name="chevronDown" />
+                  </span>
+                </button>
+
+                {artifactsExpanded && (
+                  <div className="agents-mission-group-card agents-mission-grouped-list">
+                    {orchestratorArtifacts.map((art) => (
+                      <div key={art.id} className="agents-mission-grouped-item">
                         <button
                           type="button"
-                          className="agents-mission-attention-pill"
-                          onClick={() => onOpenMissionReader?.({ kind: "plan" })}
+                          className="agents-mission-list-row"
+                          onClick={() => onOpenMissionReader?.({ kind: "artifact", artifactId: art.id })}
                         >
-                          <span className="agents-orch-inline-dot" data-tone="warn" />
-                          <span>{t("agentsWorkspace.orchestrator.approveInChatHint")}</span>
+                          <span className="agents-mission-leading-tile agents-mission-leading-tile--accent" aria-hidden="true">
+                            <ActionIcon name="report" />
+                          </span>
+                          <span className="agents-mission-row-copy">
+                            <span className="agents-mission-row-title">{art.title}</span>
+                            <span className="agents-mission-row-sub">
+                              {art.targetRoleLabel} · {toolLabels[art.targetTool]}
+                            </span>
+                          </span>
                           <span className="agents-mission-row-chevron" aria-hidden="true">
                             <ActionIcon name="chevronRight" />
                           </span>
                         </button>
                       </div>
-                    )}
-                  </div>
-                )}
+                    ))}
 
-                {activeVerdict && (
-                  <div className="agents-mission-card-inset agents-mission-card-inset--verdict">
-                    <button
-                      type="button"
-                      className="agents-mission-verdict"
-                      data-verdict={activeVerdict.verdict}
-                      onClick={() => onOpenMissionReader?.({ kind: "plan" })}
-                    >
-                      <div className="agents-mission-verdict-head">
-                        <span className="agents-mission-verdict-title">
-                          <ActionIcon name={activeVerdict.verdict === "accepted" ? "check" : "info"} />
-                          <strong>{t(`agentsWorkspace.orchestrator.verdict.${activeVerdict.verdict}`)}</strong>
-                        </span>
-                        {activeVerdict.diffFingerprint && (
-                          <code className="agents-mission-fp">{activeVerdict.diffFingerprint.slice(0, 8)}</code>
-                        )}
-                      </div>
-                      <p className="agents-mission-verdict-summary">
-                        {activeVerdict.summary}
-                      </p>
-                    </button>
-                  </div>
-                )}
-
-                <div className="agents-mission-card-slot agents-mission-card-slot--divider">
-                  <button
-                    type="button"
-                    className="agents-mission-list-row"
-                    aria-expanded={changedFiles.length > 0 ? changesExpanded : undefined}
-                    onClick={() => {
-                      if (changedFiles.length > 0) {
-                        setChangesExpanded((prev) => !prev);
-                      } else if (onOpenCodeMode) {
-                        onOpenCodeMode();
-                      } else {
-                        onRefreshChanges?.();
-                      }
-                    }}
-                  >
-                    <span className="agents-mission-leading-tile" aria-hidden="true">
-                      <ActionIcon name="diff" />
-                    </span>
-                    <span className="agents-mission-row-copy">
-                      <span className="agents-mission-row-title">
-                        {t("agentsWorkspace.inspectorChangesTitle")}
-                      </span>
-                    </span>
-                    <span
-                      className="agents-mission-trailing-num"
-                      data-tone={changedFiles.length > 0 ? "accent" : "neutral"}
-                    >
-                      {changedFiles.length}
-                    </span>
-                    <span
-                      className={changedFiles.length > 0 ? "agents-mission-chevron" : "agents-mission-row-chevron"}
-                      data-open={changesExpanded ? "true" : "false"}
-                      aria-hidden="true"
-                    >
-                      <ActionIcon name={changedFiles.length > 0 ? "chevronDown" : "chevronRight"} />
-                    </span>
-                  </button>
-
-                  {changesExpanded && changedFiles.length > 0 && (
-                    <div className="agents-mission-subbody">
-                      <div className="agents-mission-file-list">
-                        {changedFiles.map((file) => {
-                          const parts = splitPathParts(file.path);
-                          return (
-                            <button
-                              key={file.path}
-                              type="button"
-                              className="agents-inspector-file-row"
-                              disabled={!onOpenFilePath}
-                              title={file.path}
-                              onClick={() => onOpenFilePath?.({ relativePath: file.path })}
-                            >
-                              <span className="agents-inspector-change-badge" data-kind={file.kind}>
-                                {CHANGE_KIND_BADGE[file.kind]}
-                              </span>
-                              <span className="agents-inspector-file-meta">
-                                <strong>{parts.name}</strong>
-                                {parts.dir && <small>{parts.dir}</small>}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div className="agents-mission-inline-actions">
-                        {onRefreshChanges && (
-                          <button
-                            type="button"
-                            className="agents-workspace-link-btn"
-                            onClick={onRefreshChanges}
-                          >
-                            {t("agentsWorkspace.inspectorRefreshChanges")}
-                          </button>
-                        )}
-                        {onOpenCodeMode && (
-                          <button
-                            type="button"
-                            className="agents-workspace-link-btn"
-                            onClick={onOpenCodeMode}
-                          >
-                            {t("agentsWorkspace.inspectorReviewInCode")}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="agents-workspace-link-btn"
-                          onClick={onReviewChangesWithAgent}
-                        >
-                          {t("agentsWorkspace.inspectorReviewWithAgent")}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </section>
-
-            {/* Group 2: Plan Steps */}
-            <section className="agents-mission-group" data-empty={!activePlan || activePlan.steps.length === 0 ? "true" : "false"}>
-              <button
-                type="button"
-                className="agents-mission-group-toggle"
-                disabled={!activePlan || activePlan.steps.length === 0}
-                aria-expanded={activePlan && activePlan.steps.length > 0 ? stepsExpanded : undefined}
-                onClick={() => setStepsExpanded((prev) => !prev)}
-              >
-                <span className="agents-mission-group-title">
-                  {t("agentsWorkspace.mission.stepsTitle")}
-                </span>
-                <span className="agents-mission-group-count">
-                  {activePlan ? `${completedPlanSteps}/${activePlan.steps.length}` : "0"}
-                </span>
-                {activePlan && activePlan.steps.length > 0 && (
-                  <span className="agents-mission-chevron" data-open={stepsExpanded ? "true" : "false"} aria-hidden="true">
-                    <ActionIcon name="chevronDown" />
-                  </span>
-                )}
-              </button>
-
-              {stepsExpanded && activePlan && activePlan.steps.length > 0 && (
-                <ul className="agents-mission-group-card agents-mission-grouped-list">
-                  {activePlan.steps.map((step) => {
-                    const role = sessions.find((s) => s.id === step.assigneeRoleId);
-                    const identity = role ? resolveAgentIdentity(role) : null;
-                    const tone = step.contractViolation || step.state === "failed"
-                      ? "danger"
-                      : step.stale
-                        ? "warn"
-                        : step.state === "completed"
-                          ? "ok"
-                          : step.state === "running"
-                            ? "accent"
-                            : "neutral";
-                    const stateText = stepStateLabel(step.state, step.stale, t);
-                    return (
-                      <li key={step.id} className="agents-mission-grouped-item">
+                    {artifacts.tables.map((table) => (
+                      <div key={table.key} className="agents-mission-grouped-item agents-mission-table-item">
                         <button
                           type="button"
                           className="agents-mission-list-row"
-                          title={t("agentsWorkspace.orchestrator.jumpToAgent")}
-                          onClick={() => onJumpToSession?.(step.assigneeRoleId)}
-                        >
-                          {identity ? (
-                            <AgentAvatar
-                              portraitId={identity.portraitId}
-                              size="xs"
-                              badge={step.state === "running" ? "running" : null}
-                            />
-                          ) : (
-                            <span className="agents-mission-leading-tile" aria-hidden="true">
-                              <span className="agents-orch-inline-dot" data-tone={tone} />
-                            </span>
-                          )}
-                          <span className="agents-mission-row-copy">
-                            <span className="agents-mission-row-title">{step.title}</span>
-                            <span className="agents-mission-row-sub">
-                              {step.assigneeLabel}
-                              {step.assigneeTool ? ` · ${toolLabels[step.assigneeTool]}` : ""}
-                              {" · "}
-                              {stepModeLabel(step.mode, t)}
-                              {step.crossEngine ? ` · ${t("agentsWorkspace.orchestrator.crossEngineBadge")}` : ""}
-                            </span>
-                          </span>
-                          {tone === "ok" ? (
-                            <span className="agents-mission-state-check" title={stateText} aria-label={stateText}>
-                              <ActionIcon name="check" />
-                            </span>
-                          ) : tone === "neutral" ? (
-                            <span className="agents-mission-state-ring" title={stateText} aria-label={stateText} />
-                          ) : (
-                            <span className="agents-mission-state-text" data-tone={tone}>
-                              <span className="agents-mission-status-dot" aria-hidden="true" />
-                              <span>{stateText}</span>
-                            </span>
-                          )}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </section>
-
-            {/* Group 3: Delegations */}
-            <section className="agents-mission-group" data-empty={delegations.length === 0 ? "true" : "false"}>
-              <button
-                type="button"
-                className="agents-mission-group-toggle"
-                disabled={delegations.length === 0}
-                aria-expanded={delegations.length > 0 ? delegationsExpanded : undefined}
-                onClick={() => setDelegationsExpanded((prev) => !prev)}
-              >
-                <span className="agents-mission-group-title">
-                  {t("agentsWorkspace.mission.delegationsTitle")}
-                </span>
-                <span
-                  className="agents-mission-group-count"
-                  data-tone={runningDelegationsCount > 0 ? "accent" : undefined}
-                >
-                  {delegations.length}
-                </span>
-                {delegations.length > 0 && (
-                  <span className="agents-mission-chevron" data-open={delegationsExpanded ? "true" : "false"} aria-hidden="true">
-                    <ActionIcon name="chevronDown" />
-                  </span>
-                )}
-              </button>
-
-              {delegationsExpanded && delegations.length > 0 && (
-                <ul className="agents-mission-group-card agents-mission-grouped-list">
-                  {[...delegations].reverse().map((delegation) => {
-                    const role = sessions.find((s) => s.id === delegation.targetRoleId);
-                    const identity = role ? resolveAgentIdentity(role) : null;
-                    const isReadOnlyCheck = delegation.mode === "read_only" || delegation.mode === "verify";
-                    const unchangedVerified = isReadOnlyCheck
-                      && delegation.status === "completed"
-                      && !delegation.contractViolation
-                      && delegation.beforeFingerprint
-                      && delegation.afterFingerprint === delegation.beforeFingerprint;
-                    const tone = delegation.contractViolation || delegation.status === "failed"
-                      ? "danger"
-                      : delegation.status === "completed"
-                        ? "ok"
-                        : "accent";
-                    const stateText = stepStateLabel(delegation.status, false, t);
-                    return (
-                      <li key={delegation.delegationId} className="agents-mission-grouped-item">
-                        <button
-                          type="button"
-                          className="agents-mission-list-row"
-                          title={t("agentsWorkspace.orchestrator.jumpToAgent")}
-                          onClick={() => onJumpToSession?.(delegation.targetRoleId)}
-                        >
-                          {identity ? (
-                            <AgentAvatar
-                              portraitId={identity.portraitId}
-                              size="xs"
-                              badge={delegation.status === "running" ? "running" : null}
-                            />
-                          ) : (
-                            <span className="agents-mission-leading-tile" aria-hidden="true">
-                              <ActionIcon name="agent" />
-                            </span>
-                          )}
-                          <span className="agents-mission-row-copy">
-                            <span className="agents-mission-row-title">
-                              {delegation.title || delegation.targetRoleLabel}
-                            </span>
-                            <span className="agents-mission-row-sub">
-                              {delegation.targetRoleLabel} · {toolLabels[delegation.targetTool]} · {stepModeLabel(delegation.mode, t)}
-                              {unchangedVerified ? ` · ${t("agentsWorkspace.orchestrator.zeroMutationVerified")}` : ""}
-                            </span>
-                          </span>
-                          {tone === "ok" ? (
-                            <span className="agents-mission-state-check" title={stateText} aria-label={stateText}>
-                              <ActionIcon name="check" />
-                            </span>
-                          ) : (
-                            <span className="agents-mission-state-text" data-tone={tone}>
-                              <span className="agents-mission-status-dot" aria-hidden="true" />
-                              <span>{stateText}</span>
-                            </span>
-                          )}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </section>
-
-            {/* Group 4: Artifacts */}
-            <section className="agents-mission-group" data-empty={totalArtifactsCount === 0 ? "true" : "false"}>
-              <button
-                type="button"
-                className="agents-mission-group-toggle"
-                disabled={totalArtifactsCount === 0}
-                aria-expanded={totalArtifactsCount > 0 ? artifactsExpanded : undefined}
-                onClick={() => setArtifactsExpanded((prev) => !prev)}
-              >
-                <span className="agents-mission-group-title">
-                  {t("agentsWorkspace.inspectorTab.artifacts")}
-                </span>
-                <span className="agents-mission-group-count">
-                  {totalArtifactsCount}
-                </span>
-                {totalArtifactsCount > 0 && (
-                  <span className="agents-mission-chevron" data-open={artifactsExpanded ? "true" : "false"} aria-hidden="true">
-                    <ActionIcon name="chevronDown" />
-                  </span>
-                )}
-              </button>
-
-              {artifactsExpanded && totalArtifactsCount > 0 && (
-                <div className="agents-mission-group-card agents-mission-grouped-list">
-                  {orchestratorArtifacts.map((art) => (
-                    <div key={art.id} className="agents-mission-grouped-item">
-                      <button
-                        type="button"
-                        className="agents-mission-list-row"
-                        onClick={() => onOpenMissionReader?.({ kind: "artifact", artifactId: art.id })}
-                      >
-                        <span className="agents-mission-leading-tile agents-mission-leading-tile--accent" aria-hidden="true">
-                          <ActionIcon name="report" />
-                        </span>
-                        <span className="agents-mission-row-copy">
-                          <span className="agents-mission-row-title">{art.title}</span>
-                          <span className="agents-mission-row-sub">
-                            {art.targetRoleLabel} · {toolLabels[art.targetTool]}
-                          </span>
-                        </span>
-                        <span className="agents-mission-row-chevron" aria-hidden="true">
-                          <ActionIcon name="chevronRight" />
-                        </span>
-                      </button>
-                    </div>
-                  ))}
-
-                  {artifacts.tables.map((table) => (
-                    <div key={table.key} className="agents-mission-grouped-item agents-mission-table-item">
-                      <button
-                        type="button"
-                        className="agents-mission-list-row"
-                        disabled={!onLocateTable}
-                        title={t("agentsWorkspace.inspectorLocateInModel", { table: table.key })}
-                        onClick={() => onLocateTable?.({ schema: table.schema, name: table.name })}
-                      >
-                        <span className="agents-mission-leading-tile" aria-hidden="true">
-                          <ActionIcon name="table" />
-                        </span>
-                        <span className="agents-mission-row-copy">
-                          <span className="agents-mission-row-title">{table.name}</span>
-                          <span className="agents-mission-row-sub">{table.schema}</span>
-                        </span>
-                      </button>
-                      {onOpenTableInDatabase && (
-                        <button
-                          type="button"
-                          className="agents-inspector-mini-btn agents-mission-row-action"
-                          title={t("agentsWorkspace.inspectorOpenInDatabase", { table: table.key })}
-                          aria-label={t("agentsWorkspace.inspectorOpenInDatabase", { table: table.key })}
-                          onClick={() => onOpenTableInDatabase({ schema: table.schema, name: table.name })}
-                        >
-                          <ActionIcon name="database" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-
-                  {artifacts.files.map((file) => {
-                    const parts = splitPathParts(file.relativePath);
-                    return (
-                      <div key={file.key} className="agents-mission-grouped-item">
-                        <button
-                          type="button"
-                          className="agents-mission-list-row"
-                          disabled={!onOpenFilePath}
-                          title={file.relativePath}
-                          onClick={() => onOpenFilePath?.({
-                            relativePath: file.relativePath,
-                            line: file.line,
-                            column: file.column,
-                          })}
+                          disabled={!onLocateTable}
+                          title={t("agentsWorkspace.inspectorLocateInModel", { table: table.key })}
+                          onClick={() => onLocateTable?.({ schema: table.schema, name: table.name })}
                         >
                           <span className="agents-mission-leading-tile" aria-hidden="true">
-                            <ActionIcon name="codeDocument" />
+                            <ActionIcon name="table" />
                           </span>
                           <span className="agents-mission-row-copy">
-                            <span className="agents-mission-row-title">{file.basename}</span>
-                            {parts.dir && <span className="agents-mission-row-sub">{parts.dir}</span>}
+                            <span className="agents-mission-row-title">{table.name}</span>
+                            <span className="agents-mission-row-sub">{table.schema}</span>
                           </span>
-                          {file.line !== undefined ? (
-                            <span className="agents-inspector-line-pill">:{file.line}</span>
-                          ) : (
-                            <span className="agents-mission-row-chevron" aria-hidden="true">
-                              <ActionIcon name="chevronRight" />
-                            </span>
-                          )}
                         </button>
+                        {onOpenTableInDatabase && (
+                          <button
+                            type="button"
+                            className="agents-inspector-mini-btn agents-mission-row-action"
+                            title={t("agentsWorkspace.inspectorOpenInDatabase", { table: table.key })}
+                            aria-label={t("agentsWorkspace.inspectorOpenInDatabase", { table: table.key })}
+                            onClick={() => onOpenTableInDatabase({ schema: table.schema, name: table.name })}
+                          >
+                            <ActionIcon name="database" />
+                          </button>
+                        )}
                       </div>
-                    );
-                  })}
+                    ))}
+
+                    {groupedArtifactFiles.map((fileGroup) => {
+                      const numberedLocs = fileGroup.locations.filter((loc) => loc.line !== undefined);
+                      const primaryLoc = numberedLocs[0] ?? fileGroup.locations[0];
+                      const hasMultipleLines = numberedLocs.length > 1;
+                      return (
+                        <div key={fileGroup.canonicalKey} className="agents-mission-grouped-item agents-mission-file-item">
+                          <button
+                            type="button"
+                            className="agents-mission-list-row"
+                            disabled={!onOpenFilePath}
+                            title={fileGroup.relativePath}
+                            onClick={() => onOpenFilePath?.({
+                              relativePath: fileGroup.relativePath,
+                              line: primaryLoc?.line,
+                              column: primaryLoc?.column,
+                            })}
+                          >
+                            <span className="agents-mission-leading-tile" aria-hidden="true">
+                              <ActionIcon name="codeDocument" />
+                            </span>
+                            <span className="agents-mission-row-copy">
+                              <span className="agents-mission-row-title">{fileGroup.basename}</span>
+                              {fileGroup.displayDir && (
+                                <span className="agents-mission-row-sub">{fileGroup.displayDir}</span>
+                              )}
+                            </span>
+                            {!hasMultipleLines && primaryLoc?.line !== undefined ? (
+                              <span className="agents-mission-line-ref">:{primaryLoc.line}</span>
+                            ) : !hasMultipleLines && onOpenFilePath ? (
+                              <span className="agents-mission-row-chevron" aria-hidden="true">
+                                <ActionIcon name="chevronRight" />
+                              </span>
+                            ) : null}
+                          </button>
+                          {hasMultipleLines && (
+                            <div className="agents-mission-line-chips">
+                              {numberedLocs.slice(0, 6).map((loc) => (
+                                <button
+                                  key={loc.key}
+                                  type="button"
+                                  className="agents-mission-line-chip"
+                                  disabled={!onOpenFilePath}
+                                  aria-label={`${fileGroup.basename}:${loc.line}`}
+                                  onClick={() => onOpenFilePath?.({
+                                    relativePath: fileGroup.relativePath,
+                                    line: loc.line,
+                                    column: loc.column,
+                                  })}
+                                >
+                                  :{loc.line}
+                                </button>
+                              ))}
+                              {numberedLocs.length > 6 && (
+                                <span className="agents-mission-line-more">+{numberedLocs.length - 6}</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
 
                   {artifacts.sqlBlocks.map((item) => (
                     <div key={item.id} className="agents-workspace-dock-card agents-inspector-snippet-card">
@@ -806,6 +996,7 @@ export function AgentRightInspector({
                 </div>
               )}
             </section>
+            )}
           </div>
         )}
 

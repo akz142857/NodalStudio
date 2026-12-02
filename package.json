@@ -11,6 +11,8 @@
     "build:web": "pnpm --filter @nodalstudio/frontend build",
     "dev": "pnpm --filter @nodalstudio/frontend dev",
     "dev:desktop": "pnpm --filter @nodalstudio/desktop tauri dev",
+    "docs:check-renderer-spec": "node Scripts/export-agent-renderer-spec.mjs --check",
+    "docs:export-renderer-spec": "node Scripts/export-agent-renderer-spec.mjs",
     "lint": "pnpm --filter @nodalstudio/frontend lint",
     "release:macos": "./Scripts/build_macos_release.sh",
     "release:macos:appstore": "./Scripts/build_macos_appstore.sh",

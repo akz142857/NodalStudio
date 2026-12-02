@@ -33,7 +33,11 @@ import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMe
 import { SidebarRail } from "../SidebarRail";
 import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "../code-view/CodeProjectsPanel";
 import "../code-view/code-review.css";
-import { AgentContentCanvas, type AgentTableRef } from "./renderer";
+import {
+  AgentTurnRenderer,
+  buildTurnMessageBlocks,
+  type AgentTableRef,
+} from "./renderer";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
@@ -72,7 +76,6 @@ import {
 import {
   OrchestratorChatStrip,
   OrchestratorDecisionDock,
-  TurnToolActivityBar,
 } from "./AgentOrchestrationCards";
 import {
   AutonomySliderPopover,
@@ -153,7 +156,9 @@ interface LiveTurnStream {
   tool: AgentNativeTool;
   prompt: string;
   text: string;
+  thinkingText: string;
   toolsUsed: string[];
+  startedAtMs: number;
 }
 
 function buildContextPromptSuffix(params: {
@@ -295,6 +300,8 @@ export function AgentsWorkspace({
   const [keptTerminals, setKeptTerminals] = useState<MountedTerminalEntry[]>([]);
   const [liveTurnsByRequestId, setLiveTurnsByRequestId] = useState<Record<string, LiveTurnStream>>({});
   const liveTurnTextByRequestIdRef = useRef<Record<string, string>>({});
+  const liveTurnThinkingByRequestIdRef = useRef<Record<string, string>>({});
+  const liveTurnToolsByRequestIdRef = useRef<Record<string, string[]>>({});
   const delegatedRunByRequestIdRef = useRef<Record<string, AgentRunRecord>>({});
   const [orchestratorMode, setOrchestratorMode] = useState<OrchestratorMode>(
     () => loadLeadOrchestratorPrefs().mode,
@@ -385,7 +392,14 @@ export function AgentsWorkspace({
   const [rosterQuery, setRosterQuery] = useState("");
   const [unreadSessionIds, setUnreadSessionIds] = useState<Record<string, boolean>>({});
   const [editingRole, setEditingRole] = useState<AgentRoleRecord | null>(null);
-  const [missionReader, setMissionReader] = useState<MissionReaderTarget | null>(null);
+  const [missionReaderEntry, setMissionReaderEntry] = useState<{
+    repoKey: string;
+    target: MissionReaderTarget;
+  } | null>(null);
+  const tRef = useRef(t);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
   const [rosterRollTickById, setRosterRollTickById] = useState<Record<string, number>>({});
   const [rosterMenu, setRosterMenu] = useState<
     | { role: AgentRoleRecord; x: number; y: number; anchor?: never }
@@ -465,6 +479,13 @@ export function AgentsWorkspace({
   );
 
   const repoKey = activeProject?.key ?? "global-workspace";
+  const missionReader = missionReaderEntry?.repoKey === repoKey ? missionReaderEntry.target : null;
+  const setMissionReader = useCallback(
+    (target: MissionReaderTarget | null) => {
+      setMissionReaderEntry(target ? { repoKey, target } : null);
+    },
+    [repoKey],
+  );
   const projectName = activeProject?.name ?? t("agentsWorkspace.globalScope");
   const baseCommit = changesQuery.data?.git?.baseline ?? activeProject?.baseline ?? null;
   const targetCommit = changesQuery.data?.git?.head ?? activeProject?.baseline ?? null;
@@ -538,11 +559,35 @@ export function AgentsWorkspace({
         });
         return;
       }
+      if (!(ev.requestId in liveTurnTextByRequestIdRef.current)) {
+        return;
+      }
+      const appendThinking = (prevText: string, chunk: string): string => {
+        if (!chunk) return prevText;
+        const trimmedPrev = prevText.trim();
+        const trimmedChunk = chunk.trim();
+        if (trimmedPrev && trimmedChunk && trimmedChunk === trimmedPrev) {
+          return prevText;
+        }
+        if (prevText.length >= 24_000) return prevText;
+        const combined = prevText + chunk;
+        return combined.length > 24_000 ? `${combined.slice(0, 24_000)}…` : combined;
+      };
       if (ev.kind === "delta" && ev.text) {
         liveTurnTextByRequestIdRef.current[ev.requestId] =
           (liveTurnTextByRequestIdRef.current[ev.requestId] ?? "") + ev.text;
+      } else if (ev.kind === "thinking" && ev.text) {
+        liveTurnThinkingByRequestIdRef.current[ev.requestId] = appendThinking(
+          liveTurnThinkingByRequestIdRef.current[ev.requestId] ?? "",
+          ev.text,
+        );
       } else if (ev.kind === "done" && ev.text) {
         liveTurnTextByRequestIdRef.current[ev.requestId] = ev.text;
+      } else if (ev.kind === "tool" && ev.toolName) {
+        const curTools = liveTurnToolsByRequestIdRef.current[ev.requestId] ?? [];
+        if (!curTools.includes(ev.toolName)) {
+          liveTurnToolsByRequestIdRef.current[ev.requestId] = [...curTools.slice(-19), ev.toolName];
+        }
       }
       setLiveTurnsByRequestId((prev) => {
         const current = prev[ev.requestId];
@@ -551,6 +596,14 @@ export function AgentsWorkspace({
           return {
             ...prev,
             [ev.requestId]: { ...current, text: current.text + ev.text },
+          };
+        }
+        if (ev.kind === "thinking" && ev.text) {
+          const nextThinking = appendThinking(current.thinkingText, ev.text);
+          if (nextThinking === current.thinkingText) return prev;
+          return {
+            ...prev,
+            [ev.requestId]: { ...current, thinkingText: nextThinking },
           };
         }
         if (ev.kind === "done" && ev.text) {
@@ -562,7 +615,7 @@ export function AgentsWorkspace({
         if (ev.kind === "tool" && ev.toolName) {
           const nextTools = current.toolsUsed.includes(ev.toolName)
             ? current.toolsUsed
-            : [...current.toolsUsed.slice(-7), ev.toolName];
+            : [...current.toolsUsed.slice(-19), ev.toolName];
           return {
             ...prev,
             [ev.requestId]: { ...current, toolsUsed: nextTools },
@@ -618,13 +671,14 @@ export function AgentsWorkspace({
         const roleId = ev.targetRoleId;
         const tool = ev.targetTool;
         const runId = generateAgentRecordId("run");
+        const translate = tRef.current;
         const modeTag = ev.mode === "write"
-          ? t("agentsWorkspace.orchestrator.modeWrite")
+          ? translate("agentsWorkspace.orchestrator.modeWrite")
           : ev.mode === "verify"
-            ? t("agentsWorkspace.orchestrator.modeVerify")
-            : t("agentsWorkspace.orchestrator.modeReadOnly");
-        const leadName = leadLabelRef.current || t("agentsWorkspace.leadAgent");
-        const delegatedPrompt = `[${t("agentsWorkspace.orchestrator.delegatedFrom", { lead: leadName })} · ${modeTag}] ${ev.title ?? ""}\n\n${ev.goal ?? ""}`.trim();
+            ? translate("agentsWorkspace.orchestrator.modeVerify")
+            : translate("agentsWorkspace.orchestrator.modeReadOnly");
+        const leadName = leadLabelRef.current || translate("agentsWorkspace.leadAgent");
+        const delegatedPrompt = `[${translate("agentsWorkspace.orchestrator.delegatedFrom", { lead: leadName })} · ${modeTag}] ${ev.title ?? ""}\n\n${ev.goal ?? ""}`.trim();
         const scopeKey = workspaceScopeKeyRef.current;
         const sessionToolKey = `${scopeKey}:${roleId}:${tool}`;
         const initialRun: AgentRunRecord = {
@@ -654,6 +708,8 @@ export function AgentsWorkspace({
         };
         delegatedRunByRequestIdRef.current[reqId] = initialRun;
         liveTurnTextByRequestIdRef.current[reqId] = "";
+        liveTurnThinkingByRequestIdRef.current[reqId] = "";
+        liveTurnToolsByRequestIdRef.current[reqId] = [];
         setLiveTurnsByRequestId((prev) => ({
           ...prev,
           [reqId]: {
@@ -666,7 +722,9 @@ export function AgentsWorkspace({
             tool,
             prompt: delegatedPrompt,
             text: "",
+            thinkingText: "",
             toolsUsed: [],
+            startedAtMs: Date.now(),
           },
         }));
         void saveAgentRun(initialRun);
@@ -675,7 +733,11 @@ export function AgentsWorkspace({
         const existingRun = delegatedRunByRequestIdRef.current[reqId];
         delete delegatedRunByRequestIdRef.current[reqId];
         const streamedText = liveTurnTextByRequestIdRef.current[reqId] ?? "";
+        const streamedThinking = (liveTurnThinkingByRequestIdRef.current[reqId] ?? "").trim() || null;
+        const streamedTools = liveTurnToolsByRequestIdRef.current[reqId] ?? [];
         delete liveTurnTextByRequestIdRef.current[reqId];
+        delete liveTurnThinkingByRequestIdRef.current[reqId];
+        delete liveTurnToolsByRequestIdRef.current[reqId];
 
         setLiveTurnsByRequestId((prev) => {
           if (!prev[reqId]) return prev;
@@ -698,14 +760,19 @@ export function AgentsWorkspace({
         if (existingRun) {
           const finalText = ev.artifact?.content || streamedText || null;
           const isFailed = ev.status === "failed" || Boolean(ev.contractViolation);
+          const completedAt = new Date().toISOString();
+          const durationMs = Math.max(0, Date.parse(completedAt) - Date.parse(existingRun.startedAt));
           void saveAgentRun({
             ...existingRun,
             status: isFailed ? "failed" : "completed",
             responseText: finalText,
+            thinkingText: streamedThinking,
+            toolsUsed: streamedTools.length > 0 ? streamedTools : undefined,
+            durationMs: Number.isFinite(durationMs) ? durationMs : null,
             diffFingerprint: ev.afterFingerprint ?? existingRun.diffFingerprint ?? null,
             errorCode: ev.contractViolation ? "provider_error" : isFailed ? "provider_error" : null,
             errorMessage: ev.violationReason ?? null,
-            completedAt: new Date().toISOString(),
+            completedAt,
           });
         }
 
@@ -724,7 +791,7 @@ export function AgentsWorkspace({
       disposed = true;
       unlisten?.();
     };
-  }, [t]);
+  }, []);
 
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
     const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "opencode"];
@@ -1401,7 +1468,10 @@ export function AgentsWorkspace({
 
     const scopedSessionKey = sessionScopeKey(params.session.id);
     const sessionToolKey = `${scopedSessionKey}:${params.tool}`;
+    const turnStartedAtMs = Date.now();
     liveTurnTextByRequestIdRef.current[requestId] = "";
+    liveTurnThinkingByRequestIdRef.current[requestId] = "";
+    liveTurnToolsByRequestIdRef.current[requestId] = [];
     setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: "" }));
     setLiveTurnsByRequestId((prev) => ({
       ...prev,
@@ -1415,12 +1485,14 @@ export function AgentsWorkspace({
         tool: params.tool,
         prompt: cleanPrompt,
         text: "",
+        thinkingText: "",
         toolsUsed: [],
+        startedAtMs: turnStartedAtMs,
       },
     }));
-    await saveAgentRun(initialRun);
-
     try {
+      await saveAgentRun(initialRun);
+
       const orchestrationConfig = isLeadOrchestrated
         ? buildOrchestratorTurnConfig({
           repoKey,
@@ -1455,12 +1527,22 @@ export function AgentsWorkspace({
           return next;
         });
       }
+      const streamedThinking = (liveTurnThinkingByRequestIdRef.current[requestId] ?? "").trim();
+      const resultThinking = (result.thinkingText ?? "").trim();
+      const capturedThinking = (resultThinking.length >= streamedThinking.length ? resultThinking : streamedThinking) || null;
+      const streamedTools = liveTurnToolsByRequestIdRef.current[requestId] ?? [];
+      const resultTools = result.toolsUsed ?? [];
+      const capturedTools = resultTools.length >= streamedTools.length ? resultTools : streamedTools;
+      const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       if (result.exitCode !== null && result.exitCode !== 0) {
         const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
         await saveAgentRun({
           ...initialRun,
           status: "failed",
           responseText: result.content || liveTurnTextByRequestIdRef.current[requestId] || null,
+          thinkingText: capturedThinking,
+          toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+          durationMs,
           errorCode: "provider_error",
           errorMessage: message,
           completedAt: result.completedAt,
@@ -1473,6 +1555,9 @@ export function AgentsWorkspace({
         ...initialRun,
         status: "completed",
         responseText: result.content,
+        thinkingText: capturedThinking,
+        toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+        durationMs,
         completedAt: result.completedAt,
       });
       if (params.session.id !== selectedSessionIdRef.current || workspaceScopeKey !== workspaceScopeKeyRef.current) {
@@ -1480,19 +1565,31 @@ export function AgentsWorkspace({
       }
     } catch (error) {
       const parsed = parseAgentError(error);
-      await saveAgentRun({
-        ...initialRun,
-        status: parsed.code === "cancelled" ? "cancelled" : "failed",
-        responseText: liveTurnTextByRequestIdRef.current[requestId] || null,
-        errorCode: parsed.code,
-        errorMessage: parsed.message,
-        completedAt: new Date().toISOString(),
-      });
+      const capturedThinking = (liveTurnThinkingByRequestIdRef.current[requestId] ?? "").trim() || null;
+      const capturedTools = liveTurnToolsByRequestIdRef.current[requestId] ?? [];
+      const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
+      try {
+        await saveAgentRun({
+          ...initialRun,
+          status: parsed.code === "cancelled" ? "cancelled" : "failed",
+          responseText: liveTurnTextByRequestIdRef.current[requestId] || null,
+          thinkingText: capturedThinking,
+          toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+          durationMs,
+          errorCode: parsed.code,
+          errorMessage: parsed.message,
+          completedAt: new Date().toISOString(),
+        });
+      } catch {
+        // Persistence errors must not prevent finally cleanup or draft recovery.
+      }
       // Restore draft on failure/cancel so user never loses their prompt.
       setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
       showToast(parsed.message, "error");
     } finally {
       delete liveTurnTextByRequestIdRef.current[requestId];
+      delete liveTurnThinkingByRequestIdRef.current[requestId];
+      delete liveTurnToolsByRequestIdRef.current[requestId];
       setLiveTurnsByRequestId((prev) => {
         if (!prev[requestId]) return prev;
         const next = { ...prev };
@@ -2027,6 +2124,7 @@ export function AgentsWorkspace({
               onLocateTable={onLocateTable}
               onOpenSqlInQuery={onOpenSqlInQuery}
               onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
+              worktreePath={activeWorktreePath}
             />
           )}
           {!activeWorktreePath ? (
@@ -2126,58 +2224,73 @@ export function AgentsWorkspace({
                               && activeSessionLiveTurn.repoKey === repoKey
                               && activeSessionLiveTurn.sessionId === activeSession.id,
                             );
-                            const replyText = isLiveThisRun && activeSessionLiveTurn
-                              ? activeSessionLiveTurn.text
-                              : (run.responseText ?? "");
+                            const liveSnapshot = isLiveThisRun && activeSessionLiveTurn
+                              ? {
+                                  text: activeSessionLiveTurn.text,
+                                  thinkingText: activeSessionLiveTurn.thinkingText,
+                                  toolsUsed: activeSessionLiveTurn.toolsUsed,
+                                  startedAtMs: activeSessionLiveTurn.startedAtMs,
+                                }
+                              : null;
+                            const replyText = liveSnapshot ? liveSnapshot.text : (run.responseText ?? "");
+                            const turnBlocks = buildTurnMessageBlocks(run, liveSnapshot);
+                            const isCompactReceipt = turnBlocks.length === 0 && !isLiveThisRun;
+                            if (isCompactReceipt) {
+                              return (
+                                <div key={run.id} className="agents-chat-receipt" data-status={run.status}>
+                                  <span className="agents-chat-receipt-dot" aria-hidden="true" />
+                                  <span className="agents-chat-receipt-text" title={run.prompt}>{run.prompt}</span>
+                                  {run.targetCommit && (
+                                    <code className="agents-chat-receipt-hash">{run.targetCommit.slice(0, 8)}</code>
+                                  )}
+                                </div>
+                              );
+                            }
+                            const showInlineStatus = isLiveThisRun || run.status !== "completed";
                             return (
                               <div key={run.id} className="agents-chat-turn">
                                 <div className="agents-chat-bubble-user">
                                   <p>{run.prompt}</p>
                                 </div>
                                 <div className="agents-chat-bubble-assistant" data-status={run.status}>
-                                  <div className="agents-chat-assistant-head">
-                                    <strong>{run.connectionName ?? NATIVE_TOOL_LABELS[activeTool]}</strong>
-                                    {run.targetCommit && <span>{run.targetCommit.slice(0, 8)}</span>}
-                                    <span className="agents-chat-status-pill" data-status={run.status}>
-                                      {t(`codeReview.agents.status.${run.status}`)}
-                                    </span>
-                                  </div>
-                                  {isLiveThisRun && activeSessionLiveTurn && activeSessionLiveTurn.toolsUsed.length > 0 && (
-                                    <TurnToolActivityBar toolsUsed={activeSessionLiveTurn.toolsUsed} />
+                                  {showInlineStatus && (
+                                    <div className="agents-chat-assistant-meta">
+                                      <span className="agents-chat-status-dot" data-status={run.status} aria-hidden="true" />
+                                      <span className="agents-chat-status-label" data-status={run.status}>
+                                        {t(`codeReview.agents.status.${run.status}`)}
+                                      </span>
+                                    </div>
                                   )}
-                                  {replyText ? (
-                                    <AgentContentCanvas
-                                      text={replyText}
-                                      isStreaming={Boolean(isLiveThisRun)}
+                                  {turnBlocks.length > 0 ? (
+                                    <AgentTurnRenderer
+                                      blocks={turnBlocks}
                                       onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
                                       onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
                                       knownTables={knownTables}
                                       onLocateTable={onLocateTable}
                                       onOpenSqlInQuery={onOpenSqlInQuery}
                                       onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
-                                      className="agents-chat-markdown"
+                                      worktreePath={activeWorktreePath}
+                                      markdownClassName="agents-chat-markdown"
                                     />
                                   ) : isLiveThisRun && activeSessionLiveTurn ? (
                                     <p className="agents-chat-thinking">
                                       {t("agentsWorkspace.streamingThinking", { tool: NATIVE_TOOL_LABELS[activeSessionLiveTurn.tool] })}
                                     </p>
                                   ) : null}
-                                  {run.errorMessage && (
-                                    <p className="agents-chat-error">{run.errorMessage}</p>
-                                  )}
-                                  {replyText && !isLiveThisRun && (
+                                  {replyText.trim() && !isLiveThisRun && (
                                     <div className="agents-chat-reply-actions">
-                                      <Button
+                                      <button
                                         type="button"
-                                        size="small"
+                                        className="agents-chat-reply-action"
                                         onClick={() => handleCopy(replyText, t("codeReview.agents.responseCopied"))}
                                       >
-                                        {t("codeReview.copy")}
-                                      </Button>
-                                      <Button
+                                        <ActionIcon name="copy" />
+                                        <span>{t("codeReview.copy")}</span>
+                                      </button>
+                                      <button
                                         type="button"
-                                        variant="ghost"
-                                        size="small"
+                                        className="agents-chat-reply-action"
                                         aria-haspopup="menu"
                                         aria-expanded={Boolean(forwardMenu && forwardMenu.replyText === replyText)}
                                         onClick={(event) => {
@@ -2187,8 +2300,9 @@ export function AgentsWorkspace({
                                           ));
                                         }}
                                       >
-                                        {t("agentsWorkspace.forwardReply")}
-                                      </Button>
+                                        <ActionIcon name="chevronRight" />
+                                        <span>{t("agentsWorkspace.forwardReply")}</span>
+                                      </button>
                                     </div>
                                   )}
                                 </div>
@@ -2425,6 +2539,7 @@ export function AgentsWorkspace({
             compiledDbCharCount={compiledDbContext.charCount}
             compiledDbTruncated={compiledDbContext.truncated}
             projectName={projectName}
+            worktreePath={activeWorktreePath}
             branchName={changesQuery.data?.git?.branch ?? null}
             targetCommit={targetCommit}
             changedFiles={changesQuery.data?.files ?? []}
