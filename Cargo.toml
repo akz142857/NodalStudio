@@ -16,6 +16,7 @@ members = [
   "crates/postgres-adapter",
   "crates/query-engine",
   "crates/snapshot-store",
+  "crates/sync-engine",
 ]
 
 [workspace.package]

@@ -24,10 +24,14 @@ mod knowledge;
 pub mod ontology;
 pub mod relationship_batches;
 mod snapshot_history;
+pub mod sync_state;
 pub mod workspace_records;
+pub use sync_state::{
+    StoredAppliedBatch, StoredPendingReview, StoredSyncEntityState, SyncTransactionBatch,
+};
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 8;
+const LOCAL_SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Error)]
 pub enum SnapshotStoreError {
@@ -1058,6 +1062,11 @@ impl LocalSnapshotStore {
             "DELETE FROM relationship_review_versions",
             "DELETE FROM ontology_definitions",
             "DELETE FROM sync_queue",
+            "DELETE FROM sync_folder_binding",
+            "DELETE FROM sync_entity_state",
+            "DELETE FROM sync_applied_batches",
+            "DELETE FROM sync_pending_reviews",
+            "DELETE FROM workspace_records",
             "DELETE FROM data_source_settings",
             "DELETE FROM data_sources",
             "DELETE FROM project_settings",
@@ -2409,7 +2418,7 @@ impl LocalSnapshotStore {
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
-        sqlx::query("PRAGMA user_version = 8")
+        sqlx::query("PRAGMA user_version = 9")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -2591,6 +2600,7 @@ impl LocalSnapshotStore {
         .execute(&self.pool)
         .await?;
         workspace_records::ensure_workspace_records_schema(&self.pool).await?;
+        sync_state::ensure_sync_state_schema(&self.pool).await?;
         Ok(())
     }
 

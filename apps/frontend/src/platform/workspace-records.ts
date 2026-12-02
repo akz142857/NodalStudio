@@ -143,6 +143,7 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     for (const record of existing) {
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
+        if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
         if (deleted) {
           window.localStorage.removeItem(record.recordKey);
         } else if (window.localStorage.getItem(record.recordKey) === null) {
@@ -306,6 +307,7 @@ export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     for (const record of all) {
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
+        if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
         if (deleted) {
           window.localStorage.removeItem(record.recordKey);
         } else {

@@ -1,4 +1,6 @@
 //! Encrypted, credential-free snapshots for manual transfer between installations.
+pub mod entity_codec;
+pub mod envelope;
 pub mod extras;
 pub mod folder;
 use std::{
@@ -46,6 +48,7 @@ const PREFIX_LEN: usize = MAGIC.len() + 1;
 #[cfg(test)]
 const HEADER_LEN: usize = PREFIX_LEN + SALT_LEN + NONCE_LEN;
 const KDF_ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROFILES: usize = 1_000;
 
@@ -70,6 +73,7 @@ pub enum SyncError {
     Locked,
     Offline,
     Paused,
+    KeyRotationRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +202,16 @@ impl SyncEntry {
     }
 }
 
+fn ssl_mode_strength(mode: SslMode) -> u8 {
+    match mode {
+        SslMode::Disable => 0,
+        SslMode::Prefer => 1,
+        SslMode::Require => 2,
+        SslMode::VerifyCa => 3,
+        SslMode::VerifyFull => 4,
+    }
+}
+
 fn apply_remote_to_existing(existing: &DataSourceProfile, entry: &SyncEntry) -> DataSourceProfile {
     let incoming = &entry.connection;
     let sqlite = incoming.database_type == DatabaseType::Sqlite;
@@ -214,6 +228,8 @@ fn apply_remote_to_existing(existing: &DataSourceProfile, entry: &SyncEntry) -> 
             && existing.host.eq_ignore_ascii_case(&incoming.host)
             && existing.port == incoming.port
             && existing.username == incoming.username
+            && existing.database == incoming.database
+            && ssl_mode_strength(incoming.ssl_mode) >= ssl_mode_strength(existing.ssl_mode)
     };
     let same_ssh_endpoint = match (&existing.security.ssh, &incoming.ssh) {
         (Some(local_ssh), Some(remote_ssh)) => {
@@ -298,7 +314,10 @@ impl PortableConnection {
 }
 
 fn validate_passphrase(passphrase: &str) -> Result<(), SyncError> {
-    if passphrase.len() > 1024 || passphrase.trim().is_empty() || passphrase.chars().count() < 4 {
+    if passphrase.len() > 1024
+        || passphrase.trim().is_empty()
+        || passphrase.chars().count() < MIN_PASSPHRASE_CHARS
+    {
         return Err(SyncError::PassphraseLength);
     }
     Ok(())
@@ -406,6 +425,7 @@ fn open_password<T: serde::de::DeserializeOwned>(
     }
     match file.get(magic.len()) {
         Some(&VERSION) => {}
+        Some(&envelope::ENVELOPE_VERSION) if magic == envelope::MANIFEST_MAGIC => {}
         Some(&SERVER_CONNECTIONS_VERSION | &BUNDLE_VERSION) if magic == MAGIC => {}
         Some(_) => return Err(SyncError::UnsupportedVersion),
         None => return Err(SyncError::InvalidFile),
@@ -530,7 +550,7 @@ pub enum MergeAction {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PreviewRow {
+pub struct PreviewRow {
     connection: PortableConnection,
     action: MergeAction,
     existing: Option<PortableConnection>,
@@ -665,6 +685,19 @@ fn publish_file(folder: &Path, file_name: &str, encrypted: &[u8]) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn open_regular_nofollow(path: &Path) -> Result<File, SyncError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject symlinks atomically at open time to prevent symlink TOCTOU swaps.
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+        opts.custom_flags(nofollow);
+    }
+    opts.open(path).map_err(|_| SyncError::CannotRead)
+}
+
 fn read_file(path: &Path) -> Result<Vec<u8>, SyncError> {
     if path
         .extension()
@@ -672,18 +705,20 @@ fn read_file(path: &Path) -> Result<Vec<u8>, SyncError> {
     {
         return Err(SyncError::InvalidFile);
     }
-    // Also reject pipes, devices and directories before opening.
     let metadata = fs::symlink_metadata(path).map_err(|_| SyncError::CannotRead)?;
     if !metadata.is_file() {
         return Err(SyncError::CannotRead);
     }
-    if metadata.len() > MAX_FILE_BYTES as u64 {
+    let file = open_regular_nofollow(path)?;
+    let fd_meta = file.metadata().map_err(|_| SyncError::CannotRead)?;
+    if !fd_meta.is_file() {
+        return Err(SyncError::CannotRead);
+    }
+    if fd_meta.len() > MAX_FILE_BYTES as u64 {
         return Err(SyncError::TooLarge);
     }
     let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(|_| SyncError::CannotRead)?
-        .take(MAX_FILE_BYTES as u64 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| SyncError::CannotRead)?;
     if bytes.len() > MAX_FILE_BYTES {
@@ -818,7 +853,15 @@ async fn plan_import(
     // Include the full local state, scope, and conflict strategy so changes invalidate the preview.
     serde_json::to_writer(
         &mut digest,
-        &(&local, &scope, &conflict_strategy, &local_extras.ssh_hosts),
+        &(
+            &local,
+            &scope,
+            &conflict_strategy,
+            &local_extras.ssh_tags,
+            &local_extras.ssh_hosts,
+            &local_extras.views_by_source,
+            &local_extras.relationships_by_source,
+        ),
     )
     .map_err(|_| SyncError::Unavailable)?;
     let token = format!("{:x}", digest.finalize());
@@ -961,7 +1004,7 @@ mod tests {
     use schema_model::SqliteFile;
     use snapshot_store::LocalSnapshotStore;
 
-    const PASSPHRASE: &str = "a😀界b";
+    const PASSPHRASE: &str = "a😀界b-strong-passphrase";
 
     fn network() -> DataSourceProfile {
         let now = Utc::now();
@@ -1032,7 +1075,7 @@ mod tests {
         }
 
         assert_eq!(
-            encrypt(&entries, "a😀界").unwrap_err(),
+            encrypt(&entries, "a😀界short1").unwrap_err(),
             SyncError::PassphraseLength
         );
         let mut bytes = encrypt(&entries, PASSPHRASE).unwrap();

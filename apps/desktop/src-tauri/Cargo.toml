@@ -43,6 +43,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 snapshot-store = { path = "../../../crates/snapshot-store" }
+sync-engine = { path = "../../../crates/sync-engine" }
 sqlparser = { workspace = true, features = ["visitor"] }
 sqlx.workspace = true
 tauri.workspace = true

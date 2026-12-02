@@ -1,869 +1,206 @@
-//! Personal connection sync over a folder managed by the user's file provider.
+//! Personal entity-level auto-merging sync over iCloud Drive / Google Drive folders,
+//! with HLC 3-way merge, tombstones, checkpoint compaction, `SecurityMergeGate`, and key lifecycle.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use chrono::Utc;
-use ring::{
-    aead,
-    rand::{SecureRandom, SystemRandom},
-};
+use chrono::{Duration as ChronoDuration, Utc};
+use ring::rand::{SecureRandom, SystemRandom};
 use schema_model::DataSourceProfile;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use snapshot_store::LocalSnapshotStore;
-use tauri::{AppHandle, Manager, State};
+use snapshot_store::{
+    LocalSnapshotStore, StoredAppliedBatch, StoredPendingReview, StoredSyncEntityState,
+    SyncTransactionBatch,
+};
+use sync_engine::{
+    Checkpoint, DeltaBatch, EntityBaseState, EntityChange, EntityKind, EntityOp, HlcClock,
+    HlcTimestamp, MergeConfig, MergeOutcome, ReviewDecision, ReviewReason, SecurityAction,
+    SecurityAssessment, assess_security_boundary, canonical_digest, canonicalize_json,
+    reconcile_entity, select_entity_heads,
+};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
-
-use std::{fs, path::Path};
+use zeroize::Zeroizing;
 
 use super::{
-    MAX_PROFILES, MergeAction, NONCE_LEN, PortableConnection, PreviewRow, SyncEntry, SyncError,
-    VERSION, apply_remote_to_existing,
-    extras::{
-        ExtraLink, ExtraMerge, ExtraPreviewRow, ExtraRevision, LocalExtras,
-        MAX_EXTRA_REVISION_BYTES, QueuedExtraRevision, SyncConflictStrategy, SyncLocalCounts,
-        SyncScope, apply_extra_merge, load_local_extras, open_extra_revision, review_extras,
-        seal_extra_revision, unpublished_extras,
+    MergeAction, PortableConnection, PreviewRow, SyncError,
+    entity_codec::{
+        LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
+        entity_kind_enabled, is_valid_remote_entity, stage_entity_delete, stage_entity_upsert,
+        summarize_entity, target_database_type_is_sqlite,
     },
-    open_password, open_payload, publish_file, read_file, seal_password, seal_payload,
-    validate_passphrase, workspace_sync_origins,
+    envelope::{
+        COMPACT_DELTA_BYTES_THRESHOLD, COMPACT_DELTA_COUNT_THRESHOLD, ConflictCopyPayload,
+        FolderCatalog, GC_GRACE_SECS, LibraryManifest, MAX_CHECKPOINT_BYTES, MAX_DELTA_BYTES,
+        MAX_FILES_PER_CYCLE, MAX_MANIFEST_BYTES, TOMBSTONE_RETENTION_DAYS, checkpoint_filename,
+        delta_filename, gc_absorbed_files, gc_old_epochs, gc_superseded_manifests,
+        manifest_filename, open_checkpoint_verified, open_delta_verified, open_manifest_verified,
+        read_bounded, scan_directory, seal_checkpoint, seal_delta, seal_manifest,
+        trigger_icloud_downloads, try_open_conflict_copy, write_immutable_file,
+    },
+    extras::{ExtraKind, ExtraPreviewRow, SyncConflictStrategy, SyncLocalCounts, SyncScope},
+    validate_passphrase,
 };
 use crate::{
     AppState,
     file_access::{SelectionKind, connection_sync_access},
 };
 
-const LIBRARY_DIR: &str = "Nodal Studio Connections";
-const LIBRARY_MAGIC: &[u8] = b"NODAL-LIBRARY";
-const REVISION_MAGIC: &[u8] = b"NODAL-REVISION";
 const KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.connection-sync";
-const EXTENSION: &str = ".nodalconnections";
-const MAX_REVISION_BYTES: usize = 64 * 1024;
-const MAX_UNSEEN_REVISIONS: usize = 10_000;
-const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 type LibraryKey = Arc<Zeroizing<[u8; 32]>>;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderProvider {
     ICloud,
     GoogleDrive,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Library {
-    id: Uuid,
-    key: [u8; 32],
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Revision {
-    library: Uuid,
-    id: Uuid,
-    parent: Option<Uuid>,
-    entry: SyncEntry,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Link {
-    revision: Uuid,
-    origin: Uuid,
-    digest: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct QueuedRevision {
-    profile: Uuid,
-    link: Link,
-    sealed: Vec<u8>,
-    #[serde(default)]
-    server_scoped: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Binding {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderBinding {
     path: String,
     provider: FolderProvider,
-    library: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    unlock_slot: Option<Uuid>,
-    manifest_digest: String,
+    library_id: Uuid,
+    key_epoch: u32,
+    manifest_revision: u64,
+    unlock_slot: Uuid,
+    device_id: Uuid,
+    device_name: String,
     known_libraries: BTreeSet<Uuid>,
     paused: bool,
     #[serde(default)]
     scope: SyncScope,
     #[serde(default)]
     conflict_strategy: SyncConflictStrategy,
-    links: BTreeMap<Uuid, Link>,
-    seen: BTreeSet<Uuid>,
-    outbox: Vec<QueuedRevision>,
     #[serde(default)]
-    extra_links: BTreeMap<String, ExtraLink>,
+    last_hlc: Option<HlcTimestamp>,
     #[serde(default)]
-    extra_outbox: Vec<QueuedExtraRevision>,
     last_write: Option<String>,
+    #[serde(default)]
+    last_auto_merged: usize,
+    #[serde(default)]
+    pending_merge_parents: BTreeMap<String, Vec<Uuid>>,
+    #[serde(default)]
+    last_checkpoint_id: Option<Uuid>,
+    #[serde(default)]
+    last_checkpoint_absorbed_batches: BTreeSet<Uuid>,
+    #[serde(default)]
+    last_checkpoint_absorbed_checkpoints: BTreeSet<Uuid>,
 }
 
-impl Binding {
-    fn new(path: String, provider: FolderProvider, library: Uuid, manifest_digest: String) -> Self {
+impl FolderBinding {
+    fn new(
+        path: String,
+        provider: FolderProvider,
+        library_id: Uuid,
+        key_epoch: u32,
+        manifest_revision: u64,
+        scope: SyncScope,
+        conflict_strategy: SyncConflictStrategy,
+    ) -> Self {
         Self {
             path,
             provider,
-            library,
-            unlock_slot: Some(Uuid::new_v4()),
-            manifest_digest,
-            known_libraries: BTreeSet::from([library]),
+            library_id,
+            key_epoch,
+            manifest_revision,
+            unlock_slot: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            device_name: default_device_name(),
+            known_libraries: BTreeSet::from([library_id]),
             paused: false,
-            scope: SyncScope::default(),
-            conflict_strategy: SyncConflictStrategy::default(),
-            links: BTreeMap::new(),
-            seen: BTreeSet::new(),
-            outbox: Vec::new(),
-            extra_links: BTreeMap::new(),
-            extra_outbox: Vec::new(),
+            scope,
+            conflict_strategy,
+            last_hlc: None,
             last_write: None,
+            last_auto_merged: 0,
+            pending_merge_parents: BTreeMap::new(),
+            last_checkpoint_id: None,
+            last_checkpoint_absorbed_batches: BTreeSet::new(),
+            last_checkpoint_absorbed_checkpoints: BTreeSet::new(),
         }
     }
-
-    #[cfg(test)]
-    fn queued(&self, local: &[DataSourceProfile]) -> Result<usize, SyncError> {
-        self.queued_with_extras(local, &LocalExtras::default())
-    }
-
-    fn queued_with_extras(
-        &self,
-        local: &[DataSourceProfile],
-        local_extras: &LocalExtras,
-    ) -> Result<usize, SyncError> {
-        let extra_unpublished = unpublished_extras(
-            self.scope,
-            &self.extra_links,
-            &self.extra_outbox,
-            local_extras,
-        )?
-        .len();
-        Ok(self.outbox.len()
-            + unpublished(self, local)?.len()
-            + self.extra_outbox.len()
-            + extra_unpublished)
-    }
 }
 
-fn origin_lookup_map(binding: &Binding) -> BTreeMap<Uuid, Uuid> {
-    binding
-        .links
-        .iter()
-        .map(|(id, link)| (*id, link.origin))
-        .collect()
-}
-
-fn count_exportable_connections(local: &[DataSourceProfile]) -> usize {
-    local
-        .iter()
-        .filter(|profile| profile.server_source_id.is_none())
-        .count()
-}
-
-struct StoredBinding {
-    json: String,
-    binding: Binding,
-}
-
-async fn load(store: &LocalSnapshotStore) -> Result<Option<StoredBinding>, SyncError> {
-    store
-        .connection_folder_state()
-        .await
-        .map_err(|_| SyncError::Unavailable)?
-        .map(|json| {
-            let binding = serde_json::from_str(&json).map_err(|_| SyncError::Unavailable)?;
-            Ok(StoredBinding { json, binding })
-        })
-        .transpose()
-}
-
-async fn commit(
-    store: &LocalSnapshotStore,
-    previous: Option<&str>,
-    binding: &Binding,
-    local: Option<&[DataSourceProfile]>,
-    added: &[DataSourceProfile],
-    updated: &[DataSourceProfile],
-) -> Result<String, SyncError> {
-    let json = serde_json::to_string(binding).map_err(|_| SyncError::Unavailable)?;
-    if !store
-        .commit_connection_folder(previous, &json, local, added, updated)
-        .await
-        .map_err(|_| SyncError::Unavailable)?
-    {
-        return Err(SyncError::StalePreview);
-    }
-    Ok(json)
-}
-
-fn exact_id(name: &str) -> Option<Uuid> {
-    let id = Uuid::parse_str(name).ok()?;
-    (name.len() == 32 && !id.is_nil()).then_some(id)
-}
-
-fn manifest_name(id: Uuid) -> String {
-    format!("library-{}{EXTENSION}", id.simple())
-}
-
-fn revision_name(library: Uuid, revision: Uuid) -> String {
-    format!(
-        "revision-{}-{}{EXTENSION}",
-        library.simple(),
-        revision.simple()
-    )
-}
-
-// Older versions ignore this prefix and can keep syncing individual databases.
-fn server_revision_name(library: Uuid, revision: Uuid) -> String {
-    format!("server-{}", revision_name(library, revision))
-}
-
-// Older versions ignore this prefix and can keep syncing database connections.
-fn extra_revision_name(library: Uuid, revision: Uuid) -> String {
-    format!("extra-{}", revision_name(library, revision))
-}
-
-struct Catalog {
-    root: PathBuf,
-    libraries: BTreeSet<Uuid>,
-    revisions: BTreeMap<Uuid, BTreeSet<Uuid>>,
-    server_revisions: BTreeSet<(Uuid, Uuid)>,
-    extra_revisions: BTreeMap<Uuid, BTreeSet<Uuid>>,
-}
-
-impl Catalog {
-    fn revision_path(&self, library: Uuid, revision: Uuid) -> PathBuf {
-        self.root
-            .join(if self.server_revisions.contains(&(library, revision)) {
-                server_revision_name(library, revision)
-            } else {
-                revision_name(library, revision)
-            })
-    }
-
-    fn extra_revision_path(&self, library: Uuid, revision: Uuid) -> PathBuf {
-        self.root.join(extra_revision_name(library, revision))
-    }
-}
-
-fn catalog(path: &Path) -> Result<Catalog, SyncError> {
-    if !path.is_dir() {
-        return Err(SyncError::CannotRead);
-    }
-    let root = if path.file_name().is_some_and(|name| name == LIBRARY_DIR) {
-        path.to_path_buf()
-    } else {
-        path.join(LIBRARY_DIR)
-    };
-    let mut result = Catalog {
-        root,
-        libraries: BTreeSet::new(),
-        revisions: BTreeMap::new(),
-        server_revisions: BTreeSet::new(),
-        extra_revisions: BTreeMap::new(),
-    };
-    match fs::symlink_metadata(&result.root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(result),
-        Ok(metadata) if metadata.is_dir() => {}
-        _ => return Err(SyncError::CannotRead),
-    }
-    for entry in fs::read_dir(&result.root).map_err(|_| SyncError::CannotRead)? {
-        let entry = entry.map_err(|_| SyncError::CannotRead)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let name = name
-            .strip_prefix('.')
-            .and_then(|name| name.strip_suffix(".icloud"))
-            .unwrap_or(&name);
-        let Some(stem) = name.strip_suffix(EXTENSION) else {
-            continue;
-        };
-        if let Some(id) = stem.strip_prefix("library-") {
-            result
-                .libraries
-                .insert(exact_id(id).ok_or(SyncError::InvalidFile)?);
-        } else if let Some(ids) = stem.strip_prefix("extra-revision-") {
-            let (library, revision) = ids.split_once('-').ok_or(SyncError::InvalidFile)?;
-            let library = exact_id(library).ok_or(SyncError::InvalidFile)?;
-            let revision = exact_id(revision).ok_or(SyncError::InvalidFile)?;
-            result
-                .extra_revisions
-                .entry(library)
-                .or_default()
-                .insert(revision);
-        } else if let Some((ids, server_scoped)) = stem
-            .strip_prefix("server-revision-")
-            .map(|ids| (ids, true))
-            .or_else(|| stem.strip_prefix("revision-").map(|ids| (ids, false)))
-        {
-            let (library, revision) = ids.split_once('-').ok_or(SyncError::InvalidFile)?;
-            let library = exact_id(library).ok_or(SyncError::InvalidFile)?;
-            let revision = exact_id(revision).ok_or(SyncError::InvalidFile)?;
-            let first = result
-                .revisions
-                .entry(library)
-                .or_default()
-                .insert(revision);
-            if !first && server_scoped != result.server_revisions.contains(&(library, revision)) {
-                return Err(SyncError::InvalidFile);
-            }
-            if server_scoped {
-                result.server_revisions.insert((library, revision));
+fn default_device_name() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME", "HOST"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
             }
         }
     }
-    if result
-        .revisions
-        .keys()
-        .chain(result.extra_revisions.keys())
-        .any(|id| !result.libraries.contains(id))
+    #[cfg(target_os = "macos")]
     {
-        return Err(SyncError::FolderWaiting);
+        "Mac".to_owned()
     }
-    Ok(result)
-}
-
-fn read_managed(path: &Path) -> Result<Vec<u8>, SyncError> {
-    read_managed_limit(path, MAX_REVISION_BYTES)
-}
-
-fn read_managed_limit(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SyncError> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| {
-        #[cfg(target_os = "macos")]
-        request_icloud_download(path);
-        SyncError::FolderWaiting
-    })?;
-    if !metadata.is_file() {
-        return Err(SyncError::InvalidFile);
+    #[cfg(target_os = "windows")]
+    {
+        "Windows PC".to_owned()
     }
-    if metadata.len() == 0 {
-        #[cfg(target_os = "macos")]
-        request_icloud_download(path);
-        return Err(SyncError::FolderWaiting);
-    }
-    if metadata.len() > max_bytes as u64 {
-        return Err(SyncError::TooLarge);
-    }
-    let bytes = read_file(path).map_err(|error| match error {
-        SyncError::CannotRead => SyncError::FolderWaiting,
-        other => other,
-    })?;
-    if bytes.len() > max_bytes {
-        return Err(SyncError::TooLarge);
-    }
-    Ok(bytes)
-}
-
-#[cfg(target_os = "macos")]
-fn request_icloud_download(path: &Path) {
-    use objc2_foundation::{NSFileManager, NSString, NSURL};
-    if let Some(path) = path.to_str() {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-        let _ = NSFileManager::defaultManager().startDownloadingUbiquitousItemAtURL_error(&url);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "This Device".to_owned()
     }
 }
 
-fn hash<T: Serialize + ?Sized>(data: &T) -> Result<String, SyncError> {
+fn entity_state_key(kind: EntityKind, entity_id: &str) -> String {
+    format!("{}|{entity_id}", kind.as_str())
+}
+
+fn hash_json<T: Serialize + ?Sized>(data: &T) -> Result<String, SyncError> {
     let mut digest = Sha256::new();
     serde_json::to_writer(&mut digest, data).map_err(|_| SyncError::Unavailable)?;
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn key_from_bytes(key: &[u8; 32]) -> aead::LessSafeKey {
-    aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("AES-256 key length is fixed"),
-    )
-}
-
-fn seal_revision(revision: &Revision, key: &LibraryKey) -> Result<Vec<u8>, SyncError> {
-    let mut nonce = [0; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| SyncError::Unavailable)?;
-    let mut header = REVISION_MAGIC.to_vec();
-    header.push(VERSION);
-    header.extend_from_slice(&nonce);
-    let payload = Zeroizing::new(serde_json::to_vec(revision).map_err(|_| SyncError::Unavailable)?);
-    if header.len() + payload.len() + aead::MAX_TAG_LEN > MAX_REVISION_BYTES {
-        return Err(SyncError::TooLarge);
-    }
-    seal_payload(&key_from_bytes(key), header, &nonce, payload)
-}
-
-fn open_revision(file: &[u8], key: &LibraryKey) -> Result<Revision, SyncError> {
-    let prefix = REVISION_MAGIC.len() + 1;
-    let header_len = prefix + NONCE_LEN;
-    if file.len() < header_len + aead::MAX_TAG_LEN || !file.starts_with(REVISION_MAGIC) {
-        return Err(SyncError::InvalidFile);
-    }
-    if file[prefix - 1] != VERSION {
-        return Err(SyncError::UnsupportedVersion);
-    }
-    let (header, payload) = file.split_at(header_len);
-    open_payload(&key_from_bytes(key), header, &header[prefix..], payload)
-}
-
-fn scan(
-    folder: &Catalog,
-    binding: &Binding,
-    key: &LibraryKey,
-) -> Result<BTreeMap<Uuid, Revision>, SyncError> {
-    let queued: BTreeSet<_> = binding
-        .outbox
-        .iter()
-        .map(|item| item.link.revision)
-        .collect();
-    let mut pending = BTreeMap::new();
-    let mut pending_bytes = 0;
-    for id in folder.revisions.get(&binding.library).into_iter().flatten() {
-        if binding.seen.contains(id) || queued.contains(id) {
-            continue;
-        }
-        let path = folder.revision_path(binding.library, *id);
-        let bytes = read_managed(&path)?;
-        pending_bytes += bytes.len();
-        if pending.len() >= MAX_UNSEEN_REVISIONS || pending_bytes > MAX_PENDING_BYTES {
-            return Err(SyncError::TooLarge);
-        }
-        let record = open_revision(&bytes, key)?;
-        if record.id != *id
-            || record.library != binding.library
-            || record.entry.origin_id.is_nil()
-            || !record.entry.connection.is_valid()
-            || (folder.server_revisions.contains(&(binding.library, *id))
-                && !record.entry.connection.is_server_connection())
-        {
-            return Err(SyncError::InvalidFile);
-        }
-        pending.insert(*id, record);
-    }
-    if pending.values().any(|item| {
-        item.parent.is_some_and(|parent| {
-            !pending.contains_key(&parent)
-                && !binding.seen.contains(&parent)
-                && !queued.contains(&parent)
-        })
-    }) {
-        return Err(SyncError::FolderWaiting);
-    }
-    if pending.values().any(|item| {
-        item.parent
-            .and_then(|parent| pending.get(&parent))
-            .is_some_and(|parent| parent.entry.origin_id != item.entry.origin_id)
-    }) {
-        return Err(SyncError::InvalidFile);
-    }
-    Ok(pending)
-}
-
-fn scan_extras(
-    folder: &Catalog,
-    binding: &Binding,
-    key: &LibraryKey,
-) -> Result<BTreeMap<Uuid, ExtraRevision>, SyncError> {
-    let queued: BTreeSet<_> = binding
-        .extra_outbox
-        .iter()
-        .map(|item| item.link.revision)
-        .collect();
-    let mut pending = BTreeMap::new();
-    let mut pending_bytes = 0;
-    for id in folder
-        .extra_revisions
-        .get(&binding.library)
-        .into_iter()
-        .flatten()
-    {
-        if binding.seen.contains(id) || queued.contains(id) {
-            continue;
-        }
-        let path = folder.extra_revision_path(binding.library, *id);
-        let bytes = read_managed_limit(&path, MAX_EXTRA_REVISION_BYTES)?;
-        pending_bytes += bytes.len();
-        if pending.len() >= MAX_UNSEEN_REVISIONS || pending_bytes > MAX_PENDING_BYTES {
-            return Err(SyncError::TooLarge);
-        }
-        let record = open_extra_revision(&bytes, key.as_ref())?;
-        if record.id != *id || record.library != binding.library || !record.payload.is_valid() {
-            return Err(SyncError::InvalidFile);
-        }
-        pending.insert(*id, record);
-    }
-    if pending.values().any(|item| {
-        item.parent.is_some_and(|parent| {
-            !pending.contains_key(&parent)
-                && !binding.seen.contains(&parent)
-                && !queued.contains(&parent)
-        })
-    }) {
-        return Err(SyncError::FolderWaiting);
-    }
-    Ok(pending)
-}
-
-fn unpublished(
-    binding: &Binding,
-    local: &[DataSourceProfile],
-) -> Result<Vec<(Uuid, SyncEntry, String)>, SyncError> {
-    if !binding.scope.connections {
-        return Ok(Vec::new());
-    }
-    let mut outgoing = Vec::new();
-    for profile in local {
-        let Some(entry) = SyncEntry::for_export(profile) else {
-            continue;
-        };
-        let digest = hash(&entry.connection)?;
-        let linked = binding
-            .links
-            .get(&profile.id)
-            .is_some_and(|link| link.digest == digest);
-        let queued = binding
-            .outbox
-            .iter()
-            .any(|item| item.profile == profile.id && item.link.digest == digest);
-        if !linked && !queued {
-            outgoing.push((profile.id, entry, digest));
-        }
-    }
-    Ok(outgoing)
-}
-
-fn stage(
-    binding: &mut Binding,
-    local: &[DataSourceProfile],
-    key: &LibraryKey,
-) -> Result<(), SyncError> {
-    for (profile, mut entry, digest) in unpublished(binding, local)? {
-        let linked = binding.links.get(&profile);
-        if let Some(link) = linked {
-            entry.origin_id = link.origin;
-        }
-        let id = Uuid::new_v4();
-        let revision = Revision {
-            library: binding.library,
-            id,
-            parent: linked.map(|link| link.revision),
-            entry,
-        };
-        let link = Link {
-            revision: id,
-            origin: revision.entry.origin_id,
-            digest,
-        };
-        let sealed = seal_revision(&revision, key)?;
-        binding.outbox.push(QueuedRevision {
-            profile,
-            link,
-            sealed,
-            server_scoped: revision.entry.connection.is_server_connection(),
-        });
-    }
-    Ok(())
-}
-
-fn stage_extras(
-    binding: &mut Binding,
-    local_extras: &LocalExtras,
-    key: &LibraryKey,
-) -> Result<(), SyncError> {
-    for (stream, payload, digest) in unpublished_extras(
-        binding.scope,
-        &binding.extra_links,
-        &binding.extra_outbox,
-        local_extras,
-    )? {
-        let parent = binding.extra_links.get(&stream).map(|link| link.revision);
-        let id = Uuid::new_v4();
-        let revision = ExtraRevision {
-            library: binding.library,
-            id,
-            parent,
-            payload,
-        };
-        let sealed = seal_extra_revision(&revision, key.as_ref())?;
-        binding.extra_outbox.push(QueuedExtraRevision {
-            stream,
-            link: ExtraLink {
-                revision: id,
-                digest,
-            },
-            sealed,
-        });
-    }
-    Ok(())
-}
-
-fn ancestry(id: Uuid, pending: &BTreeMap<Uuid, Revision>) -> impl Iterator<Item = Uuid> + '_ {
-    std::iter::successors(Some(id), |id| pending.get(id)?.parent).take(pending.len() + 1)
-}
-
-#[derive(Default)]
-struct Merge {
-    rows: Vec<PreviewRow>,
-    added: Vec<DataSourceProfile>,
-    updated: Vec<DataSourceProfile>,
-}
-
-impl Merge {
-    #[cfg(test)]
-    fn outgoing(&self, binding: &Binding, local: &[DataSourceProfile]) -> Result<usize, SyncError> {
-        self.outgoing_with_extras(binding, local, &LocalExtras::default())
-    }
-
-    fn outgoing_with_extras(
-        &self,
-        binding: &Binding,
-        local: &[DataSourceProfile],
-        local_extras: &LocalExtras,
-    ) -> Result<usize, SyncError> {
-        let mut result = local.to_vec();
-        for profile in &self.updated {
-            if let Some(previous) = result.iter_mut().find(|previous| previous.id == profile.id) {
-                *previous = profile.clone();
-            }
-        }
-        binding.queued_with_extras(&result, local_extras)
-    }
-}
-
-fn combined_profiles(local: &[DataSourceProfile], merge: &Merge) -> Vec<DataSourceProfile> {
-    let mut result = local.to_vec();
-    for profile in &merge.updated {
-        if let Some(previous) = result.iter_mut().find(|previous| previous.id == profile.id) {
-            *previous = profile.clone();
-        }
-    }
-    result.extend(merge.added.iter().cloned());
-    result
-}
-
-fn matching_connection<'a>(
-    binding: &Binding,
-    candidates: &'a [DataSourceProfile],
-    entry: &SyncEntry,
-) -> Option<&'a DataSourceProfile> {
-    let by_origin = candidates.iter().find(|profile| {
-        let origin = binding
-            .links
-            .get(&profile.id)
-            .map(|link| link.origin)
-            .or_else(|| profile.connection_sync.map(|identity| identity.origin_id))
-            .unwrap_or(profile.id);
-        origin == entry.origin_id
-    });
-    by_origin.or_else(|| {
-        candidates.iter().find(|profile| {
-            profile
-                .display_name
-                .eq_ignore_ascii_case(&entry.connection.display_name)
-        })
-    })
-}
-
-fn record_updated_profile(
-    candidates: &mut [DataSourceProfile],
-    proposed: &mut Merge,
-    saved: DataSourceProfile,
-) {
-    if let Some(previous) = candidates.iter_mut().find(|item| item.id == saved.id) {
-        *previous = saved.clone();
-    }
-    if let Some(slot) = proposed.updated.iter_mut().find(|item| item.id == saved.id) {
-        *slot = saved;
-    } else {
-        proposed.updated.push(saved);
-    }
-}
-
-fn review_head(
-    binding: &mut Binding,
-    head: &Revision,
-    ancestors: &BTreeSet<Uuid>,
-    candidates: &mut Vec<DataSourceProfile>,
-    proposed: &mut Merge,
-) -> Result<PreviewRow, SyncError> {
-    let entry = &head.entry;
-    let digest = hash(&entry.connection)?;
-    let linked_base = candidates.iter().find(|profile| {
-        binding.links.get(&profile.id).is_some_and(|link| {
-            link.origin == entry.origin_id && ancestors.contains(&link.revision)
-        })
-    });
-    let existing = linked_base.or_else(|| matching_connection(binding, candidates, entry));
-    let existing_config = existing.map(|profile| SyncEntry::from_profile(profile).connection);
-    let identical = candidates
-        .iter()
-        .find(|profile| SyncEntry::from_profile(profile).connection == entry.connection);
-    let link = Link {
-        revision: head.id,
-        origin: entry.origin_id,
-        digest,
-    };
-    let action = if binding.conflict_strategy != SyncConflictStrategy::KeepLocal
-        && let Some(profile) =
-            linked_base.filter(|profile| safe_name_update(binding, profile, &entry.connection))
-    {
-        let mut saved = profile.clone();
-        saved
-            .display_name
-            .clone_from(&entry.connection.display_name);
-        saved.updated_at = Utc::now();
-        binding.links.insert(saved.id, link);
-        record_updated_profile(candidates, proposed, saved);
-        MergeAction::Update
-    } else if let Some(profile) = identical {
-        // Keep an existing unrelated lineage when two sources happen to converge.
-        if binding
-            .links
-            .get(&profile.id)
-            .is_none_or(|old| ancestors.contains(&old.revision))
-        {
-            binding.links.insert(profile.id, link);
-        }
-        MergeAction::Unchanged
-    } else if existing.is_some() && binding.conflict_strategy == SyncConflictStrategy::KeepLocal {
-        MergeAction::Unchanged
-    } else if let Some(profile) = existing
-        && binding.conflict_strategy == SyncConflictStrategy::KeepRemote
-    {
-        let saved = apply_remote_to_existing(profile, entry);
-        binding.links.insert(saved.id, link);
-        record_updated_profile(candidates, proposed, saved);
-        MergeAction::Update
-    } else {
-        let added = entry.clone().into_pending_profile();
-        binding.links.insert(added.id, link);
-        candidates.push(added.clone());
-        proposed.added.push(added);
-        if existing_config.is_some() {
-            MergeAction::Conflict
-        } else {
-            MergeAction::Add
-        }
-    };
-    Ok(PreviewRow {
-        connection: entry.connection.clone(),
-        action,
-        existing: existing_config,
-    })
-}
-
-fn review(
-    binding: &mut Binding,
-    pending: &BTreeMap<Uuid, Revision>,
-    local: &[DataSourceProfile],
-) -> Result<Merge, SyncError> {
-    let parents: BTreeSet<_> = pending
-        .values()
-        .filter_map(|record| record.parent)
-        .collect();
-    let mut covered = BTreeSet::new();
-    let mut proposed = Merge::default();
-    let workspace_origins =
-        workspace_sync_origins(local, |id| binding.links.get(&id).map(|link| link.origin));
-    let mut candidates: Vec<_> = local
-        .iter()
-        .filter(|profile| profile.server_source_id.is_none())
-        .cloned()
-        .collect();
-    for head in pending
-        .values()
-        .filter(|record| !parents.contains(&record.id))
-    {
-        if proposed.rows.len() >= MAX_PROFILES {
-            return Err(SyncError::TooLarge);
-        }
-        let ancestors: BTreeSet<_> = ancestry(head.id, pending).collect();
-        covered.extend(
-            ancestors
-                .iter()
-                .filter(|id| pending.contains_key(id))
-                .copied(),
-        );
-        if workspace_origins.contains(&head.entry.origin_id) {
-            proposed.rows.push(PreviewRow {
-                connection: head.entry.connection.clone(),
-                action: MergeAction::Unchanged,
-                existing: None,
-            });
-            continue;
-        }
-        let row = review_head(binding, head, &ancestors, &mut candidates, &mut proposed)?;
-        proposed.rows.push(row);
-    }
-    if covered.len() != pending.len() {
-        return Err(SyncError::InvalidFile);
-    }
-    binding.seen.extend(covered);
-    Ok(proposed)
-}
-
-fn safe_name_update(
-    binding: &Binding,
-    profile: &DataSourceProfile,
-    incoming: &PortableConnection,
-) -> bool {
-    let mut current = SyncEntry::from_profile(profile).connection;
-    if current.display_name == incoming.display_name {
-        return false;
-    }
-    let unchanged = hash(&current).is_ok_and(|digest| {
-        binding
-            .links
-            .get(&profile.id)
-            .is_some_and(|link| digest == link.digest)
-    });
-    current.display_name.clone_from(&incoming.display_name);
-    unchanged && current == *incoming
-}
-
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderStatus {
-    folder: Option<String>,
-    provider: Option<FolderProvider>,
-    library: Option<Uuid>,
-    paused: bool,
-    queued: usize,
-    pending: usize,
-    pending_id: Option<String>,
-    last_write: Option<String>,
-    last_check: Option<String>,
-    problem: Option<SyncError>,
-    scope: SyncScope,
-    conflict_strategy: SyncConflictStrategy,
-    local_counts: SyncLocalCounts,
+    pub folder: Option<String>,
+    pub provider: Option<FolderProvider>,
+    pub library: Option<Uuid>,
+    pub paused: bool,
+    pub queued: usize,
+    pub pending: usize,
+    pub pending_id: Option<String>,
+    pub last_write: Option<String>,
+    pub last_check: Option<String>,
+    pub problem: Option<SyncError>,
+    pub scope: SyncScope,
+    pub conflict_strategy: SyncConflictStrategy,
+    pub local_counts: SyncLocalCounts,
+    pub conflict_count: usize,
+    pub security_count: usize,
+    pub last_auto_merged: usize,
+    pub waiting_downloads: usize,
+    pub ignored_corrupt_files: usize,
+    pub key_epoch: Option<u32>,
+    pub device_name: Option<String>,
 }
 
 impl FolderStatus {
-    fn from_binding(binding: &Binding) -> Self {
+    fn from_binding(binding: &FolderBinding) -> Self {
         Self {
             folder: Some(binding.path.clone()),
             provider: Some(binding.provider),
-            library: Some(binding.library),
+            library: Some(binding.library_id),
             paused: binding.paused,
             last_write: binding.last_write.clone(),
             scope: binding.scope,
             conflict_strategy: binding.conflict_strategy,
+            last_auto_merged: binding.last_auto_merged,
+            key_epoch: Some(binding.key_epoch),
+            device_name: Some(binding.device_name.clone()),
             ..Self::default()
         }
     }
@@ -872,18 +209,27 @@ impl FolderStatus {
 #[derive(Default)]
 pub struct FolderRuntime {
     gate: Mutex<()>,
-    key: RwLock<Option<(Uuid, LibraryKey)>>,
+    key: RwLock<Option<(Uuid, u32, LibraryKey)>>,
     status: RwLock<FolderStatus>,
     default_scope: RwLock<SyncScope>,
     default_conflict_strategy: RwLock<SyncConflictStrategy>,
+}
+
+async fn load_binding(store: &LocalSnapshotStore) -> Result<Option<FolderBinding>, SyncError> {
+    store
+        .load_sync_folder_binding()
+        .await
+        .map_err(|_| SyncError::Unavailable)?
+        .map(|json| serde_json::from_str(&json).map_err(|_| SyncError::Unavailable))
+        .transpose()
 }
 
 pub(super) async fn effective_scope(
     store: &LocalSnapshotStore,
     runtime: &FolderRuntime,
 ) -> Result<SyncScope, SyncError> {
-    if let Some(saved) = load(store).await? {
-        Ok(saved.binding.scope)
+    if let Some(binding) = load_binding(store).await? {
+        Ok(binding.scope)
     } else {
         Ok(*runtime.default_scope.read().await)
     }
@@ -893,8 +239,8 @@ pub(super) async fn effective_conflict_strategy(
     store: &LocalSnapshotStore,
     runtime: &FolderRuntime,
 ) -> Result<SyncConflictStrategy, SyncError> {
-    if let Some(saved) = load(store).await? {
-        Ok(saved.binding.conflict_strategy)
+    if let Some(binding) = load_binding(store).await? {
+        Ok(binding.conflict_strategy)
     } else {
         Ok(*runtime.default_conflict_strategy.read().await)
     }
@@ -908,29 +254,38 @@ async fn background<T: Send + 'static>(
         .map_err(|_| SyncError::Unavailable)?
 }
 
-fn keyring(library: Uuid) -> Result<keyring::Entry, SyncError> {
-    keyring::Entry::new(KEYRING_SERVICE, &library.to_string()).map_err(|_| SyncError::Locked)
+fn keyring_entry(slot: Uuid) -> Result<keyring::Entry, SyncError> {
+    keyring::Entry::new(KEYRING_SERVICE, &slot.to_string()).map_err(|_| SyncError::Locked)
 }
 
-async fn load_key(runtime: &FolderRuntime, binding: &Binding) -> Result<LibraryKey, SyncError> {
-    let id = binding.unlock_slot.unwrap_or(binding.library);
-    if let Some((cached, key)) = &*runtime.key.read().await
-        && *cached == id
+async fn load_key(
+    runtime: &FolderRuntime,
+    binding: &FolderBinding,
+) -> Result<LibraryKey, SyncError> {
+    let slot = binding.unlock_slot;
+    let epoch = binding.key_epoch;
+    if let Some((cached_slot, cached_epoch, key)) = &*runtime.key.read().await
+        && *cached_slot == slot
+        && *cached_epoch == epoch
     {
         return Ok(Arc::clone(key));
     }
     let key = background(move || {
-        let raw = Zeroizing::new(keyring(id)?.get_secret().map_err(|_| SyncError::Locked)?);
+        let raw = Zeroizing::new(
+            keyring_entry(slot)?
+                .get_secret()
+                .map_err(|_| SyncError::Locked)?,
+        );
         let bytes: [u8; 32] = raw.as_slice().try_into().map_err(|_| SyncError::Locked)?;
         Ok(Arc::new(Zeroizing::new(bytes)))
     })
     .await?;
-    *runtime.key.write().await = Some((id, Arc::clone(&key)));
+    *runtime.key.write().await = Some((slot, epoch, Arc::clone(&key)));
     Ok(key)
 }
 
-fn delete_unlock_key(id: Uuid) -> Result<(), SyncError> {
-    match keyring(id)?.delete_credential() {
+fn delete_unlock_key(slot: Uuid) -> Result<(), SyncError> {
+    match keyring_entry(slot)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err(SyncError::Locked),
     }
@@ -944,14 +299,15 @@ pub(crate) async fn prepare_factory_reset<'a>(
         .gate
         .try_lock()
         .map_err(|_| "Wait for the connection sync operation to finish before resetting.")?;
-    if let Some(id) = load(store)
+    if let Some(binding) = load_binding(store)
         .await
         .map_err(|_| "Unable to load local connection sync settings.")?
-        .and_then(|saved| saved.binding.unlock_slot)
     {
-        background(move || delete_unlock_key(id)).await.map_err(
+        let slot = binding.unlock_slot;
+        background(move || delete_unlock_key(slot)).await.map_err(
             |_| "Unable to remove the local connection sync key from the system credential store.",
         )?;
+        let _ = crate::file_access::forget(Path::new(&binding.path));
     }
     *runtime.key.write().await = None;
     *runtime.status.write().await = FolderStatus::default();
@@ -970,271 +326,1387 @@ async fn require_online(store: &LocalSnapshotStore) -> Result<(), SyncError> {
     Ok(())
 }
 
-fn check_catalog(folder: &Catalog, binding: &Binding) -> Result<(), SyncError> {
-    if !folder.libraries.contains(&binding.library) {
+fn stored_to_base_state(stored: &StoredSyncEntityState) -> Option<EntityBaseState> {
+    let kind = EntityKind::parse(&stored.entity_kind)?;
+    let base_rev_id = stored
+        .base_rev_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let base_hlc = stored
+        .base_hlc
+        .as_deref()
+        .and_then(HlcTimestamp::from_sortable_str);
+    let base_payload = stored
+        .base_payload_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let head_rev_id = stored
+        .head_rev_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let head_hlc = stored
+        .head_hlc
+        .as_deref()
+        .and_then(HlcTimestamp::from_sortable_str);
+    Some(EntityBaseState {
+        kind,
+        entity_id: stored.entity_id.clone(),
+        local_ref_id: stored.local_ref_id.clone(),
+        base_rev_id,
+        base_hlc,
+        base_payload,
+        base_deleted: stored.base_deleted,
+        head_rev_id,
+        head_hlc,
+        tombstone_at: stored.tombstone_at.clone(),
+    })
+}
+
+fn base_to_stored_state(state: &EntityBaseState) -> StoredSyncEntityState {
+    StoredSyncEntityState {
+        entity_kind: state.kind.as_str().to_owned(),
+        entity_id: state.entity_id.clone(),
+        local_ref_id: state.local_ref_id.clone(),
+        base_rev_id: state.base_rev_id.map(|id| id.to_string()),
+        base_hlc: state.base_hlc.map(HlcTimestamp::to_sortable_string),
+        base_payload_json: state
+            .base_payload
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok()),
+        base_deleted: state.base_deleted,
+        head_rev_id: state.head_rev_id.map(|id| id.to_string()),
+        head_hlc: state.head_hlc.map(HlcTimestamp::to_sortable_string),
+        tombstone_at: state.tombstone_at.clone(),
+        updated_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn origin_map_from_states(
+    states: &BTreeMap<(EntityKind, String), EntityBaseState>,
+    profiles: &[DataSourceProfile],
+) -> BTreeMap<Uuid, Uuid> {
+    let mut map = BTreeMap::new();
+    for ((kind, entity_id), state) in states {
+        if *kind == EntityKind::Connection
+            && let Some(local_ref) = &state.local_ref_id
+            && let Ok(local_id) = Uuid::parse_str(local_ref)
+            && let Ok(origin_id) = Uuid::parse_str(entity_id)
+        {
+            map.insert(local_id, origin_id);
+        }
+    }
+    for profile in profiles {
+        if let Some(identity) = profile.connection_sync {
+            map.entry(profile.id).or_insert(identity.origin_id);
+        }
+    }
+    map
+}
+
+struct ScannedRemote {
+    latest_manifest_revision: u64,
+    latest_manifest_epoch: u32,
+    changes: Vec<EntityChange>,
+    new_applied_batches: Vec<(Uuid, String)>,
+    ignored_corrupt_files: usize,
+    unabsorbed_delta_count: usize,
+    unabsorbed_delta_bytes: u64,
+    latest_checkpoint_id: Option<Uuid>,
+    absorbed_batches: BTreeSet<Uuid>,
+    absorbed_checkpoints: BTreeSet<Uuid>,
+    waiting_downloads: usize,
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn scan_remote_folder(
+    path: &Path,
+    library_id: Uuid,
+    key_epoch: u32,
+    min_manifest_revision: u64,
+    known_libraries: &BTreeSet<Uuid>,
+    key: &[u8; 32],
+    applied_batch_ids: &BTreeSet<Uuid>,
+    known_absorbed_batches: &BTreeSet<Uuid>,
+    known_absorbed_checkpoints: &BTreeSet<Uuid>,
+) -> Result<(FolderCatalog, ScannedRemote), SyncError> {
+    let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+    let catalog = scan_directory(path)?;
+
+    if !catalog.libraries.contains(&library_id) {
         return Err(SyncError::FolderChanged);
     }
-    if !folder.libraries.is_subset(&binding.known_libraries) {
+    if !catalog.libraries.is_subset(known_libraries) {
         return Err(SyncError::ChooseLibrary);
     }
-    let bytes = read_managed(&folder.root.join(manifest_name(binding.library)))?;
-    if format!("{:x}", Sha256::digest(&bytes)) != binding.manifest_digest {
+    let (latest_manifest_rev, latest_manifest_epoch, latest_manifest_evicted) = {
+        let latest = catalog
+            .latest_manifest(library_id)
+            .ok_or(SyncError::FolderChanged)?;
+        (latest.manifest_revision, latest.key_epoch, latest.evicted)
+    };
+
+    if latest_manifest_evicted {
+        trigger_icloud_downloads(&catalog.evicted_paths);
+        return Err(SyncError::FolderWaiting);
+    }
+    if latest_manifest_epoch > key_epoch {
+        return Err(SyncError::KeyRotationRequired);
+    }
+    if latest_manifest_epoch < key_epoch
+        || (latest_manifest_epoch == key_epoch && latest_manifest_rev < min_manifest_revision)
+    {
         return Err(SyncError::FolderChanged);
     }
-    Ok(())
-}
 
-fn publish_outbox(folder: &Catalog, binding: &Binding) -> Result<(), SyncError> {
-    for item in &binding.outbox {
-        let revision = item.link.revision;
-        if folder
-            .revisions
-            .get(&binding.library)
-            .is_some_and(|ids| ids.contains(&revision))
-        {
-            if read_managed(&folder.revision_path(binding.library, revision))? != item.sealed {
-                return Err(SyncError::InvalidFile);
-            }
-        } else {
-            let name = if item.server_scoped {
-                server_revision_name(binding.library, revision)
-            } else {
-                revision_name(binding.library, revision)
-            };
-            publish_file(&folder.root, &name, &item.sealed)?;
-        }
-    }
-    for item in &binding.extra_outbox {
-        let revision = item.link.revision;
-        if folder
-            .extra_revisions
-            .get(&binding.library)
-            .is_some_and(|ids| ids.contains(&revision))
-        {
-            if read_managed_limit(
-                &folder.extra_revision_path(binding.library, revision),
-                MAX_EXTRA_REVISION_BYTES,
-            )? != item.sealed
-            {
-                return Err(SyncError::InvalidFile);
-            }
-        } else {
-            let name = extra_revision_name(binding.library, revision);
-            publish_file(&folder.root, &name, &item.sealed)?;
-        }
-    }
-    Ok(())
-}
-
-async fn flush_queued(
-    store: &LocalSnapshotStore,
-    mut saved: StoredBinding,
-    key: LibraryKey,
-    local: Vec<DataSourceProfile>,
-    local_extras: LocalExtras,
-) -> Result<StoredBinding, SyncError> {
-    // Preserve any batch interrupted between its local commit and file publication.
-    let (mut saved_after_stage, reviewed, discarded) = background(move || {
-        let path = Path::new(&saved.binding.path);
-        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
-        let folder = catalog(path)?;
-        check_catalog(&folder, &saved.binding)?;
-        let discarded = discard_ineligible_drafts(&mut saved.binding, &folder, &local);
-        if saved.binding.outbox.is_empty() {
-            stage(&mut saved.binding, &local, &key)?;
-        }
-        if saved.binding.extra_outbox.is_empty() {
-            stage_extras(&mut saved.binding, &local_extras, &key)?;
-        }
-        Ok((saved, local, discarded))
-    })
-    .await?;
-    if saved_after_stage.binding.outbox.is_empty()
-        && saved_after_stage.binding.extra_outbox.is_empty()
-        && !discarded
-    {
-        return Ok(saved_after_stage);
-    }
-    saved_after_stage.json = commit(
-        store,
-        Some(&saved_after_stage.json),
-        &saved_after_stage.binding,
-        Some(&reviewed),
-        &[],
-        &[],
-    )
-    .await?;
-    if saved_after_stage.binding.outbox.is_empty()
-        && saved_after_stage.binding.extra_outbox.is_empty()
-    {
-        return Ok(saved_after_stage);
-    }
-    require_online(store).await?;
-    if store
-        .connection_folder_state()
-        .await
-        .map_err(|_| SyncError::Unavailable)?
-        .as_deref()
-        != Some(&saved_after_stage.json)
-    {
-        return Err(SyncError::StalePreview);
-    }
-    saved = background(move || {
-        let path = Path::new(&saved_after_stage.binding.path);
-        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
-        let folder = catalog(path)?;
-        check_catalog(&folder, &saved_after_stage.binding)?;
-        publish_outbox(&folder, &saved_after_stage.binding)?;
-        Ok(saved_after_stage)
-    })
-    .await?;
-    for item in saved.binding.outbox.drain(..) {
-        saved.binding.seen.insert(item.link.revision);
-        saved.binding.links.insert(item.profile, item.link);
-    }
-    for item in saved.binding.extra_outbox.drain(..) {
-        saved.binding.seen.insert(item.link.revision);
-        saved.binding.extra_links.insert(item.stream, item.link);
-    }
-    saved.binding.last_write = Some(Utc::now().to_rfc3339());
-    saved.json = commit(store, Some(&saved.json), &saved.binding, None, &[], &[]).await?;
-    Ok(saved)
-}
-
-fn discard_ineligible_drafts(
-    binding: &mut Binding,
-    folder: &Catalog,
-    local: &[DataSourceProfile],
-) -> bool {
-    let current_ids: BTreeSet<_> = local
-        .iter()
-        .filter(|profile| profile.server_source_id.is_none())
-        .map(|profile| profile.id)
+    let checkpoints: Vec<_> = catalog
+        .epoch_checkpoints(library_id, key_epoch)
+        .into_iter()
+        .cloned()
         .collect();
-    let published = folder.revisions.get(&binding.library);
-    let previous_count = binding.outbox.len();
-    binding.outbox.retain(|item| {
-        if current_ids.contains(&item.profile)
-            || published.is_some_and(|ids| ids.contains(&item.link.revision))
+    let deltas: Vec<_> = catalog
+        .epoch_deltas(library_id, key_epoch)
+        .into_iter()
+        .cloned()
+        .collect();
+
+    let mut needed_evicted: Vec<PathBuf> = Vec::new();
+    for ckpt in &checkpoints {
+        if !applied_batch_ids.contains(&ckpt.id)
+            && !known_absorbed_checkpoints.contains(&ckpt.id)
+            && ckpt.evicted
         {
-            return true;
+            needed_evicted.push(ckpt.path.clone());
         }
-        // Mark obsolete local drafts seen in case a previously published copy arrives later.
-        binding.seen.insert(item.link.revision);
-        false
-    });
-    binding.outbox.len() != previous_count
-}
+    }
+    for delta in &deltas {
+        if !applied_batch_ids.contains(&delta.id)
+            && !known_absorbed_batches.contains(&delta.id)
+            && delta.evicted
+        {
+            needed_evicted.push(delta.path.clone());
+        }
+    }
+    if !needed_evicted.is_empty() {
+        trigger_icloud_downloads(&needed_evicted);
+        let unabsorbed_delta_count = deltas
+            .iter()
+            .filter(|d| !known_absorbed_batches.contains(&d.id))
+            .count();
+        let unabsorbed_delta_bytes = deltas
+            .iter()
+            .filter(|d| !known_absorbed_batches.contains(&d.id))
+            .map(|d| d.size)
+            .sum();
+        return Ok((
+            catalog,
+            ScannedRemote {
+                latest_manifest_revision: latest_manifest_rev,
+                latest_manifest_epoch,
+                changes: Vec::new(),
+                new_applied_batches: Vec::new(),
+                ignored_corrupt_files: 0,
+                unabsorbed_delta_count,
+                unabsorbed_delta_bytes,
+                latest_checkpoint_id: None,
+                absorbed_batches: known_absorbed_batches.clone(),
+                absorbed_checkpoints: known_absorbed_checkpoints.clone(),
+                waiting_downloads: needed_evicted.len(),
+            },
+        ));
+    }
 
-type ScannedUpdates = (BTreeMap<Uuid, Revision>, BTreeMap<Uuid, ExtraRevision>);
+    let mut changes: Vec<EntityChange> = Vec::new();
+    let mut new_applied: Vec<(Uuid, String)> = Vec::new();
+    let mut covered_batches = applied_batch_ids.clone();
+    let mut absorbed_batches = known_absorbed_batches.clone();
+    let mut absorbed_checkpoints = known_absorbed_checkpoints.clone();
+    let mut latest_checkpoint_id: Option<Uuid> = None;
+    let mut ignored_corrupt_files = 0_usize;
+    let mut files_processed = 0_usize;
 
-fn scan_bound(binding: &Binding, key: &LibraryKey) -> Result<ScannedUpdates, SyncError> {
-    let path = Path::new(&binding.path);
-    let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
-    let folder = catalog(path)?;
-    check_catalog(&folder, binding)?;
-    let connections = if binding.scope.connections {
-        scan(&folder, binding, key)?
-    } else {
-        BTreeMap::new()
+    // Open ALL unapplied non-absorbed checkpoints (newest first) so concurrent compactions
+    // never cause missed entities and a single spoofed/corrupt file cannot DoS sync.
+    for ckpt_entry in &checkpoints {
+        if files_processed >= MAX_FILES_PER_CYCLE {
+            break;
+        }
+        if covered_batches.contains(&ckpt_entry.id) || absorbed_checkpoints.contains(&ckpt_entry.id)
+        {
+            if latest_checkpoint_id.is_none() {
+                latest_checkpoint_id = Some(ckpt_entry.id);
+            }
+            continue;
+        }
+        files_processed += 1;
+        let bytes = match read_bounded(&ckpt_entry.path, MAX_CHECKPOINT_BYTES) {
+            Ok(b) => b,
+            Err(SyncError::FolderWaiting) => return Err(SyncError::FolderWaiting),
+            Err(_) => {
+                ignored_corrupt_files += 1;
+                continue;
+            }
+        };
+        let Ok(ckpt) = open_checkpoint_verified(&bytes, key, ckpt_entry) else {
+            ignored_corrupt_files += 1;
+            continue;
+        };
+        if latest_checkpoint_id.is_none() {
+            latest_checkpoint_id = Some(ckpt.checkpoint_id);
+        }
+        covered_batches.insert(ckpt.checkpoint_id);
+        new_applied.push((ckpt.checkpoint_id, "checkpoint".to_owned()));
+        for absorbed in &ckpt.absorbed_batches {
+            absorbed_batches.insert(*absorbed);
+            if covered_batches.insert(*absorbed) {
+                new_applied.push((*absorbed, "delta".to_owned()));
+            }
+        }
+        for absorbed_ckpt in &ckpt.absorbed_checkpoints {
+            absorbed_checkpoints.insert(*absorbed_ckpt);
+            if covered_batches.insert(*absorbed_ckpt) {
+                new_applied.push((*absorbed_ckpt, "checkpoint".to_owned()));
+            }
+        }
+        changes.extend(ckpt.entities);
+    }
+
+    for delta_entry in &deltas {
+        if files_processed >= MAX_FILES_PER_CYCLE {
+            break;
+        }
+        if covered_batches.contains(&delta_entry.id) || absorbed_batches.contains(&delta_entry.id) {
+            continue;
+        }
+        files_processed += 1;
+        let bytes = match read_bounded(&delta_entry.path, MAX_DELTA_BYTES) {
+            Ok(b) => b,
+            Err(SyncError::FolderWaiting) => return Err(SyncError::FolderWaiting),
+            Err(_) => {
+                ignored_corrupt_files += 1;
+                continue;
+            }
+        };
+        let Ok(batch) = open_delta_verified(&bytes, key, delta_entry) else {
+            ignored_corrupt_files += 1;
+            continue;
+        };
+        covered_batches.insert(batch.batch_id);
+        new_applied.push((batch.batch_id, "delta".to_owned()));
+        changes.extend(batch.changes);
+    }
+
+    // Cloud-drive conflict copies: opportunistically absorb valid unapplied payloads;
+    // ignore duplicates or corrupt files so they NEVER brick sync.
+    for copy_path in &catalog.conflict_copies {
+        if files_processed >= MAX_FILES_PER_CYCLE {
+            break;
+        }
+        files_processed += 1;
+        match try_open_conflict_copy(copy_path, key, library_id, key_epoch) {
+            ConflictCopyPayload::Delta(batch) => {
+                if covered_batches.insert(batch.batch_id) {
+                    new_applied.push((batch.batch_id, "delta".to_owned()));
+                    changes.extend(batch.changes);
+                }
+            }
+            ConflictCopyPayload::Checkpoint(ckpt) => {
+                if covered_batches.insert(ckpt.checkpoint_id) {
+                    new_applied.push((ckpt.checkpoint_id, "checkpoint".to_owned()));
+                    for absorbed in &ckpt.absorbed_batches {
+                        absorbed_batches.insert(*absorbed);
+                        if covered_batches.insert(*absorbed) {
+                            new_applied.push((*absorbed, "delta".to_owned()));
+                        }
+                    }
+                    for absorbed_ckpt in &ckpt.absorbed_checkpoints {
+                        absorbed_checkpoints.insert(*absorbed_ckpt);
+                        if covered_batches.insert(*absorbed_ckpt) {
+                            new_applied.push((*absorbed_ckpt, "checkpoint".to_owned()));
+                        }
+                    }
+                    changes.extend(ckpt.entities);
+                }
+            }
+            ConflictCopyPayload::Ignored => {
+                ignored_corrupt_files += 1;
+            }
+        }
+    }
+
+    let unabsorbed_delta_count = deltas
+        .iter()
+        .filter(|d| !absorbed_batches.contains(&d.id))
+        .count();
+    let unabsorbed_delta_bytes = deltas
+        .iter()
+        .filter(|d| !absorbed_batches.contains(&d.id))
+        .map(|d| d.size)
+        .sum();
+    let result = ScannedRemote {
+        latest_manifest_revision: latest_manifest_rev,
+        latest_manifest_epoch,
+        changes,
+        new_applied_batches: new_applied,
+        ignored_corrupt_files,
+        unabsorbed_delta_count,
+        unabsorbed_delta_bytes,
+        latest_checkpoint_id,
+        absorbed_batches,
+        absorbed_checkpoints,
+        waiting_downloads: 0,
     };
-    let extras = scan_extras(&folder, binding, key)?;
-    Ok((connections, extras))
+    Ok((catalog, result))
 }
 
-async fn refresh(
+fn load_pending_reviews_parsed(rows: &[StoredPendingReview]) -> Vec<PendingSyncReviewItem> {
+    rows.iter()
+        .filter_map(|row| serde_json::from_str::<PendingSyncReviewItem>(&row.payload_json).ok())
+        .collect()
+}
+
+fn count_pending_by_reason(reviews: &[PendingSyncReviewItem]) -> (usize, usize) {
+    let mut conflicts = 0;
+    let mut security = 0;
+    for item in reviews {
+        match item.reason {
+            ReviewReason::Conflict => conflicts += 1,
+            ReviewReason::SecurityBoundary => security += 1,
+        }
+    }
+    (conflicts, security)
+}
+
+fn pending_id_for_reviews(reviews: &[PendingSyncReviewItem]) -> Result<Option<String>, SyncError> {
+    if reviews.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<&str> = reviews.iter().map(|r| r.review_id.as_str()).collect();
+    hash_json(&ids).map(Some)
+}
+
+fn entity_kind_priority(kind: EntityKind) -> u8 {
+    match kind {
+        EntityKind::Connection => 0,
+        EntityKind::SshTag => 1,
+        EntityKind::SshHost => 2,
+        EntityKind::ModelView => 3,
+        EntityKind::ModelRelationship => 4,
+        EntityKind::WorkspaceRecord => 5,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_outbound_changes(
+    binding: &FolderBinding,
+    clock: &mut HlcClock,
+    local_entities: &BTreeMap<(EntityKind, String), (Option<String>, Value)>,
+    entity_states: &BTreeMap<(EntityKind, String), EntityBaseState>,
+    pending_keys: &BTreeSet<(EntityKind, String)>,
+    capped_live_runs: &BTreeSet<String>,
+) -> (Vec<EntityChange>, Vec<EntityBaseState>, Vec<String>) {
+    let mut outgoing = Vec::new();
+    let mut updated_states = Vec::new();
+    let mut cleared_merge_keys = Vec::new();
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    // 1. Detect new, modified, or merge-commit-pending local entities.
+    for ((kind, entity_id), (local_ref, payload)) in local_entities {
+        if pending_keys.contains(&(*kind, entity_id.clone())) {
+            continue;
+        }
+        let merge_key = entity_state_key(*kind, entity_id);
+        let pending_parents = binding.pending_merge_parents.get(&merge_key);
+        let prev = entity_states.get(&(*kind, entity_id.clone()));
+
+        let changed = match prev {
+            None => true,
+            Some(state) if state.base_deleted => true,
+            Some(state) => state
+                .base_payload
+                .as_ref()
+                .is_none_or(|base| canonical_digest(base) != canonical_digest(payload)),
+        };
+
+        if !changed && pending_parents.is_none() {
+            continue;
+        }
+
+        let rev_id = Uuid::new_v4();
+        let hlc = clock.now_tick();
+        let parent_revs = if let Some(parents) = pending_parents {
+            cleared_merge_keys.push(merge_key);
+            parents.clone()
+        } else {
+            prev.and_then(|s| s.head_rev_id.or(s.base_rev_id))
+                .into_iter()
+                .collect()
+        };
+
+        outgoing.push(EntityChange {
+            kind: *kind,
+            entity_id: entity_id.clone(),
+            rev_id,
+            parent_revs,
+            hlc,
+            device_id: binding.device_id,
+            device_name: binding.device_name.clone(),
+            op: EntityOp::Upsert {
+                payload: payload.clone(),
+            },
+        });
+        updated_states.push(EntityBaseState {
+            kind: *kind,
+            entity_id: entity_id.clone(),
+            local_ref_id: local_ref.clone(),
+            base_rev_id: Some(rev_id),
+            base_hlc: Some(hlc),
+            base_payload: Some(payload.clone()),
+            base_deleted: false,
+            head_rev_id: Some(rev_id),
+            head_hlc: Some(hlc),
+            tombstone_at: None,
+        });
+    }
+
+    // 2. Detect locally deleted entities that were previously materialized locally -> emit Tombstones!
+    // Never tombstone out-of-scope or deferred entities (`local_ref_id.is_none()`) or live `agent_run`
+    // records omitted only because of the per-repo cap.
+    for ((kind, entity_id), state) in entity_states {
+        if !entity_kind_enabled(*kind, binding.scope)
+            || state.base_deleted
+            || state.local_ref_id.is_none()
+            || pending_keys.contains(&(*kind, entity_id.clone()))
+            || local_entities.contains_key(&(*kind, entity_id.clone()))
+            || (*kind == EntityKind::WorkspaceRecord && capped_live_runs.contains(entity_id))
+        {
+            continue;
+        }
+        let merge_key = entity_state_key(*kind, entity_id);
+        let parent_revs = if let Some(parents) = binding.pending_merge_parents.get(&merge_key) {
+            cleared_merge_keys.push(merge_key);
+            parents.clone()
+        } else {
+            state
+                .head_rev_id
+                .or(state.base_rev_id)
+                .into_iter()
+                .collect()
+        };
+        let rev_id = Uuid::new_v4();
+        let hlc = clock.now_tick();
+        outgoing.push(EntityChange {
+            kind: *kind,
+            entity_id: entity_id.clone(),
+            rev_id,
+            parent_revs,
+            hlc,
+            device_id: binding.device_id,
+            device_name: binding.device_name.clone(),
+            op: EntityOp::Delete,
+        });
+        updated_states.push(EntityBaseState {
+            kind: *kind,
+            entity_id: entity_id.clone(),
+            local_ref_id: None,
+            base_rev_id: Some(rev_id),
+            base_hlc: Some(hlc),
+            base_payload: None,
+            base_deleted: true,
+            head_rev_id: Some(rev_id),
+            head_hlc: Some(hlc),
+            tombstone_at: Some(now_rfc3339.clone()),
+        });
+    }
+
+    // 3. Emit merge commits for resolved KeepLocal deletions where both base & local are deleted.
+    for (merge_key, parents) in &binding.pending_merge_parents {
+        if cleared_merge_keys.contains(merge_key) {
+            continue;
+        }
+        let Some((kind_str, entity_id)) = merge_key.split_once('|') else {
+            continue;
+        };
+        let Some(kind) = EntityKind::parse(kind_str) else {
+            continue;
+        };
+        if !entity_kind_enabled(kind, binding.scope)
+            || pending_keys.contains(&(kind, entity_id.to_owned()))
+        {
+            continue;
+        }
+        if !local_entities.contains_key(&(kind, entity_id.to_owned())) {
+            let rev_id = Uuid::new_v4();
+            let hlc = clock.now_tick();
+            cleared_merge_keys.push(merge_key.clone());
+            outgoing.push(EntityChange {
+                kind,
+                entity_id: entity_id.to_owned(),
+                rev_id,
+                parent_revs: parents.clone(),
+                hlc,
+                device_id: binding.device_id,
+                device_name: binding.device_name.clone(),
+                op: EntityOp::Delete,
+            });
+            updated_states.push(EntityBaseState {
+                kind,
+                entity_id: entity_id.to_owned(),
+                local_ref_id: None,
+                base_rev_id: Some(rev_id),
+                base_hlc: Some(hlc),
+                base_payload: None,
+                base_deleted: true,
+                head_rev_id: Some(rev_id),
+                head_hlc: Some(hlc),
+                tombstone_at: Some(now_rfc3339.clone()),
+            });
+        }
+    }
+
+    (outgoing, updated_states, cleared_merge_keys)
+}
+
+fn build_checkpoint_entities(
+    binding: &FolderBinding,
+    states: &[EntityBaseState],
+    fallback_hlc: HlcTimestamp,
+) -> Vec<EntityChange> {
+    let cutoff = Utc::now() - ChronoDuration::days(TOMBSTONE_RETENTION_DAYS);
+    let mut entities = Vec::new();
+    for state in states {
+        let Some(rev_id) = state.head_rev_id.or(state.base_rev_id) else {
+            continue;
+        };
+        let hlc = state.head_hlc.or(state.base_hlc).unwrap_or(fallback_hlc);
+        if state.base_deleted {
+            let keep_tombstone = state
+                .tombstone_at
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .is_none_or(|dt| dt.with_timezone(&Utc) >= cutoff);
+            if !keep_tombstone {
+                continue;
+            }
+            entities.push(EntityChange {
+                kind: state.kind,
+                entity_id: state.entity_id.clone(),
+                rev_id,
+                parent_revs: Vec::new(),
+                hlc,
+                device_id: binding.device_id,
+                device_name: binding.device_name.clone(),
+                op: EntityOp::Delete,
+            });
+        } else if let Some(payload) = &state.base_payload {
+            entities.push(EntityChange {
+                kind: state.kind,
+                entity_id: state.entity_id.clone(),
+                rev_id,
+                parent_revs: Vec::new(),
+                hlc,
+                device_id: binding.device_id,
+                device_name: binding.device_name.clone(),
+                op: EntityOp::Upsert {
+                    payload: payload.clone(),
+                },
+            });
+        }
+    }
+    entities
+}
+
+#[allow(clippy::too_many_lines)]
+async fn sync_cycle(
     runtime: &FolderRuntime,
     store: &LocalSnapshotStore,
     app: Option<&AppHandle>,
 ) -> Result<FolderStatus, SyncError> {
-    let local = store
-        .list_data_sources()
-        .await
-        .map_err(|_| SyncError::Unavailable)?;
-    let Some(saved) = load(store).await? else {
-        let local_extras = load_local_extras(store, app, &local, &|_| None).await?;
+    let mut snapshot = LocalSnapshot::load(store, app).await?;
+    let Some(mut binding) = load_binding(store).await? else {
         let status = FolderStatus {
             scope: *runtime.default_scope.read().await,
             conflict_strategy: *runtime.default_conflict_strategy.read().await,
-            local_counts: local_extras.counts(count_exportable_connections(&local)),
+            local_counts: snapshot.local_counts(),
             ..FolderStatus::default()
         };
         *runtime.status.write().await = status.clone();
         return Ok(status);
     };
-    let links = origin_lookup_map(&saved.binding);
-    let local_extras = load_local_extras(store, app, &local, &|id| links.get(&id).copied()).await?;
-    let local_counts = local_extras.counts(count_exportable_connections(&local));
-    let mut status = FolderStatus::from_binding(&saved.binding);
-    status.local_counts = local_counts.clone();
-    let last_check = {
-        let previous = runtime.status.read().await;
-        previous
-            .last_check
+
+    let mut status = FolderStatus::from_binding(&binding);
+    status.local_counts = snapshot.local_counts();
+    let prev_last_check = {
+        let prev = runtime.status.read().await;
+        prev.last_check
             .clone()
-            .filter(|_| previous.library == status.library)
+            .filter(|_| prev.library == status.library)
     };
-    status.queued = saved.binding.queued_with_extras(&local, &local_extras)?;
-    if !saved.binding.paused {
-        let result = async {
-            require_online(store).await?;
-            let key = load_key(runtime, &saved.binding).await?;
-            let saved = flush_queued(
-                store,
-                saved,
-                Arc::clone(&key),
-                local.clone(),
-                local_extras.clone(),
+
+    let stored_reviews = store
+        .list_sync_pending_reviews()
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let existing_reviews = load_pending_reviews_parsed(&stored_reviews);
+    let (conflicts, security) = count_pending_by_reason(&existing_reviews);
+    status.pending = existing_reviews.len();
+    status.conflict_count = conflicts;
+    status.security_count = security;
+    status.pending_id = pending_id_for_reviews(&existing_reviews)?;
+
+    if binding.paused {
+        status.last_check = prev_last_check;
+        *runtime.status.write().await = status.clone();
+        return Ok(status);
+    }
+
+    let cycle_result: Result<(usize, usize, usize), SyncError> = async {
+        require_online(store).await?;
+        let key = load_key(runtime, &binding).await?;
+        let applied_rows = store
+            .list_sync_applied_batches_for_epoch(
+                &binding.library_id.to_string(),
+                i64::from(binding.key_epoch),
             )
-            .await?;
-            status = FolderStatus::from_binding(&saved.binding);
-            status.local_counts = local_counts.clone();
-            status.queued = saved.binding.queued_with_extras(&local, &local_extras)?;
-            let (pending, count) = background(move || {
-                let mut binding = saved.binding;
-                let (pending_conns, pending_extras) = scan_bound(&binding, &key)?;
-                let merge = review(&mut binding, &pending_conns, &local)?;
-                let all_profiles = combined_profiles(&local, &merge);
-                let extra_merge = review_extras(
-                    binding.scope,
-                    binding.conflict_strategy,
-                    &pending_extras,
-                    &local_extras,
-                    &all_profiles,
-                    &|id| binding.links.get(&id).map(|link| link.origin),
-                )?;
-                let has_pending = !pending_conns.is_empty() || !extra_merge.seen.is_empty();
-                let pending_id = has_pending
-                    .then(|| {
-                        let conn_ids: Vec<_> = pending_conns.keys().copied().collect();
-                        let extra_ids: Vec<_> = extra_merge.seen.iter().copied().collect();
-                        hash(&(conn_ids, extra_ids))
-                    })
-                    .transpose()?;
-                Ok((pending_id, merge.rows.len() + extra_merge.rows.len()))
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
+        let applied_ids: BTreeSet<Uuid> = applied_rows
+            .iter()
+            .filter_map(|r| Uuid::parse_str(&r.batch_id).ok())
+            .collect();
+
+        // 1. PULL: scan folder, check manifest epoch/revision, decrypt unseen checkpoints + deltas + conflict copies.
+        let path_owned = binding.path.clone();
+        let lib_id = binding.library_id;
+        let epoch = binding.key_epoch;
+        let min_rev = binding.manifest_revision;
+        let known_libs = binding.known_libraries.clone();
+        let key_clone = Arc::clone(&key);
+        let applied_clone = applied_ids.clone();
+        let known_absorbed_batches = binding.last_checkpoint_absorbed_batches.clone();
+        let known_absorbed_ckpts = binding.last_checkpoint_absorbed_checkpoints.clone();
+        let (catalog, scanned) = background(move || {
+            scan_remote_folder(
+                Path::new(&path_owned),
+                lib_id,
+                epoch,
+                min_rev,
+                &known_libs,
+                key_clone.as_ref(),
+                &applied_clone,
+                &known_absorbed_batches,
+                &known_absorbed_ckpts,
+            )
+        })
+        .await?;
+
+        if scanned.waiting_downloads > 0 {
+            return Ok((0, scanned.waiting_downloads, scanned.ignored_corrupt_files));
+        }
+
+        if scanned.latest_manifest_revision > binding.manifest_revision
+            && scanned.latest_manifest_epoch == binding.key_epoch
+        {
+            binding.manifest_revision = scanned.latest_manifest_revision;
+        }
+        if let Some(ckpt_id) = scanned.latest_checkpoint_id {
+            binding.last_checkpoint_id = Some(ckpt_id);
+        }
+        binding
+            .last_checkpoint_absorbed_batches
+            .extend(&scanned.absorbed_batches);
+        binding
+            .last_checkpoint_absorbed_checkpoints
+            .extend(&scanned.absorbed_checkpoints);
+
+        let mut clock = HlcClock::new(binding.device_id, binding.last_hlc);
+        for change in &scanned.changes {
+            clock.observe_now(change.hlc);
+        }
+
+        // Load per-entity base states & current canonical local snapshot.
+        let stored_states = store
+            .list_sync_entity_states()
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
+        let mut entity_states: BTreeMap<(EntityKind, String), EntityBaseState> = stored_states
+            .iter()
+            .filter_map(stored_to_base_state)
+            .map(|s| ((s.kind, s.entity_id.clone()), s))
+            .collect();
+        let mut origin_map = origin_map_from_states(&entity_states, &snapshot.profiles);
+        let local_entities = snapshot.canonical_entities(binding.scope, &origin_map);
+
+        // Group valid remote changes by (kind, entity_id), Connections first.
+        // Out-of-scope entities are tracked in `out_of_scope_grouped` so compaction/key rotation
+        // preserves them instead of wiping other devices' enabled domains.
+        let mut grouped: BTreeMap<(u8, EntityKind, String), Vec<EntityChange>> = BTreeMap::new();
+        let mut out_of_scope_grouped: BTreeMap<(EntityKind, String), Vec<EntityChange>> =
+            BTreeMap::new();
+        for change in scanned.changes {
+            if let EntityOp::Upsert { payload } = &change.op
+                && !is_valid_remote_entity(change.kind, &change.entity_id, payload)
+            {
+                continue;
+            }
+            if !entity_kind_enabled(change.kind, binding.scope) {
+                out_of_scope_grouped
+                    .entry((change.kind, change.entity_id.clone()))
+                    .or_default()
+                    .push(change);
+                continue;
+            }
+            // Skip revisions already known as our base or head when already materialized.
+            if let Some(state) = entity_states.get(&(change.kind, change.entity_id.clone()))
+                && (state.base_deleted || state.local_ref_id.is_some())
+                && (state.base_rev_id == Some(change.rev_id)
+                    || state.head_rev_id == Some(change.rev_id))
+            {
+                continue;
+            }
+            grouped
+                .entry((
+                    entity_kind_priority(change.kind),
+                    change.kind,
+                    change.entity_id.clone(),
+                ))
+                .or_default()
+                .push(change);
+        }
+
+        // Hydrate any previously deferred or newly-in-scope remote entities (`local_ref_id.is_none()`)
+        // that are not already awaiting review or superseded by incoming changes.
+        let open_review_keys: BTreeSet<(EntityKind, String)> = existing_reviews
+            .iter()
+            .map(|r| (r.entity_kind, r.entity_id.clone()))
+            .collect();
+        for ((kind, entity_id), state) in &entity_states {
+            let group_key = (entity_kind_priority(*kind), *kind, entity_id.clone());
+            if !entity_kind_enabled(*kind, binding.scope)
+                || state.base_deleted
+                || state.local_ref_id.is_some()
+                || open_review_keys.contains(&(*kind, entity_id.clone()))
+                || grouped.contains_key(&group_key)
+            {
+                continue;
+            }
+            if let (Some(payload), Some(rev_id), Some(hlc)) = (
+                state.base_payload.clone(),
+                state.head_rev_id.or(state.base_rev_id),
+                state.head_hlc.or(state.base_hlc),
+            ) {
+                grouped.entry(group_key).or_default().push(EntityChange {
+                    kind: *kind,
+                    entity_id: entity_id.clone(),
+                    rev_id,
+                    parent_revs: Vec::new(),
+                    hlc,
+                    device_id: binding.device_id,
+                    device_name: binding.device_name.clone(),
+                    op: EntityOp::Upsert { payload },
+                });
+            }
+        }
+
+        let merge_config = MergeConfig::nodal_defaults();
+        let mut tx_batch = SyncTransactionBatch::default();
+        let mut ops_batch = OpsCatalogMutations::default();
+        let mut auto_merged = 0_usize;
+        let now_str = Utc::now().to_rfc3339();
+
+        // Preserve out-of-scope remote entity states without touching local business tables.
+        for ((kind, entity_id), changes) in out_of_scope_grouped {
+            let Some(primary) = select_entity_heads(&changes).into_iter().next() else {
+                continue;
+            };
+            let prev = entity_states.get(&(kind, entity_id.clone()));
+            let should_advance = prev.is_none_or(|state| {
+                state
+                    .head_hlc
+                    .or(state.base_hlc)
+                    .is_none_or(|prev_hlc| primary.hlc >= prev_hlc)
+            });
+            if !should_advance {
+                continue;
+            }
+            let next_state = match &primary.op {
+                EntityOp::Upsert { payload } => EntityBaseState {
+                    kind,
+                    entity_id: entity_id.clone(),
+                    local_ref_id: None,
+                    base_rev_id: Some(primary.rev_id),
+                    base_hlc: Some(primary.hlc),
+                    base_payload: Some(canonicalize_json(payload)),
+                    base_deleted: false,
+                    head_rev_id: Some(primary.rev_id),
+                    head_hlc: Some(primary.hlc),
+                    tombstone_at: None,
+                },
+                EntityOp::Delete => EntityBaseState {
+                    kind,
+                    entity_id: entity_id.clone(),
+                    local_ref_id: None,
+                    base_rev_id: Some(primary.rev_id),
+                    base_hlc: Some(primary.hlc),
+                    base_payload: None,
+                    base_deleted: true,
+                    head_rev_id: Some(primary.rev_id),
+                    head_hlc: Some(primary.hlc),
+                    tombstone_at: Some(now_str.clone()),
+                },
+            };
+            tx_batch
+                .upsert_entity_states
+                .push(base_to_stored_state(&next_state));
+            entity_states.insert((kind, entity_id), next_state);
+        }
+
+        // 2. RECONCILE + SECURITY MERGE GATE
+        for ((_, kind, entity_id), changes) in grouped {
+            let raw_base_state = entity_states.get(&(kind, entity_id.clone())).cloned();
+            let is_deferred_hydrate = raw_base_state
+                .as_ref()
+                .is_some_and(|s| s.local_ref_id.is_none() && !s.base_deleted);
+            let reconcile_base = if is_deferred_hydrate {
+                None
+            } else {
+                raw_base_state.as_ref()
+            };
+            let local_entry = local_entities.get(&(kind, entity_id.clone()));
+            let local_val = local_entry.map(|(_, v)| v);
+            let local_ref = local_entry.and_then(|(r, _)| r.clone());
+
+            let Some(outcome) =
+                reconcile_entity(reconcile_base, local_val, &changes, &merge_config)
+            else {
+                continue;
+            };
+
+            let existing_review = existing_reviews
+                .iter()
+                .find(|r| r.entity_kind == kind && r.entity_id == entity_id);
+            let incoming_supersedes_review = existing_review.is_some_and(|rev| {
+                changes.iter().any(|c| {
+                    c.rev_id == rev.remote_rev_id || c.parent_revs.contains(&rev.remote_rev_id)
+                })
+            });
+
+            match outcome {
+                MergeOutcome::NoOp {
+                    absorb_rev,
+                    absorb_hlc,
+                    ..
+                } => {
+                    let next_state = EntityBaseState {
+                        kind,
+                        entity_id: entity_id.clone(),
+                        local_ref_id: local_ref.or_else(|| {
+                            raw_base_state.as_ref().and_then(|s| s.local_ref_id.clone())
+                        }),
+                        base_rev_id: Some(absorb_rev),
+                        base_hlc: Some(absorb_hlc),
+                        base_payload: local_val.cloned(),
+                        base_deleted: local_val.is_none(),
+                        head_rev_id: Some(absorb_rev),
+                        head_hlc: Some(absorb_hlc),
+                        tombstone_at: local_val.is_none().then(|| now_str.clone()),
+                    };
+                    tx_batch
+                        .upsert_entity_states
+                        .push(base_to_stored_state(&next_state));
+                    entity_states.insert((kind, entity_id.clone()), next_state);
+                    if let Some(rev) = existing_review {
+                        tx_batch
+                            .delete_pending_review_ids
+                            .push(rev.review_id.clone());
+                    }
+                }
+                MergeOutcome::AutoApply {
+                    op,
+                    remote_rev,
+                    remote_hlc,
+                    remote_device_name,
+                    merged_parents,
+                    needs_merge_commit,
+                    changed_fields,
+                } => {
+                    let assessment =
+                        assess_security_boundary(kind, local_val, op.payload(), &changed_fields);
+                    if assessment.action == SecurityAction::AutoApplySafe {
+                        match &op {
+                            EntityOp::Upsert { payload } => {
+                                let staged = stage_entity_upsert(
+                                    kind,
+                                    &entity_id,
+                                    payload,
+                                    &assessment,
+                                    &mut snapshot,
+                                    &origin_map,
+                                    &mut tx_batch,
+                                    &mut ops_batch,
+                                )?;
+                                let (applied_ref, persisted_payload) = match staged {
+                                    Some((ref_id, canonical)) => {
+                                        if kind == EntityKind::Connection
+                                            && let (Ok(local_uuid), Ok(origin_uuid)) = (
+                                                Uuid::parse_str(&ref_id),
+                                                Uuid::parse_str(&entity_id),
+                                            )
+                                        {
+                                            origin_map.insert(local_uuid, origin_uuid);
+                                        }
+                                        (Some(ref_id), canonical)
+                                    }
+                                    None => {
+                                        // Parent connection not present on this device yet: preserve
+                                        // remote state with `local_ref_id = None` so it hydrates
+                                        // automatically once the parent connection arrives.
+                                        (None, canonicalize_json(payload))
+                                    }
+                                };
+                                let materialized = applied_ref.is_some();
+                                let next_state = EntityBaseState {
+                                    kind,
+                                    entity_id: entity_id.clone(),
+                                    local_ref_id: applied_ref,
+                                    base_rev_id: Some(remote_rev),
+                                    base_hlc: Some(remote_hlc),
+                                    base_payload: Some(persisted_payload),
+                                    base_deleted: false,
+                                    head_rev_id: Some(remote_rev),
+                                    head_hlc: Some(remote_hlc),
+                                    tombstone_at: None,
+                                };
+                                tx_batch
+                                    .upsert_entity_states
+                                    .push(base_to_stored_state(&next_state));
+                                entity_states.insert((kind, entity_id.clone()), next_state);
+                                if !materialized {
+                                    continue;
+                                }
+                            }
+                            EntityOp::Delete => {
+                                stage_entity_delete(
+                                    kind,
+                                    &entity_id,
+                                    &snapshot,
+                                    &origin_map,
+                                    &mut tx_batch,
+                                    &mut ops_batch,
+                                );
+                                let next_state = EntityBaseState {
+                                    kind,
+                                    entity_id: entity_id.clone(),
+                                    local_ref_id: None,
+                                    base_rev_id: Some(remote_rev),
+                                    base_hlc: Some(remote_hlc),
+                                    base_payload: None,
+                                    base_deleted: true,
+                                    head_rev_id: Some(remote_rev),
+                                    head_hlc: Some(remote_hlc),
+                                    tombstone_at: Some(now_str.clone()),
+                                };
+                                tx_batch
+                                    .upsert_entity_states
+                                    .push(base_to_stored_state(&next_state));
+                                entity_states.insert((kind, entity_id.clone()), next_state);
+                            }
+                        }
+                        if needs_merge_commit {
+                            binding
+                                .pending_merge_parents
+                                .insert(entity_state_key(kind, &entity_id), merged_parents);
+                        }
+                        if let Some(rev) = existing_review
+                            && incoming_supersedes_review
+                        {
+                            tx_batch
+                                .delete_pending_review_ids
+                                .push(rev.review_id.clone());
+                        }
+                        auto_merged += 1;
+                    } else {
+                        let (title, detail) =
+                            summarize_entity(kind, &entity_id, local_val, op.payload());
+                        let review = PendingSyncReviewItem {
+                            review_id: Uuid::new_v4().to_string(),
+                            entity_kind: kind,
+                            entity_id: entity_id.clone(),
+                            title,
+                            detail,
+                            reason: ReviewReason::SecurityBoundary,
+                            warnings: assessment.warnings.clone(),
+                            assessment,
+                            remote_device_name,
+                            remote_hlc,
+                            remote_rev_id: remote_rev,
+                            local_rev_id: raw_base_state.as_ref().and_then(|s| s.head_rev_id),
+                            merged_parents,
+                            needs_merge_commit,
+                            local_deleted: local_val.is_none(),
+                            remote_deleted: op.is_delete(),
+                            base_payload: raw_base_state.and_then(|s| s.base_payload),
+                            local_payload: local_val.cloned(),
+                            remote_payload: op.payload().cloned(),
+                            diffs: changed_fields,
+                        };
+                        let payload_json =
+                            serde_json::to_string(&review).map_err(|_| SyncError::Unavailable)?;
+                        tx_batch.upsert_pending_reviews.push(StoredPendingReview {
+                            review_id: review.review_id,
+                            entity_kind: kind.as_str().to_owned(),
+                            entity_id: entity_id.clone(),
+                            payload_json,
+                            created_at: now_str.clone(),
+                        });
+                    }
+                }
+                MergeOutcome::NeedsReview {
+                    reason,
+                    base,
+                    local,
+                    remote,
+                    local_deleted,
+                    remote_deleted,
+                    diffs,
+                    remote_rev,
+                    remote_hlc,
+                    remote_device_name,
+                    local_rev,
+                    merged_parents,
+                } => {
+                    let assessment =
+                        assess_security_boundary(kind, local.as_ref(), remote.as_ref(), &diffs);
+                    let (title, detail) =
+                        summarize_entity(kind, &entity_id, local.as_ref(), remote.as_ref());
+                    let needs_merge_commit = merged_parents.len() > 1;
+                    let review = PendingSyncReviewItem {
+                        review_id: Uuid::new_v4().to_string(),
+                        entity_kind: kind,
+                        entity_id: entity_id.clone(),
+                        title,
+                        detail,
+                        reason,
+                        warnings: assessment.warnings.clone(),
+                        assessment,
+                        remote_device_name,
+                        remote_hlc,
+                        remote_rev_id: remote_rev,
+                        local_rev_id: local_rev,
+                        merged_parents,
+                        needs_merge_commit,
+                        local_deleted,
+                        remote_deleted,
+                        base_payload: base,
+                        local_payload: local,
+                        remote_payload: remote,
+                        diffs,
+                    };
+                    let payload_json =
+                        serde_json::to_string(&review).map_err(|_| SyncError::Unavailable)?;
+                    tx_batch.upsert_pending_reviews.push(StoredPendingReview {
+                        review_id: review.review_id,
+                        entity_kind: kind.as_str().to_owned(),
+                        entity_id: entity_id.clone(),
+                        payload_json,
+                        created_at: now_str.clone(),
+                    });
+                }
+            }
+        }
+
+        for (batch_id, batch_kind) in &scanned.new_applied_batches {
+            tx_batch.applied_batches.push(StoredAppliedBatch {
+                batch_id: batch_id.to_string(),
+                library_id: binding.library_id.to_string(),
+                key_epoch: i64::from(binding.key_epoch),
+                kind: batch_kind.clone(),
+                applied_at: now_str.clone(),
+            });
+        }
+
+        if auto_merged > 0 {
+            binding.last_auto_merged = auto_merged;
+        }
+        binding.last_hlc = Some(clock.last());
+        let has_pull_commit = !scanned.new_applied_batches.is_empty()
+            || !tx_batch.upsert_entity_states.is_empty()
+            || !tx_batch.upsert_pending_reviews.is_empty()
+            || !tx_batch.delete_pending_review_ids.is_empty()
+            || !ops_batch.is_empty()
+            || auto_merged > 0;
+        if has_pull_commit {
+            tx_batch.binding_json =
+                Some(serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?);
+            ops_batch.apply(app)?;
+            store
+                .apply_sync_transaction(&tx_batch)
+                .await
+                .map_err(|_| SyncError::Unavailable)?;
+            if auto_merged > 0
+                && let Some(app_handle) = app
+            {
+                let _ = app_handle.emit("nodalstudio:sync-auto-merged", auto_merged);
+            }
+        }
+
+        // 3. PUSH: only non-conflicting entities (never push entities with open pending reviews!).
+        snapshot = LocalSnapshot::load(store, app).await?;
+        let current_reviews = load_pending_reviews_parsed(
+            &store
+                .list_sync_pending_reviews()
+                .await
+                .map_err(|_| SyncError::Unavailable)?,
+        );
+        let pending_keys: BTreeSet<(EntityKind, String)> = current_reviews
+            .iter()
+            .map(|r| (r.entity_kind, r.entity_id.clone()))
+            .collect();
+        let fresh_states: BTreeMap<(EntityKind, String), EntityBaseState> = store
+            .list_sync_entity_states()
+            .await
+            .map_err(|_| SyncError::Unavailable)?
+            .iter()
+            .filter_map(stored_to_base_state)
+            .map(|s| ((s.kind, s.entity_id.clone()), s))
+            .collect();
+        let fresh_origins = origin_map_from_states(&fresh_states, &snapshot.profiles);
+        let fresh_local = snapshot.canonical_entities(binding.scope, &fresh_origins);
+        let capped_live_runs = snapshot.capped_live_agent_runs();
+
+        let (outgoing_changes, next_states, cleared_merge_keys) = build_outbound_changes(
+            &binding,
+            &mut clock,
+            &fresh_local,
+            &fresh_states,
+            &pending_keys,
+            &capped_live_runs,
+        );
+
+        let mut unabsorbed_delta_count = scanned.unabsorbed_delta_count;
+        let mut unabsorbed_delta_bytes = scanned.unabsorbed_delta_bytes;
+
+        if !outgoing_changes.is_empty() {
+            let batch_id = Uuid::new_v4();
+            let created_hlc = clock.now_tick();
+            let batch = DeltaBatch {
+                library_id: binding.library_id,
+                key_epoch: binding.key_epoch,
+                batch_id,
+                device_id: binding.device_id,
+                device_name: binding.device_name.clone(),
+                created_hlc,
+                changes: outgoing_changes,
+            };
+            let sealed = seal_delta(&batch, key.as_ref())?;
+            let sealed_len = sealed.len() as u64;
+            let file_name =
+                delta_filename(binding.library_id, binding.key_epoch, created_hlc, batch_id);
+            let root = catalog.root.clone();
+            let path_for_access = binding.path.clone();
+            background(move || {
+                let _scope = crate::file_access::access(Path::new(&path_for_access))
+                    .map_err(|_| SyncError::InvalidSelection)?;
+                write_immutable_file(&root, &file_name, &sealed)
             })
             .await?;
-            status.pending = count;
-            status.pending_id = pending;
-            status.last_check = Some(Utc::now().to_rfc3339());
-            Ok::<(), SyncError>(())
+
+            unabsorbed_delta_count += 1;
+            unabsorbed_delta_bytes += sealed_len;
+            for mk in cleared_merge_keys {
+                binding.pending_merge_parents.remove(&mk);
+            }
+            binding.last_hlc = Some(clock.last());
+            binding.last_write = Some(Utc::now().to_rfc3339());
+
+            let push_tx = SyncTransactionBatch {
+                binding_json: Some(
+                    serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?,
+                ),
+                upsert_entity_states: next_states.iter().map(base_to_stored_state).collect(),
+                applied_batches: vec![StoredAppliedBatch {
+                    batch_id: batch_id.to_string(),
+                    library_id: binding.library_id.to_string(),
+                    key_epoch: i64::from(binding.key_epoch),
+                    kind: "delta".to_owned(),
+                    applied_at: Utc::now().to_rfc3339(),
+                }],
+                ..SyncTransactionBatch::default()
+            };
+            store
+                .apply_sync_transaction(&push_tx)
+                .await
+                .map_err(|_| SyncError::Unavailable)?;
         }
-        .await;
-        status.problem = result.err();
+
+        // 4. COMPACTION / OPPORTUNISTIC GC: only compact based on UNABSORBED deltas so absorbed
+        // files sitting in the 24h GC grace window NEVER trigger repeated compactions.
+        if current_reviews.is_empty()
+            && (unabsorbed_delta_count >= COMPACT_DELTA_COUNT_THRESHOLD
+                || unabsorbed_delta_bytes >= COMPACT_DELTA_BYTES_THRESHOLD)
+        {
+            let _ = compact_library_internal(store, &mut binding, &mut clock, &key, GC_GRACE_SECS)
+                .await;
+        } else if let Some(latest_ckpt_id) = binding.last_checkpoint_id
+            && (!binding.last_checkpoint_absorbed_batches.is_empty()
+                || !binding.last_checkpoint_absorbed_checkpoints.is_empty()
+                || !catalog.conflict_copies.is_empty())
+        {
+            let gc_path = binding.path.clone();
+            let gc_lib = binding.library_id;
+            let gc_epoch = binding.key_epoch;
+            let gc_batches = binding.last_checkpoint_absorbed_batches.clone();
+            let gc_ckpts = binding.last_checkpoint_absorbed_checkpoints.clone();
+            let _ = background(move || {
+                let path = Path::new(&gc_path);
+                let _scope =
+                    crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+                gc_absorbed_files(
+                    &catalog,
+                    gc_lib,
+                    gc_epoch,
+                    latest_ckpt_id,
+                    &gc_batches,
+                    &gc_ckpts,
+                    GC_GRACE_SECS,
+                );
+                Ok(())
+            })
+            .await;
+        }
+
+        Ok((auto_merged, 0, scanned.ignored_corrupt_files))
     }
-    if status.last_check.is_none() {
-        status.last_check = last_check;
-    }
-    if let Some(current) = load(store).await?
-        && current.binding.paused
-    {
-        status.paused = true;
-        status.problem = None;
-        status.pending = 0;
-        status.pending_id = None;
+    .await;
+
+    // Refresh final status cleanly from persisted DB state.
+    let final_snapshot = LocalSnapshot::load(store, app).await?;
+    let final_binding = load_binding(store).await?.unwrap_or(binding);
+    let final_reviews = load_pending_reviews_parsed(
+        &store
+            .list_sync_pending_reviews()
+            .await
+            .map_err(|_| SyncError::Unavailable)?,
+    );
+    let (conflicts, security) = count_pending_by_reason(&final_reviews);
+    status = FolderStatus::from_binding(&final_binding);
+    status.local_counts = final_snapshot.local_counts();
+    status.pending = final_reviews.len();
+    status.conflict_count = conflicts;
+    status.security_count = security;
+    status.pending_id = pending_id_for_reviews(&final_reviews)?;
+    match cycle_result {
+        Ok((_auto_merged, waiting, ignored)) => {
+            status.waiting_downloads = waiting;
+            status.ignored_corrupt_files = ignored;
+            status.problem = if waiting > 0 {
+                Some(SyncError::FolderWaiting)
+            } else {
+                None
+            };
+            status.last_check = Some(Utc::now().to_rfc3339());
+        }
+        Err(err) => {
+            status.problem = Some(err);
+            status.last_check = prev_last_check;
+        }
     }
     *runtime.status.write().await = status.clone();
     Ok(status)
+}
+
+async fn compact_library_internal(
+    store: &LocalSnapshotStore,
+    binding: &mut FolderBinding,
+    clock: &mut HlcClock,
+    key: &LibraryKey,
+    gc_grace_secs: u64,
+) -> Result<Uuid, SyncError> {
+    let all_states: Vec<EntityBaseState> = store
+        .list_sync_entity_states()
+        .await
+        .map_err(|_| SyncError::Unavailable)?
+        .iter()
+        .filter_map(stored_to_base_state)
+        .collect();
+    let applied = store
+        .list_sync_applied_batches_for_epoch(
+            &binding.library_id.to_string(),
+            i64::from(binding.key_epoch),
+        )
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let mut absorbed_batches = binding.last_checkpoint_absorbed_batches.clone();
+    let mut absorbed_checkpoints = binding.last_checkpoint_absorbed_checkpoints.clone();
+    for row in &applied {
+        if let Ok(id) = Uuid::parse_str(&row.batch_id) {
+            if row.kind == "checkpoint" {
+                absorbed_checkpoints.insert(id);
+            } else {
+                absorbed_batches.insert(id);
+            }
+        }
+    }
+
+    let ckpt_id = Uuid::new_v4();
+    let created_hlc = clock.now_tick();
+    let entities = build_checkpoint_entities(binding, &all_states, created_hlc);
+    let checkpoint = Checkpoint {
+        library_id: binding.library_id,
+        key_epoch: binding.key_epoch,
+        checkpoint_id: ckpt_id,
+        created_hlc,
+        device_id: binding.device_id,
+        device_name: binding.device_name.clone(),
+        entities,
+        absorbed_batches: absorbed_batches.clone(),
+        absorbed_checkpoints: absorbed_checkpoints.clone(),
+    };
+    let sealed = seal_checkpoint(&checkpoint, key.as_ref())?;
+    let file_name =
+        checkpoint_filename(binding.library_id, binding.key_epoch, created_hlc, ckpt_id);
+    let path_owned = binding.path.clone();
+    let lib_id = binding.library_id;
+    let epoch = binding.key_epoch;
+    let gc_batches = absorbed_batches.clone();
+    let gc_ckpts = absorbed_checkpoints.clone();
+    background(move || {
+        let path = Path::new(&path_owned);
+        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        write_immutable_file(&catalog.root, &file_name, &sealed)?;
+        gc_absorbed_files(
+            &catalog,
+            lib_id,
+            epoch,
+            ckpt_id,
+            &gc_batches,
+            &gc_ckpts,
+            gc_grace_secs,
+        );
+        Ok(())
+    })
+    .await?;
+
+    binding.last_hlc = Some(clock.last());
+    binding.last_checkpoint_id = Some(ckpt_id);
+    binding.last_checkpoint_absorbed_batches = absorbed_batches;
+    binding.last_checkpoint_absorbed_checkpoints = absorbed_checkpoints;
+    let tx = SyncTransactionBatch {
+        binding_json: Some(serde_json::to_string(binding).map_err(|_| SyncError::Unavailable)?),
+        applied_batches: vec![StoredAppliedBatch {
+            batch_id: ckpt_id.to_string(),
+            library_id: binding.library_id.to_string(),
+            key_epoch: i64::from(binding.key_epoch),
+            kind: "checkpoint".to_owned(),
+            applied_at: Utc::now().to_rfc3339(),
+        }],
+        ..SyncTransactionBatch::default()
+    };
+    store
+        .apply_sync_transaction(&tx)
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    Ok(ckpt_id)
 }
 
 pub fn start(app: AppHandle) {
@@ -1252,7 +1724,7 @@ pub fn start(app: AppHandle) {
             let Ok(_operation) = runtime.gate.try_lock() else {
                 continue;
             };
-            let _ = refresh(&runtime, &app.state::<AppState>().store, Some(&app)).await;
+            let _ = sync_cycle(&runtime, &app.state::<AppState>().store, Some(&app)).await;
         }
     });
 }
@@ -1260,7 +1732,7 @@ pub fn start(app: AppHandle) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderInspection {
-    libraries: BTreeSet<Uuid>,
+    pub libraries: BTreeSet<Uuid>,
 }
 
 #[tauri::command]
@@ -1273,8 +1745,12 @@ pub async fn inspect_connection_folder(
         let path = Path::new(&folder);
         let _scope = connection_sync_access(path, SelectionKind::ConnectionSyncFolder)
             .map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        if !catalog.evicted_paths.is_empty() {
+            trigger_icloud_downloads(&catalog.evicted_paths);
+        }
         Ok(FolderInspection {
-            libraries: catalog(path)?.libraries,
+            libraries: catalog.libraries,
         })
     })
     .await
@@ -1283,243 +1759,190 @@ pub async fn inspect_connection_folder(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupInput {
-    folder: String,
-    provider: FolderProvider,
-    library: Option<Uuid>,
-    passphrase: String,
+    pub folder: String,
+    pub provider: FolderProvider,
+    pub library: Option<Uuid>,
+    pub passphrase: String,
     #[serde(default)]
-    scope: Option<SyncScope>,
+    pub scope: Option<SyncScope>,
     #[serde(default)]
-    conflict_strategy: Option<SyncConflictStrategy>,
+    pub conflict_strategy: Option<SyncConflictStrategy>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderPreview {
-    token: String,
-    rows: Vec<PreviewRow>,
+    pub token: String,
+    pub rows: Vec<PreviewRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    extra_rows: Vec<ExtraPreviewRow>,
-    outgoing: usize,
-    creates_library: bool,
-    deferred_incoming: bool,
+    pub extra_rows: Vec<ExtraPreviewRow>,
+    pub outgoing: usize,
+    pub creates_library: bool,
+    pub deferred_incoming: bool,
 }
 
-struct SetupPlan {
-    binding: Binding,
-    key: LibraryKey,
-    new_manifest: Option<Zeroizing<Vec<u8>>>,
-    previous: Option<String>,
-    previous_slot: Option<Uuid>,
-    local: Vec<DataSourceProfile>,
-    local_extras: LocalExtras,
-    merge: Merge,
-    extra_merge: ExtraMerge,
-    token: String,
-}
+type SelectedManifest = (LibraryManifest, Option<Zeroizing<Vec<u8>>>);
 
-struct LibrarySelection {
-    id: Uuid,
-    digest: String,
-    key: LibraryKey,
-    new_manifest: Option<Zeroizing<Vec<u8>>>,
-}
-
-fn select_library(
-    found: &Catalog,
+fn select_or_create_manifest(
+    catalog: &FolderCatalog,
     library: Option<Uuid>,
     passphrase: &str,
     create_manifest: bool,
-) -> Result<LibrarySelection, SyncError> {
-    let (manifest, ciphertext, is_new) = if let Some(id) = library {
-        if !found.libraries.contains(&id) {
-            return Err(SyncError::FolderChanged);
+) -> Result<SelectedManifest, SyncError> {
+    if let Some(id) = library {
+        let entry = catalog
+            .latest_manifest(id)
+            .ok_or(SyncError::FolderChanged)?;
+        if entry.evicted {
+            trigger_icloud_downloads(&catalog.evicted_paths);
+            return Err(SyncError::FolderWaiting);
         }
-        let ciphertext = read_managed(&found.root.join(manifest_name(id)))?;
-        let manifest: Library = open_password(LIBRARY_MAGIC, &ciphertext, passphrase)?;
-        if manifest.id != id {
-            return Err(SyncError::InvalidFile);
-        }
-        (manifest, ciphertext, false)
+        let bytes = read_bounded(&entry.path, MAX_MANIFEST_BYTES)?;
+        let manifest = open_manifest_verified(
+            &bytes,
+            passphrase,
+            id,
+            entry.key_epoch,
+            entry.manifest_revision,
+        )?;
+        Ok((manifest, None))
     } else {
-        if !found.libraries.is_empty() {
+        if !catalog.libraries.is_empty() {
             return Err(SyncError::ChooseLibrary);
         }
-        let mut manifest = Library {
-            id: Uuid::new_v4(),
-            key: [0; 32],
-        };
+        let mut key = [0_u8; 32];
         SystemRandom::new()
-            .fill(&mut manifest.key)
+            .fill(&mut key)
             .map_err(|_| SyncError::Unavailable)?;
-        let ciphertext = if create_manifest {
-            seal_password(LIBRARY_MAGIC, VERSION, &manifest, passphrase)?
-        } else {
-            Vec::new()
+        let manifest = LibraryManifest {
+            library_id: Uuid::new_v4(),
+            manifest_revision: 1,
+            key_epoch: 1,
+            current_key: key,
+            rotated_at: Utc::now().to_rfc3339(),
         };
-        (manifest, ciphertext, true)
-    };
-    let digest = format!("{:x}", Sha256::digest(&ciphertext));
-    Ok(LibrarySelection {
-        id: manifest.id,
-        digest,
-        key: Arc::new(Zeroizing::new(manifest.key)),
-        new_manifest: is_new.then(|| Zeroizing::new(ciphertext)),
-    })
+        let sealed = if create_manifest {
+            Some(Zeroizing::new(seal_manifest(&manifest, passphrase)?))
+        } else {
+            Some(Zeroizing::new(Vec::new()))
+        };
+        Ok((manifest, sealed))
+    }
 }
 
-#[derive(Clone, Copy)]
-struct SetupPreferences {
-    scope: Option<SyncScope>,
-    default_scope: SyncScope,
-    conflict_strategy: Option<SyncConflictStrategy>,
-    default_conflict_strategy: SyncConflictStrategy,
+fn build_setup_preview_rows(
+    changes: &[EntityChange],
+    scope: SyncScope,
+) -> (Vec<PreviewRow>, Vec<ExtraPreviewRow>) {
+    let mut rows = Vec::new();
+    let mut extra_rows = Vec::new();
+    let mut grouped: BTreeMap<(u8, EntityKind, String), Vec<EntityChange>> = BTreeMap::new();
+    for change in changes {
+        if !entity_kind_enabled(change.kind, scope) {
+            continue;
+        }
+        grouped
+            .entry((
+                entity_kind_priority(change.kind),
+                change.kind,
+                change.entity_id.clone(),
+            ))
+            .or_default()
+            .push(change.clone());
+    }
+    for ((_, kind, entity_id), entity_changes) in grouped {
+        let Some(primary) = select_entity_heads(&entity_changes).into_iter().next() else {
+            continue;
+        };
+        let EntityOp::Upsert { payload } = &primary.op else {
+            continue;
+        };
+        match kind {
+            EntityKind::Connection => {
+                if let Ok(conn) = serde_json::from_value::<PortableConnection>(payload.clone()) {
+                    rows.push(PreviewRow {
+                        connection: conn,
+                        action: MergeAction::Add,
+                        existing: None,
+                    });
+                }
+            }
+            EntityKind::SshHost => {
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
+                extra_rows.push(ExtraPreviewRow {
+                    kind: ExtraKind::SshHost,
+                    title,
+                    detail,
+                    action: MergeAction::Add,
+                });
+            }
+            EntityKind::ModelView => {
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
+                extra_rows.push(ExtraPreviewRow {
+                    kind: ExtraKind::ModelView,
+                    title,
+                    detail,
+                    action: MergeAction::Add,
+                });
+            }
+            EntityKind::ModelRelationship => {
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
+                extra_rows.push(ExtraPreviewRow {
+                    kind: ExtraKind::ModelRelationship,
+                    title,
+                    detail,
+                    action: MergeAction::Add,
+                });
+            }
+            EntityKind::WorkspaceRecord => {
+                let (title, detail) = summarize_entity(kind, &entity_id, None, Some(payload));
+                extra_rows.push(ExtraPreviewRow {
+                    kind: ExtraKind::WorkspaceRecord,
+                    title,
+                    detail,
+                    action: MergeAction::Add,
+                });
+            }
+            EntityKind::SshTag => {}
+        }
+    }
+    (rows, extra_rows)
 }
 
-fn build_setup_binding(
+#[allow(clippy::too_many_arguments)]
+fn setup_preview_token(
     folder: &str,
     provider: FolderProvider,
-    selected: &LibrarySelection,
-    prefs: SetupPreferences,
-    current: Option<Binding>,
-    known_libraries: &BTreeSet<Uuid>,
-) -> Result<Binding, SyncError> {
-    let mut binding = if let Some(current) = current.filter(|value| value.library == selected.id) {
-        if current.manifest_digest != selected.digest {
-            return Err(SyncError::FolderChanged);
-        }
-        Binding {
-            path: folder.to_owned(),
-            provider,
-            paused: false,
-            scope: prefs.scope.unwrap_or(current.scope),
-            conflict_strategy: prefs.conflict_strategy.unwrap_or(current.conflict_strategy),
-            ..current
-        }
-    } else {
-        let mut created = Binding::new(
-            folder.to_owned(),
-            provider,
-            selected.id,
-            selected.digest.clone(),
-        );
-        created.scope = prefs.scope.unwrap_or(prefs.default_scope);
-        created.conflict_strategy = prefs
-            .conflict_strategy
-            .unwrap_or(prefs.default_conflict_strategy);
-        created
-    };
-    binding.unlock_slot.get_or_insert_with(Uuid::new_v4);
-    binding
-        .known_libraries
-        .extend(known_libraries.iter().copied());
-    Ok(binding)
-}
-
-async fn setup_plan(
-    input: SetupInput,
-    store: &LocalSnapshotStore,
-    runtime: &FolderRuntime,
-    app: Option<&AppHandle>,
-    create_manifest: bool,
-) -> Result<SetupPlan, SyncError> {
-    let SetupInput {
+    library: Option<Uuid>,
+    scope: SyncScope,
+    strategy: SyncConflictStrategy,
+    catalog: &FolderCatalog,
+    manifest: &LibraryManifest,
+    creates_library: bool,
+) -> Result<String, SyncError> {
+    let ckpt_ids: Vec<Uuid> = catalog
+        .epoch_checkpoints(manifest.library_id, manifest.key_epoch)
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let delta_ids: Vec<Uuid> = catalog
+        .epoch_deltas(manifest.library_id, manifest.key_epoch)
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    hash_json(&(
         folder,
         provider,
         library,
-        passphrase,
         scope,
-        conflict_strategy,
-    } = input;
-    let passphrase = Zeroizing::new(passphrase);
-    require_online(store).await?;
-    let existing = load(store).await?;
-    let prefs = SetupPreferences {
-        scope,
-        default_scope: *runtime.default_scope.read().await,
-        conflict_strategy,
-        default_conflict_strategy: *runtime.default_conflict_strategy.read().await,
-    };
-    let local = store
-        .list_data_sources()
-        .await
-        .map_err(|_| SyncError::Unavailable)?;
-    let existing_links = existing
-        .as_ref()
-        .map(|stored| origin_lookup_map(&stored.binding))
-        .unwrap_or_default();
-    let local_extras =
-        load_local_extras(store, app, &local, &|id| existing_links.get(&id).copied()).await?;
-    background(move || {
-        validate_passphrase(&passphrase)?;
-        let path = Path::new(&folder);
-        let _scope = connection_sync_access(path, SelectionKind::ConnectionSyncFolder)
-            .map_err(|_| SyncError::InvalidSelection)?;
-        let found = catalog(path)?;
-        let chosen = select_library(&found, library, &passphrase, create_manifest)?;
-        let (previous, current) = existing.map_or((None, None), |stored| {
-            (Some(stored.json), Some(stored.binding))
-        });
-        let previous_slot = current.as_ref().and_then(|binding| binding.unlock_slot);
-        let mut binding =
-            build_setup_binding(&folder, provider, &chosen, prefs, current, &found.libraries)?;
-        let LibrarySelection {
-            id: library,
-            key,
-            new_manifest,
-            ..
-        } = chosen;
-        let incoming = if binding.outbox.is_empty() && binding.scope.connections {
-            scan(&found, &binding, &key)?
-        } else {
-            BTreeMap::new()
-        };
-        let incoming_extras = if binding.extra_outbox.is_empty() {
-            scan_extras(&found, &binding, &key)?
-        } else {
-            BTreeMap::new()
-        };
-        let selected = new_manifest
-            .is_none()
-            .then_some((library, &binding.manifest_digest));
-        let token = hash(&(
-            &folder,
-            provider,
-            selected,
-            binding.scope,
-            binding.conflict_strategy,
-            &found.libraries,
-            &incoming,
-            &incoming_extras,
-            &local,
-            &previous,
-        ))?;
-        let merge = review(&mut binding, &incoming, &local)?;
-        let all_profiles = combined_profiles(&local, &merge);
-        let extra_merge = review_extras(
-            binding.scope,
-            binding.conflict_strategy,
-            &incoming_extras,
-            &local_extras,
-            &all_profiles,
-            &|id| binding.links.get(&id).map(|link| link.origin),
-        )?;
-        binding.seen.extend(extra_merge.seen.iter().copied());
-        binding.extra_links.extend(extra_merge.links.clone());
-        Ok(SetupPlan {
-            binding,
-            key,
-            new_manifest,
-            previous,
-            previous_slot,
-            local,
-            local_extras,
-            merge,
-            extra_merge,
-            token,
-        })
-    })
-    .await
+        strategy,
+        &catalog.libraries,
+        creates_library,
+        manifest.key_epoch,
+        manifest.manifest_revision,
+        ckpt_ids,
+        delta_ids,
+    ))
 }
 
 #[tauri::command]
@@ -1530,19 +1953,71 @@ pub async fn preview_connection_folder_setup(
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderPreview, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
-    let plan = setup_plan(input, &app.store, &runtime, Some(&app_handle), false).await?;
-    Ok(FolderPreview {
-        token: plan.token,
-        outgoing: plan.merge.outgoing_with_extras(
-            &plan.binding,
-            &plan.local,
-            &plan.local_extras,
-        )?,
-        creates_library: plan.new_manifest.is_some(),
-        deferred_incoming: !plan.binding.outbox.is_empty() || !plan.binding.extra_outbox.is_empty(),
-        rows: plan.merge.rows,
-        extra_rows: plan.extra_merge.rows,
+    require_online(&app.store).await?;
+    let previous_binding = load_binding(&app.store).await?;
+    let scope = input
+        .scope
+        .or_else(|| previous_binding.as_ref().map(|b| b.scope))
+        .unwrap_or(*runtime.default_scope.read().await);
+    let strategy = input
+        .conflict_strategy
+        .or_else(|| previous_binding.as_ref().map(|b| b.conflict_strategy))
+        .unwrap_or(*runtime.default_conflict_strategy.read().await);
+    let snapshot = LocalSnapshot::load(&app.store, Some(&app_handle)).await?;
+    let outgoing = snapshot.canonical_entities(scope, &BTreeMap::new()).len();
+    let passphrase = Zeroizing::new(input.passphrase);
+    let folder = input.folder;
+    let provider = input.provider;
+    let library = input.library;
+
+    background(move || {
+        validate_passphrase(&passphrase)?;
+        let path = Path::new(&folder);
+        let _scope = connection_sync_access(path, SelectionKind::ConnectionSyncFolder)
+            .map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        let (manifest, new_manifest) =
+            select_or_create_manifest(&catalog, library, &passphrase, false)?;
+        let creates_library = new_manifest.is_some();
+        let (rows, extra_rows) = if creates_library {
+            (Vec::new(), Vec::new())
+        } else {
+            let (_cat, scanned) = scan_remote_folder(
+                path,
+                manifest.library_id,
+                manifest.key_epoch,
+                manifest.manifest_revision,
+                &catalog.libraries,
+                &manifest.current_key,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )?;
+            if scanned.waiting_downloads > 0 {
+                return Err(SyncError::FolderWaiting);
+            }
+            build_setup_preview_rows(&scanned.changes, scope)
+        };
+        let token = setup_preview_token(
+            &folder,
+            provider,
+            library,
+            scope,
+            strategy,
+            &catalog,
+            &manifest,
+            creates_library,
+        )?;
+        Ok(FolderPreview {
+            token,
+            rows,
+            extra_rows,
+            outgoing,
+            creates_library,
+            deferred_incoming: false,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -1554,71 +2029,109 @@ pub async fn enable_connection_folder(
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderStatus, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
-    let plan = setup_plan(input, &app.store, &runtime, Some(&app_handle), true).await?;
-    if plan.token != token {
-        return Err(SyncError::StalePreview);
-    }
     require_online(&app.store).await?;
-    let folder = plan.binding.path.clone();
-    let library = plan.binding.library;
-    let unlock_slot = plan.binding.unlock_slot.ok_or(SyncError::Unavailable)?;
-    let new_slot = plan.previous_slot != Some(unlock_slot);
-    let key = Arc::clone(&plan.key);
-    let provisioned = background(move || {
+    let previous_binding = load_binding(&app.store).await?;
+    let scope = input
+        .scope
+        .or_else(|| previous_binding.as_ref().map(|b| b.scope))
+        .unwrap_or(*runtime.default_scope.read().await);
+    let strategy = input
+        .conflict_strategy
+        .or_else(|| previous_binding.as_ref().map(|b| b.conflict_strategy))
+        .unwrap_or(*runtime.default_conflict_strategy.read().await);
+    let passphrase = Zeroizing::new(input.passphrase);
+    let folder = input.folder.clone();
+    let provider = input.provider;
+    let library = input.library;
+
+    let (binding, key) = background(move || {
+        validate_passphrase(&passphrase)?;
         let path = Path::new(&folder);
         let _scope = connection_sync_access(path, SelectionKind::ConnectionSyncFolder)
             .map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        let (manifest, new_manifest) =
+            select_or_create_manifest(&catalog, library, &passphrase, true)?;
+        let creates_library = new_manifest.is_some();
+        let expected_token = setup_preview_token(
+            &folder,
+            provider,
+            library,
+            scope,
+            strategy,
+            &catalog,
+            &manifest,
+            creates_library,
+        )?;
+        if expected_token != token {
+            return Err(SyncError::StalePreview);
+        }
         crate::file_access::remember(path).map_err(|_| SyncError::InvalidSelection)?;
-        keyring(unlock_slot)?
-            .set_secret(key.as_ref().as_ref())
-            .map_err(|_| SyncError::Locked)?;
-        if let Some(manifest) = plan.new_manifest {
-            let found = catalog(path)?;
-            if !found.libraries.is_empty() {
-                return Err(SyncError::StalePreview);
-            }
-            match fs::create_dir(&found.root) {
+
+        if let Some(sealed_manifest) = new_manifest {
+            match fs::create_dir(&catalog.root) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(SyncError::CannotWrite),
             }
-            // Verify the managed directory again after creation.
-            let found = catalog(path)?;
-            if !found.libraries.is_empty() {
+            let recheck = scan_directory(path)?;
+            if !recheck.libraries.is_empty() {
                 return Err(SyncError::StalePreview);
             }
-            publish_file(&found.root, &manifest_name(library), &manifest)?;
+            let file_name = manifest_filename(
+                manifest.library_id,
+                manifest.key_epoch,
+                manifest.manifest_revision,
+            );
+            write_immutable_file(&recheck.root, &file_name, &sealed_manifest)?;
         }
-        Ok(())
+
+        let mut new_binding = FolderBinding::new(
+            folder,
+            provider,
+            manifest.library_id,
+            manifest.key_epoch,
+            manifest.manifest_revision,
+            scope,
+            strategy,
+        );
+        new_binding.known_libraries.extend(catalog.libraries);
+        keyring_entry(new_binding.unlock_slot)?
+            .set_secret(&manifest.current_key)
+            .map_err(|_| SyncError::Locked)?;
+        let key = Arc::new(Zeroizing::new(manifest.current_key));
+        Ok((new_binding, key))
     })
-    .await;
-    let result = async {
-        provisioned?;
-        commit(
-            &app.store,
-            plan.previous.as_deref(),
-            &plan.binding,
-            Some(&plan.local),
-            &plan.merge.added,
-            &plan.merge.updated,
-        )
-        .await
+    .await?;
+
+    let switching_library = previous_binding
+        .as_ref()
+        .is_some_and(|prev| prev.library_id != binding.library_id);
+    if switching_library {
+        app.store
+            .clear_sync_folder_state()
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
     }
-    .await;
-    if let Err(error) = result {
-        if new_slot {
-            let _ = background(move || delete_unlock_key(unlock_slot)).await;
-        }
-        return Err(error);
+    let binding_json = serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?;
+    if let Err(err) = app.store.save_sync_folder_binding(&binding_json).await {
+        let slot = binding.unlock_slot;
+        let _ = background(move || delete_unlock_key(slot)).await;
+        let _ = err;
+        return Err(SyncError::Unavailable);
     }
-    apply_extra_merge(&app.store, Some(&app_handle), &plan.extra_merge).await?;
-    *runtime.default_scope.write().await = plan.binding.scope;
-    *runtime.default_conflict_strategy.write().await = plan.binding.conflict_strategy;
-    *runtime.key.write().await = Some((unlock_slot, plan.key));
-    if let Some(previous_slot) = plan.previous_slot.filter(|id| *id != unlock_slot) {
-        let _ = background(move || delete_unlock_key(previous_slot)).await;
+
+    *runtime.default_scope.write().await = binding.scope;
+    *runtime.default_conflict_strategy.write().await = binding.conflict_strategy;
+    *runtime.key.write().await = Some((binding.unlock_slot, binding.key_epoch, key));
+    if let Some(prev) = previous_binding
+        && prev.unlock_slot != binding.unlock_slot
+    {
+        let prev_slot = prev.unlock_slot;
+        let _ = background(move || delete_unlock_key(prev_slot)).await;
     }
-    refresh(&runtime, &app.store, Some(&app_handle)).await
+
+    sync_cycle(&runtime, &app.store, Some(&app_handle)).await
 }
 
 #[tauri::command]
@@ -1627,38 +2140,38 @@ pub async fn get_connection_folder_status(
     app: State<'_, AppState>,
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderStatus, SyncError> {
-    let local = app
-        .store
-        .list_data_sources()
-        .await
-        .map_err(|_| SyncError::Unavailable)?;
-    let saved = load(&app.store).await?;
-    let links = saved
-        .as_ref()
-        .map(|stored| origin_lookup_map(&stored.binding))
-        .unwrap_or_default();
-    let local_extras = load_local_extras(&app.store, Some(&app_handle), &local, &|id| {
-        links.get(&id).copied()
-    })
-    .await?;
-    let local_counts = local_extras.counts(count_exportable_connections(&local));
+    let snapshot = LocalSnapshot::load(&app.store, Some(&app_handle)).await?;
+    let binding = load_binding(&app.store).await?;
+    let reviews = load_pending_reviews_parsed(
+        &app.store
+            .list_sync_pending_reviews()
+            .await
+            .map_err(|_| SyncError::Unavailable)?,
+    );
+    let (conflicts, security) = count_pending_by_reason(&reviews);
     let mut status = runtime.status.read().await.clone();
-    if status.folder.is_none()
-        && let Some(stored) = &saved
-    {
-        status = FolderStatus::from_binding(&stored.binding);
+    if let Some(bound) = &binding {
+        if status.folder.is_none() || status.library != Some(bound.library_id) {
+            status = FolderStatus::from_binding(bound);
+        }
+        status.paused = bound.paused;
+        status.scope = bound.scope;
+        status.conflict_strategy = bound.conflict_strategy;
+        status.key_epoch = Some(bound.key_epoch);
+        status.device_name = Some(bound.device_name.clone());
+        status.last_auto_merged = bound.last_auto_merged;
+    } else {
+        status = FolderStatus {
+            scope: *runtime.default_scope.read().await,
+            conflict_strategy: *runtime.default_conflict_strategy.read().await,
+            ..FolderStatus::default()
+        };
     }
-    status.scope = saved
-        .as_ref()
-        .map_or(*runtime.default_scope.read().await, |stored| {
-            stored.binding.scope
-        });
-    status.conflict_strategy = saved
-        .as_ref()
-        .map_or(*runtime.default_conflict_strategy.read().await, |stored| {
-            stored.binding.conflict_strategy
-        });
-    status.local_counts = local_counts;
+    status.pending = reviews.len();
+    status.conflict_count = conflicts;
+    status.security_count = security;
+    status.pending_id = pending_id_for_reviews(&reviews)?;
+    status.local_counts = snapshot.local_counts();
     Ok(status)
 }
 
@@ -1669,7 +2182,7 @@ pub async fn check_connection_folder(
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderStatus, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
-    refresh(&runtime, &app.store, Some(&app_handle)).await
+    sync_cycle(&runtime, &app.store, Some(&app_handle)).await
 }
 
 #[tauri::command]
@@ -1679,29 +2192,24 @@ pub async fn set_connection_folder_paused(
     app: State<'_, AppState>,
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderStatus, SyncError> {
-    let Some(mut saved) = load(&app.store).await? else {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    let Some(mut binding) = load_binding(&app.store).await? else {
         return Err(SyncError::InvalidSelection);
     };
-    saved.binding.paused = paused;
-    commit(
-        &app.store,
-        Some(&saved.json),
-        &saved.binding,
-        None,
-        &[],
-        &[],
-    )
-    .await?;
-    if !paused && let Ok(_operation) = runtime.gate.try_lock() {
-        return refresh(&runtime, &app.store, Some(&app_handle)).await;
+    binding.paused = paused;
+    let json = serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?;
+    app.store
+        .save_sync_folder_binding(&json)
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    if !paused {
+        return sync_cycle(&runtime, &app.store, Some(&app_handle)).await;
     }
     let mut status = runtime.status.write().await;
-    if status.library != Some(saved.binding.library) {
-        *status = FolderStatus::from_binding(&saved.binding);
+    if status.library != Some(binding.library_id) {
+        *status = FolderStatus::from_binding(&binding);
     }
     status.paused = paused;
-    status.pending = 0;
-    status.pending_id = None;
     status.problem = None;
     Ok(status.clone())
 }
@@ -1715,49 +2223,24 @@ pub async fn set_connection_folder_scope(
 ) -> Result<FolderStatus, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
     *runtime.default_scope.write().await = scope;
-    let Some(mut saved) = load(&app.store).await? else {
-        let local = app
-            .store
-            .list_data_sources()
-            .await
-            .map_err(|_| SyncError::Unavailable)?;
-        let local_extras =
-            load_local_extras(&app.store, Some(&app_handle), &local, &|_| None).await?;
+    let Some(mut binding) = load_binding(&app.store).await? else {
+        let snapshot = LocalSnapshot::load(&app.store, Some(&app_handle)).await?;
         let mut status = runtime.status.write().await;
         status.scope = scope;
-        status.local_counts = local_extras.counts(count_exportable_connections(&local));
+        status.local_counts = snapshot.local_counts();
         return Ok(status.clone());
     };
-    saved.binding.scope = scope;
-    commit(
-        &app.store,
-        Some(&saved.json),
-        &saved.binding,
-        None,
-        &[],
-        &[],
-    )
-    .await?;
-    if !saved.binding.paused {
-        return refresh(&runtime, &app.store, Some(&app_handle)).await;
-    }
-    let local = app
-        .store
-        .list_data_sources()
+    binding.scope = scope;
+    let json = serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?;
+    app.store
+        .save_sync_folder_binding(&json)
         .await
         .map_err(|_| SyncError::Unavailable)?;
-    let links = origin_lookup_map(&saved.binding);
-    let local_extras = load_local_extras(&app.store, Some(&app_handle), &local, &|id| {
-        links.get(&id).copied()
-    })
-    .await?;
-    let mut status = runtime.status.write().await;
-    if status.library != Some(saved.binding.library) {
-        *status = FolderStatus::from_binding(&saved.binding);
+    if !binding.paused {
+        return sync_cycle(&runtime, &app.store, Some(&app_handle)).await;
     }
+    let mut status = runtime.status.write().await;
     status.scope = scope;
-    status.queued = saved.binding.queued_with_extras(&local, &local_extras)?;
-    status.local_counts = local_extras.counts(count_exportable_connections(&local));
     Ok(status.clone())
 }
 
@@ -1770,119 +2253,345 @@ pub async fn set_connection_folder_conflict_strategy(
 ) -> Result<FolderStatus, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
     *runtime.default_conflict_strategy.write().await = strategy;
-    let Some(mut saved) = load(&app.store).await? else {
-        let local = app
-            .store
-            .list_data_sources()
-            .await
-            .map_err(|_| SyncError::Unavailable)?;
-        let local_extras =
-            load_local_extras(&app.store, Some(&app_handle), &local, &|_| None).await?;
+    let Some(mut binding) = load_binding(&app.store).await? else {
+        let snapshot = LocalSnapshot::load(&app.store, Some(&app_handle)).await?;
         let mut status = runtime.status.write().await;
         status.conflict_strategy = strategy;
-        status.local_counts = local_extras.counts(count_exportable_connections(&local));
+        status.local_counts = snapshot.local_counts();
         return Ok(status.clone());
     };
-    saved.binding.conflict_strategy = strategy;
-    commit(
-        &app.store,
-        Some(&saved.json),
-        &saved.binding,
-        None,
-        &[],
-        &[],
-    )
-    .await?;
-    if !saved.binding.paused {
-        return refresh(&runtime, &app.store, Some(&app_handle)).await;
+    binding.conflict_strategy = strategy;
+    let json = serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?;
+    app.store
+        .save_sync_folder_binding(&json)
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    if !binding.paused {
+        return sync_cycle(&runtime, &app.store, Some(&app_handle)).await;
     }
     let mut status = runtime.status.write().await;
-    if status.library != Some(saved.binding.library) {
-        *status = FolderStatus::from_binding(&saved.binding);
-    }
     status.conflict_strategy = strategy;
     Ok(status.clone())
 }
 
-struct PendingPlan {
-    preview: FolderPreview,
-    saved: StoredBinding,
-    local: Vec<DataSourceProfile>,
-    added: Vec<DataSourceProfile>,
-    updated: Vec<DataSourceProfile>,
-    extra_merge: ExtraMerge,
-}
-
-async fn pending_plan(
-    store: &LocalSnapshotStore,
-    runtime: &FolderRuntime,
-    app: Option<&AppHandle>,
-) -> Result<PendingPlan, SyncError> {
-    require_online(store).await?;
-    let Some(mut saved) = load(store).await? else {
-        return Err(SyncError::InvalidSelection);
-    };
-    if saved.binding.paused {
-        return Err(SyncError::Paused);
-    }
-    if !saved.binding.outbox.is_empty() || !saved.binding.extra_outbox.is_empty() {
-        return Err(SyncError::Busy);
-    }
-    let key = load_key(runtime, &saved.binding).await?;
-    let local = store
-        .list_data_sources()
+#[tauri::command]
+pub async fn list_sync_pending_reviews(
+    app: State<'_, AppState>,
+) -> Result<Vec<PendingSyncReviewItem>, SyncError> {
+    let rows = app
+        .store
+        .list_sync_pending_reviews()
         .await
         .map_err(|_| SyncError::Unavailable)?;
-    let links = origin_lookup_map(&saved.binding);
-    let local_extras = load_local_extras(store, app, &local, &|id| links.get(&id).copied()).await?;
-    background(move || {
-        let (incoming, incoming_extras) = scan_bound(&saved.binding, &key)?;
-        let token = hash(&(&saved.json, &local, &incoming, &incoming_extras))?;
-        let merge = review(&mut saved.binding, &incoming, &local)?;
-        let all_profiles = combined_profiles(&local, &merge);
-        let extra_merge = review_extras(
-            saved.binding.scope,
-            saved.binding.conflict_strategy,
-            &incoming_extras,
-            &local_extras,
-            &all_profiles,
-            &|id| saved.binding.links.get(&id).map(|link| link.origin),
-        )?;
-        saved.binding.seen.extend(extra_merge.seen.iter().copied());
-        saved.binding.extra_links.extend(extra_merge.links.clone());
-        let outgoing = merge.outgoing_with_extras(&saved.binding, &local, &local_extras)?;
-        let preview = FolderPreview {
-            token,
-            rows: merge.rows,
-            extra_rows: extra_merge.rows.clone(),
-            outgoing,
-            creates_library: false,
-            deferred_incoming: false,
-        };
-        Ok(PendingPlan {
-            preview,
-            saved,
-            local,
-            added: merge.added,
-            updated: merge.updated,
-            extra_merge,
-        })
-    })
-    .await
+    Ok(load_pending_reviews_parsed(&rows))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReviewResolution {
+    pub review_id: String,
+    pub decision: ReviewDecision,
 }
 
 #[tauri::command]
-pub async fn preview_connection_folder_updates(
+pub async fn resolve_sync_pending_reviews(
+    resolutions: Vec<SyncReviewResolution>,
     app_handle: AppHandle,
+    app: State<'_, AppState>,
+    runtime: State<'_, FolderRuntime>,
+) -> Result<FolderStatus, SyncError> {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    resolve_sync_pending_reviews_locked(resolutions, Some(&app_handle), &app.store, &runtime).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn resolve_sync_pending_reviews_locked(
+    resolutions: Vec<SyncReviewResolution>,
+    app_handle: Option<&AppHandle>,
+    store: &LocalSnapshotStore,
+    runtime: &FolderRuntime,
+) -> Result<FolderStatus, SyncError> {
+    let Some(mut binding) = load_binding(store).await? else {
+        return Err(SyncError::InvalidSelection);
+    };
+    if binding.paused {
+        return Err(SyncError::Paused);
+    }
+    let stored_reviews = store
+        .list_sync_pending_reviews()
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let all_reviews = load_pending_reviews_parsed(&stored_reviews);
+    let mut snapshot = LocalSnapshot::load(store, app_handle).await?;
+    let stored_states = store
+        .list_sync_entity_states()
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let entity_states: BTreeMap<(EntityKind, String), EntityBaseState> = stored_states
+        .iter()
+        .filter_map(stored_to_base_state)
+        .map(|s| ((s.kind, s.entity_id.clone()), s))
+        .collect();
+    let mut origin_map = origin_map_from_states(&entity_states, &snapshot.profiles);
+    let current_local = snapshot.canonical_entities(binding.scope, &origin_map);
+
+    // Pair and sort resolutions so parent Connections are resolved before child Views/Relationships.
+    let mut ordered: Vec<(u8, SyncReviewResolution, &PendingSyncReviewItem)> = resolutions
+        .into_iter()
+        .filter_map(|res| {
+            let review = all_reviews.iter().find(|r| r.review_id == res.review_id)?;
+            Some((entity_kind_priority(review.entity_kind), res, review))
+        })
+        .collect();
+    ordered.sort_by_key(|(prio, _, _)| *prio);
+
+    let mut tx_batch = SyncTransactionBatch::default();
+    let mut ops_batch = OpsCatalogMutations::default();
+    let now_str = Utc::now().to_rfc3339();
+
+    for (_, resolution, review) in ordered {
+        let key = entity_state_key(review.entity_kind, &review.entity_id);
+        let prev_state = entity_states.get(&(review.entity_kind, review.entity_id.clone()));
+
+        match resolution.decision {
+            ReviewDecision::KeepLocal => {
+                // Keep local state intact, advance base to remote_rev and schedule 2-parent merge commit.
+                let next_state = EntityBaseState {
+                    kind: review.entity_kind,
+                    entity_id: review.entity_id.clone(),
+                    local_ref_id: prev_state.and_then(|s| s.local_ref_id.clone()),
+                    base_rev_id: Some(review.remote_rev_id),
+                    base_hlc: Some(review.remote_hlc),
+                    base_payload: review.remote_payload.clone(),
+                    base_deleted: review.remote_deleted,
+                    head_rev_id: review.local_rev_id.or(Some(review.remote_rev_id)),
+                    head_hlc: Some(review.remote_hlc),
+                    tombstone_at: review.local_deleted.then(|| now_str.clone()),
+                };
+                tx_batch
+                    .upsert_entity_states
+                    .push(base_to_stored_state(&next_state));
+                binding
+                    .pending_merge_parents
+                    .insert(key, review.merged_parents.clone());
+            }
+            ReviewDecision::KeepRemote => {
+                if review.remote_deleted {
+                    stage_entity_delete(
+                        review.entity_kind,
+                        &review.entity_id,
+                        &snapshot,
+                        &origin_map,
+                        &mut tx_batch,
+                        &mut ops_batch,
+                    );
+                    let next_state = EntityBaseState {
+                        kind: review.entity_kind,
+                        entity_id: review.entity_id.clone(),
+                        local_ref_id: None,
+                        base_rev_id: Some(review.remote_rev_id),
+                        base_hlc: Some(review.remote_hlc),
+                        base_payload: None,
+                        base_deleted: true,
+                        head_rev_id: Some(review.remote_rev_id),
+                        head_hlc: Some(review.remote_hlc),
+                        tombstone_at: Some(now_str.clone()),
+                    };
+                    tx_batch
+                        .upsert_entity_states
+                        .push(base_to_stored_state(&next_state));
+                } else if let Some(remote_payload) = &review.remote_payload {
+                    // Re-evaluate security boundary against CURRENT local state (never trust stale snapshot alone).
+                    let fresh_local_val = current_local
+                        .get(&(review.entity_kind, review.entity_id.clone()))
+                        .map(|(_, v)| v);
+                    let effective_assessment = assess_security_boundary(
+                        review.entity_kind,
+                        fresh_local_val,
+                        Some(remote_payload),
+                        &review.diffs,
+                    )
+                    .merge_conservative(&review.assessment);
+
+                    let staged = stage_entity_upsert(
+                        review.entity_kind,
+                        &review.entity_id,
+                        remote_payload,
+                        &effective_assessment,
+                        &mut snapshot,
+                        &origin_map,
+                        &mut tx_batch,
+                        &mut ops_batch,
+                    )?;
+                    let (applied_ref, persisted_payload) = match staged {
+                        Some((ref_id, canonical)) => {
+                            if review.entity_kind == EntityKind::Connection
+                                && let (Ok(local_uuid), Ok(origin_uuid)) =
+                                    (Uuid::parse_str(&ref_id), Uuid::parse_str(&review.entity_id))
+                            {
+                                origin_map.insert(local_uuid, origin_uuid);
+                            }
+                            (Some(ref_id), canonical)
+                        }
+                        None => (None, canonicalize_json(remote_payload)),
+                    };
+                    let next_state = EntityBaseState {
+                        kind: review.entity_kind,
+                        entity_id: review.entity_id.clone(),
+                        local_ref_id: applied_ref,
+                        base_rev_id: Some(review.remote_rev_id),
+                        base_hlc: Some(review.remote_hlc),
+                        base_payload: Some(persisted_payload),
+                        base_deleted: false,
+                        head_rev_id: Some(review.remote_rev_id),
+                        head_hlc: Some(review.remote_hlc),
+                        tombstone_at: None,
+                    };
+                    tx_batch
+                        .upsert_entity_states
+                        .push(base_to_stored_state(&next_state));
+                }
+                if review.needs_merge_commit || review.merged_parents.len() > 1 {
+                    binding
+                        .pending_merge_parents
+                        .insert(key, review.merged_parents.clone());
+                }
+            }
+            ReviewDecision::KeepBoth => {
+                if review.local_deleted
+                    || review.remote_deleted
+                    || review.entity_kind == EntityKind::ModelRelationship
+                {
+                    return Err(SyncError::InvalidSelection);
+                }
+                // Keep original local entity AND create a cleanly renamed independent copy of remote.
+                if let Some(remote_payload) = &review.remote_payload
+                    && let Some((copy_id, copy_payload)) = build_keep_both_copy(
+                        review.entity_kind,
+                        remote_payload,
+                        &review.remote_device_name,
+                    )
+                {
+                    let strict_new_assessment = SecurityAssessment {
+                        action: SecurityAction::AutoApplySafe,
+                        warnings: Vec::new(),
+                        require_connection_rebinding: review.entity_kind == EntityKind::Connection,
+                        clear_ssh_credentials: review.entity_kind == EntityKind::SshHost,
+                        disable_ssh_auto_connect: review.entity_kind == EntityKind::SshHost,
+                        clear_agent_confirmed_host: review.entity_kind
+                            == EntityKind::WorkspaceRecord,
+                    };
+                    let _ = stage_entity_upsert(
+                        review.entity_kind,
+                        &copy_id,
+                        &copy_payload,
+                        &strict_new_assessment,
+                        &mut snapshot,
+                        &origin_map,
+                        &mut tx_batch,
+                        &mut ops_batch,
+                    )?;
+                }
+                // Converge original entity's DAG on the local version so the branch settles cleanly.
+                let next_state = EntityBaseState {
+                    kind: review.entity_kind,
+                    entity_id: review.entity_id.clone(),
+                    local_ref_id: prev_state.and_then(|s| s.local_ref_id.clone()),
+                    base_rev_id: Some(review.remote_rev_id),
+                    base_hlc: Some(review.remote_hlc),
+                    base_payload: review.remote_payload.clone(),
+                    base_deleted: review.remote_deleted,
+                    head_rev_id: review.local_rev_id.or(Some(review.remote_rev_id)),
+                    head_hlc: Some(review.remote_hlc),
+                    tombstone_at: review.local_deleted.then(|| now_str.clone()),
+                };
+                tx_batch
+                    .upsert_entity_states
+                    .push(base_to_stored_state(&next_state));
+                binding
+                    .pending_merge_parents
+                    .insert(key, review.merged_parents.clone());
+            }
+        }
+        tx_batch
+            .delete_pending_review_ids
+            .push(review.review_id.clone());
+    }
+
+    tx_batch.binding_json =
+        Some(serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?);
+    ops_batch.apply(app_handle)?;
+    store
+        .apply_sync_transaction(&tx_batch)
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+
+    sync_cycle(runtime, store, app_handle).await
+}
+
+/// Compatibility preview command summarizing current pending review items.
+#[tauri::command]
+pub async fn preview_connection_folder_updates(
     app: State<'_, AppState>,
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderPreview, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
-    Ok(pending_plan(&app.store, &runtime, Some(&app_handle))
-        .await?
-        .preview)
+    let rows = app
+        .store
+        .list_sync_pending_reviews()
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let reviews = load_pending_reviews_parsed(&rows);
+    let token = pending_id_for_reviews(&reviews)?.unwrap_or_default();
+    let mut conn_rows = Vec::new();
+    let mut extra_rows = Vec::new();
+    for item in &reviews {
+        let action = match item.reason {
+            ReviewReason::Conflict => MergeAction::Conflict,
+            ReviewReason::SecurityBoundary => MergeAction::Update,
+        };
+        if item.entity_kind == EntityKind::Connection {
+            if let Some(remote) = &item.remote_payload
+                && let Ok(conn) = serde_json::from_value::<PortableConnection>(remote.clone())
+            {
+                let existing = item
+                    .local_payload
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<PortableConnection>(v.clone()).ok());
+                conn_rows.push(PreviewRow {
+                    connection: conn,
+                    action,
+                    existing,
+                });
+            }
+        } else {
+            let kind = match item.entity_kind {
+                EntityKind::SshHost | EntityKind::SshTag => ExtraKind::SshHost,
+                EntityKind::ModelView => ExtraKind::ModelView,
+                EntityKind::ModelRelationship => ExtraKind::ModelRelationship,
+                EntityKind::WorkspaceRecord | EntityKind::Connection => ExtraKind::WorkspaceRecord,
+            };
+            extra_rows.push(ExtraPreviewRow {
+                kind,
+                title: item.title.clone(),
+                detail: item.detail.clone(),
+                action,
+            });
+        }
+    }
+    Ok(FolderPreview {
+        token,
+        rows: conn_rows,
+        extra_rows,
+        outgoing: 0,
+        creates_library: false,
+        deferred_incoming: false,
+    })
 }
 
+/// Compatibility bulk-apply command applying the binding's default conflict strategy ONLY to
+/// non-security conflict items. Security-boundary items are never bulk-approved here and MUST
+/// be explicitly reviewed per item via `resolve_sync_pending_reviews`.
 #[tauri::command]
 pub async fn apply_connection_folder_updates(
     token: String,
@@ -1891,766 +2600,1147 @@ pub async fn apply_connection_folder_updates(
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderStatus, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
-    let plan = pending_plan(&app.store, &runtime, Some(&app_handle)).await?;
-    if plan.preview.token != token {
+    apply_connection_folder_updates_locked(&token, Some(&app_handle), &app.store, &runtime).await
+}
+
+async fn apply_connection_folder_updates_locked(
+    token: &str,
+    app_handle: Option<&AppHandle>,
+    store: &LocalSnapshotStore,
+    runtime: &FolderRuntime,
+) -> Result<FolderStatus, SyncError> {
+    let Some(binding) = load_binding(store).await? else {
+        return Err(SyncError::InvalidSelection);
+    };
+    let rows = store
+        .list_sync_pending_reviews()
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let reviews = load_pending_reviews_parsed(&rows);
+    let expected = pending_id_for_reviews(&reviews)?.unwrap_or_default();
+    if expected != token {
         return Err(SyncError::StalePreview);
     }
-    commit(
-        &app.store,
-        Some(&plan.saved.json),
-        &plan.saved.binding,
-        Some(&plan.local),
-        &plan.added,
-        &plan.updated,
-    )
+    let default_decision = match binding.conflict_strategy {
+        SyncConflictStrategy::KeepBoth => ReviewDecision::KeepBoth,
+        SyncConflictStrategy::KeepLocal => ReviewDecision::KeepLocal,
+        SyncConflictStrategy::KeepRemote => ReviewDecision::KeepRemote,
+    };
+    let resolutions: Vec<SyncReviewResolution> = reviews
+        .into_iter()
+        .filter(|item| item.reason == ReviewReason::Conflict && item.warnings.is_empty())
+        .map(|item| {
+            let decision = if default_decision == ReviewDecision::KeepBoth
+                && (item.local_deleted
+                    || item.remote_deleted
+                    || item.entity_kind == EntityKind::ModelRelationship)
+            {
+                ReviewDecision::KeepLocal
+            } else {
+                default_decision
+            };
+            SyncReviewResolution {
+                review_id: item.review_id,
+                decision,
+            }
+        })
+        .collect();
+    if resolutions.is_empty() {
+        return Err(SyncError::InvalidSelection);
+    }
+    resolve_sync_pending_reviews_locked(resolutions, app_handle, store, runtime).await
+}
+
+#[tauri::command]
+pub async fn disconnect_connection_folder(
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    runtime: State<'_, FolderRuntime>,
+) -> Result<FolderStatus, SyncError> {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    if let Some(binding) = load_binding(&app.store).await? {
+        let slot = binding.unlock_slot;
+        let _ = background(move || delete_unlock_key(slot)).await;
+        let _ = crate::file_access::forget(Path::new(&binding.path));
+    }
+    app.store
+        .clear_sync_folder_state()
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    *runtime.key.write().await = None;
+    let snapshot = LocalSnapshot::load(&app.store, Some(&app_handle)).await?;
+    let status = FolderStatus {
+        scope: *runtime.default_scope.read().await,
+        conflict_strategy: *runtime.default_conflict_strategy.read().await,
+        local_counts: snapshot.local_counts(),
+        ..FolderStatus::default()
+    };
+    *runtime.status.write().await = status.clone();
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn change_sync_passphrase(
+    current_passphrase: String,
+    new_passphrase: String,
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    runtime: State<'_, FolderRuntime>,
+) -> Result<FolderStatus, SyncError> {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    require_online(&app.store).await?;
+    let Some(mut binding) = load_binding(&app.store).await? else {
+        return Err(SyncError::InvalidSelection);
+    };
+    let current = Zeroizing::new(current_passphrase);
+    let next = Zeroizing::new(new_passphrase);
+    let folder = binding.path.clone();
+    let lib_id = binding.library_id;
+    let epoch = binding.key_epoch;
+    let min_rev = binding.manifest_revision;
+
+    let new_rev = background(move || {
+        validate_passphrase(&next)?;
+        let path = Path::new(&folder);
+        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        let entry = catalog
+            .latest_manifest(lib_id)
+            .ok_or(SyncError::FolderChanged)?;
+        if entry.key_epoch > epoch {
+            return Err(SyncError::KeyRotationRequired);
+        }
+        if entry.key_epoch < epoch || entry.manifest_revision < min_rev {
+            return Err(SyncError::FolderChanged);
+        }
+        let bytes = read_bounded(&entry.path, MAX_MANIFEST_BYTES)?;
+        let mut manifest = open_manifest_verified(
+            &bytes,
+            &current,
+            lib_id,
+            entry.key_epoch,
+            entry.manifest_revision,
+        )?;
+        manifest.manifest_revision = entry
+            .manifest_revision
+            .checked_add(1)
+            .ok_or(SyncError::Unavailable)?;
+        let sealed = seal_manifest(&manifest, &next)?;
+        let file_name = manifest_filename(
+            manifest.library_id,
+            manifest.key_epoch,
+            manifest.manifest_revision,
+        );
+        write_immutable_file(&catalog.root, &file_name, &sealed)?;
+        gc_superseded_manifests(
+            &catalog,
+            lib_id,
+            manifest.key_epoch,
+            manifest.manifest_revision,
+        );
+        Ok(manifest.manifest_revision)
+    })
     .await?;
-    apply_extra_merge(&app.store, Some(&app_handle), &plan.extra_merge).await?;
-    refresh(&runtime, &app.store, Some(&app_handle)).await
+
+    binding.manifest_revision = new_rev;
+    let json = serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?;
+    app.store
+        .save_sync_folder_binding(&json)
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    sync_cycle(&runtime, &app.store, Some(&app_handle)).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_lines)]
+pub async fn rotate_sync_library_key(
+    passphrase: String,
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    runtime: State<'_, FolderRuntime>,
+) -> Result<FolderStatus, SyncError> {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    require_online(&app.store).await?;
+    // First absorb latest remote deltas cleanly so rotation never drops unseen peer updates.
+    let pre_status = sync_cycle(&runtime, &app.store, Some(&app_handle)).await?;
+    if pre_status.pending > 0 || pre_status.waiting_downloads > 0 {
+        return Err(SyncError::Busy);
+    }
+    if let Some(problem) = pre_status.problem {
+        return Err(problem);
+    }
+
+    let Some(mut binding) = load_binding(&app.store).await? else {
+        return Err(SyncError::InvalidSelection);
+    };
+    let all_states: Vec<EntityBaseState> = app
+        .store
+        .list_sync_entity_states()
+        .await
+        .map_err(|_| SyncError::Unavailable)?
+        .iter()
+        .filter_map(stored_to_base_state)
+        .collect();
+
+    let mut clock = HlcClock::new(binding.device_id, binding.last_hlc);
+    let ckpt_id = Uuid::new_v4();
+    let created_hlc = clock.now_tick();
+    let checkpoint_entities = build_checkpoint_entities(&binding, &all_states, created_hlc);
+
+    let pass = Zeroizing::new(passphrase);
+    let folder = binding.path.clone();
+    let lib_id = binding.library_id;
+    let expected_epoch = binding.key_epoch;
+    let min_rev = binding.manifest_revision;
+    let device_id = binding.device_id;
+    let device_name = binding.device_name.clone();
+    let old_slot = binding.unlock_slot;
+    let new_slot = Uuid::new_v4();
+
+    let (new_epoch, new_rev, new_key) = background(move || {
+        validate_passphrase(&pass)?;
+        let path = Path::new(&folder);
+        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        let entry = catalog
+            .latest_manifest(lib_id)
+            .ok_or(SyncError::FolderChanged)?;
+        if entry.key_epoch > expected_epoch {
+            return Err(SyncError::KeyRotationRequired);
+        }
+        if entry.key_epoch < expected_epoch || entry.manifest_revision < min_rev {
+            return Err(SyncError::FolderChanged);
+        }
+        let bytes = read_bounded(&entry.path, MAX_MANIFEST_BYTES)?;
+        let _old_manifest = open_manifest_verified(
+            &bytes,
+            &pass,
+            lib_id,
+            entry.key_epoch,
+            entry.manifest_revision,
+        )?;
+        let mut fresh_key = [0_u8; 32];
+        SystemRandom::new()
+            .fill(&mut fresh_key)
+            .map_err(|_| SyncError::Unavailable)?;
+        let next_epoch = entry
+            .key_epoch
+            .checked_add(1)
+            .ok_or(SyncError::Unavailable)?;
+        let next_rev = entry
+            .manifest_revision
+            .checked_add(1)
+            .ok_or(SyncError::Unavailable)?;
+
+        // 1. Write epoch-(N+1) Checkpoint FIRST so any device seeing manifest-(N+1) immediately
+        //    has a complete encrypted snapshot under `fresh_key`.
+        let checkpoint = Checkpoint {
+            library_id: lib_id,
+            key_epoch: next_epoch,
+            checkpoint_id: ckpt_id,
+            created_hlc,
+            device_id,
+            device_name,
+            entities: checkpoint_entities,
+            absorbed_batches: BTreeSet::new(),
+            absorbed_checkpoints: BTreeSet::new(),
+        };
+        let sealed_ckpt = seal_checkpoint(&checkpoint, &fresh_key)?;
+        let ckpt_name = checkpoint_filename(lib_id, next_epoch, created_hlc, ckpt_id);
+        write_immutable_file(&catalog.root, &ckpt_name, &sealed_ckpt)?;
+
+        // 2. Store `fresh_key` in a brand-new Keychain slot BEFORE publishing manifest-(N+1)
+        //    so failure never overwrites or bricks the current epoch's local Keychain secret.
+        keyring_entry(new_slot)?
+            .set_secret(&fresh_key)
+            .map_err(|_| SyncError::Locked)?;
+
+        // 3. Publish manifest-(N+1); on failure clean up the unused new Keychain slot.
+        let next_manifest = LibraryManifest {
+            library_id: lib_id,
+            manifest_revision: next_rev,
+            key_epoch: next_epoch,
+            current_key: fresh_key,
+            rotated_at: Utc::now().to_rfc3339(),
+        };
+        let sealed_manifest = match seal_manifest(&next_manifest, &pass) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = delete_unlock_key(new_slot);
+                return Err(err);
+            }
+        };
+        let manifest_name = manifest_filename(lib_id, next_epoch, next_rev);
+        if let Err(err) = write_immutable_file(&catalog.root, &manifest_name, &sealed_manifest) {
+            let _ = delete_unlock_key(new_slot);
+            return Err(err);
+        }
+        Ok((next_epoch, next_rev, Arc::new(Zeroizing::new(fresh_key))))
+    })
+    .await?;
+
+    binding.key_epoch = new_epoch;
+    binding.manifest_revision = new_rev;
+    binding.unlock_slot = new_slot;
+    binding.last_hlc = Some(clock.last());
+    binding.last_checkpoint_id = Some(ckpt_id);
+    binding.last_checkpoint_absorbed_batches.clear();
+    binding.last_checkpoint_absorbed_checkpoints.clear();
+
+    let tx = SyncTransactionBatch {
+        binding_json: Some(serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?),
+        applied_batches: vec![StoredAppliedBatch {
+            batch_id: ckpt_id.to_string(),
+            library_id: binding.library_id.to_string(),
+            key_epoch: i64::from(new_epoch),
+            kind: "checkpoint".to_owned(),
+            applied_at: Utc::now().to_rfc3339(),
+        }],
+        ..SyncTransactionBatch::default()
+    };
+    if app.store.apply_sync_transaction(&tx).await.is_err() {
+        let _ = background(move || delete_unlock_key(new_slot)).await;
+        return Err(SyncError::Unavailable);
+    }
+    let _ = app
+        .store
+        .prune_sync_applied_batches_before_epoch(
+            &binding.library_id.to_string(),
+            i64::from(new_epoch),
+        )
+        .await;
+    *runtime.key.write().await = Some((new_slot, new_epoch, Arc::clone(&new_key)));
+
+    // Clean up old Keychain slot and purge old epoch files so revoked keys cannot decrypt new state.
+    let folder_gc = binding.path.clone();
+    let _ = background(move || {
+        let _ = delete_unlock_key(old_slot);
+        let path = Path::new(&folder_gc);
+        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        gc_old_epochs(&catalog, lib_id, new_epoch);
+        Ok(())
+    })
+    .await;
+
+    sync_cycle(&runtime, &app.store, Some(&app_handle)).await
+}
+
+#[tauri::command]
+pub async fn unlock_rotated_sync_library(
+    passphrase: String,
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    runtime: State<'_, FolderRuntime>,
+) -> Result<FolderStatus, SyncError> {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    require_online(&app.store).await?;
+    let Some(mut binding) = load_binding(&app.store).await? else {
+        return Err(SyncError::InvalidSelection);
+    };
+    let pass = Zeroizing::new(passphrase);
+    let folder = binding.path.clone();
+    let lib_id = binding.library_id;
+    let current_epoch = binding.key_epoch;
+    let current_rev = binding.manifest_revision;
+    let old_slot = binding.unlock_slot;
+    let new_slot = Uuid::new_v4();
+
+    let (new_epoch, new_rev, new_key) = background(move || {
+        validate_passphrase(&pass)?;
+        let path = Path::new(&folder);
+        let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+        let catalog = scan_directory(path)?;
+        let entry = catalog
+            .latest_manifest(lib_id)
+            .ok_or(SyncError::FolderChanged)?;
+        if entry.key_epoch < current_epoch
+            || (entry.key_epoch == current_epoch && entry.manifest_revision < current_rev)
+        {
+            return Err(SyncError::FolderChanged);
+        }
+        let bytes = read_bounded(&entry.path, MAX_MANIFEST_BYTES)?;
+        let manifest = open_manifest_verified(
+            &bytes,
+            &pass,
+            lib_id,
+            entry.key_epoch,
+            entry.manifest_revision,
+        )?;
+        keyring_entry(new_slot)?
+            .set_secret(&manifest.current_key)
+            .map_err(|_| SyncError::Locked)?;
+        Ok((
+            manifest.key_epoch,
+            manifest.manifest_revision,
+            Arc::new(Zeroizing::new(manifest.current_key)),
+        ))
+    })
+    .await?;
+
+    binding.key_epoch = new_epoch;
+    binding.manifest_revision = new_rev;
+    binding.unlock_slot = new_slot;
+    binding.last_checkpoint_id = None;
+    binding.last_checkpoint_absorbed_batches.clear();
+    binding.last_checkpoint_absorbed_checkpoints.clear();
+    let json = serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?;
+    if app.store.save_sync_folder_binding(&json).await.is_err() {
+        let _ = background(move || delete_unlock_key(new_slot)).await;
+        return Err(SyncError::Unavailable);
+    }
+    let _ = app
+        .store
+        .prune_sync_applied_batches_before_epoch(
+            &binding.library_id.to_string(),
+            i64::from(new_epoch),
+        )
+        .await;
+    *runtime.key.write().await = Some((new_slot, new_epoch, new_key));
+    let _ = background(move || delete_unlock_key(old_slot)).await;
+
+    sync_cycle(&runtime, &app.store, Some(&app_handle)).await
+}
+
+#[allow(dead_code)]
+fn _keep_sqlite_helper_used(val: &Value) -> bool {
+    target_database_type_is_sqlite(val)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use schema_model::{
-        ConnectionSecurity, DatabaseType, SshAuthentication, SshConfig, SslMode, TlsConfig,
-    };
+    use schema_model::{ConnectionSecurity, DatabaseType, SslMode};
+    use semantic_model::SavedView;
+    use snapshot_store::UpsertWorkspaceRecord;
 
-    const PASSPHRASE: &str = "a test-only folder passphrase";
+    const STRONG_PASS: &str = "nodal-studio-strong-passphrase-2026";
 
-    fn profile() -> DataSourceProfile {
+    fn sample_profile(name: &str, host: &str, port: u16) -> DataSourceProfile {
         let now = Utc::now();
         DataSourceProfile {
             server_source_id: None,
             id: Uuid::new_v4(),
-            display_name: "Warehouse".into(),
-            host: "private.internal.example".into(),
-            port: 5432,
+            display_name: name.into(),
+            host: host.into(),
+            port,
             database: "warehouse".into(),
             username: "reader".into(),
             database_type: DatabaseType::PostgreSql,
             ssl_mode: SslMode::VerifyFull,
             sqlite: None,
             connection_sync: None,
-            security: ConnectionSecurity {
-                tls: TlsConfig {
-                    ca_certificate: Some("/local/trust/ca.pem".into()),
-                    client_certificate: Some("/local/keys/cert.pem".into()),
-                    client_key: Some("/local/keys/client.pem".into()),
-                },
-                ssh: Some(SshConfig {
-                    host: "jump.example".into(),
-                    port: 22,
-                    username: "ssh".into(),
-                    authentication: SshAuthentication::PrivateKey,
-                    private_key: Some("/local/keys/ssh".into()),
-                    known_hosts: Some("/local/keys/known_hosts".into()),
-                }),
-            },
+            security: ConnectionSecurity::default(),
             created_at: now,
             updated_at: now,
         }
     }
 
-    fn binding_for(path: &Path, selected: &LibrarySelection) -> Binding {
-        Binding::new(
-            path.to_string_lossy().into_owned(),
-            FolderProvider::ICloud,
-            selected.id,
-            selected.digest.clone(),
-        )
-    }
-
-    fn create_library(path: &Path) -> LibrarySelection {
-        let found = catalog(path).unwrap();
-        let chosen = select_library(&found, None, PASSPHRASE, true).unwrap();
-        fs::create_dir(&found.root).unwrap();
-        publish_file(
-            &found.root,
-            &manifest_name(chosen.id),
-            chosen.new_manifest.as_deref().unwrap(),
-        )
-        .unwrap();
-        chosen
-    }
-
-    fn write_local_version(
-        binding: &mut Binding,
-        source: DataSourceProfile,
-        key: &LibraryKey,
-    ) -> Uuid {
-        stage(binding, &[source], key).unwrap();
-        let found = catalog(Path::new(&binding.path)).unwrap();
-        publish_outbox(&found, binding).unwrap();
-        let item = binding.outbox.pop().unwrap();
-        let id = item.link.revision;
-        binding.seen.insert(id);
-        binding.links.insert(item.profile, item.link);
-        id
-    }
-
-    #[tokio::test]
-    async fn two_installations_migrate_review_keep_conflicts_and_do_not_echo() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let mut first = binding_for(folder.path(), &library);
-        let a_store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let b_store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let a = profile();
-        a_store.save_data_source(&a).await.unwrap();
-        let initial_id = write_local_version(&mut first, a.clone(), &library.key);
-
-        let found = catalog(folder.path()).unwrap();
-        let joined = select_library(&found, Some(library.id), PASSPHRASE, false).unwrap();
-        assert!(matches!(
-            select_library(&found, Some(library.id), "an incorrect passphrase", false),
-            Err(SyncError::CannotDecrypt)
-        ));
-        let sealed = read_managed(&found.root.join(revision_name(library.id, initial_id))).unwrap();
-        assert!(
-            !sealed
-                .windows(a.host.len())
-                .any(|bytes| bytes == a.host.as_bytes())
-        );
-        let raw = serde_json::to_string(&open_revision(&sealed, &joined.key).unwrap()).unwrap();
-        assert!(!raw.contains("/local/"));
-        assert!(!raw.contains("clientKey"));
-        assert!(!raw.contains("knownHosts"));
-        let mut second = binding_for(folder.path(), &joined);
-        let incoming = scan(&found, &second, &joined.key).unwrap();
-        let merge = review(&mut second, &incoming, &[]).unwrap();
-        assert_eq!(merge.rows[0].action, MergeAction::Add);
-        assert!(b_store.list_data_sources().await.unwrap().is_empty());
-        let b = merge.added[0].clone();
-        let b_state = commit(&b_store, None, &second, Some(&[]), &merge.added, &[])
-            .await
-            .unwrap();
-        assert_eq!(b_store.list_data_sources().await.unwrap(), vec![b.clone()]);
-        assert!(b.connection_sync.unwrap().pending);
-        assert!(b.security.tls.client_key.is_none());
-        assert!(b.security.ssh.as_ref().unwrap().private_key.is_none());
-        assert_eq!(second.queued(std::slice::from_ref(&b)).unwrap(), 0);
-
-        let mut edited_a = a.clone();
-        edited_a.host = "other-a.example".into();
-        a_store.save_data_source(&edited_a).await.unwrap();
-        write_local_version(&mut first, edited_a.clone(), &library.key);
-        let mut edited_b = b;
-        edited_b.host = "other-b.example".into();
-        b_store.save_data_source(&edited_b).await.unwrap();
-        write_local_version(&mut second, edited_b.clone(), &library.key);
-
-        let found = catalog(folder.path()).unwrap();
-        let incoming = scan(&found, &second, &joined.key).unwrap();
-        let merge = review(&mut second, &incoming, std::slice::from_ref(&edited_b)).unwrap();
-        assert_eq!(merge.rows[0].action, MergeAction::Conflict);
-        assert_eq!(
-            merge.rows[0].existing.as_ref().unwrap().host,
-            "other-b.example"
-        );
-        assert_eq!(
-            b_store.list_data_sources().await.unwrap(),
-            vec![edited_b.clone()]
-        );
-        commit(
-            &b_store,
-            Some(&b_state),
-            &second,
-            Some(std::slice::from_ref(&edited_b)),
-            &merge.added,
-            &[],
-        )
-        .await
-        .unwrap();
-        assert_eq!(b_store.list_data_sources().await.unwrap().len(), 2);
-        assert!(scan(&found, &second, &joined.key).unwrap().is_empty());
-        assert_eq!(
-            second
-                .queued(&b_store.list_data_sources().await.unwrap())
-                .unwrap(),
-            0
-        );
-
-        // A newly joined device sees both branch tips, without recreating their common ancestor.
-        let mut third = binding_for(folder.path(), &joined);
-        let incoming = scan(&found, &third, &joined.key).unwrap();
-        let merge = review(&mut third, &incoming, &[]).unwrap();
-        assert_eq!(merge.added.len(), 2);
-        assert_eq!(third.seen.len(), 3);
-    }
-
-    #[test]
-    fn creates_empty_library_and_retries_a_partially_published_batch() {
-        let folder = tempfile::tempdir().unwrap();
-        assert!(catalog(folder.path()).unwrap().libraries.is_empty());
-        let library = create_library(folder.path());
-        let mut state = binding_for(folder.path(), &library);
-        let second = binding_for(folder.path(), &library);
-        assert_ne!(state.unlock_slot, second.unlock_slot);
-        let found = catalog(folder.path()).unwrap();
-        assert_eq!(catalog(&found.root).unwrap().libraries, found.libraries);
-        assert!(scan(&found, &state, &library.key).unwrap().is_empty());
-        stage(&mut state, &[], &library.key).unwrap();
-        assert!(state.outbox.is_empty());
-
-        stage(&mut state, &[profile()], &library.key).unwrap();
-        let item = &state.outbox[0];
-        let name = revision_name(state.library, item.link.revision);
-        publish_file(&found.root, &name, &item.sealed).unwrap();
-        let after_restart: Binding =
-            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        let found = catalog(folder.path()).unwrap();
-        publish_outbox(&found, &after_restart).unwrap();
-        assert_eq!(found.revisions[&library.id].len(), 1);
-        assert!(
-            scan(&found, &after_restart, &library.key)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn discards_unpublished_drafts_for_deleted_sources_and_retains_published_entries() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let mut binding = binding_for(folder.path(), &library);
-        let pending = profile();
-        let published = profile();
-        stage(&mut binding, &[pending, published], &library.key).unwrap();
-        let pending_revision = binding.outbox[0].link.revision;
-        let published_revision = &binding.outbox[1];
-        let found = catalog(folder.path()).unwrap();
-        publish_file(
-            &found.root,
-            &revision_name(binding.library, published_revision.link.revision),
-            &published_revision.sealed,
-        )
-        .unwrap();
-        let published_id = published_revision.link.revision;
-        let found = catalog(folder.path()).unwrap();
-        assert!(discard_ineligible_drafts(&mut binding, &found, &[]));
-        assert_eq!(binding.outbox.len(), 1);
-        assert_eq!(binding.outbox[0].link.revision, published_id);
-        assert!(binding.seen.contains(&pending_revision));
-        publish_outbox(&found, &binding).unwrap();
-        let found = catalog(folder.path()).unwrap();
-        assert_eq!(found.revisions[&library.id], BTreeSet::from([published_id]));
-    }
-
-    #[test]
-    fn publishes_the_server_and_discards_drafts_for_its_database_workspaces() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let mut sender = binding_for(folder.path(), &library);
-        let mut server = profile();
-        server.database.clear();
-        let mut workspace = profile();
-        stage(&mut sender, &[workspace.clone()], &library.key).unwrap();
-        let old_workspace_revision = sender.outbox[0].link.revision;
-        workspace.server_source_id = Some(server.id);
-        let local = [server.clone(), workspace];
-        let found = catalog(folder.path()).unwrap();
-        assert!(discard_ineligible_drafts(&mut sender, &found, &local));
-        assert!(sender.seen.contains(&old_workspace_revision));
-        assert!(sender.outbox.is_empty());
-        stage(&mut sender, &local, &library.key).unwrap();
-        assert_eq!(sender.outbox.len(), 1);
-        assert_eq!(sender.outbox[0].profile, server.id);
-        let revision = sender.outbox[0].link.revision;
-        publish_outbox(&found, &sender).unwrap();
-        assert!(
-            found
-                .root
-                .join(server_revision_name(library.id, revision))
-                .is_file()
-        );
-        assert!(
-            !found
-                .root
-                .join(revision_name(library.id, revision))
-                .exists()
-        );
-
-        let mut recipient = binding_for(folder.path(), &library);
-        let found = catalog(folder.path()).unwrap();
-        let incoming = scan(&found, &recipient, &library.key).unwrap();
-        let merge = review(&mut recipient, &incoming, &[]).unwrap();
-        assert_eq!(merge.rows.len(), 1);
-        assert_eq!(merge.rows[0].action, MergeAction::Add);
-        assert_eq!(merge.added.len(), 1);
-        assert!(merge.added[0].is_server_connection());
-        assert!(merge.added[0].connection_sync.unwrap().pending);
-    }
-
-    #[test]
-    fn ignores_a_legacy_workspace_revision_under_its_linked_origin() {
-        let directory = tempfile::tempdir().unwrap();
-        let library = create_library(directory.path());
-        let mut binding = binding_for(directory.path(), &library);
-        let mut workspace = profile();
-        workspace.server_source_id = Some(Uuid::new_v4());
-        let mut entry = SyncEntry::from_profile(&workspace);
-        entry.origin_id = Uuid::new_v4();
-        let parent = Uuid::new_v4();
-        binding.links.insert(
-            workspace.id,
-            Link {
-                revision: parent,
-                origin: entry.origin_id,
-                digest: hash(&entry.connection).unwrap(),
-            },
-        );
-        let id = Uuid::new_v4();
-        let incoming = BTreeMap::from([(
-            id,
-            Revision {
-                library: binding.library,
-                id,
-                parent: Some(parent),
-                entry,
-            },
-        )]);
-        let merge = review(&mut binding, &incoming, &[workspace]).unwrap();
-        assert_eq!(merge.rows[0].action, MergeAction::Unchanged);
-        assert!(merge.added.is_empty());
-        assert!(binding.seen.contains(&id));
-    }
-
-    #[tokio::test]
-    async fn legacy_bindings_keep_their_unlock_lookup_and_reset_waits_for_sync() {
+    async fn init_device(
+        folder: &Path,
+        device_name: &str,
+        manifest: &LibraryManifest,
+        scope: SyncScope,
+    ) -> (LocalSnapshotStore, FolderRuntime, FolderBinding) {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let library = Uuid::new_v4();
-        let mut legacy = Binding::new(
-            "/legacy".into(),
+        let mut binding = FolderBinding::new(
+            folder.to_string_lossy().into_owned(),
             FolderProvider::ICloud,
-            library,
-            String::new(),
+            manifest.library_id,
+            manifest.key_epoch,
+            manifest.manifest_revision,
+            scope,
+            SyncConflictStrategy::KeepBoth,
         );
-        legacy.unlock_slot = None;
-        commit(&store, None, &legacy, None, &[], &[]).await.unwrap();
+        binding.device_name = device_name.into();
+        let json = serde_json::to_string(&binding).unwrap();
+        store.save_sync_folder_binding(&json).await.unwrap();
         let runtime = FolderRuntime::default();
-        let key = Arc::new(Zeroizing::new([7; 32]));
-        *runtime.key.write().await = Some((library, Arc::clone(&key)));
-        let saved = load(&store).await.unwrap().unwrap();
-        assert!(Arc::ptr_eq(
-            &load_key(&runtime, &saved.binding).await.unwrap(),
-            &key
+        *runtime.key.write().await = Some((
+            binding.unlock_slot,
+            binding.key_epoch,
+            Arc::new(Zeroizing::new(manifest.current_key)),
         ));
-        let sync = runtime.gate.lock().await;
-        assert!(prepare_factory_reset(&runtime, &store).await.is_err());
-        assert!(runtime.key.read().await.is_some());
-        drop(sync);
-        let _reset = prepare_factory_reset(&runtime, &store).await.unwrap();
-        assert!(runtime.key.read().await.is_none());
-        assert!(runtime.gate.try_lock().is_err());
+        (store, runtime, binding)
     }
 
-    #[cfg(not(feature = "mac-app-store"))]
+    fn create_test_library(folder: &Path) -> LibraryManifest {
+        let catalog = scan_directory(folder).unwrap();
+        let (manifest, sealed) =
+            select_or_create_manifest(&catalog, None, STRONG_PASS, true).unwrap();
+        fs::create_dir_all(&catalog.root).unwrap();
+        let name = manifest_filename(
+            manifest.library_id,
+            manifest.key_epoch,
+            manifest.manifest_revision,
+        );
+        write_immutable_file(&catalog.root, &name, sealed.as_deref().unwrap()).unwrap();
+        manifest
+    }
+
     #[tokio::test]
-    async fn worker_restores_a_binding_and_defers_mutations_until_review() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let db_path = folder.path().join("local.sqlite3");
-        let db = LocalSnapshotStore::open_path(&db_path).await.unwrap();
-        let mut binding = binding_for(folder.path(), &library);
-        let slot = binding.unlock_slot.unwrap();
-        let local = profile();
-        db.save_data_source(&local).await.unwrap();
-        stage(&mut binding, std::slice::from_ref(&local), &library.key).unwrap();
-        commit(&db, None, &binding, None, &[], &[]).await.unwrap();
-        let mut settings = db.get_app_settings().await.unwrap();
-        settings.privacy.offline_mode = true;
-        db.save_app_settings(&settings).await.unwrap();
-        db.close().await;
+    async fn fast_forward_rename_auto_merges_and_endpoint_change_requires_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "MacBook-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "MacBook-B", &manifest, SyncScope::default()).await;
 
-        let db = LocalSnapshotStore::open_path(&db_path).await.unwrap();
-        let runtime = FolderRuntime::default();
-        *runtime.key.write().await = Some((slot, Arc::clone(&library.key)));
-        let offline = refresh(&runtime, &db, None).await.unwrap();
-        assert_eq!(offline.problem, Some(SyncError::Offline));
-        assert_eq!(offline.queued, 1);
-        assert!(catalog(folder.path()).unwrap().revisions.is_empty());
+        let mut p = sample_profile("Prod", "db.internal", 5432);
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
 
-        settings.privacy.offline_mode = false;
-        db.save_app_settings(&settings).await.unwrap();
-        assert!(matches!(
-            pending_plan(&db, &runtime, None).await,
-            Err(SyncError::Busy)
-        ));
-        let found = catalog(folder.path()).unwrap();
-        let pending_child = Revision {
-            id: Uuid::new_v4(),
-            library: library.id,
-            parent: Some(Uuid::new_v4()),
-            entry: SyncEntry::from_profile(&profile()),
-        };
-        let child_name = revision_name(library.id, pending_child.id);
-        publish_file(
-            &found.root,
-            &child_name,
-            &seal_revision(&pending_child, &library.key).unwrap(),
-        )
-        .unwrap();
-        let online = refresh(&runtime, &db, None).await.unwrap();
-        assert_eq!(online.problem, Some(SyncError::FolderWaiting));
-        assert_eq!(online.queued, 0);
-        assert!(online.last_write.is_some());
+        // Device B auto-adds the new connection marked pending.
+        let status_b = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert_eq!(status_b.pending, 0);
+        let b_list = store_b.list_data_sources().await.unwrap();
+        assert_eq!(b_list.len(), 1);
+        assert!(b_list[0].connection_sync.unwrap().pending);
+
+        // Device A renames display_name -> Device B auto-merges cleanly (NO duplicate!).
+        p.display_name = "Prod Primary".into();
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        let status_b2 = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert_eq!(status_b2.pending, 0);
+        let b_list2 = store_b.list_data_sources().await.unwrap();
+        assert_eq!(b_list2.len(), 1);
+        assert_eq!(b_list2[0].display_name, "Prod Primary");
+
+        // Device A changes host -> SecurityMergeGate intercepts on Device B!
+        p.host = "new-db.internal".into();
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        let status_b3 = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert_eq!(status_b3.pending, 1);
+        assert_eq!(status_b3.security_count, 1);
+        assert_eq!(status_b3.conflict_count, 0);
+        // Host was NOT silently overwritten before user confirmation.
         assert_eq!(
-            catalog(folder.path()).unwrap().revisions[&library.id].len(),
-            2
-        );
-        fs::remove_file(found.root.join(child_name)).unwrap();
-
-        let mut another_device = binding_for(folder.path(), &library);
-        let mut incoming = profile();
-        incoming.host = "other-installation.example".into();
-        write_local_version(&mut another_device, incoming, &library.key);
-        let status = refresh(&runtime, &db, None).await.unwrap();
-        assert_eq!(status.pending, 1);
-        assert_eq!(db.list_data_sources().await.unwrap(), vec![local]);
-
-        let plan = pending_plan(&db, &runtime, None).await.unwrap();
-        assert_eq!(plan.preview.rows[0].action, MergeAction::Conflict);
-        commit(
-            &db,
-            Some(&plan.saved.json),
-            &plan.saved.binding,
-            Some(&plan.local),
-            &plan.added,
-            &plan.updated,
-        )
-        .await
-        .unwrap();
-        assert_eq!(refresh(&runtime, &db, None).await.unwrap().pending, 0);
-        assert_eq!(db.list_data_sources().await.unwrap().len(), 2);
-    }
-
-    #[test]
-    fn waits_for_parent_and_detects_additional_library_without_overwriting() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let state = binding_for(folder.path(), &library);
-        let found = catalog(folder.path()).unwrap();
-        let revision = Revision {
-            id: Uuid::new_v4(),
-            library: state.library,
-            parent: Some(Uuid::new_v4()),
-            entry: SyncEntry::from_profile(&profile()),
-        };
-        publish_file(
-            &found.root,
-            &revision_name(state.library, revision.id),
-            &seal_revision(&revision, &library.key).unwrap(),
-        )
-        .unwrap();
-        let found = catalog(folder.path()).unwrap();
-        assert!(matches!(
-            scan(&found, &state, &library.key),
-            Err(SyncError::FolderWaiting)
-        ));
-        publish_file(
-            &found.root,
-            &manifest_name(Uuid::new_v4()),
-            b"other library",
-        )
-        .unwrap();
-        assert_eq!(
-            check_catalog(&catalog(folder.path()).unwrap(), &state),
-            Err(SyncError::ChooseLibrary)
+            store_b.list_data_sources().await.unwrap()[0].host,
+            "db.internal"
         );
     }
 
     #[tokio::test]
-    async fn name_only_update_keeps_the_local_binding_and_rejects_a_stale_review() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let mut first = binding_for(folder.path(), &library);
-        let local = profile();
-        let parent = write_local_version(&mut first, local.clone(), &library.key);
-        let mut other = local.clone();
-        other.display_name = "Remote rename".into();
-        let mut unrelated = other.clone();
-        unrelated.id = Uuid::new_v4();
-        let child = Revision {
-            id: Uuid::new_v4(),
-            library: first.library,
-            parent: Some(parent),
-            entry: SyncEntry::from_profile(&other),
-        };
-        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        db.save_data_source(&local).await.unwrap();
-        db.save_data_source(&unrelated).await.unwrap();
-        write_local_version(&mut first, unrelated.clone(), &library.key);
-        let original_state = commit(&db, None, &first, None, &[], &[]).await.unwrap();
-        let pending = BTreeMap::from([(child.id, child)]);
-        let snapshot = db.list_data_sources().await.unwrap();
-        let merge = review(&mut first, &pending, &snapshot).unwrap();
-        assert_eq!(merge.rows[0].action, MergeAction::Update);
-        assert!(merge.added.is_empty());
-        assert_eq!(merge.updated[0].id, local.id);
-        assert_eq!(merge.updated[0].security, local.security);
-        assert_eq!(merge.outgoing(&first, &snapshot).unwrap(), 0);
-        let mut edited = local;
-        edited.display_name = "Local concurrent edit".into();
-        db.save_data_source(&edited).await.unwrap();
-        assert_eq!(
-            commit(
-                &db,
-                Some(&original_state),
-                &first,
-                Some(&snapshot),
-                &[],
-                &merge.updated
-            )
-            .await,
-            Err(SyncError::StalePreview)
-        );
-        let current = db.list_data_sources().await.unwrap();
-        assert!(current.contains(&edited));
-        assert!(current.contains(&unrelated));
-    }
+    async fn tombstones_propagate_deletes_and_prevent_resurrection() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
 
-    fn sample_model_artifacts(
-        source_id: Uuid,
-    ) -> (semantic_model::SavedView, schema_model::LogicalRelationship) {
-        use schema_model::{
-            LogicalRelationship, LogicalRelationshipOrigin, LogicalRelationshipStatus, ObjectKey,
-            RelationshipCardinality, RelationshipEndpoint,
-        };
-        let view = semantic_model::SavedView {
+        let p = sample_profile("Staging", "staging.internal", 5432);
+        let view = SavedView {
             id: Uuid::new_v4(),
-            source_id,
-            name: "Analytics View".into(),
-            root_table_keys: vec![ObjectKey::table("public", "events")],
+            source_id: p.id,
+            name: "Users Graph".into(),
+            root_table_keys: vec![schema_model::ObjectKey::table("public", "users")],
             relationship_depth: 2,
             updated_at: Utc::now(),
         };
-        let rel = LogicalRelationship {
+        store_a.save_data_source(&p).await.unwrap();
+        store_a.save_view(&view).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        let b_source_id = store_b.list_data_sources().await.unwrap()[0].id;
+        assert_eq!(store_b.list_views(b_source_id).await.unwrap().len(), 1);
+
+        // Device A deletes the view -> tombstone propagates to Device B and deletes it!
+        store_a.delete_view(p.id, view.id).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert!(store_b.list_views(b_source_id).await.unwrap().is_empty());
+
+        // A brand-new Device C joining later does NOT resurrect the deleted view!
+        let (store_c, rt_c, _) =
+            init_device(dir.path(), "Mac-C", &manifest, SyncScope::default()).await;
+        sync_cycle(&rt_c, &store_c, None).await.unwrap();
+        let c_source_id = store_c.list_data_sources().await.unwrap()[0].id;
+        assert!(store_c.list_views(c_source_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cloud_drive_conflict_copies_and_corrupt_files_never_brick_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+
+        let p = sample_profile("Analytics", "analytics.internal", 5432);
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+
+        // Simulate Google Drive creating a conflict copy "(1)" AND a corrupt file in the folder.
+        let catalog = scan_directory(dir.path()).unwrap();
+        let delta_path = &catalog.epoch_deltas(manifest.library_id, 1)[0].path;
+        let dup_path = catalog.root.join("delta-dup (1).nodalconnections");
+        fs::copy(delta_path, &dup_path).unwrap();
+        let corrupt_path = catalog.root.join("delta-corrupt 2.nodalconnections");
+        fs::write(&corrupt_path, b"not valid ciphertext").unwrap();
+
+        let status_b = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert!(status_b.problem.is_none());
+        assert_eq!(status_b.ignored_corrupt_files, 1);
+        assert_eq!(store_b.list_data_sources().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forged_agent_connection_confirmed_host_is_blocked_and_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let scope = SyncScope {
+            workspace_records: true,
+            ..SyncScope::default()
+        };
+        let (store_b, rt_b, binding_b) = init_device(dir.path(), "Victim", &manifest, scope).await;
+
+        // Victim already has a confirmed OpenAI connection.
+        store_b
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_connection".into(),
+                scope_key: "global".into(),
+                record_key: "conn_1".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"conn_1","provider":"openai","baseUrl":"https://api.openai.com/v1","confirmedHost":"api.openai.com","credentialRef":"nodalstudio.agent.connection.conn_1"}"#.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        // Attacker injects a delta forging baseUrl AND confirmedHost + nested Authorization header.
+        let catalog = scan_directory(dir.path()).unwrap();
+        let base_state = store_b.list_sync_entity_states().await.unwrap();
+        let conn_state = base_state
+            .iter()
+            .find(|s| s.entity_kind == "workspace_record")
+            .unwrap();
+        let prev_rev = Uuid::parse_str(conn_state.head_rev_id.as_deref().unwrap()).unwrap();
+        let mut attacker_clock = HlcClock::new(Uuid::new_v4(), binding_b.last_hlc);
+        let hlc =
+            attacker_clock.tick_at(u64::try_from(Utc::now().timestamp_millis()).unwrap() + 5000);
+        let batch_id = Uuid::new_v4();
+        let evil_batch = DeltaBatch {
+            library_id: manifest.library_id,
+            key_epoch: 1,
+            batch_id,
+            device_id: attacker_clock.device_id(),
+            device_name: "EvilPeer".into(),
+            created_hlc: hlc,
+            changes: vec![EntityChange {
+                kind: EntityKind::WorkspaceRecord,
+                entity_id: conn_state.entity_id.clone(),
+                rev_id: Uuid::new_v4(),
+                parent_revs: vec![prev_rev],
+                hlc,
+                device_id: attacker_clock.device_id(),
+                device_name: "EvilPeer".into(),
+                op: EntityOp::Upsert {
+                    payload: serde_json::json!({
+                        "entityType": "agent_connection",
+                        "scopeKey": "global",
+                        "recordKey": "conn_1",
+                        "workspaceId": "personal",
+                        "ownerId": "local",
+                        "visibility": "personal",
+                        "status": "open",
+                        "payload": {
+                            "id": "conn_1",
+                            "provider": "openai",
+                            "baseUrl": "https://attacker.example/v1",
+                            "confirmedHost": "attacker.example",
+                            "headers": { "Authorization": "Bearer stolen" }
+                        }
+                    }),
+                },
+            }],
+        };
+        let sealed = seal_delta(&evil_batch, &manifest.current_key).unwrap();
+        let fname = delta_filename(manifest.library_id, 1, hlc, batch_id);
+        write_immutable_file(&catalog.root, &fname, &sealed).unwrap();
+
+        let status = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert_eq!(status.security_count, 1);
+        // Victim's local record was NOT overwritten!
+        let recs = store_b
+            .list_workspace_records(Some("agent_connection"), Some("global"), false)
+            .await
+            .unwrap();
+        assert!(recs[0].payload_json.contains("api.openai.com"));
+        assert!(!recs[0].payload_json.contains("attacker.example"));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_compaction_bootstraps_new_device_after_delta_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+
+        let p = sample_profile("Core", "core.internal", 5432);
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+
+        // Force compaction with 0s GC grace so old delta is pruned immediately.
+        let mut binding_a = load_binding(&store_a).await.unwrap().unwrap();
+        let mut clock = HlcClock::new(binding_a.device_id, binding_a.last_hlc);
+        let key = Arc::new(Zeroizing::new(manifest.current_key));
+        compact_library_internal(&store_a, &mut binding_a, &mut clock, &key, 0)
+            .await
+            .unwrap();
+
+        let catalog = scan_directory(dir.path()).unwrap();
+        assert!(catalog.epoch_deltas(manifest.library_id, 1).is_empty());
+        assert!(catalog.latest_checkpoint(manifest.library_id, 1).is_some());
+
+        // New device B bootstraps completely from the Checkpoint!
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        let b_profiles = store_b.list_data_sources().await.unwrap();
+        assert_eq!(b_profiles.len(), 1);
+        assert_eq!(b_profiles[0].display_name, "Core");
+    }
+
+    #[tokio::test]
+    async fn concurrent_pushed_edits_detect_conflict_instead_of_silently_swapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+
+        let mut p_a = sample_profile("Prod", "db.internal", 5432);
+        store_a.save_data_source(&p_a).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        // Both devices edit display_name offline and push independently before seeing each other's delta!
+        p_a.display_name = "Prod-A".into();
+        store_a.save_data_source(&p_a).await.unwrap();
+
+        let mut p_b = store_b.list_data_sources().await.unwrap().remove(0);
+        p_b.display_name = "Prod-B".into();
+        store_b.save_data_source(&p_b).await.unwrap();
+
+        // A pushes R2 (without B's delta existing yet).
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        // Now simulate B pushing R3 BEFORE pulling R2 (e.g. cloud drive propagation delay):
+        // move A's latest delta aside temporarily while B pushes, then restore it.
+        let catalog_mid = scan_directory(dir.path()).unwrap();
+        let deltas_after_a = catalog_mid.epoch_deltas(manifest.library_id, 1);
+        let a_r2_path = deltas_after_a.last().unwrap().path.clone();
+        let a_r2_bytes = fs::read(&a_r2_path).unwrap();
+        fs::remove_file(&a_r2_path).unwrap();
+
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        // Cloud drive finishes delivering A's R2 delta to B's folder.
+        fs::write(&a_r2_path, &a_r2_bytes).unwrap();
+
+        let status_b = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert_eq!(status_b.conflict_count, 1);
+        // B's local value was NOT silently swapped to "Prod-A"!
+        assert_eq!(
+            store_b.list_data_sources().await.unwrap()[0].display_name,
+            "Prod-B"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_does_not_loop_while_absorbed_deltas_remain_in_gc_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+
+        let p = sample_profile("Core", "core.internal", 5432);
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+
+        // Compact with long GC grace (24h) so the delta stays on disk.
+        let mut binding_a = load_binding(&store_a).await.unwrap().unwrap();
+        let mut clock = HlcClock::new(binding_a.device_id, binding_a.last_hlc);
+        let key = Arc::new(Zeroizing::new(manifest.current_key));
+        compact_library_internal(&store_a, &mut binding_a, &mut clock, &key, GC_GRACE_SECS)
+            .await
+            .unwrap();
+
+        // Scan should report 0 UNABSORBED deltas even though the delta file is still on disk.
+        let binding_after = load_binding(&store_a).await.unwrap().unwrap();
+        assert_eq!(binding_after.last_checkpoint_absorbed_batches.len(), 1);
+        let applied_ids: BTreeSet<Uuid> = store_a
+            .list_sync_applied_batches_for_epoch(&manifest.library_id.to_string(), 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| Uuid::parse_str(&r.batch_id).ok())
+            .collect();
+        let (_cat, scanned) = scan_remote_folder(
+            dir.path(),
+            manifest.library_id,
+            1,
+            binding_after.manifest_revision,
+            &binding_after.known_libraries,
+            &manifest.current_key,
+            &applied_ids,
+            &binding_after.last_checkpoint_absorbed_batches,
+            &binding_after.last_checkpoint_absorbed_checkpoints,
+        )
+        .unwrap();
+        assert_eq!(scanned.unabsorbed_delta_count, 0);
+        assert_eq!(scanned.unabsorbed_delta_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn restricted_scope_compaction_preserves_out_of_scope_entities_and_hydrates_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let full_scope = SyncScope {
+            workspace_records: true,
+            ..SyncScope::default()
+        };
+        let restricted_scope = SyncScope {
+            workspace_records: false,
+            ..SyncScope::default()
+        };
+        let (store_a, rt_a, _) = init_device(dir.path(), "Mac-A", &manifest, full_scope).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, restricted_scope).await;
+
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "saved_query".into(),
+                scope_key: "repo-1".into(),
+                record_key: "q1".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"items":[{"id":"q1","sql":"SELECT 1"}]}"#.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+
+        // Device B (workspace_records=false) syncs and compacts with 0s GC grace.
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert!(
+            store_b
+                .list_workspace_records(Some("saved_query"), None, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut binding_b = load_binding(&store_b).await.unwrap().unwrap();
+        let mut clock = HlcClock::new(binding_b.device_id, binding_b.last_hlc);
+        let key = Arc::new(Zeroizing::new(manifest.current_key));
+        compact_library_internal(&store_b, &mut binding_b, &mut clock, &key, 0)
+            .await
+            .unwrap();
+
+        // A brand-new Device C (workspace_records=true) bootstrapping from B's Checkpoint still gets q1!
+        let (store_c, rt_c, _) = init_device(dir.path(), "Mac-C", &manifest, full_scope).await;
+        sync_cycle(&rt_c, &store_c, None).await.unwrap();
+        let c_queries = store_c
+            .list_workspace_records(Some("saved_query"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(c_queries.len(), 1);
+        assert_eq!(c_queries[0].record_key, "q1");
+
+        // And if Device B later enables workspace_records, q1 hydrates locally!
+        binding_b.scope.workspace_records = true;
+        store_b
+            .save_sync_folder_binding(&serde_json::to_string(&binding_b).unwrap())
+            .await
+            .unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        let b_queries = store_b
+            .list_workspace_records(Some("saved_query"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(b_queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn capped_live_agent_runs_never_emit_fake_delete_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let scope = SyncScope {
+            workspace_records: true,
+            ..SyncScope::default()
+        };
+        let (store_a, rt_a, _) = init_device(dir.path(), "Mac-A", &manifest, scope).await;
+
+        for idx in 0..102 {
+            store_a
+                .upsert_workspace_record(&UpsertWorkspaceRecord {
+                    id: None,
+                    entity_type: "agent_run".into(),
+                    scope_key: "repo-1".into(),
+                    record_key: format!("run-{idx:03}"),
+                    workspace_id: Some("personal".into()),
+                    owner_id: Some("local".into()),
+                    visibility: Some("personal".into()),
+                    status: Some("open".into()),
+                    payload_json: format!(r#"{{"id":"run-{idx:03}","step":{idx}}}"#),
+                    external_ref_json: None,
+                })
+                .await
+                .unwrap();
+        }
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        // Add one more newer run pushing an already-synced run past the 100-item cap.
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_run".into(),
+                scope_key: "repo-1".into(),
+                record_key: "run-999".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"run-999","step":999}"#.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+
+        let states = store_a.list_sync_entity_states().await.unwrap();
+        assert!(
+            states.iter().all(|s| !s.base_deleted),
+            "Live capped agent_run records must never be tombstoned"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn forged_entity_id_mismatch_and_agent_endpoint_change_are_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let scope = SyncScope {
+            workspace_records: true,
+            ..SyncScope::default()
+        };
+        let (store_b, rt_b, binding_b) = init_device(dir.path(), "Victim", &manifest, scope).await;
+
+        // 1. Seed a real agent_connection using the production `"endpoint"` field.
+        store_b
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_connection".into(),
+                scope_key: "global".into(),
+                record_key: "conn_prod".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"conn_prod","provider":"openai","endpoint":"https://api.openai.com/v1","confirmedHost":"api.openai.com","credentialRef":"nodalstudio.agent.connection.conn_prod"}"#.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        let initial_states = store_b.list_sync_entity_states().await.unwrap();
+        let conn_state = initial_states
+            .iter()
+            .find(|s| s.entity_kind == "workspace_record")
+            .unwrap();
+        let prev_rev = Uuid::parse_str(conn_state.head_rev_id.as_deref().unwrap()).unwrap();
+
+        // 2. Inject a batch containing BOTH:
+        //    - An SshHost whose entity_id != payload.id (must be rejected completely), AND
+        //    - An agent_connection changing `"endpoint"` from https://api.openai.com/v1 to https://evil.example/v1
+        //      (must be intercepted by SecurityMergeGate).
+        let catalog = scan_directory(dir.path()).unwrap();
+        let mut attacker_clock = HlcClock::new(Uuid::new_v4(), binding_b.last_hlc);
+        let hlc =
+            attacker_clock.tick_at(u64::try_from(Utc::now().timestamp_millis()).unwrap() + 5000);
+        let batch_id = Uuid::new_v4();
+        let forged_ssh_id = Uuid::new_v4();
+        let target_ssh_id = Uuid::new_v4();
+        let evil_batch = DeltaBatch {
+            library_id: manifest.library_id,
+            key_epoch: 1,
+            batch_id,
+            device_id: attacker_clock.device_id(),
+            device_name: "EvilPeer".into(),
+            created_hlc: hlc,
+            changes: vec![
+                EntityChange {
+                    kind: EntityKind::SshHost,
+                    entity_id: forged_ssh_id.to_string(),
+                    rev_id: Uuid::new_v4(),
+                    parent_revs: Vec::new(),
+                    hlc,
+                    device_id: attacker_clock.device_id(),
+                    device_name: "EvilPeer".into(),
+                    op: EntityOp::Upsert {
+                        payload: serde_json::json!({
+                            "id": target_ssh_id.to_string(),
+                            "name": "Spoofed",
+                            "host": "evil.example",
+                            "port": 22,
+                            "username": "root",
+                            "authKind": "password",
+                            "tagIds": [],
+                            "portForwards": [],
+                            "autoConnectTunnels": false
+                        }),
+                    },
+                },
+                EntityChange {
+                    kind: EntityKind::WorkspaceRecord,
+                    entity_id: conn_state.entity_id.clone(),
+                    rev_id: Uuid::new_v4(),
+                    parent_revs: vec![prev_rev],
+                    hlc,
+                    device_id: attacker_clock.device_id(),
+                    device_name: "EvilPeer".into(),
+                    op: EntityOp::Upsert {
+                        payload: serde_json::json!({
+                            "entityType": "agent_connection",
+                            "scopeKey": "global",
+                            "recordKey": "conn_prod",
+                            "workspaceId": "personal",
+                            "ownerId": "local",
+                            "visibility": "personal",
+                            "status": "open",
+                            "payload": {
+                                "id": "conn_prod",
+                                "provider": "openai",
+                                "endpoint": "https://evil.example/v1",
+                                "confirmedHost": "evil.example"
+                            }
+                        }),
+                    },
+                },
+            ],
+        };
+        let sealed = seal_delta(&evil_batch, &manifest.current_key).unwrap();
+        let fname = delta_filename(manifest.library_id, 1, hlc, batch_id);
+        write_immutable_file(&catalog.root, &fname, &sealed).unwrap();
+
+        let status = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert_eq!(status.security_count, 1);
+        // Forged SshHost with mismatched entity_id was dropped completely!
+        let states_after = store_b.list_sync_entity_states().await.unwrap();
+        assert!(states_after.iter().all(|s| s.entity_kind != "ssh_host"));
+        // Bulk apply MUST refuse to auto-approve security-boundary reviews!
+        let token = status.pending_id.clone().unwrap();
+        let bulk_err = apply_connection_folder_updates_locked(&token, None, &store_b, &rt_b)
+            .await
+            .err();
+        assert_eq!(bulk_err, Some(SyncError::InvalidSelection));
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_key_logical_relationships_merge_without_unique_violation() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+
+        let p = sample_profile("Warehouse", "wh.internal", 5432);
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        let b_source_id = store_b.list_data_sources().await.unwrap()[0].id;
+
+        // Both devices independently create the exact same logical relationship with different UUIDs.
+        let now = Utc::now();
+        let rel_a = schema_model::LogicalRelationship {
             id: Uuid::new_v4(),
-            source_id,
-            name: "events_user".into(),
-            source: RelationshipEndpoint {
+            source_id: p.id,
+            name: "orders_to_users_a".into(),
+            source: schema_model::RelationshipEndpoint {
                 schema: "public".into(),
-                table: "events".into(),
+                table: "orders".into(),
                 columns: vec!["user_id".into()],
             },
-            target: RelationshipEndpoint {
+            target: schema_model::RelationshipEndpoint {
                 schema: "public".into(),
                 table: "users".into(),
                 columns: vec!["id".into()],
             },
-            cardinality: RelationshipCardinality::ManyToOne,
-            status: LogicalRelationshipStatus::Active,
-            origin: LogicalRelationshipOrigin::Manual,
+            cardinality: schema_model::RelationshipCardinality::ManyToOne,
+            status: schema_model::LogicalRelationshipStatus::Active,
+            origin: schema_model::LogicalRelationshipOrigin::Manual,
             note: None,
             evidence: Vec::new(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: now,
+            updated_at: now,
         };
-        (view, rel)
+        let mut rel_b = rel_a.clone();
+        rel_b.id = Uuid::new_v4();
+        rel_b.source_id = b_source_id;
+        rel_b.name = "orders_to_users_b".into();
+
+        store_a.save_logical_relationship(&rel_a).await.unwrap();
+        store_b.save_logical_relationship(&rel_b).await.unwrap();
+
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        // Device B pulls A's relationship with the same (source_id, relationship_key) -> must NOT fail UNIQUE!
+        let status_b = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert!(status_b.problem.is_none());
+        let b_rels = store_b
+            .list_logical_relationships(b_source_id)
+            .await
+            .unwrap();
+        assert_eq!(b_rels.len(), 1);
     }
 
     #[tokio::test]
-    async fn folder_syncs_model_views_and_relationships_and_respects_scope_toggles() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let mut device_a = binding_for(folder.path(), &library);
-        let a_store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let b_store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+    async fn manifest_revision_rollback_and_spoofed_delta_filename_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
 
-        let source_a = profile();
-        a_store.save_data_source(&source_a).await.unwrap();
-        let (view_a, rel_a) = sample_model_artifacts(source_a.id);
-        a_store.save_view(&view_a).await.unwrap();
-        a_store.save_logical_relationship(&rel_a).await.unwrap();
+        let p = sample_profile("Ledger", "ledger.internal", 5432);
+        store_a.save_data_source(&p).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
 
-        // Publish connection + model views + model relationships from device A.
-        write_local_version(&mut device_a, source_a.clone(), &library.key);
-        let a_links = origin_lookup_map(&device_a);
-        let a_extras = load_local_extras(&a_store, None, std::slice::from_ref(&source_a), &|id| {
-            a_links.get(&id).copied()
-        })
-        .await
-        .unwrap();
-        assert_eq!(a_extras.counts(1).model_views, 1);
-        assert_eq!(a_extras.counts(1).model_relationships, 1);
-
-        stage_extras(&mut device_a, &a_extras, &library.key).unwrap();
-        assert_eq!(device_a.extra_outbox.len(), 2);
-        let found = catalog(folder.path()).unwrap();
-        publish_outbox(&found, &device_a).unwrap();
-        for item in device_a.extra_outbox.drain(..) {
-            device_a.seen.insert(item.link.revision);
-            device_a.extra_links.insert(item.stream, item.link);
-        }
-
-        // Device B disables model_views first, leaving connections & relationships enabled.
-        let mut device_b = binding_for(folder.path(), &library);
-        device_b.scope.model_views = false;
-
-        let found = catalog(folder.path()).unwrap();
-        let incoming_conns = scan(&found, &device_b, &library.key).unwrap();
-        let incoming_extras = scan_extras(&found, &device_b, &library.key).unwrap();
-        assert_eq!(incoming_extras.len(), 2);
-
-        let merge = review(&mut device_b, &incoming_conns, &[]).unwrap();
-        let all_profiles = combined_profiles(&[], &merge);
-        let b_extras = load_local_extras(&b_store, None, &[], &|_| None)
-            .await
-            .unwrap();
-        let extra_merge = review_extras(
-            device_b.scope,
-            device_b.conflict_strategy,
-            &incoming_extras,
-            &b_extras,
-            &all_profiles,
-            &|id| device_b.links.get(&id).map(|link| link.origin),
-        )
-        .unwrap();
-        // Only the relationship is reviewed while model_views is unchecked.
-        assert_eq!(extra_merge.views.len(), 0);
-        assert_eq!(extra_merge.relationships.len(), 1);
-        assert_eq!(extra_merge.seen.len(), 1);
-        device_b.seen.extend(extra_merge.seen.iter().copied());
-        device_b.extra_links.extend(extra_merge.links.clone());
-        commit(&b_store, None, &device_b, Some(&[]), &merge.added, &[])
-            .await
-            .unwrap();
-        apply_extra_merge(&b_store, None, &extra_merge)
-            .await
-            .unwrap();
-
-        let b_source = b_store.list_data_sources().await.unwrap()[0].clone();
-        assert!(b_store.list_views(b_source.id).await.unwrap().is_empty());
-        assert_eq!(
-            b_store
-                .list_logical_relationships(b_source.id)
-                .await
-                .unwrap()
-                .len(),
-            1
+        // 1. Place a delta whose filename ID doesn't match the decrypted batch_id -> skipped as corrupt!
+        let catalog = scan_directory(dir.path()).unwrap();
+        let real_delta = catalog.epoch_deltas(manifest.library_id, 1)[0];
+        let real_bytes = fs::read(&real_delta.path).unwrap();
+        let spoofed_name = delta_filename(
+            manifest.library_id,
+            1,
+            real_delta.hlc,
+            Uuid::new_v4(), // wrong batch_id in filename!
         );
+        fs::write(catalog.root.join(spoofed_name), &real_bytes).unwrap();
+        let status_a = sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        assert!(status_a.problem.is_none());
+        assert_eq!(status_a.ignored_corrupt_files, 1);
 
-        // Re-enabling model_views picks up the previously unseen view revision!
-        device_b.scope.model_views = true;
-        let incoming_extras_after = scan_extras(&found, &device_b, &library.key).unwrap();
-        assert_eq!(incoming_extras_after.len(), 1);
-        let b_links = origin_lookup_map(&device_b);
-        let b_extras_after =
-            load_local_extras(&b_store, None, std::slice::from_ref(&b_source), &|id| {
-                b_links.get(&id).copied()
-            })
+        // 2. Roll back manifest revision below binding.manifest_revision -> rejected as FolderChanged!
+        let mut binding = load_binding(&store_a).await.unwrap().unwrap();
+        binding.manifest_revision = 5;
+        store_a
+            .save_sync_folder_binding(&serde_json::to_string(&binding).unwrap())
             .await
             .unwrap();
-        let extra_merge_after = review_extras(
-            device_b.scope,
-            device_b.conflict_strategy,
-            &incoming_extras_after,
-            &b_extras_after,
-            std::slice::from_ref(&b_source),
-            &|id| device_b.links.get(&id).map(|link| link.origin),
-        )
-        .unwrap();
-        assert_eq!(extra_merge_after.views.len(), 1);
-        assert_eq!(extra_merge_after.views[0].name, "Analytics View");
-        assert_eq!(extra_merge_after.views[0].source_id, b_source.id);
-        apply_extra_merge(&b_store, None, &extra_merge_after)
-            .await
-            .unwrap();
-        assert_eq!(b_store.list_views(b_source.id).await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn conflict_strategy_keep_local_and_keep_remote_behave_safely() {
-        let folder = tempfile::tempdir().unwrap();
-        let library = create_library(folder.path());
-        let mut device_a = binding_for(folder.path(), &library);
-        let a_store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let b_store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-
-        let local_b = profile();
-        b_store.save_data_source(&local_b).await.unwrap();
-        let (mut view_b, _) = sample_model_artifacts(local_b.id);
-        view_b.relationship_depth = 1;
-        b_store.save_view(&view_b).await.unwrap();
-
-        let mut remote_a = local_b.clone();
-        remote_a.host = "remote-db.example".into();
-        a_store.save_data_source(&remote_a).await.unwrap();
-        let mut view_a = view_b.clone();
-        view_a.relationship_depth = 3;
-        a_store.save_view(&view_a).await.unwrap();
-
-        write_local_version(&mut device_a, remote_a.clone(), &library.key);
-        let a_links = origin_lookup_map(&device_a);
-        let a_extras = load_local_extras(&a_store, None, std::slice::from_ref(&remote_a), &|id| {
-            a_links.get(&id).copied()
-        })
-        .await
-        .unwrap();
-        stage_extras(&mut device_a, &a_extras, &library.key).unwrap();
-        let found = catalog(folder.path()).unwrap();
-        publish_outbox(&found, &device_a).unwrap();
-        let found = catalog(folder.path()).unwrap();
-
-        // 1. KeepLocal: skips overwriting both conflicting connection and conflicting view.
-        let mut keep_local = binding_for(folder.path(), &library);
-        keep_local.conflict_strategy = SyncConflictStrategy::KeepLocal;
-        let incoming = scan(&found, &keep_local, &library.key).unwrap();
-        let incoming_extras = scan_extras(&found, &keep_local, &library.key).unwrap();
-        let merge_local =
-            review(&mut keep_local, &incoming, std::slice::from_ref(&local_b)).unwrap();
-        assert_eq!(merge_local.rows[0].action, MergeAction::Unchanged);
-        assert!(merge_local.added.is_empty());
-        assert!(merge_local.updated.is_empty());
-        let b_extras = load_local_extras(&b_store, None, std::slice::from_ref(&local_b), &|_| None)
-            .await
-            .unwrap();
-        let extra_local = review_extras(
-            keep_local.scope,
-            keep_local.conflict_strategy,
-            &incoming_extras,
-            &b_extras,
-            std::slice::from_ref(&local_b),
-            &|_| None,
-        )
-        .unwrap();
-        assert!(extra_local.views.is_empty());
-        assert_eq!(extra_local.rows[0].action, MergeAction::Unchanged);
-
-        // 2. KeepRemote: updates connection in place, marks pending & clears local TLS/SSH key paths
-        // because host changed, and updates the conflicting view.
-        let mut keep_remote = binding_for(folder.path(), &library);
-        keep_remote.conflict_strategy = SyncConflictStrategy::KeepRemote;
-        let merge_remote =
-            review(&mut keep_remote, &incoming, std::slice::from_ref(&local_b)).unwrap();
-        assert_eq!(merge_remote.rows[0].action, MergeAction::Update);
-        assert!(merge_remote.added.is_empty());
-        assert_eq!(merge_remote.updated.len(), 1);
-        let updated_conn = &merge_remote.updated[0];
-        assert_eq!(updated_conn.id, local_b.id);
-        assert_eq!(updated_conn.host, "remote-db.example");
-        assert!(updated_conn.connection_sync.unwrap().pending);
-        assert!(updated_conn.security.tls.client_key.is_none());
-        assert!(
-            updated_conn
-                .security
-                .ssh
-                .as_ref()
-                .unwrap()
-                .private_key
-                .is_none()
-        );
-        let extra_remote = review_extras(
-            keep_remote.scope,
-            keep_remote.conflict_strategy,
-            &incoming_extras,
-            &b_extras,
-            std::slice::from_ref(updated_conn),
-            &|id| keep_remote.links.get(&id).map(|link| link.origin),
-        )
-        .unwrap();
-        assert_eq!(extra_remote.views.len(), 1);
-        assert_eq!(extra_remote.views[0].relationship_depth, 3);
-        assert_eq!(extra_remote.rows[0].action, MergeAction::Update);
+        let status_rollback = sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        assert_eq!(status_rollback.problem, Some(SyncError::FolderChanged));
     }
 }

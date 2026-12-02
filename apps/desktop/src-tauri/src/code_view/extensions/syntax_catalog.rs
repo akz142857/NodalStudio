@@ -340,10 +340,7 @@ pub(super) fn is_bundled_disabled(root: &Path, key: &str, id: &str) -> bool {
     if !is_valid_project_key(key) {
         return false;
     }
-    root.join(BUNDLED_DISABLED_DIR)
-        .join(key)
-        .join(id)
-        .is_file()
+    root.join(BUNDLED_DISABLED_DIR).join(key).join(id).is_file()
 }
 
 pub(super) fn set_bundled_enabled(
@@ -493,6 +490,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bundled_grammars_are_enabled_by_default_and_can_toggle_per_project() {
         let root = tempfile::tempdir().unwrap();
         let all = list_bundled_extensions(root.path(), "project-a");
@@ -500,7 +498,10 @@ mod tests {
         for (source, item) in CATALOG.iter().zip(all.iter()) {
             assert_eq!(item.capability, Capability::Syntax);
             assert!(item.enabled);
-            assert_eq!(format!("{:x}", Sha256::digest(source.grammar)), source.sha256);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(source.grammar)),
+                source.sha256
+            );
             let [language] = item.languages.as_slice() else {
                 panic!("expected one language in {}", source.id);
             };
@@ -526,38 +527,54 @@ mod tests {
         set_bundled_enabled(root.path(), "project-a", sample.id, false).unwrap();
         assert!(is_bundled_disabled(root.path(), "project-a", sample.id));
         assert!(!is_bundled_disabled(root.path(), "project-b", sample.id));
-        assert!(prepare_bundled_syntax(
-            root.path(),
-            "project-a",
-            sample.id,
-            sample.sha256,
-            sample.language,
-        )
-        .is_err());
+        assert!(
+            prepare_bundled_syntax(
+                root.path(),
+                "project-a",
+                sample.id,
+                sample.sha256,
+                sample.language,
+            )
+            .is_err()
+        );
 
         // Re-enabling restores syntax preparation.
         let restored = enable_syntax(root.path(), "project-a", sample).unwrap();
         assert!(restored.enabled);
-        assert!(prepare_bundled_syntax(
-            root.path(),
-            "project-a",
-            sample.id,
-            sample.sha256,
-            sample.language,
-        )
-        .is_ok());
+        assert!(
+            prepare_bundled_syntax(
+                root.path(),
+                "project-a",
+                sample.id,
+                sample.sha256,
+                sample.language,
+            )
+            .is_ok()
+        );
 
         // Error paths: mismatched sha256, wrong language, invalid project key, and corrupted directory marker.
         assert_eq!(
-            prepare_bundled_syntax(root.path(), "project-a", sample.id, "deadbeef", sample.language)
-                .err()
-                .as_deref(),
+            prepare_bundled_syntax(
+                root.path(),
+                "project-a",
+                sample.id,
+                "deadbeef",
+                sample.language
+            )
+            .err()
+            .as_deref(),
             Some(CHANGED)
         );
         assert_eq!(
-            prepare_bundled_syntax(root.path(), "project-a", sample.id, sample.sha256, "unknown-lang")
-                .err()
-                .as_deref(),
+            prepare_bundled_syntax(
+                root.path(),
+                "project-a",
+                sample.id,
+                sample.sha256,
+                "unknown-lang"
+            )
+            .err()
+            .as_deref(),
             Some(UNSUPPORTED)
         );
         assert!(set_bundled_enabled(root.path(), "../escape", sample.id, false).is_err());
@@ -572,9 +589,15 @@ mod tests {
         set_bundled_enabled(root.path(), "project-a", sample.id, false).unwrap();
         assert!(is_bundled_disabled(root.path(), "project-a", sample.id));
         assert_eq!(
-            prepare_bundled_syntax(root.path(), "project-a", sample.id, sample.sha256, sample.language)
-                .err()
-                .as_deref(),
+            prepare_bundled_syntax(
+                root.path(),
+                "project-a",
+                sample.id,
+                sample.sha256,
+                sample.language
+            )
+            .err()
+            .as_deref(),
             Some(DISABLED)
         );
         set_bundled_enabled(root.path(), "project-a", sample.id, true).unwrap();

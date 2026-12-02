@@ -13,6 +13,9 @@ type ConnectionFolderToolbarButtonProps = {
 const badges = {
   mergeFailed: { message: "connectionFolder.mergeFailed", symbol: "!", tone: "danger" },
   syncFailed: { message: "connectionFolder.syncFailed", symbol: "!", tone: "danger" },
+  keyRotation: { message: "connectionFolder.keyRotationBadge", symbol: "!", tone: "danger" },
+  securityPending: { message: "connectionFolder.securityPendingBadge", symbol: "!", tone: "danger" },
+  conflictPending: { message: "connectionFolder.conflictPendingBadge", symbol: "!", tone: "warning" },
   disabled: { message: "connectionFolder.disabled", symbol: "−", tone: "neutral" },
   paused: { message: "connectionFolder.paused", symbol: "Ⅱ", tone: "neutral" },
   offline: { message: "connectionFolder.offline", symbol: "Ⅱ", tone: "neutral" },
@@ -27,8 +30,11 @@ function getBadge({ status, statusFailed, mergeFailed, offline }: Omit<Connectio
   if (statusFailed) return badges.syncFailed;
   if (!status) return undefined;
   if (!status.folder) return badges.disabled;
-  if (status.problem === "folderWaiting") return badges.waiting;
+  if (status.problem === "keyRotationRequired") return badges.keyRotation;
+  if (status.problem === "folderWaiting" || (status.waitingDownloads ?? 0) > 0) return badges.waiting;
   if (status.problem) return badges.syncFailed;
+  if ((status.securityCount ?? 0) > 0) return badges.securityPending;
+  if ((status.conflictCount ?? 0) > 0) return badges.conflictPending;
   if (status.pending > 0) return badges.pending;
   return undefined;
 }

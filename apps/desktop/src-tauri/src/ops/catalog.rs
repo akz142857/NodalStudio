@@ -369,24 +369,36 @@ impl OpsCatalog {
         Ok(profile)
     }
 
+    /// Safely applies a synced SSH host profile:
+    /// - Always preserves local `known_hosts_path`.
+    /// - Clears `private_key_path` whenever `clear_credentials` is true (endpoint/auth changed).
+    /// - Forces `auto_connect_tunnels = false` whenever `disable_auto_connect` is true.
     #[cfg(not(feature = "mac-app-store"))]
-    pub(crate) fn upsert_synced_host(
+    pub(crate) fn upsert_synced_host_safe(
         &mut self,
         mut profile: SshHostProfile,
+        clear_credentials: bool,
+        disable_auto_connect: bool,
     ) -> Result<SshHostProfile, String> {
-        let local_key_path = self
-            .hosts
-            .iter()
-            .find(|item| item.id == profile.id)
-            .and_then(|item| item.private_key_path.clone());
+        let existing = self.hosts.iter().find(|item| item.id == profile.id);
+        let local_key_path = if clear_credentials {
+            None
+        } else {
+            existing.and_then(|item| item.private_key_path.clone())
+        };
+        let local_known_hosts = existing.and_then(|item| item.known_hosts_path.clone());
         profile.private_key_path = local_key_path;
+        profile.known_hosts_path = local_known_hosts;
+        if disable_auto_connect {
+            profile.auto_connect_tunnels = false;
+        }
         profile.has_saved_secret = false;
         validate_host_profile_inner(&mut profile, false)?;
         let valid_tags: HashSet<Uuid> = self.tags.iter().map(|tag| tag.id).collect();
         profile.tag_ids.retain(|id| valid_tags.contains(id));
 
-        if let Some(existing) = self.hosts.iter_mut().find(|item| item.id == profile.id) {
-            *existing = profile.clone();
+        if let Some(slot) = self.hosts.iter_mut().find(|item| item.id == profile.id) {
+            *slot = profile.clone();
         } else {
             self.hosts.push(profile.clone());
         }

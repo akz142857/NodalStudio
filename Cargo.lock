@@ -2602,6 +2602,7 @@ dependencies = [
  "sqlparser",
  "sqlx",
  "storekit-bridge",
+ "sync-engine",
  "tar",
  "tauri",
  "tauri-build",
@@ -4560,6 +4561,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sync-engine"
+version = "1.7.10"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]

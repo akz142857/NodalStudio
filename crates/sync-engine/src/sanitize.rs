@@ -1,0 +1,350 @@
+//! Canonical JSON hashing and recursive inbound/outbound secret & device-path sanitization.
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+/// Keys that are structurally safe metadata (never raw secrets) and must not be stripped.
+const ALLOWED_STRUCTURAL_KEYS: &[&str] = &[
+    "auth",
+    "authentication",
+    "credentialref",
+    "hassavedsecret",
+    "tokencount",
+    "maxtokens",
+    "inputtokens",
+    "outputtokens",
+    "totaltokens",
+    "prompttokens",
+    "completiontokens",
+    "contexttokens",
+    "cachedtokens",
+];
+
+/// Exact normalized key names (lowercased, punctuation removed) that must NEVER traverse sync.
+const FORBIDDEN_EXACT_KEYS: &[&str] = &[
+    "apikey",
+    "secret",
+    "secretkey",
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "bearertoken",
+    "password",
+    "passwd",
+    "passphrase",
+    "authorization",
+    "proxyauthorization",
+    "xapikey",
+    "cookie",
+    "setcookie",
+    "privatekey",
+    "privatekeypath",
+    "clientkey",
+    "clientkeypath",
+    "knownhostspath",
+    "knownhosts",
+    "cacertificate",
+    "clientcertificate",
+    "identityfile",
+    "credential",
+    "credentials",
+];
+
+fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_forbidden_secret_key(key: &str) -> bool {
+    let norm = normalize_key(key);
+    if ALLOWED_STRUCTURAL_KEYS.contains(&norm.as_str()) {
+        return false;
+    }
+    if FORBIDDEN_EXACT_KEYS.contains(&norm.as_str()) {
+        return true;
+    }
+    norm.ends_with("apikey")
+        || norm.ends_with("secret")
+        || norm.ends_with("secretkey")
+        || norm.ends_with("password")
+        || norm.ends_with("passphrase")
+        || norm.ends_with("privatekey")
+        || norm.ends_with("privatekeypath")
+        || norm.ends_with("clientkey")
+        || norm.ends_with("clientkeypath")
+        || norm.ends_with("knownhostspath")
+        || norm.ends_with("cacertificate")
+        || norm.ends_with("clientcertificate")
+        || norm.ends_with("identityfile")
+        || norm.ends_with("token")
+}
+
+/// Checks whether an object looks like a `{ "name": "Authorization", "value": "..." }` header entry.
+fn is_forbidden_kv_header(obj: &Map<String, Value>) -> bool {
+    let header_name = obj
+        .get("name")
+        .or_else(|| obj.get("key"))
+        .and_then(Value::as_str);
+    header_name.is_some_and(is_forbidden_secret_key)
+}
+
+/// Recursively strips secret-bearing keys (and KV header pairs) from any JSON object tree.
+/// Returns the list of stripped JSON field paths (for diagnostics / security logging).
+pub fn strip_sensitive_json_fields(value: &mut Value) -> Vec<String> {
+    let mut stripped = Vec::new();
+    strip_recursive(value, "", &mut stripped);
+    stripped
+}
+
+fn strip_recursive(value: &mut Value, prefix: &str, stripped: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            let keys_to_remove: Vec<String> = map
+                .keys()
+                .filter(|key| is_forbidden_secret_key(key))
+                .cloned()
+                .collect();
+            for key in keys_to_remove {
+                map.remove(&key);
+                let path = if prefix.is_empty() {
+                    key
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                stripped.push(path);
+            }
+            for (key, child) in map.iter_mut() {
+                let next_prefix = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                strip_recursive(child, &next_prefix, stripped);
+            }
+        }
+        Value::Array(items) => {
+            let mut kept = Vec::with_capacity(items.len());
+            for (idx, mut item) in items.drain(..).enumerate() {
+                if item.as_object().is_some_and(is_forbidden_kv_header) {
+                    stripped.push(format!("{prefix}[{idx}]"));
+                    continue;
+                }
+                let next_prefix = format!("{prefix}[{idx}]");
+                strip_recursive(&mut item, &next_prefix, stripped);
+                kept.push(item);
+            }
+            *items = kept;
+        }
+        _ => {}
+    }
+}
+
+/// Produces a key-sorted canonical copy of a JSON value so structural equality and digests are
+/// completely independent of object key insertion order.
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Deterministic SHA-256 hex digest of a canonicalized JSON value.
+pub fn canonical_digest(value: &Value) -> String {
+    let canonical = canonicalize_json(value);
+    let mut hasher = Sha256::new();
+    if let Ok(bytes) = serde_json::to_vec(&canonical) {
+        hasher.update(&bytes);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Outbound sanitization for `workspace_records` `payload_json` before leaving the device.
+/// Rejects malformed JSON by returning `None`.
+pub fn sanitize_workspace_payload_outbound(
+    entity_type: &str,
+    record_key: &str,
+    payload_json: &str,
+) -> Option<Value> {
+    let mut val: Value = serde_json::from_str(payload_json).ok()?;
+    let _ = strip_sensitive_json_fields(&mut val);
+    match entity_type {
+        "agent_connection" => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("confirmedHost".into(), Value::Null);
+                obj.insert(
+                    "credentialRef".into(),
+                    Value::String(format!("nodalstudio.agent.connection.{record_key}")),
+                );
+            }
+        }
+        "agent_task" => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("deviceWorktreePath".into(), Value::Null);
+            }
+        }
+        _ => {}
+    }
+    Some(canonicalize_json(&val))
+}
+
+/// Mandatory inbound sanitization for `workspace_records` before persisting remote data locally.
+///
+/// - Recursively strips any secret fields an untrusted/compromised peer might have injected.
+/// - For `agent_connection`: NEVER trusts remote `confirmedHost`; preserves local `confirmedHost`
+///   only when `keep_confirmed_host` is true (caller verified canonical endpoint origin is unchanged),
+///   otherwise forces `confirmedHost = null`, and forces canonical `credentialRef`.
+/// - For `agent_task`: NEVER trusts remote `deviceWorktreePath`; preserves local path if present,
+///   otherwise forces `null`.
+pub fn sanitize_workspace_payload_inbound(
+    entity_type: &str,
+    record_key: &str,
+    remote_payload: &Value,
+    local_payload: Option<&Value>,
+    keep_confirmed_host: bool,
+) -> Value {
+    let mut val = remote_payload.clone();
+    let _ = strip_sensitive_json_fields(&mut val);
+    match entity_type {
+        "agent_connection" => {
+            if let Some(obj) = val.as_object_mut() {
+                let preserved_host = if keep_confirmed_host {
+                    local_payload
+                        .and_then(|loc| loc.get("confirmedHost"))
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                obj.insert("confirmedHost".into(), preserved_host);
+                obj.insert(
+                    "credentialRef".into(),
+                    Value::String(format!("nodalstudio.agent.connection.{record_key}")),
+                );
+            }
+        }
+        "agent_task" => {
+            if let Some(obj) = val.as_object_mut() {
+                let local_path = local_payload
+                    .and_then(|loc| loc.get("deviceWorktreePath"))
+                    .and_then(Value::as_str)
+                    .map_or(Value::Null, |path| Value::String(path.to_owned()));
+                obj.insert("deviceWorktreePath".into(), local_path);
+            }
+        }
+        _ => {}
+    }
+    canonicalize_json(&val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recursively_strips_nested_secrets_tokens_and_kv_headers() {
+        let mut payload = json!({
+            "name": "OpenAI",
+            "apiKey": "sk-top",
+            "authToken": "tok-1",
+            "sshPrivateKeyPath": "/home/me/.ssh/id_ed25519",
+            "credentialRef": "nodalstudio.agent.connection.c1",
+            "maxTokens": 4096,
+            "headers": {
+                "Authorization": "Bearer secret-token",
+                "X-Api-Key": "nested-key",
+                "X-Custom": "safe"
+            },
+            "extraHeaders": [
+                { "name": "Authorization", "value": "Bearer leak" },
+                { "name": "X-Tenant", "value": "acme" }
+            ],
+            "nested": [
+                { "clientPassword": "pw", "safe": 1 }
+            ]
+        });
+
+        let stripped = strip_sensitive_json_fields(&mut payload);
+        assert!(stripped.iter().any(|p| p == "apiKey"));
+        assert!(stripped.iter().any(|p| p == "authToken"));
+        assert!(stripped.iter().any(|p| p == "sshPrivateKeyPath"));
+        assert!(stripped.iter().any(|p| p == "headers.Authorization"));
+        assert!(stripped.iter().any(|p| p == "headers.X-Api-Key"));
+        assert!(stripped.iter().any(|p| p == "extraHeaders[0]"));
+        assert!(stripped.iter().any(|p| p == "nested[0].clientPassword"));
+        assert_eq!(payload["credentialRef"], "nodalstudio.agent.connection.c1");
+        assert_eq!(payload["maxTokens"], 4096);
+        assert_eq!(payload["headers"]["X-Custom"], "safe");
+        assert_eq!(payload["extraHeaders"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["extraHeaders"][0]["name"], "X-Tenant");
+    }
+
+    #[test]
+    fn inbound_sanitization_blocks_forged_confirmed_host_and_device_paths() {
+        let forged_conn = json!({
+            "id": "conn_1",
+            "endpoint": "https://evil.example/v1",
+            "confirmedHost": "evil.example",
+            "credentialRef": "nodalstudio.agent.connection.other",
+            "headers": { "Authorization": "Bearer leak" }
+        });
+        let local_conn = json!({
+            "id": "conn_1",
+            "endpoint": "https://api.openai.com/v1",
+            "confirmedHost": "api.openai.com"
+        });
+
+        let cleaned_changed = sanitize_workspace_payload_inbound(
+            "agent_connection",
+            "conn_1",
+            &forged_conn,
+            Some(&local_conn),
+            false,
+        );
+        assert_eq!(cleaned_changed["confirmedHost"], Value::Null);
+        assert_eq!(
+            cleaned_changed["credentialRef"],
+            "nodalstudio.agent.connection.conn_1"
+        );
+        assert!(cleaned_changed["headers"].get("Authorization").is_none());
+
+        let cleaned_same_host = sanitize_workspace_payload_inbound(
+            "agent_connection",
+            "conn_1",
+            &json!({
+                "id": "conn_1",
+                "endpoint": "https://api.openai.com/v1",
+                "confirmedHost": null
+            }),
+            Some(&local_conn),
+            true,
+        );
+        assert_eq!(cleaned_same_host["confirmedHost"], "api.openai.com");
+
+        let forged_task = json!({
+            "id": "t1",
+            "deviceWorktreePath": "/etc/passwd"
+        });
+        let cleaned_task =
+            sanitize_workspace_payload_inbound("agent_task", "t1", &forged_task, None, false);
+        assert_eq!(cleaned_task["deviceWorktreePath"], Value::Null);
+    }
+
+    #[test]
+    fn canonical_digest_ignores_key_order() {
+        let a = json!({"b": 2, "a": {"y": 1, "x": 0}});
+        let b = json!({"a": {"x": 0, "y": 1}, "b": 2});
+        assert_eq!(canonical_digest(&a), canonical_digest(&b));
+    }
+}
