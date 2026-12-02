@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import type { DataSourceProfile, NodalStudioPlatform } from "../platform";
 import type { ConnectionSyncExtraRow, ConnectionSyncPreview, PortableConnection } from "../platform/types";
 import { isServerConnection } from "../platform/database-server";
+import { rehydrateWorkspaceRecordsFromSqlite } from "../platform/workspace-records";
 import { connectionSyncError, isValidSyncPassphrase } from "./connection-sync-messages";
 
 const tlsLabels = {
@@ -166,14 +167,22 @@ export function ConnectionSync({ platform, hasProfiles, startWithImport, busy, o
 
   function importConnections() {
     if (!preview) return;
+    const expectedExtraChanges = extraChangeCount;
     void run(async () => {
       const profiles = await platform.importConnectionSync(path, passphrase, preview.token);
       setPassphrase("");
       setPath("");
       setPreview(undefined);
       onImported(profiles);
+      await rehydrateWorkspaceRecordsFromSqlite();
       window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
-      setReceipt(profiles.length === 1 ? t("connectionSync.importedOne") : t("connectionSync.imported", { count: profiles.length }));
+      setReceipt(
+        profiles.length === 0 && expectedExtraChanges > 0
+          ? t("connectionFolder.merged")
+          : profiles.length === 1
+            ? t("connectionSync.importedOne")
+            : t("connectionSync.imported", { count: profiles.length }),
+      );
     });
   }
 
@@ -217,7 +226,9 @@ export function ConnectionSync({ platform, hasProfiles, startWithImport, busy, o
           </label>
           <p className="connection-sync-note">{t("connectionSync.passphraseHint")}</p>
           {confirmation && passphrase !== confirmation ? <p className="connection-manager-error">{t("connectionSync.passphraseMismatch")}</p> : null}
-        </> : null}
+        </> : passphrase && !validPassphrase ? (
+          <p className="connection-sync-note">{t("connectionSync.passphraseHint")}</p>
+        ) : null}
         {error ? <p className="connection-manager-error" role="alert">{error}</p> : null}
         {receipt ? <p className="connection-sync-receipt" role="status">{receipt}</p> : null}
         <footer>

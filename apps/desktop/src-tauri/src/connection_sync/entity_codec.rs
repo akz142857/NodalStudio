@@ -1,0 +1,1150 @@
+//! Bidirectional codecs mapping Nodal Studio's 5 synced domains to canonical `sync-engine`
+//! JSON payloads and applying merged/resolved outcomes with mandatory security enforcement.
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::Utc;
+use schema_model::{
+    ConnectionSecurity, ConnectionSyncIdentity, DataSourceProfile, DatabaseType,
+    LogicalRelationship, SshConfig, TlsConfig,
+};
+use semantic_model::SavedView;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use snapshot_store::{LocalSnapshotStore, SyncTransactionBatch, WorkspaceRecord};
+use sync_engine::{
+    EntityKind, FieldDiff, HlcTimestamp, ReviewReason, SecurityAssessment, SecurityWarning,
+    canonicalize_json, extract_agent_endpoint, normalized_url_origin,
+    sanitize_workspace_payload_inbound, sanitize_workspace_payload_outbound,
+    strip_sensitive_json_fields,
+};
+use tauri::AppHandle;
+use uuid::Uuid;
+
+use super::{
+    PortableConnection, SyncEntry, SyncError, apply_remote_to_existing,
+    extras::{
+        ALLOWED_WORKSPACE_ENTITY_TYPES, PortableModelRelationship, PortableModelTarget,
+        PortableModelView, PortableOpsTag, PortableSshHost, SyncLocalCounts, SyncScope,
+        resolve_target, target_for_profile,
+    },
+};
+
+#[cfg(not(feature = "mac-app-store"))]
+use super::extras::{
+    ops_host_to_portable, ops_tag_to_portable, portable_to_ops_host, portable_to_ops_tag,
+};
+
+const MAX_AGENT_RUNS_PER_REPO: usize = 100;
+
+const ALLOWED_USER_PREF_KEYS: &[&str] = &[
+    "nodalstudio.code.markdownPreview",
+    "nodalstudio:code-review:compact-folders",
+    "nodalstudio:code-review:preview-tab",
+    "nodalstudio:table-data:row-panel-width",
+];
+
+fn is_allowed_user_pref_key(entity_type: &str, record_key: &str) -> bool {
+    entity_type != "user_preference" || ALLOWED_USER_PREF_KEYS.contains(&record_key)
+}
+
+/// Persisted and UI-facing representation of one intercepted conflict or security boundary item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSyncReviewItem {
+    pub review_id: String,
+    pub entity_kind: EntityKind,
+    pub entity_id: String,
+    pub title: String,
+    pub detail: String,
+    pub reason: ReviewReason,
+    pub warnings: Vec<SecurityWarning>,
+    pub assessment: SecurityAssessment,
+    pub remote_device_name: String,
+    pub remote_hlc: HlcTimestamp,
+    pub remote_rev_id: Uuid,
+    pub local_rev_id: Option<Uuid>,
+    pub merged_parents: Vec<Uuid>,
+    #[serde(default)]
+    pub needs_merge_commit: bool,
+    pub local_deleted: bool,
+    pub remote_deleted: bool,
+    pub base_payload: Option<Value>,
+    pub local_payload: Option<Value>,
+    pub remote_payload: Option<Value>,
+    pub diffs: Vec<FieldDiff>,
+}
+
+/// Complete local state across all 5 synchronized domains used for diffing, merging, and counts.
+#[derive(Debug, Clone, Default)]
+pub(super) struct LocalSnapshot {
+    pub profiles: Vec<DataSourceProfile>,
+    pub ssh_tags: Vec<PortableOpsTag>,
+    pub ssh_hosts: Vec<PortableSshHost>,
+    pub views: Vec<(Uuid, SavedView)>,
+    pub relationships: Vec<(Uuid, LogicalRelationship)>,
+    pub workspace_records: Vec<WorkspaceRecord>,
+}
+
+impl LocalSnapshot {
+    pub(super) async fn load(
+        store: &LocalSnapshotStore,
+        app: Option<&AppHandle>,
+    ) -> Result<Self, SyncError> {
+        let profiles = store
+            .list_data_sources()
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
+
+        #[cfg_attr(feature = "mac-app-store", allow(unused_mut))]
+        let mut ssh_tags = Vec::new();
+        #[cfg_attr(feature = "mac-app-store", allow(unused_mut))]
+        let mut ssh_hosts = Vec::new();
+        #[cfg(not(feature = "mac-app-store"))]
+        if let Some(app_handle) = app
+            && let Ok(catalog) = crate::ops::load_catalog_for_sync(app_handle)
+        {
+            for tag in &catalog.tags {
+                if let Ok(portable) = ops_tag_to_portable(tag) {
+                    ssh_tags.push(portable);
+                }
+            }
+            for host in &catalog.hosts {
+                if let Ok(portable) = ops_host_to_portable(host)
+                    && portable.is_valid()
+                {
+                    ssh_hosts.push(portable);
+                }
+            }
+        }
+        #[cfg(feature = "mac-app-store")]
+        let _ = app;
+
+        let mut views = Vec::new();
+        let mut relationships = Vec::new();
+        for profile in &profiles {
+            for view in store
+                .list_views(profile.id)
+                .await
+                .map_err(|_| SyncError::Unavailable)?
+            {
+                views.push((profile.id, view));
+            }
+            for rel in store
+                .list_logical_relationships(profile.id)
+                .await
+                .map_err(|_| SyncError::Unavailable)?
+            {
+                relationships.push((profile.id, rel));
+            }
+        }
+
+        let workspace_records = store
+            .list_workspace_records(None, None, true)
+            .await
+            .unwrap_or_default();
+
+        Ok(Self {
+            profiles,
+            ssh_tags,
+            ssh_hosts,
+            views,
+            relationships,
+            workspace_records,
+        })
+    }
+
+    pub(super) fn local_counts(&self) -> SyncLocalCounts {
+        let connections = self
+            .profiles
+            .iter()
+            .filter(|p| p.server_source_id.is_none())
+            .count();
+        let workspace_records = self
+            .workspace_records
+            .iter()
+            .filter(|r| {
+                r.deleted_at.is_none()
+                    && ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&r.entity_type.as_str())
+            })
+            .count();
+        SyncLocalCounts {
+            connections,
+            ssh_hosts: self.ssh_hosts.len(),
+            model_views: self.views.len(),
+            model_relationships: self.relationships.len(),
+            workspace_records,
+        }
+    }
+
+    pub(super) fn origin_of_profile(
+        profile: &DataSourceProfile,
+        origin_map: &BTreeMap<Uuid, Uuid>,
+    ) -> Uuid {
+        origin_map
+            .get(&profile.id)
+            .copied()
+            .or_else(|| profile.connection_sync.map(|c| c.origin_id))
+            .unwrap_or(profile.id)
+    }
+
+    fn partition_live_agent_runs(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut active_runs_by_scope: BTreeMap<&str, Vec<&WorkspaceRecord>> = BTreeMap::new();
+        for rec in &self.workspace_records {
+            if rec.deleted_at.is_none() && rec.entity_type == "agent_run" {
+                active_runs_by_scope
+                    .entry(rec.scope_key.as_str())
+                    .or_default()
+                    .push(rec);
+            }
+        }
+        let mut kept = BTreeSet::new();
+        let mut capped = BTreeSet::new();
+        for (_, mut runs) in active_runs_by_scope {
+            runs.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.record_key.cmp(&b.record_key))
+            });
+            for (idx, rec) in runs.into_iter().enumerate() {
+                if idx < MAX_AGENT_RUNS_PER_REPO {
+                    kept.insert(workspace_entity_id(rec));
+                } else {
+                    capped.insert(workspace_entity_id(rec));
+                }
+            }
+        }
+        (kept, capped)
+    }
+
+    /// Returns entity IDs of live `agent_run` records omitted from export due to the per-repo cap.
+    /// Outbound tombstone detection MUST skip these so older runs are never falsely deleted across devices.
+    pub(super) fn capped_live_agent_runs(&self) -> BTreeSet<String> {
+        self.partition_live_agent_runs().1
+    }
+
+    /// Exports all enabled local entities into `(EntityKind, entity_id) -> (local_ref_id, canonical_json)`.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn canonical_entities(
+        &self,
+        scope: SyncScope,
+        origin_map: &BTreeMap<Uuid, Uuid>,
+    ) -> BTreeMap<(EntityKind, String), (Option<String>, Value)> {
+        let mut out = BTreeMap::new();
+        let lookup = |id: Uuid| origin_map.get(&id).copied();
+
+        if scope.connections {
+            for profile in &self.profiles {
+                let Some(entry) = SyncEntry::for_export(profile) else {
+                    continue;
+                };
+                let origin = Self::origin_of_profile(profile, origin_map);
+                if let Ok(mut val) = serde_json::to_value(&entry.connection) {
+                    let _ = strip_sensitive_json_fields(&mut val);
+                    out.insert(
+                        (EntityKind::Connection, origin.to_string()),
+                        (Some(profile.id.to_string()), canonicalize_json(&val)),
+                    );
+                }
+            }
+        }
+
+        if scope.ssh_hosts {
+            for tag in &self.ssh_tags {
+                if !tag.id.is_nil()
+                    && !tag.name.trim().is_empty()
+                    && let Ok(val) = serde_json::to_value(tag)
+                {
+                    out.insert(
+                        (EntityKind::SshTag, tag.id.to_string()),
+                        (Some(tag.id.to_string()), canonicalize_json(&val)),
+                    );
+                }
+            }
+            for host in &self.ssh_hosts {
+                if host.is_valid() {
+                    // `autoConnectTunnels` is strictly device-local; normalize to false on export
+                    // so syncing does not oscillate or force remote devices to auto-open tunnels.
+                    let mut export_host = host.clone();
+                    export_host.auto_connect_tunnels = false;
+                    if let Ok(mut val) = serde_json::to_value(&export_host) {
+                        let _ = strip_sensitive_json_fields(&mut val);
+                        out.insert(
+                            (EntityKind::SshHost, host.id.to_string()),
+                            (Some(host.id.to_string()), canonicalize_json(&val)),
+                        );
+                    }
+                }
+            }
+        }
+
+        if scope.model_views {
+            for (source_id, view) in &self.views {
+                let Some(profile) = self.profiles.iter().find(|p| p.id == *source_id) else {
+                    continue;
+                };
+                let Some(target) = target_for_profile(profile, &self.profiles, &lookup) else {
+                    continue;
+                };
+                let portable = PortableModelView::from_saved(view, target);
+                if portable.is_valid()
+                    && let Ok(val) = serde_json::to_value(&portable)
+                {
+                    out.insert(
+                        (EntityKind::ModelView, view.id.to_string()),
+                        (
+                            Some(format!("{source_id}:{}", view.id)),
+                            canonicalize_json(&val),
+                        ),
+                    );
+                }
+            }
+        }
+
+        if scope.model_relationships {
+            for (source_id, rel) in &self.relationships {
+                let Some(profile) = self.profiles.iter().find(|p| p.id == *source_id) else {
+                    continue;
+                };
+                let Some(target) = target_for_profile(profile, &self.profiles, &lookup) else {
+                    continue;
+                };
+                let portable = PortableModelRelationship::from_logical(rel, target);
+                if portable.is_valid()
+                    && let Ok(val) = serde_json::to_value(&portable)
+                {
+                    out.insert(
+                        (EntityKind::ModelRelationship, rel.id.to_string()),
+                        (
+                            Some(format!("{source_id}:{}", rel.id)),
+                            canonicalize_json(&val),
+                        ),
+                    );
+                }
+            }
+        }
+
+        if scope.workspace_records {
+            let (kept_run_keys, _) = self.partition_live_agent_runs();
+
+            for rec in &self.workspace_records {
+                if rec.deleted_at.is_some()
+                    || !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&rec.entity_type.as_str())
+                    || !is_allowed_user_pref_key(&rec.entity_type, &rec.record_key)
+                {
+                    continue;
+                }
+                let entity_id = workspace_entity_id(rec);
+                if rec.entity_type == "agent_run" && !kept_run_keys.contains(&entity_id) {
+                    continue;
+                }
+                if let Some(val) = encode_workspace_record_outbound(rec) {
+                    out.insert(
+                        (EntityKind::WorkspaceRecord, entity_id),
+                        (Some(rec.id.clone()), val),
+                    );
+                }
+            }
+        }
+
+        out
+    }
+}
+
+pub(super) fn workspace_entity_id(rec: &WorkspaceRecord) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        rec.entity_type, rec.workspace_id, rec.scope_key, rec.record_key
+    )
+}
+
+pub(super) fn encode_workspace_record_outbound(rec: &WorkspaceRecord) -> Option<Value> {
+    if !is_allowed_user_pref_key(&rec.entity_type, &rec.record_key) {
+        return None;
+    }
+    let cleaned_payload =
+        sanitize_workspace_payload_outbound(&rec.entity_type, &rec.record_key, &rec.payload_json)?;
+    let external_ref = rec
+        .external_ref_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .map(|mut val| {
+            let _ = strip_sensitive_json_fields(&mut val);
+            canonicalize_json(&val)
+        });
+    Some(canonicalize_json(&serde_json::json!({
+        "entityType": rec.entity_type,
+        "scopeKey": rec.scope_key,
+        "recordKey": rec.record_key,
+        "workspaceId": rec.workspace_id,
+        "ownerId": rec.owner_id,
+        "visibility": rec.visibility,
+        "status": rec.status,
+        "payload": cleaned_payload,
+        "externalRef": external_ref,
+    })))
+}
+
+/// Collects SSH catalog mutations alongside `SQLite` mutations so both can be committed cleanly.
+#[derive(Default)]
+pub(super) struct OpsCatalogMutations {
+    pub upsert_tags: Vec<PortableOpsTag>,
+    pub delete_tag_ids: Vec<Uuid>,
+    pub upsert_hosts: Vec<(PortableSshHost, bool, bool)>, // (host, clear_credentials, disable_auto_connect)
+    pub delete_host_ids: Vec<Uuid>,
+}
+
+impl OpsCatalogMutations {
+    pub(super) fn is_empty(&self) -> bool {
+        self.upsert_tags.is_empty()
+            && self.delete_tag_ids.is_empty()
+            && self.upsert_hosts.is_empty()
+            && self.delete_host_ids.is_empty()
+    }
+
+    #[cfg_attr(feature = "mac-app-store", allow(clippy::unnecessary_wraps))]
+    pub(super) fn apply(&self, app: Option<&AppHandle>) -> Result<(), SyncError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        if let Some(app_handle) = app {
+            let tags: Vec<_> = self
+                .upsert_tags
+                .iter()
+                .filter_map(portable_to_ops_tag)
+                .collect();
+            let hosts: Vec<_> = self
+                .upsert_hosts
+                .iter()
+                .filter_map(|(host, clear_creds, disable_auto)| {
+                    portable_to_ops_host(host).map(|profile| crate::ops::SyncedSshHostMutation {
+                        profile,
+                        clear_credentials: *clear_creds,
+                        disable_auto_connect: *disable_auto,
+                    })
+                })
+                .collect();
+            crate::ops::apply_synced_catalog_ops(
+                app_handle,
+                &tags,
+                &self.delete_tag_ids,
+                &hosts,
+                &self.delete_host_ids,
+            )
+            .map_err(|_| SyncError::Unavailable)?;
+        }
+        #[cfg(feature = "mac-app-store")]
+        let _ = app;
+        Ok(())
+    }
+}
+
+/// Verifies that an incoming `EntityChange::entity_id` matches the canonical identifier inside `payload`.
+/// Prevents a forged delta from spoofing `entity_id` to bypass `SecurityMergeGate` diff checks while
+/// overwriting a different local entity ID (e.g. an `SshHost` with a different `payload.id`).
+pub(super) fn entity_id_matches_payload(kind: EntityKind, entity_id: &str, payload: &Value) -> bool {
+    match kind {
+        EntityKind::Connection => Uuid::parse_str(entity_id).is_ok_and(|id| !id.is_nil()),
+        EntityKind::SshTag
+        | EntityKind::SshHost
+        | EntityKind::ModelView
+        | EntityKind::ModelRelationship => payload
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .is_some_and(|id| !id.is_nil() && id.to_string() == entity_id),
+        EntityKind::WorkspaceRecord => {
+            let (Some(et), Some(ws), Some(sk), Some(rk)) = (
+                payload.get("entityType").and_then(Value::as_str),
+                payload.get("workspaceId").and_then(Value::as_str),
+                payload.get("scopeKey").and_then(Value::as_str),
+                payload.get("recordKey").and_then(Value::as_str),
+            ) else {
+                return false;
+            };
+            format!("{et}|{ws}|{sk}|{rk}") == entity_id
+        }
+    }
+}
+
+/// Applies one approved/auto-merged entity upsert into the `SQLite` + Ops batches while enforcing
+/// every mandatory `SecurityAssessment` safeguard. Returns `(local_ref_id, persisted_canonical_payload)`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn stage_entity_upsert(
+    kind: EntityKind,
+    entity_id: &str,
+    payload: &Value,
+    assessment: &SecurityAssessment,
+    snapshot: &mut LocalSnapshot,
+    origin_map: &BTreeMap<Uuid, Uuid>,
+    tx_batch: &mut SyncTransactionBatch,
+    ops_batch: &mut OpsCatalogMutations,
+) -> Result<Option<(String, Value)>, SyncError> {
+    if !entity_id_matches_payload(kind, entity_id, payload) {
+        return Err(SyncError::InvalidFile);
+    }
+    let mut cleaned = payload.clone();
+    let _ = strip_sensitive_json_fields(&mut cleaned);
+
+    match kind {
+        EntityKind::Connection => {
+            let origin_id = Uuid::parse_str(entity_id).map_err(|_| SyncError::InvalidFile)?;
+            let conn: PortableConnection =
+                serde_json::from_value(cleaned).map_err(|_| SyncError::InvalidFile)?;
+            if !conn.is_valid() {
+                return Err(SyncError::InvalidFile);
+            }
+            let entry = SyncEntry {
+                origin_id,
+                connection: conn,
+            };
+            let existing = snapshot
+                .profiles
+                .iter()
+                .find(|p| {
+                    p.server_source_id.is_none()
+                        && LocalSnapshot::origin_of_profile(p, origin_map) == origin_id
+                })
+                .cloned();
+            if let Some(prev) = existing {
+                let mut updated = apply_remote_to_existing(&prev, &entry);
+                if assessment.require_connection_rebinding {
+                    updated.connection_sync = Some(ConnectionSyncIdentity {
+                        origin_id,
+                        pending: true,
+                    });
+                    updated.security = ConnectionSecurity {
+                        tls: TlsConfig::default(),
+                        ssh: entry.connection.ssh.as_ref().map(|ssh| SshConfig {
+                            host: ssh.host.clone(),
+                            port: ssh.port,
+                            username: ssh.username.clone(),
+                            authentication: ssh.authentication,
+                            private_key: None,
+                            known_hosts: None,
+                        }),
+                    };
+                }
+                if let Some(slot) = snapshot.profiles.iter_mut().find(|p| p.id == updated.id) {
+                    *slot = updated.clone();
+                }
+                let local_id = updated.id.to_string();
+                let persisted = SyncEntry::for_export(&updated)
+                    .and_then(|e| serde_json::to_value(&e.connection).ok())
+                    .map_or_else(
+                        || canonicalize_json(payload),
+                        |mut v| {
+                            let _ = strip_sensitive_json_fields(&mut v);
+                            canonicalize_json(&v)
+                        },
+                    );
+                tx_batch.updated_profiles.push(updated);
+                Ok(Some((local_id, persisted)))
+            } else if let Some(unlinked) = snapshot
+                .profiles
+                .iter()
+                .find(|p| {
+                    p.server_source_id.is_none()
+                        && p.connection_sync.is_none()
+                        && !origin_map.contains_key(&p.id)
+                        && SyncEntry::for_export(p).is_some_and(|e| e.connection == entry.connection)
+                })
+                .cloned()
+            {
+                // Identical unlinked standalone profile on initial library join: link origin_id
+                // cleanly instead of creating a duplicate connection.
+                let mut linked = unlinked;
+                linked.connection_sync = Some(ConnectionSyncIdentity {
+                    origin_id,
+                    pending: assessment.require_connection_rebinding,
+                });
+                if let Some(slot) = snapshot.profiles.iter_mut().find(|p| p.id == linked.id) {
+                    *slot = linked.clone();
+                }
+                let local_id = linked.id.to_string();
+                let persisted = SyncEntry::for_export(&linked)
+                    .and_then(|e| serde_json::to_value(&e.connection).ok())
+                    .map_or_else(
+                        || canonicalize_json(payload),
+                        |mut v| {
+                            let _ = strip_sensitive_json_fields(&mut v);
+                            canonicalize_json(&v)
+                        },
+                    );
+                tx_batch.updated_profiles.push(linked);
+                Ok(Some((local_id, persisted)))
+            } else {
+                let added = entry.into_pending_profile();
+                let local_id = added.id.to_string();
+                let persisted = SyncEntry::for_export(&added)
+                    .and_then(|e| serde_json::to_value(&e.connection).ok())
+                    .map_or_else(
+                        || canonicalize_json(payload),
+                        |mut v| {
+                            let _ = strip_sensitive_json_fields(&mut v);
+                            canonicalize_json(&v)
+                        },
+                    );
+                snapshot.profiles.push(added.clone());
+                tx_batch.added_profiles.push(added);
+                Ok(Some((local_id, persisted)))
+            }
+        }
+        EntityKind::SshTag => {
+            let tag: PortableOpsTag =
+                serde_json::from_value(cleaned).map_err(|_| SyncError::InvalidFile)?;
+            if tag.id.is_nil() || tag.name.trim().is_empty() {
+                return Err(SyncError::InvalidFile);
+            }
+            let local_id = tag.id.to_string();
+            let persisted = serde_json::to_value(&tag)
+                .map_or_else(|_| canonicalize_json(payload), |v| canonicalize_json(&v));
+            if let Some(slot) = snapshot.ssh_tags.iter_mut().find(|t| t.id == tag.id) {
+                *slot = tag.clone();
+            } else {
+                snapshot.ssh_tags.push(tag.clone());
+            }
+            ops_batch.upsert_tags.push(tag);
+            Ok(Some((local_id, persisted)))
+        }
+        EntityKind::SshHost => {
+            let mut host: PortableSshHost =
+                serde_json::from_value(cleaned).map_err(|_| SyncError::InvalidFile)?;
+            if !host.is_valid() {
+                return Err(SyncError::InvalidFile);
+            }
+            // `autoConnectTunnels` is strictly device-local: preserve local value on safe updates
+            // of an existing host, and always force `false` on new hosts or boundary changes.
+            let existing_auto = snapshot
+                .ssh_hosts
+                .iter()
+                .find(|h| h.id == host.id)
+                .map(|h| h.auto_connect_tunnels);
+            let effective_disable = assessment.disable_ssh_auto_connect || existing_auto.is_none();
+            host.auto_connect_tunnels = if effective_disable {
+                false
+            } else {
+                existing_auto.unwrap_or(false)
+            };
+            let local_id = host.id.to_string();
+            let mut canonical_host = host.clone();
+            canonical_host.auto_connect_tunnels = false;
+            let persisted = serde_json::to_value(&canonical_host).map_or_else(
+                |_| canonicalize_json(payload),
+                |mut v| {
+                    let _ = strip_sensitive_json_fields(&mut v);
+                    canonicalize_json(&v)
+                },
+            );
+            if let Some(slot) = snapshot.ssh_hosts.iter_mut().find(|h| h.id == host.id) {
+                *slot = host.clone();
+            } else {
+                snapshot.ssh_hosts.push(host.clone());
+            }
+            ops_batch.upsert_hosts.push((
+                host,
+                assessment.clear_ssh_credentials,
+                effective_disable,
+            ));
+            Ok(Some((local_id, persisted)))
+        }
+        EntityKind::ModelView => {
+            let view: PortableModelView =
+                serde_json::from_value(cleaned).map_err(|_| SyncError::InvalidFile)?;
+            if !view.is_valid() {
+                return Err(SyncError::InvalidFile);
+            }
+            let lookup = |id: Uuid| origin_map.get(&id).copied();
+            let Some(source_id) = resolve_target(&view.target, &snapshot.profiles, &lookup) else {
+                return Ok(None);
+            };
+            let existing_id = snapshot
+                .views
+                .iter()
+                .find(|(sid, v)| *sid == source_id && v.id == view.id)
+                .map(|(_, v)| v.id);
+            let target = view.target.clone();
+            let saved = view.into_saved(source_id, existing_id);
+            let local_ref = format!("{source_id}:{}", saved.id);
+            let persisted = serde_json::to_value(PortableModelView::from_saved(&saved, target))
+                .map_or_else(|_| canonicalize_json(payload), |v| canonicalize_json(&v));
+            if let Some(slot) = snapshot
+                .views
+                .iter_mut()
+                .find(|(sid, v)| *sid == source_id && v.id == saved.id)
+            {
+                slot.1 = saved.clone();
+            } else {
+                snapshot.views.push((source_id, saved.clone()));
+            }
+            tx_batch.saved_views.push(saved);
+            Ok(Some((local_ref, persisted)))
+        }
+        EntityKind::ModelRelationship => {
+            let rel: PortableModelRelationship =
+                serde_json::from_value(cleaned).map_err(|_| SyncError::InvalidFile)?;
+            if !rel.is_valid() {
+                return Err(SyncError::InvalidFile);
+            }
+            let lookup = |id: Uuid| origin_map.get(&id).copied();
+            let Some(source_id) = resolve_target(&rel.target, &snapshot.profiles, &lookup) else {
+                return Ok(None);
+            };
+            let rel_id = rel.id;
+            let target = rel.target.clone();
+            let mut saved = rel.into_logical(source_id, Some(rel_id), None);
+            let rel_key = saved.relationship_key();
+            if let Some((_, existing)) = snapshot.relationships.iter().find(|(sid, r)| {
+                *sid == source_id && (r.id == saved.id || r.relationship_key() == rel_key)
+            }) {
+                saved.created_at = existing.created_at;
+            }
+            let local_ref = format!("{source_id}:{}", saved.id);
+            let persisted =
+                serde_json::to_value(PortableModelRelationship::from_logical(&saved, target))
+                    .map_or_else(|_| canonicalize_json(payload), |v| canonicalize_json(&v));
+            snapshot.relationships.retain(|(sid, r)| {
+                !(*sid == source_id && (r.id == saved.id || r.relationship_key() == rel_key))
+            });
+            snapshot.relationships.push((source_id, saved.clone()));
+            tx_batch.saved_relationships.push(saved);
+            Ok(Some((local_ref, persisted)))
+        }
+        EntityKind::WorkspaceRecord => {
+            let record = decode_workspace_record_inbound(&cleaned, assessment, snapshot)?;
+            let local_id = record.id.clone();
+            let persisted = encode_workspace_record_outbound(&record)
+                .unwrap_or_else(|| canonicalize_json(payload));
+            if let Some(slot) = snapshot
+                .workspace_records
+                .iter_mut()
+                .find(|r| r.id == record.id)
+            {
+                *slot = record.clone();
+            } else {
+                snapshot.workspace_records.push(record.clone());
+            }
+            tx_batch.merged_workspace_records.push(record);
+            Ok(Some((local_id, persisted)))
+        }
+    }
+}
+
+/// Applies an approved/auto-merged tombstone deletion into `SQLite` + Ops batches.
+pub(super) fn stage_entity_delete(
+    kind: EntityKind,
+    entity_id: &str,
+    snapshot: &LocalSnapshot,
+    origin_map: &BTreeMap<Uuid, Uuid>,
+    tx_batch: &mut SyncTransactionBatch,
+    ops_batch: &mut OpsCatalogMutations,
+) {
+    match kind {
+        EntityKind::Connection => {
+            if let Ok(origin_id) = Uuid::parse_str(entity_id)
+                && let Some(profile) = snapshot.profiles.iter().find(|p| {
+                    p.server_source_id.is_none()
+                        && LocalSnapshot::origin_of_profile(p, origin_map) == origin_id
+                })
+            {
+                tx_batch.deleted_profile_ids.push(profile.id);
+            }
+        }
+        EntityKind::SshTag => {
+            if let Ok(tag_id) = Uuid::parse_str(entity_id) {
+                ops_batch.delete_tag_ids.push(tag_id);
+            }
+        }
+        EntityKind::SshHost => {
+            if let Ok(host_id) = Uuid::parse_str(entity_id) {
+                ops_batch.delete_host_ids.push(host_id);
+            }
+        }
+        EntityKind::ModelView => {
+            if let Ok(view_id) = Uuid::parse_str(entity_id)
+                && let Some((source_id, _)) = snapshot.views.iter().find(|(_, v)| v.id == view_id)
+            {
+                tx_batch.deleted_views.push((*source_id, view_id));
+            }
+        }
+        EntityKind::ModelRelationship => {
+            if let Ok(rel_id) = Uuid::parse_str(entity_id)
+                && let Some((source_id, _)) =
+                    snapshot.relationships.iter().find(|(_, r)| r.id == rel_id)
+            {
+                tx_batch.deleted_relationships.push((*source_id, rel_id));
+            }
+        }
+        EntityKind::WorkspaceRecord => {
+            let now = Utc::now().to_rfc3339();
+            if let Some(existing) = snapshot
+                .workspace_records
+                .iter()
+                .find(|r| workspace_entity_id(r) == entity_id)
+            {
+                let mut deleted = existing.clone();
+                deleted.version = deleted.version.saturating_add(1);
+                deleted.updated_at.clone_from(&now);
+                deleted.deleted_at = Some(now);
+                tx_batch.merged_workspace_records.push(deleted);
+            }
+        }
+    }
+}
+
+/// Clones a conflicting remote entity under a brand-new `entity_id` with a clear device suffix
+/// so `KeepBoth` NEVER produces identically-named duplicate clones.
+pub(super) fn build_keep_both_copy(
+    kind: EntityKind,
+    remote_payload: &Value,
+    remote_device_name: &str,
+) -> Option<(String, Value)> {
+    let suffix = format!(" ({remote_device_name})");
+    let mut copy = remote_payload.clone();
+    let _ = strip_sensitive_json_fields(&mut copy);
+    let obj = copy.as_object_mut()?;
+
+    match kind {
+        EntityKind::Connection => {
+            let new_id = Uuid::new_v4().to_string();
+            let name = obj
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or("Connection")
+                .to_owned();
+            obj.insert(
+                "displayName".into(),
+                Value::String(format!("{name}{suffix}")),
+            );
+            Some((new_id, canonicalize_json(&copy)))
+        }
+        EntityKind::SshTag => {
+            let new_id = Uuid::new_v4();
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Tag")
+                .to_owned();
+            obj.insert("id".into(), Value::String(new_id.to_string()));
+            obj.insert("name".into(), Value::String(format!("{name}{suffix}")));
+            Some((new_id.to_string(), canonicalize_json(&copy)))
+        }
+        EntityKind::SshHost => {
+            let new_id = Uuid::new_v4();
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("SSH Host")
+                .to_owned();
+            obj.insert("id".into(), Value::String(new_id.to_string()));
+            obj.insert("name".into(), Value::String(format!("{name}{suffix}")));
+            obj.insert("autoConnectTunnels".into(), Value::Bool(false));
+            Some((new_id.to_string(), canonicalize_json(&copy)))
+        }
+        EntityKind::ModelView => {
+            let new_id = Uuid::new_v4();
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("View")
+                .to_owned();
+            obj.insert("id".into(), Value::String(new_id.to_string()));
+            obj.insert("name".into(), Value::String(format!("{name}{suffix}")));
+            Some((new_id.to_string(), canonicalize_json(&copy)))
+        }
+        EntityKind::ModelRelationship => {
+            // `logical_relationships` enforces UNIQUE(source_id, relationship_key);
+            // two distinct copies of the same table/column pair cannot coexist.
+            None
+        }
+        EntityKind::WorkspaceRecord => {
+            let entity_type = obj.get("entityType").and_then(Value::as_str)?.to_owned();
+            let workspace_id = obj.get("workspaceId").and_then(Value::as_str)?.to_owned();
+            let scope_key = obj.get("scopeKey").and_then(Value::as_str)?.to_owned();
+            let record_key = obj.get("recordKey").and_then(Value::as_str)?.to_owned();
+            let new_record_key = format!(
+                "{record_key}-copy-{}",
+                &Uuid::new_v4().simple().to_string()[..8]
+            );
+            obj.insert("recordKey".into(), Value::String(new_record_key.clone()));
+            if entity_type == "agent_connection"
+                && let Some(inner) = obj.get_mut("payload").and_then(Value::as_object_mut)
+            {
+                inner.insert("id".into(), Value::String(new_record_key.clone()));
+                inner.insert("confirmedHost".into(), Value::Null);
+                inner.insert(
+                    "credentialRef".into(),
+                    Value::String(format!("nodalstudio.agent.connection.{new_record_key}")),
+                );
+                if let Some(name) = inner.get("name").and_then(Value::as_str).map(str::to_owned) {
+                    inner.insert("name".into(), Value::String(format!("{name}{suffix}")));
+                }
+            }
+            let new_entity_id =
+                format!("{entity_type}|{workspace_id}|{scope_key}|{new_record_key}");
+            Some((new_entity_id, canonicalize_json(&copy)))
+        }
+    }
+}
+
+fn decode_workspace_record_inbound(
+    val: &Value,
+    assessment: &SecurityAssessment,
+    snapshot: &LocalSnapshot,
+) -> Result<WorkspaceRecord, SyncError> {
+    let entity_type = val
+        .get("entityType")
+        .and_then(Value::as_str)
+        .filter(|t| ALLOWED_WORKSPACE_ENTITY_TYPES.contains(t))
+        .ok_or(SyncError::InvalidFile)?;
+    let scope_key = val
+        .get("scopeKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(SyncError::InvalidFile)?;
+    let record_key = val
+        .get("recordKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(SyncError::InvalidFile)?;
+    if !is_allowed_user_pref_key(entity_type, record_key) {
+        return Err(SyncError::InvalidFile);
+    }
+    let workspace_id = val
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(SyncError::InvalidFile)?;
+    let owner_id = val
+        .get("ownerId")
+        .and_then(Value::as_str)
+        .unwrap_or("local");
+    let visibility = val
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("personal");
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("open");
+    let remote_payload = val.get("payload").ok_or(SyncError::InvalidFile)?;
+
+    let existing = snapshot.workspace_records.iter().find(|r| {
+        r.entity_type == entity_type
+            && r.scope_key == scope_key
+            && r.record_key == record_key
+            && r.workspace_id == workspace_id
+    });
+    let local_payload = existing.and_then(|r| serde_json::from_str::<Value>(&r.payload_json).ok());
+
+    let keep_confirmed_host =
+        if entity_type == "agent_connection" && !assessment.clear_agent_confirmed_host {
+            let local_origin = local_payload
+                .as_ref()
+                .and_then(extract_agent_endpoint)
+                .and_then(normalized_url_origin);
+            let remote_origin = extract_agent_endpoint(remote_payload)
+                .and_then(normalized_url_origin);
+            local_origin.is_some() && local_origin == remote_origin
+        } else {
+            false
+        };
+
+    let sanitized_payload = sanitize_workspace_payload_inbound(
+        entity_type,
+        record_key,
+        remote_payload,
+        local_payload.as_ref(),
+        keep_confirmed_host,
+    );
+    let payload_json =
+        serde_json::to_string(&sanitized_payload).map_err(|_| SyncError::Unavailable)?;
+    let external_ref_json = val
+        .get("externalRef")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::to_string(v).ok());
+
+    let now = Utc::now().to_rfc3339();
+    Ok(WorkspaceRecord {
+        id: existing.map_or_else(|| Uuid::new_v4().to_string(), |r| r.id.clone()),
+        entity_type: entity_type.to_owned(),
+        scope_key: scope_key.to_owned(),
+        record_key: record_key.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        owner_id: owner_id.to_owned(),
+        visibility: visibility.to_owned(),
+        status: status.to_owned(),
+        version: existing.map_or(1, |r| r.version.saturating_add(1)),
+        payload_json,
+        external_ref_json,
+        created_at: existing.map_or_else(|| now.clone(), |r| r.created_at.clone()),
+        updated_at: now,
+        deleted_at: None,
+    })
+}
+
+/// Produces a concise human-readable `(title, detail)` pair for the conflict/security review UI.
+pub(super) fn summarize_entity(
+    kind: EntityKind,
+    entity_id: &str,
+    local: Option<&Value>,
+    remote: Option<&Value>,
+) -> (String, String) {
+    let sample = remote.or(local);
+    match kind {
+        EntityKind::Connection => {
+            let title = sample
+                .and_then(|v| v.get("displayName"))
+                .and_then(Value::as_str)
+                .unwrap_or(entity_id)
+                .to_owned();
+            let detail = sample.map_or_else(String::new, |v| {
+                let db_type = v.get("databaseType").and_then(Value::as_str).unwrap_or("");
+                if db_type == "sqlite" {
+                    format!(
+                        "SQLite · {}",
+                        v.get("database").and_then(Value::as_str).unwrap_or("")
+                    )
+                } else {
+                    format!(
+                        "{}@{}:{}/{}",
+                        v.get("username").and_then(Value::as_str).unwrap_or(""),
+                        v.get("host").and_then(Value::as_str).unwrap_or(""),
+                        v.get("port").and_then(Value::as_u64).unwrap_or(0),
+                        v.get("database").and_then(Value::as_str).unwrap_or("")
+                    )
+                }
+            });
+            (title, detail)
+        }
+        EntityKind::SshTag => {
+            let title = sample
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(entity_id)
+                .to_owned();
+            (title, "SSH Tag".to_owned())
+        }
+        EntityKind::SshHost => {
+            let title = sample
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(entity_id)
+                .to_owned();
+            let detail = sample.map_or_else(String::new, |v| {
+                format!(
+                    "{}@{}:{}",
+                    v.get("username").and_then(Value::as_str).unwrap_or(""),
+                    v.get("host").and_then(Value::as_str).unwrap_or(""),
+                    v.get("port").and_then(Value::as_u64).unwrap_or(22)
+                )
+            });
+            (title, detail)
+        }
+        EntityKind::ModelView => {
+            let title = sample
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(entity_id)
+                .to_owned();
+            let db = sample
+                .and_then(|v| v.get("target"))
+                .and_then(|t| t.get("displayName"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (title, db.to_owned())
+        }
+        EntityKind::ModelRelationship => {
+            let title = sample
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(entity_id)
+                .to_owned();
+            let db = sample
+                .and_then(|v| v.get("target"))
+                .and_then(|t| t.get("displayName"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (title, db.to_owned())
+        }
+        EntityKind::WorkspaceRecord => {
+            let entity_type = sample
+                .and_then(|v| v.get("entityType"))
+                .and_then(Value::as_str)
+                .unwrap_or("record");
+            let record_key = sample
+                .and_then(|v| v.get("recordKey"))
+                .and_then(Value::as_str)
+                .unwrap_or(entity_id);
+            let scope_key = sample
+                .and_then(|v| v.get("scopeKey"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (format!("{entity_type}: {record_key}"), scope_key.to_owned())
+        }
+    }
+}
+
+pub(super) fn entity_kind_enabled(kind: EntityKind, scope: SyncScope) -> bool {
+    match kind {
+        EntityKind::Connection => scope.connections,
+        EntityKind::SshTag | EntityKind::SshHost => scope.ssh_hosts,
+        EntityKind::ModelView => scope.model_views,
+        EntityKind::ModelRelationship => scope.model_relationships,
+        EntityKind::WorkspaceRecord => scope.workspace_records,
+    }
+}
+
+pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload: &Value) -> bool {
+    if !entity_id_matches_payload(kind, entity_id, payload) {
+        return false;
+    }
+    match kind {
+        EntityKind::Connection => serde_json::from_value::<PortableConnection>(payload.clone())
+            .is_ok_and(|c| c.is_valid()),
+        EntityKind::SshTag => serde_json::from_value::<PortableOpsTag>(payload.clone())
+            .is_ok_and(|t| !t.id.is_nil() && !t.name.trim().is_empty()),
+        EntityKind::SshHost => {
+            serde_json::from_value::<PortableSshHost>(payload.clone()).is_ok_and(|h| h.is_valid())
+        }
+        EntityKind::ModelView => {
+            serde_json::from_value::<PortableModelView>(payload.clone()).is_ok_and(|v| v.is_valid())
+        }
+        EntityKind::ModelRelationship => {
+            serde_json::from_value::<PortableModelRelationship>(payload.clone())
+                .is_ok_and(|r| r.is_valid())
+        }
+        EntityKind::WorkspaceRecord => {
+            let entity_type = payload.get("entityType").and_then(Value::as_str);
+            let record_key = payload.get("recordKey").and_then(Value::as_str);
+            let valid_type = entity_type
+                .is_some_and(|t| ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&t));
+            let valid_pref = entity_type
+                .zip(record_key)
+                .is_some_and(|(et, rk)| is_allowed_user_pref_key(et, rk));
+            let has_keys = payload
+                .get("scopeKey")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                && record_key.is_some_and(|s| !s.trim().is_empty())
+                && payload
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && payload.get("payload").is_some();
+            valid_type && valid_pref && has_keys
+        }
+    }
+}
+
+pub(super) fn target_database_type_is_sqlite(payload: &Value) -> bool {
+    payload
+        .get("target")
+        .and_then(|t| t.get("databaseType"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "sqlite")
+        || matches!(
+            serde_json::from_value::<PortableModelTarget>(
+                payload.get("target").cloned().unwrap_or(Value::Null)
+            ),
+            Ok(target) if target.database_type == DatabaseType::Sqlite
+        )
+}

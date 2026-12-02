@@ -557,9 +557,12 @@ impl OpsTunnelManager {
         let secret = match auth {
             OpsSshAuth::Agent => None,
             OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
-                tauri::async_runtime::spawn_blocking(move || credentials::load_secret(host_id))
-                    .await
-                    .map_err(|error| format!("Failed to load SSH credential: {error}"))??
+                let binding = credentials::SshSecretBinding::from_profile(host);
+                tauri::async_runtime::spawn_blocking(move || {
+                    credentials::load_bound_secret(host_id, &binding)
+                })
+                .await
+                .map_err(|error| format!("Failed to load SSH credential: {error}"))??
             }
         };
         if auth == OpsSshAuth::Password && secret.is_none() {

@@ -55,7 +55,8 @@ fn load_catalog_hydrated(app: &AppHandle) -> Result<OpsCatalog, String> {
     let path = catalog_path(app)?;
     let mut catalog = OpsCatalog::load(&path)?;
     for host in &mut catalog.hosts {
-        host.has_saved_secret = credentials::has_secret(host.id);
+        let binding = credentials::SshSecretBinding::from_profile(host);
+        host.has_saved_secret = credentials::has_bound_secret(host.id, &binding);
     }
     Ok(catalog)
 }
@@ -75,23 +76,56 @@ pub(crate) fn load_catalog_for_sync(app: &AppHandle) -> Result<OpsCatalog, Strin
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-pub(crate) fn merge_synced_catalog(
+pub(crate) struct SyncedSshHostMutation {
+    pub profile: SshHostProfile,
+    pub clear_credentials: bool,
+    pub disable_auto_connect: bool,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn apply_synced_catalog_ops(
     app: &AppHandle,
-    tags: &[OpsTag],
-    hosts: &[SshHostProfile],
+    upsert_tags: &[OpsTag],
+    delete_tag_ids: &[Uuid],
+    upsert_hosts: &[SyncedSshHostMutation],
+    delete_host_ids: &[Uuid],
 ) -> Result<(), String> {
     let apply = || -> Result<(), String> {
         let path = catalog_path(app)?;
         let mut catalog = OpsCatalog::load(&path)?;
-        for tag in tags {
+        for tag in upsert_tags {
             let _ = catalog.upsert_tag(tag.clone());
         }
-        for host in hosts {
-            catalog.upsert_synced_host(host.clone())?;
+        for tag_id in delete_tag_ids {
+            let _ = catalog.delete_tag(*tag_id);
+        }
+        for mutation in upsert_hosts {
+            let endpoint_changed = catalog
+                .hosts
+                .iter()
+                .find(|existing| existing.id == mutation.profile.id)
+                .is_some_and(|existing| !can_reuse_saved_secret(existing, &mutation.profile));
+            let must_clear = mutation.clear_credentials || endpoint_changed;
+            catalog.upsert_synced_host_safe(
+                mutation.profile.clone(),
+                must_clear,
+                mutation.disable_auto_connect || must_clear,
+            )?;
+            if must_clear {
+                credentials::delete_secret(mutation.profile.id);
+            }
+        }
+        for host_id in delete_host_ids {
+            if catalog.delete_host(*host_id) {
+                credentials::delete_secret(*host_id);
+            }
         }
         catalog.save(&path)
     };
     if let Some(state) = app.try_state::<OpsState>() {
+        for host_id in delete_host_ids {
+            state.tunnels.disconnect(app, *host_id);
+        }
         let _guard = state
             .catalog_lock
             .lock()
@@ -99,6 +133,24 @@ pub(crate) fn merge_synced_catalog(
         return apply();
     }
     apply()
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn merge_synced_catalog(
+    app: &AppHandle,
+    tags: &[OpsTag],
+    hosts: &[SshHostProfile],
+) -> Result<(), String> {
+    let mutations: Vec<SyncedSshHostMutation> = hosts
+        .iter()
+        .cloned()
+        .map(|profile| SyncedSshHostMutation {
+            profile,
+            clear_credentials: false,
+            disable_auto_connect: true,
+        })
+        .collect();
+    apply_synced_catalog_ops(app, tags, &[], &mutations, &[])
 }
 
 pub(crate) fn load_host_and_all(
@@ -147,10 +199,13 @@ async fn ensure_online(app: &AppHandle) -> Result<(), String> {
 
 fn can_reuse_saved_secret(saved: &SshHostProfile, candidate: &SshHostProfile) -> bool {
     saved.id == candidate.id
-        && saved.host == candidate.host
+        && saved.host.eq_ignore_ascii_case(&candidate.host)
         && saved.port == candidate.port
         && saved.username == candidate.username
         && saved.auth == candidate.auth
+        && saved.proxy_jump_host_id == candidate.proxy_jump_host_id
+        && saved.proxy_jump_raw == candidate.proxy_jump_raw
+        && saved.private_key_path == candidate.private_key_path
 }
 
 pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
@@ -258,17 +313,27 @@ pub(crate) async fn ops_save_host(
         #[cfg(feature = "sandboxed-ops-ssh")]
         tunnel::validate_sandbox_host(&profile)?;
 
-        if input.clear_secret {
-            credentials::delete_secret(profile.id);
-        } else if let Some(secret) = input.secret.as_deref().filter(|value| !value.is_empty()) {
-            credentials::save_secret(profile.id, secret)?;
-        }
+        let endpoint_changed = catalog
+            .hosts
+            .iter()
+            .find(|existing| existing.id == profile.id)
+            .is_some_and(|existing| !can_reuse_saved_secret(existing, &profile));
 
         // Never persist credential presence in JSON; compute dynamically on read.
         profile.has_saved_secret = false;
         let mut saved = catalog.upsert_host(profile)?;
+        let binding = credentials::SshSecretBinding::from_profile(&saved);
+
+        if input.clear_secret {
+            credentials::delete_secret(saved.id);
+        } else if let Some(secret) = input.secret.as_deref().filter(|value| !value.is_empty()) {
+            credentials::save_bound_secret(saved.id, &binding, secret)?;
+        } else if endpoint_changed {
+            credentials::delete_secret(saved.id);
+        }
+
         catalog.save(&path)?;
-        saved.has_saved_secret = credentials::has_secret(saved.id);
+        saved.has_saved_secret = credentials::has_bound_secret(saved.id, &binding);
         Ok::<_, String>((saved, catalog.hosts))
     })
     .await
@@ -510,9 +575,12 @@ pub(crate) async fn ops_test_host(
     } else if input.clear_secret || !saved_matches {
         None
     } else {
-        tauri::async_runtime::spawn_blocking(move || credentials::load_secret(host_id))
-            .await
-            .map_err(|error| format!("Could not load SSH credential: {error}"))??
+        let binding = credentials::SshSecretBinding::from_profile(&input.profile);
+        tauri::async_runtime::spawn_blocking(move || {
+            credentials::load_bound_secret(host_id, &binding)
+        })
+        .await
+        .map_err(|error| format!("Could not load SSH credential: {error}"))??
     };
 
     Ok(test_ssh_connection(&input.profile, &all_hosts, secret).await)

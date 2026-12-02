@@ -17,6 +17,7 @@ const syncErrors = {
   locked: "connectionFolder.locked",
   offline: "connectionFolder.offline",
   paused: "connectionFolder.paused",
+  keyRotationRequired: "connectionFolder.keyRotationRequired",
 } as const;
 
 export type ConnectionSyncErrorMessage = (typeof syncErrors)[keyof typeof syncErrors];
@@ -27,6 +28,10 @@ export function connectionSyncError(reason: unknown): ConnectionSyncErrorMessage
     : syncErrors.unavailable;
 }
 
+export const MIN_SYNC_PASSPHRASE_LENGTH = 12;
+
 export function isValidSyncPassphrase(passphrase: string): boolean {
-  return Array.from(passphrase).length >= 4 && new TextEncoder().encode(passphrase).length <= 1024 && Boolean(passphrase.trim());
+  return Array.from(passphrase).length >= MIN_SYNC_PASSPHRASE_LENGTH
+    && new TextEncoder().encode(passphrase).length <= 1024
+    && Boolean(passphrase.trim());
 }

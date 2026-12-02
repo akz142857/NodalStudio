@@ -366,6 +366,7 @@
   pointer-events: none;
 }
 .connection-folder-badge[data-tone="danger"] { color: var(--ds-on-accent); background: var(--ds-danger-fill); border-color: var(--ds-danger); }
+.connection-folder-badge[data-tone="warning"] { color: var(--ds-warning); background: var(--ds-warning-soft); border-color: var(--ds-warning); }
 .connection-folder-badge[data-tone="accent"] { color: var(--ds-on-accent); background: var(--ds-accent-fill-strong); border-color: var(--ds-accent); }
 
 @container app-shell (max-width: 1240px) {

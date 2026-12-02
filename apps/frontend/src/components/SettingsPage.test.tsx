@@ -309,11 +309,11 @@ describe("personal connection sync", () => {
     const previewButton = screen.getByRole("button", { name: "Preview Setup" });
     const field = screen.getByLabelText("Sync passphrase");
     const confirmation = screen.getByLabelText("Confirm sync passphrase");
-    expect(field).toHaveAccessibleDescription("At least 4 characters. Use the same passphrase to unlock this library on another device.");
-    fireEvent.change(field, { target: { value: "a😀界" } });
-    fireEvent.change(confirmation, { target: { value: "a😀界" } });
+    expect(field).toHaveAccessibleDescription("At least 12 characters. Use the same passphrase to unlock this library on another device.");
+    fireEvent.change(field, { target: { value: "a😀界short1" } });
+    fireEvent.change(confirmation, { target: { value: "a😀界short1" } });
     expect(previewButton).toBeDisabled();
-    const minimumPassphrase = "a😀界b";
+    const minimumPassphrase = "a😀界b12345678";
     fireEvent.change(field, { target: { value: minimumPassphrase } });
     expect(previewButton).toBeDisabled();
     fireEvent.change(confirmation, { target: { value: minimumPassphrase } });

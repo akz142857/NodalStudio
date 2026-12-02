@@ -1,12 +1,8 @@
 //! Credential-free portable sync models for Terminal SSH hosts, Model views,
 //! and Model logical table relationships, plus user-configurable sync scope.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::Utc;
-use ring::{
-    aead,
-    rand::{SecureRandom, SystemRandom},
-};
 use schema_model::{
     DataSourceProfile, DatabaseType, LogicalRelationship, LogicalRelationshipOrigin,
     LogicalRelationshipStatus, ObjectKey, RelationshipCardinality, RelationshipEndpoint,
@@ -17,19 +13,13 @@ use sha2::{Digest, Sha256};
 use snapshot_store::{LocalSnapshotStore, WorkspaceRecord};
 use tauri::AppHandle;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
-use super::{MergeAction, NONCE_LEN, SyncError, VERSION, open_payload, seal_payload};
+use super::{MergeAction, SyncError};
 
-pub(super) const EXTRA_REVISION_MAGIC: &[u8] = b"NODAL-EXTRA-REV";
-pub(super) const MAX_EXTRA_REVISION_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SSH_HOSTS: usize = 500;
-const MAX_SSH_TAGS: usize = 200;
-const MAX_MODEL_ITEMS: usize = 1_000;
 const MAX_WORKSPACE_RECORDS_PER_STREAM: usize = 2_000;
 const MAX_AGENT_RUNS_PER_REPO: usize = 100;
 
-const ALLOWED_WORKSPACE_ENTITY_TYPES: &[&str] = &[
+pub(super) const ALLOWED_WORKSPACE_ENTITY_TYPES: &[&str] = &[
     "user_preference",
     "saved_query",
     "query_draft",
@@ -232,7 +222,13 @@ pub(super) fn resolve_target(
             return Some(found.id);
         }
     }
-    // 3. Fallback by (database_type, host, port, database).
+    // 3. Fallback by (database_type, host, port, database) for network databases,
+    //    or for legacy SQLite targets that lack a source_origin_id.
+    //    Never attach an origin-tagged SQLite view/relationship to an unrelated SQLite file
+    //    merely because both happen to be named e.g. `dev.db`.
+    if sqlite && target.source_origin_id.is_some() {
+        return None;
+    }
     all_profiles
         .iter()
         .find(|profile| {
@@ -299,20 +295,93 @@ pub struct PortableSshHost {
     pub tunnels: Vec<PortablePortForwardRule>,
 }
 
+fn valid_ssh_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ".-_:[]".contains(ch))
+}
+
+fn valid_ssh_username(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ".-_@+".contains(ch))
+}
+
+fn valid_ssh_proxy_jump(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.split(',').all(|hop| {
+            let hop = hop.trim();
+            !hop.is_empty()
+                && !hop.starts_with('-')
+                && hop
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ".-_:@[]".contains(ch))
+        })
+}
+
 impl PortableSshHost {
     pub(super) fn is_valid(&self) -> bool {
-        !self.id.is_nil()
-            && !self.host.trim().is_empty()
-            && !self.host.starts_with('-')
-            && self.port != 0
-            && !self.username.trim().is_empty()
-            && !self.username.starts_with('-')
-            && matches!(self.auth.as_str(), "agent" | "privateKey" | "password")
-            && self.tunnels.iter().all(|rule| {
-                !rule.id.is_nil()
-                    && rule.bind_port != 0
-                    && matches!(rule.kind.as_str(), "local" | "remote" | "dynamic")
-            })
+        if self.id.is_nil()
+            || !valid_ssh_hostname(&self.host)
+            || self.port == 0
+            || !valid_ssh_username(&self.username)
+            || !matches!(self.auth.as_str(), "agent" | "privateKey" | "password")
+            || self.proxy_jump_host_id == Some(self.id)
+        {
+            return false;
+        }
+        if let Some(raw_jump) = self
+            .proxy_jump_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            && !valid_ssh_proxy_jump(raw_jump)
+        {
+            return false;
+        }
+        let mut seen_local_binds = std::collections::BTreeSet::new();
+        for rule in &self.tunnels {
+            if rule.id.is_nil()
+                || rule.bind_port == 0
+                || !matches!(rule.kind.as_str(), "local" | "remote" | "dynamic")
+            {
+                return false;
+            }
+            let bind_host = if rule.bind_host.trim().is_empty() {
+                "127.0.0.1"
+            } else {
+                rule.bind_host.trim()
+            };
+            if !valid_ssh_hostname(bind_host) {
+                return false;
+            }
+            if rule.kind != "dynamic" {
+                let target_host = rule
+                    .target_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("127.0.0.1");
+                if !valid_ssh_hostname(target_host) || rule.target_port.unwrap_or(0) == 0 {
+                    return false;
+                }
+            }
+            if rule.enabled
+                && matches!(rule.kind.as_str(), "local" | "dynamic")
+                && !seen_local_binds.insert((bind_host.to_owned(), rule.bind_port))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn summary_detail(&self) -> String {
@@ -516,6 +585,7 @@ impl PortableWorkspaceRecord {
         )
     }
 
+    #[cfg(test)]
     fn effective_timestamp(&self) -> &str {
         self.deleted_at
             .as_deref()
@@ -529,35 +599,20 @@ pub(super) fn sanitize_portable_record(
     if !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&record.entity_type.as_str()) {
         return None;
     }
-    let payload_json = match record.entity_type.as_str() {
-        "agent_connection" => {
-            let mut val: serde_json::Value = serde_json::from_str(&record.payload_json).ok()?;
-            if let Some(obj) = val.as_object_mut() {
-                // Never allow any secret material or device-specific host confirmation in sync payloads.
-                for forbidden in ["apiKey", "api_key", "secret", "token", "password"] {
-                    obj.remove(forbidden);
-                }
-                obj.insert("confirmedHost".into(), serde_json::Value::Null);
-                obj.insert(
-                    "credentialRef".into(),
-                    serde_json::Value::String(format!(
-                        "nodalstudio.agent.connection.{}",
-                        record.record_key
-                    )),
-                );
-            }
-            serde_json::to_string(&val).ok()?
-        }
-        "agent_task" => {
-            let mut val: serde_json::Value = serde_json::from_str(&record.payload_json).ok()?;
-            if let Some(obj) = val.as_object_mut() {
-                // Local absolute worktree paths are device-bound and never exported across machines.
-                obj.insert("deviceWorktreePath".into(), serde_json::Value::Null);
-            }
-            serde_json::to_string(&val).ok()?
-        }
-        _ => record.payload_json.clone(),
-    };
+    let cleaned = sync_engine::sanitize_workspace_payload_outbound(
+        &record.entity_type,
+        &record.record_key,
+        &record.payload_json,
+    )?;
+    let payload_json = serde_json::to_string(&cleaned).ok()?;
+    let external_ref_json = record
+        .external_ref_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|mut val| {
+            let _ = sync_engine::strip_sensitive_json_fields(&mut val);
+            serde_json::to_string(&val).ok()
+        });
     let portable = PortableWorkspaceRecord {
         entity_type: record.entity_type.clone(),
         scope_key: record.scope_key.clone(),
@@ -568,7 +623,7 @@ pub(super) fn sanitize_portable_record(
         status: record.status.clone(),
         version: record.version,
         payload_json,
-        external_ref_json: record.external_ref_json.clone(),
+        external_ref_json,
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
         deleted_at: record.deleted_at.clone(),
@@ -576,26 +631,35 @@ pub(super) fn sanitize_portable_record(
     portable.is_valid().then_some(portable)
 }
 
+#[cfg(test)]
 fn preserve_local_device_fields(
     remote: &PortableWorkspaceRecord,
     local: Option<&WorkspaceRecord>,
 ) -> String {
-    if remote.entity_type == "agent_task"
-        && let Some(local_rec) = local
-        && let Ok(local_val) = serde_json::from_str::<serde_json::Value>(&local_rec.payload_json)
-        && let Some(local_path) = local_val.get("deviceWorktreePath").and_then(|v| v.as_str())
-        && let Ok(mut remote_val) = serde_json::from_str::<serde_json::Value>(&remote.payload_json)
-        && let Some(obj) = remote_val.as_object_mut()
-    {
-        obj.insert(
-            "deviceWorktreePath".into(),
-            serde_json::Value::String(local_path.to_owned()),
-        );
-        if let Ok(serialized) = serde_json::to_string(&remote_val) {
-            return serialized;
-        }
-    }
-    remote.payload_json.clone()
+    let Ok(remote_val) = serde_json::from_str::<serde_json::Value>(&remote.payload_json) else {
+        return remote.payload_json.clone();
+    };
+    let local_val =
+        local.and_then(|rec| serde_json::from_str::<serde_json::Value>(&rec.payload_json).ok());
+    let keep_confirmed_host = if remote.entity_type == "agent_connection" {
+        let local_origin = local_val
+            .as_ref()
+            .and_then(sync_engine::extract_agent_endpoint)
+            .and_then(sync_engine::normalized_url_origin);
+        let remote_origin = sync_engine::extract_agent_endpoint(&remote_val)
+            .and_then(sync_engine::normalized_url_origin);
+        local_origin.is_some() && local_origin == remote_origin
+    } else {
+        false
+    };
+    let sanitized = sync_engine::sanitize_workspace_payload_inbound(
+        &remote.entity_type,
+        &remote.record_key,
+        &remote_val,
+        local_val.as_ref(),
+        keep_confirmed_host,
+    );
+    serde_json::to_string(&sanitized).unwrap_or_else(|_| remote.payload_json.clone())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,40 +693,22 @@ pub(super) struct LocalExtras {
     pub workspace_records_by_type: BTreeMap<String, Vec<PortableWorkspaceRecord>>,
 }
 
-impl LocalExtras {
-    pub(super) fn counts(&self, connections: usize) -> SyncLocalCounts {
-        SyncLocalCounts {
-            connections,
-            ssh_hosts: self.ssh_hosts.len(),
-            model_views: self.views_by_target.values().map(|(_, v)| v.len()).sum(),
-            model_relationships: self
-                .relationships_by_target
-                .values()
-                .map(|(_, r)| r.len())
-                .sum(),
-            workspace_records: self
-                .workspace_records
-                .iter()
-                .filter(|r| r.deleted_at.is_none())
-                .count(),
-        }
-    }
-}
-
 #[cfg(not(feature = "mac-app-store"))]
-fn ops_tag_to_portable(tag: &crate::ops::catalog::OpsTag) -> Result<PortableOpsTag, SyncError> {
+pub(super) fn ops_tag_to_portable(
+    tag: &crate::ops::catalog::OpsTag,
+) -> Result<PortableOpsTag, SyncError> {
     let value = serde_json::to_value(tag).map_err(|_| SyncError::Unavailable)?;
     serde_json::from_value(value).map_err(|_| SyncError::Unavailable)
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn portable_to_ops_tag(tag: &PortableOpsTag) -> Option<crate::ops::catalog::OpsTag> {
+pub(super) fn portable_to_ops_tag(tag: &PortableOpsTag) -> Option<crate::ops::catalog::OpsTag> {
     let value = serde_json::to_value(tag).ok()?;
     serde_json::from_value(value).ok()
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn ops_host_to_portable(
+pub(super) fn ops_host_to_portable(
     host: &crate::ops::catalog::SshHostProfile,
 ) -> Result<PortableSshHost, SyncError> {
     // Explicit allowlist: NEVER export private_key_path or has_saved_secret.
@@ -706,7 +752,9 @@ fn ops_host_to_portable(
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn portable_to_ops_host(host: &PortableSshHost) -> Option<crate::ops::catalog::SshHostProfile> {
+pub(super) fn portable_to_ops_host(
+    host: &PortableSshHost,
+) -> Option<crate::ops::catalog::SshHostProfile> {
     let auth = serde_json::from_value(serde_json::Value::String(host.auth.clone())).ok()?;
     let mut tunnels = Vec::with_capacity(host.tunnels.len());
     for rule in &host.tunnels {
@@ -862,211 +910,6 @@ async fn populate_local_workspace_records(store: &LocalSnapshotStore, extras: &m
     extras.workspace_records_by_type = by_type;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-pub(super) enum ExtraPayload {
-    SshCatalog {
-        #[serde(default)]
-        tags: Vec<PortableOpsTag>,
-        #[serde(default)]
-        hosts: Vec<PortableSshHost>,
-    },
-    ModelViews {
-        target: PortableModelTarget,
-        #[serde(default)]
-        views: Vec<PortableModelView>,
-    },
-    ModelRelationships {
-        target: PortableModelTarget,
-        #[serde(default)]
-        relationships: Vec<PortableModelRelationship>,
-    },
-    WorkspaceRecords {
-        entity_type: String,
-        #[serde(default)]
-        records: Vec<PortableWorkspaceRecord>,
-    },
-}
-
-impl ExtraPayload {
-    pub(super) fn stream_key(&self) -> String {
-        match self {
-            Self::SshCatalog { .. } => "ssh".to_owned(),
-            Self::ModelViews { target, .. } => format!("views:{}", target.stable_key()),
-            Self::ModelRelationships { target, .. } => format!("rels:{}", target.stable_key()),
-            Self::WorkspaceRecords { entity_type, .. } => format!("ws:{entity_type}"),
-        }
-    }
-
-    pub(super) fn is_enabled(&self, scope: SyncScope) -> bool {
-        match self {
-            Self::SshCatalog { .. } => scope.ssh_hosts,
-            Self::ModelViews { .. } => scope.model_views,
-            Self::ModelRelationships { .. } => scope.model_relationships,
-            Self::WorkspaceRecords { .. } => scope.workspace_records,
-        }
-    }
-
-    pub(super) fn is_valid(&self) -> bool {
-        match self {
-            Self::SshCatalog { tags, hosts } => {
-                tags.len() <= MAX_SSH_TAGS
-                    && hosts.len() <= MAX_SSH_HOSTS
-                    && tags
-                        .iter()
-                        .all(|t| !t.id.is_nil() && !t.name.trim().is_empty())
-                    && hosts.iter().all(PortableSshHost::is_valid)
-            }
-            Self::ModelViews { target, views } => {
-                target.is_valid()
-                    && views.len() <= MAX_MODEL_ITEMS
-                    && views.iter().all(PortableModelView::is_valid)
-            }
-            Self::ModelRelationships {
-                target,
-                relationships,
-            } => {
-                target.is_valid()
-                    && relationships.len() <= MAX_MODEL_ITEMS
-                    && relationships
-                        .iter()
-                        .all(PortableModelRelationship::is_valid)
-            }
-            Self::WorkspaceRecords {
-                entity_type,
-                records,
-            } => {
-                ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&entity_type.as_str())
-                    && records.len() <= MAX_WORKSPACE_RECORDS_PER_STREAM
-                    && records
-                        .iter()
-                        .all(|r| r.entity_type == *entity_type && r.is_valid())
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ExtraRevision {
-    pub library: Uuid,
-    pub id: Uuid,
-    pub parent: Option<Uuid>,
-    pub payload: ExtraPayload,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct ExtraLink {
-    pub revision: Uuid,
-    pub digest: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct QueuedExtraRevision {
-    pub stream: String,
-    pub link: ExtraLink,
-    pub sealed: Vec<u8>,
-}
-
-fn digest_json<T: Serialize + ?Sized>(data: &T) -> Result<String, SyncError> {
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, data).map_err(|_| SyncError::Unavailable)?;
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-pub(super) fn seal_extra_revision(
-    revision: &ExtraRevision,
-    key: &[u8; 32],
-) -> Result<Vec<u8>, SyncError> {
-    let mut nonce = [0; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| SyncError::Unavailable)?;
-    let mut header = EXTRA_REVISION_MAGIC.to_vec();
-    header.push(VERSION);
-    header.extend_from_slice(&nonce);
-    let payload = Zeroizing::new(serde_json::to_vec(revision).map_err(|_| SyncError::Unavailable)?);
-    if header.len() + payload.len() + aead::MAX_TAG_LEN > MAX_EXTRA_REVISION_BYTES {
-        return Err(SyncError::TooLarge);
-    }
-    let aead_key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("AES-256 key length is fixed"),
-    );
-    seal_payload(&aead_key, header, &nonce, payload)
-}
-
-pub(super) fn open_extra_revision(file: &[u8], key: &[u8; 32]) -> Result<ExtraRevision, SyncError> {
-    let prefix = EXTRA_REVISION_MAGIC.len() + 1;
-    let header_len = prefix + NONCE_LEN;
-    if file.len() < header_len + aead::MAX_TAG_LEN || !file.starts_with(EXTRA_REVISION_MAGIC) {
-        return Err(SyncError::InvalidFile);
-    }
-    if file[prefix - 1] != VERSION {
-        return Err(SyncError::UnsupportedVersion);
-    }
-    let (header, payload) = file.split_at(header_len);
-    let aead_key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("AES-256 key length is fixed"),
-    );
-    open_payload(&aead_key, header, &header[prefix..], payload)
-}
-
-pub(super) fn unpublished_extras(
-    scope: SyncScope,
-    links: &BTreeMap<String, ExtraLink>,
-    outbox: &[QueuedExtraRevision],
-    local: &LocalExtras,
-) -> Result<Vec<(String, ExtraPayload, String)>, SyncError> {
-    let mut payloads = Vec::new();
-    if scope.ssh_hosts && (!local.ssh_hosts.is_empty() || links.contains_key("ssh")) {
-        let mut tags = local.ssh_tags.clone();
-        tags.sort_by_key(|t| t.id);
-        let mut hosts = local.ssh_hosts.clone();
-        hosts.sort_by_key(|h| h.id);
-        payloads.push(ExtraPayload::SshCatalog { tags, hosts });
-    }
-    if scope.model_views {
-        for (target, views) in local.views_by_target.values() {
-            payloads.push(ExtraPayload::ModelViews {
-                target: target.clone(),
-                views: views.clone(),
-            });
-        }
-    }
-    if scope.model_relationships {
-        for (target, relationships) in local.relationships_by_target.values() {
-            payloads.push(ExtraPayload::ModelRelationships {
-                target: target.clone(),
-                relationships: relationships.clone(),
-            });
-        }
-    }
-    if scope.workspace_records {
-        for (entity_type, records) in &local.workspace_records_by_type {
-            if !records.is_empty() || links.contains_key(&format!("ws:{entity_type}")) {
-                payloads.push(ExtraPayload::WorkspaceRecords {
-                    entity_type: entity_type.clone(),
-                    records: records.clone(),
-                });
-            }
-        }
-    }
-
-    let mut outgoing = Vec::new();
-    for payload in payloads {
-        let stream = payload.stream_key();
-        let digest = digest_json(&payload)?;
-        let linked = links.get(&stream).is_some_and(|link| link.digest == digest);
-        let queued = outbox
-            .iter()
-            .any(|item| item.stream == stream && item.link.digest == digest);
-        if !linked && !queued {
-            outgoing.push((stream, payload, digest));
-        }
-    }
-    Ok(outgoing)
-}
-
 #[derive(Debug, Default)]
 pub(super) struct ExtraMerge {
     pub rows: Vec<ExtraPreviewRow>,
@@ -1075,89 +918,6 @@ pub(super) struct ExtraMerge {
     pub views: Vec<SavedView>,
     pub relationships: Vec<LogicalRelationship>,
     pub workspace_records: Vec<WorkspaceRecord>,
-    pub seen: BTreeSet<Uuid>,
-    pub links: BTreeMap<String, ExtraLink>,
-}
-
-fn extra_ancestry(
-    id: Uuid,
-    pending: &BTreeMap<Uuid, ExtraRevision>,
-) -> impl Iterator<Item = Uuid> + '_ {
-    std::iter::successors(Some(id), |id| pending.get(id)?.parent).take(pending.len() + 1)
-}
-
-pub(super) fn review_extras(
-    scope: SyncScope,
-    conflict_strategy: SyncConflictStrategy,
-    pending: &BTreeMap<Uuid, ExtraRevision>,
-    local: &LocalExtras,
-    all_profiles: &[DataSourceProfile],
-    origin_lookup: &dyn Fn(Uuid) -> Option<Uuid>,
-) -> Result<ExtraMerge, SyncError> {
-    let parents: BTreeSet<_> = pending.values().filter_map(|rev| rev.parent).collect();
-    let mut merged = ExtraMerge::default();
-    for head in pending.values().filter(|rev| !parents.contains(&rev.id)) {
-        if !head.payload.is_enabled(scope) {
-            continue;
-        }
-        let ancestors: Vec<Uuid> = extra_ancestry(head.id, pending)
-            .filter(|id| pending.contains_key(id))
-            .collect();
-        let stream = head.payload.stream_key();
-        let digest = digest_json(&head.payload)?;
-        let mut applied_stream = true;
-        let mut skipped_conflict = false;
-
-        match &head.payload {
-            ExtraPayload::SshCatalog { tags, hosts } => {
-                skipped_conflict =
-                    merge_ssh_items(tags, hosts, local, conflict_strategy, &mut merged);
-            }
-            ExtraPayload::ModelViews { target, views } => {
-                if let Some(source_id) = resolve_target(target, all_profiles, origin_lookup) {
-                    skipped_conflict =
-                        merge_model_views(source_id, views, local, conflict_strategy, &mut merged);
-                } else {
-                    // Target connection not present on this device yet; keep revision unseen.
-                    applied_stream = false;
-                }
-            }
-            ExtraPayload::ModelRelationships {
-                target,
-                relationships,
-            } => {
-                if let Some(source_id) = resolve_target(target, all_profiles, origin_lookup) {
-                    skipped_conflict = merge_model_relationships(
-                        source_id,
-                        relationships,
-                        local,
-                        conflict_strategy,
-                        &mut merged,
-                    );
-                } else {
-                    applied_stream = false;
-                }
-            }
-            ExtraPayload::WorkspaceRecords { records, .. } => {
-                skipped_conflict =
-                    merge_workspace_records(records, local, conflict_strategy, &mut merged);
-            }
-        }
-
-        if applied_stream {
-            merged.seen.extend(ancestors);
-            if !skipped_conflict {
-                merged.links.insert(
-                    stream,
-                    ExtraLink {
-                        revision: head.id,
-                        digest,
-                    },
-                );
-            }
-        }
-    }
-    Ok(merged)
 }
 
 pub(super) fn merge_ssh_items(
@@ -1196,12 +956,18 @@ pub(super) fn merge_ssh_items(
                 skipped_conflict = true;
                 MergeAction::Unchanged
             }
+            Some(_) if conflict_strategy == SyncConflictStrategy::KeepBoth => MergeAction::Conflict,
             Some(_) => MergeAction::Update,
             None => MergeAction::Add,
         };
         if action != MergeAction::Unchanged {
             let mut updated = host.clone();
-            if let Some(found) = existing {
+            updated.auto_connect_tunnels = false;
+            if action == MergeAction::Conflict {
+                // KeepBoth creates a distinct renamed copy so manual import NEVER overwrites local SSH hosts.
+                updated.id = Uuid::new_v4();
+                updated.name = format!("{} (Imported)", updated.name);
+            } else if let Some(found) = existing {
                 updated.id = found.id;
             }
             merged.ssh_hosts.push(updated);
@@ -1358,6 +1124,7 @@ pub(super) async fn apply_extra_merge(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn merge_workspace_records(
     remote_records: &[PortableWorkspaceRecord],
     local: &LocalExtras,

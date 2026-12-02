@@ -31,6 +31,8 @@ import type {
   ConnectionFolderPreview,
   ConnectionFolderSetup,
   ConnectionFolderStatus,
+  PendingSyncReviewItem,
+  SyncReviewResolution,
   WorkspacePathKind,
   DatabaseSnapshot,
   DomainGroup,
@@ -85,6 +87,9 @@ export class TauriPlatform implements NodalStudioPlatform {
     return listen("nodalstudio-native-close", () => callback(() => {
       void getCurrentWindow().close().catch(() => {});
     }));
+  }
+  onSyncAutoMerged(callback: (count: number) => void): Promise<() => void> {
+    return listen<number>("nodalstudio:sync-auto-merged", (event) => callback(event.payload));
   }
   setWindowThemeBackground(light: boolean): Promise<void> {
     return invoke<void>("set_window_theme_background", { light }).catch(() => {});
@@ -323,6 +328,24 @@ export class TauriPlatform implements NodalStudioPlatform {
   }
   applyConnectionFolderUpdates(token: string): Promise<ConnectionFolderStatus> {
     return invoke("apply_connection_folder_updates", { token });
+  }
+  listSyncPendingReviews(): Promise<PendingSyncReviewItem[]> {
+    return invoke("list_sync_pending_reviews");
+  }
+  resolveSyncPendingReviews(resolutions: SyncReviewResolution[]): Promise<ConnectionFolderStatus> {
+    return invoke("resolve_sync_pending_reviews", { resolutions });
+  }
+  disconnectConnectionFolder(): Promise<ConnectionFolderStatus> {
+    return invoke("disconnect_connection_folder");
+  }
+  changeSyncPassphrase(currentPassphrase: string, newPassphrase: string): Promise<ConnectionFolderStatus> {
+    return invoke("change_sync_passphrase", { currentPassphrase, newPassphrase });
+  }
+  rotateSyncLibraryKey(passphrase: string): Promise<ConnectionFolderStatus> {
+    return invoke("rotate_sync_library_key", { passphrase });
+  }
+  unlockRotatedSyncLibrary(passphrase: string): Promise<ConnectionFolderStatus> {
+    return invoke("unlock_rotated_sync_library", { passphrase });
   }
   pickConnectionFile(): Promise<string | null> {
     return invoke<string | null>("pick_connection_file");

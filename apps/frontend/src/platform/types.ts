@@ -264,6 +264,56 @@ export interface ConnectionFolderPreview extends ConnectionSyncPreview {
   deferredIncoming: boolean;
 }
 
+export type SyncEntityKind =
+  | "connection"
+  | "sshTag"
+  | "sshHost"
+  | "modelView"
+  | "modelRelationship"
+  | "workspaceRecord";
+
+export type SyncReviewReason = "conflict" | "securityBoundary";
+
+export type SyncReviewDecision = "keepLocal" | "keepRemote" | "keepBoth";
+
+export type SyncSecurityWarning =
+  | "connectionEndpointChanged"
+  | "connectionTlsDowngraded"
+  | "connectionSshChanged"
+  | "sshHostEndpointChanged"
+  | "sshProxyOrTunnelsChanged"
+  | "sshAutoConnectRequested"
+  | "agentEndpointHostChanged"
+  | "agentProviderChanged";
+
+export interface SyncFieldDiff {
+  field: string;
+  base?: unknown;
+  local?: unknown;
+  remote?: unknown;
+}
+
+export interface PendingSyncReviewItem {
+  reviewId: string;
+  entityKind: SyncEntityKind;
+  entityId: string;
+  title: string;
+  detail: string;
+  reason: SyncReviewReason;
+  warnings: SyncSecurityWarning[];
+  remoteDeviceName: string;
+  remoteHlc: { wallMs: number; logical: number; deviceId: string };
+  remoteRevId: string;
+  localDeleted: boolean;
+  remoteDeleted: boolean;
+  diffs: SyncFieldDiff[];
+}
+
+export interface SyncReviewResolution {
+  reviewId: string;
+  decision: SyncReviewDecision;
+}
+
 export interface ConnectionFolderStatus {
   folder: string | null;
   provider: ConnectionFolderProvider | null;
@@ -278,6 +328,13 @@ export interface ConnectionFolderStatus {
   scope?: ConnectionSyncScope;
   conflictStrategy?: ConnectionSyncConflictStrategy;
   localCounts?: ConnectionSyncLocalCounts;
+  conflictCount?: number;
+  securityCount?: number;
+  lastAutoMerged?: number;
+  waitingDownloads?: number;
+  ignoredCorruptFiles?: number;
+  keyEpoch?: number | null;
+  deviceName?: string | null;
 }
 
 export interface CaptureSnapshotResult {
@@ -708,6 +765,13 @@ export interface NodalStudioPlatform {
   setConnectionFolderConflictStrategy(strategy: ConnectionSyncConflictStrategy): Promise<ConnectionFolderStatus>;
   previewConnectionFolderUpdates(): Promise<ConnectionFolderPreview>;
   applyConnectionFolderUpdates(token: string): Promise<ConnectionFolderStatus>;
+  listSyncPendingReviews(): Promise<PendingSyncReviewItem[]>;
+  resolveSyncPendingReviews(resolutions: SyncReviewResolution[]): Promise<ConnectionFolderStatus>;
+  disconnectConnectionFolder(): Promise<ConnectionFolderStatus>;
+  changeSyncPassphrase(currentPassphrase: string, newPassphrase: string): Promise<ConnectionFolderStatus>;
+  rotateSyncLibraryKey(passphrase: string): Promise<ConnectionFolderStatus>;
+  unlockRotatedSyncLibrary(passphrase: string): Promise<ConnectionFolderStatus>;
+  onSyncAutoMerged?(callback: (count: number) => void): Promise<() => void>;
   pickConnectionFile(): Promise<string | null>;
   listDataSources(): Promise<DataSourceProfile[]>;
   renameDataSource(sourceId: string, displayName: string): Promise<DataSourceProfile>;

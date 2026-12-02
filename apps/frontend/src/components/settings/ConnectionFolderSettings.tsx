@@ -9,13 +9,16 @@ import type {
   ConnectionFolderStatus,
   ConnectionSyncConflictStrategy,
   ConnectionSyncScope,
+  PendingSyncReviewItem,
+  SyncReviewResolution,
 } from "../../platform/types";
 import { useUpdateBlocker } from "../../platform/update-guard";
+import { rehydrateWorkspaceRecordsFromSqlite } from "../../platform/workspace-records";
 import { ActionIcon } from "../ActionIcon";
 import { ConnectionMergeRows, ExtraMergeRows } from "../ConnectionSync";
 import { connectionSyncError, isValidSyncPassphrase, type ConnectionSyncErrorMessage } from "../connection-sync-messages";
 import { SelectRow, SettingsGroup, SettingsSection, ToggleRow } from "./SettingsControls";
-import { rehydrateWorkspaceRecordsFromSqlite } from "../../platform/workspace-records";
+import { SyncPendingReviewsPanel } from "./SyncPendingReviewsPanel";
 
 const providers = { iCloud: "iCloud Drive", googleDrive: "Google Drive" } as const;
 const providerOptions = Object.entries(providers);
@@ -62,6 +65,12 @@ export function ConnectionFolderSettings({
   const [passphrase, setPassphrase] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [preview, setPreview] = useState<ConnectionFolderPreview>();
+  const [pendingReviews, setPendingReviews] = useState<PendingSyncReviewItem[]>();
+  const [securityPanel, setSecurityPanel] = useState<"none" | "changePassphrase" | "rotateKey" | "disconnect">("none");
+  const [currentPassphrase, setCurrentPassphrase] = useState("");
+  const [newPassphrase, setNewPassphrase] = useState("");
+  const [confirmNewPassphrase, setConfirmNewPassphrase] = useState("");
+  const [unlockInput, setUnlockInput] = useState<{ epoch?: number | null; value: string }>({ value: "" });
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -70,6 +79,13 @@ export function ConnectionFolderSettings({
     && isValidSyncPassphrase(passphrase) && (!createsLibrary || passphrase === confirmation);
   const uiLocked = busy || offline;
   useUpdateBlocker(t("connectionFolder.busy"), busy);
+
+  async function refreshAppData() {
+    await onDataSourcesChanged();
+    await onReload?.();
+    await rehydrateWorkspaceRecordsFromSqlite();
+    window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
+  }
 
   async function run(action: () => Promise<void>) {
     if (busy) return;
@@ -103,6 +119,14 @@ export function ConnectionFolderSettings({
     setError("");
   }
 
+  function resetSecurityForms() {
+    setSecurityPanel("none");
+    setCurrentPassphrase("");
+    setNewPassphrase("");
+    setConfirmNewPassphrase("");
+    setUnlockInput({ value: "" });
+  }
+
   async function inspect(path: string) {
     setLibraries(undefined);
     setLibrary(null);
@@ -134,9 +158,12 @@ export function ConnectionFolderSettings({
     setScopeChoice(next);
     if (typeof platform.setConnectionFolderScope !== "function") return;
     void run(async () => {
-      const updated = await platform.setConnectionFolderScope(next);
-      onStatus(updated);
-      setScopeChoice(undefined);
+      try {
+        const updated = await platform.setConnectionFolderScope(next);
+        onStatus(updated);
+      } finally {
+        if (status?.folder) setScopeChoice(undefined);
+      }
     });
   }
 
@@ -144,14 +171,53 @@ export function ConnectionFolderSettings({
     setConflictChoice(next);
     if (typeof platform.setConnectionFolderConflictStrategy !== "function") return;
     void run(async () => {
-      const updated = await platform.setConnectionFolderConflictStrategy(next);
-      onStatus(updated);
-      setConflictChoice(undefined);
+      try {
+        const updated = await platform.setConnectionFolderConflictStrategy(next);
+        onStatus(updated);
+      } finally {
+        if (status?.folder) setConflictChoice(undefined);
+      }
     });
   }
 
   function scopeDescription(description: string, count?: number): string {
     return count === undefined ? description : `${description} · ${t("connectionFolder.localCount", { count })}`;
+  }
+
+  function openPendingReview() {
+    void run(async () => {
+      if (typeof platform.listSyncPendingReviews === "function") {
+        try {
+          const items = await platform.listSyncPendingReviews();
+          if (items.length > 0) {
+            setPendingReviews(items);
+            return;
+          }
+        } catch {
+          // Fall back to summary preview when per-item review API is unavailable.
+        }
+      }
+      const nextPreview = await platform.previewConnectionFolderUpdates();
+      if (nextPreview.rows.length > 0 || (nextPreview.extraRows?.length ?? 0) > 0) {
+        setPreview(nextPreview);
+      } else {
+        onStatus(await platform.checkConnectionFolder());
+      }
+    });
+  }
+
+  function confirmPerItemResolutions(resolutions: SyncReviewResolution[]) {
+    void run(async () => {
+      const result = await platform.resolveSyncPendingReviews(resolutions).catch((reason: unknown) => {
+        onMergeError?.(connectionSyncError(reason));
+        throw reason;
+      });
+      onMergeError?.(undefined);
+      onStatus(result);
+      setPendingReviews(undefined);
+      setMessage(t("connectionFolder.decisionsApplied"));
+      await refreshAppData();
+    });
   }
 
   function confirm() {
@@ -170,29 +236,127 @@ export function ConnectionFolderSettings({
       onStatus(result);
       resetSetup();
       setMessage(t(input ? "connectionFolder.enabled" : "connectionFolder.merged"));
-      await onDataSourcesChanged();
-      await onReload?.();
-      await rehydrateWorkspaceRecordsFromSqlite();
-      window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
+      await refreshAppData();
+    });
+  }
+
+  function handleDisconnect() {
+    if (typeof platform.disconnectConnectionFolder !== "function") return;
+    void run(async () => {
+      const result = await platform.disconnectConnectionFolder();
+      onMergeError?.(undefined);
+      onStatus(result);
+      resetSecurityForms();
+      setPendingReviews(undefined);
+      setPreview(undefined);
+      setMessage(t("connectionFolder.disconnected"));
+    });
+  }
+
+  function handleChangePassphrase() {
+    if (typeof platform.changeSyncPassphrase !== "function") return;
+    void run(async () => {
+      const result = await platform.changeSyncPassphrase(currentPassphrase, newPassphrase);
+      onStatus(result);
+      resetSecurityForms();
+      setMessage(t("connectionFolder.passphraseChanged"));
+    });
+  }
+
+  function handleRotateKey() {
+    if (typeof platform.rotateSyncLibraryKey !== "function") return;
+    void run(async () => {
+      const result = await platform.rotateSyncLibraryKey(currentPassphrase);
+      onStatus(result);
+      resetSecurityForms();
+      setMessage(t("connectionFolder.keyRotated"));
+    });
+  }
+
+  function handleUnlockRotated() {
+    if (typeof platform.unlockRotatedSyncLibrary !== "function") return;
+    void run(async () => {
+      const result = await platform.unlockRotatedSyncLibrary(unlockPassphrase);
+      onStatus(result);
+      resetSecurityForms();
+      setMessage(t("connectionFolder.unlockedRotated"));
+      await refreshAppData();
     });
   }
 
   const hasConflicts = preview?.rows.some(({ action }) => action === "conflict");
   const syncProblem = !status?.paused && !offline ? status?.problem : null;
+  const keyRotationRequired = syncProblem === "keyRotationRequired";
+  const unlockPassphrase = keyRotationRequired && unlockInput.epoch === status?.keyEpoch ? unlockInput.value : "";
   const mergeProblem = !status?.paused && !offline ? mergeError : undefined;
   const needsAttention = Boolean(syncProblem || mergeProblem);
   const syncActive = !status?.paused && !offline && !needsAttention;
   const errorMessage = error || (mergeError && !busy ? t(mergeError) : "");
+  const inReviewView = Boolean(folder || preview || pendingReviews);
+  const conflictCount = status?.conflictCount ?? 0;
+  const securityCount = status?.securityCount ?? 0;
+  const canSubmitNewPassphrase =
+    Boolean(currentPassphrase.trim())
+    && isValidSyncPassphrase(newPassphrase)
+    && newPassphrase === confirmNewPassphrase;
+
   return <SettingsSection title={t("connectionFolder.title")} description={t("connectionFolder.description")}>
-    {status?.folder && !folder && !preview ? <SettingsGroup title={t("connectionFolder.state")}>
+    {status?.folder && !inReviewView ? <SettingsGroup title={t("connectionFolder.state")}>
       <div className="connection-folder-summary" role="status">
         <strong className="connection-folder-state" data-tone={needsAttention ? "warning" : syncActive ? "positive" : undefined}>
           {needsAttention ? <ActionIcon name="warning" /> : syncActive ? <ActionIcon name="check" /> : null}
           {t(status.paused ? "connectionFolder.paused" : offline ? "settings.offline" : mergeProblem ? "connectionFolder.mergeFailed" : syncProblem ? "connectionFolder.needsAttention" : "connectionFolder.active")}
         </strong>
-        <span className="connection-folder-counts">{t("connectionFolder.counts", { queued: status.queued, pending: status.pending })}</span>
+        <span className="connection-folder-counts">
+          {conflictCount > 0 || securityCount > 0
+            ? t("connectionFolder.pendingSummary", { conflicts: conflictCount, security: securityCount })
+            : t("connectionFolder.counts", { queued: status.queued, pending: status.pending })}
+        </span>
       </div>
+      {status.lastAutoMerged ? (
+        <p className="setting-inline-note">{t("connectionFolder.autoMergedSummary", { count: status.lastAutoMerged })}</p>
+      ) : null}
+      {status.waitingDownloads ? (
+        <p className="setting-inline-note">
+          {t("connectionFolder.waitingDownloads", {
+            count: status.waitingDownloads,
+            provider: providers[status.provider ?? provider],
+          })}
+        </p>
+      ) : null}
+      {status.ignoredCorruptFiles ? (
+        <p className="setting-inline-note">{t("connectionFolder.ignoredCorruptFiles", { count: status.ignoredCorruptFiles })}</p>
+      ) : null}
       {syncProblem ? <p className="setting-inline-note">{t(connectionSyncError(syncProblem))}</p> : null}
+      {syncProblem === "keyRotationRequired" && typeof platform.unlockRotatedSyncLibrary === "function" ? (
+        <form
+          className="connection-folder-form"
+          autoComplete="off"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!isValidSyncPassphrase(unlockPassphrase) || uiLocked) return;
+            handleUnlockRotated();
+          }}
+        >
+          <div className="connection-folder-field">
+            <label>
+              <strong>{t("connectionFolder.passphrase")}</strong>
+              <input
+                type="password"
+                value={unlockPassphrase}
+                disabled={uiLocked}
+                autoComplete="off"
+                onChange={(event) => setUnlockInput({ epoch: status?.keyEpoch, value: event.currentTarget.value })}
+              />
+            </label>
+          </div>
+          <div className="setting-action-row connection-folder-actions">
+            <Button type="submit" variant="primary" disabled={uiLocked || !isValidSyncPassphrase(unlockPassphrase)}>
+              {t("connectionFolder.unlockRotated")}
+            </Button>
+          </div>
+        </form>
+      ) : null}
       {offline && !status.paused ? <p className="setting-inline-note">{t("connectionFolder.offline")}</p> : null}
       {status.lastCheck || status.lastWrite ? <dl className="connection-folder-times">
         {status.lastCheck ? <div className="setting-row">
@@ -217,13 +381,24 @@ export function ConnectionFolderSettings({
           })}>
           {t("connectionFolder.check")}
         </Button>
-        {status.pending > 0 ? <Button variant="primary" disabled={uiLocked || status.paused}
-          onClick={() => void run(async () => setPreview(await platform.previewConnectionFolderUpdates()))}>
-          {t("connectionFolder.review")}
+        {status.pending > 0 ? <Button variant="primary" disabled={uiLocked || status.paused || keyRotationRequired}
+          onClick={openPendingReview}>
+          {conflictCount > 0 || securityCount > 0
+            ? t("connectionFolder.reviewPending", { count: status.pending })
+            : t("connectionFolder.review")}
         </Button> : null}
       </div>
     </SettingsGroup> : null}
-    {!folder && !preview ? <SettingsGroup title={t("connectionFolder.syncScope")}>
+    {pendingReviews ? (
+      <SyncPendingReviewsPanel
+        items={pendingReviews}
+        defaultStrategy={conflictStrategy}
+        busy={uiLocked}
+        onBack={() => { setPendingReviews(undefined); setError(""); }}
+        onConfirm={confirmPerItemResolutions}
+      />
+    ) : null}
+    {!inReviewView ? <SettingsGroup title={t("connectionFolder.syncScope")}>
       <ToggleRow
         label={t("connectionFolder.scopeConnections")}
         description={scopeDescription(t("connectionFolder.scopeConnectionsDescription"), status?.localCounts?.connections)}
@@ -272,7 +447,7 @@ export function ConnectionFolderSettings({
         onChange={(value) => updateConflictStrategy(value as ConnectionSyncConflictStrategy)}
       />
     </SettingsGroup> : null}
-    {!folder && !preview ? <SettingsGroup title={t("connectionFolder.syncFolder")}>
+    {!inReviewView ? <SettingsGroup title={t("connectionFolder.syncFolder")}>
       <SelectRow label={t("connectionFolder.provider")} value={provider} options={providerOptions} disabled={uiLocked}
         onChange={(value) => setProvider(value as ConnectionFolderProvider)} />
       {status?.folder ? <div className="setting-row connection-folder-location">
@@ -287,6 +462,106 @@ export function ConnectionFolderSettings({
           {t(status?.folder ? "connectionFolder.changeFolder" : "connectionFolder.chooseFolder")}
         </Button>
       </div>
+    </SettingsGroup> : null}
+    {status?.folder && !inReviewView ? <SettingsGroup title={t("connectionFolder.securityActionsTitle")}>
+      {status.keyEpoch ? (
+        <p className="setting-inline-note">{t("connectionFolder.keyEpoch", { epoch: status.keyEpoch })}</p>
+      ) : null}
+      {securityPanel === "none" ? (
+        <div className="setting-action-row connection-folder-actions">
+          {typeof platform.changeSyncPassphrase === "function" ? (
+            <Button disabled={uiLocked || keyRotationRequired} onClick={() => setSecurityPanel("changePassphrase")}>
+              {t("connectionFolder.changePassphrase")}
+            </Button>
+          ) : null}
+          {typeof platform.rotateSyncLibraryKey === "function" ? (
+            <Button disabled={uiLocked || keyRotationRequired} onClick={() => setSecurityPanel("rotateKey")}>
+              {t("connectionFolder.rotateKey")}
+            </Button>
+          ) : null}
+          {typeof platform.disconnectConnectionFolder === "function" ? (
+            <Button variant="danger" disabled={busy} onClick={() => setSecurityPanel("disconnect")}>
+              {t("connectionFolder.disconnect")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {securityPanel === "disconnect" ? (
+        <div className="connection-folder-form">
+          <p className="setting-inline-note">{t("connectionFolder.disconnectConfirmHint")}</p>
+          <div className="setting-action-row connection-folder-actions">
+            <Button disabled={busy} onClick={resetSecurityForms}>{t("business.cancel")}</Button>
+            <Button variant="danger" disabled={busy} onClick={handleDisconnect}>
+              {t("connectionFolder.confirmDisconnect")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      {securityPanel === "changePassphrase" ? (
+        <form
+          className="connection-folder-form"
+          autoComplete="off"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!canSubmitNewPassphrase || uiLocked) return;
+            handleChangePassphrase();
+          }}
+        >
+          <div className="connection-folder-passphrases">
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.currentPassphrase")}</strong>
+              <input type="password" value={currentPassphrase} disabled={uiLocked}
+                onChange={(event) => setCurrentPassphrase(event.currentTarget.value)} />
+            </label>
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.newPassphrase")}</strong>
+              <input type="password" value={newPassphrase} disabled={uiLocked} autoComplete="new-password"
+                onChange={(event) => setNewPassphrase(event.currentTarget.value)} />
+            </label>
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.confirmNewPassphrase")}</strong>
+              <input type="password" value={confirmNewPassphrase} disabled={uiLocked} autoComplete="new-password"
+                onChange={(event) => setConfirmNewPassphrase(event.currentTarget.value)} />
+            </label>
+          </div>
+          {newPassphrase && !isValidSyncPassphrase(newPassphrase) ? (
+            <p className="setting-inline-note">{t("connectionFolder.passphraseHint")}</p>
+          ) : null}
+          {confirmNewPassphrase && newPassphrase !== confirmNewPassphrase ? (
+            <p className="settings-operation-error">{t("connectionSync.passphraseMismatch")}</p>
+          ) : null}
+          <div className="setting-action-row connection-folder-actions">
+            <Button disabled={busy} onClick={resetSecurityForms}>{t("business.cancel")}</Button>
+            <Button type="submit" variant="primary" disabled={uiLocked || !canSubmitNewPassphrase}>
+              {t("connectionFolder.changePassphrase")}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+      {securityPanel === "rotateKey" ? (
+        <form
+          className="connection-folder-form"
+          autoComplete="off"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!isValidSyncPassphrase(currentPassphrase) || uiLocked) return;
+            handleRotateKey();
+          }}
+        >
+          <p className="setting-inline-note">{t("connectionFolder.rotateKeyHint")}</p>
+          <label className="connection-folder-field">
+            <strong>{t("connectionFolder.currentPassphrase")}</strong>
+            <input type="password" value={currentPassphrase} disabled={uiLocked}
+              onChange={(event) => setCurrentPassphrase(event.currentTarget.value)} />
+          </label>
+          <div className="setting-action-row connection-folder-actions">
+            <Button disabled={busy} onClick={resetSecurityForms}>{t("business.cancel")}</Button>
+            <Button type="submit" variant="danger" disabled={uiLocked || !isValidSyncPassphrase(currentPassphrase)}>
+              {t("connectionFolder.rotateKey")}
+            </Button>
+          </div>
+        </form>
+      ) : null}
     </SettingsGroup> : null}
     {folder && !preview ? <SettingsGroup title={t("connectionFolder.syncFolder")}>
       <form className="connection-folder-form" autoComplete="off" onSubmit={(event) => {
@@ -324,6 +599,9 @@ export function ConnectionFolderSettings({
                 autoComplete="new-password" onChange={(event) => setConfirmation(event.currentTarget.value)} />
             </label> : null}
           </div>
+          {createsLibrary && confirmation && passphrase !== confirmation ? (
+            <p className="settings-operation-error">{t("connectionSync.passphraseMismatch")}</p>
+          ) : null}
           <div className="setting-action-row connection-folder-actions">
             <Button disabled={busy} onClick={resetSetup}>{t("business.cancel")}</Button>
             <Button type="submit" variant="primary" disabled={uiLocked || !canPreview}>{t("connectionFolder.previewSetup")}</Button>

@@ -76,7 +76,7 @@ import type {
 } from "./platform";
 import { defaultEffectiveSettings } from "./platform";
 import { migrateLegacySettings } from "./settings-migration";
-import { hydrateWorkspaceRecordsFromSqlite } from "./platform/workspace-records";
+import { hydrateWorkspaceRecordsFromSqlite, rehydrateWorkspaceRecordsFromSqlite } from "./platform/workspace-records";
 import { useAvailableUpdate } from "./components/settings/use-available-update";
 import { UpdateBanner } from "./components/settings/UpdateBanner";
 
@@ -527,6 +527,26 @@ export function App() {
       });
     }
   }, [connectionFolder.data, translate]);
+  const syncRefreshRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    if (runtime.data?.kind !== "desktop" || typeof platform.onSyncAutoMerged !== "function") return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void platform.onSyncAutoMerged(() => {
+      if (!active) return;
+      void syncRefreshRef.current();
+      void queryClient.invalidateQueries({ queryKey: ["connection-folder-status"] });
+      void rehydrateWorkspaceRecordsFromSqlite();
+      window.dispatchEvent(new CustomEvent("nodalstudio:ops-sync-updated"));
+    }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [queryClient, runtime.data?.kind]);
   const loadSemantics = useCallback(() => {
     if (!snapshot || activeSemanticSession.current !== semanticSession) return Promise.resolve();
     const request = ++semanticRequest.current;
@@ -611,7 +631,7 @@ export function App() {
     }
   }, [publishNotice, settings.app.notifications, settings.source?.refresh.changeNotifications, snapshot?.sourceId, savedView, historyPreview, translate]);
 
-  function clearOpenDatabase() {
+  const clearOpenDatabase = useCallback(() => {
     setSnapshot(undefined);
     setChangeSet(undefined);
     setHistoryPreview(false);
@@ -626,7 +646,32 @@ export function App() {
     setQueryDraftSeed(undefined);
     setPreflightOpen(false);
     latestWorkspace.current = undefined;
-  }
+  }, [setPreflightOpen]);
+
+  const refreshDataSources = useCallback(async () => {
+    const next = await platform.listDataSources();
+    const openedSourceId = domainWorkspace.current.snapshot?.sourceId;
+    const openedProfile = next.find((profile) => profile.id === openedSourceId);
+    const removedConnection = !openedProfile && dataSources.some((profile) => profile.id === openedSourceId);
+    const removedServer = openedProfile?.serverSourceId
+      && !next.some((profile) => profile.id === openedProfile.serverSourceId && isServerConnection(profile));
+    if (removedConnection || removedServer) {
+      clearOpenDatabase();
+    }
+    setSourcesRevision((current) => current + 1);
+    setDataSources(next);
+  }, [clearOpenDatabase, dataSources]);
+
+  useLayoutEffect(() => {
+    syncRefreshRef.current = async () => {
+      try {
+        await refreshDataSources();
+        await currentSemanticLoader.current?.load();
+      } catch {
+        // Non-fatal: keep active workspace responsive if a background refresh fails transiently.
+      }
+    };
+  }, [refreshDataSources]);
 
   const ddlWorkspace = useRef<{ snapshot: DatabaseSnapshot; targetKey: string; accept: typeof handleCapture } | undefined>(undefined);
   useLayoutEffect(() => {
@@ -2343,19 +2388,7 @@ export function App() {
               snapshot ? recentSnapshots.refetch() : Promise.resolve(),
             ]);
           }}
-          onDataSourcesChanged={async () => {
-            const next = await platform.listDataSources();
-            const openedSourceId = domainWorkspace.current.snapshot?.sourceId;
-            const openedProfile = next.find((profile) => profile.id === openedSourceId);
-            const removedConnection = !openedProfile && dataSources.some((profile) => profile.id === openedSourceId);
-            const removedServer = openedProfile?.serverSourceId
-              && !next.some((profile) => profile.id === openedProfile.serverSourceId && isServerConnection(profile));
-            if (removedConnection || removedServer) {
-              clearOpenDatabase();
-            }
-            setSourcesRevision((current) => current + 1);
-            setDataSources(next);
-          }}
+          onDataSourcesChanged={refreshDataSources}
           onFactoryReset={() => {
             clearQuerySessions();
             clearSavedQueries();
