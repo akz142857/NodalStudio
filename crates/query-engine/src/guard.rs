@@ -1,5 +1,5 @@
 use sqlparser::{
-    ast::{Expr, Query, Select, SetExpr, Statement, Visit, Visitor},
+    ast::{Expr, Query, Select, SetExpr, Statement, UtilityOption, Visit, Visitor},
     dialect::{MySqlDialect, PostgreSqlDialect},
     parser::Parser,
     tokenizer::{Token, Tokenizer, Whitespace},
@@ -8,11 +8,56 @@ use std::ops::ControlFlow;
 
 use crate::QueryError;
 
-/// Accepts exactly one `PostgreSQL` read-only query statement.
+pub(crate) const fn is_safe_mysql_show(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::ShowTables { .. }
+            | Statement::ShowColumns { .. }
+            | Statement::ShowCreate { .. }
+            | Statement::ShowVariables { .. }
+            | Statement::ShowVariable { .. }
+            | Statement::ShowStatus { .. }
+            | Statement::ShowDatabases { .. }
+            | Statement::ShowSchemas { .. }
+            | Statement::ShowCollation { .. }
+            | Statement::ShowCharset(_)
+            | Statement::ShowViews { .. }
+            | Statement::ShowFunctions { .. }
+            | Statement::ShowProcessList { .. }
+            | Statement::ShowObjects(_)
+            | Statement::ShowCatalogs { .. }
+    )
+}
+
+pub(crate) fn has_explain_analyze(analyze: bool, options: Option<&[UtilityOption]>) -> bool {
+    analyze
+        || options.is_some_and(|opts| {
+            opts.iter()
+                .any(|opt| opt.name.value.eq_ignore_ascii_case("ANALYZE"))
+        })
+}
+
+pub(crate) fn validate_postgres_query_ast(query: &Query) -> Result<(), QueryError> {
+    match query.visit(&mut PostgresReadOnly) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+pub(crate) fn validate_mysql_statement_ast(statement: &Statement) -> Result<(), QueryError> {
+    match statement.visit(&mut ReadOnly {
+        allow_values: false,
+    }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+/// Accepts exactly one `PostgreSQL` read-only query or diagnostic statement.
 ///
 /// # Errors
 /// Returns [`QueryError::Validation`] for empty, unparseable, multi-statement, locking,
-/// `SELECT INTO`, DML, DDL, transaction, session, procedure, and copy statements.
+/// `SELECT INTO`, `EXPLAIN ANALYZE`, DML, DDL, transaction, session, procedure, and copy statements.
 pub fn validate_read_only_postgres(sql: &str) -> Result<(), QueryError> {
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
         .map_err(|error| QueryError::Validation(format!("SQL could not be parsed: {error}")))?;
@@ -22,18 +67,46 @@ pub fn validate_read_only_postgres(sql: &str) -> Result<(), QueryError> {
         ));
     }
     match &statements[0] {
-        Statement::Query(query) => validate_query(query),
+        Statement::Query(query) => validate_postgres_query_ast(query),
+        Statement::ShowVariable { .. } => Ok(()),
+        Statement::Explain {
+            analyze,
+            statement,
+            options,
+            ..
+        } => {
+            if has_explain_analyze(*analyze, options.as_deref()) {
+                return Err(QueryError::Validation(
+                    "EXPLAIN ANALYZE is not allowed in read-only Query.".into(),
+                ));
+            }
+            match statement.as_ref() {
+                Statement::Query(query) => validate_postgres_query_ast(query),
+                _ => Err(QueryError::Validation(
+                    "EXPLAIN in read-only Query only supports SELECT and read-only WITH queries."
+                        .into(),
+                )),
+            }
+        }
         _ => Err(QueryError::Validation(
-            "Only SELECT and read-only WITH queries are allowed.".into(),
+            "Only SELECT, read-only WITH, SHOW, and EXPLAIN SELECT queries are allowed.".into(),
         )),
     }
 }
 
-/// Accepts one `MySQL` SELECT/CTE, excluding writes, locks and executable comments.
+/// Accepts one `MySQL` read-only query or diagnostic statement (`SELECT`, `WITH`, `SHOW`,
+/// `DESCRIBE`/`DESC`, or non-mutating `EXPLAIN`), excluding writes, locks, assignments,
+/// and executable comments.
 ///
 /// # Errors
 /// Returns a validation error for SQL outside the read-only Query contract.
 pub fn validate_read_only_mysql(sql: &str) -> Result<(), QueryError> {
+    if crate::sql_risk::contains_mysql_executable_comment(sql) {
+        return Err(QueryError::Validation(
+            "MySQL Query does not allow SELECT INTO, variable assignments, executable comments or optimizer hints."
+                .into(),
+        ));
+    }
     let dialect = MySqlDialect {};
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize()
@@ -58,19 +131,55 @@ pub fn validate_read_only_mysql(sql: &str) -> Result<(), QueryError> {
     }
     let statements = Parser::parse_sql(&dialect, sql).map_err(|_| {
         QueryError::Validation(
-            "MySQL SQL could not be parsed. Use one read-only SELECT or WITH query.".into(),
+            "MySQL SQL could not be parsed. Use one read-only SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN query."
+                .into(),
         )
     })?;
-    if statements.len() != 1 || !matches!(statements[0], Statement::Query(_)) {
+    if statements.len() != 1 {
         return Err(QueryError::Validation(
-            "Exactly one read-only SELECT or WITH query is allowed.".into(),
+            "Exactly one read-only SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN statement is allowed."
+                .into(),
         ));
     }
-    match statements.visit(&mut ReadOnly {
-        allow_values: false,
-    }) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(error) => Err(error),
+    match &statements[0] {
+        Statement::Query(_) | Statement::ExplainTable { .. } => {}
+        Statement::Explain {
+            analyze,
+            statement,
+            options,
+            ..
+        } => {
+            if has_explain_analyze(*analyze, options.as_deref()) {
+                return Err(QueryError::Validation(
+                    "EXPLAIN ANALYZE is not allowed in read-only Query.".into(),
+                ));
+            }
+            if !matches!(statement.as_ref(), Statement::Query(_)) {
+                return Err(QueryError::Validation(
+                    "EXPLAIN in read-only Query only supports SELECT and read-only WITH queries."
+                        .into(),
+                ));
+            }
+        }
+        stmt if is_safe_mysql_show(stmt) => {}
+        _ => {
+            return Err(QueryError::Validation(
+                "Exactly one read-only SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN statement is allowed."
+                    .into(),
+            ));
+        }
+    }
+    validate_mysql_statement_ast(&statements[0])
+}
+
+struct PostgresReadOnly;
+impl Visitor for PostgresReadOnly {
+    type Break = QueryError;
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<QueryError> {
+        match validate_query_with_values(query, false) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
     }
 }
 
@@ -104,10 +213,6 @@ impl Visitor for ReadOnly {
         }
         ControlFlow::Continue(())
     }
-}
-
-fn validate_query(query: &Query) -> Result<(), QueryError> {
-    validate_query_with_values(query, false)
 }
 
 fn validate_query_with_values(query: &Query, allow_values: bool) -> Result<(), QueryError> {
@@ -290,12 +395,83 @@ mod tests {
             "SELECT (SELECT id FROM users FOR UPDATE)",
             "SELECT * FROM (SELECT * FROM users FOR SHARE) AS nested",
             "SELECT 1 /*! INTO OUTFILE '/tmp/unsafe' */",
+            "SELECT /*!50000 1 */",
             "SELECT /*+ MAX_EXECUTION_TIME(0) */ 1",
             "SELECT 1 /*M! INTO OUTFILE '/tmp/unsafe' */",
             "SELECT GET_LOCK('lock', 10)",
             "SELECT LOAD_FILE('/tmp/secret')",
+            "EXPLAIN DELETE FROM users",
+            "EXPLAIN UPDATE users SET name = 'x'",
+            "EXPLAIN INSERT INTO users VALUES (1)",
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "EXPLAIN ANALYZE UPDATE users SET name = 'x' WHERE id = 1",
+            "EXPLAIN SELECT * FROM users FOR UPDATE",
+            "EXPLAIN SELECT LOAD_FILE('/etc/passwd')",
+            "SHOW TABLES; DROP TABLE users",
+            "SHOW TABLES WHERE GET_LOCK('x', 1) = 1",
         ] {
             assert!(validate_read_only_mysql(sql).is_err(), "accepted {sql}");
+        }
+    }
+
+    #[test]
+    fn accepts_safe_diagnostic_statements_in_mysql_and_postgres() {
+        for sql in [
+            "SHOW TABLES",
+            "SHOW FULL TABLES",
+            "SHOW DATABASES",
+            "SHOW COLUMNS FROM users",
+            "SHOW CREATE TABLE users",
+            "SHOW VARIABLES LIKE 'time_zone'",
+            "SHOW STATUS LIKE 'Threads%'",
+            "DESCRIBE users",
+            "DESC users",
+            "EXPLAIN SELECT * FROM users WHERE id = 1",
+            "EXPLAIN FORMAT=JSON SELECT * FROM users",
+            "EXPLAIN WITH cte AS (SELECT 1 AS id) SELECT id FROM cte",
+        ] {
+            assert!(
+                validate_read_only_mysql(sql).is_ok(),
+                "rejected mysql {sql}"
+            );
+        }
+
+        for sql in [
+            "SHOW timezone",
+            "SHOW server_version",
+            "SHOW search_path",
+            "EXPLAIN SELECT * FROM users WHERE id = 1",
+            "EXPLAIN (FORMAT JSON, VERBOSE) SELECT * FROM users",
+            "EXPLAIN WITH cte AS (SELECT 1 AS id) SELECT id FROM cte",
+        ] {
+            assert!(
+                validate_read_only_postgres(sql).is_ok(),
+                "rejected postgres {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_explain_and_nested_mutations_in_postgres() {
+        for sql in [
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN (ANALYZE) SELECT 1",
+            "EXPLAIN (ANALYZE TRUE, BUFFERS) SELECT 1",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "EXPLAIN DELETE FROM users",
+            "EXPLAIN UPDATE users SET name = 'x'",
+            "EXPLAIN INSERT INTO users VALUES (1)",
+            "EXPLAIN SELECT * FROM users FOR UPDATE",
+            "EXPLAIN SELECT * INTO copied FROM users",
+            "EXPLAIN WITH d AS (DELETE FROM users RETURNING id) SELECT * FROM d",
+            "SELECT (SELECT id FROM users FOR UPDATE)",
+            "SHOW timezone; SET ROLE admin",
+        ] {
+            assert!(
+                validate_read_only_postgres(sql).is_err(),
+                "accepted postgres {sql}"
+            );
         }
     }
 }

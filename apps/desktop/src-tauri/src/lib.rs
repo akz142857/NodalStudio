@@ -149,13 +149,22 @@ const CLOUD_REFRESH_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.cloud.re
 const AI_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.ai";
 const RETIRED_MODEL_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.model";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveQueryKind {
+    Read,
+    Write,
+}
+
+type ActiveQueryEntry = (Uuid, CancellationToken, ActiveQueryKind);
+
 #[derive(Clone)]
 struct AppState {
     store: LocalSnapshotStore,
     ai_limiter: Arc<Semaphore>,
     snapshot_captures: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
     cloud_operations: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
-    active_queries: Arc<Mutex<HashMap<Uuid, (Uuid, CancellationToken)>>>,
+    active_queries: Arc<Mutex<HashMap<Uuid, ActiveQueryEntry>>>,
+    write_gates: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
     sessions: ConnectionSessions,
 }
 
@@ -1546,6 +1555,15 @@ async fn snapshot_capture_gate(state: &AppState, source_id: Uuid) -> Arc<Semapho
     )
 }
 
+pub(crate) async fn source_write_gate(state: &AppState, source_id: Uuid) -> Arc<Semaphore> {
+    let mut gates = state.write_gates.lock().await;
+    Arc::clone(
+        gates
+            .entry(source_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(1))),
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 async fn capture_snapshot_using(
     input: CaptureSnapshotInput,
@@ -2484,6 +2502,7 @@ pub fn run() {
                 snapshot_captures: Arc::new(Mutex::new(HashMap::new())),
                 cloud_operations: Arc::new(Mutex::new(HashMap::new())),
                 active_queries: Arc::new(Mutex::new(HashMap::new())),
+                write_gates: Arc::new(Mutex::new(HashMap::new())),
             });
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
@@ -2681,6 +2700,8 @@ pub fn run() {
                 capture_postgres_snapshot,
                 execute_readonly_query,
                 execute_table_preview_query,
+                classify_sql_statement,
+                execute_write_sql,
                 table_ddl::read_table_ddl,
                 table_row_counts::read_table_row_counts,
                 sqlite_source::load_sqlite_table,
@@ -3015,6 +3036,7 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
             sessions: ConnectionSessions::default(),
         };
         let id = Uuid::new_v4();
@@ -3062,6 +3084,7 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
             sessions: ConnectionSessions::default(),
         };
         let initial_time = Utc::now() - chrono::Duration::minutes(5);

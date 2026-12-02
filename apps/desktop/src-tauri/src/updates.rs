@@ -630,6 +630,7 @@ pub async fn install_update(
         if selected.manual { return Err("This build requires manual installation from GitHub Releases.".into()); }
         if exports.has_active_jobs()
             || !state.active_queries.lock().await.is_empty()
+            || state.write_gates.lock().await.values().any(|s| s.available_permits() == 0)
             || state.snapshot_captures.lock().await.values().any(|s| s.available_permits() == 0)
             || state.cloud_operations.lock().await.values().any(|s| s.available_permits() == 0)
             || state.ai_limiter.available_permits() < 840 {

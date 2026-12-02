@@ -484,6 +484,7 @@ export function DatabaseWorkbench({
             runtimeKind={runtimeKind}
             settings={settings}
             semantics={semantics}
+            connectionName={activeProfile?.displayName}
             connectionRevision={activeProfile?.updatedAt}
             onOpenAiSettings={onOpenAiSettings}
             onLocateTable={onLocateTable}
@@ -493,6 +494,8 @@ export function DatabaseWorkbench({
             ddlTarget={ddlTarget}
             connectionEnvironment={connectionEnvironment}
             readOnlyLock={readOnlyLock}
+            writeMode={activeTab.writeMode}
+            onWriteModeChange={(writeMode) => store.getState().updateSqlTab(sourceId, activeTab.id, { writeMode })}
             onSchemaDdlCommitted={onSchemaDdlCommitted}
             savedQueries={savedQueries}
             onSaveQuery={onSaveQuery}

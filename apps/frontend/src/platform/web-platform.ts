@@ -262,6 +262,14 @@ export class WebPlatform implements NodalStudioPlatform {
     return Promise.reject(new Error("Query execution requires the desktop app."));
   }
 
+  classifySqlStatement(): Promise<never> {
+    return Promise.reject(new Error("SQL classification and write execution require the desktop app."));
+  }
+
+  executeWriteSql(): Promise<never> {
+    return Promise.reject(new Error("Controlled write SQL execution requires the desktop app."));
+  }
+
   readTableRowCounts(): Promise<[]> { return Promise.resolve([]); }
 
   executeSchemaDdl(): Promise<never> { return Promise.reject(new Error("Manual DDL requires the desktop app.")); }

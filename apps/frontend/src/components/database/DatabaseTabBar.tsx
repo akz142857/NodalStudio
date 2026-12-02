@@ -169,6 +169,11 @@ export function DatabaseTabBar({
         {tabs.map((tab) => {
           const active = tab.id === activeTabId;
           const dirty = tabIsDirty(tab);
+          const writeArmed = tab.kind === "sql"
+            && tab.writeMode
+            && !readOnlyLock
+            && tab.origin?.kind !== "project"
+            && tab.origin?.kind !== "unavailable";
           const title = formatDatabaseTabTitle(tab, aiCanvasLabel);
           const tooltip = tooltipForTab(tab, aiCanvasLabel);
           return (
@@ -179,6 +184,7 @@ export function DatabaseTabBar({
               data-active={active || undefined}
               data-preview={tab.preview || undefined}
               data-dirty={dirty || undefined}
+              data-write-mode={writeArmed || undefined}
               onContextMenu={(event) => openContextMenu(event, tab)}
               onAuxClick={(event) => {
                 if (event.button === 1) {
@@ -205,6 +211,15 @@ export function DatabaseTabBar({
                 </span>
                 <span className="db-workbench-tab-title">{title}</span>
               </button>
+              {writeArmed ? (
+                <span
+                  className="db-tab-write-badge"
+                  title={t("writeSql.tabWriteModeTooltip")}
+                  aria-label={t("writeSql.tabWriteModeBadge")}
+                >
+                  {t("writeSql.tabWriteModeShort")}
+                </span>
+              ) : null}
               {dirty ? (
                 <span
                   className="db-tab-dirty-dot"

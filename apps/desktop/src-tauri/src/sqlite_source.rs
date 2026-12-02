@@ -460,16 +460,9 @@ pub async fn query(
         .map_err(|e| query_command_error(id, e))?;
     let token = CancellationToken::new();
     let _cancel_on_drop = token.clone().drop_guard();
-    {
-        let mut active = state.active_queries.lock().await;
-        if active.contains_key(&id) || active.values().any(|(source, _)| *source == profile.id) {
-            return Err(query_command_error(
-                id,
-                QueryError::Validation("A query is already running for this data source.".into()),
-            ));
-        }
-        active.insert(id, (profile.id, token.clone()));
-    }
+    crate::commands::query::register_active_read_query(state, profile.id, id, token.clone())
+        .await
+        .map_err(|e| query_command_error(id, e))?;
     if let Some(channel) = on_registered {
         let _ = channel.send(());
     }
@@ -605,6 +598,7 @@ mod tests {
             snapshot_captures: std::sync::Arc::default(),
             cloud_operations: std::sync::Arc::default(),
             active_queries: std::sync::Arc::default(),
+            write_gates: std::sync::Arc::default(),
         }
     }
     fn query_request(sql: &str) -> ExecuteQueryRequest {

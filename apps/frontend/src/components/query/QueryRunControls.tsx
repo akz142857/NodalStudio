@@ -6,13 +6,15 @@ import { focusMenuItem } from "../popup-layout";
 
 const actionLabels = {
   query: "queryExecution.runQuery",
+  write: "writeSql.runWrite",
   ddl: "queryExecution.reviewDdl",
   hint: "queryExecution.showHint",
 } as const;
-const actionIcons = { query: "play", ddl: "codeDocument", hint: "info" } as const;
+const actionIcons = { query: "play", write: "play", ddl: "codeDocument", hint: "info" } as const;
 
 interface Actions {
   action: keyof typeof actionLabels;
+  writeMode?: boolean;
   executing: boolean;
   disabled: boolean;
   disabledReason?: string;
@@ -44,7 +46,7 @@ export function QueryRunControls(props: Actions) {
   }, [open]);
   function perform(action: () => void) { setOpen(false); trigger.current?.focus({ preventScroll: true }); action(); }
   return <div className="query-execution-controls" role="group" aria-label={bt("business.queryExecution")} ref={root}
-    data-executing={props.executing || undefined} data-unavailable={props.disabled && !props.executing || undefined}
+    data-executing={props.executing || undefined} data-unavailable={props.disabled && !props.executing || undefined} data-write-mode={props.writeMode || undefined}
     onBlur={(event) => { if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(false); }} onKeyDown={(event) => {
     if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus({ preventScroll: true }); }
   }}>

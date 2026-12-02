@@ -1,7 +1,119 @@
-//! Read-only query execution, cancellation and query history commands.
+//! Read-only & controlled write query execution, cancellation, risk classification, and history commands.
 
 #[allow(clippy::wildcard_imports)]
 use crate::*;
+
+use query_engine::{
+    sql_risk::{SqlClassificationReport, SqlDialectKind, SqlRiskLevel},
+    write_sql::{
+        WriteSqlBatchOutcome, WriteSqlError, WriteSqlStatementResult, execute_write_sql_mysql,
+        execute_write_sql_postgres,
+    },
+};
+use schema_model::ConnectionEnvironment;
+use snapshot_store::{
+    WriteAuditLogEntry, WriteAuditOperationKind, WriteAuditRiskLevel, WriteAuditStatus,
+};
+
+/// Maximum concurrent read-only / table-browse queries permitted per data source.
+pub(crate) const MAX_CONCURRENT_READS_PER_SOURCE: usize = 4;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClassifySqlInput {
+    pub source_id: Uuid,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExecuteWriteSqlInput {
+    pub query_id: Uuid,
+    pub source_id: Uuid,
+    pub database_type: DatabaseType,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub username: String,
+    pub profile_updated_at: chrono::DateTime<Utc>,
+    pub sql: String,
+    pub acknowledged_risk: SqlRiskLevel,
+    #[serde(default)]
+    pub confirmation_input: Option<String>,
+    #[serde(default = "default_rollback_on_error")]
+    pub rollback_on_error: bool,
+    #[serde(default = "default_write_row_limit")]
+    pub row_limit: u32,
+    #[serde(default = "default_write_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+const fn default_rollback_on_error() -> bool {
+    true
+}
+
+const fn default_write_row_limit() -> u32 {
+    query_engine::DEFAULT_ROW_LIMIT
+}
+
+const fn default_write_timeout_ms() -> u64 {
+    query_engine::DEFAULT_TIMEOUT_MS
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WriteSqlExecutionResult {
+    pub query_id: Uuid,
+    pub highest_risk: SqlRiskLevel,
+    pub contains_ddl: bool,
+    pub classification: SqlClassificationReport,
+    pub statements: Vec<WriteSqlStatementResult>,
+    pub total_rows_affected: u64,
+    pub duration_ms: u64,
+    pub rolled_back: bool,
+    pub ddl_refreshed: bool,
+    pub refreshed_capture: Option<Box<CaptureSnapshotResult>>,
+    pub refresh_error: Option<String>,
+}
+
+pub(crate) async fn register_active_read_query(
+    state: &AppState,
+    source_id: Uuid,
+    query_id: Uuid,
+    cancellation: CancellationToken,
+) -> Result<(), QueryError> {
+    let mut active = state.active_queries.lock().await;
+    if active.contains_key(&query_id) {
+        return Err(QueryError::Validation(
+            "A query with this identifier is already running.".into(),
+        ));
+    }
+    let active_reads = active
+        .values()
+        .filter(|(sid, _, kind)| *sid == source_id && *kind == ActiveQueryKind::Read)
+        .count();
+    if active_reads >= MAX_CONCURRENT_READS_PER_SOURCE {
+        return Err(QueryError::Validation(format!(
+            "Up to {MAX_CONCURRENT_READS_PER_SOURCE} concurrent read queries are allowed for this data source."
+        )));
+    }
+    active.insert(query_id, (source_id, cancellation, ActiveQueryKind::Read));
+    Ok(())
+}
+
+async fn register_active_write_query(
+    state: &AppState,
+    source_id: Uuid,
+    query_id: Uuid,
+    cancellation: CancellationToken,
+) -> Result<(), String> {
+    let mut active = state.active_queries.lock().await;
+    if active.contains_key(&query_id) {
+        return Err("A query with this identifier is already running.".to_owned());
+    }
+    active.insert(query_id, (source_id, cancellation, ActiveQueryKind::Write));
+    Ok(())
+}
 
 #[tauri::command]
 pub(crate) async fn execute_readonly_query(
@@ -70,20 +182,9 @@ async fn run_readonly_query_with_handoff(
     }
     .map_err(|error| query_command_error(query_id, error))?;
     let cancellation = CancellationToken::new();
-    {
-        let mut active = state.active_queries.lock().await;
-        if active.contains_key(&query_id)
-            || active
-                .values()
-                .any(|(source_id, _)| *source_id == input.source_id)
-        {
-            return Err(query_command_error(
-                query_id,
-                QueryError::Validation("A query is already running for this data source.".into()),
-            ));
-        }
-        active.insert(query_id, (input.source_id, cancellation.clone()));
-    }
+    register_active_read_query(state, input.source_id, query_id, cancellation.clone())
+        .await
+        .map_err(|error| query_command_error(query_id, error))?;
     let _cancel_on_drop = cancellation.clone().drop_guard();
     if let Some(channel) = on_registered {
         let _ = channel.send(());
@@ -104,6 +205,383 @@ async fn run_readonly_query_with_handoff(
     })
     .await
     .map_err(|_| query_command_error(query_id, QueryError::Internal))?
+}
+
+#[tauri::command]
+pub(crate) async fn classify_sql_statement(
+    input: ClassifySqlInput,
+    state: State<'_, AppState>,
+) -> Result<SqlClassificationReport, String> {
+    classify_sql_for_state(&state, input).await
+}
+
+async fn classify_sql_for_state(
+    state: &AppState,
+    input: ClassifySqlInput,
+) -> Result<SqlClassificationReport, String> {
+    let profile = state
+        .store
+        .get_data_source(input.source_id)
+        .await
+        .map_err(safe_store_error)?
+        .ok_or_else(|| "The selected data source no longer exists.".to_owned())?;
+    let dialect = match profile.database_type {
+        DatabaseType::PostgreSql => SqlDialectKind::PostgreSql,
+        DatabaseType::MySql => SqlDialectKind::MySql,
+        DatabaseType::Sqlite => {
+            return Err(
+                "Controlled write SQL mode is only available for PostgreSQL and MySQL connections."
+                    .to_owned(),
+            );
+        }
+    };
+    let is_production = profile.environment == Some(ConnectionEnvironment::Production);
+    query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
+        .map_err(|error| error.public_message())
+}
+
+#[tauri::command]
+pub(crate) async fn execute_write_sql(
+    input: ExecuteWriteSqlInput,
+    state: State<'_, AppState>,
+    on_registered: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
+) -> Result<WriteSqlExecutionResult, String> {
+    let on_registered = on_registered.map(|channel| channel.channel_on(webview));
+    run_write_sql(&state, input, on_registered).await
+}
+
+const fn map_audit_risk(risk: SqlRiskLevel) -> WriteAuditRiskLevel {
+    match risk {
+        SqlRiskLevel::Safe => WriteAuditRiskLevel::Safe,
+        SqlRiskLevel::Medium => WriteAuditRiskLevel::Medium,
+        SqlRiskLevel::High => WriteAuditRiskLevel::High,
+    }
+}
+
+async fn run_write_sql(
+    state: &AppState,
+    input: ExecuteWriteSqlInput,
+    on_registered: Option<tauri::ipc::Channel<()>>,
+) -> Result<WriteSqlExecutionResult, String> {
+    if input.database_type == DatabaseType::Sqlite {
+        return Err(
+            "Controlled write SQL mode is only available for PostgreSQL and MySQL connections. Use the local SQLite tools instead."
+                .to_owned(),
+        );
+    }
+    if input.row_limit == 0 || input.row_limit > query_engine::MAX_ROW_LIMIT {
+        return Err(format!(
+            "Row limit must be between 1 and {}.",
+            query_engine::MAX_ROW_LIMIT
+        ));
+    }
+    if input.timeout_ms == 0 || input.timeout_ms > query_engine::MAX_TIMEOUT_MS {
+        return Err(format!(
+            "Timeout must be between 1 and {} milliseconds.",
+            query_engine::MAX_TIMEOUT_MS
+        ));
+    }
+
+    let write_gate = crate::source_write_gate(state, input.source_id).await;
+    let write_permit = write_gate.try_acquire_owned().map_err(|_| {
+        "Another write operation is already running for this data source. Wait for it to finish before retrying."
+            .to_owned()
+    })?;
+
+    let target = crate::write_guard::WriteTargetFingerprint {
+        source_id: input.source_id,
+        database_type: input.database_type,
+        host: input.host.clone(),
+        port: input.port,
+        database: input.database.clone(),
+        username: input.username.clone(),
+        profile_updated_at: input.profile_updated_at,
+    };
+    let profile = crate::write_guard::verify_network_write_allowed(state, &target).await?;
+
+    let dialect = match profile.database_type {
+        DatabaseType::PostgreSql => SqlDialectKind::PostgreSql,
+        DatabaseType::MySql => SqlDialectKind::MySql,
+        DatabaseType::Sqlite => {
+            return Err(
+                "Controlled write SQL mode is only available for PostgreSQL and MySQL connections."
+                    .to_owned(),
+            );
+        }
+    };
+    let is_production = profile.environment == Some(ConnectionEnvironment::Production);
+    let report =
+        query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
+            .map_err(|error| error.public_message())?;
+
+    if input.acknowledged_risk < report.highest_risk {
+        return Err(format!(
+            "Explicit confirmation for {:?} risk SQL is required before execution.",
+            report.highest_risk
+        ));
+    }
+    if report.requires_target_confirmation {
+        let expected = profile.database.as_str();
+        let provided = input.confirmation_input.as_deref().map(str::trim);
+        if provided != Some(expected) {
+            return Err(format!(
+                "High-risk SQL on a production database requires typing the target database name ({expected}) to confirm."
+            ));
+        }
+    }
+
+    connection_credentials::require_binding(&profile)?;
+
+    let query_id = input.query_id;
+    let cancellation = CancellationToken::new();
+    register_active_write_query(state, profile.id, query_id, cancellation.clone()).await?;
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    if let Some(channel) = on_registered {
+        let _ = channel.send(());
+    }
+
+    let state_owned = state.clone();
+    tokio::spawn(async move {
+        let _write_permit = write_permit;
+        let result =
+            execute_write_sql_owned(&state_owned, profile, target, input, report, cancellation)
+                .await;
+        state_owned.active_queries.lock().await.remove(&query_id);
+        result
+    })
+    .await
+    .map_err(|_| "Unable to complete the write SQL operation.".to_owned())?
+}
+
+async fn execute_write_sql_batch(
+    pool: &DatabasePool,
+    database: &str,
+    report: &SqlClassificationReport,
+    input: &ExecuteWriteSqlInput,
+    cancellation: &CancellationToken,
+) -> Result<WriteSqlBatchOutcome, WriteSqlError> {
+    match pool {
+        DatabasePool::MySql(pool) => {
+            execute_write_sql_mysql(
+                pool,
+                database,
+                report,
+                input.row_limit,
+                input.timeout_ms,
+                input.rollback_on_error,
+                cancellation,
+            )
+            .await
+        }
+        DatabasePool::Postgres(pool) => {
+            execute_write_sql_postgres(
+                pool,
+                report,
+                input.row_limit,
+                input.timeout_ms,
+                input.rollback_on_error,
+                cancellation,
+            )
+            .await
+        }
+    }
+}
+
+struct WriteSqlAuditTemplate {
+    source_id: Uuid,
+    executed_at: String,
+    risk_level: WriteAuditRiskLevel,
+    summary: String,
+    statement_preview: Option<String>,
+}
+
+impl WriteSqlAuditTemplate {
+    fn new(profile: &DataSourceProfile, report: &SqlClassificationReport, sql: &str) -> Self {
+        Self {
+            source_id: profile.id,
+            executed_at: Utc::now().to_rfc3339(),
+            risk_level: map_audit_risk(report.highest_risk),
+            summary: format!(
+                "Write SQL on {} ({} statement{})",
+                profile.database,
+                report.statement_count,
+                if report.statement_count == 1 { "" } else { "s" }
+            ),
+            statement_preview: Some(crate::write_guard::truncate_statement_preview(
+                sql,
+                crate::write_guard::DEFAULT_STATEMENT_PREVIEW_MAX_CHARS,
+            )),
+        }
+    }
+
+    fn entry(
+        &self,
+        status: WriteAuditStatus,
+        rows_affected: Option<u64>,
+        duration_ms: u64,
+        error_message: Option<String>,
+    ) -> WriteAuditLogEntry {
+        WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id: self.source_id,
+            executed_at: self.executed_at.clone(),
+            operation_kind: WriteAuditOperationKind::WriteSql,
+            risk_level: self.risk_level,
+            summary: self.summary.clone(),
+            statement_preview: self.statement_preview.clone(),
+            rows_affected,
+            duration_ms,
+            status,
+            error_message,
+        }
+    }
+}
+
+async fn execute_write_sql_owned(
+    state: &AppState,
+    profile: DataSourceProfile,
+    target: crate::write_guard::WriteTargetFingerprint,
+    input: ExecuteWriteSqlInput,
+    report: SqlClassificationReport,
+    cancellation: CancellationToken,
+) -> Result<WriteSqlExecutionResult, String> {
+    let started = std::time::Instant::now();
+    let audit = WriteSqlAuditTemplate::new(&profile, &report, &input.sql);
+
+    let session = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            crate::write_guard::record_write_audit(
+                state,
+                audit.entry(WriteAuditStatus::Cancelled, None, elapsed, Some("Execution was cancelled.".to_owned())),
+            ).await;
+            return Err("Execution was cancelled.".to_owned());
+        }
+        prepared = prepare_read_session(state, &profile, None) => match prepared {
+            Ok(session) => session,
+            Err(error) => {
+                let message = error.public_message();
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                crate::write_guard::record_write_audit(
+                    state,
+                    audit.entry(WriteAuditStatus::Failed, None, elapsed, Some(message.clone())),
+                ).await;
+                return Err(message);
+            }
+        },
+    };
+
+    let outcome = execute_write_sql_batch(
+        &session.pool,
+        &profile.database,
+        &report,
+        &input,
+        &cancellation,
+    )
+    .await;
+
+    match outcome {
+        Ok(batch) => {
+            crate::write_guard::record_write_audit(
+                state,
+                audit.entry(
+                    WriteAuditStatus::Succeeded,
+                    Some(batch.total_rows_affected),
+                    batch.duration_ms,
+                    None,
+                ),
+            )
+            .await;
+            state.active_queries.lock().await.remove(&input.query_id);
+            let (ddl_refreshed, refreshed_capture, refresh_error) = if report.contains_ddl {
+                match refresh_snapshot_after_write_ddl(state, &profile, &target, &session.pool)
+                    .await
+                {
+                    Ok(capture) => (true, Some(Box::new(capture)), None),
+                    Err(message) => (false, None, Some(message)),
+                }
+            } else {
+                (false, None, None)
+            };
+            Ok(WriteSqlExecutionResult {
+                query_id: input.query_id,
+                highest_risk: report.highest_risk,
+                contains_ddl: report.contains_ddl,
+                classification: report,
+                statements: batch.statements,
+                total_rows_affected: batch.total_rows_affected,
+                duration_ms: batch.duration_ms,
+                rolled_back: batch.rolled_back,
+                ddl_refreshed,
+                refreshed_capture,
+                refresh_error,
+            })
+        }
+        Err(error) => {
+            let status = if error.is_cancelled() {
+                WriteAuditStatus::Cancelled
+            } else if error.rolled_back() {
+                WriteAuditStatus::RolledBack
+            } else {
+                WriteAuditStatus::Failed
+            };
+            let message = error.to_string();
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            crate::write_guard::record_write_audit(
+                state,
+                audit.entry(status, None, elapsed, Some(message.clone())),
+            )
+            .await;
+            Err(message)
+        }
+    }
+}
+
+async fn refresh_snapshot_after_write_ddl(
+    state: &AppState,
+    profile: &DataSourceProfile,
+    target: &crate::write_guard::WriteTargetFingerprint,
+    pool: &DatabasePool,
+) -> Result<CaptureSnapshotResult, String> {
+    let gate = crate::snapshot_capture_gate(state, profile.id).await;
+    let _permit = tokio::time::timeout(Duration::from_secs(15), gate.acquire_owned())
+        .await
+        .map_err(|_| "A database snapshot is still being captured. Refresh manually.".to_owned())?
+        .map_err(|_| "Unable to lock the schema workspace for refresh.".to_owned())?;
+    let settings = state
+        .store
+        .get_data_source_settings(profile.id)
+        .await
+        .map_err(safe_store_error)?;
+    let timeout = Duration::from_secs(u64::from(settings.refresh.introspection_timeout_seconds));
+    let snapshot = match pool {
+        DatabasePool::MySql(pool) => {
+            tokio::time::timeout(timeout, mysql_adapter::inspect_schema(pool, profile.id))
+                .await
+                .map_err(|_| "MySQL introspection timed out after DDL.".to_owned())?
+                .map_err(crate::safe_mysql_error)?
+        }
+        DatabasePool::Postgres(pool) => {
+            tokio::time::timeout(timeout, postgres_adapter::inspect_schema(pool, profile.id))
+                .await
+                .map_err(|_| "PostgreSQL introspection timed out after DDL.".to_owned())?
+                .map_err(crate::safe_connection_error)?
+        }
+    };
+    let latest_profile = state
+        .store
+        .get_data_source(target.source_id)
+        .await
+        .map_err(safe_store_error)?
+        .filter(|candidate| target.matches_profile(candidate))
+        .ok_or("The selected database connection changed after the statement completed.")?;
+    state
+        .store
+        .save_captured_snapshot_for(&latest_profile, &snapshot)
+        .await
+        .map_err(safe_store_error)
 }
 
 async fn run_network_query(
@@ -260,8 +738,12 @@ pub(crate) async fn cancel_query(
     input: QueryIdInput,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    cancel_query_for_state(&state, input.query_id).await
+}
+
+async fn cancel_query_for_state(state: &AppState, query_id: Uuid) -> Result<bool, String> {
     let active = state.active_queries.lock().await;
-    let Some((_, cancellation)) = active.get(&input.query_id) else {
+    let Some((_, cancellation, _)) = active.get(&query_id) else {
         return Ok(false);
     };
     cancellation.cancel();
@@ -310,5 +792,337 @@ pub(crate) fn query_command_error(query_id: Uuid, error: QueryError) -> QueryCom
         query_id,
         kind: error.kind().into(),
         message: error.public_message(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write_guard::READ_ONLY_LOCK_MESSAGE;
+    use schema_model::{ConnectionSecurity, SslMode};
+    use snapshot_store::LocalSnapshotStore;
+
+    fn sample_profile(
+        database_type: DatabaseType,
+        environment: Option<ConnectionEnvironment>,
+        read_only_lock: bool,
+    ) -> DataSourceProfile {
+        let now = Utc::now();
+        DataSourceProfile {
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment,
+            read_only_lock,
+            id: Uuid::new_v4(),
+            display_name: "Orders DB".into(),
+            host: "db.internal".into(),
+            port: if database_type == DatabaseType::MySql {
+                3306
+            } else {
+                5432
+            },
+            database: "orders".into(),
+            username: "admin".into(),
+            database_type,
+            ssl_mode: SslMode::Require,
+            security: ConnectionSecurity::default(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    async fn test_state(profiles: &[&DataSourceProfile]) -> AppState {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        for profile in profiles {
+            store.save_data_source(profile).await.unwrap();
+        }
+        AppState {
+            sessions: ConnectionSessions::default(),
+            store,
+            ai_limiter: Arc::new(Semaphore::new(1)),
+            snapshot_captures: Arc::default(),
+            cloud_operations: Arc::default(),
+            active_queries: Arc::default(),
+            write_gates: Arc::default(),
+        }
+    }
+
+    fn write_input(
+        profile: &DataSourceProfile,
+        sql: &str,
+        acknowledged_risk: SqlRiskLevel,
+        confirmation_input: Option<&str>,
+    ) -> ExecuteWriteSqlInput {
+        ExecuteWriteSqlInput {
+            query_id: Uuid::new_v4(),
+            source_id: profile.id,
+            database_type: profile.database_type,
+            host: profile.host.clone(),
+            port: profile.port,
+            database: profile.database.clone(),
+            username: profile.username.clone(),
+            profile_updated_at: profile.updated_at,
+            sql: sql.to_owned(),
+            acknowledged_risk,
+            confirmation_input: confirmation_input.map(str::to_owned),
+            rollback_on_error: true,
+            row_limit: query_engine::DEFAULT_ROW_LIMIT,
+            timeout_ms: query_engine::DEFAULT_TIMEOUT_MS,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_read_slots_allow_up_to_four_per_source_and_cancel_individually() {
+        let state = test_state(&[]).await;
+        let source_a = Uuid::new_v4();
+        let source_b = Uuid::new_v4();
+
+        let mut tokens = Vec::new();
+        for _ in 0..MAX_CONCURRENT_READS_PER_SOURCE {
+            let query_id = Uuid::new_v4();
+            let token = CancellationToken::new();
+            register_active_read_query(&state, source_a, query_id, token.clone())
+                .await
+                .expect("read slot within cap must succeed");
+            tokens.push((query_id, token));
+        }
+
+        // 5th concurrent read on source A is rejected cleanly.
+        let fifth =
+            register_active_read_query(&state, source_a, Uuid::new_v4(), CancellationToken::new())
+                .await;
+        assert!(matches!(fifth, Err(QueryError::Validation(_))));
+
+        // A read on source B is unaffected by source A's cap.
+        let source_b_query = Uuid::new_v4();
+        register_active_read_query(&state, source_b, source_b_query, CancellationToken::new())
+            .await
+            .expect("separate source has independent read slots");
+
+        // An active write on source A also does not steal from read slots or fail on read cap.
+        let write_id = Uuid::new_v4();
+        let write_token = CancellationToken::new();
+        register_active_write_query(&state, source_a, write_id, write_token.clone())
+            .await
+            .expect("write registration must not be blocked by read slots");
+
+        // Cancelling query #1 cancels only query #1 (leaving #0, #2, #3 untouched).
+        assert!(cancel_query_for_state(&state, tokens[1].0).await.unwrap());
+        assert!(tokens[1].1.is_cancelled());
+        assert!(!tokens[0].1.is_cancelled());
+        assert!(!tokens[2].1.is_cancelled());
+        assert!(!tokens[3].1.is_cancelled());
+        assert!(!write_token.is_cancelled());
+
+        // Cancelling the write query cancels only the write token.
+        assert!(cancel_query_for_state(&state, write_id).await.unwrap());
+        assert!(write_token.is_cancelled());
+
+        // Removing finished read #1 frees a slot for a new read on source A.
+        state.active_queries.lock().await.remove(&tokens[1].0);
+        register_active_read_query(&state, source_a, Uuid::new_v4(), CancellationToken::new())
+            .await
+            .expect("slot freed after removal");
+    }
+
+    #[tokio::test]
+    async fn classify_sql_statement_flags_production_high_risk_and_rejects_sqlite() {
+        let prod_mysql = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Production),
+            false,
+        );
+        let dev_pg = sample_profile(
+            DatabaseType::PostgreSql,
+            Some(ConnectionEnvironment::Development),
+            false,
+        );
+        let sqlite = sample_profile(DatabaseType::Sqlite, None, false);
+        let state = test_state(&[&prod_mysql, &dev_pg, &sqlite]).await;
+
+        let prod_report = classify_sql_for_state(
+            &state,
+            ClassifySqlInput {
+                source_id: prod_mysql.id,
+                sql: "DELETE FROM orders".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(prod_report.highest_risk, SqlRiskLevel::High);
+        assert!(prod_report.requires_target_confirmation);
+        assert_eq!(prod_report.confirmation_target.as_deref(), Some("orders"));
+
+        let dev_report = classify_sql_for_state(
+            &state,
+            ClassifySqlInput {
+                source_id: dev_pg.id,
+                sql: "DROP TABLE temp_logs".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dev_report.highest_risk, SqlRiskLevel::High);
+        assert!(!dev_report.requires_target_confirmation);
+        assert_eq!(dev_report.confirmation_target, None);
+
+        let sqlite_err = classify_sql_for_state(
+            &state,
+            ClassifySqlInput {
+                source_id: sqlite.id,
+                sql: "DELETE FROM items".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(sqlite_err.contains("PostgreSQL and MySQL"));
+    }
+
+    #[tokio::test]
+    async fn execute_write_sql_blocks_read_only_lock_and_mismatched_fingerprint() {
+        let locked = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Production),
+            true,
+        );
+        let unlocked = sample_profile(
+            DatabaseType::PostgreSql,
+            Some(ConnectionEnvironment::Staging),
+            false,
+        );
+        let state = test_state(&[&locked, &unlocked]).await;
+
+        let locked_err = run_write_sql(
+            &state,
+            write_input(
+                &locked,
+                "UPDATE users SET active = 0 WHERE id = 1",
+                SqlRiskLevel::Medium,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(locked_err, READ_ONLY_LOCK_MESSAGE);
+
+        let mut mismatched = write_input(
+            &unlocked,
+            "UPDATE users SET active = 0 WHERE id = 1",
+            SqlRiskLevel::Medium,
+            None,
+        );
+        mismatched.host = "other.db.internal".into();
+        let mismatch_err = run_write_sql(&state, mismatched, None).await.unwrap_err();
+        assert!(mismatch_err.contains("connection changed"));
+    }
+
+    #[tokio::test]
+    async fn execute_write_sql_rejects_insufficient_acknowledged_risk() {
+        let profile = sample_profile(
+            DatabaseType::PostgreSql,
+            Some(ConnectionEnvironment::Development),
+            false,
+        );
+        let state = test_state(&[&profile]).await;
+
+        let medium_skipped = run_write_sql(
+            &state,
+            write_input(
+                &profile,
+                "UPDATE users SET active = false WHERE id = 1",
+                SqlRiskLevel::Safe,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(medium_skipped.contains("Explicit confirmation"));
+
+        let high_skipped = run_write_sql(
+            &state,
+            write_input(&profile, "DELETE FROM users", SqlRiskLevel::Medium, None),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(high_skipped.contains("Explicit confirmation"));
+    }
+
+    #[tokio::test]
+    async fn execute_write_sql_rejects_missing_or_wrong_prod_confirmation_input() {
+        let prod = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Production),
+            false,
+        );
+        let state = test_state(&[&prod]).await;
+
+        let missing = run_write_sql(
+            &state,
+            write_input(&prod, "DROP TABLE users", SqlRiskLevel::High, None),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.contains("orders"));
+
+        let wrong = run_write_sql(
+            &state,
+            write_input(
+                &prod,
+                "DROP TABLE users",
+                SqlRiskLevel::High,
+                Some("wrong_db"),
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(wrong.contains("orders"));
+    }
+
+    #[tokio::test]
+    async fn execute_write_sql_rejects_sqlite_and_concurrent_write_on_same_source() {
+        let prod = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Production),
+            false,
+        );
+        let sqlite = sample_profile(DatabaseType::Sqlite, None, false);
+        let state = test_state(&[&prod, &sqlite]).await;
+
+        let sqlite_err = run_write_sql(
+            &state,
+            write_input(
+                &sqlite,
+                "DELETE FROM t WHERE id = 1",
+                SqlRiskLevel::Medium,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(sqlite_err.contains("SQLite"));
+
+        // Hold the exclusive write gate to simulate an in-flight write on `prod`.
+        let gate = crate::source_write_gate(&state, prod.id).await;
+        let _held = gate.acquire_owned().await.unwrap();
+        let busy_err = run_write_sql(
+            &state,
+            write_input(
+                &prod,
+                "UPDATE users SET active = 1 WHERE id = 1",
+                SqlRiskLevel::Medium,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(busy_err.contains("Another write operation is already running"));
     }
 }

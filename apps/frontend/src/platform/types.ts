@@ -808,6 +808,86 @@ export type WriteAuditOperationKind =
 
 export type WriteAuditRiskLevel = "safe" | "medium" | "high";
 
+export type SqlRiskLevel = WriteAuditRiskLevel;
+
+export type SqlStatementCategory =
+  | "readOnly"
+  | "dmlWithWhere"
+  | "dmlWithoutWhere"
+  | "insertOrReplace"
+  | "ddl"
+  | "dropOrTruncate"
+  | "procedureCall"
+  | "crossDatabaseWrite"
+  | "unparsedHighRisk";
+
+export interface ClassifiedSqlStatement {
+  index: number;
+  sql: string;
+  riskLevel: SqlRiskLevel;
+  category: SqlStatementCategory;
+  reason: string;
+  isDdl: boolean;
+  isImplicitCommitDdl?: boolean;
+}
+
+export interface SqlClassificationReport {
+  statementCount: number;
+  highestRisk: SqlRiskLevel;
+  containsDdl: boolean;
+  containsMysqlImplicitCommitDdl: boolean;
+  canRollbackBatch: boolean;
+  requiresTargetConfirmation: boolean;
+  confirmationTarget?: string | null;
+  statements: ClassifiedSqlStatement[];
+}
+
+export interface ExecuteWriteSqlInput {
+  queryId: string;
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  sql: string;
+  rowLimit: number;
+  timeoutMs: number;
+  rollbackOnError: boolean;
+  acknowledgedRisk: SqlRiskLevel;
+  confirmationInput?: string;
+}
+
+export interface WriteSqlStatementResult {
+  index: number;
+  sql: string;
+  category?: SqlStatementCategory;
+  riskLevel: SqlRiskLevel;
+  isDdl?: boolean;
+  rowsAffected: number;
+  columns: QueryColumn[];
+  rows: QueryCell[][];
+  rowCount?: number;
+  truncated: boolean;
+  durationMs: number;
+  notices: string[];
+}
+
+export interface WriteSqlExecutionResult {
+  queryId: string;
+  classification?: SqlClassificationReport;
+  highestRisk?: SqlRiskLevel;
+  totalRowsAffected: number;
+  durationMs: number;
+  rolledBack: boolean;
+  containsDdl?: boolean;
+  ddlRefreshed: boolean;
+  refreshedCapture?: CaptureSnapshotResult | null;
+  refreshError?: string | null;
+  statements: WriteSqlStatementResult[];
+}
+
 export type WriteAuditStatus = "succeeded" | "failed" | "rolledBack" | "cancelled";
 
 export interface WriteAuditLogEntry {
@@ -896,6 +976,8 @@ export interface NodalStudioPlatform {
   getSnapshot(snapshotId: string): Promise<DatabaseSnapshot>;
   compareSnapshots(beforeSnapshotId: string, afterSnapshotId: string): Promise<SchemaChangeSet>;
   executeReadonlyQuery(input: ExecuteReadonlyQueryInput, onRegistered?: () => void): Promise<QueryExecutionResult>;
+  classifySqlStatement(sourceId: string, sql: string): Promise<SqlClassificationReport>;
+  executeWriteSql(input: ExecuteWriteSqlInput, onRegistered?: () => void): Promise<WriteSqlExecutionResult>;
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]>;
   executeSchemaDdl(input: import("./schema-ddl").SchemaDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
   executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;

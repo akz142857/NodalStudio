@@ -82,4 +82,33 @@ describe("Query editor execution routing", () => {
       statements: ["SELECT 1;", "/*!40101 SET @value = 1 */ SELECT 2;"],
     });
   });
+
+  it.each([
+    ["mySql", "SHOW TABLES;", "query"],
+    ["mySql", "SHOW CREATE TABLE orders;", "query"],
+    ["mySql", "DESCRIBE orders;", "query"],
+    ["mySql", "DESC orders;", "query"],
+    ["mySql", "EXPLAIN SELECT * FROM orders;", "query"],
+    ["mySql", "EXPLAIN FORMAT=JSON SELECT * FROM orders;", "query"],
+    ["mySql", "EXPLAIN orders;", "query"],
+    ["mySql", "EXPLAIN ANALYZE SELECT * FROM orders;", "unsupported"],
+    ["mySql", "EXPLAIN ANALYZE UPDATE orders SET total = 0;", "unsupported"],
+    ["mySql", "EXPLAIN ANALYZE DELETE FROM orders;", "unsupported"],
+    ["mySql", "EXPLAIN DELETE FROM orders;", "unsupported"],
+    ["mySql", "EXPLAIN UPDATE orders SET total = 0;", "unsupported"],
+    ["postgreSql", "SHOW search_path;", "query"],
+    ["postgreSql", "EXPLAIN (FORMAT JSON) SELECT * FROM public.orders;", "query"],
+    ["postgreSql", "EXPLAIN ANALYZE SELECT * FROM public.orders;", "unsupported"],
+    ["postgreSql", "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM public.orders;", "unsupported"],
+    ["postgreSql", "EXPLAIN DELETE FROM public.orders WHERE id = 1;", "unsupported"],
+    ["postgreSql", "EXPLAIN UPDATE public.orders SET total = 1;", "unsupported"],
+    ["postgreSql", "EXPLAIN ANALYZE DELETE FROM public.orders WHERE id = 1;", "unsupported"],
+    ["postgreSql", "EXPLAIN (ANALYZE) UPDATE public.orders SET total = 1;", "unsupported"],
+    ["postgreSql", "EXPLAIN ANALYZE WITH d AS (DELETE FROM public.orders RETURNING *) SELECT * FROM d;", "unsupported"],
+    ["postgreSql", "EXPLAIN WITH d AS (DELETE FROM public.orders RETURNING *) SELECT * FROM d;", "unsupported"],
+    ["sqlite", "SHOW TABLES;", "unsupported"],
+    ["sqlite", "EXPLAIN SELECT 1;", "unsupported"],
+  ] as const)("classifies diagnostic SQL (%s) %s as %s", (dialect, sql, expected) => {
+    expect(planSqlExecution(sql, dialect).kind).toBe(expected);
+  });
 });

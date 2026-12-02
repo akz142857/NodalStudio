@@ -255,6 +255,7 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
         };
 
         let locked_input = NetworkDdlInput {

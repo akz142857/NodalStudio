@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { codeQueryHandoffSchema } from "../../platform/code-view";
-import type { QueryExecutionResult } from "../../platform";
+import type { QueryExecutionResult, WriteSqlExecutionResult } from "../../platform";
 import { setUpdateBlocker } from "../../platform/update-guard";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import type { SavedQuery } from "./saved-queries";
@@ -29,6 +29,7 @@ export interface QuerySession {
   savedQuery?: Pick<SavedQuery, "id" | "name">;
   outputSourceId?: string;
   output?: { results: QueryExecutionResult[]; numbered: boolean };
+  writeExecution?: WriteSqlExecutionResult;
   message?: string;
   activeTab: QueryTab;
   rowLimit: number;

@@ -111,6 +111,8 @@ function platformMock(compareSnapshots: NodalStudioPlatform["compareSnapshots"])
     getSnapshot: vi.fn().mockResolvedValue(snapshot),
     compareSnapshots,
     executeReadonlyQuery: vi.fn(),
+    classifySqlStatement: vi.fn(),
+    executeWriteSql: vi.fn(),
     readTableRowCounts: vi.fn(),
     executeSchemaDdl: vi.fn(),
     executeMySqlEventDdl: vi.fn(),

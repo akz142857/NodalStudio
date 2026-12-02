@@ -372,4 +372,54 @@ describe("DatabaseWorkbench", () => {
     expect(await screen.findByText(/event_scheduler: ON/i)).toBeVisible();
     expect(screen.getByRole("heading", { name: "nightly_sync" })).toBeVisible();
   });
+
+  it("syncs per-SQL-tab Write mode with the workbench store, displays the W tab badge, and suppresses it when readOnlyLock is active", async () => {
+    const ddlTarget = {
+      databaseType: "postgreSql" as const,
+      sourceId: snapshotWithView.sourceId,
+      host: "127.0.0.1",
+      port: 5432,
+      database: snapshotWithView.database.name,
+      username: "postgres",
+      profileUpdatedAt: "2026-12-03T00:00:00Z",
+    };
+
+    const { store, rerenderWith } = renderWorkbench({ ddlTarget });
+    act(() => {
+      store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Migration SQL" });
+    });
+
+    expect(await screen.findByRole("textbox", { name: "SQL editor" })).toBeVisible();
+    const tablist = screen.getByRole("tablist", { name: "Open database tabs" });
+    const sqlTab = within(tablist).getByRole("tab", { name: "Migration SQL" });
+    expect(sqlTab.parentElement).not.toHaveAttribute("data-write-mode");
+    expect(within(sqlTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
+
+    // Toggle to Write mode inside QueryPage
+    fireEvent.click(screen.getByRole("button", { name: "Write" }));
+    expect(sqlTab.parentElement).toHaveAttribute("data-write-mode", "true");
+    expect(within(sqlTab.parentElement!).getByLabelText("Write mode enabled")).toHaveTextContent("W");
+
+    const storedTab = store.getState().stacksBySource[snapshotWithView.sourceId]?.tabs[0];
+    expect(storedTab?.kind === "sql" && storedTab.writeMode).toBe(true);
+
+    // Enabling readOnlyLock forces effective Read-Only and hides the W badge
+    rerenderWith({ ddlTarget, readOnlyLock: true });
+    expect(sqlTab.parentElement).not.toHaveAttribute("data-write-mode");
+    expect(within(sqlTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Write" })).toBeDisabled();
+
+    // Project-origin and unavailable-origin SQL tabs also suppress the W badge
+    rerenderWith({ ddlTarget, readOnlyLock: false });
+    act(() => {
+      store.getState().openSqlTab(snapshotWithView.sourceId, {
+        title: "Project SQL",
+        writeMode: true,
+        origin: { kind: "unavailable" },
+      });
+    });
+    const projectTab = within(tablist).getByRole("tab", { name: "Project SQL" });
+    expect(projectTab.parentElement).not.toHaveAttribute("data-write-mode");
+    expect(within(projectTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
+  });
 });

@@ -40,7 +40,10 @@ import type {
   ExplainSchemaInput,
   ExecuteMySqlEventDdlInput,
   ExecuteReadonlyQueryInput,
+  ExecuteWriteSqlInput,
   MySqlEventSchedulerStatus,
+  SqlClassificationReport,
+  WriteSqlExecutionResult,
   ExportGitWorkspaceResult,
   ImportGitWorkspaceResult,
   IgnoredRelationshipInference,
@@ -452,6 +455,19 @@ export class TauriPlatform implements NodalStudioPlatform {
       return invoke<QueryExecutionResult>("execute_table_preview_query", { input: request, onRegistered });
     }
     return invoke<QueryExecutionResult>("execute_readonly_query", { input: request, projectHandoff, onRegistered });
+  }
+
+  classifySqlStatement(sourceId: string, sql: string): Promise<SqlClassificationReport> {
+    return invoke<SqlClassificationReport>("classify_sql_statement", { input: { sourceId, sql } });
+  }
+
+  executeWriteSql(input: ExecuteWriteSqlInput, receiveRegistration?: () => void): Promise<WriteSqlExecutionResult> {
+    let onRegistered: Channel<null> | undefined;
+    if (receiveRegistration) {
+      onRegistered = new Channel<null>();
+      onRegistered.onmessage = receiveRegistration;
+    }
+    return invoke<WriteSqlExecutionResult>("execute_write_sql", { input, onRegistered });
   }
 
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]> {

@@ -389,6 +389,7 @@ async fn captured_source(
         snapshot_captures: Arc::default(),
         cloud_operations: Arc::default(),
         active_queries: Arc::default(),
+        write_gates: Arc::default(),
     };
     (state, profile, snapshot)
 }
@@ -433,6 +434,7 @@ async fn migration_suggests_only_an_exact_unambiguous_local_history_link() {
         snapshot_captures: Arc::default(),
         cloud_operations: Arc::default(),
         active_queries: Arc::default(),
+        write_gates: Arc::default(),
     };
     let git = GitVersion {
         branch: Some("main".into()),

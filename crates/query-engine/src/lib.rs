@@ -6,8 +6,10 @@ pub mod mysql_event_ddl;
 mod mysql_value;
 mod postgres;
 pub mod schema_ddl;
+pub mod sql_risk;
 mod sqlite;
 mod value;
+pub mod write_sql;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -17,7 +19,15 @@ pub use guard::validate_read_only_sqlite;
 pub use guard::{validate_read_only_mysql, validate_read_only_postgres};
 pub use mysql::{execute_mysql_query, execute_mysql_query_for_database};
 pub use postgres::execute_postgres_query;
+pub use sql_risk::{
+    ClassifiedSqlStatement, MAX_WRITE_SQL_BYTES, SqlClassificationReport, SqlDialectKind,
+    SqlRiskLevel, SqlStatementCategory, classify_sql, split_sql_statements,
+};
 pub use sqlite::execute_sqlite_query;
+pub use write_sql::{
+    WriteSqlBatchOutcome, WriteSqlError, WriteSqlStatementResult, execute_write_sql_mysql,
+    execute_write_sql_postgres,
+};
 
 pub const DEFAULT_ROW_LIMIT: u32 = 100;
 pub const MAX_ROW_LIMIT: u32 = 5_000;

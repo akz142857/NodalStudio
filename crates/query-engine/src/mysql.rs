@@ -96,11 +96,14 @@ async fn execute(
         }
         drop(stream);
         if rows.is_empty() {
-            let description = connection
+            match connection
                 .describe(AssertSqlSafe(request.sql.clone()).into_sql_str())
                 .await
-                .map_err(|error| map_database_error(&error))?;
-            columns = query_columns(description.columns());
+            {
+                Ok(description) => columns = query_columns(description.columns()),
+                Err(error) if is_unsupported_prepared_statement(&error) => {}
+                Err(error) => return Err(map_database_error(&error)),
+            }
         }
         Ok(QueryExecutionResult {
             query_id: request.query_id,
@@ -134,6 +137,16 @@ async fn execute(
     // Closing the socket rolls back the read-only transaction without draining oversized results.
     drop(connection);
     result
+}
+
+fn is_unsupported_prepared_statement(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(database)
+            if database
+                .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .is_some_and(|error| error.number() == 1295)
+    )
 }
 
 fn map_database_error(error: &sqlx::Error) -> QueryError {

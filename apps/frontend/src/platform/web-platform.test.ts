@@ -105,4 +105,10 @@ describe("WebPlatform", () => {
     await expect(platform.getMySqlEventSchedulerStatus()).resolves.toEqual({ status: "UNKNOWN" });
     await expect(platform.executeMySqlEventDdl()).rejects.toThrow(/desktop app/i);
   });
+
+  it("rejects SQL classification and controlled write SQL execution in Web Viewer", async () => {
+    const platform = new WebPlatform();
+    await expect(platform.classifySqlStatement()).rejects.toThrow(/desktop app/i);
+    await expect(platform.executeWriteSql()).rejects.toThrow(/desktop app/i);
+  });
 });

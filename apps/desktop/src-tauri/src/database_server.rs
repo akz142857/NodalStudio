@@ -547,6 +547,7 @@ mod tests {
             snapshot_captures: std::sync::Arc::default(),
             cloud_operations: std::sync::Arc::default(),
             active_queries: std::sync::Arc::default(),
+            write_gates: std::sync::Arc::default(),
         };
 
         let failure = create_database(
@@ -653,6 +654,7 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
         };
         struct FixtureCredentials(Vec<Uuid>);
         impl Drop for FixtureCredentials {
