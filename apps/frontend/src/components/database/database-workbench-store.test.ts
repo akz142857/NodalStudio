@@ -208,4 +208,29 @@ describe("database-workbench-store", () => {
     store.getState().removeSource("src-1");
     expect(store.getState().stacksBySource["src-1"]).toBeUndefined();
   });
+
+  it("opens a pinned new MySQL event creation tab and transitions it cleanly to the created event object", () => {
+    const store = createDatabaseWorkbenchStore();
+    const createdTab = store.getState().openNewMySqlEventTab("mysql-1", "flow_prod", { title: "New Event" });
+    expect(createdTab.createEvent).toBe(true);
+    expect(createdTab.preview).toBe(false);
+
+    // Calling again for the same schema activates the existing creation tab.
+    const sameTab = store.getState().openNewMySqlEventTab("mysql-1", "flow_prod", { title: "New Event" });
+    expect(sameTab.id).toBe(createdTab.id);
+
+    // Opening an existing event with the same name doesn't collide with createEvent tabs.
+    store.getState().updateObjectTab("mysql-1", createdTab.id, {
+      key: { kind: "event", schema: "flow_prod", name: "nightly_cleanup" },
+      createEvent: false,
+      dirty: false,
+    });
+    const finalTab = store.getState().stacksBySource["mysql-1"].tabs.find((t) => t.id === createdTab.id);
+    expect(finalTab).toMatchObject({
+      kind: "object",
+      key: { kind: "event", schema: "flow_prod", name: "nightly_cleanup" },
+      createEvent: false,
+      dirty: false,
+    });
+  });
 });

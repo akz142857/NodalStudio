@@ -601,6 +601,33 @@ pub enum ConstraintType {
     Exclusion,
 }
 
+/// Structured metadata for a `MySQL` scheduled event (`information_schema.EVENTS`).
+///
+/// `body` preserves SQL `NULL` as `None` when the inspecting account lacks privileges to
+/// read `EVENT_DEFINITION`; never coerce `NULL` to an empty string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MySqlEventMetadata {
+    pub definer: String,
+    pub status: String,
+    pub on_completion: String,
+    pub schedule_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<String>,
+    pub time_zone: String,
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
 /// Catalog-visible executable object; NULL definition means unavailable, never empty SQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -613,6 +640,8 @@ pub struct ProgramDefinition {
     pub owner: String,
     pub table: Option<ObjectKey>,
     pub enabled: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_meta: Option<MySqlEventMetadata>,
 }
 
 /// A dependency confirmed by database metadata, not guessed from SQL text.
@@ -816,5 +845,71 @@ mod tests {
             serde_json::to_value(ConnectionEnvironment::Development).unwrap(),
             "development"
         );
+    }
+
+    #[test]
+    fn program_definition_event_meta_preserves_legacy_json_and_nullable_body() {
+        let legacy = serde_json::json!({
+            "key": { "kind": "event", "schema": "app", "name": "daily_rollup" },
+            "definition": "-- Schedule: EVERY 1 DAY\n-- Time zone: +08:00 · On completion: PRESERVE",
+            "arguments": "",
+            "language": "SQL",
+            "resultType": null,
+            "owner": "admin@%",
+            "table": null,
+            "enabled": "ENABLED"
+        });
+        let mut program: ProgramDefinition = serde_json::from_value(legacy).unwrap();
+        assert!(program.event_meta.is_none());
+
+        let serialized_legacy = serde_json::to_value(&program).unwrap();
+        assert!(serialized_legacy.get("eventMeta").is_none());
+
+        program.event_meta = Some(MySqlEventMetadata {
+            definer: "admin@%".into(),
+            status: "ENABLED".into(),
+            on_completion: "PRESERVE".into(),
+            schedule_type: "RECURRING".into(),
+            execute_at: None,
+            interval_value: Some("1".into()),
+            interval_field: Some("DAY".into()),
+            starts: Some("2026-01-01 00:00:00".into()),
+            ends: None,
+            time_zone: "+08:00".into(),
+            comment: "Nightly rollup".into(),
+            body: None,
+        });
+        let serialized_without_body = serde_json::to_value(&program).unwrap();
+        let meta_json = &serialized_without_body["eventMeta"];
+        assert_eq!(meta_json["definer"], "admin@%");
+        assert_eq!(meta_json["scheduleType"], "RECURRING");
+        assert_eq!(meta_json["intervalValue"], "1");
+        assert_eq!(meta_json["intervalField"], "DAY");
+        assert!(meta_json.get("executeAt").is_none());
+        assert!(meta_json.get("ends").is_none());
+        assert!(meta_json.get("body").is_none());
+
+        let roundtripped_null_body: ProgramDefinition =
+            serde_json::from_value(serialized_without_body).unwrap();
+        assert_eq!(roundtripped_null_body, program);
+        assert_eq!(
+            roundtripped_null_body
+                .event_meta
+                .as_ref()
+                .and_then(|meta| meta.body.as_deref()),
+            None
+        );
+
+        if let Some(meta) = program.event_meta.as_mut() {
+            meta.body = Some("BEGIN CALL run_rollup(); END".into());
+        }
+        let serialized_with_body = serde_json::to_value(&program).unwrap();
+        assert_eq!(
+            serialized_with_body["eventMeta"]["body"],
+            "BEGIN CALL run_rollup(); END"
+        );
+        let roundtripped_with_body: ProgramDefinition =
+            serde_json::from_value(serialized_with_body).unwrap();
+        assert_eq!(roundtripped_with_body, program);
     }
 }

@@ -3,7 +3,7 @@ import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n } from "../i18n";
 import { memo, useCallback, useContext, useMemo, useState, type MouseEvent, type KeyboardEvent, type ReactNode, type CSSProperties } from "react";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform";
-import type { EnumDefinition, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
+import type { EnumDefinition, MySqlEventTargetStatus, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { OperationFeedback } from "./OperationFeedback";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "./SchemaObjectMenu";
@@ -13,7 +13,9 @@ import { ObjectDependencies, ProgramDetails } from "./SchemaProgramDetails";
 import { SchemaEnumDetails } from "./SchemaEnumDetails";
 import { dumpSqlMenu } from "./database-export-menu";
 import { ConnectionSourceContext } from "./connection-source-context";
-import { findDocumentObject } from "./object-document-model";
+import { findDocumentObject, formatProgramStatus } from "./object-document-model";
+import { formatMySqlEventFromProgram, mapMySqlEventStatusToTarget } from "./database/mysql-event-sql";
+import "./database/mysql-event-designer.css";
 import { tableRowCountKey } from "../platform/table-row-counts";
 import type { TableRowCounts } from "./use-table-row-counts";
 import type { SavedQuery } from "./query/saved-queries";
@@ -44,6 +46,12 @@ interface SchemaTreeProps {
   onDumpSchema?: (schema: string, mode: DumpMode) => void;
   onOpenQuery?: (table: TableDefinition) => void;
   onAskAgent?: (table: TableDefinition) => void;
+  runtimeKind?: "desktop" | "web";
+  readOnlyLock?: boolean;
+  eventSchedulerStatus?: string;
+  onNewMySqlEvent?: (schema: string) => void;
+  onToggleMySqlEventStatus?: (event: ProgramDefinition, status: MySqlEventTargetStatus) => void;
+  onDropMySqlEvent?: (event: ProgramDefinition) => void;
 }
 
 type OpenState = Record<string, boolean>;
@@ -86,8 +94,9 @@ function schemaGroups(schema: SchemaDefinition, dialect: DatabaseSnapshot["datab
   )));
 }
 
-const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName, selectedProgram, menuObject, rowCounts, onSelectTable, onPinTable, onOpenObject, onPinObject, onOpenView, onPinView, onShowMenu, databaseMode }: {
+const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, selectedName, selectedProgram, menuObject, rowCounts, onSelectTable, onPinTable, onOpenObject, onPinObject, onOpenView, onPinView, onShowMenu, databaseMode }: {
   objects: readonly SchemaObject[];
+  dialect: DatabaseSnapshot["database"]["databaseType"];
   selectedName?: string;
   selectedProgram?: ProgramDefinition;
   menuObject?: SchemaObject;
@@ -106,6 +115,11 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
   const rows = objects.map((object) => {
     const { schema, name } = object.key;
     const table = "columns" in object ? object : undefined;
+    const mysqlEvent = dialect === "mySql" && "arguments" in object && object.key.kind === "event" ? object : undefined;
+    const eventRawStatus = mysqlEvent ? (mysqlEvent.eventMeta?.status ?? mysqlEvent.enabled) : undefined;
+    const eventEnabled = eventRawStatus === "ENABLED";
+    const eventStatusLabel = mysqlEvent ? formatProgramStatus(eventRawStatus, t) : undefined;
+    const supportsContextMenu = Boolean(table || mysqlEvent);
     const selected = "arguments" in object ? selectedProgram === object : name === selectedName;
     const countKey = table && rowCounts ? tableRowCountKey(table.key) : undefined;
     const count = countKey ? rowCounts?.values.get(countKey) : undefined;
@@ -119,14 +133,22 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
     const countLabel = table && rowCounts ? t("tableData.countTableRows", { value0: name }) : undefined;
     return <div className="tree-object-row" key={name}>
       <button type="button" className="tree-row tree-row-object" title={name}
-        aria-current={selected ? "true" : undefined} aria-keyshortcuts={table ? "Shift+F10" : undefined}
+        aria-current={selected ? "true" : undefined} aria-keyshortcuts={supportsContextMenu ? "Shift+F10" : undefined}
         onClick={() => table ? onSelectTable(table) : onOpenView && "materialized" in object ? onOpenView(object) : onOpenObject(object.key)}
         onDoubleClick={() => table ? onPinTable?.(table) : onPinView && "materialized" in object ? onPinView(object) : onPinObject?.(object.key)}
         onDragStart={"arguments" in object ? undefined : (event) => event.preventDefault()}
-        onContextMenu={table ? (event) => onShowMenu(event, table) : undefined}
-        onKeyDown={table ? (event) => {
-          if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) onShowMenu(event, table);
+        onContextMenu={supportsContextMenu ? (event) => onShowMenu(event, object) : undefined}
+        onKeyDown={supportsContextMenu ? (event) => {
+          if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) onShowMenu(event, object);
         } : undefined}>
+        {mysqlEvent ? (
+          <span
+            className="tree-event-status-dot"
+            data-status={eventEnabled ? "enabled" : "disabled"}
+            title={eventStatusLabel ?? undefined}
+            aria-hidden="true"
+          />
+        ) : null}
         <span className="tree-label">{name}</span>
         {!databaseMode && "materialized" in object && object.materialized ? <small>{t("business.materializedView")}</small> : null}
       </button>
@@ -152,7 +174,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
 });
 
 /** Filtering expands matches without changing the user's normal disclosure state. */
-export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject }: SchemaTreeProps) {
+export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
   const TYPE_LABEL = { tables: bt("business.tables"), views: bt("business.views"), materializedViews: bt("objects.materializedViews"), enums: bt("business.enums"), functions: bt("objects.functions"), procedures: bt("objects.procedures"), triggers: bt("objects.triggers"), events: bt("objects.events") } as const;
@@ -246,6 +268,18 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
       return name;
     }, { running: bt("business.copyingObjectName"), success: (name) => bt("business.copied", { value0: name }), failure: bt("business.unableToCopyObjectName") });
   };
+  const copyDdl = (program: ProgramDefinition) => {
+    setLastCopy(program.key);
+    void copy.run(async () => {
+      if (!navigator.clipboard?.writeText) throw new Error(bt("business.clipboardWritingIsUnavailableInThisRuntime"));
+      const ddl = formatMySqlEventFromProgram(program);
+      await navigator.clipboard.writeText(ddl);
+      return `${program.key.schema}.${program.key.name}`;
+    }, { running: bt("mysqlEvent.copyDdl"), success: () => bt("mysqlEvent.copiedDdl"), failure: bt("mysqlEvent.copyDdlFailed") });
+  };
+  const normalizedScheduler = eventSchedulerStatus?.trim().toUpperCase();
+  const schedulerWarning = normalizedScheduler === "OFF" || normalizedScheduler === "DISABLED" ? normalizedScheduler : undefined;
+  const canMutateMySqlEvents = snapshot.database.databaseType === "mySql" && runtimeKind === "desktop" && !readOnlyLock;
   const menuObject = activeMenu?.object;
   const menuName = typeof menuObject === "string" ? menuObject : menuObject && `${menuObject.key.schema}.${menuObject.key.name}`;
   const actions: SchemaObjectMenuAction[] = typeof menuObject === "string"
@@ -260,7 +294,31 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
         ...(onOpenQuery ? [{ label: bt("business.openReadOnlyQuery"), run: () => onOpenQuery(menuObject) }] : []),
         ...(onAskAgent ? [{ label: bt("business.askAgentAboutTable"), leading: <ActionIcon name="ai" />, run: () => onAskAgent(menuObject) }] : []),
       ] : "values" in menuObject ? [{ label: bt("business.showEnumDetails"), run: () => openObject(menuObject.key) }]
-        : "arguments" in menuObject ? [{ label: bt("objects.showDetails"), run: () => openObject(menuObject.key) }]
+        : "arguments" in menuObject ? (
+          snapshot.database.databaseType === "mySql" && menuObject.key.kind === "event"
+            ? (() => {
+                const targetStatus = mapMySqlEventStatusToTarget(menuObject.eventMeta?.status ?? menuObject.enabled);
+                const nextStatus: MySqlEventTargetStatus = targetStatus === "ENABLE" ? "DISABLE" : "ENABLE";
+                return [
+                  { label: bt("mysqlEvent.openDesigner"), run: () => openObject(menuObject.key) },
+                  ...(canMutateMySqlEvents && onToggleMySqlEventStatus
+                    ? [{
+                        label: bt(nextStatus === "ENABLE" ? "mysqlEvent.enableEvent" : "mysqlEvent.disableEvent"),
+                        run: () => onToggleMySqlEventStatus(menuObject, nextStatus),
+                      }]
+                    : []),
+                  { label: bt("mysqlEvent.copyDdl"), run: () => copyDdl(menuObject) },
+                  ...(canMutateMySqlEvents && onDropMySqlEvent
+                    ? [{
+                        label: bt("mysqlEvent.dropEvent"),
+                        separatorBefore: true,
+                        run: () => onDropMySqlEvent(menuObject),
+                      }]
+                    : []),
+                ];
+              })()
+            : [{ label: bt("objects.showDetails"), run: () => openObject(menuObject.key) }]
+        )
         : [
           ...(onOpenView ? [{ label: bt("objects.openViewData"), run: () => onOpenView(menuObject) }] : []),
           { label: bt("business.showViewDefinition"), run: () => onShowDefinition ? onShowDefinition(menuObject.key) : openObject(menuObject.key) },
@@ -342,11 +400,40 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
           const selectedProgram = selectedName !== undefined ? programPreview : undefined;
           const groupMenu = menuObject && typeof menuObject !== "string" && menuObject.key.schema === name && objectType(menuObject, databaseMode) === type
             ? menuObject : undefined;
-          return <div className="tree-node tree-node-type" key={key}>
+          const isMySqlEventsGroup = snapshot.database.databaseType === "mySql" && type === "events" && databaseMode;
+          const showNewEventAction = isMySqlEventsGroup && canMutateMySqlEvents && Boolean(onNewMySqlEvent);
+          const hasTypeRowExtras = isMySqlEventsGroup && (Boolean(schedulerWarning) || showNewEventAction);
+          const groupButton = (
             <button type="button" className="tree-row tree-row-type" aria-expanded={typeOpen} onClick={() => toggle(key)}>
               <TreeDisclosureIcon open={typeOpen} /><ActionIcon name={OBJECT_TYPE_ICONS[type]} /><span className="tree-label">{TYPE_LABEL[type]}</span><small>{objects.length}</small>
             </button>
-            {typeOpen ? objects.length > 0 ? <SchemaObjectRows objects={objects} selectedName={selectedName} selectedProgram={selectedProgram} menuObject={groupMenu}
+          );
+          return <div className="tree-node tree-node-type" key={key}>
+            {hasTypeRowExtras ? (
+              <div className="tree-type-row">
+                {groupButton}
+                {schedulerWarning ? (
+                  <span
+                    className="tree-event-scheduler-badge"
+                    title={bt("mysqlEvent.schedulerOffWarning", { value0: schedulerWarning })}
+                  >
+                    {bt("mysqlEvent.schedulerOffBadge", { value0: schedulerWarning })}
+                  </span>
+                ) : null}
+                {showNewEventAction ? (
+                  <button
+                    type="button"
+                    className="tree-group-add-action"
+                    aria-label={bt("mysqlEvent.newEvent")}
+                    title={bt("mysqlEvent.newEvent")}
+                    onClick={() => onNewMySqlEvent?.(name)}
+                  >
+                    <ActionIcon name="add" />
+                  </button>
+                ) : null}
+              </div>
+            ) : groupButton}
+            {typeOpen ? objects.length > 0 ? <SchemaObjectRows objects={objects} dialect={snapshot.database.databaseType} selectedName={selectedName} selectedProgram={selectedProgram} menuObject={groupMenu}
               rowCounts={type === "tables" ? rowCounts : undefined} onSelectTable={chooseTable} onPinTable={onPinTable} onOpenObject={openObject} onPinObject={onPinObject} onOpenView={onOpenView} onPinView={onPinView} onShowMenu={showMenu} databaseMode={databaseMode} />
               : <p className="tree-group-empty">{bt("objects.emptyGroup")}</p> : null}
           </div>;

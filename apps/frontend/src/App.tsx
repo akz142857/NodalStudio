@@ -34,6 +34,8 @@ import { TableDdlDialog } from "./components/TableDdlDialog";
 import { EmptyState } from "./design-system/EmptyState";
 import { DatabaseExportDialog, type DatabaseExportTarget } from "./components/DatabaseExportDialog";
 import { DatabaseWorkbench } from "./components/database/DatabaseWorkbench";
+import { MySqlEventConfirmDialog } from "./components/database/MySqlEventDesigner";
+import { buildMySqlEventDdlInput } from "./components/database/mysql-event-sql";
 import { createDatabaseWorkbenchStore, useDatabaseWorkbenchStore } from "./components/database/database-workbench-store";
 import { SchemaReportExportAction } from "./components/SchemaReportExportAction";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
@@ -63,6 +65,7 @@ import type {
   DataSourceSettings,
   DatabaseSnapshot,
   EffectiveSettings,
+  MySqlEventAction,
   SavedView,
   SchemaChangeSet,
   SemanticBundle,
@@ -327,7 +330,7 @@ export function App() {
       ? snapshot.schemas.find((schema) => schema.name === activeDatabaseTab.schema)?.tables.find((table) => table.key.name === activeDatabaseTab.name)
       : undefined
   ), [activeDatabaseTab, snapshot]);
-  const activeDatabaseObjectKey = activeDatabaseTab?.kind === "object" ? activeDatabaseTab.key : undefined;
+  const activeDatabaseObjectKey = activeDatabaseTab?.kind === "object" && !activeDatabaseTab.createEvent ? activeDatabaseTab.key : undefined;
   const inSqlEditor = mode === "database" && activeDatabaseTab?.kind === "sql";
   const activeProfile = dataSources.find((source) => source.id === snapshot?.sourceId);
   const activeParentServer = activeProfile?.serverSourceId
@@ -353,6 +356,20 @@ export function App() {
       || (activeProfile.databaseType !== "sqlite" && activeProfile.database !== snapshot.database.name)) return undefined;
     return schemaDdlTarget(activeProfile);
   }, [runtime.data?.kind, historyPreview, snapshot, activeProfile, activeReadOnlyLock]);
+  const mysqlEventSchedulerQuery = useQuery({
+    queryKey: ["mysql-event-scheduler", snapshot?.sourceId, snapshot?.id],
+    queryFn: () => platform.getMySqlEventSchedulerStatus(snapshot!.sourceId),
+    enabled: Boolean(
+      runtime.data?.kind === "desktop"
+      && !historyPreview
+      && snapshot?.database.databaseType === "mySql"
+      && mode === "database",
+    ),
+    retry: false,
+  });
+  const [pendingTreeEventAction, setPendingTreeEventAction] = useState<MySqlEventAction>();
+  const [treeEventBusy, setTreeEventBusy] = useState(false);
+  const [treeEventError, setTreeEventError] = useState<string>();
   const liveSqlite = !historyPreview && Boolean(sqliteBinding)
     && resolveCapability("table-data-edit", runtime.data?.kind, snapshot?.database.databaseType).status === "supported";
   const currentTable = snapshot && selectedTable
@@ -2006,6 +2023,28 @@ export function App() {
                 onDumpSchema={postgresDump ? (schema, dumpMode) => setDatabaseExport({ snapshot, target: { kind: "sqlDump", schema, mode: dumpMode } }) : undefined}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
                 onAskAgent={desktopShortcuts ? (table) => askAgentAboutTables([table.key], mode === "database" ? "database" : "model") : undefined}
+                runtimeKind={runtime.data?.kind}
+                readOnlyLock={activeReadOnlyLock}
+                eventSchedulerStatus={mysqlEventSchedulerQuery.data?.status}
+                onNewMySqlEvent={mode === "database" && snapshot.database.databaseType === "mySql" && ddlTarget?.databaseType === "mySql"
+                  ? (schema) => {
+                      workbenchStore.getState().openNewMySqlEventTab(snapshot.sourceId, schema, {
+                        title: t("mysqlEvent.newEventTab"),
+                      });
+                    }
+                  : undefined}
+                onToggleMySqlEventStatus={ddlTarget?.databaseType === "mySql"
+                  ? (event, status) => {
+                      setTreeEventError(undefined);
+                      setPendingTreeEventAction({ kind: "setStatus", schema: event.key.schema, name: event.key.name, status });
+                    }
+                  : undefined}
+                onDropMySqlEvent={ddlTarget?.databaseType === "mySql"
+                  ? (event) => {
+                      setTreeEventError(undefined);
+                      setPendingTreeEventAction({ kind: "drop", schema: event.key.schema, name: event.key.name });
+                    }
+                  : undefined}
               />
             ) : null}
           </ConnectionPanel>
@@ -2015,6 +2054,63 @@ export function App() {
           onClose={() => setDatabaseExport(undefined)} /> : null}
         {tableDdlTarget && tableDdlTarget.sourceId === sourceId && countProfile && (
           <TableDdlDialog platform={platform} profile={countProfile} table={tableDdlTarget.table} onClose={() => setTableDdlTarget(undefined)} />
+        )}
+        {pendingTreeEventAction && ddlTarget?.databaseType === "mySql" && (
+          <MySqlEventConfirmDialog
+            action={pendingTreeEventAction}
+            connectionLabel={activeProfile?.displayName || `${ddlTarget.username}@${ddlTarget.host}:${ddlTarget.port}/${ddlTarget.database}`}
+            environment={activeEnvironment}
+            readOnlyLock={activeReadOnlyLock}
+            busy={treeEventBusy}
+            error={treeEventError}
+            onCancel={() => {
+              setPendingTreeEventAction(undefined);
+              setTreeEventError(undefined);
+            }}
+            onConfirm={() => {
+              const target = ddlTarget;
+              const action = pendingTreeEventAction;
+              if (target.databaseType !== "mySql") return;
+              setTreeEventBusy(true);
+              setTreeEventError(undefined);
+              void platform.executeMySqlEventDdl(buildMySqlEventDdlInput(target, action)).then((receipt) => {
+                if (receipt.kind === "refreshed") {
+                  acceptSchemaDdl(target, receipt.capture);
+                  if (action.kind === "drop" && sourceId) {
+                    const stack = workbenchStore.getState().stacksBySource[sourceId];
+                    const matchingTab = stack?.tabs.find(
+                      (tab) => tab.kind === "object" && !tab.createEvent
+                        && tab.key.kind === "event" && tab.key.schema === action.schema && tab.key.name === action.name,
+                    );
+                    if (matchingTab) {
+                      workbenchStore.getState().closeTab(sourceId, matchingTab.id);
+                    }
+                  }
+                  setPendingTreeEventAction(undefined);
+                } else if (receipt.kind === "refreshFailed") {
+                  publishNotice({
+                    id: "mysql-event-refresh-failed",
+                    title: action.kind === "drop" ? t("mysqlEvent.confirm.dropTitle") : t("mysqlEvent.confirm.setStatusTitle"),
+                    message: t("mysqlEvent.feedback.refreshFailed", { value0: receipt.message }),
+                    createdAt: new Date().toISOString(),
+                  });
+                  setPendingTreeEventAction(undefined);
+                } else {
+                  publishNotice({
+                    id: "mysql-event-outcome-unknown",
+                    title: action.kind === "drop" ? t("mysqlEvent.confirm.dropTitle") : t("mysqlEvent.confirm.setStatusTitle"),
+                    message: t("mysqlEvent.feedback.outcomeUnknown"),
+                    createdAt: new Date().toISOString(),
+                  });
+                  setPendingTreeEventAction(undefined);
+                }
+              }, (reason: unknown) => {
+                setTreeEventError(noticeReason(reason));
+              }).finally(() => {
+                setTreeEventBusy(false);
+              });
+            }}
+          />
         )}
 
         {mode !== "code" && mode !== "terminal" && mode !== "agents" && <SidebarRail

@@ -12,7 +12,7 @@ import { ObjectDependencies } from "./SchemaProgramDetails";
 import { SchemaIndexDetails } from "./SchemaIndexDetails";
 import "./object-document.css";
 
-import type { DocumentObject } from "./object-document-model";
+import { formatProgramStatus, type DocumentObject } from "./object-document-model";
 export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTable, backLabel }: {
   snapshot: DatabaseSnapshot; object: DocumentObject; onClose: () => void;
   onSelect: (key: ObjectKey) => void; onSelectTable: (table: TableDefinition) => void;
@@ -89,8 +89,9 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
   }, [object.key]);
   const program = "arguments" in object ? object : undefined;
   const kind = objectKind(object, t);
-  const enabled = program?.enabled;
-  const status = enabled === "O" ? t("objects.enabledO") : enabled === "D" ? t("objects.enabledD") : enabled === "R" ? t("objects.enabledR") : enabled === "A" || enabled === "enabled" ? t("objects.enabledA") : enabled;
+  const rawStatus = program?.key.kind === "event" ? (program.eventMeta?.status ?? program.enabled) : program?.enabled;
+  const status = formatProgramStatus(rawStatus, t);
+  const statusLabel = program?.key.kind === "event" ? t("objects.eventStatus") : t("objects.enabled");
   return <section ref={panel} className="ds-surface inspector-surface inspector-view object-properties-panel" aria-label={t("document.properties")}>
       <header className="inspector-header">
         <span className="inspector-context">{t("document.properties")}</span>
@@ -106,7 +107,7 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
             {program.arguments ? <div><dt>{t("objects.arguments")}</dt><dd>{program.arguments}</dd></div> : null}
             {program.resultType ? <div><dt>{t("objects.resultType")}</dt><dd>{program.resultType}</dd></div> : null}
             {program.table ? <div><dt>{t("objects.table")}</dt><dd>{program.table.schema}.{program.table.name}</dd></div> : null}
-            {status ? <div><dt>{t("objects.enabled")}</dt><dd>{status}</dd></div> : null}
+            {status ? <div><dt>{statusLabel}</dt><dd>{status}</dd></div> : null}
           </> : null}
         </dl>
         {"comment" in object && object.comment ? <p>{object.comment}</p> : null}

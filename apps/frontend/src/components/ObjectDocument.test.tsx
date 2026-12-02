@@ -2,7 +2,9 @@ import { findDocumentObject } from "./object-document-model";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { describe, expect, it, vi } from "vitest";
-import { ObjectDocument } from "./ObjectDocument";
+import { I18nProvider, useI18n } from "../i18n";
+import type { Language } from "../platform/settings-types";
+import { ObjectDocument, ObjectDocumentProperties } from "./ObjectDocument";
 import { reportSnapshot } from "../test/schema-report-fixture";
 import type { ProgramDefinition } from "../platform/types";
 
@@ -33,5 +35,54 @@ describe("Object documents", () => {
     const key = reportSnapshot.schemas[0].views[0].key;
     expect(findDocumentObject(reportSnapshot, key)).toBe(reportSnapshot.schemas[0].views[0]);
     expect(findDocumentObject(reportSnapshot, { ...key, kind: "function" })).toBeUndefined();
+  });
+
+  it("displays localized Event status instead of Trigger status for MySQL events in both English and Chinese", () => {
+    function LocalizedProperties({ object, language }: { object: ProgramDefinition; language: Language }) {
+      return (
+        <I18nProvider value={useI18n(language)}>
+          <ObjectDocumentProperties object={object} />
+        </I18nProvider>
+      );
+    }
+
+    const enabledEvent: ProgramDefinition = {
+      key: { kind: "event", schema: "app", name: "daily_cleanup" },
+      arguments: "",
+      language: "SQL",
+      owner: "root@%",
+      resultType: null,
+      table: null,
+      enabled: "ENABLED",
+      definition: "DELETE FROM logs;",
+    };
+    const slavesideDisabledEvent: ProgramDefinition = {
+      ...enabledEvent,
+      enabled: "SLAVESIDE_DISABLED",
+    };
+    const trigger: ProgramDefinition = {
+      key: { kind: "trigger", schema: "public", name: "orders_audit_trg" },
+      arguments: "",
+      language: "plpgsql",
+      owner: "postgres",
+      resultType: null,
+      table: { kind: "table", schema: "public", name: "orders" },
+      enabled: "O",
+      definition: "BEGIN RETURN NEW; END;",
+    };
+
+    const { rerender } = render(<LocalizedProperties object={enabledEvent} language="en" />);
+    expect(screen.getByText("Event status")).toBeVisible();
+    expect(screen.getByText("Enabled")).toBeVisible();
+    expect(screen.queryByText("Trigger status")).not.toBeInTheDocument();
+
+    rerender(<LocalizedProperties object={slavesideDisabledEvent} language="zhCn" />);
+    expect(screen.getByText("事件状态")).toBeVisible();
+    expect(screen.getByText("从库禁用")).toBeVisible();
+    expect(screen.queryByText("触发器状态")).not.toBeInTheDocument();
+
+    rerender(<LocalizedProperties object={trigger} language="zhCn" />);
+    expect(screen.getByText("触发器状态")).toBeVisible();
+    expect(screen.getByText("启用（源端／本地）")).toBeVisible();
   });
 });

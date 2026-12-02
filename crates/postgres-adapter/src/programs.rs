@@ -46,6 +46,7 @@ async fn load_routines(
                 owner: row.try_get("owner")?,
                 table: None,
                 enabled: None,
+                event_meta: None,
             });
     }
     Ok(())
@@ -89,6 +90,7 @@ async fn load_triggers(
                     table,
                 )),
                 enabled: row.try_get("enabled")?,
+                event_meta: None,
             });
     }
     Ok(())

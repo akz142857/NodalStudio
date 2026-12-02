@@ -20,6 +20,7 @@ export type DatabaseObjectTab = {
   kind: "object";
   key: ObjectKey;
   showDefinition?: boolean;
+  createEvent?: boolean;
   preview: boolean;
   dirty?: boolean;
 };
@@ -70,6 +71,7 @@ export interface DatabaseWorkbenchState {
   ensureSource: (sourceId: string) => SourceTabStack;
   openTableTab: (sourceId: string, schema: string, name: string, options?: { pin?: boolean }) => DatabaseTableTab;
   openObjectTab: (sourceId: string, key: ObjectKey, options?: { showDefinition?: boolean; pin?: boolean }) => DatabaseObjectTab;
+  openNewMySqlEventTab: (sourceId: string, schema: string, options?: { title?: string }) => DatabaseObjectTab;
   openSqlTab: (sourceId: string, options?: OpenSqlTabOptions) => DatabaseSqlTab;
   openAiCanvasTab: (sourceId: string, options?: { title?: string }) => DatabaseAiCanvasTab;
   activateTab: (sourceId: string, tabId: string) => void;
@@ -85,7 +87,7 @@ export interface DatabaseWorkbenchState {
   updateObjectTab: (
     sourceId: string,
     tabId: string,
-    patch: Partial<Pick<DatabaseObjectTab, "showDefinition" | "preview" | "dirty">>,
+    patch: Partial<Pick<DatabaseObjectTab, "key" | "showDefinition" | "createEvent" | "preview" | "dirty">>,
   ) => void;
   closeTab: (sourceId: string, tabId: string) => void;
   closeOtherTabs: (sourceId: string, keepTabId: string) => void;
@@ -166,6 +168,7 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
         kind: "object",
         key: { kind: entry.key.kind, schema: entry.key.schema, name: entry.key.name },
         showDefinition: typeof entry.showDefinition === "boolean" ? entry.showDefinition : undefined,
+        createEvent: entry.createEvent === true ? true : undefined,
         preview: Boolean(entry.preview),
         dirty: false,
       };
@@ -235,7 +238,14 @@ function serializeTabForStorage(tab: DatabaseWorkbenchTab) {
     case "table":
       return { id: tab.id, kind: tab.kind, schema: tab.schema, name: tab.name, preview: tab.preview };
     case "object":
-      return { id: tab.id, kind: tab.kind, key: tab.key, showDefinition: tab.showDefinition, preview: tab.preview };
+      return {
+        id: tab.id,
+        kind: tab.kind,
+        key: tab.key,
+        showDefinition: tab.showDefinition,
+        ...(tab.createEvent ? { createEvent: true } : {}),
+        preview: tab.preview,
+      };
     case "sql":
       return {
         id: tab.id,
@@ -397,7 +407,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const pin = Boolean(options?.pin);
         const { stack } = getOrSeedStack(get().stacksBySource, sourceId);
         const existing = stack.tabs.find(
-          (tab): tab is DatabaseObjectTab => tab.kind === "object" && sameObjectKey(tab.key, key),
+          (tab): tab is DatabaseObjectTab => tab.kind === "object" && !tab.createEvent && sameObjectKey(tab.key, key),
         );
         if (existing) {
           const nextShowDefinition = options?.showDefinition !== undefined ? options.showDefinition : existing.showDefinition;
@@ -421,6 +431,31 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         };
         const nextTabs = replacePreviewOrAppend(stack.tabs, created, pin);
         commitStack(sourceId, { ...stack, tabs: nextTabs, activeTabId: created.id });
+        return created;
+      },
+
+      openNewMySqlEventTab(sourceId, schema, options) {
+        const { stack } = getOrSeedStack(get().stacksBySource, sourceId);
+        const existing = stack.tabs.find(
+          (tab): tab is DatabaseObjectTab => tab.kind === "object" && Boolean(tab.createEvent) && tab.key.schema === schema,
+        );
+        if (existing) {
+          commitStack(sourceId, { ...stack, activeTabId: existing.id });
+          return existing;
+        }
+        const created: DatabaseObjectTab = {
+          id: makeTabId("obj"),
+          kind: "object",
+          key: { kind: "event", schema, name: options?.title?.trim() || "New Event" },
+          createEvent: true,
+          preview: false,
+          dirty: false,
+        };
+        commitStack(sourceId, {
+          ...stack,
+          tabs: [...stack.tabs, created],
+          activeTabId: created.id,
+        });
         return created;
       },
 
@@ -569,7 +604,9 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         if (!target) return;
         const next: DatabaseObjectTab = { ...target, ...patch };
         if (
-          next.showDefinition === target.showDefinition
+          sameObjectKey(next.key, target.key)
+          && next.showDefinition === target.showDefinition
+          && Boolean(next.createEvent) === Boolean(target.createEvent)
           && next.preview === target.preview
           && next.dirty === target.dirty
         ) {

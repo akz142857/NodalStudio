@@ -113,6 +113,8 @@ function platformMock(compareSnapshots: NodalStudioPlatform["compareSnapshots"])
     executeReadonlyQuery: vi.fn(),
     readTableRowCounts: vi.fn(),
     executeSchemaDdl: vi.fn(),
+    executeMySqlEventDdl: vi.fn(),
+    getMySqlEventSchedulerStatus: vi.fn().mockResolvedValue({ status: "ON" }),
     readTableDdl: vi.fn(),
     loadSqliteTable: vi.fn(),
     countSqliteTableRows: vi.fn(),

@@ -302,4 +302,83 @@ describe("SchemaTree", () => {
     rerender(<SchemaTree snapshot={refreshed} onSelectTable={vi.fn()} />);
     expect(screen.getByText("orders")).toBeVisible();
   });
+
+  it("renders MySQL events status dots, scheduler warning badge, + New Event action, and event quick actions menu", () => {
+    const enabledEvent = {
+      key: { kind: "event" as const, schema: "app", name: "hourly_rollup" },
+      definition: "CALL rollup();",
+      arguments: "",
+      language: "SQL",
+      resultType: null,
+      owner: "app@%",
+      table: null,
+      enabled: "ENABLED",
+      eventMeta: {
+        definer: "app@%",
+        status: "ENABLED" as const,
+        onCompletion: "PRESERVE" as const,
+        scheduleType: "RECURRING" as const,
+        intervalValue: "1",
+        intervalField: "HOUR",
+        timeZone: "+08:00",
+        comment: "",
+        body: "CALL rollup();",
+      },
+    };
+    const disabledEvent = {
+      ...enabledEvent,
+      key: { kind: "event" as const, schema: "app", name: "paused_job" },
+      enabled: "DISABLED",
+      eventMeta: { ...enabledEvent.eventMeta, status: "DISABLED" as const },
+    };
+    const mysqlSnap = {
+      ...snapshot,
+      sourceId: "mysql-src",
+      database: { name: "app", databaseType: "mySql" as const, version: "8.0.36" },
+      schemas: [{ name: "app", tables: [], views: [], enums: [], programs: [enabledEvent, disabledEvent] }],
+    } as unknown as DatabaseSnapshot;
+
+    const onNewMySqlEvent = vi.fn();
+    const onOpenObject = vi.fn();
+    const onToggleMySqlEventStatus = vi.fn();
+    const onDropMySqlEvent = vi.fn();
+
+    render(
+      <SchemaTree
+        snapshot={mysqlSnap}
+        databaseMode
+        runtimeKind="desktop"
+        readOnlyLock={false}
+        eventSchedulerStatus="OFF"
+        onSelectTable={vi.fn()}
+        onOpenObject={onOpenObject}
+        onNewMySqlEvent={onNewMySqlEvent}
+        onToggleMySqlEventStatus={onToggleMySqlEventStatus}
+        onDropMySqlEvent={onDropMySqlEvent}
+      />,
+    );
+
+    expect(screen.getByText("Scheduler OFF")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "New Event" }));
+    expect(onNewMySqlEvent).toHaveBeenCalledWith("app");
+
+    fireEvent.click(screen.getByRole("button", { name: /Events/ }));
+    const enabledBtn = screen.getByRole("button", { name: "hourly_rollup" });
+    const disabledBtn = screen.getByRole("button", { name: "paused_job" });
+    expect(enabledBtn.querySelector('.tree-event-status-dot[data-status="enabled"]')).not.toBeNull();
+    expect(disabledBtn.querySelector('.tree-event-status-dot[data-status="disabled"]')).not.toBeNull();
+
+    // Open menu on enabled event -> Disable Event / Drop Event / Open Designer / Copy DDL
+    fireEvent.contextMenu(enabledBtn);
+    expect(screen.getByRole("menuitem", { name: "Open Designer" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy DDL" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Disable Event" }));
+    expect(onToggleMySqlEventStatus).toHaveBeenCalledWith(enabledEvent, "DISABLE");
+
+    // Open menu on disabled event -> Enable Event & Drop Event
+    fireEvent.contextMenu(disabledBtn);
+    expect(screen.getByRole("menuitem", { name: "Enable Event" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Drop Event" }));
+    expect(onDropMySqlEvent).toHaveBeenCalledWith(disabledEvent);
+  });
 });

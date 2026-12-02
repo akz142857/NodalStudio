@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use schema_model::{
     ColumnDefinition, ConstraintDefinition, DatabaseSnapshot, EnumDefinition, ForeignKeyDefinition,
-    IndexDefinition, ObjectKey, ObjectKind, PrimaryKeyDefinition, TableDefinition, ViewDefinition,
+    IndexDefinition, ObjectKey, ObjectKind, PrimaryKeyDefinition, ProgramDefinition,
+    TableDefinition, ViewDefinition,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -145,6 +146,26 @@ pub fn diff_snapshots(before: &DatabaseSnapshot, after: &DatabaseSnapshot) -> Sc
     }
 }
 
+fn program_unchanged(old: &ProgramDefinition, current: &ProgramDefinition) -> bool {
+    if old == current {
+        return true;
+    }
+    // Upgrade compatibility (R01): legacy snapshots stored MySQL events without
+    // structured `event_meta`. Avoid false-positive AlterProgram diffs when only
+    // `event_meta` is newly populated and all legacy fields are identical.
+    if old.key.kind == ObjectKind::Event && old.event_meta.is_none() && current.event_meta.is_some()
+    {
+        return old.definition == current.definition
+            && old.arguments == current.arguments
+            && old.language == current.language
+            && old.result_type == current.result_type
+            && old.owner == current.owner
+            && old.table == current.table
+            && old.enabled == current.enabled;
+    }
+    false
+}
+
 fn diff_programs(
     before: &DatabaseSnapshot,
     after: &DatabaseSnapshot,
@@ -164,7 +185,7 @@ fn diff_programs(
         .collect();
     for (key, value) in &current {
         let old = previous.get(key);
-        if old.is_some_and(|old| *old == *value) {
+        if old.is_some_and(|old| program_unchanged(old, value)) {
             continue;
         }
         operations.push(SchemaOperation {
@@ -1025,7 +1046,8 @@ mod tests {
 mod program_tests {
     use super::*;
     use schema_model::{
-        DatabaseInfo, DatabaseType, ObjectDependency, ProgramDefinition, SchemaDefinition,
+        DatabaseInfo, DatabaseType, MySqlEventMetadata, ObjectDependency, ProgramDefinition,
+        SchemaDefinition,
     };
     #[test]
     fn tracks_program_definition_and_dependency_changes() {
@@ -1040,6 +1062,7 @@ mod program_tests {
             owner: "test".into(),
             table: None,
             enabled: None,
+            event_meta: None,
         });
         let before = DatabaseSnapshot::new(
             Uuid::nil(),
@@ -1087,6 +1110,139 @@ mod program_tests {
         assert_eq!(
             serde_json::to_value(schema).unwrap(),
             serde_json::json!({"name":"app","tables":[],"views":[],"enums":[]})
+        );
+    }
+
+    fn mysql_event_snapshot(event: ProgramDefinition) -> DatabaseSnapshot {
+        let mut schema = SchemaDefinition::empty("app");
+        schema.programs.push(event);
+        DatabaseSnapshot::new(
+            Uuid::nil(),
+            DatabaseInfo {
+                name: "app".into(),
+                database_type: DatabaseType::MySql,
+                version: "8.0".into(),
+            },
+            vec![schema],
+        )
+    }
+
+    fn sample_event_meta() -> MySqlEventMetadata {
+        MySqlEventMetadata {
+            definer: "admin@%".into(),
+            status: "ENABLED".into(),
+            on_completion: "PRESERVE".into(),
+            schedule_type: "RECURRING".into(),
+            execute_at: None,
+            interval_value: Some("1".into()),
+            interval_field: Some("DAY".into()),
+            starts: Some("2026-01-01 00:00:00".into()),
+            ends: None,
+            time_zone: "+08:00".into(),
+            comment: "Nightly cleanup".into(),
+            body: Some("DELETE FROM app.sessions WHERE expired = 1".into()),
+        }
+    }
+
+    #[test]
+    fn mysql_event_upgrade_from_legacy_without_event_meta_emits_no_false_diff() {
+        let legacy_event = ProgramDefinition {
+            key: ObjectKey::new(ObjectKind::Event, "app", "nightly_cleanup"),
+            definition: Some(
+                "-- Schedule: EVERY 1 DAY STARTS 2026-01-01 00:00:00\n-- Time zone: +08:00 · On completion: PRESERVE\n\nDELETE FROM app.sessions WHERE expired = 1"
+                    .into(),
+            ),
+            arguments: String::new(),
+            language: "SQL".into(),
+            result_type: None,
+            owner: "admin@%".into(),
+            table: None,
+            enabled: Some("ENABLED".into()),
+            event_meta: None,
+        };
+        let mut upgraded_event = legacy_event.clone();
+        upgraded_event.event_meta = Some(sample_event_meta());
+
+        let before = mysql_event_snapshot(legacy_event);
+        let after = mysql_event_snapshot(upgraded_event);
+        let diff = diff_snapshots(&before, &after);
+        assert!(
+            diff.operations.is_empty(),
+            "upgrading legacy snapshot to structured event_meta must not emit false AlterProgram"
+        );
+    }
+
+    #[test]
+    fn mysql_event_upgrade_still_detects_real_legacy_field_changes() {
+        let legacy_event = ProgramDefinition {
+            key: ObjectKey::new(ObjectKind::Event, "app", "nightly_cleanup"),
+            definition: Some(
+                "-- Schedule: EVERY 1 DAY\n-- Time zone: +08:00 · On completion: PRESERVE".into(),
+            ),
+            arguments: String::new(),
+            language: "SQL".into(),
+            result_type: None,
+            owner: "admin@%".into(),
+            table: None,
+            enabled: Some("ENABLED".into()),
+            event_meta: None,
+        };
+        let mut changed_event = legacy_event.clone();
+        changed_event.enabled = Some("DISABLED".into());
+        let mut meta = sample_event_meta();
+        meta.status = "DISABLED".into();
+        changed_event.event_meta = Some(meta);
+
+        let diff = diff_snapshots(
+            &mysql_event_snapshot(legacy_event),
+            &mysql_event_snapshot(changed_event),
+        );
+        assert_eq!(diff.operations.len(), 1);
+        assert_eq!(
+            diff.operations[0].operation_type,
+            OperationType::AlterProgram
+        );
+    }
+
+    #[test]
+    fn mysql_event_structured_metadata_changes_emit_alter_program() {
+        let base_event = ProgramDefinition {
+            key: ObjectKey::new(ObjectKind::Event, "app", "nightly_cleanup"),
+            definition: Some(
+                "-- Schedule: EVERY 1 DAY\n-- Time zone: +08:00 · On completion: PRESERVE\n\nDELETE FROM app.sessions WHERE expired = 1"
+                    .into(),
+            ),
+            arguments: String::new(),
+            language: "SQL".into(),
+            result_type: None,
+            owner: "admin@%".into(),
+            table: None,
+            enabled: Some("ENABLED".into()),
+            event_meta: Some(sample_event_meta()),
+        };
+
+        let mut comment_changed = base_event.clone();
+        comment_changed.event_meta.as_mut().unwrap().comment = "Updated cleanup comment".into();
+        let comment_diff = diff_snapshots(
+            &mysql_event_snapshot(base_event.clone()),
+            &mysql_event_snapshot(comment_changed),
+        );
+        assert_eq!(comment_diff.operations.len(), 1);
+        assert_eq!(
+            comment_diff.operations[0].operation_type,
+            OperationType::AlterProgram
+        );
+
+        let mut schedule_changed = base_event.clone();
+        schedule_changed.event_meta.as_mut().unwrap().interval_value = Some("2".into());
+        let schedule_diff = diff_snapshots(
+            &mysql_event_snapshot(base_event),
+            &mysql_event_snapshot(schedule_changed),
+        );
+        assert_eq!(schedule_diff.operations.len(), 1);
+        assert_eq!(
+            schedule_diff.operations[0].operation_type,
+            OperationType::AlterProgram
         );
     }
 }

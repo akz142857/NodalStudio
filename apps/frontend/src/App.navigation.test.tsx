@@ -186,7 +186,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     if (engine === "MySQL") {
       fireEvent.click(tree.getByRole("button", { name: /^Events/ }));
       fireEvent.click(tree.getByRole("button", { name: "fixture_event" }));
-      expect(screen.getByRole("region", { name: "Object document" })).toHaveTextContent("fixture_event");
+      expect(screen.getByRole("region", { name: "MySQL Event designer" })).toHaveTextContent("fixture_event");
     } else {
       expect(tree.queryByRole("button", { name: /^Events/ })).not.toBeInTheDocument();
     }

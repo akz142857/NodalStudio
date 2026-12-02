@@ -2,6 +2,7 @@
 
 mod guard;
 mod mysql;
+pub mod mysql_event_ddl;
 mod mysql_value;
 mod postgres;
 pub mod schema_ddl;

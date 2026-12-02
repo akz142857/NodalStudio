@@ -99,4 +99,10 @@ describe("WebPlatform", () => {
     expect(localStorage.getItem("nodalstudio.settings.app.v1")).not.toBeNull();
     expect(localStorage.getItem("sqlaieditor.settings.app.v1")).toBeNull();
   });
+
+  it("rejects MySQL event DDL mutations and reports UNKNOWN scheduler status in Web Viewer", async () => {
+    const platform = new WebPlatform();
+    await expect(platform.getMySqlEventSchedulerStatus()).resolves.toEqual({ status: "UNKNOWN" });
+    await expect(platform.executeMySqlEventDdl()).rejects.toThrow(/desktop app/i);
+  });
 });

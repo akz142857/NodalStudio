@@ -24,6 +24,7 @@ import type { QueryDraftSeed } from "../query/QueryDraftPanel";
 import { queryWorkspaceKey } from "../query/query-state";
 import type { SavedQuery, SaveQueryOutcome } from "../query/saved-queries";
 import { DatabaseTabBar } from "./DatabaseTabBar";
+import { MySqlEventDesigner } from "./MySqlEventDesigner";
 import {
   formatDatabaseTabTitle,
   tabIsDirty,
@@ -350,6 +351,36 @@ export function DatabaseWorkbench({
     }
 
     if (activeTab.kind === "object") {
+      if (snapshot.database.databaseType === "mySql" && activeTab.createEvent) {
+        return (
+          <MySqlEventDesigner
+            key={`create-event:${snapshot.sourceId}:${activeTab.id}`}
+            mode="create"
+            platform={platform}
+            snapshot={snapshot}
+            schema={activeTab.key.schema}
+            ddlTarget={ddlTarget}
+            connectionName={activeProfile?.displayName}
+            connectionEnvironment={connectionEnvironment}
+            readOnlyLock={readOnlyLock}
+            historyPreview={historyPreview}
+            runtimeKind={runtimeKind}
+            onDirtyChange={(dirty) => store.getState().setTabDirty(sourceId, activeTab.id, dirty)}
+            onClose={() => requestCloseTab(activeTab.id)}
+            onOpenSqlTab={(sql, title) => store.getState().openSqlTab(sourceId, { sql, title })}
+            onDdlCommitted={onSchemaDdlCommitted}
+            onEventCreated={(key) => {
+              store.getState().updateObjectTab(sourceId, activeTab.id, {
+                key,
+                createEvent: false,
+                dirty: false,
+                preview: false,
+              });
+            }}
+          />
+        );
+      }
+
       const docObject = findDocumentObject(snapshot, activeTab.key);
       if (!docObject) {
         return (
@@ -358,6 +389,37 @@ export function DatabaseWorkbench({
             icon={<ActionIcon name="warning" />}
             title={t("databaseWorkbench.objectUnavailableTitle")}
             description={t("databaseWorkbench.objectUnavailableHint", { value0: `${activeTab.key.schema}.${activeTab.key.name}` })}
+          />
+        );
+      }
+      if (snapshot.database.databaseType === "mySql" && docObject.key.kind === "event" && "arguments" in docObject) {
+        return (
+          <MySqlEventDesigner
+            key={JSON.stringify([snapshot.sourceId, docObject.key])}
+            mode="edit"
+            platform={platform}
+            snapshot={snapshot}
+            schema={docObject.key.schema}
+            event={docObject}
+            ddlTarget={ddlTarget}
+            connectionName={activeProfile?.displayName}
+            connectionEnvironment={connectionEnvironment}
+            readOnlyLock={readOnlyLock}
+            historyPreview={historyPreview}
+            runtimeKind={runtimeKind}
+            onDirtyChange={(dirty) => store.getState().setTabDirty(sourceId, activeTab.id, dirty)}
+            onClose={() => requestCloseTab(activeTab.id)}
+            onOpenSqlTab={(sql, title) => store.getState().openSqlTab(sourceId, { sql, title })}
+            onDdlCommitted={onSchemaDdlCommitted}
+            onEventDropped={() => store.getState().closeTab(sourceId, activeTab.id)}
+            onSelectObject={(key) => store.getState().openObjectTab(sourceId, key)}
+            onSelectTable={(table) => {
+              if (isDesktop && querySupported && !historyPreview) {
+                store.getState().openTableTab(sourceId, table.key.schema, table.key.name);
+              } else {
+                onLocateTable(table);
+              }
+            }}
           />
         );
       }

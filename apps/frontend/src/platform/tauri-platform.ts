@@ -38,7 +38,9 @@ import type {
   DomainGroup,
   DriftReport,
   ExplainSchemaInput,
+  ExecuteMySqlEventDdlInput,
   ExecuteReadonlyQueryInput,
+  MySqlEventSchedulerStatus,
   ExportGitWorkspaceResult,
   ImportGitWorkspaceResult,
   IgnoredRelationshipInference,
@@ -462,6 +464,14 @@ export class TauriPlatform implements NodalStudioPlatform {
       return invoke("execute_sqlite_ddl", { input: { sourceId, filePath, sql } });
     }
     return invoke("execute_network_ddl", { input });
+  }
+
+  executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<SchemaDdlReceipt> {
+    return invoke("execute_mysql_event_ddl", { input });
+  }
+
+  getMySqlEventSchedulerStatus(sourceId: string): Promise<MySqlEventSchedulerStatus> {
+    return invoke("get_mysql_event_scheduler_status", { input: { sourceId } });
   }
 
   readTableDdl(input: Parameters<NodalStudioPlatform["readTableDdl"]>[0]): Promise<string> {

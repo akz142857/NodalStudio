@@ -99,6 +99,80 @@ export interface ConstraintDefinition {
   definition: string;
 }
 
+export type MySqlEventStatus = "ENABLED" | "DISABLED" | "SLAVESIDE_DISABLED";
+export type MySqlEventOnCompletion = "PRESERVE" | "NOT PRESERVE";
+export type MySqlEventScheduleType = "ONE TIME" | "RECURRING";
+export type MySqlEventTargetStatus = "ENABLE" | "DISABLE" | "DISABLE ON SLAVE";
+
+export interface MySqlEventMetadata {
+  definer: string;
+  status: MySqlEventStatus;
+  onCompletion: MySqlEventOnCompletion;
+  scheduleType: MySqlEventScheduleType;
+  executeAt?: string | null;
+  intervalValue?: string | null;
+  intervalField?: string | null;
+  starts?: string | null;
+  ends?: string | null;
+  timeZone: string;
+  comment: string;
+  body?: string | null;
+}
+
+export interface MySqlEventIntervalOffset {
+  value: string;
+  unit: string;
+}
+
+export type MySqlEventScheduleSpec =
+  | {
+      kind: "at";
+      timestamp: string;
+      interval?: MySqlEventIntervalOffset | null;
+    }
+  | {
+      kind: "every";
+      intervalValue: string;
+      intervalField: string;
+      starts?: string | null;
+      startsInterval?: MySqlEventIntervalOffset | null;
+      ends?: string | null;
+      endsInterval?: MySqlEventIntervalOffset | null;
+    };
+
+export interface MySqlEventSpec {
+  schema: string;
+  name: string;
+  definer?: string | null;
+  schedule: MySqlEventScheduleSpec;
+  onCompletion: MySqlEventOnCompletion;
+  status: MySqlEventTargetStatus;
+  comment?: string | null;
+  body: string;
+  timeZone?: string | null;
+}
+
+export type MySqlEventAction =
+  | { kind: "create"; spec: MySqlEventSpec }
+  | { kind: "alter"; spec: MySqlEventSpec }
+  | { kind: "setStatus"; schema: string; name: string; status: MySqlEventTargetStatus }
+  | { kind: "drop"; schema: string; name: string };
+
+export interface ExecuteMySqlEventDdlInput {
+  sourceId: string;
+  databaseType?: "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  action: MySqlEventAction;
+}
+
+export interface MySqlEventSchedulerStatus {
+  status: string;
+}
+
 export interface ProgramDefinition {
   key: ObjectKey;
   definition: string | null;
@@ -108,6 +182,7 @@ export interface ProgramDefinition {
   owner: string;
   table: ObjectKey | null;
   enabled: string | null;
+  eventMeta?: MySqlEventMetadata;
 }
 export interface ObjectDependency { source: ObjectKey; target: ObjectKey }
 
@@ -823,6 +898,8 @@ export interface NodalStudioPlatform {
   executeReadonlyQuery(input: ExecuteReadonlyQueryInput, onRegistered?: () => void): Promise<QueryExecutionResult>;
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]>;
   executeSchemaDdl(input: import("./schema-ddl").SchemaDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  getMySqlEventSchedulerStatus(sourceId: string): Promise<MySqlEventSchedulerStatus>;
   readTableDdl(input: { sourceId: string; connectionRevision: string; schema: string; name: string }): Promise<string>;
   loadSqliteTable(input: import("./sqlite-table").SqliteTableTarget, options: import("./sqlite-table").SqliteTableReadOptions): Promise<import("./sqlite-table").SqliteTableData>;
   countSqliteTableRows(input: import("./sqlite-table").SqliteTableTarget, filter?: import("./table-data-filter").TableFilter): Promise<string>;

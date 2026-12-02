@@ -111,6 +111,7 @@ pub async fn inspect_schema(
                 owner: String::new(),
                 table: Some(table),
                 enabled: None,
+                event_meta: None,
             });
         } else if kind == "table" {
             let info = table_info.get(name);

@@ -203,7 +203,8 @@
 
 .db-workbench-body > .table-data-workspace,
 .db-workbench-body > .query-page,
-.db-workbench-body > .object-document {
+.db-workbench-body > .object-document,
+.db-workbench-body > .mysql-event-designer {
   flex: 1 1 auto;
   min-height: 0;
 }

@@ -40,7 +40,16 @@ export function ProgramDetails({ program, snapshot, onClose, onSelect, onSelectT
     detail.current?.scrollIntoView?.({ block: "start" });
   }, [identity]);
   const kind = program.key.kind === "procedure" ? t("objects.procedure") : program.key.kind === "trigger" ? t("objects.trigger") : program.key.kind === "event" ? t("objects.event") : t("objects.function");
-  const status = program.enabled === "O" ? t("objects.enabledO") : program.enabled === "D" ? t("objects.enabledD") : program.enabled === "R" ? t("objects.enabledR") : program.enabled === "A" ? t("objects.enabledA") : program.enabled === "enabled" ? t("objects.enabledA") : program.enabled;
+  const rawStatus = program.key.kind === "event" ? (program.eventMeta?.status ?? program.enabled) : program.enabled;
+  const status = rawStatus === "O" ? t("objects.enabledO")
+    : rawStatus === "D" ? t("objects.enabledD")
+    : rawStatus === "R" ? t("objects.enabledR")
+    : rawStatus === "A" || rawStatus === "enabled" ? t("objects.enabledA")
+    : rawStatus === "ENABLED" ? t("objects.eventStatusEnabled")
+    : rawStatus === "DISABLED" ? t("objects.eventStatusDisabled")
+    : rawStatus === "SLAVESIDE_DISABLED" ? t("objects.eventStatusSlavesideDisabled")
+    : rawStatus;
+  const statusLabel = program.key.kind === "event" ? t("objects.eventStatus") : t("objects.enabled");
   return <section ref={detail} className="ds-surface schema-object-preview schema-program-preview" aria-label={`${kind} ${program.key.name}`} onKeyDown={e => {if(e.key === "Escape") {e.stopPropagation(); onClose(e);}}}>
     <header><strong>{kind} · {program.key.schema}.{program.key.name}</strong><button type="button" aria-label={t("objects.close")} onClick={onClose}>×</button></header>
     <dl className="snapshot-summary">
@@ -49,7 +58,7 @@ export function ProgramDetails({ program, snapshot, onClose, onSelect, onSelectT
       {program.arguments ? <div><dt>{t("objects.arguments")}</dt><dd>{program.arguments}</dd></div> : null}
       {program.resultType ? <div><dt>{t("objects.resultType")}</dt><dd>{program.resultType}</dd></div> : null}
       {program.table ? <div><dt>{t("objects.table")}</dt><dd>{program.table.schema}.{program.table.name}</dd></div> : null}
-      {status ? <div><dt>{t("objects.enabled")}</dt><dd>{status}</dd></div> : null}
+      {status ? <div><dt>{statusLabel}</dt><dd>{status}</dd></div> : null}
     </dl>
     <h3>{t("objects.definition")}</h3><pre tabIndex={0}>{program.definition ?? t("objects.unavailable")}</pre>
     <ObjectDependencies snapshot={snapshot} objectKey={program.key} onSelect={onSelect} onSelectTable={onSelectTable} />

@@ -17,6 +17,7 @@ import type {
   SnapshotSummary,
   VerifyAndRefreshDataSourceResult,
   NodalStudioPlatform,
+  MySqlEventSchedulerStatus,
   WriteAuditLogEntry,
   LogicalRelationship,
   IgnoredRelationshipInference,
@@ -264,6 +265,8 @@ export class WebPlatform implements NodalStudioPlatform {
   readTableRowCounts(): Promise<[]> { return Promise.resolve([]); }
 
   executeSchemaDdl(): Promise<never> { return Promise.reject(new Error("Manual DDL requires the desktop app.")); }
+  executeMySqlEventDdl(): Promise<never> { return Promise.reject(new Error("MySQL Event management requires the desktop app.")); }
+  getMySqlEventSchedulerStatus(): Promise<MySqlEventSchedulerStatus> { return Promise.resolve({ status: "UNKNOWN" }); }
   readTableDdl(): Promise<never> { return Promise.reject(new Error("Reading live table DDL requires the desktop app.")); }
 
   loadSqliteTable(): Promise<never> { return Promise.reject(new Error("Table data requires the desktop app.")); }

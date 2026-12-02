@@ -37,7 +37,7 @@ export function operationProperties(
   if (operation.operationType === "alterDependencies") {
     return { dependencies: snapshot.schemas.flatMap(s => s.dependencies ?? []).filter(d => d.source.kind === key.kind && d.source.schema === key.schema && d.source.name === key.name).map(d => d.target) };
   }
-  if (["table", "view", "enum", "function", "procedure", "trigger"].includes(key.kind)) {
+  if (["table", "view", "enum", "function", "procedure", "trigger", "event"].includes(key.kind)) {
     const objects = snapshot.schemas.flatMap((schema) => {
       if (key.kind === "table") return schema.tables.map(flattenKey);
       if (key.kind === "view") return schema.views.map(flattenKey);
@@ -93,12 +93,22 @@ export const PROPERTY_LABELS: Record<string, string> = {
   values: "Values", arguments: "Arguments", language: "Language", owner: "Owner", resultType: "Result type", enabled: "Enabled", table: "Attached relation", dependencies: "Dependencies",
 };
 
+export function propertyLabel(key: string, objectKind: string, t: Translate = createTranslator("en")): string {
+  if (objectKind === "event" && key === "enabled") {
+    return t("objects.eventStatus");
+  }
+  return translateUiLabel(PROPERTY_LABELS[key] ?? changeLabel(key), t);
+}
+
 export function propertyValue(value: unknown, t: Translate = createTranslator("en"), property?: string): string {
   if (property === "enabled") {
     if (value === "O") return t("objects.enabledO");
     if (value === "D") return t("objects.enabledD");
     if (value === "R") return t("objects.enabledR");
     if (value === "A" || value === "enabled") return t("objects.enabledA");
+    if (value === "ENABLED") return t("objects.eventStatusEnabled");
+    if (value === "DISABLED") return t("objects.eventStatusDisabled");
+    if (value === "SLAVESIDE_DISABLED") return t("objects.eventStatusSlavesideDisabled");
   }
   if (value === undefined) return t("business.notPresent");
   if (value === null) return translateUiLabel("None", t);

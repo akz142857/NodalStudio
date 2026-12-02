@@ -3,6 +3,7 @@ compile_error!("Syntax-only builds cannot enable the full Code extension host.")
 #[cfg(all(not(target_os = "macos"), feature = "code-extensions"))]
 compile_error!("The full Code extension host is supported only on macOS.");
 
+mod mysql_events;
 mod schema_ddl;
 mod sqlite_source;
 mod write_guard;
@@ -2687,6 +2688,8 @@ pub fn run() {
                 sqlite_source::save_sqlite_table,
                 sqlite_source::execute_sqlite_ddl,
                 schema_ddl::execute_network_ddl,
+                mysql_events::execute_mysql_event_ddl,
+                mysql_events::get_mysql_event_scheduler_status,
                 cancel_query,
                 list_query_history,
                 delete_query_history,

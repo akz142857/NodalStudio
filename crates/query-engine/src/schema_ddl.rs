@@ -8,7 +8,7 @@ use sqlx::{AssertSqlSafe, MySqlPool, PgPool};
 use std::time::Duration;
 
 const SQL_LIMIT: usize = 256 * 1024;
-const WIRE_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const WIRE_TIMEOUT: Duration = Duration::from_secs(35);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +23,8 @@ pub enum DdlError {
     Unsupported,
     #[error("MySQL DDL cannot contain executable comments or optimizer hints.")]
     MySqlComment,
+    #[error("{0}")]
+    Validation(String),
     #[error("Could not execute DDL: {0}")]
     Database(String),
     #[error("The database did not finish the statement before the deadline.")]
@@ -136,14 +138,14 @@ fn validate(sql: &str, target: Target<'_>) -> Result<(), DdlError> {
     }
 }
 
-fn database_error(error: &sqlx::Error) -> DdlError {
+pub(crate) fn database_error(error: &sqlx::Error) -> DdlError {
     DdlError::Database(error.as_database_error().map_or_else(
         || "The database connection did not complete the operation.".into(),
         |database| database.message().chars().take(400).collect(),
     ))
 }
 
-fn after_dispatch(error: &sqlx::Error) -> DdlError {
+pub(crate) fn after_dispatch(error: &sqlx::Error) -> DdlError {
     if error.as_database_error().is_some() {
         database_error(error)
     } else {

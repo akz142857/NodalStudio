@@ -294,4 +294,82 @@ describe("DatabaseWorkbench", () => {
     // Ensure the hidden :ai-canvas session was NOT mutated.
     expect(loadQuerySession(`${queryWorkspaceKey(snapshotWithView.sourceId)}:ai-canvas`).draft).toBe("");
   });
+
+  it("renders MySqlEventDesigner for MySQL events and new-event tabs, and protects dirty edits on close", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "getMySqlEventSchedulerStatus").mockResolvedValue({ status: "ON" });
+    const mysqlSnapshot: DatabaseSnapshot = {
+      id: "snap-mysql",
+      sourceId: "src-mysql",
+      capturedAt: "2026-12-03T00:00:00Z",
+      fingerprint: "fp-mysql",
+      database: { name: "app", databaseType: "mySql", version: "8.0.36" },
+      schemas: [
+        {
+          name: "app",
+          tables: [],
+          views: [],
+          enums: [],
+          programs: [
+            {
+              key: { kind: "event", schema: "app", name: "nightly_sync" },
+              definition: "CALL sync_all();",
+              arguments: "",
+              language: "SQL",
+              resultType: null,
+              owner: "ops@%",
+              table: null,
+              enabled: "ENABLED",
+              eventMeta: {
+                definer: "ops@%",
+                status: "ENABLED",
+                onCompletion: "PRESERVE",
+                scheduleType: "RECURRING",
+                intervalValue: "1",
+                intervalField: "DAY",
+                timeZone: "UTC",
+                comment: "",
+                body: "CALL sync_all();",
+              },
+            },
+          ],
+          dependencies: [],
+        },
+      ],
+    };
+
+    const { store } = renderWorkbench({
+      snapshot: mysqlSnapshot,
+      ddlTarget: {
+        databaseType: "mySql",
+        sourceId: "src-mysql",
+        host: "127.0.0.1",
+        port: 3306,
+        database: "app",
+        username: "root",
+        profileUpdatedAt: "2026-12-03T00:00:00Z",
+      },
+    });
+
+    act(() => {
+      store.getState().openNewMySqlEventTab("src-mysql", "app", { title: "New Event" });
+    });
+
+    expect(screen.getByRole("region", { name: "MySQL Event designer" })).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Event name"), { target: { value: "fresh_event" } });
+
+    // Closing the dirty new-event tab must trigger the dirty close confirmation dialog.
+    const tablist = screen.getByRole("tablist", { name: "Open database tabs" });
+    fireEvent.click(within(tablist).getByRole("button", { name: "Close New Event" }));
+    expect(screen.getByText("Close tab with unsaved changes?")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Close Anyway" }));
+    expect(screen.queryByRole("region", { name: "MySQL Event designer" })).not.toBeInTheDocument();
+
+    // Open existing MySQL event in designer
+    act(() => {
+      store.getState().openObjectTab("src-mysql", { kind: "event", schema: "app", name: "nightly_sync" });
+    });
+    expect(await screen.findByText(/event_scheduler: ON/i)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "nightly_sync" })).toBeVisible();
+  });
 });

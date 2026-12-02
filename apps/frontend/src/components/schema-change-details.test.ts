@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { createTranslator } from "../i18n";
 import type { DatabaseSnapshot, SchemaOperation, TableDefinition } from "../platform";
-import { operationProperties } from "./schema-change-details";
+import { operationProperties, propertyLabel, propertyValue } from "./schema-change-details";
 
 const table: TableDefinition = {
   key: { kind: "table", schema: "public", name: "orders" }, tableKind: "ordinary", comment: "Order data",
@@ -44,5 +45,49 @@ describe("snapshot change details", () => {
     ] }] };
     const operation: SchemaOperation = { operationType: "dropPrimaryKey", object: { kind: "primaryKey", schema: "tenant.eu.orders", name: "orders_pk" }, risk: "high", before: "id", after: null };
     expect(operationProperties(ambiguous, operation, "before")).toBeUndefined();
+  });
+
+  it("resolves MySQL event properties and formats Event status labels instead of Trigger status", () => {
+    const eventSnap: DatabaseSnapshot = {
+      ...snapshot,
+      database: { name: "app", databaseType: "mySql", version: "8.0.36" },
+      schemas: [
+        {
+          ...snapshot.schemas[0],
+          programs: [
+            {
+              key: { kind: "event", schema: "public", name: "nightly_cleanup" },
+              definition: "DELETE FROM logs;",
+              arguments: "",
+              language: "SQL",
+              resultType: null,
+              owner: "ops@%",
+              table: null,
+              enabled: "DISABLED",
+            },
+          ],
+        },
+      ],
+    };
+    const operation: SchemaOperation = {
+      operationType: "alterProgram",
+      object: { kind: "event", schema: "public", name: "nightly_cleanup" },
+      risk: "medium",
+      before: "ENABLED",
+      after: "DISABLED",
+    };
+    expect(operationProperties(eventSnap, operation, "after")).toMatchObject({
+      schema: "public",
+      name: "nightly_cleanup",
+      enabled: "DISABLED",
+    });
+    const en = createTranslator("en");
+    const zh = createTranslator("zh-CN");
+    expect(propertyLabel("enabled", "event", en)).toBe("Event status");
+    expect(propertyLabel("enabled", "event", zh)).toBe("事件状态");
+    expect(propertyLabel("enabled", "trigger", en)).toBe("Trigger status");
+    expect(propertyLabel("enabled", "trigger", zh)).toBe("触发器状态");
+    expect(propertyValue("DISABLED", en, "enabled")).toBe("Disabled");
+    expect(propertyValue("SLAVESIDE_DISABLED", zh, "enabled")).toBe("从库禁用");
   });
 });
