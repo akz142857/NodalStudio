@@ -153,6 +153,8 @@ export function RoutineConfirmDialog({
       ? t(isProc ? "routineDesigner.confirm.replaceProcedureTitle" : "routineDesigner.confirm.replaceFunctionTitle")
       : t(isProc ? "routineDesigner.confirm.dropProcedureTitle" : "routineDesigner.confirm.dropFunctionTitle");
 
+  const qualifiedRoutineName = `${effectiveAction.schema}.${effectiveAction.name}`;
+
   return (
     <ModalSurface labelledBy={titleId} onDismiss={busy ? () => {} : onCancel}>
       <div className="db-workbench-dialog-backdrop" role="presentation">
@@ -170,13 +172,26 @@ export function RoutineConfirmDialog({
             }}
           >
             <header className="obj-confirm-header">
-              <h3 id={titleId}>{title}</h3>
-              <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} />
+              <span className="obj-confirm-icon" data-danger={(isDrop || isProd) ? "true" : undefined} aria-hidden="true">
+                <ActionIcon name={isDrop || isProd ? "warning" : (isProc ? "procedure" : "function")} />
+              </span>
+              <div className="obj-confirm-heading">
+                <div className="obj-confirm-title-row">
+                  <h3 id={titleId}>{title}</h3>
+                  <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} compact />
+                </div>
+                <dl className="obj-confirm-meta-card">
+                  <div>
+                    <dt>{t("routineDesigner.confirm.connection")}</dt>
+                    <dd>{connectionLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("routineDesigner.name")}</dt>
+                    <dd><code>{qualifiedRoutineName}</code></dd>
+                  </div>
+                </dl>
+              </div>
             </header>
-            <div className="obj-confirm-meta">
-              <span>{t("routineDesigner.confirm.connection")}:</span>
-              <strong>{connectionLabel}</strong>
-            </div>
             {isProd ? (
               <div className="obj-designer-banner" data-tone="danger" role="alert">
                 <ActionIcon name="warning" />
@@ -627,6 +642,9 @@ function NetworkRoutineDesigner({
   const isProc = effectiveKind === "procedure";
   const canSave = canEdit && !validationError && (mode === "create" || dirty);
   const showMySqlReplaceInfo = dialect === "mySql" && mode === "edit" && canEdit;
+  const displayTitle = mode === "create"
+    ? t(isProc ? "routineDesigner.newProcedure" : "routineDesigner.newFunction")
+    : (program?.key.name ?? draft.name);
   const hasBanners = Boolean(
     definitionUnavailable
     || isWeb
@@ -636,7 +654,6 @@ function NetworkRoutineDesigner({
     || feedback
     || (canEdit && validationError),
   );
-  const showSubbar = (activeTab === "definition" && !definitionUnavailable) || activeTab === "sql";
 
   const signatureDisplay = useMemo(() => {
     if (program) {
@@ -656,12 +673,17 @@ function NetworkRoutineDesigner({
           <span className="obj-designer-icon" aria-hidden="true">
             <ActionIcon name={isProc ? "procedure" : "function"} />
           </span>
-          <h2 className="obj-designer-title">
-            {mode === "create"
-              ? t(isProc ? "routineDesigner.newProcedure" : "routineDesigner.newFunction")
-              : (program?.key.name ?? draft.name)}
+          <h2 className="obj-designer-title" title={displayTitle}>
+            {displayTitle}
           </h2>
-          <span className="obj-designer-pill">{draft.schema}</span>
+          {dirty ? (
+            <span
+              className="obj-designer-dirty-dot"
+              title={t("databaseWorkbench.unsavedChanges")}
+              aria-hidden="true"
+            />
+          ) : null}
+          <span className="obj-designer-pill" title={draft.schema}>{draft.schema}</span>
           <span className="obj-designer-pill" data-tone="accent">
             {t(isProc ? "routineDesigner.kindProcedure" : "routineDesigner.kindFunction")}
           </span>
@@ -681,6 +703,7 @@ function NetworkRoutineDesigner({
           {!isReadOnly && dirty ? (
             <button
               type="button"
+              className="obj-btn-ghost"
               onClick={() => {
                 setDraft(baseline);
                 setSqlManuallyEdited(false);
@@ -693,7 +716,7 @@ function NetworkRoutineDesigner({
           {!isReadOnly && mode === "edit" && program ? (
             <button
               type="button"
-              className="ds-danger"
+              className="obj-btn-danger-subtle"
               onClick={() => {
                 setModalError(undefined);
                 setPendingAction({
@@ -725,55 +748,6 @@ function NetworkRoutineDesigner({
           ) : null}
         </div>
       </header>
-
-      {showSubbar ? (
-        <div className="obj-designer-subbar">
-          {mode === "create" && activeTab === "definition" ? (
-            <div className="obj-designer-subbar-group">
-              <button
-                type="button"
-                aria-expanded={scaffoldOpen}
-                onClick={() => setScaffoldOpen((open) => !open)}
-              >
-                {scaffoldOpen ? t("routineDesigner.scaffoldHide") : t("routineDesigner.scaffoldShow")}
-              </button>
-            </div>
-          ) : null}
-          <div className="obj-designer-subbar-actions">
-            {activeTab === "definition" && !definitionUnavailable ? (
-              <button type="button" aria-pressed={wrap} onClick={() => setWrap((current) => !current)}>
-                {t("document.wrap")}
-              </button>
-            ) : null}
-            {activeTab === "sql" ? (
-              <>
-                <button
-                  type="button"
-                  disabled={definitionUnavailable}
-                  onClick={() => {
-                    void Promise.resolve()
-                      .then(() => navigator.clipboard.writeText(previewSql))
-                      .then(
-                        () => setCopyFeedback(t("routineDesigner.copiedDdl")),
-                        () => setCopyFeedback(t("routineDesigner.copyDdlFailed")),
-                      );
-                  }}
-                >
-                  {t("routineDesigner.copyDdl")}
-                </button>
-                {!isWeb && onOpenSqlTab && !definitionUnavailable ? (
-                  <button
-                    type="button"
-                    onClick={() => onOpenSqlTab(previewSql, `${splitRoutineKeyName(draft.name).baseName || effectiveKind}.sql`)}
-                  >
-                    {t("routineDesigner.openInSqlTab")}
-                  </button>
-                ) : null}
-              </>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
 
       {hasBanners ? (
         <div className="obj-designer-banners">
@@ -809,6 +783,14 @@ function NetworkRoutineDesigner({
             <div className="obj-designer-banner" data-tone={feedback.tone} role="status">
               <ActionIcon name={feedback.tone === "positive" ? "check" : "warning"} />
               <span>{feedback.message}</span>
+              <button
+                type="button"
+                className="obj-designer-banner-dismiss"
+                aria-label={t("objects.close")}
+                onClick={() => setFeedback(undefined)}
+              >
+                <ActionIcon name="close" />
+              </button>
             </div>
           ) : null}
           {canEdit && validationError ? (
@@ -818,10 +800,6 @@ function NetworkRoutineDesigner({
             </div>
           ) : null}
         </div>
-      ) : null}
-
-      {copyFeedback && activeTab === "sql" ? (
-        <p className="object-document-status" role="status">{copyFeedback}</p>
       ) : null}
 
       <div className="obj-designer-body">
@@ -841,6 +819,7 @@ function NetworkRoutineDesigner({
                         <label htmlFor={kindSelectId}>{t("routineDesigner.routineKind")}</label>
                         <select
                           id={kindSelectId}
+                          className="ds-select"
                           value={draft.routineKind}
                           disabled={!canEdit}
                           onChange={(event) => patchScaffold({ routineKind: event.target.value as RoutineKind })}
@@ -855,6 +834,7 @@ function NetworkRoutineDesigner({
                           <label htmlFor={schemaSelectId}>{t("routineDesigner.schema")}</label>
                           <select
                             id={schemaSelectId}
+                            className="ds-select"
                             value={draft.schema}
                             disabled={!canEdit}
                             onChange={(event) => patchScaffold({ schema: event.target.value })}
@@ -912,6 +892,7 @@ function NetworkRoutineDesigner({
                           <label htmlFor={languageSelectId}>{t("routineDesigner.language")}</label>
                           <select
                             id={languageSelectId}
+                            className="ds-select"
                             value={draft.language}
                             disabled={!canEdit}
                             onChange={(event) => patchScaffold({ language: event.target.value })}
@@ -927,6 +908,7 @@ function NetworkRoutineDesigner({
                             <label htmlFor={securitySelectId}>{t("routineDesigner.sqlSecurity")}</label>
                             <select
                               id={securitySelectId}
+                              className="ds-select"
                               value={draft.securityType}
                               disabled={!canEdit}
                               onChange={(event) => patchScaffold({ securityType: event.target.value as SqlSecurityType })}
@@ -941,6 +923,7 @@ function NetworkRoutineDesigner({
                               <label htmlFor={dataAccessSelectId}>{t("routineDesigner.dataAccess")}</label>
                               <select
                                 id={dataAccessSelectId}
+                                className="ds-select"
                                 value={draft.dataAccess}
                                 disabled={!canEdit}
                                 onChange={(event) => patchScaffold({ dataAccess: event.target.value as MySqlRoutineDataAccess })}
@@ -957,9 +940,10 @@ function NetworkRoutineDesigner({
 
                     <div className="obj-scaffold-footer">
                       {dialect === "mySql" && draft.routineKind === "function" ? (
-                        <label className="obj-hig-check">
+                        <label className="obj-hig-switch-inline">
                           <input
                             type="checkbox"
+                            className="ds-switch"
                             checked={draft.deterministic}
                             disabled={!canEdit}
                             onChange={(event) => patchScaffold({ deterministic: event.target.checked })}
@@ -982,6 +966,16 @@ function NetworkRoutineDesigner({
                   wrap={wrap}
                   readOnly={!canEdit}
                   onChange={handleSqlEditorChange}
+                  onToggleWrap={() => setWrap((current) => !current)}
+                  leadingActions={mode === "create" ? (
+                    <button
+                      type="button"
+                      aria-expanded={scaffoldOpen}
+                      onClick={() => setScaffoldOpen((open) => !open)}
+                    >
+                      {scaffoldOpen ? t("routineDesigner.scaffoldHide") : t("routineDesigner.scaffoldShow")}
+                    </button>
+                  ) : undefined}
                 />
               </>
             )}
@@ -1100,7 +1094,38 @@ function NetworkRoutineDesigner({
                 <p>{t("objects.unavailable")}</p>
               </div>
             ) : (
-              <DefinitionReader value={previewSql} wrap dialect={dialect} />
+              <DefinitionReader
+                value={previewSql}
+                wrap
+                dialect={dialect}
+                compact
+                trailingActions={
+                  <>
+                    {copyFeedback ? <span className="obj-editor-toolbar-feedback" role="status">{copyFeedback}</span> : null}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void Promise.resolve()
+                          .then(() => navigator.clipboard.writeText(previewSql))
+                          .then(
+                            () => setCopyFeedback(t("routineDesigner.copiedDdl")),
+                            () => setCopyFeedback(t("routineDesigner.copyDdlFailed")),
+                          );
+                      }}
+                    >
+                      {t("routineDesigner.copyDdl")}
+                    </button>
+                    {!isWeb && onOpenSqlTab ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenSqlTab(previewSql, `${splitRoutineKeyName(draft.name).baseName || effectiveKind}.sql`)}
+                      >
+                        {t("routineDesigner.openInSqlTab")}
+                      </button>
+                    ) : null}
+                  </>
+                }
+              />
             )}
           </div>
         ) : null}

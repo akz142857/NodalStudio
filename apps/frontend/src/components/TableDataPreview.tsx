@@ -1053,7 +1053,11 @@ export function TableDataPreview({
             />
           ) : null}
           {!canEdit && showExplicitReadOnlyReason && !editability.editable ? (
-            <span className="table-data-readonly-reason" data-readonly-reason={editability.reason}>
+            <span
+              className="table-data-readonly-reason"
+              data-readonly-reason={editability.reason}
+              title={t(readOnlyReasonKey[editability.reason])}
+            >
               {t(readOnlyReasonKey[editability.reason])}
             </span>
           ) : null}

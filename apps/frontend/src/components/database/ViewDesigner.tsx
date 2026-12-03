@@ -177,6 +177,11 @@ export function ViewConfirmDialog({
           ? t("viewDesigner.confirm.dropMaterializedTitle")
           : t("viewDesigner.confirm.dropTitle");
 
+  const targetSchema = effectiveAction.kind === "create" || effectiveAction.kind === "replace"
+    ? effectiveAction.spec.schema
+    : effectiveAction.schema;
+  const qualifiedViewName = `${targetSchema}.${targetViewName}`;
+
   return (
     <ModalSurface labelledBy={titleId} onDismiss={busy ? () => {} : onCancel}>
       <div className="db-workbench-dialog-backdrop" role="presentation">
@@ -194,13 +199,26 @@ export function ViewConfirmDialog({
             }}
           >
             <header className="obj-confirm-header">
-              <h3 id={titleId}>{title}</h3>
-              <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} />
+              <span className="obj-confirm-icon" data-danger={(isDrop || isProd) ? "true" : undefined} aria-hidden="true">
+                <ActionIcon name={isDrop || isProd ? "warning" : "copy"} />
+              </span>
+              <div className="obj-confirm-heading">
+                <div className="obj-confirm-title-row">
+                  <h3 id={titleId}>{title}</h3>
+                  <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} compact />
+                </div>
+                <dl className="obj-confirm-meta-card">
+                  <div>
+                    <dt>{t("viewDesigner.confirm.connection")}</dt>
+                    <dd>{connectionLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("viewDesigner.viewName")}</dt>
+                    <dd><code>{qualifiedViewName}</code></dd>
+                  </div>
+                </dl>
+              </div>
             </header>
-            <div className="obj-confirm-meta">
-              <span>{t("viewDesigner.confirm.connection")}:</span>
-              <strong>{connectionLabel}</strong>
-            </div>
             {isProd ? (
               <div className="obj-designer-banner" data-tone="danger" role="alert">
                 <ActionIcon name="warning" />
@@ -347,6 +365,11 @@ export function ViewDesigner({
   const definerId = useId();
   const securityId = useId();
   const checkOptionId = useId();
+  const securityInvokerId = useId();
+  const securityInvokerHelpId = useId();
+  const securityBarrierId = useId();
+  const securityBarrierHelpId = useId();
+  const withDataId = useId();
   const commentId = useId();
 
   const isWeb = runtimeKind === "web";
@@ -501,6 +524,9 @@ export function ViewDesigner({
   ];
 
   const canSave = canEdit && !validationError && (mode === "create" || dirty);
+  const displayTitle = mode === "create"
+    ? (draft.materialized ? t("viewDesigner.newMaterializedView") : t("viewDesigner.newView"))
+    : (view?.key.name ?? draft.name);
   const hasBanners = Boolean(
     isWeb
     || readOnlyLock
@@ -509,7 +535,6 @@ export function ViewDesigner({
     || feedback
     || (canEdit && validationError),
   );
-  const showSubbar = mode === "create" || activeTab === "editor" || activeTab === "sql";
 
   return (
     <section className="obj-designer ds-surface" aria-label={t("viewDesigner.designerLabel")}>
@@ -518,12 +543,17 @@ export function ViewDesigner({
           <span className="obj-designer-icon" aria-hidden="true">
             <ActionIcon name={draft.materialized ? "grid" : "copy"} />
           </span>
-          <h2 className="obj-designer-title">
-            {mode === "create"
-              ? (draft.materialized ? t("viewDesigner.newMaterializedView") : t("viewDesigner.newView"))
-              : (view?.key.name ?? draft.name)}
+          <h2 className="obj-designer-title" title={displayTitle}>
+            {displayTitle}
           </h2>
-          <span className="obj-designer-pill">{draft.schema}</span>
+          {dirty ? (
+            <span
+              className="obj-designer-dirty-dot"
+              title={t("databaseWorkbench.unsavedChanges")}
+              aria-hidden="true"
+            />
+          ) : null}
+          <span className="obj-designer-pill" title={draft.schema}>{draft.schema}</span>
           {draft.materialized ? (
             <span className="obj-designer-pill" data-tone="accent">{t("viewDesigner.materialized")}</span>
           ) : null}
@@ -564,6 +594,7 @@ export function ViewDesigner({
           {!isReadOnly && dirty ? (
             <button
               type="button"
+              className="obj-btn-ghost"
               onClick={() => {
                 setDraft(baseline);
                 setFeedback(undefined);
@@ -575,7 +606,7 @@ export function ViewDesigner({
           {!isReadOnly && mode === "edit" && view ? (
             <button
               type="button"
-              className="ds-danger"
+              className="obj-btn-danger-subtle"
               onClick={() => {
                 setModalError(undefined);
                 setPendingAction({
@@ -605,82 +636,48 @@ export function ViewDesigner({
         </div>
       </header>
 
-      {showSubbar ? (
-        <div className="obj-designer-subbar">
-          {mode === "create" ? (
-            <div className="obj-designer-subbar-group">
-              <div className="obj-designer-inline-field">
-                <label htmlFor={nameInputId}>{t("viewDesigner.viewName")}</label>
-                <input
-                  id={nameInputId}
-                  type="text"
-                  value={draft.name}
-                  disabled={isReadOnly}
-                  placeholder={t("viewDesigner.viewNamePlaceholder")}
-                  onChange={(event) => patchDraft({ name: event.target.value })}
-                  spellCheck={false}
-                />
-              </div>
-              {dialect === "postgreSql" ? (
-                <div className="obj-designer-inline-field">
-                  <label htmlFor={schemaSelectId}>{t("viewDesigner.schema")}</label>
-                  <select
-                    id={schemaSelectId}
-                    value={draft.schema}
-                    disabled={isReadOnly}
-                    onChange={(event) => patchDraft({ schema: event.target.value })}
-                  >
-                    {schemaNames.map((item) => (
-                      <option key={item} value={item}>{item}</option>
-                    ))}
-                  </select>
-                </div>
-              ) : null}
-              {dialect === "postgreSql" ? (
-                <label className="obj-hig-check">
-                  <input
-                    type="checkbox"
-                    checked={draft.materialized}
-                    disabled={isReadOnly}
-                    onChange={(event) => patchDraft({ materialized: event.target.checked })}
-                  />
-                  <span>{t("viewDesigner.materializedToggle")}</span>
-                </label>
-              ) : null}
+      {mode === "create" ? (
+        <div className="obj-designer-create-bar">
+          <div className="obj-designer-inline-field">
+            <label htmlFor={nameInputId}>{t("viewDesigner.viewName")}</label>
+            <input
+              id={nameInputId}
+              type="text"
+              value={draft.name}
+              disabled={isReadOnly}
+              placeholder={t("viewDesigner.viewNamePlaceholder")}
+              onChange={(event) => patchDraft({ name: event.target.value })}
+              spellCheck={false}
+            />
+          </div>
+          {dialect === "postgreSql" ? (
+            <div className="obj-designer-inline-field">
+              <label htmlFor={schemaSelectId}>{t("viewDesigner.schema")}</label>
+              <select
+                id={schemaSelectId}
+                className="ds-select"
+                value={draft.schema}
+                disabled={isReadOnly}
+                onChange={(event) => patchDraft({ schema: event.target.value })}
+              >
+                {schemaNames.map((item) => (
+                  <option key={item} value={item}>{item}</option>
+                ))}
+              </select>
             </div>
           ) : null}
-          <div className="obj-designer-subbar-actions">
-            {activeTab === "editor" ? (
-              <button type="button" aria-pressed={wrap} onClick={() => setWrap((current) => !current)}>
-                {t("document.wrap")}
-              </button>
-            ) : null}
-            {activeTab === "sql" ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void Promise.resolve()
-                      .then(() => navigator.clipboard.writeText(previewSql))
-                      .then(
-                        () => setCopyFeedback(t("viewDesigner.copiedDdl")),
-                        () => setCopyFeedback(t("viewDesigner.copyDdlFailed")),
-                      );
-                  }}
-                >
-                  {t("viewDesigner.copyDdl")}
-                </button>
-                {!isWeb && onOpenSqlTab ? (
-                  <button
-                    type="button"
-                    onClick={() => onOpenSqlTab(previewSql, `${draft.name.trim() || "view"}.sql`)}
-                  >
-                    {t("viewDesigner.openInSqlTab")}
-                  </button>
-                ) : null}
-              </>
-            ) : null}
-          </div>
+          {dialect === "postgreSql" ? (
+            <label className="obj-hig-switch-inline">
+              <input
+                type="checkbox"
+                className="ds-switch"
+                checked={draft.materialized}
+                disabled={isReadOnly}
+                onChange={(event) => patchDraft({ materialized: event.target.checked })}
+              />
+              <span>{t("viewDesigner.materializedToggle")}</span>
+            </label>
+          ) : null}
         </div>
       ) : null}
 
@@ -712,6 +709,14 @@ export function ViewDesigner({
             <div className="obj-designer-banner" data-tone={feedback.tone} role="status">
               <ActionIcon name={feedback.tone === "positive" ? "check" : "warning"} />
               <span>{feedback.message}</span>
+              <button
+                type="button"
+                className="obj-designer-banner-dismiss"
+                aria-label={t("objects.close")}
+                onClick={() => setFeedback(undefined)}
+              >
+                <ActionIcon name="close" />
+              </button>
             </div>
           ) : null}
           {canEdit && validationError ? (
@@ -721,10 +726,6 @@ export function ViewDesigner({
             </div>
           ) : null}
         </div>
-      ) : null}
-
-      {copyFeedback && activeTab === "sql" ? (
-        <p className="object-document-status" role="status">{copyFeedback}</p>
       ) : null}
 
       <div className="obj-designer-body">
@@ -737,6 +738,7 @@ export function ViewDesigner({
             wrap={wrap}
             readOnly={!canEdit}
             onChange={(nextQuery) => patchDraft({ query: nextQuery })}
+            onToggleWrap={() => setWrap((current) => !current)}
           />
         ) : null}
 
@@ -763,7 +765,7 @@ export function ViewDesigner({
                         <div className="obj-hig-control">
                           <select
                             id={algorithmId}
-                            className="obj-hig-input-sm"
+                            className="ds-select obj-hig-input-sm"
                             value={draft.algorithm}
                             disabled={!canEdit}
                             onChange={(event) => patchDraft({ algorithm: event.target.value as MySqlViewAlgorithm })}
@@ -801,7 +803,7 @@ export function ViewDesigner({
                         <div className="obj-hig-control">
                           <select
                             id={securityId}
-                            className="obj-hig-input-sm"
+                            className="ds-select obj-hig-input-sm"
                             value={draft.securityType}
                             disabled={!canEdit}
                             onChange={(event) => patchDraft({ securityType: event.target.value as SqlSecurityType })}
@@ -818,7 +820,7 @@ export function ViewDesigner({
                         <div className="obj-hig-control">
                           <select
                             id={checkOptionId}
-                            className="obj-hig-input-sm"
+                            className="ds-select obj-hig-input-sm"
                             value={draft.checkOption}
                             disabled={!canEdit}
                             onChange={(event) => patchDraft({ checkOption: event.target.value as ViewCheckOption })}
@@ -897,39 +899,47 @@ export function ViewDesigner({
 
                       {!draft.materialized ? (
                         <>
-                          <div className="obj-hig-row obj-hig-row-top">
-                            <span className="obj-hig-label">
-                              {t("viewDesigner.securityInvoker")}
-                              <span className="obj-hig-label-sub">{t("viewDesigner.securityInvokerHelp")}</span>
-                            </span>
-                            <div className="obj-hig-control">
-                              <label className="obj-hig-check">
-                                <input
-                                  type="checkbox"
-                                  checked={draft.securityInvoker}
-                                  disabled={!canEdit}
-                                  onChange={(event) => patchDraft({ securityInvoker: event.target.checked })}
-                                />
-                                <span>{t("viewDesigner.securityInvoker")}</span>
+                          <div className="obj-hig-row obj-hig-row-switch">
+                            <div className="obj-hig-label-group">
+                              <label className="obj-hig-label" htmlFor={securityInvokerId}>
+                                {t("viewDesigner.securityInvoker")}
                               </label>
+                              <span id={securityInvokerHelpId} className="obj-hig-label-sub">
+                                {t("viewDesigner.securityInvokerHelp")}
+                              </span>
+                            </div>
+                            <div className="obj-hig-control obj-hig-control-end">
+                              <input
+                                id={securityInvokerId}
+                                type="checkbox"
+                                className="ds-switch"
+                                aria-describedby={securityInvokerHelpId}
+                                checked={draft.securityInvoker}
+                                disabled={!canEdit}
+                                onChange={(event) => patchDraft({ securityInvoker: event.target.checked })}
+                              />
                             </div>
                           </div>
 
-                          <div className="obj-hig-row obj-hig-row-top">
-                            <span className="obj-hig-label">
-                              {t("viewDesigner.securityBarrier")}
-                              <span className="obj-hig-label-sub">{t("viewDesigner.securityBarrierHelp")}</span>
-                            </span>
-                            <div className="obj-hig-control">
-                              <label className="obj-hig-check">
-                                <input
-                                  type="checkbox"
-                                  checked={draft.securityBarrier}
-                                  disabled={!canEdit}
-                                  onChange={(event) => patchDraft({ securityBarrier: event.target.checked })}
-                                />
-                                <span>{t("viewDesigner.securityBarrier")}</span>
+                          <div className="obj-hig-row obj-hig-row-switch">
+                            <div className="obj-hig-label-group">
+                              <label className="obj-hig-label" htmlFor={securityBarrierId}>
+                                {t("viewDesigner.securityBarrier")}
                               </label>
+                              <span id={securityBarrierHelpId} className="obj-hig-label-sub">
+                                {t("viewDesigner.securityBarrierHelp")}
+                              </span>
+                            </div>
+                            <div className="obj-hig-control obj-hig-control-end">
+                              <input
+                                id={securityBarrierId}
+                                type="checkbox"
+                                className="ds-switch"
+                                aria-describedby={securityBarrierHelpId}
+                                checked={draft.securityBarrier}
+                                disabled={!canEdit}
+                                onChange={(event) => patchDraft({ securityBarrier: event.target.checked })}
+                              />
                             </div>
                           </div>
 
@@ -938,7 +948,7 @@ export function ViewDesigner({
                             <div className="obj-hig-control">
                               <select
                                 id={checkOptionId}
-                                className="obj-hig-input-sm"
+                                className="ds-select obj-hig-input-sm"
                                 value={draft.checkOption}
                                 disabled={!canEdit}
                                 onChange={(event) => patchDraft({ checkOption: event.target.value as ViewCheckOption })}
@@ -954,18 +964,17 @@ export function ViewDesigner({
                         </>
                       ) : (
                         <>
-                          <div className="obj-hig-row">
-                            <span className="obj-hig-label">{t("viewDesigner.withData")}</span>
-                            <div className="obj-hig-control">
-                              <label className="obj-hig-check">
-                                <input
-                                  type="checkbox"
-                                  checked={draft.withData}
-                                  disabled={!canEdit}
-                                  onChange={(event) => patchDraft({ withData: event.target.checked })}
-                                />
-                                <span>{t("viewDesigner.withData")}</span>
-                              </label>
+                          <div className="obj-hig-row obj-hig-row-switch">
+                            <label className="obj-hig-label" htmlFor={withDataId}>{t("viewDesigner.withData")}</label>
+                            <div className="obj-hig-control obj-hig-control-end">
+                              <input
+                                id={withDataId}
+                                type="checkbox"
+                                className="ds-switch"
+                                checked={draft.withData}
+                                disabled={!canEdit}
+                                onChange={(event) => patchDraft({ withData: event.target.checked })}
+                              />
                             </div>
                           </div>
 
@@ -1071,7 +1080,38 @@ export function ViewDesigner({
 
         {activeTab === "sql" ? (
           <div className="obj-designer-sql-pane">
-            <DefinitionReader value={previewSql} wrap dialect={dialect} />
+            <DefinitionReader
+              value={previewSql}
+              wrap
+              dialect={dialect}
+              compact
+              trailingActions={
+                <>
+                  {copyFeedback ? <span className="obj-editor-toolbar-feedback" role="status">{copyFeedback}</span> : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void Promise.resolve()
+                        .then(() => navigator.clipboard.writeText(previewSql))
+                        .then(
+                          () => setCopyFeedback(t("viewDesigner.copiedDdl")),
+                          () => setCopyFeedback(t("viewDesigner.copyDdlFailed")),
+                        );
+                    }}
+                  >
+                    {t("viewDesigner.copyDdl")}
+                  </button>
+                  {!isWeb && onOpenSqlTab ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSqlTab(previewSql, `${draft.name.trim() || "view"}.sql`)}
+                    >
+                      {t("viewDesigner.openInSqlTab")}
+                    </button>
+                  ) : null}
+                </>
+              }
+            />
           </div>
         ) : null}
 

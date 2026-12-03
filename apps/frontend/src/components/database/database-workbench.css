@@ -25,7 +25,7 @@
 }
 
 .db-workbench-tabbar[data-connection-environment="production"] {
-  border-bottom-color: var(--ds-danger);
+  border-bottom-color: color-mix(in srgb, var(--ds-danger) 65%, var(--ds-border));
 }
 
 .db-workbench-tabrail {
@@ -211,7 +211,7 @@
   height: 16px;
   padding: 0 4px;
   border-radius: var(--ds-radius-pill);
-  border: 1px solid var(--ds-warning);
+  border: 1px solid color-mix(in srgb, var(--ds-warning) 45%, transparent);
   background: var(--ds-warning-soft);
   color: var(--ds-warning);
   font-size: var(--ds-text-caption);
@@ -526,6 +526,7 @@
 .db-workbench-body > .table-data-workspace,
 .db-workbench-body > .query-page,
 .db-workbench-body > .object-document,
+.db-workbench-body > .obj-designer,
 .db-workbench-body > .mysql-event-designer {
   flex: 1 1 auto;
   min-height: 0;

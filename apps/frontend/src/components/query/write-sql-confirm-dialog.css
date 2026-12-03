@@ -24,7 +24,7 @@
 }
 
 .write-sql-dialog[data-risk="high"] {
-  border-color: var(--ds-danger);
+  border-color: color-mix(in srgb, var(--ds-danger) 55%, var(--ds-border));
 }
 
 .write-sql-dialog-header {
@@ -91,21 +91,21 @@
 .write-sql-risk-badge[data-risk="medium"],
 .write-sql-risk-pill[data-risk="medium"] {
   background: var(--ds-warning-soft);
-  border: 1px solid var(--ds-warning);
+  border: 1px solid color-mix(in srgb, var(--ds-warning) 42%, transparent);
   color: var(--ds-warning);
 }
 
 .write-sql-risk-badge[data-risk="high"],
 .write-sql-risk-pill[data-risk="high"] {
   background: var(--ds-danger-soft);
-  border: 1px solid var(--ds-danger);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 42%, transparent);
   color: var(--ds-danger);
 }
 
 .write-sql-risk-badge[data-risk="safe"],
 .write-sql-risk-pill[data-risk="safe"] {
   background: var(--ds-positive-soft);
-  border: 1px solid var(--ds-positive);
+  border: 1px solid color-mix(in srgb, var(--ds-positive) 38%, transparent);
   color: var(--ds-positive);
 }
 
@@ -118,7 +118,7 @@
 
 .write-sql-ddl-pill {
   color: var(--ds-accent);
-  border-color: var(--ds-accent);
+  border-color: color-mix(in srgb, var(--ds-accent) 36%, transparent);
   background: var(--ds-accent-soft);
 }
 
@@ -190,13 +190,13 @@
 
 .write-sql-banner[data-tone="warning"] {
   background: var(--ds-warning-soft);
-  border-color: var(--ds-warning);
+  border-color: color-mix(in srgb, var(--ds-warning) 38%, transparent);
   color: var(--ds-warning);
 }
 
 .write-sql-banner[data-tone="danger"] {
   background: var(--ds-danger-soft);
-  border-color: var(--ds-danger);
+  border-color: color-mix(in srgb, var(--ds-danger) 42%, transparent);
   color: var(--ds-danger);
 }
 
@@ -235,7 +235,7 @@
 }
 
 .write-sql-statement-item[data-risk="high"] {
-  border-color: var(--ds-danger);
+  border-color: color-mix(in srgb, var(--ds-danger) 42%, transparent);
 }
 
 .write-sql-statement-meta {
@@ -314,7 +314,7 @@
   gap: var(--ds-space-2);
   padding: var(--ds-space-3);
   border-radius: var(--ds-radius-control);
-  border: 1px solid var(--ds-danger);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 42%, transparent);
   background: var(--ds-danger-soft);
 }
 
@@ -329,7 +329,7 @@
   box-sizing: border-box;
   height: var(--ds-toolbar-height);
   padding: 0 var(--ds-space-2);
-  border: 1px solid var(--ds-danger);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 55%, var(--ds-border));
   border-radius: var(--ds-radius-control);
   background: var(--ds-field);
   color: var(--ds-text);

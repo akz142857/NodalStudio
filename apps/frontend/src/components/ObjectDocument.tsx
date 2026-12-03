@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { defaultKeymap } from "@codemirror/commands";
@@ -7,6 +7,7 @@ import { sqlLanguage } from "./query/sql-validation";
 import { sqlHighlightStyle } from "../design-system/sql-highlight";
 import { useI18n } from "../i18n";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform/types";
+import { ActionIcon } from "./ActionIcon";
 import { Segmented } from "./Segmented";
 import { ObjectDependencies } from "./SchemaProgramDetails";
 import { SchemaIndexDetails } from "./SchemaIndexDetails";
@@ -43,7 +44,21 @@ export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTa
   </section>;
 }
 
-export function DefinitionReader({ value, wrap, dialect, selectedLine }: { value: string; wrap: boolean; dialect: "postgreSql" | "mySql" | "sqlite"; selectedLine?: number }) {
+export function DefinitionReader({
+  value,
+  wrap,
+  dialect,
+  selectedLine,
+  trailingActions,
+  compact = false,
+}: {
+  value: string;
+  wrap: boolean;
+  dialect: "postgreSql" | "mySql" | "sqlite";
+  selectedLine?: number;
+  trailingActions?: ReactNode;
+  compact?: boolean;
+}) {
   const { t } = useI18n();
   const label = t("document.reader");
   const host = useRef<HTMLDivElement>(null);
@@ -56,11 +71,16 @@ export function DefinitionReader({ value, wrap, dialect, selectedLine }: { value
       EditorState.readOnly.of(true), EditorView.editable.of(false), lineNumbers(), sqlLanguage(dialect), syntaxHighlighting(sqlHighlightStyle), keymap.of(defaultKeymap),
       ...(wrap ? [EditorView.lineWrapping] : []),
       EditorView.contentAttributes.of({ "aria-label": label, tabindex: "0", role: "textbox", "aria-readonly": "true" }),
-      EditorView.theme({ "&": { height: "100%", color: "var(--ds-text)", backgroundColor: "var(--ds-surface)" }, ".cm-scroller": { overflow: "auto", fontFamily: "monospace" }, ".cm-gutters": { backgroundColor: "var(--ds-window)", color: "var(--ds-secondary)", borderColor: "var(--ds-separator)" } }),
+      EditorView.theme({
+        "&": { height: "100%", color: "var(--ds-text)", backgroundColor: compact ? "var(--ds-field)" : "var(--ds-surface)" },
+        ".cm-scroller": { overflow: "auto", fontFamily: "var(--ds-font-mono)" },
+        ".cm-content": { padding: "10px 0" },
+        ".cm-gutters": { backgroundColor: "var(--ds-window)", color: "var(--ds-secondary)", borderColor: "var(--ds-separator)" },
+      }),
     ] }) });
     view.current = editor;
     return () => { editor.destroy(); view.current = undefined; };
-  }, [value, wrap, dialect, label]);
+  }, [value, wrap, dialect, label, compact]);
   useEffect(() => {
     const editor = view.current;
     if (editor && selectedLine && selectedLine <= editor.state.doc.lines) {
@@ -77,7 +97,22 @@ export function DefinitionReader({ value, wrap, dialect, selectedLine }: { value
     setNotFound(from < 0);
     if (from >= 0) editor.dispatch({ selection: { anchor: from, head: from + search.length }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
   };
-  return <div className="object-definition-reader"><form className="object-definition-search" onSubmit={e => { e.preventDefault(); find(); }}><input type="search" aria-label={t("document.search")} placeholder={t("document.search")} value={search} onChange={e => { setSearch(e.target.value); setNotFound(false); }} /><button type="submit" disabled={!search}>{t("document.findNext")}</button>{notFound ? <span role="status">{t("document.noMatch")}</span> : null}</form><div className="object-definition-code" ref={host} /></div>;
+  return (
+    <div className="object-definition-reader" data-compact={compact ? "true" : undefined}>
+      <div className="object-definition-bar">
+        <form className="object-definition-search" onSubmit={e => { e.preventDefault(); find(); }}>
+          <div className="object-definition-search-box">
+            <ActionIcon name="search" />
+            <input type="search" aria-label={t("document.search")} placeholder={t("document.search")} value={search} onChange={e => { setSearch(e.target.value); setNotFound(false); }} />
+          </div>
+          <button type="submit" disabled={!search}>{t("document.findNext")}</button>
+          {notFound ? <span className="object-definition-no-match" role="status">{t("document.noMatch")}</span> : null}
+        </form>
+        {trailingActions ? <div className="object-definition-trailing">{trailingActions}</div> : null}
+      </div>
+      <div className="object-definition-code" ref={host} />
+    </div>
+  );
 }
 
 export function ObjectDocumentProperties({ object }: { object: DocumentObject }) {

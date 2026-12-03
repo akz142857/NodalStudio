@@ -24,7 +24,7 @@
 }
 
 .network-table-edit-dialog[data-environment="production"] {
-  border-color: var(--ds-danger);
+  border-color: color-mix(in srgb, var(--ds-danger) 55%, var(--ds-border));
 }
 
 .network-table-edit-dialog-header {
@@ -143,7 +143,7 @@
 
 .network-table-edit-banner[data-tone="danger"] {
   background: var(--ds-danger-soft);
-  border-color: var(--ds-danger);
+  border-color: color-mix(in srgb, var(--ds-danger) 42%, transparent);
   color: var(--ds-danger);
 }
 
@@ -167,19 +167,19 @@
 .network-table-edit-stat[data-change="insert"] {
   color: var(--ds-positive);
   background: var(--ds-positive-soft);
-  border: 1px solid var(--ds-positive);
+  border: 1px solid color-mix(in srgb, var(--ds-positive) 38%, transparent);
 }
 
 .network-table-edit-stat[data-change="update"] {
   color: var(--ds-warning);
   background: var(--ds-warning-soft);
-  border: 1px solid var(--ds-warning);
+  border: 1px solid color-mix(in srgb, var(--ds-warning) 42%, transparent);
 }
 
 .network-table-edit-stat[data-change="delete"] {
   color: var(--ds-danger);
   background: var(--ds-danger-soft);
-  border: 1px solid var(--ds-danger);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 42%, transparent);
 }
 
 .network-table-edit-stat-compact {
