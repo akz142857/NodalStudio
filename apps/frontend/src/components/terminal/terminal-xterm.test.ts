@@ -547,26 +547,29 @@ describe("Terminal IME input", () => {
     }
   });
 
-  it("avoids redundant composition layout measurements on unrelated render frames", async () => {
-    const { term, textarea } = await openTerminal(true);
+  it("updates WebKit marked text without measuring it or resizing the helper per keystroke", async () => {
+    const { term, textarea, data } = await openTerminal(true);
     try {
       const compositionView = term.element!.querySelector<HTMLElement>(".composition-view")!;
       const measureSpy = vi.spyOn(compositionView, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 48, 16));
       composition(textarea, "compositionstart");
       composition(textarea, "compositionupdate", "ren wu");
-      const callsAfterUpdate = measureSpy.mock.calls.length;
-      expect(callsAfterUpdate).toBe(1);
+      const width = textarea.style.width;
+      expect(measureSpy).not.toHaveBeenCalled();
+      expect(compositionView).toHaveTextContent("ren wu");
 
       // Unrelated terminal render frames while composing must not re-measure layout.
       term.refresh(0, term.rows - 1);
       term.refresh(0, term.rows - 1);
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(measureSpy.mock.calls.length).toBe(callsAfterUpdate);
+      expect(measureSpy).not.toHaveBeenCalled();
 
-      // Updating the composition text measures again once.
       composition(textarea, "compositionupdate", "ren wu yi");
-      expect(measureSpy.mock.calls.length).toBe(callsAfterUpdate + 1);
+      expect(compositionView).toHaveTextContent("ren wu yi");
+      expect(textarea.style.width).toBe(width);
+      expect(measureSpy).not.toHaveBeenCalled();
       composition(textarea, "compositionend", "任务一");
+      expect(data).toEqual(["任务一"]);
     } finally {
       term.dispose();
     }
