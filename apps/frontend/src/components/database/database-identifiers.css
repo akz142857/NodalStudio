@@ -1,0 +1,144 @@
+.database-identifiers {
+  min-width: 0;
+}
+
+.database-identifiers-header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: grid;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-3) var(--ds-space-4);
+  border-bottom: 1px solid var(--ds-separator);
+  background: var(--ds-sidebar);
+}
+
+.database-identifiers-header h2 {
+  margin: 0;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.database-identifiers-header > span,
+.database-identifier-table-text,
+.database-identifier-name,
+.database-identifier-type,
+.database-identifier-comment {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.database-identifiers-header > span,
+.database-identifiers .database-identifiers-empty {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.database-identifiers .database-identifiers-empty {
+  margin: var(--ds-space-2) var(--ds-space-4);
+}
+
+.database-identifier-group {
+  padding: var(--ds-space-2) var(--ds-space-2) var(--ds-space-3);
+}
+
+.database-identifier-group h3 {
+  margin: 0 var(--ds-space-2) var(--ds-space-1);
+  overflow-wrap: anywhere;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.database-identifier-tables,
+.database-identifier-columns {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ds-surface .database-identifier-table {
+  display: grid;
+  grid-template-columns: 12px 15px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--ds-space-2);
+  width: 100%;
+  min-height: 28px;
+  padding: var(--ds-space-1) var(--ds-space-2);
+  border: 0;
+  background: transparent;
+  text-align: start;
+}
+
+.database-identifier-table > svg,
+.database-identifier-column > svg {
+  width: 100%;
+  height: 15px;
+  color: var(--ds-secondary);
+}
+
+.database-identifier-table-text > strong {
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.database-identifier-table-text > span,
+.database-identifier-type,
+.database-identifier-comment {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.database-identifier-columns {
+  padding-inline-start: var(--ds-space-5);
+}
+
+.database-identifier-column {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) minmax(0, auto);
+  align-items: baseline;
+  column-gap: var(--ds-space-2);
+  min-height: 27px;
+  padding: var(--ds-space-1) var(--ds-space-2);
+  border-radius: var(--ds-radius-control);
+}
+
+.database-identifier-column > svg {
+  align-self: center;
+}
+
+.database-identifier-comment {
+  grid-column: 2 / -1;
+}
+
+.database-identifier-column[draggable="true"] {
+  cursor: grab;
+  user-select: none;
+}
+
+.database-identifier-column[draggable="true"]:hover {
+  background: var(--ds-hover);
+}
+
+.database-identifier-column[data-dragging="true"] {
+  background: var(--ds-accent-soft);
+  cursor: grabbing;
+}
+
+.database-identifier-drag-image {
+  position: fixed;
+  z-index: 1;
+  max-width: 220px;
+  padding: var(--ds-space-1) var(--ds-space-2);
+  overflow: hidden;
+  border: 1px solid var(--ds-accent);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--ds-text-caption);
+  pointer-events: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -10,6 +10,7 @@ import { forwardRef, useEffect, useEffectEvent, useImperativeHandle, useLayoutEf
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import type { DatabaseSnapshot } from "../../platform";
 import { executableSql, quoteIdentifier } from "./query-format";
+import { sqlIdentifierDrop } from "./sql-identifier-drag";
 import { currentSqlStatement, sqlLanguage, sqlSyntaxDiagnostics } from "./sql-validation";
 
 
@@ -112,6 +113,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
             options: completions(snapshot, eventBt),
           })],
         }),
+        sqlIdentifierDrop(snapshot),
         keymap.of([
           indentWithTab,
           ...defaultKeymap,
@@ -135,7 +137,16 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
           "&.cm-focused .cm-activeLine:not(:has(.cm-placeholder))": { backgroundColor: "var(--ds-focus-tint)" },
           ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px", minWidth: "30px" },
           ".cm-line": { padding: "0 12px" },
-          ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--ds-accent)" },
+          ".cm-cursor": { borderLeftColor: "var(--ds-accent)" },
+          "&.cm-sql-identifier-drop-target": { boxShadow: "inset 0 0 0 1px var(--ds-accent)" },
+          ".cm-sql-identifier-drop-cursor": {
+            position: "absolute", zIndex: 3, width: "2px", background: "var(--ds-accent)",
+            borderRadius: "2px", pointerEvents: "none",
+          },
+          ".cm-sql-identifier-drop-cursor::before": {
+            content: '""', position: "absolute", top: "-2px", left: "-2px", width: "6px", height: "6px",
+            borderRadius: "50%", background: "var(--ds-accent)",
+          },
           ".cm-placeholder": { color: "var(--ds-tertiary)" },
           ".cm-selectionBackground, .cm-content ::selection": { backgroundColor: "var(--ds-selection) !important" },
           ".cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "var(--ds-selection)", color: "var(--ds-selection-text)" },

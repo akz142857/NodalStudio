@@ -1,0 +1,17 @@
+.data-column-comment {
+  position: fixed;
+  z-index: 1000;
+  width: max-content;
+  max-width: min(24rem, calc(var(--ds-viewport-width) - 12px));
+  overflow: hidden;
+  padding: 6px 10px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-menu);
+  background: var(--ds-control);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow-popover);
+  font: var(--ds-text-control)/1.4 var(--ds-font-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}

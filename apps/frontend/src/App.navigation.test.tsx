@@ -1,3 +1,4 @@
+import { undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, configure, fireEvent, getConfig, render, screen, waitFor, within } from "@testing-library/react";
@@ -335,6 +336,77 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     fireEvent.click(screen.getByRole("tab", { name: "SQL 1" }));
     expect(await screen.findByRole("cell", { name: "42" })).toBeVisible();
     clearQuerySessions();
+  });
+
+  it("browses the active SQL database and drops a field at the editor's drop position", async () => {
+    await mount();
+    expect(screen.queryByRole("button", { name: "Show identifiers" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load MySQL fixture" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
+    const editor = await screen.findByRole("textbox", { name: "SQL editor" });
+    const view = EditorView.findFromDOM(editor)!;
+    act(() => view.dispatch({ changes: { from: 0, insert: "SELECT  FROM orders;" }, selection: { anchor: 0 } }));
+
+    const toggle = screen.getByRole("button", { name: "Show identifiers" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    const panel = screen.getByRole("complementary", { name: "Identifiers" });
+    expect(toggle).toHaveAttribute("aria-controls", panel.id);
+    expect(within(panel).getByTitle("ddl_fixture")).toBeVisible();
+    expect(within(panel).queryByText("Drag a column into the SQL editor.")).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("heading", { name: "Tables" })).not.toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "public.orders" }));
+    const field = within(panel).getByText("total").closest("li")!;
+    expect(within(field).getByText("numeric(12,2)")).toBeVisible();
+    expect(within(field).getByText("Calculated order total")).toBeVisible();
+    fireEvent.pointerEnter(field, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Calculated order total");
+
+    const data = new Map<string, string>();
+    const dataTransfer = {
+      get types() { return [...data.keys()]; },
+      setData: (type: string, value: string) => data.set(type, value),
+      getData: (type: string) => data.get(type) ?? "",
+      effectAllowed: "uninitialized",
+      dropEffect: "none",
+    };
+    fireEvent.dragStart(field, { dataTransfer });
+    expect(dataTransfer.effectAllowed).toBe("copy");
+    expect(field).toHaveAttribute("data-dragging", "true");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    const dropPosition = vi.spyOn(view, "posAtCoords").mockReturnValue(7);
+    fireEvent.dragOver(editor, { dataTransfer });
+    expect(dataTransfer.dropEffect).toBe("copy");
+    expect(view.dom).toHaveClass("cm-sql-identifier-drop-target");
+    fireEvent.dragLeave(editor, { dataTransfer, relatedTarget: panel });
+    expect(view.dom).not.toHaveClass("cm-sql-identifier-drop-target");
+    expect(view.state.doc.toString()).toBe("SELECT  FROM orders;");
+    fireEvent.dragOver(editor, { dataTransfer });
+    fireEvent.drop(editor, { dataTransfer });
+    fireEvent.dragEnd(field, { dataTransfer });
+    expect(dropPosition).toHaveBeenCalled();
+    expect(view.state.doc.toString()).toBe("SELECT `total` FROM orders;");
+    expect(view.state.selection.main.anchor).toBe(14);
+    expect(view.state.selection.main.empty).toBe(true);
+    expect(editor).toHaveFocus();
+    expect(view.dom).not.toHaveClass("cm-sql-identifier-drop-target");
+    expect(field).not.toHaveAttribute("data-dragging");
+    act(() => { undo(view); });
+    expect(view.state.doc.toString()).toBe("SELECT  FROM orders;");
+
+    fireEvent.click(screen.getByRole("button", { name: "Load SQLite fixture" }));
+    expect(within(panel).getByTitle("editor.sqlite")).toBeVisible();
+    expect(within(panel).queryByRole("button", { name: "public.orders" })).not.toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "main.orders" })).toBeVisible();
+    fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
+    const newEditor = await screen.findByRole("textbox", { name: "SQL editor" });
+    const newView = EditorView.findFromDOM(newEditor)!;
+    fireEvent.dragOver(newEditor, { dataTransfer });
+    expect(dataTransfer.dropEffect).toBe("none");
+    expect(newView.dom).not.toHaveClass("cm-sql-identifier-drop-target");
+    fireEvent.drop(newEditor, { dataTransfer });
+    expect(newView.state.doc.toString()).toBe("");
   });
 
   it("shows the correct MySQL column comment and copies the context row or field name", async () => {

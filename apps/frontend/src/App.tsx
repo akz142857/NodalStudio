@@ -38,6 +38,7 @@ import { TableDdlDialog } from "./components/TableDdlDialog";
 import { EmptyState } from "./design-system/EmptyState";
 import { DatabaseExportDialog, type DatabaseExportTarget } from "./components/DatabaseExportDialog";
 import { DatabaseWorkbench } from "./components/database/DatabaseWorkbench";
+import { DatabaseIdentifiers } from "./components/database/DatabaseIdentifiers";
 import { MySqlEventConfirmDialog } from "./components/database/MySqlEventDesigner";
 import { buildMySqlEventDdlInput } from "./components/database/mysql-event-sql";
 import { RoutineConfirmDialog } from "./components/database/RoutineDesigner";
@@ -246,6 +247,8 @@ export function App() {
   const agentsSidebarId = useId();
   const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(true);
   const agentsContextDockId = useId();
+  const [databaseIdentifiersPanel, setDatabaseIdentifiersPanel] = useState<PanelPreference>({ expanded: false, width: 320 });
+  const databaseIdentifiersId = useId();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
@@ -489,6 +492,10 @@ export function App() {
   const ontologyRequiresNewerMySql = ontologySnapshot && requiresNewerMySqlForOntology(ontologySnapshot.database);
   const showingModelOntology = mode === "explore" && modelSubView === "ontology" && Boolean(ontologySnapshot);
   const modelInspectorVisible = mode !== "database" && mode !== "code" && mode !== "terminal" && mode !== "agents" && !showingModelOntology;
+  const inspectorExpanded = mode === "database"
+    ? databaseIdentifiersPanel.expanded
+    : modelInspectorVisible && (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded);
+  const inspectorWidth = mode === "database" ? databaseIdentifiersPanel.width : rightPanel.width;
   const queryOntologyScope = (mode === "database" || mode === "agents") && ontologySnapshot && !ontologyRequiresNewerMySql
     ? { sourceId: ontologySnapshot.sourceId, snapshotId: ontologySnapshot.id } : undefined;
   const queryOntology = useOntologyDefinitions(platform, queryOntologyScope);
@@ -1440,7 +1447,7 @@ export function App() {
         ? terminalDetailsId
         : mode === "agents"
           ? agentsContextDockId
-          : undefined;
+          : mode === "database" ? databaseIdentifiersId : undefined;
     if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
     if (mode === "code") {
       setCodeOutlineExpanded((expanded) => !expanded);
@@ -1448,9 +1455,11 @@ export function App() {
       setTerminalDetailsExpanded((expanded) => !expanded);
     } else if (mode === "agents") {
       setAgentsContextDockExpanded((expanded) => !expanded);
+    } else if (mode === "database") {
+      setDatabaseIdentifiersPanel((panel) => ({ ...panel, expanded: !panel.expanded }));
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [agentsContextDockId, codeOutlineId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
+  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -1468,7 +1477,13 @@ export function App() {
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
       : mode === "agents"
         ? { id: agentsContextDockId, expanded: agentsContextDockExpanded, label: t("agentsWorkspace.toggleContextDock") }
-        : undefined;
+        : mode === "database"
+          ? {
+            id: databaseIdentifiersId,
+            expanded: databaseIdentifiersPanel.expanded,
+            label: t(databaseIdentifiersPanel.expanded ? "databaseWorkbench.identifiers.hide" : "databaseWorkbench.identifiers.show"),
+          }
+          : undefined;
   const rightSidebarAvailable = modelInspectorVisible || Boolean(workspaceInspector);
   const rightInspectorShortcut = rightSidebarAvailable ? appShortcut(bindings.toggleRightInspector) : undefined;
   function openCodeReview() {
@@ -2129,7 +2144,7 @@ export function App() {
         style={
           {
             "--left-sidebar-width": `${mode !== "code" && mode !== "terminal" && mode !== "agents" && leftPanel.expanded ? leftPanel.width : 0}px`,
-            "--right-sidebar-width": `${modelInspectorVisible && (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded) ? rightPanel.width : 0}px`,
+            "--right-sidebar-width": `${inspectorExpanded ? inspectorWidth : 0}px`,
           } as CSSProperties
         }
       >
@@ -2801,25 +2816,32 @@ export function App() {
           /> : null}
         </section>
 
-        {modelInspectorVisible && <SidebarRail
+        {(modelInspectorVisible || mode === "database") && <SidebarRail
           side="right"
-          expanded={(preflightOpen ? preflightDetailsExpanded : rightPanel.expanded)}
-          width={rightPanel.width}
+          expanded={inspectorExpanded}
+          width={inspectorWidth}
           minWidth={RIGHT_PANEL_LIMITS.min}
           maxWidth={RIGHT_PANEL_LIMITS.max}
-          onResize={(width) => setRightPanel((current) => ({ ...current, width }))}
-          onToggle={() =>
-            preflightOpen ? setPreflightDetailsExpanded(value => !value) : setRightPanel((current) => ({ ...current, expanded: !current.expanded }))
-          }
+          onResize={(width) => {
+            if (mode === "database") setDatabaseIdentifiersPanel((current) => ({ ...current, width }));
+            else setRightPanel((current) => ({ ...current, width }));
+          }}
+          onToggle={toggleRightInspector}
         />}
 
-        <aside className="inspector" aria-label={t("business.inspector")} hidden={!modelInspectorVisible || !(preflightOpen ? preflightDetailsExpanded : rightPanel.expanded)}>
+        <aside className="inspector" id={mode === "database" ? databaseIdentifiersId : undefined}
+          aria-label={t(mode === "database" ? "databaseWorkbench.identifiers.title" : "business.inspector")} hidden={!inspectorExpanded}>
+          {mode === "database" && inspectorExpanded && <DatabaseIdentifiers
+            key={snapshot?.sourceId}
+            snapshot={snapshot}
+            canDrag={inSqlEditor && querySupported && !historyPreview}
+          />}
           {/* changeSet is not gated on the view mode here: the canvas overlay is
               a rendering mode, while the History segment owns time whatever the
               main area happens to be showing. */}
-          {documentVisible && documentObject ? <ObjectDocumentProperties key={JSON.stringify(documentObject.key)} object={documentObject} /> : null}
-          <div className="inspector-page" ref={setPreflightDetailHost} hidden={!preflightOpen} />
-          <div className="inspector-page" hidden={documentVisible || preflightOpen}>
+          {modelInspectorVisible && documentVisible && documentObject ? <ObjectDocumentProperties key={JSON.stringify(documentObject.key)} object={documentObject} /> : null}
+          <div className="inspector-page" ref={setPreflightDetailHost} hidden={!modelInspectorVisible || !preflightOpen} />
+          <div className="inspector-page" hidden={!modelInspectorVisible || documentVisible || preflightOpen}>
           <InspectorPanel
             onOpenObject={openObjectDocument}
             columnFocus={columnFocus?.snapshot === snapshot && columnFocus?.table === selectedTable ? columnFocus : undefined}
