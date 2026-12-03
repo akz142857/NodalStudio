@@ -11,6 +11,7 @@ import { ActionIcon } from "./ActionIcon";
 import { Segmented } from "./Segmented";
 import { ObjectDependencies } from "./SchemaProgramDetails";
 import { SchemaIndexDetails } from "./SchemaIndexDetails";
+import { splitRoutineKeyName } from "./database/routine-sql";
 import "./object-document.css";
 
 import { formatProgramStatus, type DocumentObject } from "./object-document-model";
@@ -123,30 +124,238 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
     if (scroller) scroller.scrollTop = 0;
   }, [object.key]);
   const program = "arguments" in object ? object : undefined;
+  const view = "materialized" in object ? object : undefined;
   const kind = objectKind(object, t);
-  const rawStatus = program?.key.kind === "event" ? (program.eventMeta?.status ?? program.enabled) : program?.enabled;
+  const isEvent = program?.key.kind === "event";
+  const isRoutine = program?.key.kind === "function" || program?.key.kind === "procedure";
+  const eventMeta = isEvent ? program.eventMeta : undefined;
+  const routineMeta = isRoutine ? program.routineMeta : undefined;
+  const viewMeta = view?.viewMeta;
+
+  const rawStatus = isEvent ? (eventMeta?.status ?? program.enabled) : program?.enabled;
   const status = formatProgramStatus(rawStatus, t);
-  const statusLabel = program?.key.kind === "event" ? t("objects.eventStatus") : t("objects.enabled");
+  const statusLabel = isEvent ? t("objects.eventStatus") : t("objects.enabled");
+  const ownerDisplay = (isEvent ? eventMeta?.definer : undefined) || program?.owner || "—";
+
+  const routineSignature = program && isRoutine
+    ? (splitRoutineKeyName(program.key.name).identityArgs !== undefined
+      ? program.key.name
+      : `${program.key.name}(${program.arguments ?? ""})`)
+    : undefined;
+
+  const hasViewOptions = Boolean(
+    view
+    && (
+      viewMeta?.algorithm
+      || viewMeta?.definer
+      || viewMeta?.sqlSecurity
+      || viewMeta?.securityInvoker != null
+      || viewMeta?.securityBarrier != null
+      || viewMeta?.checkOption
+      || view.comment
+    ),
+  );
+
+  const eventScheduleInterval = eventMeta?.intervalValue && eventMeta?.intervalField
+    ? `EVERY ${eventMeta.intervalValue} ${eventMeta.intervalField}`
+    : undefined;
+
+  const eventOnCompletionLabel = eventMeta?.onCompletion === "PRESERVE"
+    ? t("mysqlEvent.onCompletionPreserve")
+    : eventMeta?.onCompletion === "NOT PRESERVE"
+      ? t("mysqlEvent.onCompletionNotPreserve")
+      : undefined;
+
+  const checkOptionLabel = viewMeta?.checkOption === "NONE"
+    ? t("viewDesigner.checkOptionNone")
+    : viewMeta?.checkOption ?? undefined;
+
   return <section ref={panel} className="ds-surface inspector-surface inspector-view object-properties-panel" aria-label={t("document.properties")}>
       <header className="inspector-header">
         <span className="inspector-context">{t("document.properties")}</span>
         <h2 className="inspector-title">{object.key.name}</h2>
       </header>
       <div className="inspector-body">
-        <dl className="object-document-properties">
-          <div><dt>{t("document.type")}</dt><dd>{kind}</dd></div>
-          <div><dt>{t("document.name")}</dt><dd>{object.key.schema}.{object.key.name}</dd></div>
-          {program ? <>
-            <div><dt>{t("objects.language")}</dt><dd>{program.language || "—"}</dd></div>
-            <div><dt>{t("objects.owner")}</dt><dd>{program.owner || "—"}</dd></div>
-            {program.arguments ? <div><dt>{t("objects.arguments")}</dt><dd>{program.arguments}</dd></div> : null}
-            {program.resultType ? <div><dt>{t("objects.resultType")}</dt><dd>{program.resultType}</dd></div> : null}
-            {program.table ? <div><dt>{t("objects.table")}</dt><dd>{program.table.schema}.{program.table.name}</dd></div> : null}
-            {status ? <div><dt>{statusLabel}</dt><dd>{status}</dd></div> : null}
-          </> : null}
-        </dl>
-        {"comment" in object && object.comment ? <p>{object.comment}</p> : null}
-        {"materialized" in object ? <SchemaIndexDetails indexes={object.indexes ?? []} /> : null}
+        <div className="object-properties-section">
+          <dl className="object-document-properties">
+            <div><dt>{t("document.type")}</dt><dd>{kind}</dd></div>
+            <div><dt>{t("document.name")}</dt><dd>{object.key.schema}.{object.key.name}</dd></div>
+            {program ? <>
+              <div><dt>{t("objects.language")}</dt><dd>{program.language || "—"}</dd></div>
+              <div><dt>{t("objects.owner")}</dt><dd>{ownerDisplay}</dd></div>
+              {program.table ? <div><dt>{t("objects.table")}</dt><dd>{program.table.schema}.{program.table.name}</dd></div> : null}
+              {status ? (
+                <div>
+                  <dt>{statusLabel}</dt>
+                  <dd>
+                    {isEvent ? (
+                      <span
+                        className="object-property-status-pill"
+                        data-tone={rawStatus === "ENABLED" ? "positive" : undefined}
+                      >
+                        <span className="object-property-status-dot" aria-hidden="true" />
+                        <span>{status}</span>
+                      </span>
+                    ) : status}
+                  </dd>
+                </div>
+              ) : null}
+            </> : null}
+          </dl>
+        </div>
+
+        {isEvent && eventMeta ? (
+          <div className="object-properties-section">
+            <h3 className="object-properties-section-label">{t("mysqlEvent.section.schedule")}</h3>
+            <dl className="object-document-properties">
+              <div>
+                <dt>{t("mysqlEvent.scheduleType")}</dt>
+                <dd>
+                  {eventMeta.scheduleType === "ONE TIME"
+                    ? t("mysqlEvent.scheduleOneTime")
+                    : t("mysqlEvent.scheduleRecurring")}
+                </dd>
+              </div>
+              {eventMeta.scheduleType === "ONE TIME" ? (
+                <div>
+                  <dt>{t("mysqlEvent.executeAt")}</dt>
+                  <dd className="object-property-mono">{eventMeta.executeAt || "—"}</dd>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <dt>{t("mysqlEvent.everyInterval")}</dt>
+                    <dd className="object-property-mono">{eventScheduleInterval || "—"}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("mysqlEvent.starts")}</dt>
+                    <dd className="object-property-mono">{eventMeta.starts || "—"}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("mysqlEvent.ends")}</dt>
+                    <dd className="object-property-mono">{eventMeta.ends || "—"}</dd>
+                  </div>
+                </>
+              )}
+              <div>
+                <dt>{t("mysqlEvent.timeZone")}</dt>
+                <dd className="object-property-mono">{eventMeta.timeZone || "SYSTEM"}</dd>
+              </div>
+              {eventOnCompletionLabel ? (
+                <div>
+                  <dt>{t("mysqlEvent.onCompletion")}</dt>
+                  <dd>{eventOnCompletionLabel}</dd>
+                </div>
+              ) : null}
+              {eventMeta.comment ? (
+                <div>
+                  <dt>{t("mysqlEvent.comment")}</dt>
+                  <dd>{eventMeta.comment}</dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {isRoutine && program ? (
+          <div className="object-properties-section">
+            <h3 className="object-properties-section-label">{t("routineDesigner.section.properties")}</h3>
+            <dl className="object-document-properties">
+              {routineSignature ? (
+                <div>
+                  <dt>{t("routineDesigner.signature")}</dt>
+                  <dd className="object-property-mono">{routineSignature}</dd>
+                </div>
+              ) : null}
+              <div>
+                <dt>{t("objects.arguments")}</dt>
+                <dd className="object-property-mono">{program.arguments || "—"}</dd>
+              </div>
+              {program.key.kind === "function" || program.resultType ? (
+                <div>
+                  <dt>{t("objects.resultType")}</dt>
+                  <dd className="object-property-mono">{program.resultType || "—"}</dd>
+                </div>
+              ) : null}
+              {routineMeta?.securityType ? (
+                <div>
+                  <dt>{t("routineDesigner.sqlSecurity")}</dt>
+                  <dd className="object-property-mono">{routineMeta.securityType}</dd>
+                </div>
+              ) : null}
+              {routineMeta?.deterministic != null ? (
+                <div>
+                  <dt>{t("routineDesigner.deterministic")}</dt>
+                  <dd>{routineMeta.deterministic ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd>
+                </div>
+              ) : null}
+              {routineMeta?.sqlDataAccess ? (
+                <div>
+                  <dt>{t("routineDesigner.dataAccess")}</dt>
+                  <dd className="object-property-mono">{routineMeta.sqlDataAccess}</dd>
+                </div>
+              ) : null}
+              {routineMeta?.comment ? (
+                <div>
+                  <dt>{t("routineDesigner.comment")}</dt>
+                  <dd>{routineMeta.comment}</dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {hasViewOptions && view ? (
+          <div className="object-properties-section">
+            <h3 className="object-properties-section-label">{t("viewDesigner.section.options")}</h3>
+            <dl className="object-document-properties">
+              {viewMeta?.algorithm ? (
+                <div>
+                  <dt>{t("viewDesigner.algorithm")}</dt>
+                  <dd className="object-property-mono">{viewMeta.algorithm}</dd>
+                </div>
+              ) : null}
+              {viewMeta?.definer ? (
+                <div>
+                  <dt>{t("viewDesigner.definer")}</dt>
+                  <dd className="object-property-mono">{viewMeta.definer}</dd>
+                </div>
+              ) : null}
+              {viewMeta?.sqlSecurity ? (
+                <div>
+                  <dt>{t("viewDesigner.sqlSecurity")}</dt>
+                  <dd className="object-property-mono">{viewMeta.sqlSecurity}</dd>
+                </div>
+              ) : null}
+              {viewMeta?.securityInvoker != null ? (
+                <div>
+                  <dt>{t("viewDesigner.securityInvoker")}</dt>
+                  <dd>{viewMeta.securityInvoker ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd>
+                </div>
+              ) : null}
+              {viewMeta?.securityBarrier != null ? (
+                <div>
+                  <dt>{t("viewDesigner.securityBarrier")}</dt>
+                  <dd>{viewMeta.securityBarrier ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd>
+                </div>
+              ) : null}
+              {checkOptionLabel ? (
+                <div>
+                  <dt>{t("viewDesigner.checkOption")}</dt>
+                  <dd className="object-property-mono">{checkOptionLabel}</dd>
+                </div>
+              ) : null}
+              {view.comment ? (
+                <div>
+                  <dt>{t("viewDesigner.comment")}</dt>
+                  <dd>{view.comment}</dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {view ? <SchemaIndexDetails indexes={view.indexes ?? []} /> : null}
       </div>
   </section>;
 }

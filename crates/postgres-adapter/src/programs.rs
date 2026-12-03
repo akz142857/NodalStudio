@@ -1,5 +1,7 @@
 use crate::{PostgresAdapterError, find_schema_mut};
-use schema_model::{ObjectDependency, ObjectKey, ObjectKind, ProgramDefinition, SchemaDefinition};
+use schema_model::{
+    ObjectDependency, ObjectKey, ObjectKind, ProgramDefinition, RoutineMetadata, SchemaDefinition,
+};
 use sqlx::{PgConnection, Row};
 
 pub async fn load(
@@ -20,13 +22,17 @@ async fn load_routines(
       p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS name,
       p.prokind::text AS kind, pg_get_functiondef(p.oid) AS definition,
       pg_get_function_arguments(p.oid) AS arguments, l.lanname AS language, pg_get_function_result(p.oid) AS result_type,
-      pg_get_userbyid(p.proowner) AS owner
+      pg_get_userbyid(p.proowner) AS owner,
+      p.prosecdef AS security_definer,
+      obj_description(p.oid, 'pg_proc') AS comment
       FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
       JOIN pg_language l ON l.oid=p.prolang
       WHERE p.prokind IN ('f','p') AND n.nspname <> 'information_schema'
       AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'").fetch_all(&mut *connection).await?;
     for row in rows {
         let schema: String = row.try_get("schema_name")?;
+        let security_definer: bool = row.try_get("security_definer")?;
+        let comment: Option<String> = row.try_get("comment")?;
         find_schema_mut(schemas, &schema)?
             .programs
             .push(ProgramDefinition {
@@ -47,7 +53,19 @@ async fn load_routines(
                 table: None,
                 enabled: None,
                 event_meta: None,
-                routine_meta: None,
+                routine_meta: Some(RoutineMetadata {
+                    security_type: Some(
+                        if security_definer {
+                            "DEFINER"
+                        } else {
+                            "INVOKER"
+                        }
+                        .into(),
+                    ),
+                    deterministic: None,
+                    sql_data_access: None,
+                    comment,
+                }),
             });
     }
     Ok(())

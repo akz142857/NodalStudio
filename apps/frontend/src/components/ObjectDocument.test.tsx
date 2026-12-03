@@ -6,7 +6,7 @@ import { I18nProvider, useI18n } from "../i18n";
 import type { Language } from "../platform/settings-types";
 import { ObjectDocument, ObjectDocumentProperties } from "./ObjectDocument";
 import { reportSnapshot } from "../test/schema-report-fixture";
-import type { ProgramDefinition } from "../platform/types";
+import type { ProgramDefinition, ViewDefinition } from "../platform/types";
 
 const program: ProgramDefinition = { key: { kind: "function", schema: "public", name: "long_function(integer)" }, arguments: "value_in integer", language: "sql", owner: "fixture", resultType: "integer", table: null, enabled: null, definition: `${"-- metadata only\n".repeat(800)}RETURN value_in;` };
 describe("Object documents", () => {
@@ -84,5 +84,94 @@ describe("Object documents", () => {
     rerender(<LocalizedProperties object={trigger} language="zhCn" />);
     expect(screen.getByText("触发器状态")).toBeVisible();
     expect(screen.getByText("启用（源端／本地）")).toBeVisible();
+  });
+
+  it("renders structured Event schedule, Routine attributes, and View metadata in Model mode properties", () => {
+    function LocalizedProperties({ object, language }: { object: ProgramDefinition | ViewDefinition; language: Language }) {
+      return (
+        <I18nProvider value={useI18n(language)}>
+          <ObjectDocumentProperties object={object} />
+        </I18nProvider>
+      );
+    }
+
+    const recurringEvent: ProgramDefinition = {
+      key: { kind: "event", schema: "flow", name: "assignment" },
+      arguments: "",
+      language: "SQL",
+      owner: "root@localhost",
+      resultType: null,
+      table: null,
+      enabled: "DISABLED",
+      definition: "BEGIN CALL sync_assignment(); END",
+      eventMeta: {
+        definer: "root@localhost",
+        status: "DISABLED",
+        onCompletion: "PRESERVE",
+        scheduleType: "RECURRING",
+        executeAt: null,
+        intervalValue: "5",
+        intervalField: "MINUTE",
+        starts: "2026-01-01 00:00:00",
+        ends: "2027-01-01 00:00:00",
+        timeZone: "+08:00",
+        comment: "Sync assignment state every 5 minutes",
+        body: "BEGIN CALL sync_assignment(); END",
+      },
+    };
+
+    const { rerender } = render(<LocalizedProperties object={recurringEvent} language="zhCn" />);
+    expect(screen.getByText("调度配置")).toBeVisible();
+    expect(screen.getByText("周期重复 (EVERY)")).toBeVisible();
+    expect(screen.getByText("EVERY 5 MINUTE")).toBeVisible();
+    expect(screen.getByText("2026-01-01 00:00:00")).toBeVisible();
+    expect(screen.getByText("2027-01-01 00:00:00")).toBeVisible();
+    expect(screen.getByText("+08:00")).toBeVisible();
+    expect(screen.getByText("PRESERVE（保留）")).toBeVisible();
+    expect(screen.getByText("Sync assignment state every 5 minutes")).toBeVisible();
+
+    const routine: ProgramDefinition = {
+      key: { kind: "function", schema: "shop", name: "calc_fee" },
+      arguments: "IN amount DECIMAL(10,2)",
+      language: "SQL",
+      owner: "app@%",
+      resultType: "DECIMAL(10,2)",
+      table: null,
+      enabled: null,
+      definition: "RETURN amount * 0.05;",
+      routineMeta: {
+        securityType: "INVOKER",
+        deterministic: true,
+        sqlDataAccess: "READS SQL DATA",
+        comment: "Calculates platform fee",
+      },
+    };
+
+    rerender(<LocalizedProperties object={routine} language="zhCn" />);
+    expect(screen.getByText("例程属性")).toBeVisible();
+    expect(screen.getByText("calc_fee(IN amount DECIMAL(10,2))")).toBeVisible();
+    expect(screen.getByText("INVOKER")).toBeVisible();
+    expect(screen.getByText("是")).toBeVisible();
+    expect(screen.getByText("READS SQL DATA")).toBeVisible();
+    expect(screen.getByText("Calculates platform fee")).toBeVisible();
+
+    const pgView: ViewDefinition = {
+      key: { kind: "view", schema: "public", name: "active_orders" },
+      definition: "SELECT * FROM orders",
+      materialized: false,
+      comment: "Only active orders",
+      viewMeta: {
+        securityInvoker: true,
+        securityBarrier: false,
+        checkOption: "LOCAL",
+      },
+    };
+
+    rerender(<LocalizedProperties object={pgView} language="en" />);
+    expect(screen.getByText("View Options")).toBeVisible();
+    expect(screen.getByText("Security invoker")).toBeVisible();
+    expect(screen.getByText("Security barrier")).toBeVisible();
+    expect(screen.getByText("LOCAL")).toBeVisible();
+    expect(screen.getByText("Only active orders")).toBeVisible();
   });
 });
