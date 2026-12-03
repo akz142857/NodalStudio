@@ -1362,8 +1362,16 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   });
   const indexMutation = useMutation({
     networkMode: "always",
-    mutationFn: (input: CodeIndexChange) => api.changeIndex!(projectId, input),
+    mutationFn: (input: CodeIndexChange | { all: true; comparison: CodeChangeComparison; indexRevision: string }) =>
+      "path" in input ? api.changeIndex!(projectId, input)
+        : api.changeAllIndex!(projectId, input.comparison, input.indexRevision),
     onSuccess: (_, input) => {
+      if (!("path" in input)) {
+        setComparisonChoices(new Map());
+        setRestoreSelection(undefined);
+        setNotice(t(input.comparison === "staged" ? "codeReview.gitReview.unstagedAllNotice" : "codeReview.gitReview.stagedAllNotice"));
+        return;
+      }
       selectComparison(input.path, input.comparison === "staged" ? "unstaged" : "staged");
       setRestoreSelection((current) => {
         if (!current || (current.anchor !== input.path && !current.paths.includes(input.path))) return current;
@@ -1388,7 +1396,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const { isPending: indexPending, isSuccess: indexSucceeded, variables: indexInput } = indexMutation;
   useLayoutEffect(() => {
     const action = indexRowAction.current;
-    if (!action || indexPending || !indexInput) return;
+    if (!action || indexPending || !indexInput || !("path" in indexInput)) return;
     indexRowAction.current = null;
     if (view !== "changes" || historical || branchView) return;
     const focused = document.activeElement;
@@ -2819,6 +2827,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                       <ActionIcon name="chevronDown" />{label}
                       {pendingLabel && <span className="code-changes-group-pending" title={pendingLabel}>{pendingLabel}</span>}
                       <span className="code-changes-group-count">{count}</span>
+                      {api.changeAllIndex && git && <IconButton className="code-review-row-action"
+                        icon={scope === "unstaged" ? "add" : "remove"}
+                        label={t(scope === "unstaged" ? "codeReview.gitReview.stageAll" : "codeReview.gitReview.unstageAll")}
+                        disabled={gitBusy || worktreeBusy}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          indexRowAction.current = null;
+                          setNotice("");
+                          indexMutation.mutate({ all: true, comparison: scope, indexRevision: git.indexRevision });
+                        }}
+                      />}
                     </summary>
                     <ul>{entries.map(renderChange)}</ul>
                   </details>;

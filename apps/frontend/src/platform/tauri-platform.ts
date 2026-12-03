@@ -134,6 +134,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     switchWorktree: (projectId, path) => invoke("switch_code_review_worktree", { projectId, path }),
     branchFile: (projectId, path) => invoke("read_code_review_branch_file", { projectId, path }),
     updateBaseline: (projectId) => invoke("update_code_review_baseline", { projectId }),
+    changeAllIndex: (projectId, comparison, indexRevision) => invoke("change_all_code_review_index", { projectId, comparison, indexRevision }),
     changeIndex: (projectId, input) => invoke("change_code_review_index", { projectId, input }),
     restoreFiles: (projectId, input) => invoke("restore_code_review_files", { projectId, input }),
     directory: (projectId, path, compact) => invoke("list_code_review_directory", { projectId, path, compact }),

@@ -2575,6 +2575,7 @@ pub fn run() {
                 code_view::review::read_code_review_branch_file,
                 code_view::review::update_code_review_baseline,
                 code_view::review::change_code_review_index,
+                code_view::review::change_all_code_review_index,
                 code_view::review::restore_code_review_files,
                 code_view::review::list_code_review_directory,
                 code_view::review::create_code_review_entry,

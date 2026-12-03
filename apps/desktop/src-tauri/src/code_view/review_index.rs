@@ -1,4 +1,4 @@
-//! Explicit single-file changes to a Git worktree's index.
+//! Atomic updates to a Git worktree's index.
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -29,7 +29,11 @@ const RESTORE_FAILED: &str = "codeReviewRestoreFailed";
 
 pub(super) fn revision(index: &Index) -> String {
     let mut hash = Sha256::new();
-    for entry in index.iter() {
+    // Repository-backed indexes may iterate case-insensitively on macOS, while
+    // the detached scratch copy uses byte order. Both represent the same index.
+    let mut entries: Vec<_> = index.iter().collect();
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.flags.cmp(&b.flags)));
+    for entry in entries {
         hash.update((entry.path.len() as u64).to_le_bytes());
         hash.update(&entry.path);
         hash.update(entry.id.as_bytes());

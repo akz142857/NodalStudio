@@ -385,6 +385,38 @@ it("confirms each file action for mixed unstaged changes and keeps staged files 
   expect(unstagedList.queryByRole("button", { name: /^new.txt/ })).not.toBeInTheDocument();
 });
 
+it("stages and unstages the entire group even with a filename filter", async () => {
+  const project = { id: "bulk-git", key: "bulk-git", name: "Bulk Git", git: "ready", baseline: "base" } as const;
+  const file: CodeReviewChange = { path: "one.txt", kind: "modified", previousPath: null,
+    comparison: "unstaged", evidence: "one", indexOnly: false, staged: false };
+  const unstaged = [file, { ...file, path: "two.txt", evidence: "two" }];
+  const staged = unstaged.map((entry) => ({ ...entry, indexOnly: true, staged: true, comparison: "staged" as const }));
+  const git = { branch: "main", baseline: "base", baselineChanged: false, indexRevision: "before", worktrees: [] };
+  const original = { files: unstaged, staged: [], unstaged, git, limited: false };
+  const changes = vi.fn<CodeReviewPlatform["changes"]>().mockResolvedValue(original);
+  const changeAllIndex = vi.fn<NonNullable<CodeReviewPlatform["changeAllIndex"]>>()
+    .mockImplementationOnce(() => {
+      changes.mockResolvedValue({ ...original, files: staged, staged, unstaged: [], git: { ...git, indexRevision: "after" } });
+      return Promise.resolve();
+    })
+    .mockImplementationOnce(() => {
+      changes.mockResolvedValue(original);
+      return Promise.resolve();
+    });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes, changeAllIndex,
+    file: vi.fn(), directory: () => Promise.resolve({ entries: [], limited: false }),
+  });
+  await screen.findByRole("button", { name: "Stage All Changes" });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Filter changed files" }), { target: { value: "one.txt" } });
+  fireEvent.click(screen.getByRole("button", { name: "Stage All Changes" }));
+  expect(await screen.findByRole("button", { name: "Unstage All Changes" })).toBeEnabled();
+  expect(changeAllIndex).toHaveBeenNthCalledWith(1, project.id, "unstaged", "before");
+  fireEvent.click(screen.getByRole("button", { name: "Unstage All Changes" }));
+  await screen.findByRole("button", { name: "Stage All Changes" });
+  expect(changeAllIndex).toHaveBeenNthCalledWith(2, project.id, "staged", "after");
+});
+
 it("shows compact Git marks and applies row actions to the corresponding comparison", async () => {
   const project = { id: "compact-git", key: "compact-git", name: "Compact Git", git: "ready", baseline: "base" } as const;
   const untracked: CodeReviewChange = { path: "src/new.sql", kind: "added", previousPath: null,

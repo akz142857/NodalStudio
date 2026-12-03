@@ -281,6 +281,7 @@ export interface CodeReviewPlatform {
   switchWorktree?(projectId: string, path: string): Promise<CodeReviewProject>;
   branchFile?(projectId: string, path: string): Promise<CodeReviewDocument>;
   updateBaseline?(this: void, projectId: string): Promise<CodeReviewChanges>;
+  changeAllIndex?(projectId: string, comparison: CodeChangeComparison, indexRevision: string): Promise<void>;
   changeIndex?(projectId: string, input: CodeIndexChange): Promise<void>;
   restoreFiles?(projectId: string, input: CodeRestoreChanges): Promise<{ restored: number }>;
   directory(projectId: string, path: string, compact?: CodeReviewCompactFolders): Promise<CodeReviewDirectory>;
