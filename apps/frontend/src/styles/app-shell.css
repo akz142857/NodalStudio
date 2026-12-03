@@ -314,9 +314,14 @@
 .icon-button:hover:not(:disabled)::before { background: var(--ds-hover); }
 .icon-button:active:not(:disabled)::before { background: var(--ds-hover); }
 .icon-button:focus-visible { outline: none; }
-.icon-button:focus-visible::before { outline: var(--ds-focus-ring); outline-offset: var(--ds-focus-inset); }
 .icon-button[aria-pressed="true"], .icon-button[aria-expanded="true"] { color: var(--ds-text); }
 .icon-button[aria-pressed="true"]::before, .icon-button[aria-expanded="true"]::before { background: var(--ds-hover); }
+.icon-button:focus-visible::before,
+.icon-button:is([aria-pressed="true"], [aria-expanded="true"]):focus-visible::before {
+  background-image: linear-gradient(var(--ds-focus-tint), var(--ds-focus-tint));
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
 .icon-button:disabled { opacity: .4; cursor: default; }
 .icon-button[aria-busy="true"] { color: var(--ds-accent); }
 .refresh-button[aria-busy="true"] svg { animation: icon-refresh-spin 1.2s linear infinite; }
@@ -532,9 +537,9 @@
 }
 
 .command-search input:focus {
-  outline: var(--ds-focus-ring);
-  outline-offset: var(--ds-focus-inset);
-  background: var(--ds-field);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
+  background: var(--ds-field-focus-fill);
 }
 
 .command-search .command-close {

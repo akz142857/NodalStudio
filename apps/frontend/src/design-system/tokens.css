@@ -54,9 +54,15 @@
   --ds-focus-ring: var(--ds-focus-width) solid var(--ds-focus-color);
   --ds-focus-offset: 2px;
   --ds-focus-inset: calc(-1 * var(--ds-focus-width));
+  --ds-field-focus-ring: 1px solid var(--ds-focus-color);
+  --ds-soft-focus-ring: 1px solid transparent;
+  --ds-focus-tint: color-mix(in srgb, var(--ds-text) 8%, transparent);
+  --ds-field-focus-fill: color-mix(in srgb, var(--ds-field), var(--ds-text) 6%);
+  --ds-editor-focus-fill: color-mix(in srgb, var(--ds-surface), var(--ds-text) 3%);
+  --ds-editor-focus-inset: -1px;
   --ds-icon-size: 16px;
   --ds-selection-marker-width: 3px;
-  --ds-selection-marker: var(--ds-accent);
+  --ds-selection-marker: var(--ds-secondary);
   --ds-selection-indicator: inset var(--ds-selection-marker-width) 0 var(--ds-selection-marker);
   --ds-selection-underline: inset 0 -2px var(--ds-selection-marker);
   --ds-list-focus-outline: none;
@@ -72,42 +78,42 @@
   --ds-layer-popover: 100;
   --ds-layer-tooltip: 2000;
   --ds-color-scheme: dark;
-  --ds-window: #111318;
-  --ds-sidebar: #171a20;
-  --ds-surface: #20242c;
-  --ds-field: #15181e;
-  --ds-control: #32353d;
-  --ds-hover: #3b3f48;
-  --ds-text: #f0f1f4;
-  --ds-secondary: #b3b6c0;
-  --ds-tertiary: #a1a5b1;
-  --ds-border: #3e414b;
-  --ds-separator: #32353d;
+  --ds-window: #171717;
+  --ds-sidebar: #1d1d1d;
+  --ds-surface: #252525;
+  --ds-field: #1b1b1b;
+  --ds-control: #313131;
+  --ds-hover: #383838;
+  --ds-text: #f2f2f2;
+  --ds-secondary: #b8b8b8;
+  --ds-tertiary: #a6a6a6;
+  --ds-border: #484848;
+  --ds-separator: #353535;
   --ds-accent: #8abbff;
-  --ds-focus-color: #82b4ff;
-  --ds-list-focus: #23446e;
-  --ds-list-focus-text: #f0f6ff;
+  --ds-focus-color: #a6a6a6;
+  --ds-list-focus: #454545;
+  --ds-list-focus-text: #fafafa;
   --ds-accent-fill: #0870e8;
   --ds-on-accent: #fff;
   --ds-accent-hover: #0065d8;
   --ds-accent-fill-strong: #0053b3;
   --ds-accent-hover-strong: #004797;
-  --ds-selection: #263c58;
+  --ds-selection: #3c3c3c;
   --ds-agent-roster-selection: #303030;
-  --ds-selection-text: #dceaff;
-  --ds-selection-strong: #23446e;
-  --ds-selection-strong-text: #f0f6ff;
+  --ds-selection-text: #f2f2f2;
+  --ds-selection-strong: #535353;
+  --ds-selection-strong-text: #fafafa;
   --ds-chart-mark: #8e949f;
   --ds-chart-highlight: #efa28a;
   --ds-chart-mark-strong: #b3b6c0;
   --ds-chart-highlight-strong: #ffc0a9;
-  --ds-selected-control: #40444e;
+  --ds-selected-control: #404040;
   --ds-logical: #b89aff;
   --ds-positive: #8bdca0;
   --ds-warning: #efbe6e;
   --ds-danger: #ff979b;
   --ds-shadow: 0 1px 3px #0002;
-  --ds-subtle: #242a33;
+  --ds-subtle: #2b2b2b;
   --ds-canvas: #15181e;
   --ds-canvas-grid: #414a59;
   --ds-positive-soft: #183021;
@@ -168,26 +174,26 @@
 }
 :root[data-theme="light"] {
   --ds-color-scheme: light;
-  --ds-window: #eef1f5;
-  --ds-sidebar: #f7f8fa;
+  --ds-window: #f3f3f3;
+  --ds-sidebar: #f7f7f7;
   --ds-surface: #fff;
   --ds-field: #fff;
   --ds-control: #fff;
-  --ds-hover: #e9e9ee;
-  --ds-text: #20242c;
-  --ds-secondary: #5e5e68;
-  --ds-tertiary: #686873;
-  --ds-border: #c8d0dc;
-  --ds-separator: #dfe3e9;
+  --ds-hover: #ededed;
+  --ds-text: #202020;
+  --ds-secondary: #5e5e5e;
+  --ds-tertiary: #6b6b6b;
+  --ds-border: #d5d5d5;
+  --ds-separator: #e5e5e5;
   --ds-accent: #005fcc;
-  --ds-focus-color: #1766c1;
-  --ds-list-focus: #c9e1ff;
-  --ds-list-focus-text: #102e52;
-  --ds-selection: #dce9fa;
+  --ds-focus-color: #707070;
+  --ds-list-focus: #dedede;
+  --ds-list-focus-text: #202020;
+  --ds-selection: #e7e7e7;
   --ds-agent-roster-selection: #eeefef;
-  --ds-selection-text: #124e96;
-  --ds-selection-strong: #c9e1ff;
-  --ds-selection-strong-text: #102e52;
+  --ds-selection-text: #202020;
+  --ds-selection-strong: #d0d0d0;
+  --ds-selection-strong-text: #181818;
   --ds-chart-mark: #707580;
   --ds-chart-highlight: #a34a32;
   --ds-chart-mark-strong: #555965;
@@ -197,7 +203,7 @@
   --ds-positive: #24713c;
   --ds-warning: #805200;
   --ds-danger: #b32632;
-  --ds-subtle: #f1f4f8;
+  --ds-subtle: #f2f2f2;
   --ds-canvas: #f7f8fa;
   --ds-canvas-grid: #c8d0dc;
   --ds-positive-soft: #e6f6eb;
@@ -262,26 +268,26 @@
 @media (prefers-color-scheme: light) {
   :root[data-theme="system"], :root:not([data-theme]) {
     --ds-color-scheme: light;
-    --ds-window: #eef1f5;
-    --ds-sidebar: #f7f8fa;
+    --ds-window: #f3f3f3;
+    --ds-sidebar: #f7f7f7;
     --ds-surface: #fff;
     --ds-field: #fff;
     --ds-control: #fff;
-    --ds-hover: #e9e9ee;
-    --ds-text: #20242c;
-    --ds-secondary: #5e5e68;
-    --ds-tertiary: #686873;
-    --ds-border: #c8d0dc;
-    --ds-separator: #dfe3e9;
+    --ds-hover: #ededed;
+    --ds-text: #202020;
+    --ds-secondary: #5e5e5e;
+    --ds-tertiary: #6b6b6b;
+    --ds-border: #d5d5d5;
+    --ds-separator: #e5e5e5;
     --ds-accent: #005fcc;
-    --ds-focus-color: #1766c1;
-    --ds-list-focus: #c9e1ff;
-    --ds-list-focus-text: #102e52;
-    --ds-selection: #dce9fa;
+    --ds-focus-color: #707070;
+    --ds-list-focus: #dedede;
+    --ds-list-focus-text: #202020;
+    --ds-selection: #e7e7e7;
     --ds-agent-roster-selection: #eeefef;
-    --ds-selection-text: #124e96;
-    --ds-selection-strong: #c9e1ff;
-    --ds-selection-strong-text: #102e52;
+    --ds-selection-text: #202020;
+    --ds-selection-strong: #d0d0d0;
+    --ds-selection-strong-text: #181818;
     --ds-chart-mark: #707580;
     --ds-chart-highlight: #a34a32;
     --ds-chart-mark-strong: #555965;
@@ -291,7 +297,7 @@
     --ds-positive: #24713c;
     --ds-warning: #805200;
     --ds-danger: #b32632;
-    --ds-subtle: #f1f4f8;
+    --ds-subtle: #f2f2f2;
     --ds-canvas: #f7f8fa;
     --ds-canvas-grid: #c8d0dc;
     --ds-positive-soft: #e6f6eb;
@@ -381,6 +387,7 @@
     --ds-selection-underline: inset 0 -3px var(--ds-selection-marker);
   }
   :root[data-theme], :root:not([data-theme]) {
+    --ds-focus-color: var(--ds-accent);
     --ds-border: var(--ds-secondary);
     --ds-separator: var(--ds-tertiary);
     --ds-selection: var(--ds-selection-strong);
@@ -392,7 +399,15 @@
     --ds-chart-highlight: var(--ds-chart-highlight-strong);
   }
 }
+@media (prefers-contrast: more), (forced-colors: active) {
+  :root {
+    --ds-field-focus-ring: var(--ds-focus-ring);
+    --ds-soft-focus-ring: var(--ds-focus-ring);
+    --ds-editor-focus-inset: var(--ds-focus-inset);
+  }
+}
 @media (forced-colors: active) {
-  :root { --ds-focus-color: Highlight; --ds-list-focus-outline: var(--ds-focus-ring); }
+  :root { --ds-list-focus-outline: var(--ds-focus-ring); }
+  :root[data-theme], :root:not([data-theme]) { --ds-focus-color: Highlight; }
   :root[data-theme], :root:not([data-theme]) { --ds-chart-mark: CanvasText; --ds-chart-highlight: CanvasText; }
 }

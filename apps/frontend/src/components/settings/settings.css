@@ -23,7 +23,7 @@
 .settings-navigation-group { display: grid; gap: 2px; }
 .settings-navigation-group > p { padding: 0 var(--ds-space-2) var(--ds-space-1); color: var(--ds-tertiary); font-size: var(--ds-text-caption); font-weight: var(--ds-weight-medium); }
 .settings-navigation-group > button { display: flex; align-items: center; gap: var(--ds-space-2); min-height: 32px; padding: 6px var(--ds-space-2); border-color: transparent; background: transparent; font-size: var(--ds-text-control); font-weight: var(--ds-weight-normal); text-align: left; }
-.settings-navigation-group > button svg { color: var(--ds-accent); }
+.settings-navigation-group > button svg { color: var(--ds-secondary); }
 .settings-navigation-group > button[aria-current="page"] { background: var(--ds-selection); color: var(--ds-selection-text); box-shadow: var(--ds-selection-indicator); font-weight: var(--ds-weight-emphasis); }
 .settings-navigation-group > button[aria-current="page"] svg { color: inherit; }
 .settings-navigation footer { display: flex; justify-content: space-between; margin-top: auto; padding: var(--ds-space-3) var(--ds-space-2) 0; color: var(--ds-tertiary); font-size: var(--ds-text-caption); }

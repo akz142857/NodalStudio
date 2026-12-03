@@ -132,7 +132,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
           ".cm-scroller": { overflow: "auto", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
           ".cm-content": { minHeight: "100%", padding: "12px 0", caretColor: "var(--ds-accent)" },
           ".cm-activeLine": { backgroundColor: "transparent" },
-          "&.cm-focused .cm-activeLine:not(:has(.cm-placeholder))": { backgroundColor: "color-mix(in srgb, var(--ds-accent) 7%, transparent)" },
+          "&.cm-focused .cm-activeLine:not(:has(.cm-placeholder))": { backgroundColor: "var(--ds-focus-tint)" },
           ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px", minWidth: "30px" },
           ".cm-line": { padding: "0 12px" },
           ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--ds-accent)" },
@@ -224,7 +224,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     }
   }}>
     {editMessage ? <p className="query-editor-action-message" role="alert">{editMessage}</p> : null}
-    <div className="query-sql-editor" ref={hostRef} aria-label={bt("business.sQLEditor")} />
+    <div className="query-sql-editor ds-editor-frame" ref={hostRef} aria-label={bt("business.sQLEditor")} />
     {menu && menu.document === value && menu.snapshotId === snapshot?.id ? <SchemaObjectMenu x={menu.x} y={menu.y} name={bt("business.sQLEditor")} onClose={restoreFocus => { setMenu(undefined); if (restoreFocus) viewRef.current?.focus(); }} actions={[
       { label: tr("Run selected SQL", "执行选中 SQL"), disabled: disabled || executing || !menu.selection.trim(), run: () => onRun(menu.selection) },
       { label: tr("Run current statement", "执行当前语句"), disabled: disabled || executing || !menu.statement.trim(), run: () => onRun(menu.statement) },

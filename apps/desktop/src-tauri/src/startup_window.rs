@@ -5,9 +5,10 @@ use tauri::{
 };
 
 fn theme_background_color(theme: Option<Theme>) -> Color {
+    // Match the shared --ds-sidebar surface while the webview is loading.
     match theme {
-        Some(Theme::Light) => Color(0xf7, 0xf8, 0xfa, 0xff),
-        _ => Color(0x17, 0x1a, 0x20, 0xff),
+        Some(Theme::Light) => Color(0xf7, 0xf7, 0xf7, 0xff),
+        _ => Color(0x1d, 0x1d, 0x1d, 0xff),
     }
 }
 

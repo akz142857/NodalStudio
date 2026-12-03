@@ -883,7 +883,9 @@
 }
 
 .terminal-find-input:focus {
-  border-color: var(--ds-accent);
+  background-color: var(--ds-field-focus-fill);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
 }
 
 .terminal-find-count {
@@ -939,8 +941,8 @@
 }
 
 .terminal-copy-mode:focus-visible {
-  outline: 2px solid var(--ds-accent);
-  outline-offset: 1px;
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-offset);
 }
 
 .terminal-copy-hint {

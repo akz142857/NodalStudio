@@ -132,30 +132,49 @@ select.ds-select:disabled { opacity: .5; cursor: default; }
   outline-offset: var(--ds-focus-offset);
 }
 
-/* Field focus follows the control edge so scroll containers cannot clip the ring. */
+/* Focus on neutral buttons follows the face of the control. */
+.ds-surface .ds-button:not(.ds-primary, .ds-danger):focus-visible {
+  background-image: linear-gradient(var(--ds-focus-tint), var(--ds-focus-tint));
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
+
+/* Text fields use a tint, with a stronger outline in accessibility modes. */
 :where(
   textarea,
-  input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="button"], [type="submit"], [type="reset"], [type="image"])
+  input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="button"], [type="submit"], [type="reset"], [type="image"])
 ):focus,
 :where(select, [contenteditable="true"]):focus-visible {
-  outline: var(--ds-focus-ring);
-  outline-offset: var(--ds-focus-inset);
+  background-color: var(--ds-field-focus-fill);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
 }
 
 :where(input, select, textarea)[aria-invalid="true"]:focus {
-  outline-color: var(--ds-danger);
+  outline: 1px solid var(--ds-danger);
 }
 
-/* Composite editors draw one ring around the field, including its accessories. */
-:is(.query-composer, .quick-query-editor, .ds-composite-field):has(> textarea:focus) {
-  outline: var(--ds-focus-ring);
-  outline-offset: var(--ds-focus-inset);
+/* Composite editors tint the surface surrounding the text. */
+.ds-editor-field:focus,
+.ds-editor-frame:has(.cm-content:focus),
+:is(.query-composer, .quick-query-editor, .ds-composite-field):has(> textarea:focus),
+:is(.agents-chat-composer-card, .code-agents-composer-card):has(textarea:focus) {
+  background-color: var(--ds-editor-focus-fill);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
+}
+
+.ds-editor-frame:has(.cm-content:focus) > .cm-editor {
+  background-color: var(--ds-editor-focus-fill);
 }
 
 :is(.query-composer, .quick-query-editor, .ds-composite-field) > textarea:focus,
-.query-sql-editor .cm-content:focus {
+.ds-editor-frame .cm-content:focus {
+  background-color: transparent;
   outline: none;
 }
+
+.ds-editor-frame .cm-editor.cm-focused { outline: none; }
 
 /* A focused row gets a fill and a leading marker. Selection uses its own tint. */
 :is(

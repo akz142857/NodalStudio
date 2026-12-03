@@ -88,6 +88,11 @@
   }
 }
 .topbar .global-search input { padding: 0 10px 0 32px; color: var(--ds-text); }
+.topbar .global-search :is(input:focus, .code-toolbar-search:focus-visible) {
+  background: var(--ds-field-focus-fill);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
+}
 .topbar .global-search input::placeholder { color: var(--ds-tertiary); opacity: 1; }
 .topbar .global-search input:disabled { opacity: .55; }
 .header-sidebar-toggle { isolation: isolate; color: var(--ds-secondary); border-radius: var(--ds-radius-menu); }
@@ -96,7 +101,11 @@
 .header-sidebar-toggle:hover::before { background: var(--ds-hover); }
 .header-sidebar-toggle:active::before { background: var(--ds-hover); }
 .header-sidebar-toggle:focus-visible { outline: none; }
-.header-sidebar-toggle:focus-visible::before { outline: var(--ds-focus-ring); outline-offset: var(--ds-focus-inset); }
+.header-sidebar-toggle:focus-visible::before {
+  background-image: linear-gradient(var(--ds-focus-tint), var(--ds-focus-tint));
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
 
 /* Schema navigation has its own object-name filter; Diagram filters are independent. */
 .schema-tree .tree-row { user-select: none; -webkit-user-select: none; }

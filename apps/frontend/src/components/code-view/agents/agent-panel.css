@@ -606,10 +606,6 @@
   box-shadow: var(--ds-shadow);
 }
 
-.code-agents-composer-card:focus-within {
-  border-color: var(--ds-accent);
-}
-
 .code-agents-composer-pills {
   display: flex;
   flex-wrap: wrap;

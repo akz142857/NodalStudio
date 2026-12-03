@@ -2079,16 +2079,8 @@
 }
 
 .agents-chat-composer-card:focus-within {
-  border-color: color-mix(in srgb, var(--ds-accent) 55%, transparent);
   background: var(--ds-surface);
   box-shadow: none;
-}
-
-@media (prefers-contrast: more), (forced-colors: active) {
-  .agents-chat-composer-card:has(.agents-chat-input:focus-visible) {
-    outline: var(--ds-focus-ring);
-    outline-offset: var(--ds-focus-inset);
-  }
 }
 
 .ds-surface .agents-chat-input {
@@ -2204,8 +2196,9 @@
 }
 
 .ds-surface .agents-workspace-roster-search-field input:focus {
-  border-color: var(--ds-accent-fill);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-accent-fill) 18%, transparent);
+  background-color: var(--ds-field-focus-fill);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
 }
 
 .agents-workspace-roster-list {
@@ -2237,10 +2230,6 @@
 
 .agents-workspace-roster-row[data-selected="true"] {
   background: var(--agent-roster-selection);
-}
-
-.agents-workspace-roster-row[data-selected="true"][data-menu-open="true"] {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ds-accent-fill) 45%, transparent);
 }
 
 .agents-workspace-roster-avatar-hit {
@@ -2280,6 +2269,11 @@
   background: transparent;
 }
 
+.ds-surface :is(.agents-workspace-roster-btn, .agents-workspace-roster-pass-btn):focus-visible {
+  outline: 1px solid var(--ds-secondary);
+  outline-offset: -1px;
+}
+
 .agents-workspace-roster-content {
   flex: 1 1 0;
   min-width: 0;
@@ -2305,10 +2299,6 @@
   white-space: nowrap;
 }
 
-.agents-workspace-roster-row[data-selected="true"] .agents-workspace-roster-title {
-  color: var(--ds-selection-text);
-}
-
 .agents-workspace-roster-tool {
   flex: none;
   padding: 1px 6px;
@@ -2319,11 +2309,6 @@
   font-weight: var(--ds-weight-medium);
   line-height: 1.35;
   transition: opacity var(--ds-motion-fast);
-}
-
-.agents-workspace-roster-row[data-selected="true"] .agents-workspace-roster-tool {
-  background: color-mix(in srgb, var(--ds-accent-fill) 16%, transparent);
-  color: var(--ds-selection-text);
 }
 
 .agents-workspace-roster-snippet {
@@ -2387,20 +2372,40 @@
 }
 
 .agents-workspace-roster-row:hover .agents-workspace-roster-tool,
-.agents-workspace-roster-row[data-pass-open="true"] .agents-workspace-roster-tool {
+.agents-workspace-roster-row[data-pass-open="true"] .agents-workspace-roster-tool,
+.agents-workspace-roster-row:has(.agents-workspace-roster-pass-btn:focus-visible) .agents-workspace-roster-tool {
   opacity: 0;
 }
 
 .ds-surface .agents-workspace-roster-pass-btn:hover {
-  border-color: var(--ds-accent-fill);
-  background: var(--ds-accent-fill);
-  color: var(--ds-on-accent);
+  border-color: var(--ds-border);
+  background: var(--ds-subtle);
 }
 
 .ds-surface .agents-workspace-roster-pass-btn[data-active="true"] {
-  border-color: var(--ds-accent-fill);
-  background: var(--ds-accent-fill);
-  color: var(--ds-on-accent);
+  border-color: var(--ds-border);
+  background: var(--ds-text);
+  color: var(--ds-surface);
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .agents-workspace-roster-list {
+    --agent-roster-selection: color-mix(in srgb, var(--ds-sidebar), var(--ds-text) 20%);
+  }
+
+  .ds-surface :is(.agents-workspace-roster-btn, .agents-workspace-roster-pass-btn):focus-visible {
+    outline: var(--ds-focus-ring);
+    outline-offset: var(--ds-focus-inset);
+  }
+}
+
+@media (forced-colors: active) {
+  .agents-workspace-roster-row[data-selected="true"] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .ds-surface .agents-workspace-roster-pass-btn[data-active="true"] { border-color: Highlight; }
 }
 
 .agents-workspace-roster-empty {
@@ -2912,11 +2917,10 @@
 
 .ds-surface .agent-badge-name-input:focus,
 .ds-surface .agent-badge-mandate-input:focus {
-  border-color: var(--ds-accent-fill);
-  background: var(--ds-field);
+  background: var(--ds-field-focus-fill);
   color: var(--ds-text);
-  outline: none;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-accent-fill) 18%, transparent);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
 }
 
 /* Perforated Divider + Compact Engine Clearance Chips */
@@ -4698,8 +4702,8 @@
 }
 
 .agents-autonomy-track:focus-visible {
-  outline: 2px solid var(--ds-accent-fill);
-  outline-offset: 2px;
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-offset);
 }
 
 .agents-autonomy-track-fill {

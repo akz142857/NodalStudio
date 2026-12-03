@@ -155,7 +155,7 @@ export function ObjectSqlEditor({
           </div>
         ) : null}
       </div>
-      <div className="obj-editor-host" ref={hostRef} />
+      <div className="obj-editor-host ds-editor-frame" ref={hostRef} />
     </div>
   );
 }

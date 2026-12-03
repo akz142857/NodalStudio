@@ -111,7 +111,7 @@ export function DefinitionReader({
         </form>
         {trailingActions ? <div className="object-definition-trailing">{trailingActions}</div> : null}
       </div>
-      <div className="object-definition-code" ref={host} />
+      <div className="object-definition-code ds-editor-frame" ref={host} />
     </div>
   );
 }

@@ -2081,8 +2081,16 @@ it("auto-jumps to the first change in Source, shows inline hunk prev/next contro
     }),
   });
 
-  // Switch from Diff to Source -> should auto-jump to line 4 (first change)
-  await screen.findByRole("textbox", { name: "src/lib.rs" });
+  const diffReader = await screen.findByRole("textbox", { name: "src/lib.rs" });
+  const diffView = EditorView.findFromDOM(diffReader)!;
+  act(() => diffView.dispatch({ selection: { anchor: diffView.state.doc.line(4).from } }));
+  expect(diffReader.querySelector(".cm-activeLine")).toHaveTextContent("line 4 changed");
+  expect(diffView.dom.querySelector(".cm-lineNumbers .cm-activeLineGutter")).toHaveTextContent("4");
+  fireEvent.keyDown(diffReader, { key: "ArrowLeft" });
+  expect(diffReader.querySelector(".cm-activeLine")).toHaveTextContent("line 3");
+  expect(diffView.dom.querySelector(".cm-lineNumbers .cm-activeLineGutter")).toHaveTextContent("3");
+
+  // Source starts at the first change.
   fireEvent.click(screen.getByRole("button", { name: "Source" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 4, Col 1"));
 

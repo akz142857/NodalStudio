@@ -1731,6 +1731,34 @@
 .code-review-reader-frame { position: relative; display: flex; }
 .code-review-reader-host [contenteditable="false"]:focus-visible { outline-offset: var(--ds-focus-inset); }
 
+.code-review-reader-host .cm-editor {
+  --code-current-line-fill: color-mix(in srgb, var(--ds-text) 4%, transparent);
+}
+
+.code-review-reader-host .cm-editor.cm-focused { --code-current-line-fill: var(--ds-focus-tint); }
+
+.code-review-reader-host .cm-editor :is(.cm-activeLine, .cm-activeLineGutter) {
+  background-image: linear-gradient(var(--code-current-line-fill), var(--code-current-line-fill));
+}
+
+.code-review-reader-host .cm-editor .cm-lineNumbers .cm-activeLineGutter {
+  color: var(--ds-text);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+@media (prefers-contrast: more) {
+  .code-review-reader-host .cm-editor.cm-focused {
+    --code-current-line-fill: color-mix(in srgb, var(--ds-text) 16%, transparent);
+  }
+}
+
+@media (forced-colors: active) {
+  .code-review-reader-host .cm-editor.cm-focused :is(.cm-activeLine, .cm-lineNumbers .cm-activeLineGutter) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}
+
 .code-review-sticky-scopes {
   position: absolute;
   z-index: 1;
@@ -2360,10 +2388,10 @@
 .code-quick-open > ul > li:hover { box-shadow: inset 0 0 0 1px var(--ds-border); }
 .code-quick-open > ul > li :is(strong, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .code-quick-open > ul > li span { color: var(--ds-secondary); font-size: var(--ds-text-caption); }
-.code-quick-open > ul > li mark { color: var(--ds-accent); background: transparent; font-weight: var(--ds-weight-emphasis); }
+.code-quick-open > ul > li mark { color: inherit; background: transparent; font-weight: var(--ds-weight-emphasis); }
 .code-quick-open > ul > li[aria-selected="true"] mark {
-  color: var(--ds-list-focus-text);
-  background: color-mix(in srgb, var(--ds-accent) 22%, transparent);
+  color: var(--ds-selection-strong-text);
+  background: var(--ds-selection-strong);
   border-radius: var(--ds-radius-small);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -2541,10 +2569,10 @@
   white-space: nowrap;
 }
 .code-content-line { color: var(--ds-secondary); text-align: end; font-variant-numeric: tabular-nums; }
-.code-content-result mark { color: inherit; background: var(--ds-accent-soft); border-radius: var(--ds-radius-small); font-weight: var(--ds-weight-emphasis); }
+.code-content-result mark { color: inherit; background: var(--ds-subtle); border-radius: var(--ds-radius-small); font-weight: var(--ds-weight-emphasis); }
 .code-content-results .code-content-result[aria-selected="true"] mark {
-  color: var(--ds-on-accent);
-  background: var(--ds-accent-fill);
+  color: var(--ds-selection-strong-text);
+  background: var(--ds-selection-strong);
 }
 
 .ds-modal-root:has(> :is(.code-definition-dialog, .code-project-group-form)) { background: var(--ds-overlay); }
@@ -2695,9 +2723,9 @@
   background: var(--ds-field);
 }
 .code-extension-search:has(> input:focus) {
-  border-color: var(--ds-accent);
-  outline: var(--ds-focus-ring);
-  outline-offset: var(--ds-focus-inset);
+  background-color: var(--ds-field-focus-fill);
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
 }
 .code-extension-search > svg { flex: none; inline-size: 14px; block-size: 14px; color: var(--ds-secondary); }
 .code-review .code-extension-search input {

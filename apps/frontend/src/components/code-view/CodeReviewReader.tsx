@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { sql } from "@codemirror/lang-sql";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, standardKeymap } from "@codemirror/commands";
 import { Compartment, EditorState, Text, type Extension } from "@codemirror/state";
 import { foldGutter, syntaxHighlighting } from "@codemirror/language";
 import { getChunks, goToNextChunk, goToPreviousChunk, uncollapseUnchanged, unifiedMergeView } from "@codemirror/merge";
@@ -92,6 +92,8 @@ function useReaderLanguage(extension: string): Extension | undefined {
   return language?.load === load ? language.support : undefined;
 }
 
+const readerArrowKeys = standardKeymap.filter(({ key }) => key?.startsWith("Arrow"));
+
 const sourceTheme = EditorView.theme({
   "&": { height: "100%", color: "var(--ds-text)", background: "var(--ds-surface)" },
   ".cm-scroller": { overflow: "auto", fontFamily: "var(--ds-font-mono)", fontSize: "max(12px, var(--monospace-font-size, 12px))", lineHeight: "1.55", cursor: "text" },
@@ -100,8 +102,7 @@ const sourceTheme = EditorView.theme({
   ".cm-foldGutter .cm-gutterElement": { paddingInlineEnd: "5px", cursor: "pointer" },
   ".cm-content": { paddingBlock: "8px" },
   ".cm-line": { paddingInline: "10px" },
-  ".cm-activeLine": { backgroundColor: "var(--ds-subtle)" },
-  ".cm-activeLineGutter": { color: "var(--ds-text)", backgroundColor: "var(--ds-subtle)" },
+  ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "transparent" },
   ".cm-inlineChangedLine, .cm-source-added-line, .cm-source-modified-line": { backgroundColor: "var(--ds-positive-soft)" },
   ".cm-inlineChangedLineGutter": { backgroundColor: "var(--ds-positive)" },
   ".cm-deletedLineGutter": { backgroundColor: "var(--ds-danger)" },
@@ -165,7 +166,8 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
       doc: draft.current.text,
       extensions: [
         attrsSlot.of(EditorView.contentAttributes.of({ "aria-label": draft.current.title, role: "textbox", spellcheck: "false" })),
-        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, lineNumbers(), history(), highlightActiveLine(),
+        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, lineNumbers(), history(),
+        highlightActiveLine(), highlightActiveLineGutter(),
         search({ createPanel: createCodeFindPanel }), keymap.of([...readerSearchKeys, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) draft.current.onEdit(update.state.doc.toString());
@@ -193,7 +195,7 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
           onClick={() => { if (editor.current) openSearchPanel(editor.current); }} />
       </div>
     </div>
-    <div className="code-review-reader-body"><div className="code-review-reader-host" ref={host} />{outline}</div>
+    <div className="code-review-reader-body"><div className="code-review-reader-host ds-editor-frame" ref={host} />{outline}</div>
     {dock}
     <div className="code-review-reading-status">
       {footer}
@@ -394,7 +396,9 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
           wrapping.current.of([]),
           lineNumbers(),
           lineCommentsSlot.current.of([]),
-          ...(normalizedOriginal === undefined ? [foldGutter(), highlightActiveLine(), highlightActiveLineGutter()] : []),
+          ...(normalizedOriginal === undefined ? [foldGutter()] : []),
+          highlightActiveLine(),
+          highlightActiveLineGutter(),
           sourceChangesSlot.current.of([]),
           diffHunkNavSlot.current.of([]),
           stickyScroll,
@@ -403,7 +407,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
           search({ createPanel: createCodeFindPanel }),
           ...(highlightsAvailable ? [codeReferenceHighlights((position) =>
             location.current.onReferences?.(position, document) ?? Promise.resolve([]))] : []),
-          keymap.of(readerSearchKeys),
+          keymap.of([...readerSearchKeys, ...readerArrowKeys]),
           keymap.of([
             { key: "F12", run: (view) => definitionAt(view, view.state.selection.main.head) },
             { key: "Alt-ArrowLeft", run: () => {
@@ -641,7 +645,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     </div>
     <div className="code-review-reader-body">
       <div className="code-review-reader-frame">
-        <div className="code-review-reader-host" ref={host}
+        <div className="code-review-reader-host ds-editor-frame" ref={host}
           onContextMenu={showContextMenu}
           onKeyDown={(event) => { if (isCodeContextMenuKey(event)) showContextMenu(event); }} />
         {scopes.length > 0 && <nav ref={sticky} className="code-review-sticky-scopes" aria-label={t("codeReview.stickyScopes")}>
