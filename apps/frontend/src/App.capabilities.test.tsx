@@ -79,20 +79,21 @@ describe("App capability integration", () => {
     try {
       await mount("desktop", "community", { terminalAvailable: true });
       const navigation = within(screen.getByRole("group", { name: "View mode" }));
+      expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Code", "Agents", "Terminal", "Model", "Database"]);
       const code = navigation.getByRole("button", { name: "Code" });
-      const terminal = navigation.getByRole("button", { name: "Terminal" });
       const agents = navigation.getByRole("button", { name: "Agents" });
-      expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+3");
-      expect(terminal).toHaveAttribute("aria-keyshortcuts", "Meta+4");
-      expect(agents).toHaveAttribute("aria-keyshortcuts", "Meta+5");
+      const terminal = navigation.getByRole("button", { name: "Terminal" });
+      expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+1");
+      expect(agents).toHaveAttribute("aria-keyshortcuts", "Meta+2");
+      expect(terminal).toHaveAttribute("aria-keyshortcuts", "Meta+3");
       fireEvent.keyDown(document.body, { key: "P", metaKey: true, shiftKey: true });
       const palette = within(screen.getByRole("dialog", { name: "Command palette" }));
-      expect(palette.getByRole("option", { name: "Code Review" })).toHaveTextContent("⌘3");
-      expect(palette.getByRole("option", { name: "Terminal" })).toHaveTextContent("⌘4");
-      expect(palette.getByRole("option", { name: "Open Agents" })).toHaveTextContent("⌘5");
+      expect(palette.getByRole("option", { name: "Code Review" })).toHaveTextContent("⌘1");
+      expect(palette.getByRole("option", { name: "Open Agents" })).toHaveTextContent("⌘2");
+      expect(palette.getByRole("option", { name: "Terminal" })).toHaveTextContent("⌘3");
       fireEvent.keyDown(palette.getByRole("combobox"), { key: "Escape" });
       const headerToggle = screen.getByRole("button", { name: /collapse left sidebar/i });
-      expect(fireEvent.keyDown(document.body, { key: "3", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(document.body, { key: "1", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.queryByRole("combobox", { name: "Search schema" })).not.toBeInTheDocument();
       const review = await screen.findByRole("region", { name: "Code Review" });
@@ -135,7 +136,7 @@ describe("App capability integration", () => {
       fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
       const draft = await screen.findByRole("textbox", { name: "Untitled-1" });
       draft.focus();
-      expect(fireEvent.keyDown(draft, { key: "4", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(draft, { key: "3", metaKey: true })).toBe(false);
       expect(terminal).toHaveAttribute("aria-pressed", "true");
       const terminalInput = await screen.findByRole("textbox", { name: "Terminal input" });
       terminalInput.focus();
@@ -146,10 +147,10 @@ describe("App capability integration", () => {
       const details = screen.getByRole("complementary", { name: "Session details" });
       expect(detailsToggle).toHaveAttribute("aria-controls", details.id);
       expect(detailsToggle).toHaveAccessibleName("Hide Terminal details");
-      expect(fireEvent.keyDown(terminalInput, { key: "3", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(terminalInput, { key: "1", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.getByRole("button", { name: "Show Code sidebar" })).toHaveAttribute("aria-expanded", "false");
-      expect(fireEvent.keyDown(document.body, { key: "5", metaKey: true })).toBe(false);
+      expect(fireEvent.keyDown(document.body, { key: "2", metaKey: true })).toBe(false);
       expect(agents).toHaveAttribute("aria-pressed", "true");
     } finally {
       Reflect.deleteProperty(platform, "codeReview");
@@ -321,8 +322,8 @@ describe("App capability integration", () => {
     expect(button.querySelector(".connection-folder-badge")).not.toBeInTheDocument();
   });
   it.each([
-    { platform: "MacIntel", modifier: "metaKey", modifierKey: "Meta", shortcut: "Meta", hint: "⌘2" },
-    { platform: "Win32", modifier: "ctrlKey", modifierKey: "Control", shortcut: "Control", hint: "Ctrl+2" },
+    { platform: "MacIntel", modifier: "metaKey", modifierKey: "Meta", shortcut: "Meta", hint: "⌘5" },
+    { platform: "Win32", modifier: "ctrlKey", modifierKey: "Control", shortcut: "Control", hint: "Ctrl+5" },
   ])("switches workspaces from the SQL editor on $platform", async ({ platform, modifier, modifierKey, shortcut, hint }) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
     await mount("desktop");
@@ -330,19 +331,19 @@ describe("App capability integration", () => {
     expect(navigation.queryByRole("button", { name: "Ontology" })).not.toBeInTheDocument();
     expect(navigation.queryByRole("button", { name: "Query" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Load PostgreSQL fixture" }));
+    const agents = navigation.getByRole("button", { name: "Agents" });
     const model = navigation.getByRole("button", { name: "Model" });
     const database = navigation.getByRole("button", { name: "Database" });
-    const agents = navigation.getByRole("button", { name: "Agents" });
-    expect(model).toHaveAttribute("aria-keyshortcuts", `${shortcut}+1`);
-    expect(database).toHaveAttribute("aria-keyshortcuts", `${shortcut}+2`);
-    expect(agents).toHaveAttribute("aria-keyshortcuts", `${shortcut}+5`);
-    expect(fireEvent.keyDown(document.body, { key: "2", [modifier]: true })).toBe(false);
+    expect(agents).toHaveAttribute("aria-keyshortcuts", `${shortcut}+2`);
+    expect(model).toHaveAttribute("aria-keyshortcuts", `${shortcut}+4`);
+    expect(database).toHaveAttribute("aria-keyshortcuts", `${shortcut}+5`);
+    expect(fireEvent.keyDown(document.body, { key: "5", [modifier]: true })).toBe(false);
     expect(database).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
     const editor = await screen.findByRole("textbox", { name: "SQL editor" });
-    expect(fireEvent.keyDown(editor, { key: "1", [modifier]: true })).toBe(false);
+    expect(fireEvent.keyDown(editor, { key: "4", [modifier]: true })).toBe(false);
     expect(model).toHaveAttribute("aria-pressed", "true");
-    expect(fireEvent.keyDown(document.body, { key: "2", [modifier]: true })).toBe(false);
+    expect(fireEvent.keyDown(document.body, { key: "5", [modifier]: true })).toBe(false);
     expect(database).toHaveAttribute("aria-pressed", "true");
     fireEvent.keyDown(document.body, { key: "P", [modifier]: true, shiftKey: true });
     const option = screen.getByRole("option", { name: "Open Database" });

@@ -1367,16 +1367,16 @@ export function App() {
   const queryUnavailable = runtime.data?.kind === "web" || Boolean(snapshot && !querySupported);
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
-  const [[modelLabel, modelKey], [databaseLabel, databaseKey],
-    [codeLabel, codeKey], [terminalLabel, terminalKey], [agentsLabel, agentsKey]] = WORKSPACE_SHORTCUTS;
+  const [[codeLabel, codeKey], [agentsLabel, agentsKey], [terminalLabel, terminalKey],
+    [modelLabel, modelKey], [databaseLabel, databaseKey]] = WORKSPACE_SHORTCUTS;
+  const codeWorkspaceShortcut = hasCodeWorkspace ? codeKey : undefined;
+  const agentsShortcut = desktopShortcuts ? agentsKey : undefined;
+  const terminalWorkspaceShortcut = hasTerminalWorkspace ? terminalKey : undefined;
   const modelShortcut = desktopShortcuts ? modelKey : undefined;
   const databaseShortcut = desktopShortcuts ? databaseKey : undefined;
-  const codeWorkspaceShortcut = hasCodeWorkspace ? codeKey : undefined;
-  const terminalWorkspaceShortcut = hasTerminalWorkspace ? terminalKey : undefined;
-  const agentsShortcut = desktopShortcuts ? agentsKey : undefined;
   const workspaceBindings = [
+    ["open-code", codeWorkspaceShortcut], ["open-agents", agentsShortcut], ["open-terminal", terminalWorkspaceShortcut],
     ["open-model", modelShortcut], ["open-database", databaseShortcut],
-    ["open-code", codeWorkspaceShortcut], ["open-terminal", terminalWorkspaceShortcut], ["open-agents", agentsShortcut],
   ] as const;
   const workspaceShortcuts = desktopShortcuts ? WORKSPACE_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
   const appShortcut = (binding?: string) => activeAppShortcut(binding, inSqlEditor, workspaceShortcuts);
@@ -1509,6 +1509,12 @@ export function App() {
   const commands: AppCommand<WorkspaceCommandId>[] = [
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
       available: mode === "code" || Boolean(snapshot), shortcut: appShortcut(bindings.focusSearch) },
+    { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
+      available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
+    { id: "open-agents", group: "view", icon: "ai", label: t(agentsLabel), keywords: "agent ai codex claude antigravity opencode 智能体 助手",
+      shortcut: agentsShortcut },
+    { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
+      available: hasTerminalWorkspace, shortcut: terminalWorkspaceShortcut },
     { id: "open-model", group: "view", icon: "canvas", label: t(modelLabel), keywords: "ER diagram 关系图",
       shortcut: modelShortcut },
     { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
@@ -1517,12 +1523,6 @@ export function App() {
     { id: "new-sql-tab", group: "structure", icon: "codeDocument", label: t("databaseWorkbench.newSqlCommand"), keywords: "SQL query new tab editor 新建 查询 标签页",
       available: Boolean(mode === "database" && desktopShortcuts && querySupported && !historyPreview && snapshot),
       shortcut: formatCommandShortcut(databaseNewSqlShortcut(), appleKeyboard) },
-    { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
-      available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
-    { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
-      available: hasTerminalWorkspace, shortcut: terminalWorkspaceShortcut },
-    { id: "open-agents", group: "view", icon: "ai", label: t(agentsLabel), keywords: "agent ai codex claude antigravity opencode 智能体 助手",
-      shortcut: agentsShortcut },
     { id: "toggle-left", group: "view", icon: "list", label: t("navigation.toggleLeftSidebar"), keywords: "collapse expand sidebar 展开 收起 导航",
       shortcut: appShortcut(bindings.toggleLeftSidebar) },
     { id: "toggle-right", group: "view", icon: workspaceInspector ? "sidebarRight" : "split",
@@ -1938,11 +1938,11 @@ export function App() {
           showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
           onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
           options={[
+            ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title"), ...workspaceShortcutHint(t(codeLabel), codeWorkspaceShortcut) }] : []),
+            { value: "agents" as const, label: t("agentsWorkspace.title"), ...workspaceShortcutHint(t(agentsLabel), agentsShortcut) },
+            ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title"), ...workspaceShortcutHint(t(terminalLabel), terminalWorkspaceShortcut) }] : []),
             { value: "explore", label: t("navigation.model"), ...workspaceShortcutHint(t(modelLabel), modelShortcut) },
             { value: "database", label: t("navigation.database"), ...workspaceShortcutHint(t(databaseLabel), databaseShortcut) },
-            ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title"), ...workspaceShortcutHint(t(codeLabel), codeWorkspaceShortcut) }] : []),
-            ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title"), ...workspaceShortcutHint(t(terminalLabel), terminalWorkspaceShortcut) }] : []),
-            { value: "agents" as const, label: t("agentsWorkspace.title"), ...workspaceShortcutHint(t(agentsLabel), agentsShortcut) },
           ]}
         />
         {mode === "terminal" || mode === "agents" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search">

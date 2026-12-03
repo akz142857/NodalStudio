@@ -15,11 +15,11 @@ import {
 describe("command-shortcuts", () => {
   it("defines 5 orthogonal top-level workspace shortcuts (Mod+1 through Mod+5)", () => {
     expect(WORKSPACE_SHORTCUTS).toEqual([
-      ["navigation.openModel", "Mod+1"],
-      ["navigation.openDatabase", "Mod+2"],
-      ["navigation.openCode", "Mod+3"],
-      ["navigation.openTerminal", "Mod+4"],
-      ["navigation.openAgents", "Mod+5"],
+      ["navigation.openCode", "Mod+1"],
+      ["navigation.openAgents", "Mod+2"],
+      ["navigation.openTerminal", "Mod+3"],
+      ["navigation.openModel", "Mod+4"],
+      ["navigation.openDatabase", "Mod+5"],
     ]);
   });
 

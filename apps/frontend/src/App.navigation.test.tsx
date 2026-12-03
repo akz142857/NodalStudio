@@ -586,7 +586,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     const readOnly = vi.spyOn(platform, "executeReadonlyQuery");
     fireEvent.click(screen.getByRole("button", { name: "Load SQLite fixture" }));
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
-    expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Model", "Database", "Agents"]);
+    expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Agents", "Model", "Database"]);
     const tree = within(screen.getByRole("region", { name: "Database structure" }));
     fireEvent.change(tree.getByRole("searchbox"), { target: { value: "main.orders" } });
     fireEvent.click(tree.getByRole("button", { name: /^orders/ }));
