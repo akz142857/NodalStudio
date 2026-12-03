@@ -10,7 +10,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { codeShortcutEvent, type CodeShortcut } from "../command-shortcuts";
 import type { CodeDefinitionRequest, CodeDefinitionResult, CodeDocumentHighlightRange, CodeDocumentOutlineRequest, CodeReviewCompactFolders,
   CodeChangeComparison, CodeDocumentOutlineResult, CodeFileOpenRequest, CodeLanguageStatus, CodeReviewChange, CodeReviewChanges, CodeReviewDirectory, CodeReviewPlatform, CodeReviewProject,
-  CodeSavedProject, CodeSavedProjectGroup } from "../../platform/code-review";
+  CodeSavedProject, CodeSavedProjectGroup, CodeWorkspaceChangeEvent } from "../../platform/code-review";
 import { CodeReviewWorkspace } from "./CodeReviewWorkspace";
 import { reviewHistory, saveReviewNote } from "./code-review-notes";
 
@@ -158,12 +158,15 @@ it("routes each sidebar toolbar to the active Files, Search, or Changes panel", 
   const newFile = fileActions.getByRole("button", { name: "New File…" });
   newFile.focus();
   fireEvent.click(newFile);
-  const dialog = screen.getByRole("dialog", { name: "New File…" });
-  expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveFocus();
-  fireEvent.keyDown(dialog, { key: "Escape" });
+  const inlineInput = screen.getByRole("textbox", { name: "New File…" });
+  expect(inlineInput).toHaveFocus();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(inlineInput, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "New File…" })).toBeNull();
   expect(newFile).toHaveFocus();
   expect(createEntry).not.toHaveBeenCalled();
 
+  await screen.findByRole("navigation", { name: "Project navigator" });
   fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
   const searchActions = within(screen.getByRole("group", { name: "Search actions" }));
   const refreshSearch = searchActions.getByRole("button", { name: "Refresh search results" });
@@ -220,44 +223,80 @@ it("keeps the expanded Code sidebar at least 280 pixels wide", async () => {
   expect(divider).toHaveAttribute("aria-valuenow", "280");
 });
 
-it("creates entries through the Files toolbar and file or folder context menus", async () => {
+it("creates entries inline in the Files tree through the toolbar and file or folder context menus", async () => {
   const project = { id: "create", key: "create", name: "Create project", git: "folder", baseline: null } as const;
   const createEntry = vi.fn<NonNullable<CodeReviewPlatform["createEntry"]>>()
     .mockRejectedValueOnce("codeReviewEntryExists").mockResolvedValueOnce("new.txt")
-    .mockResolvedValueOnce("src/folder").mockResolvedValueOnce("src/nested.txt");
+    .mockResolvedValueOnce("src/folder").mockResolvedValueOnce("src/nested.txt")
+    .mockResolvedValueOnce("root-folder");
   const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({
     before: null, after: { state: "text", text: "" }, evidence: null, indexOnly: false,
   });
   renderWorkspace({
     current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), createEntry, file,
     directory: (_, path) => Promise.resolve({ entries: path
-      ? [{ name: "main.py", path: "src/main.py", directory: false }]
-      : [{ name: "src", path: "src", directory: true }], limited: false }),
+      ? [
+          { name: "sub", path: "src/sub", directory: true },
+          { name: "main.py", path: "src/main.py", directory: false },
+        ]
+      : [
+          { name: "src", path: "src", directory: true },
+          { name: "README.md", path: "README.md", directory: false },
+        ], limited: false }),
   });
 
-  const create = (title: string, name: string) => {
-    const dialog = within(screen.getByRole("dialog", { name: title }));
-    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: name } });
-    fireEvent.submit(dialog.getByRole("button", { name: "Create" }).closest("form")!);
+  const submitInline = async (label: string, name: string) => {
+    const input = await screen.findByRole("textbox", { name: label });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: name } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    return input;
   };
-  fireEvent.click(await screen.findByRole("button", { name: "New File…" }));
-  create("New File…", "taken.txt");
+  await screen.findByRole("button", { name: "src" });
+  fireEvent.click(screen.getByRole("button", { name: "New File…" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  // Inline new file sits after folders (src) and before files (README.md), matching VS Code.
+  const rootItemsForFile = Array.from(screen.getByRole("tree", { name: "Files" }).children);
+  expect(rootItemsForFile[0]).toHaveTextContent("src");
+  expect(within(rootItemsForFile[1] as HTMLElement).getByRole("textbox", { name: "New File…" })).toBeVisible();
+  expect(rootItemsForFile[2]).toHaveTextContent("README.md");
+
+  await submitInline("New File…", "taken.txt");
   expect(await screen.findByText("A file or folder with this name already exists.")).toBeVisible();
-  create("New File…", "new.txt");
+  await submitInline("New File…", "new.txt");
   await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "new.txt", false));
   expect(createEntry).toHaveBeenNthCalledWith(2, project.id, "", "new.txt", "file");
 
   fireEvent.contextMenu(screen.getByRole("button", { name: "src" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "New Folder…" }));
-  create("New Folder…", "folder");
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const folderInput = await screen.findByRole("textbox", { name: "New Folder…" });
+  // Inline new folder sits at the top of the folder's children (before sub and main.py), matching VS Code.
+  const srcGroupItems = Array.from(folderInput.closest("ul")!.children);
+  expect(within(srcGroupItems[0] as HTMLElement).getByRole("textbox", { name: "New Folder…" })).toBeVisible();
+  expect(srcGroupItems[1]).toHaveTextContent("sub");
+  expect(srcGroupItems[2]).toHaveTextContent("main.py");
+  await submitInline("New Folder…", "folder");
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "New Folder…" })).toBeNull());
   expect(createEntry).toHaveBeenNthCalledWith(3, project.id, "src", "folder", "folder");
 
   fireEvent.contextMenu(await screen.findByRole("button", { name: "main.py" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "New File…" }));
-  create("New File…", "nested.txt");
+  await submitInline("New File…", "nested.txt");
   await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "src/nested.txt", false));
   expect(createEntry).toHaveBeenNthCalledWith(4, project.id, "src", "nested.txt", "file");
+
+  fireEvent.click(screen.getByRole("button", { name: "New Folder…" }));
+  const rootFolderInput = await screen.findByRole("textbox", { name: "New Folder…" });
+  const rootItemsForFolder = Array.from(screen.getByRole("tree", { name: "Files" }).children);
+  expect(within(rootItemsForFolder[0] as HTMLElement).getByRole("textbox", { name: "New Folder…" })).toBeVisible();
+  expect(rootItemsForFolder[1]).toHaveTextContent("src");
+  fireEvent.blur(rootFolderInput);
+  expect(screen.queryByRole("textbox", { name: "New Folder…" })).toBeNull();
+  expect(createEntry).toHaveBeenCalledTimes(4);
+
+  fireEvent.click(screen.getByRole("button", { name: "New Folder…" }));
+  await submitInline("New Folder…", "root-folder");
+  await waitFor(() => expect(createEntry).toHaveBeenNthCalledWith(5, project.id, "", "root-folder", "folder"));
 });
 
 it("confirms each file action for mixed unstaged changes and keeps staged files separate", async () => {
@@ -519,7 +558,7 @@ it("switches the viewed worktree, preserves local review and staging, and shows 
   expect(screen.queryByRole("button", { name: "Stage file" })).toBeNull();
   const pick = (label: RegExp, path: RegExp) => {
     fireEvent.click(screen.getByLabelText(label));
-    fireEvent.click(screen.getByRole("button", { name: path }));
+    fireEvent.click(within(screen.getByRole("group", { name: "Worktrees" })).getByRole("button", { name: path }));
   };
   pick(/Switch worktree · order-import/, /Main worktree.*\/demo/);
   expect(await screen.findAllByText("No committed changes against the main branch.")).not.toHaveLength(0);
@@ -528,8 +567,38 @@ it("switches the viewed worktree, preserves local review and staging, and shows 
   await screen.findByLabelText(/Switch worktree · order-import/);
   fireEvent.click(screen.getByRole("button", { name: /Local Changes/ }));
   expect(await screen.findByText("1 of 2 files reviewed")).toBeVisible();
-  expect(switchWorktree.mock.calls).toEqual([[task.id, "/demo"], [main.id, "/order-import"]]);
+
+  // Virtual Worktrees section below Local Changes / Against origin/main displays all worktrees and switches directly.
+  const worktreesRegion = screen.getByRole("region", { name: "Worktrees" });
+  const currentItem = within(worktreesRegion).getByRole("button", { name: /order-import.*codex\/order-import/ });
+  expect(currentItem).toHaveAttribute("aria-current", "true");
+  const mainItem = within(worktreesRegion).getByRole("button", { name: /demo.*Main worktree.*main/ });
+  expect(mainItem).not.toHaveAttribute("aria-current");
+  fireEvent.click(mainItem);
+  await screen.findByLabelText(/Switch worktree · demo/);
+  expect(within(screen.getByRole("region", { name: "Worktrees" })).getByRole("button", { name: /demo.*Main worktree.*main/ }))
+    .toHaveAttribute("aria-current", "true");
+
+  expect(switchWorktree.mock.calls).toEqual([[task.id, "/demo"], [main.id, "/order-import"], [task.id, "/demo"]]);
   expect(changeIndex).toHaveBeenCalledTimes(1);
+});
+
+it("hides the virtual Worktrees section when only the primary worktree exists", async () => {
+  const main = { id: "single-wt", key: "single-wt", name: "solo", git: "ready", baseline: "head" } as const;
+  renderWorkspace({
+    current: () => Promise.resolve(main), choose: vi.fn(), file: vi.fn(),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    switchWorktree: vi.fn(),
+    changes: () => Promise.resolve({
+      git: {
+        branch: "main", baseline: main.baseline, head: main.baseline, indexRevision: "rev", baselineChanged: false,
+        worktrees: [{ name: "solo", path: "/solo", branch: "main", head: main.baseline, primary: true, current: true }],
+      },
+      limited: false, files: [], staged: [], unstaged: [],
+    }),
+  });
+  await screen.findByLabelText(/Switch worktree · solo/);
+  expect(screen.queryByRole("region", { name: "Worktrees" })).toBeNull();
 });
 
 it("checks the full local diff of a partially staged file in the worktree view", async () => {
@@ -865,6 +934,7 @@ it("switches saved projects with independent tabs, positions, modes and content 
   const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: path }))!;
   const anchor = editor.state.doc.line(2).from + 2;
   act(() => editor.dispatch({ selection: { anchor } }));
+  await screen.findByRole("navigation", { name: "Project navigator" });
   fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
   fireEvent.change(await screen.findByRole("combobox", { name: "Project Content" }), { target: { value: "Alpha" } });
   expect(await screen.findByText("1 matching line · 1 file")).toBeVisible();
@@ -872,6 +942,7 @@ it("switches saved projects with independent tabs, positions, modes and content 
   selectProjectPanel();
   fireEvent.click(screen.getByRole("button", { name: "Add Project…" }));
   await waitFor(() => expect(screen.getByRole("button", { name: second.name })).toHaveAttribute("aria-current", "true"));
+  await screen.findByRole("navigation", { name: "Project navigator" });
   fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
   const betaSearch = await screen.findByRole("combobox", { name: "Project Content" });
   expect(betaSearch).toHaveValue("");
@@ -882,6 +953,7 @@ it("switches saved projects with independent tabs, positions, modes and content 
   await waitFor(() => expect(screen.getByRole("textbox", { name: path })).toHaveTextContent("kept anchor"));
   await waitFor(() => expect(screen.getByRole("button", { name: "Source" })).toHaveAttribute("aria-pressed", "true"));
   expect(EditorView.findFromDOM(screen.getByRole("textbox", { name: path }))?.state.selection.main.anchor).toBe(anchor);
+  await screen.findByRole("navigation", { name: "Project navigator" });
   fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
   expect(await screen.findByRole("combobox", { name: "Project Content" })).toHaveValue("Alpha");
   await waitFor(() => expect(searchContent).toHaveBeenCalledWith("alpha-3", "Alpha"));
@@ -1237,6 +1309,7 @@ it("reveals Code files and folders in Finder, including compact folders, search 
   fireEvent.click(file);
   pick(await screen.findByRole("textbox", { name: path }), path);
 
+  await screen.findByRole("navigation", { name: "Project navigator" });
   fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
   fireEvent.change(screen.getByRole("combobox", { name: "Project Content" }), { target: { value: "total" } });
   pick(await screen.findByRole("option", { name: /package total/ }), path);
@@ -2187,4 +2260,342 @@ it("auto-archives worktree review notes and line comments after commit and allow
 
   window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
   window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/committed.ts`);
+});
+
+it("routes native workspace change events to targeted directories, open files, and Changes without polling", async () => {
+  const project = { id: "watcher-proj", key: "watcher-proj", name: "Watcher demo", git: "ready", baseline: "abc1234567" } as const;
+  let listener: ((event: CodeWorkspaceChangeEvent) => void) | undefined;
+  const subscribeWorkspaceChanges = vi.fn<NonNullable<CodeReviewPlatform["subscribeWorkspaceChanges"]>>((cb) => {
+    listener = cb;
+    return Promise.resolve(() => { listener = undefined; });
+  });
+  let docsEntries = [{ name: "readme.md", path: "docs/readme.md", directory: false }];
+  let otherEntries = [{ name: "keep.ts", path: "other/keep.ts", directory: false }];
+  let fileVersion = "v1";
+  let worktreeCount = 1;
+  const directory = vi.fn<CodeReviewPlatform["directory"]>((_, path) => {
+    if (path === "") {
+      return Promise.resolve({
+        entries: [
+          { name: "docs", path: "docs", directory: true },
+          { name: "other", path: "other", directory: true },
+        ],
+        limited: false,
+      });
+    }
+    if (path === "docs") return Promise.resolve({ entries: docsEntries, limited: false });
+    if (path === "other") return Promise.resolve({ entries: otherEntries, limited: false });
+    return Promise.resolve({ entries: [], limited: false });
+  });
+  const file = vi.fn<CodeReviewPlatform["file"]>(() => Promise.resolve({
+    before: null,
+    after: { state: "text", text: fileVersion },
+    evidence: null,
+    indexOnly: false,
+  }));
+  const changes = vi.fn<CodeReviewPlatform["changes"]>(() => Promise.resolve({
+    files: [],
+    staged: [],
+    unstaged: [],
+    limited: false,
+    git: {
+      branch: "main",
+      head: "abc1234567",
+      baseline: "abc1234567",
+      indexRevision: `rev-${worktreeCount}`,
+      baselineChanged: false,
+      worktrees: worktreeCount === 1
+        ? [{ name: "Watcher demo", path: "/repo", branch: "main", head: "abc1234567", primary: true, current: true }]
+        : [
+            { name: "Watcher demo", path: "/repo", branch: "main", head: "abc1234567", primary: true, current: true },
+            { name: "feat-wt", path: "/repo/.worktrees/feat-wt", branch: "feat/live", head: "abc1234567", primary: false, current: false },
+          ],
+    },
+  }));
+  const gitRevision = vi.fn().mockResolvedValue("rev-1");
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: vi.fn(),
+    changes,
+    directory,
+    file,
+    gitRevision,
+    switchWorktree: vi.fn(),
+    subscribeWorkspaceChanges,
+  });
+
+  // Comparison disclosure was removed; commit base lives in the Local Changes tooltip instead.
+  const localBtn = await screen.findByRole("button", { name: /Local Changes/ });
+  expect(localBtn).toHaveAttribute("title", expect.stringContaining("abc1234567"));
+  expect(screen.queryByText("Uncommitted changes")).toBeNull();
+  expect(subscribeWorkspaceChanges).toHaveBeenCalledTimes(1);
+
+  // Switch to Files, expand both docs and other, and open docs/readme.md.
+  fireEvent.click(projectNavigator().getByRole("button", { name: "Files" }));
+  fireEvent.click(await screen.findByRole("button", { name: "docs" }));
+  fireEvent.click(await screen.findByRole("button", { name: "readme.md" }));
+  fireEvent.click(screen.getByRole("button", { name: "other" }));
+  await screen.findByRole("button", { name: "keep.ts" });
+
+  directory.mockClear();
+  file.mockClear();
+  changes.mockClear();
+
+  // 1) Content-only edit refreshes the edited file and Changes without touching directory queries.
+  fileVersion = "v2";
+  act(() => {
+    listener?.({
+      projectId: project.id,
+      overflow: false,
+      dirtyDirs: [],
+      dirtyFiles: ["docs/readme.md"],
+      gitChanged: false,
+      worktreesChanged: false,
+    });
+  });
+  await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "docs/readme.md", false));
+  await waitFor(() => expect(changes).toHaveBeenCalledTimes(1));
+  expect(directory).not.toHaveBeenCalled();
+
+  // 2) External copy into docs/ invalidates docs (and root), leaving sibling other/ untouched.
+  docsEntries = [
+    ...docsEntries,
+    { name: "copied.md", path: "docs/copied.md", directory: false },
+  ];
+  otherEntries = [{ name: "should-not-reload.ts", path: "other/should-not-reload.ts", directory: false }];
+  act(() => {
+    listener?.({
+      projectId: project.id,
+      overflow: false,
+      dirtyDirs: ["docs"],
+      dirtyFiles: ["docs/copied.md"],
+      gitChanged: false,
+      worktreesChanged: false,
+    });
+  });
+  expect(await screen.findByRole("button", { name: "copied.md" })).toBeVisible();
+  expect(directory).toHaveBeenCalledWith(project.id, "docs", expect.anything());
+  expect(directory).not.toHaveBeenCalledWith(project.id, "other", expect.anything());
+
+  // 3) External `git worktree add` refreshes Changes so the virtual Worktrees section appears.
+  fireEvent.click(projectNavigator().getByRole("button", { name: /^Changes/ }));
+  expect(screen.queryByRole("region", { name: "Worktrees" })).toBeNull();
+  worktreeCount = 2;
+  act(() => {
+    listener?.({
+      projectId: project.id,
+      overflow: false,
+      dirtyDirs: [],
+      dirtyFiles: [],
+      gitChanged: true,
+      worktreesChanged: true,
+    });
+  });
+  const worktreesRegion = await screen.findByRole("region", { name: "Worktrees" });
+  expect(within(worktreesRegion).getByRole("button", { name: /feat-wt.*feat\/live/ })).toBeVisible();
+  expect(gitRevision).not.toHaveBeenCalled();
+});
+
+it("streams content search with options, collapsible file groups, multi-match highlights, and fuzzy Quick Open", async () => {
+  const project = { id: "search-v2", key: "search-v2", name: "Search v2", git: "folder", baseline: null } as const;
+  const streamSearchContent = vi.fn<NonNullable<CodeReviewPlatform["streamSearchContent"]>>(
+    (_projectId, _query, options, onEvent) => {
+      if (options.regex && _query === "[bad") {
+        return Promise.reject(new Error("codeReviewInvalidRegex"));
+      }
+      if (_query === "cancelled-query") {
+        return Promise.reject(new Error("codeReviewSearchCancelled"));
+      }
+      onEvent({
+        kind: "batch",
+        totalMatches: 2,
+        files: [
+          {
+            path: "docs/plans/ios-task.md",
+            matches: [
+              {
+                line: 13,
+                character: 0,
+                before: "read ",
+                matched: "READ",
+                after: " and READ",
+                preview: "read READ and READ",
+                ranges: [[5, 9], [14, 18]],
+              },
+              {
+                line: 20,
+                character: 0,
+                before: "",
+                matched: "READ",
+                after: "ME.md",
+                preview: "README.md",
+                ranges: [[0, 4]],
+              },
+            ],
+          },
+        ],
+      });
+      onEvent({ kind: "done", limited: false, totalMatches: 2, totalFiles: 1 });
+      return Promise.resolve();
+    },
+  );
+  const paths = vi.fn<NonNullable<CodeReviewPlatform["paths"]>>().mockResolvedValue({
+    paths: [
+      "src/components/code-view/CodeReviewWorkspace.tsx",
+      "src/utils/crawl.ts",
+      "docs/plans/ios-task.md",
+    ],
+    limited: false,
+  });
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: vi.fn(),
+    changes: vi.fn(),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "text", text: "hello" }, evidence: null, indexOnly: false }),
+    paths,
+    streamSearchContent,
+  });
+
+  await screen.findByRole("navigation", { name: "Project navigator" });
+  fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
+  const field = await screen.findByRole("combobox", { name: "Project Content" });
+  fireEvent.change(field, { target: { value: "READ" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+
+  // File header displays filename, relative directory, match count badge, and supports collapsing.
+  const fileGroupBtn = await screen.findByRole("button", { name: /ios-task\.md.*docs\/plans.*2/ });
+  expect(fileGroupBtn).toHaveAttribute("aria-expanded", "true");
+  const options = screen.getAllByRole("option");
+  expect(options).toHaveLength(2);
+  // First line renders multiple <mark> highlights from `ranges`.
+  expect(options[0].querySelectorAll("mark")).toHaveLength(2);
+
+  fireEvent.click(fileGroupBtn);
+  expect(fileGroupBtn).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryAllByRole("option")).toHaveLength(0);
+  fireEvent.click(fileGroupBtn);
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+
+  // Toggle Match Case, Whole Word, Regex, and include/exclude filters.
+  fireEvent.click(screen.getByRole("button", { name: "Match Case" }));
+  fireEvent.click(screen.getByRole("button", { name: "Match Whole Word" }));
+  const filterToggle = screen.getByRole("button", { name: "Toggle file filters" });
+  fireEvent.click(filterToggle);
+  fireEvent.change(screen.getByPlaceholderText("Files to include (e.g. *.ts, src/)"), { target: { value: "*.md" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(streamSearchContent).toHaveBeenLastCalledWith(
+    project.id,
+    "READ",
+    expect.objectContaining({ caseSensitive: true, wholeWord: true, regex: false, include: "*.md" }),
+    expect.any(Function),
+  ));
+
+  // Filter drawer can be collapsed even when a filter is active, keeping active styling on the toggle.
+  fireEvent.click(filterToggle);
+  expect(filterToggle).toHaveAttribute("aria-expanded", "false");
+  expect(filterToggle).toHaveAttribute("data-active", "true");
+  expect(screen.queryByPlaceholderText("Files to include (e.g. *.ts, src/)")).toBeNull();
+
+  // Cancelled streaming searches are silently ignored without surfacing an error alert.
+  fireEvent.change(field, { target: { value: "cancelled-query" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(streamSearchContent).toHaveBeenCalledWith(
+    project.id,
+    "cancelled-query",
+    expect.anything(),
+    expect.any(Function),
+  ));
+  const searchPane = field.closest<HTMLElement>(".code-content-pane");
+  expect(searchPane).not.toBeNull();
+  expect(within(searchPane!).queryByRole("alert")).toBeNull();
+
+  // Invalid regex displays dedicated regex validation error.
+  fireEvent.click(screen.getByRole("button", { name: "Use Regular Expression" }));
+  fireEvent.change(field, { target: { value: "[bad" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(await screen.findByText("Invalid regular expression.")).toBeVisible();
+
+  // Fuzzy Quick Open ranks camelCase initials ("crw" -> CodeReviewWorkspace.tsx) first with <mark> highlights.
+  window.dispatchEvent(new Event("nodalstudio:code-quick-open"));
+  const quickField = await screen.findByRole("combobox", { name: "Open File Quickly" });
+  fireEvent.change(quickField, { target: { value: "crw" } });
+  const fileOptions = await screen.findAllByRole("option");
+  expect(fileOptions[0]).toHaveTextContent(/CodeReviewWorkspace\.tsx/);
+  expect(fileOptions[0].querySelectorAll("mark").length).toBeGreaterThanOrEqual(3);
+});
+
+it("defers external file and Changes reloads while composing a review note", async () => {
+  const project = { id: "note-guard", key: "note-guard", name: "Note guard", git: "ready", baseline: "abc1234567" } as const;
+  let listener: ((event: CodeWorkspaceChangeEvent) => void) | undefined;
+  const subscribeWorkspaceChanges = vi.fn<NonNullable<CodeReviewPlatform["subscribeWorkspaceChanges"]>>(
+    (cb) => {
+      listener = cb;
+      return Promise.resolve(() => { listener = undefined; });
+    },
+  );
+  const file = vi.fn<CodeReviewPlatform["file"]>(() => Promise.resolve({
+    before: { state: "text", text: "const x = 1;" },
+    after: { state: "text", text: "const x = 2;" },
+    evidence: "rev-1",
+    indexOnly: false,
+  }));
+  const changeEntry = {
+    path: "src/app.ts",
+    previousPath: null,
+    kind: "modified" as const,
+    staged: false,
+    indexOnly: false,
+    evidence: "rev-1",
+  };
+  const changes = vi.fn<CodeReviewPlatform["changes"]>(() => Promise.resolve({
+    files: [changeEntry],
+    staged: [],
+    unstaged: [changeEntry],
+    limited: false,
+    git: {
+      branch: "main",
+      head: "abc1234567",
+      baseline: "abc1234567",
+      indexRevision: "rev-1",
+      baselineChanged: false,
+      worktrees: [{ name: "Note guard", path: "/repo", branch: "main", head: "abc1234567", primary: true, current: true }],
+    },
+  }));
+
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: vi.fn(),
+    changes,
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file,
+    subscribeWorkspaceChanges,
+  });
+
+  await screen.findByRole("textbox", { name: "src/app.ts" });
+  fireEvent.click(screen.getByRole("button", { name: /Review note/ }));
+  const noteDock = within(await screen.findByRole("complementary", { name: "Review note" }));
+  const noteBox = noteDock.getByRole("textbox");
+  noteBox.focus();
+  fireEvent.change(noteBox, { target: { value: "Unsaved draft comment" } });
+
+  file.mockClear();
+  changes.mockClear();
+
+  act(() => {
+    listener?.({
+      projectId: project.id,
+      overflow: false,
+      dirtyDirs: [],
+      dirtyFiles: ["src/app.ts"],
+      gitChanged: true,
+      worktreesChanged: false,
+    });
+  });
+
+  expect(await screen.findByText("app.ts changed on disk while you are editing a note. Refresh when ready.")).toBeVisible();
+  expect(file).not.toHaveBeenCalled();
+  expect(changes).not.toHaveBeenCalled();
 });

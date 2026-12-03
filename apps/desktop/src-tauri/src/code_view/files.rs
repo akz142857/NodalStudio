@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_DIRECTORY_DEPTH: usize = 24;
+pub(super) const MAX_DIRECTORY_DEPTH: usize = 24;
 const MAX_ENTRIES: usize = 8_000;
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Hash, Serialize)]
@@ -524,6 +524,36 @@ pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, S
         size,
         bytes,
     })
+}
+
+pub(super) fn open_regular_file_nofollow(
+    directory: &Dir,
+    filename: &Path,
+    max_size: u64,
+) -> io::Result<(cap_std::fs::File, u64)> {
+    let before = directory.symlink_metadata(filename)?;
+    if !before.is_file() {
+        return Err(denied());
+    }
+    if before.len() > max_size {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = directory.open_with(filename, &options)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(denied());
+    }
+    if meta.len() > max_size {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok((file, meta.len()))
 }
 
 pub(super) fn read_file(directory: &Dir, filename: &Path, max_size: u64) -> io::Result<String> {

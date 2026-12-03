@@ -4,6 +4,7 @@ mod definition;
 pub(crate) mod eslint;
 #[cfg(target_os = "macos")]
 pub(crate) mod extensions;
+mod file_index;
 #[allow(
     dead_code,
     reason = "Also contains file operations for the retired SQL prototype"
@@ -27,5 +28,6 @@ pub(crate) mod python_debug;
 pub(crate) mod review;
 mod review_index;
 pub(crate) mod search;
+mod watcher;
 
 pub(crate) use legacy_sql::{QueryHandoff, validate_query_handoff};

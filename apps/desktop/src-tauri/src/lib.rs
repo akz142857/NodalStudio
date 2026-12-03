@@ -2527,6 +2527,7 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::get_agent_orchestrator_artifact,
                 commands::agent_orchestrator_mcp::compute_workspace_diff_fingerprint,
                 code_view::search::search_code_review_content,
+                code_view::search::stream_code_review_search,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
                 #[cfg(all(

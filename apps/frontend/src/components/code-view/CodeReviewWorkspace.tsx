@@ -7,7 +7,7 @@ import { useI18n } from "../../i18n";
 import type {
   CodeChangeComparison, CodeDefinitionRequest, CodeDefinitionTarget, CodeExtension, CodeExtensionPlatform, CodeIndexChange,
   CodeFileOpenRequest, CodeFinderAction, CodeFinderTarget, CodeLanguageStatus, CodeNewEntryKind, CodePasteResult, CodeReviewChange, CodeReviewChanges,
-  CodeRestoreChanges, CodeReviewPlatform, CodeReviewProject, CodeSearchMatch,
+  CodeRestoreChanges, CodeReviewPlatform, CodeReviewProject, CodeSearchMatch, CodeWorkspaceChangeEvent,
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { setUpdateBlocker } from "../../platform/update-guard";
@@ -45,7 +45,7 @@ import { normalizeReviewText, type CheckFinding, type EslintAvailability, type R
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
 import { CodePanelDivider } from "./CodePanelDivider";
-import { CodeNewEntryDialog, CodeRenameEntryDialog } from "./CodeNewEntryDialog";
+import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
 import { CodeChangesNavigation, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
@@ -506,7 +506,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [dock, setDock] = useState<ReviewDock | undefined>(remembered?.showNote ? "note" : undefined);
   const dockId = useId();
   const languageApi = allowDefinitions ? api.languageServices : undefined;
-  const canSearchContent = api.searchContent !== undefined;
+  const canSearchContent = api.searchContent !== undefined || api.streamSearchContent !== undefined;
   const languageQuery = useQuery({
     queryKey: codeReviewKeys.languages(project.id),
     enabled: Boolean(languageApi),
@@ -533,6 +533,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [collapsedChecks, setCollapsedChecks] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedFinding, setSelectedFinding] = useState<CheckFinding>();
   const checksScroll = useRef<{ runId: number | undefined; top: number }>({ runId: undefined, top: 0 });
+  const isComposingNote = () => document.activeElement instanceof Element
+    && Boolean(document.activeElement.closest(".code-review-note-composer, .cm-line-comment-composer"));
+  const [watcherFailed, setWatcherFailed] = useState(false);
+  const subscribeWorkspaceChanges = api.subscribeWorkspaceChanges;
+  const hasNativeWatcher = Boolean(subscribeWorkspaceChanges) && !watcherFailed;
   const changes = useQuery({
     queryKey: codeReviewKeys.changes(project.id),
     queryFn: async () => {
@@ -541,7 +546,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       return snapshot;
     },
     refetchOnMount: "always",
-    refetchOnWindowFocus: (query) => query.state.data?.git ? "always" : false,
+    refetchOnWindowFocus: (query) => (query.state.data?.git && !hasNativeWatcher && !isComposingNote() ? "always" : false),
     networkMode: "always",
     retry: false,
   });
@@ -554,7 +559,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const filesRefreshing = useIsFetching({ queryKey: codeReviewKeys.directories(project.id) }) > 0;
   const [selectedView, setSelectedView] = useState<ProjectView>(focusWorktree ? "changes" : filesInitially ? "files" : remembered?.view ?? (canCompare ? "changes" : "files"));
   const projectView = (selectedView === "extensions" && !extensionsApi) || (selectedView === "changes" && !canCompare)
-    || (selectedView === "search" && !api.searchContent) ? "files" : selectedView;
+    || (selectedView === "search" && !canSearchContent) ? "files" : selectedView;
   const view = projectsPanel && showProjects ? "projects" : projectView;
   const [restoreSelection, setRestoreSelection] = useState<{ paths: readonly string[]; anchor: string }>();
   const indexRowAction = useRef<HTMLButtonElement>(null);
@@ -596,7 +601,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [selected, setSelected] = useState(remembered?.selected);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
   const draftCount = useRef(remembered?.draftCount ?? 0);
-  const [newEntry, setNewEntry] = useState<{ directory: string; kind: CodeNewEntryKind }>();
+  const [newEntry, setNewEntry] = useState<{ id: number; directory: string; kind: CodeNewEntryKind }>();
+  const newEntryIdRef = useRef(0);
+  const newEntryReturnFocus = useRef<HTMLElement | null>(null);
   const [cutEntry, setCutEntry] = useState<string>();
   const [renameEntry, setRenameEntry] = useState<string>();
   const [deleteEntry, setDeleteEntry] = useState<string>();
@@ -614,6 +621,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [reviewFilter, setReviewFilter] = useState<GitReviewFilter>("all");
   const [comparisonChoices, setComparisonChoices] = useState<ReadonlyMap<string, CodeChangeComparison | null>>(() => remembered?.comparisonChoices ?? new Map());
   const [contentQuery, setContentQuery] = useState(remembered?.contentQuery ?? "");
+  const [searchVersion, setSearchVersion] = useState(0);
   const [notice, setNotice] = useState("");
   const [quickOpen, setQuickOpen] = useState<{ findInFile: boolean } | undefined>(quickOpenInitially ? { findInFile: false } : undefined);
   const [recentFiles, setRecentFiles] = useState(remembered?.recent ?? []);
@@ -969,8 +977,258 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     },
   });
   const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending;
-  const watchGit = canCompare && view === "changes" && sidebarOpen && !worktreeBusy && !gitBusy;
+  const watchGit = !hasNativeWatcher && canCompare && view === "changes" && sidebarOpen && !worktreeBusy && !gitBusy;
   const gitRevision = api.gitRevision;
+  const compactFoldersRef = useRef(compactFolders);
+  useLayoutEffect(() => { compactFoldersRef.current = compactFolders; }, [compactFolders]);
+  const changesCoalesceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const changesRescheduleRef = useRef(false);
+  const deferredChangesRefreshRef = useRef(false);
+  const workspaceDisposedRef = useRef(false);
+  const pendingHiddenEventRef = useRef<CodeWorkspaceChangeEvent | null>(null);
+
+  const invalidateDirectories = useCallback((dirs: readonly string[], options?: { all?: boolean; subtreePrefixes?: readonly string[] }) => {
+    void client.invalidateQueries({ queryKey: codeReviewKeys.paths(projectId) });
+    void client.invalidateQueries({ queryKey: codeReviewKeys.contentRoot(projectId) });
+    if (options?.all) {
+      void client.invalidateQueries({ queryKey: codeReviewKeys.directories(projectId) });
+      return;
+    }
+    const targets = new Set<string>();
+    const compact = compactFoldersRef.current;
+    for (const raw of dirs) {
+      const dir = raw.replace(/^\/+|\/+$/g, "");
+      targets.add(dir);
+      if (dir) {
+        targets.add(folderName(dir));
+        if (compact) {
+          const parts = dir.split("/");
+          targets.add("");
+          for (let i = 1; i < parts.length; i += 1) targets.add(parts.slice(0, i).join("/"));
+        }
+      }
+    }
+    const prefixes = (options?.subtreePrefixes ?? []).map((item) => item.replace(/^\/+|\/+$/g, "")).filter(Boolean);
+    if (targets.size === 0 && prefixes.length === 0) return;
+    void client.invalidateQueries({
+      queryKey: codeReviewKeys.directories(projectId),
+      predicate: (query) => {
+        const cached = query.queryKey[3];
+        if (typeof cached !== "string") return false;
+        if (targets.has(cached)) return true;
+        return prefixes.some((prefix) => cached === prefix || cached.startsWith(`${prefix}/`));
+      },
+    });
+  }, [client, projectId]);
+
+  const invalidateFiles = useCallback((paths: readonly string[], options?: { all?: boolean; workingTreeOnly?: boolean; excludePath?: string; dirPrefixes?: readonly string[] }) => {
+    const workingTreeOnly = Boolean(options?.workingTreeOnly);
+    const excludePath = options?.excludePath;
+    if (options?.all) {
+      if (!workingTreeOnly && !excludePath) {
+        void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
+        return;
+      }
+      void client.invalidateQueries({
+        queryKey: codeReviewKeys.files(projectId),
+        predicate: (query) => {
+          const key = query.queryKey;
+          const isMedia = key[3] === "media" && typeof key[4] === "string";
+          const target = isMedia ? key[4] : key[3];
+          if (typeof target !== "string") return false;
+          if (excludePath && target === excludePath) return false;
+          return !workingTreeOnly || isMedia || key[4] === false;
+        },
+      });
+      return;
+    }
+    const targets = new Set(paths.map((item) => item.replace(/^\/+|\/+$/g, "")).filter(Boolean));
+    const dirPrefixes = (options?.dirPrefixes ?? []).map((item) => item.replace(/^\/+|\/+$/g, "")).filter(Boolean);
+    if (targets.size === 0 && dirPrefixes.length === 0) return;
+    void client.invalidateQueries({
+      queryKey: codeReviewKeys.files(projectId),
+      predicate: (query) => {
+        const key = query.queryKey;
+        const isMedia = key[3] === "media" && typeof key[4] === "string";
+        const target = isMedia ? key[4] : key[3];
+        if (typeof target !== "string") return false;
+        if (excludePath && target === excludePath) return false;
+        if (workingTreeOnly && !isMedia && key[4] !== false) return false;
+        if (targets.has(target)) return true;
+        return dirPrefixes.some((prefix) => target === prefix || target.startsWith(`${prefix}/`));
+      },
+    });
+  }, [client, projectId]);
+
+  const runBackgroundChangesRefetch = useCallback(function trigger() {
+    if (!canCompare || workspaceDisposedRef.current) return;
+    if (isComposingNote()) {
+      deferredChangesRefreshRef.current = true;
+      return;
+    }
+    const queryKey = codeReviewKeys.changes(projectId);
+    if (client.getQueryState(queryKey)?.fetchStatus === "fetching") {
+      changesRescheduleRef.current = true;
+      return;
+    }
+    changesRescheduleRef.current = false;
+    deferredChangesRefreshRef.current = false;
+    void refetch({ cancelRefetch: false }).finally(() => {
+      if (workspaceDisposedRef.current || !changesRescheduleRef.current) return;
+      changesRescheduleRef.current = false;
+      clearTimeout(changesCoalesceTimer.current);
+      changesCoalesceTimer.current = setTimeout(() => {
+        changesCoalesceTimer.current = undefined;
+        trigger();
+      }, 250);
+    });
+  }, [canCompare, client, projectId, refetch]);
+
+  const scheduleBackgroundChangesRefresh = useCallback((immediate = false) => {
+    if (!canCompare) return;
+    clearTimeout(changesCoalesceTimer.current);
+    if (immediate) {
+      changesCoalesceTimer.current = undefined;
+      runBackgroundChangesRefetch();
+      return;
+    }
+    changesCoalesceTimer.current = setTimeout(() => {
+      changesCoalesceTimer.current = undefined;
+      runBackgroundChangesRefetch();
+    }, 250);
+  }, [canCompare, runBackgroundChangesRefetch]);
+
+  const activeRef = useRef(active);
+  useLayoutEffect(() => { activeRef.current = active; }, [active]);
+  const handleWorkspaceChangeEvent = useEffectEvent((event: CodeWorkspaceChangeEvent) => {
+    const activePath = activeRef.current;
+    const isRealActive = Boolean(activePath && !activePath.startsWith("\0"));
+    const activeTouched = Boolean(activePath && isRealActive && (
+      event.overflow
+      || event.dirtyFiles.includes(activePath)
+      || event.dirtyDirs.some((dir) => dir && (activePath === dir || activePath.startsWith(`${dir}/`)))
+    ));
+    const editingNote = activeTouched && isComposingNote();
+    // In Git repos, keep compare=true Diff tabs synced through `changes` refetch (new evidence) to avoid stale flicker.
+    const workingTreeOnly = canCompare;
+
+    if (event.overflow) {
+      invalidateDirectories([], { all: true });
+      invalidateFiles([], { all: true, workingTreeOnly, excludePath: editingNote && activePath ? activePath : undefined });
+      if (editingNote && activePath) {
+        deferredChangesRefreshRef.current = true;
+        setNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
+      } else {
+        if (activeTouched && activePath) setNotice(t("codeReview.externalFileUpdated", { name: basename(activePath) }));
+        scheduleBackgroundChangesRefresh(false);
+      }
+      setSearchVersion((v) => v + 1);
+      return;
+    }
+    if (event.dirtyDirs.length > 0) {
+      invalidateDirectories(event.dirtyDirs, { subtreePrefixes: event.dirtyDirs });
+    }
+    if (event.dirtyFiles.length > 0 || event.dirtyDirs.length > 0) {
+      invalidateFiles(event.dirtyFiles, {
+        workingTreeOnly,
+        excludePath: editingNote && activePath ? activePath : undefined,
+        dirPrefixes: event.dirtyDirs,
+      });
+      if (editingNote && activePath) {
+        deferredChangesRefreshRef.current = true;
+        setNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
+      } else if (activeTouched && activePath) {
+        setNotice(t("codeReview.externalFileUpdated", { name: basename(activePath) }));
+      }
+      void client.invalidateQueries({ queryKey: codeReviewKeys.contentRoot(projectId) });
+      setSearchVersion((v) => v + 1);
+    }
+    if (event.gitChanged || event.worktreesChanged || event.dirtyDirs.length > 0 || event.dirtyFiles.length > 0) {
+      if (editingNote) deferredChangesRefreshRef.current = true;
+      else scheduleBackgroundChangesRefresh(false);
+    }
+  });
+
+  const refreshAfterLocalMutation = useCallback((dirs: readonly string[], files: readonly string[], subtreePrefixes?: readonly string[]) => {
+    invalidateDirectories(dirs, { subtreePrefixes });
+    invalidateFiles(files);
+    setSearchVersion((v) => v + 1);
+    scheduleBackgroundChangesRefresh(true);
+  }, [invalidateDirectories, invalidateFiles, scheduleBackgroundChangesRefresh]);
+
+  useEffect(() => {
+    workspaceDisposedRef.current = false;
+    return () => {
+      workspaceDisposedRef.current = true;
+      clearTimeout(changesCoalesceTimer.current);
+      pendingHiddenEventRef.current = null;
+    };
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!subscribeWorkspaceChanges) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const flushHidden = () => {
+      if (document.visibilityState === "hidden") return;
+      const queued = pendingHiddenEventRef.current;
+      if (queued) {
+        pendingHiddenEventRef.current = null;
+        handleWorkspaceChangeEvent(queued);
+      } else if (deferredChangesRefreshRef.current && !isComposingNote()) {
+        deferredChangesRefreshRef.current = false;
+        scheduleBackgroundChangesRefresh(false);
+      }
+    };
+    const mergeHidden = (incoming: CodeWorkspaceChangeEvent) => {
+      const existing = pendingHiddenEventRef.current;
+      if (!existing) {
+        pendingHiddenEventRef.current = {
+          ...incoming,
+          dirtyDirs: [...incoming.dirtyDirs],
+          dirtyFiles: [...incoming.dirtyFiles],
+        };
+        return;
+      }
+      if (existing.overflow || incoming.overflow) {
+        existing.overflow = true;
+        existing.dirtyDirs = [];
+        existing.dirtyFiles = [];
+      } else {
+        existing.dirtyDirs = [...new Set([...existing.dirtyDirs, ...incoming.dirtyDirs])];
+        existing.dirtyFiles = [...new Set([...existing.dirtyFiles, ...incoming.dirtyFiles])];
+        if (existing.dirtyDirs.length + existing.dirtyFiles.length > 200) {
+          existing.overflow = true;
+          existing.dirtyDirs = [];
+          existing.dirtyFiles = [];
+        }
+      }
+      existing.gitChanged = existing.gitChanged || incoming.gitChanged;
+      existing.worktreesChanged = existing.worktreesChanged || incoming.worktreesChanged;
+    };
+    void subscribeWorkspaceChanges((event) => {
+      if (disposed || event.projectId !== projectId) return;
+      if (document.visibilityState === "hidden") {
+        mergeHidden(event);
+        return;
+      }
+      handleWorkspaceChangeEvent(event);
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else unlisten = dispose;
+    }).catch(() => {
+      if (!disposed) setWatcherFailed(true);
+    });
+    window.addEventListener("focus", flushHidden);
+    document.addEventListener("visibilitychange", flushHidden);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener("focus", flushHidden);
+      document.removeEventListener("visibilitychange", flushHidden);
+    };
+  }, [projectId, scheduleBackgroundChangesRefresh, subscribeWorkspaceChanges]);
+
   useEffect(() => {
     if (!watchGit || !gitRevision) return;
     const probe = gitRevision;
@@ -1034,13 +1292,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [client, projectId]);
 
   const refreshFiles = useCallback(() => {
+    setNotice("");
+    deferredChangesRefreshRef.current = false;
     refreshFileTree();
     if (canCompare) refreshChanges();
     else void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
   }, [canCompare, client, projectId, refreshChanges, refreshFileTree]);
 
   const refreshProject = useCallback(() => {
+    deferredChangesRefreshRef.current = false;
     void client.invalidateQueries({ queryKey: codeReviewKeys.contentRoot(projectId) });
+    setSearchVersion((v) => v + 1);
     refreshFileTree();
     refreshChanges();
   }, [client, projectId, refreshChanges, refreshFileTree]);
@@ -1344,6 +1606,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     };
     const showProjectView = (next: NavigatorView, available: boolean) => {
       if (!available) return false;
+      if (next !== "files") setNewEntry(undefined);
       setView(next);
       setSidebarOpen(true);
       return true;
@@ -1544,7 +1807,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     void api.moveEntry(project.id, sourcePath, targetDirectory)
       .then((nextPath) => {
         setCutEntry(undefined);
-        refreshProject();
+        refreshAfterLocalMutation([folderName(sourcePath), targetDirectory], [sourcePath, nextPath], [sourcePath]);
         if (nextPath !== sourcePath) {
           closeTabs(openTabs.filter((tabPath) => tabPath === sourcePath || tabPath.startsWith(`${sourcePath}/`)), true);
         }
@@ -1583,13 +1846,43 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     ];
     return [...pathActions, ...cutPasteActions, ...renameDeleteActions];
   };
-  const createActions = (directory: string): SchemaObjectMenuAction[] => api.createEntry ? [
-    { label: t("codeReview.files.newFile"), run: () => setNewEntry({ directory, kind: "file" }) },
-    { label: t("codeReview.files.newFolder"), run: () => setNewEntry({ directory, kind: "folder" }) },
+  const startNewEntry = (directory: string, kind: CodeNewEntryKind, trigger?: HTMLElement | null) => {
+    const fallbackActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    newEntryReturnFocus.current = trigger ?? fallbackActive;
+    if (directory) {
+      const segments = directory.split("/");
+      if (segments.some((part) => part.startsWith("."))) setShowHidden(true);
+      setExpanded((current) => new Set([
+        ...current,
+        ...segments.map((_, index) => segments.slice(0, index + 1).join("/")),
+      ]));
+    }
+    setSidebarOpen(true);
+    setView("files");
+    newEntryIdRef.current += 1;
+    setNewEntry({ id: newEntryIdRef.current, directory, kind });
+  };
+  const dismissNewEntry = (entryId: number, restoreFocus = false) => {
+    setNewEntry((current) => (current?.id === entryId ? undefined : current));
+    const target = newEntryReturnFocus.current;
+    newEntryReturnFocus.current = null;
+    if (!restoreFocus) return;
+    if (target?.isConnected && target.tabIndex >= 0) {
+      target.focus({ preventScroll: true });
+      return;
+    }
+    const fallbackRow = list.current?.querySelector<HTMLElement>("[data-code-row][aria-current='true']")
+      ?? list.current?.querySelector<HTMLElement>("[data-code-row]");
+    fallbackRow?.focus({ preventScroll: true });
+  };
+  const createActions = (directory: string, trigger?: HTMLElement | null): SchemaObjectMenuAction[] => api.createEntry ? [
+    { label: t("codeReview.files.newFile"), run: () => startNewEntry(directory, "file", trigger) },
+    { label: t("codeReview.files.newFolder"), run: () => startNewEntry(directory, "folder", trigger) },
   ] : [];
   const folderMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => {
+    const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const actions = [
-      ...createActions(path),
+      ...createActions(path, trigger),
       ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? []),
       ...entryEditActions(path, path, true),
     ];
@@ -1678,7 +1971,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       } }] : []),
       ...(edited ? [{ label: t("codeReview.menu.openDiff"), run: () => open(key, "diff", edited.comparison) }] : []),
       ...(edited?.evidence ? [{ label: t("codeReview.menu.openNote"), run: () => { open(key, "diff", edited.comparison); setDock("note"); } }] : []),
-      ...(source === "tree" && !draft && !external ? createActions(folderName(key)).map((action, index) => ({
+      ...(source === "tree" && !draft && !external ? createActions(folderName(key), trigger instanceof HTMLElement ? trigger : null).map((action, index) => ({
         ...action, separatorBefore: index === 0,
       })) : []),
       ...(edited?.comparison && api.changeIndex && !historical && !branchView ? [{
@@ -1871,7 +2164,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const activitiesAvailable: { view: NavigatorView; icon: ActionIconName }[] = [];
   if (projectsPanel) activitiesAvailable.push({ view: "projects", icon: "folder" });
   activitiesAvailable.push({ view: "files", icon: "documents" });
-  if (api.searchContent) activitiesAvailable.push({ view: "search", icon: "search" });
+  if (canSearchContent) activitiesAvailable.push({ view: "search", icon: "search" });
   if (canCompare) activitiesAvailable.push({ view: "changes", icon: "git" });
   activitiesAvailable.push({ view: "comments", icon: "comment" });
   if (extensionsApi) activitiesAvailable.push({ view: "extensions", icon: "extensions" });
@@ -1918,6 +2211,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               label={buttonLabel}
               description={shortcut ? formatCommandShortcut(shortcut) : undefined}
               aria-pressed={isActive} aria-controls={sidebarId} onClick={() => {
+                if (target !== "files" || isActive) setNewEntry(undefined);
                 setView(target);
                 setSidebarOpen(!isActive);
               }}>
@@ -1962,6 +2256,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   .sort((a, b) => a.id.localeCompare(b.id)));
             }} />
           : view === "search" ? <CodeContentSearch api={api} projectId={project.id} query={contentQuery}
+            searchVersion={searchVersion} paused={Boolean(quickOpen)}
             onQuery={setContentQuery} onRevealInFinder={revealEntry} onHit={(path, match) => { void locateSearchHit(path, match); }} />
           : <>
           <header className="code-review-header" onContextMenu={view === "files" ? (event) => folderMenu(event, "") : undefined}
@@ -1977,8 +2272,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {view === "files" ? <>
                 <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshFiles")}
                   disabled={filesRefreshing || (canCompare && changesBusy)} onClick={refreshFiles} />
-                {api.createEntry && <IconButton icon="documentAdd" className="code-review-tool" label={t("codeReview.files.newFile")}
-                  onClick={() => setNewEntry({ directory: "", kind: "file" })} />}
+                {api.createEntry && <>
+                  <IconButton icon="documentAdd" className="code-review-tool" label={t("codeReview.files.newFile")}
+                    onClick={(event) => startNewEntry("", "file", event.currentTarget)} />
+                  <IconButton icon="folderAdd" className="code-review-tool" label={t("codeReview.files.newFolder")}
+                    onClick={(event) => startNewEntry("", "folder", event.currentTarget)} />
+                </>}
                 {sidebarOpen && <FileViewOptions compactFolders={compactFolders} showHidden={showHidden}
                   toggleCompactFolders={toggleCompactFolders} toggleHidden={() => setShowHidden((visible) => !visible)} />}
               </> : <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshChanges")}
@@ -1986,7 +2285,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             </div>
           </header>
           {view === "changes" && modernChanges && <CodeChangesNavigation view={branchView ? "branch" : "local"} branch={branch} head={git?.head}
-            localCount={allScoped.length} localLimited={Boolean(changes.data?.localLimited)} previous={historical} onView={selectChangesView} />}
+            localCount={allScoped.length} localLimited={Boolean(changes.data?.localLimited)} previous={historical} onView={selectChangesView}
+            worktrees={worktrees} worktreeBusy={worktreeBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending}
+            onSwitchWorktree={onSwitchWorktree}
+            onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
           {view === "changes" && git && <CodeGitReviewControls git={git} scope={gitScope} filter={reviewFilter} counts={reviewStates}
             canAdvance={Boolean(nextReviewEntry)} canUpdateBaseline={Boolean(api.updateBaseline)} busy={gitBusy}
             showNavigation={!modernChanges} previous={historical} onPrevious={previousAvailable && !branchView ? () => {
@@ -2033,7 +2335,23 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   if (next.has(paths[0])) next.delete(paths[0]);
                   else paths.forEach((path) => next.add(path));
                   return next;
-                })} />
+                })} newEntry={newEntry && api.createEntry ? {
+                  id: newEntry.id,
+                  directory: newEntry.directory,
+                  kind: newEntry.kind,
+                  create: (name) => api.createEntry!(project.id, newEntry.directory, name, newEntry.kind),
+                  onDismiss: (restoreFocus) => dismissNewEntry(newEntry.id, restoreFocus),
+                  onCreated: (path) => {
+                    if (newEntryIdRef.current !== newEntry.id) return;
+                    const createdKind = newEntry.kind;
+                    const targetDir = newEntry.directory;
+                    setNewEntry(undefined);
+                    newEntryReturnFocus.current = null;
+                    refreshAfterLocalMutation([targetDir], createdKind === "file" ? [path] : []);
+                    revealFile(path);
+                    if (createdKind === "file") open(path, "source");
+                  },
+                } : undefined} />
             </>
               : changes.isPending ? <p role="status">{t("codeReview.loadingChanges")}</p>
               : <>
@@ -2180,15 +2498,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       </>}
     </CodeWorkspaceFrame>
     {contextMenu.surface}
-    {newEntry && api.createEntry && <CodeNewEntryDialog kind={newEntry.kind}
-      location={newEntry.directory ? `${project.name}/${newEntry.directory}` : project.name}
-      create={(name) => api.createEntry!(project.id, newEntry.directory, name, newEntry.kind)}
-      onDismiss={() => setNewEntry(undefined)} onCreated={(path) => {
-        setNewEntry(undefined);
-        refreshProject();
-        revealFile(path);
-        if (newEntry.kind === "file") open(path, "source");
-      }} />}
     {renameEntry && api.renameEntry && <CodeRenameEntryDialog
       currentName={basename(renameEntry)}
       path={renameEntry}
@@ -2198,7 +2507,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         const oldPath = renameEntry;
         setRenameEntry(undefined);
         if (cutEntry && (cutEntry === oldPath || cutEntry.startsWith(`${oldPath}/`))) setCutEntry(undefined);
-        refreshProject();
+        refreshAfterLocalMutation([folderName(oldPath), folderName(nextPath)], [oldPath, nextPath], [oldPath]);
         if (nextPath !== oldPath) {
           closeTabs(openTabs.filter((tabPath) => tabPath === oldPath || tabPath.startsWith(`${oldPath}/`)), true);
         }
@@ -2220,7 +2529,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 setDeleteEntry(undefined);
                 if (cutEntry && (cutEntry === targetPath || cutEntry.startsWith(`${targetPath}/`))) setCutEntry(undefined);
                 closeTabs(openTabs.filter((tabPath) => tabPath === targetPath || tabPath.startsWith(`${targetPath}/`)), true);
-                refreshProject();
+                refreshAfterLocalMutation([folderName(targetPath)], [targetPath], [targetPath]);
               })
               .catch(() => setDeleteError(true))
               .finally(() => setDeleteBusy(false));
@@ -2228,7 +2537,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </div>
       </div>
     </ModalSurface>}
-    {(api.paths || api.searchContent) && <CodeQuickOpen api={api} projectId={project.id} visible={Boolean(quickOpen)} anchor={searchAnchor}
+    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} visible={Boolean(quickOpen)} anchor={searchAnchor}
+      searchVersion={searchVersion}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
       onRevealInFinder={revealEntry}
       recent={quickOpenRecent} untracked={quickOpenUntracked} unavailable={quickOpenUnavailable}

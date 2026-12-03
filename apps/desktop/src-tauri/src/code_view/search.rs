@@ -1,24 +1,32 @@
-use std::{collections::HashMap, path::Path, sync::Mutex};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
-use git2::{Status, StatusOptions, StatusShow};
-use regex::{Regex, RegexBuilder};
-use serde::Serialize;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use grep_matcher::Matcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::sinks::Lossy;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder};
+use serde::{Deserialize, Serialize};
 use tauri::State;
+use tauri::ipc::Channel;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::files::{
-    MAX_FILE_BYTES, Repository, open_nested_directory, read_file, review_relative_path,
-};
-use super::review::{
-    FileVersion, MAX_QUICK_OPEN_ENTRIES, Project, ProjectPaths, ReviewState, UNAVAILABLE,
-    indexed_paths, open_git, walk_project_paths,
-};
+use super::files::{MAX_FILE_BYTES, open_nested_directory, open_regular_file_nofollow};
+use super::review::{Project, ReviewState, UNAVAILABLE};
 
-const MAX_MATCHES: usize = 300;
-const MAX_SEARCH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_MATCHES: usize = 2_000;
+const MAX_MATCHES_PER_FILE: usize = 200;
+const MAX_SEARCH_BYTES: usize = 256 * 1024 * 1024;
 const PREVIEW_CONTEXT: usize = 70;
+const STREAM_BATCH_INTERVAL: Duration = Duration::from_millis(35);
+const STREAM_BATCH_FILES: usize = 16;
+const SEARCH_CANCELLED: &str = "codeReviewSearchCancelled";
 
 #[derive(Default)]
 pub(super) struct SearchSession {
@@ -41,222 +49,592 @@ impl SearchSession {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContentSearchOptions {
+    #[serde(default)]
+    pub(crate) case_sensitive: bool,
+    #[serde(default)]
+    pub(crate) whole_word: bool,
+    #[serde(default)]
+    pub(crate) regex: bool,
+    #[serde(default)]
+    pub(crate) include: String,
+    #[serde(default)]
+    pub(crate) exclude: String,
+}
+
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContentSearchResult {
     files: Vec<MatchingFile>,
     limited: bool,
 }
 
-#[derive(Serialize)]
-struct MatchingFile {
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ContentSearchStreamEvent {
+    Batch {
+        files: Vec<MatchingFile>,
+        #[serde(rename = "totalMatches")]
+        total_matches: usize,
+    },
+    Done {
+        limited: bool,
+        #[serde(rename = "totalMatches")]
+        total_matches: usize,
+        #[serde(rename = "totalFiles")]
+        total_files: usize,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MatchingFile {
     path: String,
     matches: Vec<MatchingLine>,
 }
 
-#[derive(Serialize)]
-struct MatchingLine {
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MatchingLine {
     line: usize,
     character: usize,
     before: String,
     matched: String,
     after: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ranges: Vec<[usize; 2]>,
 }
 
-fn search_paths(directory: &Repository, root: &Path) -> Result<ProjectPaths, String> {
-    if directory
-        .dir
-        .symlink_metadata(".git")
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(walk_project_paths(directory));
+fn build_matcher(query: &str, options: &ContentSearchOptions) -> Result<RegexMatcher, String> {
+    if query.trim().is_empty() || query.len() > 512 || query.contains(['\n', '\r', '\0']) {
+        return Err(UNAVAILABLE.into());
     }
-    let repo = open_git(directory, root)?;
-    let index = repo.index().map_err(|_| UNAVAILABLE)?;
-    let mut result = indexed_paths(&index);
-    let mut options = StatusOptions::new();
-    options
-        .show(StatusShow::Workdir)
-        .exclude_submodules(true)
-        .include_untracked(true)
-        .recurse_untracked_dirs(true);
-    let statuses = repo.statuses(Some(&mut options)).map_err(|_| UNAVAILABLE)?;
-    for status in statuses
-        .iter()
-        .filter(|entry| entry.status().contains(Status::WT_NEW))
-    {
-        if let Ok(path) = status.path()
-            && review_relative_path(path, false).is_ok()
-        {
-            if result.paths.len() == MAX_QUICK_OPEN_ENTRIES {
-                result.limited = true;
-                break;
+    let mut builder = RegexMatcherBuilder::new();
+    builder
+        .case_insensitive(!options.case_sensitive)
+        .word(options.whole_word)
+        .fixed_strings(!options.regex);
+    builder.build(query).map_err(|_| {
+        if options.regex {
+            "codeReviewInvalidRegex".to_owned()
+        } else {
+            UNAVAILABLE.to_owned()
+        }
+    })
+}
+
+fn split_glob_patterns(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' | ';' if brace_depth == 0 => {
+                let piece = raw[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + ch.len_utf8();
             }
-            result.paths.push(path.to_owned());
+            _ => {}
         }
     }
-    result.paths.sort_unstable();
-    result.paths.dedup();
-    Ok(result)
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
 }
 
-fn matching_lines(text: &str, query: &Regex, budget: usize) -> impl Iterator<Item = MatchingLine> {
-    // Match the CodeMirror reader's BOM and newline handling without changing UTF-16 columns.
-    let normalized = text.strip_prefix('\u{feff}').unwrap_or(text);
-    normalized
-        .split_inclusive(['\r', '\n'])
-        .scan(false, |after_cr, segment| {
-            let skip = *after_cr && segment == "\n";
-            *after_cr = segment.ends_with('\r');
-            Some((!skip).then(|| segment.trim_end_matches(['\r', '\n'])))
-        })
-        .flatten()
-        .enumerate()
-        .filter_map(|(line, text)| {
-            let hit = query.find(text)?;
-            let before = &text[..hit.start()];
-            let after = &text[hit.end()..];
-            let start = before
-                .char_indices()
-                .rev()
-                .nth(PREVIEW_CONTEXT - 1)
-                .map_or(0, |(index, _)| index);
-            let end = after
-                .char_indices()
-                .nth(PREVIEW_CONTEXT)
-                .map_or(after.len(), |(index, _)| index);
-            Some(MatchingLine {
-                line,
-                character: before.encode_utf16().count(),
-                before: if start == 0 {
-                    before.to_owned()
-                } else {
-                    format!("…{}", &before[start..])
-                },
-                matched: hit.as_str().to_owned(),
-                after: if end == after.len() {
-                    after.to_owned()
-                } else {
-                    format!("{}…", &after[..end])
-                },
-            })
-        })
-        .take(budget)
+fn build_glob_set(raw: &str) -> Result<Option<GlobSet>, String> {
+    let patterns = split_glob_patterns(raw);
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    let mut added = false;
+    for pat in patterns {
+        let normalized = pat.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_glob = trimmed.contains(['*', '?', '[', '{']);
+        let candidates: Vec<String> = if trimmed.ends_with('/') {
+            let base = trimmed.trim_end_matches('/');
+            if base.is_empty() {
+                continue;
+            }
+            vec![format!("{base}/**"), format!("**/{base}/**")]
+        } else if !trimmed.contains('/') {
+            if has_glob {
+                vec![trimmed.to_owned(), format!("**/{trimmed}")]
+            } else {
+                vec![
+                    format!("*{trimmed}*"),
+                    format!("**/*{trimmed}*"),
+                    format!("{trimmed}/**"),
+                    format!("**/{trimmed}/**"),
+                ]
+            }
+        } else if has_glob {
+            vec![trimmed.to_owned(), format!("**/{trimmed}")]
+        } else {
+            vec![
+                trimmed.to_owned(),
+                format!("{trimmed}/**"),
+                format!("**/{trimmed}"),
+                format!("**/{trimmed}/**"),
+            ]
+        };
+        for candidate in candidates {
+            let glob = GlobBuilder::new(&candidate)
+                .literal_separator(true)
+                .build()
+                .map_err(|_| "codeReviewInvalidGlob".to_owned())?;
+            builder.add(glob);
+            added = true;
+        }
+    }
+    if !added {
+        return Ok(None);
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|_| "codeReviewInvalidGlob".to_owned())
 }
 
-fn read_worktree_cached(
-    directory: &Repository,
+fn build_matching_line(
+    line_zero_based: usize,
+    raw_line: &str,
+    matcher: &RegexMatcher,
+) -> Option<MatchingLine> {
+    let without_bom = if line_zero_based == 0 {
+        raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+    } else {
+        raw_line
+    };
+    let text = without_bom.trim_end_matches(['\r', '\n']);
+    let mut spans = Vec::new();
+    let _ = matcher.find_iter(text.as_bytes(), |matched| {
+        if matched.start() < matched.end() {
+            spans.push((matched.start(), matched.end()));
+        }
+        spans.len() < 32
+    });
+    let &(first_start, first_end) = spans.first()?;
+    let before_full = &text[..first_start];
+    let matched_str = &text[first_start..first_end];
+    let after_full = &text[first_end..];
+
+    let window_start = before_full
+        .char_indices()
+        .rev()
+        .nth(PREVIEW_CONTEXT - 1)
+        .map_or(0, |(index, _)| index);
+    let after_clip = after_full
+        .char_indices()
+        .nth(PREVIEW_CONTEXT)
+        .map_or(after_full.len(), |(index, _)| index);
+    let window_end = first_end + after_clip;
+
+    let has_prefix_ellipsis = window_start > 0;
+    let has_suffix_ellipsis = after_clip < after_full.len();
+
+    let before = if has_prefix_ellipsis {
+        format!("…{}", &before_full[window_start..])
+    } else {
+        before_full.to_owned()
+    };
+    let after = if has_suffix_ellipsis {
+        format!("{}…", &after_full[..after_clip])
+    } else {
+        after_full.to_owned()
+    };
+
+    let leading_trim_bytes = if has_prefix_ellipsis {
+        0
+    } else {
+        let trimmed = before_full.trim_start();
+        before_full.len() - trimmed.len()
+    };
+    let slice_start = window_start + leading_trim_bytes;
+    let window_slice = &text[slice_start..window_end];
+    let mut preview = String::with_capacity(window_slice.len() + 6);
+    let prefix_chars = usize::from(has_prefix_ellipsis);
+    if has_prefix_ellipsis {
+        preview.push('…');
+    }
+    preview.push_str(window_slice);
+    if has_suffix_ellipsis {
+        preview.push('…');
+    }
+
+    let mut ranges = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if e <= slice_start || s >= window_end {
+            continue;
+        }
+        let clamped_s = s.max(slice_start) - slice_start;
+        let clamped_e = e.min(window_end) - slice_start;
+        if clamped_s < clamped_e
+            && window_slice.is_char_boundary(clamped_s)
+            && window_slice.is_char_boundary(clamped_e)
+        {
+            let char_s = prefix_chars + window_slice[..clamped_s].chars().count();
+            let char_e = char_s + window_slice[clamped_s..clamped_e].chars().count();
+            ranges.push([char_s, char_e]);
+        }
+    }
+
+    Some(MatchingLine {
+        line: line_zero_based,
+        character: before_full.encode_utf16().count(),
+        before,
+        matched: matched_str.to_owned(),
+        after,
+        preview: Some(preview),
+        ranges,
+    })
+}
+
+fn search_single_reader(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    reader: impl Read,
+    budget: usize,
+    cancellation: &CancellationToken,
+) -> Option<(Vec<MatchingLine>, bool)> {
+    let mut hits = Vec::new();
+    let mut hit_cap = false;
+    let search_res = searcher.search_reader(
+        matcher,
+        reader,
+        Lossy(|line_number, line| {
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            let zero_based = usize::try_from(line_number.saturating_sub(1)).unwrap_or(0);
+            if let Some(item) = build_matching_line(zero_based, line, matcher) {
+                if hits.len() >= budget {
+                    hit_cap = true;
+                    return Ok(false);
+                }
+                hits.push(item);
+            }
+            Ok(true)
+        }),
+    );
+    match search_res {
+        Ok(()) => Some((hits, hit_cap)),
+        Err(_) => None,
+    }
+}
+
+struct WorkerContext<'a> {
+    root_dir: &'a Dir,
+    paths: &'a [String],
+    matcher: &'a RegexMatcher,
+    cancellation: &'a CancellationToken,
+    limited: &'a AtomicBool,
+    total_matches: &'a AtomicUsize,
+    total_bytes: &'a AtomicUsize,
+    next_index: &'a AtomicUsize,
+}
+
+fn open_search_file(
+    root_dir: &Dir,
     dir_cache: &mut HashMap<String, Option<Dir>>,
     relative: &str,
-) -> FileVersion {
+) -> Result<(cap_std::fs::File, u64), std::io::Error> {
     let path = Path::new(relative);
-    let Some(file_name) = path.file_name() else {
-        return FileVersion::Unreadable;
-    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
     let parent_key = path
         .parent()
         .and_then(Path::to_str)
         .unwrap_or("")
         .to_owned();
     let folder = if parent_key.is_empty() {
-        Some(&directory.dir)
+        Some(root_dir)
     } else {
-        if dir_cache.len() >= 512 && !dir_cache.contains_key(&parent_key) {
+        if dir_cache.len() >= 256 && !dir_cache.contains_key(&parent_key) {
             dir_cache.clear();
         }
         dir_cache
             .entry(parent_key)
-            .or_insert_with(|| open_nested_directory(&directory.dir, path.parent()?).ok())
+            .or_insert_with(|| open_nested_directory(root_dir, path.parent()?).ok())
             .as_ref()
     };
     let Some(folder) = folder else {
-        return FileVersion::Missing;
+        return Err(std::io::ErrorKind::NotFound.into());
     };
-    match read_file(folder, Path::new(file_name), MAX_FILE_BYTES) {
-        Ok(text) if text.contains('\0') => FileVersion::Binary,
-        Ok(text) => FileVersion::Text(text),
-        Err(error) => match error.kind() {
-            std::io::ErrorKind::NotFound => FileVersion::Missing,
-            std::io::ErrorKind::FileTooLarge => FileVersion::TooLarge,
-            std::io::ErrorKind::InvalidData => FileVersion::Encoding,
-            _ => FileVersion::Unreadable,
-        },
-    }
+    open_regular_file_nofollow(folder, Path::new(file_name), MAX_FILE_BYTES)
 }
 
-fn search(
-    project: &Project,
-    query: &Regex,
-    cancellation: &CancellationToken,
-) -> Result<ContentSearchResult, String> {
-    let directory = project.directory()?;
-    let paths = search_paths(&directory, &project.root)?;
-    let mut result = ContentSearchResult {
-        limited: paths.limited,
-        ..ContentSearchResult::default()
-    };
-    let mut remaining = MAX_MATCHES;
-    let mut bytes = 0;
+fn run_search_worker(ctx: &WorkerContext<'_>, tx: &std::sync::mpsc::Sender<MatchingFile>) {
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .bom_sniffing(false)
+        .line_number(true)
+        .build();
     let mut dir_cache: HashMap<String, Option<Dir>> = HashMap::new();
-    for path in paths.paths {
-        if cancellation.is_cancelled() {
-            return Err(UNAVAILABLE.into());
+
+    loop {
+        if ctx.cancellation.is_cancelled() {
+            break;
         }
-        let text = match read_worktree_cached(&directory, &mut dir_cache, &path) {
-            FileVersion::Text(text) => text,
-            FileVersion::TooLarge | FileVersion::Unreadable => {
-                result.limited = true;
+        if ctx.total_matches.load(Ordering::Relaxed) >= MAX_MATCHES {
+            ctx.limited.store(true, Ordering::Relaxed);
+            break;
+        }
+        let idx = ctx.next_index.fetch_add(1, Ordering::Relaxed);
+        let Some(rel_path) = ctx.paths.get(idx) else {
+            break;
+        };
+        let (file, raw_len) = match open_search_file(ctx.root_dir, &mut dir_cache, rel_path) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                ctx.limited.store(true, Ordering::Relaxed);
                 continue;
             }
-            FileVersion::Missing | FileVersion::Binary | FileVersion::Encoding => continue,
+            Err(_) => continue,
         };
-        bytes += text.len();
-        if bytes > MAX_SEARCH_BYTES {
-            result.limited = true;
+        let file_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
+        let prev_bytes = ctx.total_bytes.fetch_add(file_len, Ordering::Relaxed);
+        if prev_bytes.saturating_add(file_len) > MAX_SEARCH_BYTES {
+            ctx.limited.store(true, Ordering::Relaxed);
             break;
         }
-        let mut matches: Vec<_> = matching_lines(&text, query, remaining + 1).collect();
-        let overflow = matches.len() > remaining;
-        matches.truncate(remaining);
-        remaining -= matches.len();
-        if !matches.is_empty() {
-            result.files.push(MatchingFile { path, matches });
+        let current_matches = ctx.total_matches.load(Ordering::Relaxed);
+        let remaining = MAX_MATCHES.saturating_sub(current_matches);
+        if remaining == 0 {
+            ctx.limited.store(true, Ordering::Relaxed);
+            break;
         }
-        if overflow {
-            result.limited = true;
+        let budget = remaining.min(MAX_MATCHES_PER_FILE);
+        let Some((mut hits, hit_cap)) = search_single_reader(
+            &mut searcher,
+            ctx.matcher,
+            file.take(MAX_FILE_BYTES),
+            budget,
+            ctx.cancellation,
+        ) else {
+            continue;
+        };
+        if hit_cap {
+            ctx.limited.store(true, Ordering::Relaxed);
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        let prev_total = ctx.total_matches.fetch_add(hits.len(), Ordering::Relaxed);
+        if prev_total >= MAX_MATCHES {
+            ctx.limited.store(true, Ordering::Relaxed);
+            break;
+        }
+        let allowed = MAX_MATCHES - prev_total;
+        if hits.len() > allowed {
+            hits.truncate(allowed);
+            ctx.limited.store(true, Ordering::Relaxed);
+        }
+        if tx
+            .send(MatchingFile {
+                path: rel_path.clone(),
+                matches: hits,
+            })
+            .is_err()
+        {
             break;
         }
     }
-    Ok(result)
 }
 
-fn literal(query: &str) -> Result<Regex, String> {
-    if query.trim().is_empty() || query.len() > 512 || query.contains(['\n', '\r', '\0']) {
-        return Err(UNAVAILABLE.into());
+fn run_parallel_search(
+    project: &Project,
+    matcher: &RegexMatcher,
+    include: Option<&GlobSet>,
+    exclude: Option<&GlobSet>,
+    cancellation: &CancellationToken,
+    mut on_file: impl FnMut(MatchingFile, usize) + Send,
+) -> Result<(bool, usize, usize), String> {
+    if cancellation.is_cancelled() {
+        return Err(SEARCH_CANCELLED.into());
     }
-    RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-        .map_err(|_| UNAVAILABLE.into())
+    let directory = project.directory()?;
+    let snapshot = project.file_index.snapshot();
+    if cancellation.is_cancelled() {
+        return Err(SEARCH_CANCELLED.into());
+    }
+    let paths: Vec<String> = snapshot
+        .paths
+        .into_iter()
+        .filter(|path| {
+            if let Some(inc) = include
+                && !inc.is_match(path)
+            {
+                return false;
+            }
+            if let Some(exc) = exclude
+                && exc.is_match(path)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let limited = AtomicBool::new(snapshot.limited);
+    let total_matches = AtomicUsize::new(0);
+    let total_bytes = AtomicUsize::new(0);
+    let next_index = AtomicUsize::new(0);
+    let ctx = WorkerContext {
+        root_dir: &directory.dir,
+        paths: &paths,
+        matcher,
+        cancellation,
+        limited: &limited,
+        total_matches: &total_matches,
+        total_bytes: &total_bytes,
+        next_index: &next_index,
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(paths.len().max(1));
+
+    let (tx, rx) = std::sync::mpsc::channel::<MatchingFile>();
+    let mut total_files = 0usize;
+    let mut delivered_matches = 0usize;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let ctx_ref = &ctx;
+            scope.spawn(move || run_search_worker(ctx_ref, &tx));
+        }
+        drop(tx);
+
+        for file in rx {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            total_files += 1;
+            delivered_matches += file.matches.len();
+            on_file(file, delivered_matches);
+        }
+    });
+
+    if cancellation.is_cancelled() {
+        return Err(SEARCH_CANCELLED.into());
+    }
+    Ok((
+        limited.load(Ordering::Relaxed),
+        delivered_matches,
+        total_files,
+    ))
 }
 
 #[tauri::command]
 pub(crate) async fn search_code_review_content(
     project_id: Uuid,
     query: String,
+    options: Option<ContentSearchOptions>,
     state: State<'_, ReviewState>,
 ) -> Result<ContentSearchResult, String> {
-    let query = literal(&query)?;
+    let options = options.unwrap_or_default();
+    let matcher = build_matcher(&query, &options)?;
+    let include = build_glob_set(&options.include)?;
+    let exclude = build_glob_set(&options.exclude)?;
     let project = state.project(project_id)?;
     let cancellation = project.search.start()?;
     let _guard = project.search.scan_lock.lock().await;
     if cancellation.is_cancelled() {
-        return Err(UNAVAILABLE.into());
+        return Err(SEARCH_CANCELLED.into());
     }
     let scan_project = project.clone();
-    tokio::task::spawn_blocking(move || search(&scan_project, &query, &cancellation))
-        .await
-        .map_err(|_| UNAVAILABLE)?
+    tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let (limited, _, _) = run_parallel_search(
+            &scan_project,
+            &matcher,
+            include.as_ref(),
+            exclude.as_ref(),
+            &cancellation,
+            |file, _| files.push(file),
+        )?;
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(ContentSearchResult { files, limited })
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
+#[tauri::command]
+pub(crate) async fn stream_code_review_search(
+    project_id: Uuid,
+    query: String,
+    options: Option<ContentSearchOptions>,
+    on_event: Channel<ContentSearchStreamEvent>,
+    state: State<'_, ReviewState>,
+) -> Result<(), String> {
+    let options = options.unwrap_or_default();
+    let matcher = build_matcher(&query, &options)?;
+    let include = build_glob_set(&options.include)?;
+    let exclude = build_glob_set(&options.exclude)?;
+    let project = state.project(project_id)?;
+    let cancellation = project.search.start()?;
+    let _guard = project.search.scan_lock.lock().await;
+    if cancellation.is_cancelled() {
+        return Err(SEARCH_CANCELLED.into());
+    }
+    let scan_project = project.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut buffered = Vec::new();
+        let mut last_flush = Instant::now();
+        let (limited, total_matches, total_files) = run_parallel_search(
+            &scan_project,
+            &matcher,
+            include.as_ref(),
+            exclude.as_ref(),
+            &cancellation,
+            |file, delivered_matches| {
+                buffered.push(file);
+                if buffered.len() >= STREAM_BATCH_FILES
+                    || last_flush.elapsed() >= STREAM_BATCH_INTERVAL
+                {
+                    let batch = std::mem::take(&mut buffered);
+                    last_flush = Instant::now();
+                    let _ = on_event.send(ContentSearchStreamEvent::Batch {
+                        files: batch,
+                        total_matches: delivered_matches,
+                    });
+                }
+            },
+        )?;
+        if !buffered.is_empty() {
+            let _ = on_event.send(ContentSearchStreamEvent::Batch {
+                files: buffered,
+                total_matches,
+            });
+        }
+        let _ = on_event.send(ContentSearchStreamEvent::Done {
+            limited,
+            total_matches,
+            total_files,
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
 }
 
 #[cfg(all(test, not(feature = "mac-app-store")))]
@@ -265,67 +643,155 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn matches_literal_text_and_uses_reader_lines_and_utf16_columns() {
-        let query = literal("load.état(").unwrap();
-        let text = "\u{feff}😀 LOAD.ÉTAT(1)\r\nload_état(2)\r😀 load.état(3)\r\n";
-        let matches: Vec<_> = matching_lines(text, &query, 10).collect();
-        assert_eq!(matches.len(), 2);
-        assert_eq!((matches[0].line, matches[0].character), (0, 3));
-        assert_eq!((matches[1].line, matches[1].character), (2, 3));
-        assert_eq!(matches[0].matched, "LOAD.ÉTAT(");
-        assert_eq!(matches[1].after, "3)");
+    fn matches_literal_text_and_multiple_ranges_with_utf16_columns() {
+        let matcher = build_matcher("load.état(", &ContentSearchOptions::default()).unwrap();
+        let hit = build_matching_line(0, "\u{feff}😀 LOAD.ÉTAT(1) and load.état(2)\r\n", &matcher)
+            .unwrap();
+        assert_eq!((hit.line, hit.character), (0, 3));
+        assert_eq!(hit.matched, "LOAD.ÉTAT(");
+        assert_eq!(hit.ranges.len(), 2);
+        let preview = hit.preview.as_deref().unwrap();
+        let chars: Vec<char> = preview.chars().collect();
+        let first: String = chars[hit.ranges[0][0]..hit.ranges[0][1]].iter().collect();
+        let second: String = chars[hit.ranges[1][0]..hit.ranges[1][1]].iter().collect();
+        assert_eq!(first, "LOAD.ÉTAT(");
+        assert_eq!(second, "load.état(");
     }
 
     #[test]
-    fn searches_tracked_and_untracked_worktree_files_and_respects_git_ignore() {
+    fn supports_brace_globs_and_literal_path_separators() {
+        let set = build_glob_set("*.{ts,tsx}, /src/*.rs").unwrap().unwrap();
+        assert!(set.is_match("app.ts"));
+        assert!(set.is_match("nested/Component.tsx"));
+        assert!(set.is_match("src/main.rs"));
+        assert!(!set.is_match("src/nested/deep.rs"));
+        assert!(!set.is_match("readme.md"));
+    }
+
+    #[test]
+    fn searches_parallel_with_case_whole_word_regex_and_globs() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let repo = git2::Repository::init(root).unwrap();
+        let _repo = git2::Repository::init(root).unwrap();
         fs::write(root.join(".gitignore"), "cache/\n").unwrap();
-        fs::create_dir(root.join("cache")).unwrap();
-        fs::write(root.join("cache/ignored.ts"), "find me").unwrap();
-        fs::write(root.join("tracked.ts"), "previous index text").unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new("tracked.ts")).unwrap();
-        index.write().unwrap();
-        fs::write(root.join("tracked.ts"), "Find me\n  find me again").unwrap();
-        fs::write(root.join("new.py"), "first line\nfind me").unwrap();
-        fs::write(root.join("binary"), b"\0find me").unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("cache/ignored.ts"), "READ ignored").unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/guide.md"), "READ README read\n").unwrap();
+        fs::write(root.join("app.ts"), "const readValue = READ;\n").unwrap();
+        fs::write(root.join("binary.bin"), b"\0READ binary").unwrap();
+
         let project = Project::open(root.to_owned()).unwrap();
-        let result = search(
+        let opts = ContentSearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: false,
+            include: "*.md".to_owned(),
+            exclude: String::new(),
+        };
+        let matcher = build_matcher("READ", &opts).unwrap();
+        let include = build_glob_set(&opts.include).unwrap();
+        let mut files = Vec::new();
+        let (limited, total_matches, _) = run_parallel_search(
             &project,
-            &literal("find me").unwrap(),
+            &matcher,
+            include.as_ref(),
+            None,
             &CancellationToken::new(),
+            |file, _| files.push(file),
         )
         .unwrap();
-        assert!(!result.limited);
-        assert_eq!(
-            result
-                .files
-                .iter()
-                .map(|file| file.path.as_str())
-                .collect::<Vec<_>>(),
-            ["new.py", "tracked.ts"]
-        );
-        assert_eq!(result.files[0].matches[0].line, 1);
-        assert_eq!(result.files[1].matches.len(), 2);
+        assert!(!limited);
+        assert_eq!(total_matches, 1);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "docs/guide.md");
+        assert_eq!(files[0].matches[0].ranges.len(), 1);
+
+        let rx_opts = ContentSearchOptions {
+            case_sensitive: false,
+            whole_word: false,
+            regex: true,
+            include: String::new(),
+            exclude: "docs/".to_owned(),
+        };
+        let rx_matcher = build_matcher(r"read\w+", &rx_opts).unwrap();
+        let exclude = build_glob_set(&rx_opts.exclude).unwrap();
+        let mut rx_files = Vec::new();
+        let (_, _, _) = run_parallel_search(
+            &project,
+            &rx_matcher,
+            None,
+            exclude.as_ref(),
+            &CancellationToken::new(),
+            |file, _| rx_files.push(file),
+        )
+        .unwrap();
+        assert_eq!(rx_files.len(), 1);
+        assert_eq!(rx_files[0].path, "app.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_files_during_search() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "needle_secret").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("inside.txt"), "needle_inside").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            temp.path().join("link.txt"),
+        )
+        .unwrap();
+
+        let project = Project::open(temp.path().to_owned()).unwrap();
+        let matcher = build_matcher("needle", &ContentSearchOptions::default()).unwrap();
+        let mut files = Vec::new();
+        let (_, _, _) = run_parallel_search(
+            &project,
+            &matcher,
+            None,
+            None,
+            &CancellationToken::new(),
+            |file, _| files.push(file),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "inside.txt");
     }
 
     #[test]
-    fn caps_matching_lines_in_a_plain_folder_and_cancels_superseded_searches() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(
-            temp.path().join("script.js"),
-            "foobar\n".repeat(MAX_MATCHES + 1),
+    fn rejects_invalid_regex_with_specific_error_code() {
+        let err = build_matcher(
+            "[unclosed",
+            &ContentSearchOptions {
+                regex: true,
+                ..ContentSearchOptions::default()
+            },
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(err, "codeReviewInvalidRegex");
+    }
+
+    #[test]
+    fn cancels_superseded_searches_with_cancelled_code() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("script.js"), "foobar\n".repeat(10)).unwrap();
         let project = Project::open(temp.path().to_owned()).unwrap();
         let previous = project.search.start().unwrap();
         let current = project.search.start().unwrap();
-        let query = literal("foobar").unwrap();
-        assert!(search(&project, &query, &previous).is_err());
-        let result = search(&project, &query, &current).unwrap();
-        assert!(result.limited);
-        assert_eq!(result.files[0].matches.len(), MAX_MATCHES);
+        let matcher = build_matcher("foobar", &ContentSearchOptions::default()).unwrap();
+        assert_eq!(
+            run_parallel_search(&project, &matcher, None, None, &previous, |_, _| {}).unwrap_err(),
+            SEARCH_CANCELLED
+        );
+        let mut found = Vec::new();
+        let (limited, _, _) =
+            run_parallel_search(&project, &matcher, None, None, &current, |f, _| {
+                found.push(f);
+            })
+            .unwrap();
+        assert!(!limited);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].matches.len(), 10);
     }
 }

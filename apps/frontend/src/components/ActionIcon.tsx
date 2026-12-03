@@ -44,6 +44,7 @@ const paths = {
   preflight: <>{documentOutline}<path d="m8.75 13.25 2.25 2.25 4.25-4.25" /></>,
   report: <>{documentOutline}<path d="M9 12.5h6M9 16h4.5" /></>,
   folder: <path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h4l2 2h8A1.5 1.5 0 0 1 20.5 8.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18Z" />,
+  folderAdd: <><path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h4l2 2h8A1.5 1.5 0 0 1 20.5 8.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18Z" /><path d="M9.5 13h5M12 10.5v5" /></>,
   folderOpen: <path d="M3.5 18V6.5A1.5 1.5 0 0 1 5 5h4l2 2h7a1.5 1.5 0 0 1 1.5 1.5V11M3.5 18l2.6-6.1a1.5 1.5 0 0 1 1.4-.9h13a1 1 0 0 1 .9 1.4l-2.6 6.2a1.5 1.5 0 0 1-1.4.9H5A1.5 1.5 0 0 1 3.5 18Z" />,
   document: documentOutline,
   documentAdd: <>{documentOutline}<path d="M9 14h6m-3-3v6" /></>,

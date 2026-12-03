@@ -1,4 +1,8 @@
-import type { CodeReviewPlatform } from "./code-review";
+import type {
+  CodeContentSearchStreamEvent,
+  CodeReviewPlatform,
+  CodeWorkspaceChangeEvent,
+} from "./code-review";
 import type { HostTunnelRuntime, OpsPlatform } from "./ops";
 import type { TerminalPlatform, TerminalStreamEvent } from "./terminal";
 import { Channel } from "@tauri-apps/api/core";
@@ -111,6 +115,8 @@ export class TauriPlatform implements NodalStudioPlatform {
     },
     changes: (projectId) => invoke("refresh_code_review", { projectId }),
     gitRevision: (projectId) => invoke("code_review_git_revision", { projectId }),
+    subscribeWorkspaceChanges: (callback) =>
+      listen<CodeWorkspaceChangeEvent>("code-review:workspace-changed", (event) => callback(event.payload)),
     switchWorktree: (projectId, path) => invoke("switch_code_review_worktree", { projectId, path }),
     branchFile: (projectId, path) => invoke("read_code_review_branch_file", { projectId, path }),
     updateBaseline: (projectId) => invoke("update_code_review_baseline", { projectId }),
@@ -124,7 +130,12 @@ export class TauriPlatform implements NodalStudioPlatform {
     entryAbsolutePath: (projectId, path) => invoke("code_review_entry_absolute_path", { projectId, path }),
     readMedia: (projectId, path) => invoke("read_code_review_media", { projectId, path }),
     paths: (projectId) => invoke("list_code_review_paths", { projectId }),
-    searchContent: (projectId, query) => invoke("search_code_review_content", { projectId, query }),
+    searchContent: (projectId, query, options) => invoke("search_code_review_content", { projectId, query, options }),
+    streamSearchContent: (projectId, query, options, onEvent) => {
+      const channel = new Channel<CodeContentSearchStreamEvent>();
+      channel.onmessage = onEvent;
+      return invoke("stream_code_review_search", { projectId, query, options, onEvent: channel });
+    },
     resolveFilePath: (projectId, path, cwd) => invoke("resolve_code_review_file_path", { projectId, path, cwd }),
     file: (projectId, path, compareFile, comparison, previous) => invoke("read_code_review_file", { projectId, path, compareFile, comparison, previous }),
     extensions: {

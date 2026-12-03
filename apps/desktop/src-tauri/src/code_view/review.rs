@@ -45,7 +45,6 @@ const MAX_ENTRIES: usize = 2_000;
 const MAX_COMPACT_SEGMENTS: usize = 16;
 const MAX_COMPACT_LOOKAHEAD: usize = 256;
 const MAX_CHANGES: usize = 1_000;
-pub(super) const MAX_QUICK_OPEN_ENTRIES: usize = 30_000;
 pub(super) const UNAVAILABLE: &str = "codeReviewUnavailable";
 pub(super) const STALE: &str = "codeReviewStale";
 const LANGUAGE_OFFLINE: &str = "codeReviewLanguageOffline";
@@ -159,6 +158,8 @@ pub(super) struct Project {
     identity: RootIdentity,
     changes: Mutex<ReviewChanges>,
     languages: Mutex<ProjectLanguages>,
+    watcher: Mutex<ProjectWatcher>,
+    pub(super) file_index: Arc<super::file_index::FileIndex>,
     pub(super) search: super::search::SearchSession,
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     pub(super) eslint: super::eslint::EslintSession,
@@ -168,6 +169,13 @@ pub(super) struct Project {
         not(feature = "mac-app-store")
     ))]
     pub(super) debugger: super::python_debug::DebugSession,
+}
+
+#[derive(Default)]
+struct ProjectWatcher {
+    active: Option<super::watcher::WorkspaceWatcher>,
+    starting: bool,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -528,6 +536,7 @@ impl ReviewSession {
                 languages.closed = true;
                 languages.stop();
             }
+            old.stop_watcher();
             old.search.cancel();
             #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
             old.eslint.close();
@@ -545,6 +554,10 @@ impl Drop for Project {
     fn drop(&mut self) {
         if let Ok(languages) = self.languages.get_mut() {
             languages.stop();
+        }
+        if let Ok(watcher) = self.watcher.get_mut() {
+            watcher.closed = true;
+            watcher.active = None;
         }
     }
 }
@@ -589,6 +602,7 @@ impl Project {
             baseline: baseline.commit.map(|id| id.to_string()),
             git,
         };
+        let file_index = Arc::new(super::file_index::FileIndex::new(root.clone()));
         Ok(Self {
             info,
             root,
@@ -599,6 +613,8 @@ impl Project {
                 ..ReviewChanges::default()
             }),
             languages: Mutex::default(),
+            watcher: Mutex::default(),
+            file_index,
             search: super::search::SearchSession::default(),
             #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
             eslint: super::eslint::EslintSession::default(),
@@ -619,6 +635,83 @@ impl Project {
 
     pub(super) fn directory(&self) -> Result<Repository, String> {
         Repository::open_directory(&self.root, Some(&self.identity)).map(|(directory, _)| directory)
+    }
+
+    fn stop_watcher(&self) {
+        let taken = self.watcher.lock().ok().and_then(|mut watcher| {
+            watcher.closed = true;
+            watcher.starting = false;
+            watcher.active.take()
+        });
+        if let Some(active) = taken {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || drop(active));
+            } else {
+                drop(active);
+            }
+        }
+    }
+
+    fn start_watcher(self: &Arc<Self>, app: &AppHandle) {
+        {
+            let Ok(mut slot) = self.watcher.lock() else {
+                return;
+            };
+            if slot.closed || slot.starting || slot.active.is_some() {
+                return;
+            }
+            slot.starting = true;
+        }
+        let project = Arc::clone(self);
+        let app = app.clone();
+        tokio::spawn(async move {
+            let project_for_start = Arc::clone(&project);
+            let started = tokio::task::spawn_blocking(move || {
+                let git_dirs = if matches!(project_for_start.info.git, GitState::Folder) {
+                    (None, None)
+                } else if let Ok(directory) = project_for_start.directory()
+                    && let Ok(repo) = open_git(&directory, &project_for_start.root)
+                {
+                    (
+                        Some(repo.path().to_path_buf()),
+                        Some(repo.commondir().to_path_buf()),
+                    )
+                } else {
+                    (None, None)
+                };
+                project_for_start
+                    .file_index
+                    .set_common_dir(git_dirs.1.clone());
+                project_for_start.file_index.warm_up();
+                super::watcher::WorkspaceWatcher::start(
+                    project_for_start.info.id,
+                    &project_for_start.root,
+                    git_dirs.0,
+                    git_dirs.1,
+                    Arc::clone(&project_for_start.file_index),
+                    app,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let stale = {
+                let Ok(mut slot) = project.watcher.lock() else {
+                    return;
+                };
+                slot.starting = false;
+                if slot.closed || slot.active.is_some() {
+                    started
+                } else {
+                    slot.active = started;
+                    None
+                }
+            };
+            if let Some(unused) = stale {
+                let _ = tokio::task::spawn_blocking(move || drop(unused)).await;
+            }
+        });
     }
 
     fn resume_language_services(self: &Arc<Self>, app: &AppHandle) {
@@ -1712,6 +1805,7 @@ pub(crate) async fn choose_code_review_project(
     })
     .await?;
     project.resume_language_services(&app);
+    project.start_watcher(&app);
     Ok(Some(project.info.clone()))
 }
 
@@ -1868,6 +1962,7 @@ pub(crate) async fn open_saved_code_review_project(
     })
     .await?;
     project.resume_language_services(&app);
+    project.start_watcher(&app);
     Ok(project.info.clone())
 }
 
@@ -1908,9 +2003,14 @@ pub(crate) async fn remove_code_review_project(
 
 #[tauri::command]
 pub(crate) async fn get_code_review_project(
+    app: AppHandle,
     state: State<'_, ReviewState>,
 ) -> Result<Option<ProjectInfo>, String> {
-    Ok(state.current()?.map(|project| project.info.clone()))
+    let current = state.current()?;
+    if let Some(project) = &current {
+        project.start_watcher(&app);
+    }
+    Ok(current.map(|project| project.info.clone()))
 }
 
 #[tauri::command]
@@ -1974,6 +2074,7 @@ pub(crate) async fn switch_code_review_worktree(
     })
     .await?;
     project.resume_language_services(&app);
+    project.start_watcher(&app);
     Ok(project.info.clone())
 }
 
@@ -2012,6 +2113,10 @@ pub(crate) async fn change_code_review_index(
         .map_err(|_| UNAVAILABLE)?
 }
 
+fn entry_parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
 #[tauri::command]
 pub(crate) async fn restore_code_review_files(
     project_id: Uuid,
@@ -2019,9 +2124,18 @@ pub(crate) async fn restore_code_review_files(
     state: State<'_, ReviewState>,
 ) -> Result<RestoreResult, String> {
     let project = state.project(project_id)?;
-    tokio::task::spawn_blocking(move || project.restore_worktree(&input))
-        .await
-        .map_err(|_| UNAVAILABLE)?
+    tokio::task::spawn_blocking(move || {
+        let result = project.restore_worktree(&input)?;
+        let dirs: Vec<&str> = input
+            .files
+            .iter()
+            .map(|entry| entry_parent_dir(&entry.path))
+            .collect();
+        project.file_index.reconcile_dirs(&dirs);
+        Ok(result)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
 }
 
 #[tauri::command]
@@ -2048,7 +2162,9 @@ pub(crate) async fn create_code_review_entry(
     let project = state.project(project_id)?;
     tokio::task::spawn_blocking(move || {
         let root = project.directory()?;
-        create_review_entry(&root.dir, &directory, &name, kind)
+        let created = create_review_entry(&root.dir, &directory, &name, kind)?;
+        project.file_index.reconcile_dirs(&[directory.as_str()]);
+        Ok(created)
     })
     .await
     .map_err(|_| UNAVAILABLE)?
@@ -2064,7 +2180,13 @@ pub(crate) async fn rename_code_review_entry(
     let project = state.project(project_id)?;
     tokio::task::spawn_blocking(move || {
         let root = project.directory()?;
-        rename_review_entry(&root.dir, &path, &new_name)
+        let next = rename_review_entry(&root.dir, &path, &new_name)?;
+        project.file_index.reconcile_dirs(&[
+            entry_parent_dir(&path),
+            entry_parent_dir(&next),
+            &path,
+        ]);
+        Ok(next)
     })
     .await
     .map_err(|_| UNAVAILABLE)?
@@ -2079,7 +2201,11 @@ pub(crate) async fn delete_code_review_entry(
     let project = state.project(project_id)?;
     tokio::task::spawn_blocking(move || {
         let root = project.directory()?;
-        delete_review_entry(&root.dir, &path)
+        delete_review_entry(&root.dir, &path)?;
+        project
+            .file_index
+            .reconcile_dirs(&[entry_parent_dir(&path), &path]);
+        Ok(())
     })
     .await
     .map_err(|_| UNAVAILABLE)?
@@ -2095,7 +2221,13 @@ pub(crate) async fn move_code_review_entry(
     let project = state.project(project_id)?;
     tokio::task::spawn_blocking(move || {
         let root = project.directory()?;
-        move_review_entry(&root.dir, &source_path, &target_directory)
+        let next = move_review_entry(&root.dir, &source_path, &target_directory)?;
+        project.file_index.reconcile_dirs(&[
+            entry_parent_dir(&source_path),
+            target_directory.as_str(),
+            &source_path,
+        ]);
+        Ok(next)
     })
     .await
     .map_err(|_| UNAVAILABLE)?
@@ -2275,94 +2407,8 @@ pub(crate) struct ProjectPaths {
 }
 
 fn project_paths(project: &Project) -> Result<ProjectPaths, String> {
-    let directory = project.directory()?;
-    if let Ok(repo) = open_git(&directory, &project.root)
-        && let Ok(index) = repo.index()
-        && !index.is_empty()
-    {
-        return Ok(indexed_paths(&index));
-    }
-    Ok(walk_project_paths(&directory))
-}
-
-pub(super) fn indexed_paths(index: &git2::Index) -> ProjectPaths {
-    let mut paths = Vec::new();
-    for entry in index.iter().take(MAX_QUICK_OPEN_ENTRIES) {
-        if matches!(entry.mode, 0o100_644 | 0o100_755 | 0o100_664)
-            && let Ok(path) = std::str::from_utf8(&entry.path)
-            && review_relative_path(path, false).is_ok()
-        {
-            paths.push(path.to_owned());
-        }
-    }
-    paths.dedup();
-    ProjectPaths {
-        paths,
-        limited: index.len() > MAX_QUICK_OPEN_ENTRIES,
-    }
-}
-
-pub(super) fn walk_project_paths(directory: &Repository) -> ProjectPaths {
-    let mut paths = Vec::new();
-    let Ok(root_dir) = directory.dir.try_clone() else {
-        return ProjectPaths {
-            paths,
-            limited: true,
-        };
-    };
-    let mut folders = vec![(root_dir, String::new())];
-    let mut visited = 0;
-    let mut limited = false;
-    'scan: while let Some((folder, prefix)) = folders.pop() {
-        let Ok(entries) = folder.entries() else {
-            limited = true;
-            continue;
-        };
-        for entry in entries {
-            visited += 1;
-            if visited > MAX_QUICK_OPEN_ENTRIES {
-                limited = true;
-                break 'scan;
-            }
-            let Ok(entry) = entry else {
-                limited = true;
-                continue;
-            };
-            let Ok(name) = entry.file_name().into_string() else {
-                limited = true;
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            let path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if review_relative_path(&path, false).is_err() {
-                limited = true;
-                continue;
-            }
-            let Ok(kind) = entry.file_type() else {
-                limited = true;
-                continue;
-            };
-            if kind.is_file() {
-                paths.push(path);
-            } else if kind.is_dir()
-                && !matches!(name.as_str(), "node_modules" | "target" | "__pycache__")
-            {
-                if let Ok(child) = folder.open_dir_nofollow(&name) {
-                    folders.push((child, path));
-                } else {
-                    limited = true;
-                }
-            }
-        }
-    }
-    paths.sort_unstable();
-    ProjectPaths { paths, limited }
+    let _directory = project.directory()?;
+    Ok(project.file_index.snapshot())
 }
 
 #[tauri::command]

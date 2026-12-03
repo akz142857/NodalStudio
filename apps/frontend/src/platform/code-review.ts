@@ -152,7 +152,21 @@ export interface CodeSearchMatch extends CodeDefinitionPosition {
   before: string;
   matched: string;
   after: string;
+  preview?: string;
+  ranges?: [number, number][];
 }
+
+export interface CodeContentSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  include?: string;
+  exclude?: string;
+}
+
+export type CodeContentSearchStreamEvent =
+  | { kind: "batch"; files: { path: string; matches: CodeSearchMatch[] }[]; totalMatches: number }
+  | { kind: "done"; limited: boolean; totalMatches: number; totalFiles: number };
 
 export interface CodeContentSearchResult {
   files: { path: string; matches: CodeSearchMatch[] }[];
@@ -244,6 +258,15 @@ export interface CodeEslintPlatform {
 
 export type CodeNewEntryKind = "file" | "folder";
 
+export interface CodeWorkspaceChangeEvent {
+  projectId: string;
+  overflow: boolean;
+  dirtyDirs: string[];
+  dirtyFiles: string[];
+  gitChanged: boolean;
+  worktreesChanged: boolean;
+}
+
 export interface CodeReviewPlatform {
   current(): Promise<CodeReviewProject | null>;
   choose(): Promise<CodeReviewProject | null>;
@@ -254,6 +277,7 @@ export interface CodeReviewPlatform {
   };
   changes(projectId: string): Promise<CodeReviewChanges>;
   gitRevision?(this: void, projectId: string): Promise<string>;
+  subscribeWorkspaceChanges?(this: void, callback: (event: CodeWorkspaceChangeEvent) => void): Promise<() => void>;
   switchWorktree?(projectId: string, path: string): Promise<CodeReviewProject>;
   branchFile?(projectId: string, path: string): Promise<CodeReviewDocument>;
   updateBaseline?(this: void, projectId: string): Promise<CodeReviewChanges>;
@@ -267,7 +291,14 @@ export interface CodeReviewPlatform {
   entryAbsolutePath?(projectId: string, path: string): Promise<string>;
   readMedia?(this: void, projectId: string, path: string): Promise<CodeReviewMedia>;
   paths?(this: void, projectId: string): Promise<{ paths: string[]; limited: boolean }>;
-  searchContent?(projectId: string, query: string): Promise<CodeContentSearchResult>;
+  searchContent?(projectId: string, query: string, options?: CodeContentSearchOptions): Promise<CodeContentSearchResult>;
+  streamSearchContent?(
+    this: void,
+    projectId: string,
+    query: string,
+    options: CodeContentSearchOptions,
+    onEvent: (event: CodeContentSearchStreamEvent) => void,
+  ): Promise<void>;
   resolveFilePath?(this: void, projectId: string, path: string, cwd?: string): Promise<string | null>;
   file(projectId: string, path: string, compareFile: boolean, comparison?: CodeChangeComparison, previous?: boolean): Promise<CodeReviewDocument>;
   eslint?: CodeEslintPlatform;
