@@ -923,10 +923,12 @@ function SettingsContent({
               {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.localAdaptation")}>
                 <ToggleRow label={t("settings.localAdaptationEnabled")} description={t("settings.localAdaptationDescription")}
                   checked={app.privacy.localAdaptation} onChange={(localAdaptation) => void saveApp((current) => ({ ...current, privacy: { ...current.privacy, localAdaptation } }))} />
-                <Button type="button" onClick={() => void runOperation(async () => {
-                  await resetLocalAdaptation();
-                  setOperationMessage(t("settings.localAdaptationCleared"));
-                })}>{t("settings.resetLocalAdaptation")}</Button>
+                <div className="setting-row search-setting-action">
+                  <Button size="small" onClick={() => void runOperation(async () => {
+                    await resetLocalAdaptation();
+                    setOperationMessage(t("settings.localAdaptationCleared"));
+                  })}>{t("settings.resetLocalAdaptation")}</Button>
+                </div>
               </SettingsGroup>}
               {personalAliasesAvailable && <SettingsGroup title={t("settings.personalSearchAliases")}>
                 <PersonalAliasSettings profiles={dataSources} platform={platform} activeSourceId={activeSourceId} />

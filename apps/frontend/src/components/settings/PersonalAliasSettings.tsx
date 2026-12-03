@@ -8,10 +8,15 @@ import {
   aliasQueryKey, copyPersonalAliases, deletePersonalAlias, savePersonalAlias, usePersonalAliases, type PersonalAlias,
 } from "../../platform/search-aliases";
 import { PersonalAliasDialog } from "../PersonalAliasDialog";
+import { SelectRow } from "./SettingsControls";
 
 function displayKey(key: string): string {
   try { return (JSON.parse(key) as string[]).join("."); }
   catch { return key; }
+}
+
+function databaseOption({ id, displayName, database }: DataSourceProfile): [string, string] {
+  return [id, database && database !== displayName ? `${displayName} · ${database}` : displayName];
 }
 
 function copyTableKey(key: string, source?: DataSourceProfile, target?: DataSourceProfile) {
@@ -48,13 +53,11 @@ export function PersonalAliasSettings({ profiles, platform, activeSourceId }: {
   const sources = profiles.filter((item) => item.databaseType === "sqlite" || Boolean(item.database));
   const [selection, setSelection] = useState(activeSourceId ?? "");
   const sourceId = sources.some(({ id }) => id === selection) ? selection : sources[0]?.id;
-  return <div className="personal-alias-settings">
-    <label>{t("searchAlias.database")}<select className="ds-select" value={sourceId ?? ""} onChange={(event) => setSelection(event.target.value)}>
-      {!sources.length && <option value="">{t("searchAlias.chooseDatabase")}</option>}
-      {sources.map((source) => <option key={source.id} value={source.id}>{source.displayName} · {source.database}</option>)}
-    </select></label>
+  return <>
+    <SelectRow label={t("searchAlias.database")} value={sourceId ?? ""} onChange={setSelection}
+      disabled={!sources.length} options={sources.length ? sources.map(databaseOption) : [["", t("searchAlias.chooseDatabase")]]} />
     {sourceId && <AliasList key={sourceId} sourceId={sourceId} sources={sources} platform={platform} />}
-  </div>;
+  </>;
 }
 
 function AliasList({ sourceId, sources, platform }: { sourceId: string; sources: DataSourceProfile[]; platform: NodalStudioPlatform }) {
@@ -77,6 +80,7 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
   const targetKeys = new Map(target.data?.schemas.flatMap((schema) => schema.tables).map((table) => [objectId(table.key), objectLabel(table.key)]) ?? []);
   const conflicts = new Set(targetAliases.data?.map((record) => record.normalizedAlias));
   const records = aliases.data ?? [];
+  const otherSources = sources.filter(({ id }) => id !== sourceId);
   const copyRows = records.map((record) => ({
     record,
     table: targetKeys.get(copyTableKey(record.tableKey, sourceProfile, targetProfile)),
@@ -109,47 +113,44 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
   }
 
   return <>
-    <div className="setting-action-row">
+    <div className="setting-row search-setting-action">
       <Button size="small" disabled={!snapshot.data || busy} onClick={() => setAdd(true)}>{t("searchAlias.add")}</Button>
     </div>
-    {aliases.isError || snapshot.isError ? <p role="alert">{t("searchAlias.unavailable")}</p> : null}
-    {error && <p role="alert">{error}</p>}
-    {message && <p role="status">{message}</p>}
-    {aliases.isSuccess && !records.length && <p>{t("searchAlias.noAliases")}</p>}
-    <ul>{records.map((record) => <li key={record.recordKey}>
+    {aliases.isError || snapshot.isError ? <p className="setting-inline-note" role="alert">{t("searchAlias.unavailable")}</p> : null}
+    {error && <p className="setting-inline-note" role="alert">{error}</p>}
+    {message && <p className="setting-inline-note" role="status">{message}</p>}
+    {aliases.isSuccess && !records.length && <p className="setting-inline-note">{t("searchAlias.noAliases")}</p>}
+    {records.length > 0 && <ul className="personal-alias-list" role="list">{records.map((record) => <li className="setting-row personal-alias-row" key={record.recordKey}>
       <span>{editing?.key === record.recordKey
         ? <input aria-label={t("searchAlias.alias")} className="ds-input" value={editing.text}
           onChange={(event) => setEditing({ key: record.recordKey, text: event.target.value })} disabled={busy} />
         : <strong>{record.alias}</strong>}
         <small>{displayKey(record.tableKey)}{!record.enabled && ` · ${t("settings.off")}`}</small></span>
-      <div className="personal-alias-actions">
+      <div className="setting-action-row personal-alias-row-actions">
         {editing?.key === record.recordKey ? <>
-          <Button size="small" disabled={busy || !editing.text.trim()} onClick={() => update(record, editing.text, record.enabled)}>{t("settings.save")}</Button>
+          <Button size="small" variant="primary" disabled={busy || !editing.text.trim()} onClick={() => update(record, editing.text, record.enabled)}>{t("settings.save")}</Button>
           <Button size="small" disabled={busy} onClick={() => setEditing(undefined)}>{t("searchAlias.cancel")}</Button>
         </> : <>
           <Button size="small" disabled={busy || !snapshot.data} onClick={() => setEditing({ key: record.recordKey, text: record.alias })}>{t("searchAlias.edit")}</Button>
           <Button size="small" disabled={busy || !snapshot.data} onClick={() => update(record, record.alias, !record.enabled)}>{t(record.enabled ? "searchAlias.disable" : "searchAlias.enable")}</Button>
-          <Button size="small" disabled={busy} onClick={() => void manage(() => deletePersonalAlias(sourceId, record.recordKey))}>{t("searchAlias.delete")}</Button>
+          <Button size="small" variant="danger" disabled={busy} onClick={() => void manage(() => deletePersonalAlias(sourceId, record.recordKey))}>{t("searchAlias.delete")}</Button>
         </>}
       </div>
-    </li>)}</ul>
-    {records.length > 0 && sources.some(({ id }) => id !== sourceId) && <>
-      <label>{t("searchAlias.copyTo")}<select className="ds-select" value={destination} onChange={(event) => {
-        setDestination(event.target.value); setCopyTarget(""); setSelected(new Set());
-      }}>
-        <option value="">{t("searchAlias.chooseDatabase")}</option>
-        {sources.filter(({ id }) => id !== sourceId).map((source) => <option key={source.id} value={source.id}>{source.displayName} · {source.database}</option>)}
-      </select></label>
-      <div className="setting-action-row"><Button size="small" disabled={!destination || busy} onClick={() => {
+    </li>)}</ul>}
+    {records.length > 0 && otherSources.length > 0 && <>
+      <SelectRow label={t("searchAlias.copyTo")} value={destination} onChange={(value) => {
+        setDestination(value); setCopyTarget(""); setSelected(new Set());
+      }} options={[["", t("searchAlias.chooseDatabase")], ...otherSources.map(databaseOption)]} />
+      <div className="setting-row search-setting-action"><Button size="small" disabled={!destination || busy} onClick={() => {
         if (destination === copyTarget) { void target.refetch(); void targetAliases.refetch(); }
         setCopyTarget(destination); setSelected(new Set()); setMessage(""); setError("");
       }}>{t("searchAlias.previewCopy")}</Button></div>
       {copyTarget && <section className="personal-alias-copy-list" aria-label={t("searchAlias.previewCopy")}>
-        {targetProfile?.environment === "production" && <p role="status">{t("searchAlias.productionCopy")}</p>}
-        {target.isError || targetAliases.isError ? <p role="alert">{t("searchAlias.unavailable")}</p> : null}
+        {targetProfile?.environment === "production" && <p className="setting-inline-note" role="status">{t("searchAlias.productionCopy")}</p>}
+        {target.isError || targetAliases.isError ? <p className="setting-inline-note" role="alert">{t("searchAlias.unavailable")}</p> : null}
         {target.isSuccess && targetAliases.isSuccess && <>
-          <ul>{copyRows.map(({ record, table, conflict }) => {
-            return <li key={record.recordKey}><label><input type="checkbox" checked={selected.has(record.recordKey)}
+          <ul className="personal-alias-list" role="list">{copyRows.map(({ record, table, conflict }) => {
+            return <li key={record.recordKey}><label className="setting-row setting-static personal-alias-copy-row"><input type="checkbox" checked={selected.has(record.recordKey)}
               disabled={busy || !table || conflict} onChange={(event) => setSelected((current) => {
                 const next = new Set(current);
                 if (event.target.checked) next.add(record.recordKey);
@@ -159,7 +160,7 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
                 {table ?? t("searchAlias.missingTable")}{conflict && ` · ${t("searchAlias.copyConflict")}`}
               </small></span></label></li>;
           })}</ul>
-          <Button size="small" disabled={busy || !target.data || !chosen.length} onClick={() => {
+          <div className="setting-row search-setting-action"><Button size="small" variant="primary" disabled={busy || !target.data || !chosen.length} onClick={() => {
             const model = target.data;
             if (!model) return;
             void manage(async () => {
@@ -168,7 +169,7 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
               setCopyTarget("");
               setSelected(new Set());
             });
-          }}>{t("searchAlias.copySelected")}</Button>
+          }}>{t("searchAlias.copySelected")}</Button></div>
         </>}
       </section>}
     </>}
