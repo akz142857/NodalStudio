@@ -7,7 +7,7 @@
 .query-result-limit { color: var(--ds-warning); }
 .query-standard-actions { display: flex; gap: 4px; flex: none; }
 .query-result-actions { margin-left: auto; gap: 4px; }
-.query-result-tools button, .result-export-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; border: 1px solid transparent; border-radius: var(--ds-radius-control); background: transparent; color: var(--ds-secondary); padding: 4px 8px; font: inherit; font-weight: 500; cursor: pointer; }
+.query-result-tools button, .result-export-dialog button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; border: 1px solid transparent; border-radius: var(--ds-radius-control); background: transparent; color: var(--ds-secondary); padding: 4px 8px; font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .query-result-tools button svg { width: 15px; height: 15px; flex: none; }
 .query-result-tools button:hover { background: var(--ds-hover); color: var(--ds-text); }
 .query-result-tools button[aria-pressed="true"] { background: var(--ds-accent-soft); color: var(--ds-accent); }

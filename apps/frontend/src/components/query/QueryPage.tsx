@@ -103,6 +103,8 @@ interface QueryPageProps {
   ddlTarget?: SchemaDdlTarget;
   connectionEnvironment?: ConnectionEnvironment;
   readOnlyLock?: boolean;
+  connectionReadOnlyLock?: boolean;
+  globalReadOnlyLocked?: boolean;
   writeMode?: boolean;
   onWriteModeChange?: (writeMode: boolean) => void;
   onSchemaDdlCommitted?: (target: SchemaDdlTarget, capture?: CaptureSnapshotResult) => void;
@@ -118,7 +120,7 @@ interface QueryPageProps {
   onOpenSqlFromCanvas?: (sql: string, options?: { title?: string; origin?: DraftOrigin; turnId?: string }) => void;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, readOnlyLock = false, writeMode, onWriteModeChange, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, readOnlyLock = false, connectionReadOnlyLock, globalReadOnlyLocked = false, writeMode, onWriteModeChange, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
   const { t: bt } = useI18n();
   const seedId = draftSeed?.sourceId === snapshot?.sourceId && draftSeed?.snapshotId === snapshot?.id
     ? draftSeed?.id : undefined;
@@ -959,7 +961,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     void run(key === "r" && event.shiftKey ? editorRef.current?.getCurrentStatementSql() ?? "" : editorRef.current?.getExecutableSql() ?? "");
   }}>
     <header className="query-toolbar">
-      <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={readOnlyLock} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
+      <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={connectionReadOnlyLock ?? (readOnlyLock && !globalReadOnlyLocked)} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
       <div className="query-toolbar-actions">
         {showExecutionModeSwitch ? (
           <div className="query-mode-switch" role="group" aria-label={bt("writeSql.modeLabel")} data-write-mode={effectiveWriteMode || undefined}>
@@ -981,11 +983,13 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
               aria-pressed={effectiveWriteMode}
               disabled={executing || classifyingWrite || readOnlyLock || !liveWriteTarget}
               title={
-                readOnlyLock
-                  ? bt("connectionSafety.readOnlyLockWriteSqlBlocked")
-                  : !liveWriteTarget
-                    ? bt("writeSql.targetUnavailable")
-                    : bt("writeSql.modeWriteTitle")
+                globalReadOnlyLocked && !(connectionReadOnlyLock ?? false)
+                  ? bt("globalReadOnly.writeSqlTabTooltip")
+                  : readOnlyLock
+                    ? bt("connectionSafety.readOnlyLockWriteSqlBlocked")
+                    : !liveWriteTarget
+                      ? bt("writeSql.targetUnavailable")
+                      : bt("writeSql.modeWriteTitle")
               }
               onClick={() => setExecutionWriteMode(true)}
             >

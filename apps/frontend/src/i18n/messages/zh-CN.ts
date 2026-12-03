@@ -5305,4 +5305,5 @@ export const zhCN = {
   "globalReadOnly.settingsLabel": "数据库全局只读模式",
   "globalReadOnly.settingsDescription": "默认开启，在最高层拦截全部连接的写 SQL、表数据编辑、DDL 变更与建库操作。关闭仅对本次会话生效，重启软件后自动恢复为全局只读。",
   "globalReadOnly.settingsPolicyNote": "已由组织策略（{value0}）强制锁定，无法在本机关闭。",
+  "globalReadOnly.writeSqlTabTooltip": "已开启全局只读模式。请先点击上方「本次会话解锁」后，再将此 SQL 标签页切换为读写模式。",
 } as const satisfies Record<keyof typeof en, string>;

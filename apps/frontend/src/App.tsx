@@ -113,6 +113,32 @@ const RIGHT_PANEL_DEFAULT: PanelPreference = { expanded: false, width: 280 };
 const LEFT_PANEL_LIMITS = { min: 220, max: 480 };
 const RIGHT_PANEL_LIMITS = { min: 240, max: 520 };
 
+type PersistedWorkspaceMode = "code" | "agents" | "terminal" | "explore" | "database";
+const LAST_WORKSPACE_MODE_KEY = "nodalstudio:last-workspace-mode";
+
+function parsePersistedWorkspaceMode(raw?: string | null): PersistedWorkspaceMode | undefined {
+  if (raw === "code" || raw === "agents" || raw === "terminal" || raw === "explore" || raw === "database") return raw;
+  if (raw === "query") return "database";
+  if (raw === "changes" || raw === "history") return "explore";
+  return undefined;
+}
+
+function readSavedWorkspaceMode(): PersistedWorkspaceMode | undefined {
+  try {
+    return parsePersistedWorkspaceMode(localStorage.getItem(LAST_WORKSPACE_MODE_KEY));
+  } catch {
+    return undefined;
+  }
+}
+
+function writeSavedWorkspaceMode(next: PersistedWorkspaceMode) {
+  try {
+    localStorage.setItem(LAST_WORKSPACE_MODE_KEY, next);
+  } catch {
+    /* Optional navigation preference; app settings persistence is authoritative. */
+  }
+}
+
 const emptySemantics: SemanticBundle = {
   annotations: [],
   orphanedAnnotations: [],
@@ -134,10 +160,9 @@ export function App() {
   const [historyPreview, setHistoryPreview] = useState(false);
   const latestWorkspace = useRef<{ snapshot: DatabaseSnapshot; view?: SavedView } | undefined>(undefined);
   const [changeSet, setChangeSet] = useState<SchemaChangeSet>();
-  const [mode, setMode] = useState<ViewMode>("explore");
+  const [explicitMode, setMode] = useState<ViewMode | undefined>(undefined);
   const [modelSubView, setModelSubView] = useState<"er" | "ontology">("er");
   const [workbenchStore] = useState(createDatabaseWorkbenchStore);
-  const viewMode = mode === "changes" ? "explore" : mode;
   const [preflightOpen, restorePreflightOpen] = useState(false);
   const [preflightMounted, setPreflightMounted] = useState(false);
   const [preflightDetailsExpanded, setPreflightDetailsExpanded] = useState(true);
@@ -280,6 +305,19 @@ export function App() {
     queryKey: ["runtime-info"],
     queryFn: () => platform.getRuntimeInfo(),
   });
+  const startupModeReady = settingsLoaded && runtime.data?.kind === "desktop";
+  const hasHashDeepLink = Boolean(window.location.hash && window.location.hash !== "#" && window.location.hash !== "#/");
+  const initialWorkspaceMode: ViewMode = (() => {
+    if (!startupModeReady || hasHashDeepLink) return "explore";
+    const desktopHasCode = Boolean(platform.codeReview);
+    const desktopHasTerminal = Boolean(platform.terminal && runtime.data?.terminalAvailable);
+    const preferred = readSavedWorkspaceMode() ?? parsePersistedWorkspaceMode(settings.app.general.lastViewMode) ?? "code";
+    if (preferred === "code") return desktopHasCode ? "code" : "explore";
+    if (preferred === "terminal") return desktopHasTerminal ? "terminal" : (desktopHasCode ? "code" : "explore");
+    return preferred;
+  })();
+  const mode: ViewMode = explicitMode ?? initialWorkspaceMode;
+  const viewMode = mode === "changes" ? "explore" : mode;
   const connectionFolder = useQuery({
     queryKey: ["connection-folder-status"],
     queryFn: () => platform.getConnectionFolderStatus(),
@@ -959,14 +997,14 @@ export function App() {
         if (!candidate || !isCurrent()) return;
         if (candidate.effective.source?.refresh.autoConnect) {
           const result = await platform.capturePostgresSnapshot(candidate.profile.id, "background");
-          if (isCurrent()) handleCapture(result);
+          if (isCurrent()) handleCapture(result, true);
         } else {
           // Reopening a workspace is a local read. Live introspection is opt-in.
           const [latestId] = await platform.listRecentSnapshotIds(candidate.profile.id);
           if (!isCurrent()) return;
           if (!latestId) throw new Error(translate("navigation.noSavedModelIsAvailableEditTheConnection"));
           const saved = await platform.getSnapshot(latestId);
-          if (isCurrent()) handleCapture({ snapshot: saved, stored: false, changeSet: null });
+          if (isCurrent()) handleCapture({ snapshot: saved, stored: false, changeSet: null }, true);
         }
       })
       .catch((reason: unknown) => {
@@ -975,17 +1013,19 @@ export function App() {
   }, [dataSources, handleCapture, runtime.data?.kind, settings.app.general.lastSourceId, settings.app.general.reopenLastWorkspace, settings.app.general.startPage, settingsLoaded, snapshot, translate]);
 
   useEffect(() => {
-    if (!settingsLoaded || runtime.data?.kind !== "desktop" || !snapshot) return;
-    const lastViewMode = viewMode === "code" || viewMode === "terminal" || viewMode === "agents" ? "explore" : viewMode;
+    if (!startupModeReady) return;
+    writeSavedWorkspaceMode(viewMode);
+    const nextSourceId = snapshot ? snapshot.sourceId : settings.app.general.lastSourceId;
+    const lastViewMode = viewMode;
     if (
-      settings.app.general.lastSourceId === snapshot.sourceId &&
+      settings.app.general.lastSourceId === nextSourceId &&
       settings.app.general.lastViewMode === lastViewMode
     ) return;
     const next = {
       ...settings.app,
       general: {
         ...settings.app.general,
-        lastSourceId: snapshot.sourceId,
+        lastSourceId: nextSourceId,
         lastViewMode,
       },
     };
@@ -1011,7 +1051,7 @@ export function App() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [viewMode, runtime.data?.kind, settings.app, settingsLoaded, snapshot, translate]);
+  }, [viewMode, startupModeReady, settings.app, snapshot, translate]);
 
   useEffect(() => {
     if (!settings.app.general.confirmBeforeQuit || refreshState !== "refreshing") return;
@@ -1551,6 +1591,7 @@ export function App() {
   ];
 
   function switchWorkspace(next: Exclude<ViewMode, "changes">) {
+    writeSavedWorkspaceMode(next);
     if (next === "database" && snapshot) {
       const stack = workbenchStore.getState().ensureSource(snapshot.sourceId);
       if (stack.tabs.length === 0 && browsableTable) {
@@ -2419,7 +2460,7 @@ export function App() {
 
         <section className={`canvas-placeholder${(snapshot && mode === "explore") || mode === "database" ? " database-workspace" : ""}${mode === "changes" ? " changes-workspace" : ""}`}>
           <div className="canvas-workspace-content" inert={Boolean(activeRelationshipSearch)}>
-          {terminalMounted && hasTerminalWorkspace && platform.terminal ? (
+          {(terminalMounted || mode === "terminal") && hasTerminalWorkspace && platform.terminal ? (
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <TerminalWorkspace
                 api={platform.terminal}
@@ -2443,7 +2484,7 @@ export function App() {
               />
             </Suspense>
           ) : null}
-          {agentsMounted ? (
+          {agentsMounted || mode === "agents" ? (
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <AgentsWorkspace
                 codeReview={platform.codeReview}

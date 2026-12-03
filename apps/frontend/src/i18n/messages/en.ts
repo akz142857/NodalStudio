@@ -5303,4 +5303,5 @@ export const en = {
   "globalReadOnly.settingsLabel": "Global database read-only mode",
   "globalReadOnly.settingsDescription": "Enabled by default to block all write SQL, row edits, DDL, and database creation across every connection. Unlocking lasts only for the current session and automatically re-locks on restart.",
   "globalReadOnly.settingsPolicyNote": "Enforced by organization policy ({value0}). Local unlocking is disabled.",
+  "globalReadOnly.writeSqlTabTooltip": "Global Read-Only mode is active. Unlock for this session first before switching this SQL tab to Read/Write.",
 } as const;

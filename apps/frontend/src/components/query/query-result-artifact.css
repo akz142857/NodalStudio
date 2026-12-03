@@ -31,7 +31,7 @@
 .query-artifact-footer h4 { margin: 0; font-size: var(--ds-text-heading); line-height: 1.4; letter-spacing: -.015em; overflow-wrap: anywhere; }
 .query-artifact-footer p { margin: 2px 0 4px; font-size: var(--ds-text-caption); color: var(--ds-secondary); overflow-wrap: anywhere; }
 .query-artifact-footer small { color: var(--ds-secondary); font-size: var(--ds-text-caption); }
-.query-result-artifact .query-artifact-footer button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 32px; height: 32px; padding: 6px; background: transparent; border: 0; border-radius: var(--ds-radius-control); color: var(--ds-secondary); cursor: pointer; }
+.query-result-artifact .query-artifact-footer > button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 32px; height: 32px; padding: 6px; background: transparent; border: 0; border-radius: var(--ds-radius-control); color: var(--ds-secondary); cursor: pointer; }
 .query-artifact-footer button svg { width: 18px; height: 18px; }
 .query-artifact-metric { display: grid; gap: 8px; padding: 25px 8px 30px; }
 .query-artifact-metric strong { font-size: var(--ds-text-hero); line-height: 1.2; font-weight: 600; letter-spacing: -.04em; overflow-wrap: anywhere; }

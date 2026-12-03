@@ -54,7 +54,7 @@ export interface AppSettings {
     confirmBeforeQuit: boolean;
     dateTimeFormat: DateTimeFormat;
     lastSourceId: string | null;
-    lastViewMode: "explore" | "database" | "query" | "changes" | "history";
+    lastViewMode: "code" | "agents" | "terminal" | "explore" | "database" | "query" | "changes" | "history";
   };
   appearance: {
     density: Density;

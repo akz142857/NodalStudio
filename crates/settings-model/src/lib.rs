@@ -174,7 +174,7 @@ pub struct GeneralSettings {
 }
 
 fn default_last_view_mode() -> String {
-    "explore".into()
+    "code".into()
 }
 
 impl Default for GeneralSettings {

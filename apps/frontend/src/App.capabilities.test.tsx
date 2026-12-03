@@ -92,6 +92,8 @@ describe("App capability integration", () => {
       expect(palette.getByRole("option", { name: "Open Agents" })).toHaveTextContent("⌘2");
       expect(palette.getByRole("option", { name: "Terminal" })).toHaveTextContent("⌘3");
       fireEvent.keyDown(palette.getByRole("combobox"), { key: "Escape" });
+      expect(code).toHaveAttribute("aria-pressed", "true");
+      expect(fireEvent.keyDown(document.body, { key: "4", metaKey: true })).toBe(false);
       const headerToggle = screen.getByRole("button", { name: /collapse left sidebar/i });
       expect(fireEvent.keyDown(document.body, { key: "1", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");

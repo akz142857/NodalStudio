@@ -662,6 +662,8 @@ export function DatabaseWorkbench({
             ddlTarget={ddlTarget}
             connectionEnvironment={connectionEnvironment}
             readOnlyLock={readOnlyLock}
+            connectionReadOnlyLock={Boolean(activeProfile?.readOnlyLock)}
+            globalReadOnlyLocked={Boolean(globalReadOnlyStatus?.enabled)}
             writeMode={activeTab.writeMode}
             onWriteModeChange={(writeMode) => store.getState().updateSqlTab(sourceId, activeTab.id, { writeMode })}
             onSchemaDdlCommitted={onSchemaDdlCommitted}
@@ -766,8 +768,13 @@ export function DatabaseWorkbench({
             </span>
           </span>
           {!globalReadOnlyStatus.enforcedByPolicy && onRequestUnlockGlobalReadOnly ? (
-            <button type="button" onClick={onRequestUnlockGlobalReadOnly}>
-              {t("globalReadOnly.unlockAction")}
+            <button
+              type="button"
+              className="db-global-readonly-unlock-btn"
+              onClick={onRequestUnlockGlobalReadOnly}
+            >
+              <ActionIcon name="unlock" />
+              <span>{t("globalReadOnly.unlockAction")}</span>
             </button>
           ) : null}
         </div>
