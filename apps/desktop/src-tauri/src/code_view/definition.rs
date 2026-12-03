@@ -90,11 +90,11 @@ struct Dependency {
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
 pub(crate) struct DefinitionPosition {
-    line: u32,
-    character: u32,
+    pub(super) line: u32,
+    pub(super) character: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum DefinitionOrigin {
     Workspace { path: String },
@@ -104,16 +104,16 @@ pub(crate) enum DefinitionOrigin {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourcePosition {
-    origin: DefinitionOrigin,
-    position: DefinitionPosition,
-    text: String,
+    pub(super) origin: DefinitionOrigin,
+    pub(super) position: DefinitionPosition,
+    pub(super) text: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DefinitionRequest {
     #[serde(flatten)]
-    source: SourcePosition,
+    pub(super) source: SourcePosition,
     pub(super) enable: bool,
 }
 
@@ -153,10 +153,10 @@ pub(crate) enum DocumentOutlineResult {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DefinitionTarget {
-    path: String,
+    pub(super) path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_id: Option<Uuid>,
-    position: DefinitionPosition,
+    pub(super) source_id: Option<Uuid>,
+    pub(super) position: DefinitionPosition,
 }
 
 #[derive(Serialize)]
@@ -262,7 +262,7 @@ impl Definitions {
         &self,
         project_root: PathBuf,
         directory: Repository,
-        input: DefinitionRequest,
+        input: &DefinitionRequest,
     ) -> DefinitionResult {
         if cfg!(feature = "mac-app-store") {
             return DefinitionResult::Unsupported;
@@ -271,12 +271,12 @@ impl Definitions {
             origin,
             position,
             text,
-        } = input.source;
-        if !position_in_text(&text, position) {
+        } = &input.source;
+        if !position_in_text(text, *position) {
             return DefinitionResult::Stale;
         }
         let origin = match self
-            .checked_origin(&project_root, &directory, origin, &text)
+            .checked_origin(&project_root, &directory, origin.clone(), text)
             .await
         {
             Ok(origin) => origin,
@@ -294,7 +294,7 @@ impl Definitions {
             &server,
             &project_root,
             &origin,
-            SymbolRequest::Definition(position),
+            SymbolRequest::Definition(*position),
         )
         .await
         {
@@ -1229,7 +1229,7 @@ mod tests {
                 .lookup(
                     root.to_path_buf(),
                     directory,
-                    DefinitionRequest {
+                    &DefinitionRequest {
                         source: SourcePosition {
                             origin: DefinitionOrigin::Workspace {
                                 path: origin.to_owned(),

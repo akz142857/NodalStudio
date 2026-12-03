@@ -18,6 +18,7 @@ mod language_server;
     reason = "Keep the uncommitted prototype and existing Query draft validation without exposing its operations"
 )]
 mod legacy_sql;
+mod local_definition;
 mod projects;
 #[cfg(all(
     target_os = "macos",

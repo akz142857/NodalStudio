@@ -2567,19 +2567,36 @@ pub(crate) async fn find_code_definition(
     app: State<'_, AppState>,
 ) -> Result<DefinitionResult, String> {
     let project = state.project(project_id)?;
-    let (directory, root) = open_language_context(&project).await?;
-    let Some(services) = project
+    let services = project
         .language_access(&app.store, Some(app.subscribe_offline()), input.enable)
-        .await?
-    else {
+        .await?;
+    let dependency = matches!(
+        input.source.origin,
+        super::definition::DefinitionOrigin::Dependency { .. }
+    );
+    if services.is_none() && dependency {
         return Ok(DefinitionResult::Offline);
-    };
-    let result = services
-        .while_running(services.lookup(root, directory, input))
+    }
+    if let Some(services) = services
+        && (services.is_enabled() || input.enable)
+    {
+        let (directory, root) = open_language_context(&project).await?;
+        let result = services
+            .while_running(services.lookup(root, directory, &input))
+            .await
+            .unwrap_or(DefinitionResult::Unavailable);
+        project.start_language_services(&services);
+        if matches!(
+            result,
+            DefinitionResult::Resolved { .. } | DefinitionResult::Stale
+        ) || dependency
+        {
+            return Ok(result);
+        }
+    }
+    tokio::task::spawn_blocking(move || super::local_definition::lookup(&project, &input.source))
         .await
-        .unwrap_or(DefinitionResult::Unavailable);
-    project.start_language_services(&services);
-    Ok(result)
+        .map_err(|_| UNAVAILABLE)?
 }
 
 #[tauri::command]

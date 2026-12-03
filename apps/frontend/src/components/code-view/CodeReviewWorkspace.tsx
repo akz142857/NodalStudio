@@ -44,6 +44,7 @@ import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from 
 import { normalizeReviewText, type CheckFinding, type EslintAvailability, type ReadingMode } from "./code-review-checks";
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
+import { CodeDefinitionPicker } from "./CodeDefinitionPicker";
 import { CodePanelDivider } from "./CodePanelDivider";
 import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
 import { CodeChangesNavigation, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
@@ -876,9 +877,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
 
 type ProjectProps = { api: CodeReviewPlatform; project: CodeReviewProject };
 type ReturnPoint = { key: string; mode: ReadingMode; viewport: ReadingPosition };
-type DefinitionDialog = { point: ReturnPoint } & (
-  { kind: "enable"; input: CodeDefinitionRequest } | { kind: "targets"; targets: CodeDefinitionTarget[] }
-);
+type DefinitionDialog = { point: ReturnPoint; targets: CodeDefinitionTarget[] };
 
 function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, children }: {
   layoutStore: CodeReviewStore;
@@ -1958,26 +1957,19 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     setNotice(t("codeReview.definitionFinding"));
     try {
       const result = await api.definition(project.id, input);
-      if (input.enable) {
-        void client.invalidateQueries({ queryKey: codeReviewKeys.outlines(project.id) });
-        void client.invalidateQueries({ queryKey: codeReviewKeys.languages(project.id) });
-      }
       if (version !== definitionVersion.current) return;
       switch (result.state) {
         case "resolved":
           if (result.targets.length === 1) visitDefinition(result.targets[0], point);
-          else {
+          else if (result.targets.length > 1) {
             setNotice("");
-            setDefinitionDialog({ kind: "targets", point, targets: result.targets });
-          }
+            setDefinitionDialog({ point, targets: result.targets });
+          } else setNotice(t("codeReview.definitionNotFound"));
           break;
         case "disabled":
-          setNotice("");
-          setDefinitionDialog({ kind: "enable", point, input });
-          break;
-        case "missingServer": setNotice(t("codeReview.definitionMissingServer", { command: result.command })); break;
-        case "unsupported": setNotice(t("codeReview.definitionUnsupported")); break;
+        case "missingServer":
         case "notFound": setNotice(t("codeReview.definitionNotFound")); break;
+        case "unsupported": setNotice(t("codeReview.definitionUnsupported")); break;
         case "offline": setNotice(t("codeReview.languages.offline")); break;
         case "stale": setNotice(t("codeReview.definitionStale")); break;
         case "unavailable": setNotice(t("codeReview.definitionUnavailable")); break;
@@ -2930,7 +2922,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               setArrival(undefined);
               if (found === false) setNotice(t("codeReview.contentStale"));
             }} onBack={back}
-            onDefinition={api.definition && allowDefinitions ? (gesture, mode) => {
+            onDefinition={api.definition ? (gesture, mode) => {
               const origin = dependency?.sourceId
                 ? { kind: "dependency" as const, id: dependency.sourceId }
                 : { kind: "workspace" as const, path: active };
@@ -3041,28 +3033,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </div>
       </div>
     </ModalSurface>}
-    {definitionDialog && definitionDialog.point.key === active && <ModalSurface
-      label={t("codeReview.definition")} onDismiss={() => setDefinitionDialog(undefined)}>
-      <div className="code-definition-dialog ds-surface">
-        {definitionDialog.kind === "enable" ? <>
-          <h2>{t("codeReview.definitionEnable")}</h2>
-          <p>{t("codeReview.definitionTrust")}</p>
-          <div className="code-review-note-actions">
-            <Button data-modal-focus onClick={() => setDefinitionDialog(undefined)}>{t("codeReview.cancel")}</Button>
-            <Button variant="primary" onClick={() => void lookUpDefinition(definitionDialog.point, { ...definitionDialog.input, enable: true })}>
-              {t("codeReview.definitionEnable")}
-            </Button>
-          </div>
-        </> : <>
-          <h2>{t("codeReview.definitionChoose")}</h2>
-          <ul>{definitionDialog.targets.map((target, index) => <li key={index}>
-            <button type="button" data-modal-focus={index === 0 ? "" : undefined} onClick={() => visitDefinition(target, definitionDialog.point)}>
-              {target.path} · {t("codeReview.caret", { line: target.position.line + 1, column: target.position.character + 1 })}
-            </button>
-          </li>)}</ul>
-        </>}
-      </div>
-    </ModalSurface>}
+    {definitionDialog && definitionDialog.point.key === active && <CodeDefinitionPicker targets={definitionDialog.targets}
+      onOpen={(target) => visitDefinition(target, definitionDialog.point)} onDismiss={() => setDefinitionDialog(undefined)} />}
   </>;
 }
 

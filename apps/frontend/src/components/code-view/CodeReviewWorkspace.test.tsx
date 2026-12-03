@@ -1722,10 +1722,7 @@ it("opens definitions from a modifier-click, displays dependency source and rest
   const main = "\n\nconst value = helper();\n";
   const helper = "function helper() {\n  return remote();\n}";
   const dependency = "export function remote() { return 1; }";
-  let enabled = false;
   const definition = vi.fn((_: string, input: CodeDefinitionRequest): Promise<CodeDefinitionResult> => {
-    enabled ||= input.enable;
-    if (!enabled) return Promise.resolve({ state: "disabled" });
     return Promise.resolve({ state: "resolved", targets: [input.origin.kind === "workspace" && input.origin.path === "main.ts"
       ? { path: "helper.ts", position: { line: 1, character: 9 } }
       : { path: "/dependencies/remote.ts", sourceId: "remote-id", position: { line: 0, character: 16 } },
@@ -1763,12 +1760,11 @@ it("opens definitions from a modifier-click, displays dependency source and rest
     position.mockRestore();
     isMac.mockRestore();
   }
-  const trust = within(await screen.findByRole("dialog", { name: "Go to definition" }));
+  const helperSource = await screen.findByRole("textbox", { name: "helper.ts" });
+  expect(screen.queryByRole("dialog", { name: "Choose a definition" })).not.toBeInTheDocument();
   expect(definition).toHaveBeenLastCalledWith(project.id, expect.objectContaining({
     origin: { kind: "workspace", path: "main.ts" }, position: { line: 2, character: 14 }, enable: false,
   }));
-  fireEvent.click(trust.getByRole("button", { name: "Enable definition navigation" }));
-  const helperSource = await screen.findByRole("textbox", { name: "helper.ts" });
   expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 2, Col 10");
   fireEvent.keyDown(helperSource, { key: "F12" });
   expect(await screen.findByRole("textbox", { name: "/dependencies/remote.ts" })).toHaveTextContent(dependency);
@@ -1782,6 +1778,75 @@ it("opens definitions from a modifier-click, displays dependency source and rest
   await screen.findByRole("textbox", { name: "main.ts" });
   expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 3, Col 15");
   expect(screen.queryByRole("button", { name: "Back to previous location" })).not.toBeInTheDocument();
+});
+
+it("uses Java definition lookup with external language tools disabled", async () => {
+  const project = { id: "local-java", key: "local-java", name: "Java", git: "folder", baseline: null } as const;
+  const definition = vi.fn((): Promise<CodeDefinitionResult> => Promise.resolve({
+    state: "resolved", targets: [{ path: "Service.java", position: { line: 0, character: 6 } }],
+  }));
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [{ name: "Main.java", path: "Main.java", directory: false }], limited: false }),
+    file: (_, path) => Promise.resolve({ before: null, after: { state: "text", text: path === "Main.java" ? "Service service;" : "class Service {}" }, evidence: null, indexOnly: false }),
+    definition,
+  };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <CodeReviewWorkspace api={api} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+      outlineId="code-outline" outlineOpen={false} allowDefinitions={false} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Main.java" }));
+  const source = await screen.findByRole("textbox", { name: "Main.java" });
+  fireEvent.keyDown(source, { key: "F12" });
+  expect(await screen.findByRole("textbox", { name: "Service.java" })).toBeInTheDocument();
+  expect(definition).toHaveBeenCalledExactlyOnceWith(project.id, expect.objectContaining({ enable: false }));
+  expect(screen.queryByRole("dialog", { name: "Choose a definition" })).not.toBeInTheDocument();
+});
+
+it("distinguishes same-name definition targets and lets keyboard users navigate and dismiss the picker", async () => {
+  const project = { id: "choose-definition", key: "choose-definition", name: "Definitions", git: "folder", baseline: null } as const;
+  const source = "src/main/java/com/example/notifications/Service.java";
+  const test = "src/test/java/com/example/notifications/Service.java";
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [{ name: "Main.java", path: "Main.java", directory: false }], limited: false }),
+    file: (_, path) => Promise.resolve({ before: null, after: { state: "text", text: path === "Main.java" ? "Service service;" : "class Service {}" }, evidence: null, indexOnly: false }),
+    definition: () => Promise.resolve({ state: "resolved", targets: [
+      { path: source, position: { line: 0, character: 6 } },
+      { path: test, position: { line: 0, character: 8 } },
+    ] }),
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Main.java" }));
+  const editor = await screen.findByRole("textbox", { name: "Main.java" });
+  editor.focus();
+  fireEvent.keyDown(editor, { key: "F12" });
+  const picker = await screen.findByRole("dialog", { name: "Choose a definition" });
+  const first = within(picker).getByRole("button", { name: "Service.java", description: /src\/main.*Ln 1, Col 7/ });
+  const second = within(picker).getByRole("button", { name: "Service.java", description: /src\/test.*Ln 1, Col 9/ });
+  expect(first).toHaveFocus();
+  expect(second).toHaveAttribute("title", test);
+  fireEvent.keyDown(first, { key: "ArrowDown", isComposing: true });
+  expect(first).toHaveFocus();
+  fireEvent.keyDown(first, { key: "ArrowDown" });
+  expect(second).toHaveFocus();
+  expect(first.tabIndex).toBe(-1);
+  expect(second.tabIndex).toBe(0);
+  fireEvent.keyDown(second, { key: "Home" });
+  expect(first).toHaveFocus();
+  fireEvent.keyDown(first, { key: "End" });
+  expect(second).toHaveFocus();
+  fireEvent.keyDown(second, { key: "Escape" });
+  expect(picker).not.toBeInTheDocument();
+  expect(editor).toHaveFocus();
+
+  fireEvent.keyDown(editor, { key: "F12" });
+  fireEvent.click(await screen.findByRole("button", { name: "Service.java", description: /src\/test/ }));
+  expect(await screen.findByRole("textbox", { name: test })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 1, Col 9");
 });
 
 it("highlights only the current file's resolved symbol and clears marks while finding text", async () => {

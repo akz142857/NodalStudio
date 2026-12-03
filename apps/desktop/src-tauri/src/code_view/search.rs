@@ -349,7 +349,7 @@ struct WorkerContext<'a> {
     next_index: &'a AtomicUsize,
 }
 
-fn open_search_file(
+pub(super) fn open_search_file(
     root_dir: &Dir,
     dir_cache: &mut HashMap<String, Option<Dir>>,
     relative: &str,

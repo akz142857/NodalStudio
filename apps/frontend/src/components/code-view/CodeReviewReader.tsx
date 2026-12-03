@@ -15,7 +15,7 @@ import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
 import { codeDefinitionLinks } from "./code-definition-links";
 import { contentDigest, normalizeReviewText, reviewDiffCollapse, reviewDiffConfig, type CheckRange } from "./code-review-checks";
 import type { CheckedFile } from "./use-code-review-checks";
-import { codeFileType, fileExtension, supportsCodeNavigation } from "./code-review-file-types";
+import { codeFileType, fileExtension } from "./code-review-file-types";
 import { createCodeFindPanel } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
 import { diffHunkNavigationExtension, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
@@ -331,7 +331,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const tokens = syntax?.tokens;
   const language = useReaderLanguage(fileExtension(path));
   const highlightsAvailable = Boolean(onReferences);
-  const canNavigate = Boolean(onDefinition && supportsCodeNavigation(path));
+  const canNavigate = Boolean(onDefinition);
   useLayoutEffect(() => {
     translator.current = t;
     location.current = { readPosition, onPosition, onDefinition, onReferences, onBack };
