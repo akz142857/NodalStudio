@@ -1,10 +1,5 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { syntaxHighlighting } from "@codemirror/language";
-import { Annotation, EditorState } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers, placeholder } from "@codemirror/view";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
-import { sqlHighlightStyle } from "../../design-system/sql-highlight";
 import { useI18n } from "../../i18n";
 import type {
   CaptureSnapshotResult,
@@ -26,7 +21,7 @@ import { DefinitionReader } from "../ObjectDocument";
 import { formatProgramStatus } from "../object-document-model";
 import { ObjectDependencies } from "../SchemaProgramDetails";
 import { Segmented } from "../Segmented";
-import { sqlLanguage } from "../query/sql-validation";
+import { ObjectSqlEditor } from "./ObjectSqlEditor";
 import {
   MYSQL_EVENT_INTERVAL_UNITS,
   buildMySqlEventDdl,
@@ -36,6 +31,7 @@ import {
   isValidMySqlDefiner,
   mapMySqlEventStatusToTarget,
 } from "./mysql-event-sql";
+import "./object-designer.css";
 import "./mysql-event-designer.css";
 
 type DesignerTab = "definition" | "schedule" | "properties" | "sql" | "dependencies";
@@ -66,8 +62,6 @@ interface EventDraft {
   comment: string;
   body: string;
 }
-
-const syncBodyAnnotation = Annotation.define<boolean>();
 
 function createInitialDraft(mode: "create" | "edit", event?: ProgramDefinition): EventDraft {
   if (mode === "create" || !event) {
@@ -215,38 +209,38 @@ export function MySqlEventConfirmDialog({
     <ModalSurface labelledBy={titleId} onDismiss={busy ? () => {} : onCancel}>
       <div className="db-workbench-dialog-backdrop" role="presentation">
         <section
-          className="mysql-event-confirm-dialog ds-surface"
+          className="obj-confirm-dialog ds-surface"
           aria-labelledby={titleId}
           data-danger={isDrop ? "true" : undefined}
           data-environment={environment || undefined}
         >
           <form
-            className="mysql-event-confirm-form"
+            className="obj-confirm-form"
             onSubmit={(event) => {
               event.preventDefault();
               if (canConfirm) onConfirm();
             }}
           >
-            <header className="mysql-event-confirm-header">
+            <header className="obj-confirm-header">
               <h3 id={titleId}>{title}</h3>
               <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} />
             </header>
-            <div className="mysql-event-confirm-meta">
+            <div className="obj-confirm-meta">
               <span>{t("mysqlEvent.confirm.connection")}:</span>
               <strong>{connectionLabel}</strong>
             </div>
             {isProd ? (
-              <div className="mysql-event-banner" data-tone="danger" role="alert">
+              <div className="obj-designer-banner" data-tone="danger" role="alert">
                 <ActionIcon name="warning" />
                 <span>{t("mysqlEvent.confirm.prodWarning")}</span>
               </div>
             ) : null}
-            <div className="mysql-event-field">
-              <span id={sqlPreviewLabelId} className="mysql-event-field-label">{t("mysqlEvent.confirm.sqlPreview")}</span>
-              <pre className="mysql-event-confirm-sql" aria-labelledby={sqlPreviewLabelId} tabIndex={0}>{sqlPreview}</pre>
+            <div className="obj-confirm-field">
+              <span id={sqlPreviewLabelId} className="obj-confirm-field-label">{t("mysqlEvent.confirm.sqlPreview")}</span>
+              <pre className="obj-confirm-sql" aria-labelledby={sqlPreviewLabelId} tabIndex={0}>{sqlPreview}</pre>
             </div>
             {requiresTypedName ? (
-              <div className="mysql-event-prod-confirm">
+              <div className="obj-confirm-prod-gate">
                 <label htmlFor={confirmInputId}>
                   {t("mysqlEvent.confirm.dropProdPrompt", { value0: targetEventName })}
                 </label>
@@ -263,7 +257,7 @@ export function MySqlEventConfirmDialog({
               </div>
             ) : null}
             {error ? (
-              <div className="mysql-event-banner" data-tone="danger" role="alert">
+              <div className="obj-designer-banner" data-tone="danger" role="alert">
                 <ActionIcon name="error" />
                 <span>{error}</span>
               </div>
@@ -288,126 +282,6 @@ export function MySqlEventConfirmDialog({
         </section>
       </div>
     </ModalSurface>
-  );
-}
-
-function MySqlBodyEditor({
-  value,
-  wrap,
-  readOnly,
-  onChange,
-}: {
-  value: string;
-  wrap: boolean;
-  readOnly: boolean;
-  onChange: (next: string) => void;
-}) {
-  const { t } = useI18n();
-  const label = t("mysqlEvent.bodyEditorLabel");
-  const placeholderText = t("mysqlEvent.bodyPlaceholder");
-  const hostRef = useRef<HTMLDivElement>(null);
-  const viewRef = useRef<EditorView | undefined>(undefined);
-  const initialValueRef = useRef(value);
-  const [search, setSearch] = useState("");
-  const [notFound, setNotFound] = useState(false);
-
-  const reportChange = useEffectEvent((next: string) => {
-    onChange(next);
-  });
-
-  useEffect(() => {
-    if (!hostRef.current) return;
-    const editor = new EditorView({
-      parent: hostRef.current,
-      state: EditorState.create({
-        doc: initialValueRef.current,
-        extensions: [
-          lineNumbers(),
-          sqlLanguage("mySql"),
-          syntaxHighlighting(sqlHighlightStyle),
-          history(),
-          placeholder(placeholderText),
-          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
-          EditorState.readOnly.of(readOnly),
-          EditorView.editable.of(!readOnly),
-          ...(wrap ? [EditorView.lineWrapping] : []),
-          EditorView.contentAttributes.of({
-            "aria-label": label,
-            role: "textbox",
-            ...(readOnly ? { "aria-readonly": "true" } : {}),
-          }),
-          EditorView.updateListener.of((update) => {
-            if (update.transactions.some((tr) => tr.docChanged && !tr.annotation(syncBodyAnnotation))) {
-              reportChange(update.state.doc.toString());
-            }
-          }),
-          EditorView.theme({
-            "&": { height: "100%", color: "var(--ds-text)", backgroundColor: "var(--ds-field)" },
-            ".cm-scroller": { overflow: "auto", fontFamily: "var(--ds-font-mono)" },
-            ".cm-content": { minHeight: "100%", padding: "8px 0", caretColor: "var(--ds-accent)" },
-            ".cm-gutters": { backgroundColor: "var(--ds-window)", color: "var(--ds-secondary)", borderColor: "var(--ds-separator)" },
-          }),
-        ],
-      }),
-    });
-    viewRef.current = editor;
-    return () => {
-      editor.destroy();
-      viewRef.current = undefined;
-    };
-  }, [label, placeholderText, readOnly, wrap]);
-
-  useLayoutEffect(() => {
-    initialValueRef.current = value;
-    const editor = viewRef.current;
-    if (!editor || editor.state.doc.toString() === value) return;
-    editor.dispatch({
-      changes: { from: 0, to: editor.state.doc.length, insert: value },
-      annotations: syncBodyAnnotation.of(true),
-    });
-  }, [value]);
-
-  function findNext() {
-    const editor = viewRef.current;
-    if (!editor || !search) return;
-    const docText = editor.state.doc.toString().toLocaleLowerCase();
-    const needle = search.toLocaleLowerCase();
-    const start = editor.state.selection.main.to;
-    const next = docText.indexOf(needle, start);
-    const from = next < 0 ? docText.indexOf(needle) : next;
-    setNotFound(from < 0);
-    if (from >= 0) {
-      editor.dispatch({
-        selection: { anchor: from, head: from + search.length },
-        effects: EditorView.scrollIntoView(from, { y: "center" }),
-      });
-    }
-  }
-
-  return (
-    <div className="mysql-event-definition-pane">
-      <form
-        className="mysql-event-editor-search"
-        onSubmit={(event) => {
-          event.preventDefault();
-          findNext();
-        }}
-      >
-        <input
-          type="search"
-          aria-label={t("document.search")}
-          placeholder={t("document.search")}
-          value={search}
-          onChange={(event) => {
-            setSearch(event.target.value);
-            setNotFound(false);
-          }}
-        />
-        <button type="submit" disabled={!search}>{t("document.findNext")}</button>
-        {notFound ? <span role="status">{t("document.noMatch")}</span> : null}
-      </form>
-      <div className="mysql-event-editor-host" ref={hostRef} />
-    </div>
   );
 }
 
@@ -585,6 +459,8 @@ export function MySqlEventDesigner({
   const currentStatusRaw = event?.eventMeta?.status ?? event?.enabled;
   const currentTargetStatus = mapMySqlEventStatusToTarget(currentStatusRaw);
   const nextToggleStatus: MySqlEventTargetStatus = currentTargetStatus === "ENABLE" ? "DISABLE" : "ENABLE";
+  const effectiveStatusRaw = currentStatusRaw ?? (draft.status === "ENABLE" ? "ENABLED" : draft.status === "DISABLE" ? "DISABLED" : "SLAVESIDE_DISABLED");
+  const statusIsEnabled = effectiveStatusRaw === "ENABLED";
 
   const connectionLabel = connectionName
     || (mysqlTarget ? `${mysqlTarget.username}@${mysqlTarget.host}:${mysqlTarget.port}/${mysqlTarget.database}` : snapshot.database.name);
@@ -659,41 +535,50 @@ export function MySqlEventDesigner({
   ];
 
   const canSave = canEdit && !validationError && (mode === "create" || dirty);
+  const hasBanners = Boolean(
+    (schedulerIsOff && normalizedScheduler)
+    || legacyMetaMissing
+    || bodyUnavailable
+    || isWeb
+    || readOnlyLock
+    || historyPreview
+    || feedback
+    || (canEdit && validationError),
+  );
+  const showSubbar = mode === "create" || (activeTab === "definition" && !bodyUnavailable) || activeTab === "sql";
 
   return (
-    <section className="mysql-event-designer ds-surface" aria-label={t("mysqlEvent.designerLabel")}>
-      <header className="mysql-event-header">
-        <div className="mysql-event-title-block">
-          <div className="mysql-event-title-row">
-            <h2>{mode === "create" ? t("mysqlEvent.newEvent") : (event?.key.name ?? draft.name)}</h2>
-            <span className="mysql-event-schema-pill">{schema}</span>
-            <ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={readOnlyLock} compact />
-            {normalizedScheduler ? (
-              <span
-                className="mysql-event-scheduler-pill"
-                data-state={schedulerIsOn ? "on" : schedulerIsOff ? "off" : "unknown"}
-              >
-                {t("mysqlEvent.schedulerPill", { value0: normalizedScheduler })}
-              </span>
-            ) : null}
-          </div>
-          {mode === "create" ? (
-            <div className="mysql-event-name-input-row">
-              <label htmlFor={nameInputId}>{t("mysqlEvent.eventName")}</label>
-              <input
-                id={nameInputId}
-                type="text"
-                value={draft.name}
-                disabled={isReadOnly}
-                placeholder={t("mysqlEvent.eventNamePlaceholder")}
-                onChange={(e) => patchDraft({ name: e.target.value })}
-                spellCheck={false}
-              />
-            </div>
+    <section className="obj-designer ds-surface" aria-label={t("mysqlEvent.designerLabel")}>
+      <header className="obj-designer-header">
+        <div className="obj-designer-identity">
+          <span className="obj-designer-icon" aria-hidden="true">
+            <ActionIcon name="history" />
+          </span>
+          <h2 className="obj-designer-title">
+            {mode === "create" ? t("mysqlEvent.newEvent") : (event?.key.name ?? draft.name)}
+          </h2>
+          <span className="obj-designer-pill">{schema}</span>
+          <ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={readOnlyLock} compact />
+          {normalizedScheduler ? (
+            <span
+              className="obj-designer-pill"
+              data-tone={schedulerIsOn ? "positive" : schedulerIsOff ? "warning" : undefined}
+            >
+              {t("mysqlEvent.schedulerPill", { value0: normalizedScheduler })}
+            </span>
           ) : null}
         </div>
 
-        <div className="mysql-event-header-actions">
+        <div className="obj-designer-tabs">
+          <Segmented
+            label={t("mysqlEvent.sectionsLabel")}
+            value={activeTab}
+            options={tabOptions}
+            onChange={setActiveTab}
+          />
+        </div>
+
+        <div className="obj-designer-actions">
           {!isReadOnly && mode === "edit" && (bodyUnavailable || legacyMetaMissing) && event ? (
             <button
               type="button"
@@ -721,6 +606,18 @@ export function MySqlEventDesigner({
               {t("mysqlEvent.discard")}
             </button>
           ) : null}
+          {!isReadOnly && mode === "edit" && event ? (
+            <button
+              type="button"
+              className="ds-danger"
+              onClick={() => {
+                setModalError(undefined);
+                setPendingAction({ kind: "drop", schema, name: event.key.name });
+              }}
+            >
+              {t("mysqlEvent.dropEvent")}
+            </button>
+          ) : null}
           {!isReadOnly && !bodyUnavailable && !legacyMetaMissing ? (
             <button
               type="button"
@@ -734,163 +631,167 @@ export function MySqlEventDesigner({
               {mode === "create" ? t("mysqlEvent.create") : t("mysqlEvent.save")}
             </button>
           ) : null}
-          {!isReadOnly && mode === "edit" && event ? (
-            <button
-              type="button"
-              className="ds-danger"
-              onClick={() => {
-                setModalError(undefined);
-                setPendingAction({ kind: "drop", schema, name: event.key.name });
-              }}
-            >
-              {t("mysqlEvent.dropEvent")}
-            </button>
-          ) : null}
         </div>
       </header>
 
-      <div className="mysql-event-banners">
-        {schedulerIsOff && normalizedScheduler ? (
-          <div className="mysql-event-banner" data-tone="warning" role="alert">
-            <ActionIcon name="warning" />
-            <span>{t("mysqlEvent.schedulerOffWarning", { value0: normalizedScheduler })}</span>
-          </div>
-        ) : null}
-        {legacyMetaMissing ? (
-          <div className="mysql-event-banner" data-tone="warning" role="alert">
-            <ActionIcon name="warning" />
-            <span>{t("mysqlEvent.legacyMetaMissingBanner")}</span>
-          </div>
-        ) : null}
-        {bodyUnavailable ? (
-          <div className="mysql-event-banner" data-tone="warning" role="alert">
-            <ActionIcon name="lock" />
-            <span>{t("mysqlEvent.bodyUnavailableBanner")}</span>
-          </div>
-        ) : null}
-        {isWeb ? (
-          <div className="mysql-event-banner" data-tone="info" role="status">
-            <ActionIcon name="info" />
-            <span>{t("mysqlEvent.webReadOnlyBanner")}</span>
-          </div>
-        ) : readOnlyLock ? (
-          <div className="mysql-event-banner" data-tone="info" role="status">
-            <ActionIcon name="lock" />
-            <span>{t("mysqlEvent.readOnlyLockBanner")}</span>
-          </div>
-        ) : historyPreview ? (
-          <div className="mysql-event-banner" data-tone="info" role="status">
-            <ActionIcon name="history" />
-            <span>{t("mysqlEvent.historyPreviewBanner")}</span>
-          </div>
-        ) : null}
-        {feedback ? (
-          <div className="mysql-event-banner" data-tone={feedback.tone} role="status">
-            <ActionIcon name={feedback.tone === "positive" ? "check" : "warning"} />
-            <span>{feedback.message}</span>
-          </div>
-        ) : null}
-        {canEdit && validationError ? (
-          <div className="mysql-event-banner" data-tone="warning" role="status">
-            <ActionIcon name="warning" />
-            <span>{validationError}</span>
-          </div>
-        ) : null}
-      </div>
-
-      <div className="mysql-event-tabs-bar">
-        <Segmented
-          label={t("mysqlEvent.sectionsLabel")}
-          value={activeTab}
-          options={tabOptions}
-          onChange={setActiveTab}
-        />
-        <div className="mysql-event-tab-actions">
-          {activeTab === "definition" && !bodyUnavailable ? (
-            <button type="button" aria-pressed={wrap} onClick={() => setWrap((current) => !current)}>
-              {t("document.wrap")}
-            </button>
+      {showSubbar ? (
+        <div className="obj-designer-subbar">
+          {mode === "create" ? (
+            <div className="obj-designer-subbar-group">
+              <div className="obj-designer-inline-field">
+                <label htmlFor={nameInputId}>{t("mysqlEvent.eventName")}</label>
+                <input
+                  id={nameInputId}
+                  type="text"
+                  value={draft.name}
+                  disabled={isReadOnly}
+                  placeholder={t("mysqlEvent.eventNamePlaceholder")}
+                  onChange={(e) => patchDraft({ name: e.target.value })}
+                  spellCheck={false}
+                />
+              </div>
+            </div>
           ) : null}
-          {activeTab === "sql" ? (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  void Promise.resolve()
-                    .then(() => navigator.clipboard.writeText(previewSql))
-                    .then(
-                      () => setCopyFeedback(t("mysqlEvent.copiedDdl")),
-                      () => setCopyFeedback(t("mysqlEvent.copyDdlFailed")),
-                    );
-                }}
-              >
-                {t("mysqlEvent.copyDdl")}
+          <div className="obj-designer-subbar-actions">
+            {activeTab === "definition" && !bodyUnavailable ? (
+              <button type="button" aria-pressed={wrap} onClick={() => setWrap((current) => !current)}>
+                {t("document.wrap")}
               </button>
-              {!isWeb && onOpenSqlTab ? (
+            ) : null}
+            {activeTab === "sql" ? (
+              <>
                 <button
                   type="button"
-                  onClick={() => onOpenSqlTab(previewSql, `${draft.name.trim() || "event"}.sql`)}
+                  onClick={() => {
+                    void Promise.resolve()
+                      .then(() => navigator.clipboard.writeText(previewSql))
+                      .then(
+                        () => setCopyFeedback(t("mysqlEvent.copiedDdl")),
+                        () => setCopyFeedback(t("mysqlEvent.copyDdlFailed")),
+                      );
+                  }}
                 >
-                  {t("mysqlEvent.openInSqlTab")}
+                  {t("mysqlEvent.copyDdl")}
                 </button>
-              ) : null}
-            </>
+                {!isWeb && onOpenSqlTab ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSqlTab(previewSql, `${draft.name.trim() || "event"}.sql`)}
+                  >
+                    {t("mysqlEvent.openInSqlTab")}
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {hasBanners ? (
+        <div className="obj-designer-banners">
+          {schedulerIsOff && normalizedScheduler ? (
+            <div className="obj-designer-banner" data-tone="warning" role="alert">
+              <ActionIcon name="warning" />
+              <span>{t("mysqlEvent.schedulerOffWarning", { value0: normalizedScheduler })}</span>
+            </div>
+          ) : null}
+          {legacyMetaMissing ? (
+            <div className="obj-designer-banner" data-tone="warning" role="alert">
+              <ActionIcon name="warning" />
+              <span>{t("mysqlEvent.legacyMetaMissingBanner")}</span>
+            </div>
+          ) : null}
+          {bodyUnavailable ? (
+            <div className="obj-designer-banner" data-tone="warning" role="alert">
+              <ActionIcon name="lock" />
+              <span>{t("mysqlEvent.bodyUnavailableBanner")}</span>
+            </div>
+          ) : null}
+          {isWeb ? (
+            <div className="obj-designer-banner" data-tone="info" role="status">
+              <ActionIcon name="info" />
+              <span>{t("mysqlEvent.webReadOnlyBanner")}</span>
+            </div>
+          ) : readOnlyLock ? (
+            <div className="obj-designer-banner" data-tone="info" role="status">
+              <ActionIcon name="lock" />
+              <span>{t("mysqlEvent.readOnlyLockBanner")}</span>
+            </div>
+          ) : historyPreview ? (
+            <div className="obj-designer-banner" data-tone="info" role="status">
+              <ActionIcon name="history" />
+              <span>{t("mysqlEvent.historyPreviewBanner")}</span>
+            </div>
+          ) : null}
+          {feedback ? (
+            <div className="obj-designer-banner" data-tone={feedback.tone} role="status">
+              <ActionIcon name={feedback.tone === "positive" ? "check" : "warning"} />
+              <span>{feedback.message}</span>
+            </div>
+          ) : null}
+          {canEdit && validationError ? (
+            <div className="obj-designer-banner" data-tone="warning" role="status">
+              <ActionIcon name="warning" />
+              <span>{validationError}</span>
+            </div>
           ) : null}
         </div>
-      </div>
+      ) : null}
 
       {copyFeedback && activeTab === "sql" ? (
         <p className="object-document-status" role="status">{copyFeedback}</p>
       ) : null}
 
-      <div className="mysql-event-body">
+      <div className="obj-designer-body">
         {activeTab === "definition" ? (
-          <div className="mysql-event-definition-pane">
+          <div className="obj-designer-code-pane">
             {bodyUnavailable ? (
-              <div className="mysql-event-body-unavailable">
+              <div className="obj-designer-body-unavailable">
                 <ActionIcon name="lock" />
                 <p>{t("objects.unavailable")}</p>
               </div>
             ) : (
-              <MySqlBodyEditor
+              <ObjectSqlEditor
+                dialect="mySql"
                 value={draft.body}
+                label={t("mysqlEvent.bodyEditorLabel")}
+                placeholderText={t("mysqlEvent.bodyPlaceholder")}
                 wrap={wrap}
                 readOnly={!canEdit}
                 onChange={(nextBody) => patchDraft({ body: nextBody })}
               />
             )}
 
-            <div className="mysql-event-structured-bar">
+            <div className="obj-designer-meta-strip">
               {showRdsDefinerWarning ? (
-                <div className="mysql-event-rds-hint" role="status">
+                <div className="obj-designer-banner" data-tone="warning" role="status">
+                  <ActionIcon name="warning" />
                   <span>{t("mysqlEvent.rdsDefinerWarning", { value0: draft.definer })}</span>
                   <button type="button" onClick={() => patchDraft({ definer: "CURRENT_USER" })}>
                     {t("mysqlEvent.useCurrentUser")}
                   </button>
                 </div>
               ) : null}
-              <div className="mysql-event-structured-grid">
-                <div className="mysql-event-field">
+              <div className="obj-designer-meta-row">
+                <div className="obj-designer-meta-item">
                   <label htmlFor={definerInputId}>{t("mysqlEvent.definer")}</label>
-                  <div className="mysql-event-input-inline">
-                    <input
-                      id={definerInputId}
-                      type="text"
-                      value={draft.definer}
-                      disabled={!canEdit}
-                      placeholder={t("mysqlEvent.definerPlaceholder")}
-                      onChange={(e) => patchDraft({ definer: e.target.value })}
-                      spellCheck={false}
-                    />
-                    {canEdit && !isCurrentUserDefiner(draft.definer) ? (
-                      <button type="button" onClick={() => patchDraft({ definer: "CURRENT_USER" })}>
-                        {t("mysqlEvent.useCurrentUser")}
-                      </button>
-                    ) : null}
-                  </div>
+                  <input
+                    id={definerInputId}
+                    type="text"
+                    value={draft.definer}
+                    disabled={!canEdit}
+                    placeholder={t("mysqlEvent.definerPlaceholder")}
+                    onChange={(e) => patchDraft({ definer: e.target.value })}
+                    spellCheck={false}
+                  />
+                  {canEdit && !isCurrentUserDefiner(draft.definer) ? (
+                    <button type="button" onClick={() => patchDraft({ definer: "CURRENT_USER" })}>
+                      {t("mysqlEvent.useCurrentUser")}
+                    </button>
+                  ) : null}
                 </div>
 
-                <div className="mysql-event-field">
+                <div className="obj-designer-meta-item">
                   <label htmlFor={statusSelectId}>{t("mysqlEvent.status")}</label>
                   <select
                     id={statusSelectId}
@@ -904,7 +805,7 @@ export function MySqlEventDesigner({
                   </select>
                 </div>
 
-                <div className="mysql-event-field">
+                <div className="obj-designer-meta-item">
                   <label htmlFor={onCompletionSelectId}>{t("mysqlEvent.onCompletion")}</label>
                   <select
                     id={onCompletionSelectId}
@@ -922,172 +823,124 @@ export function MySqlEventDesigner({
         ) : null}
 
         {activeTab === "schedule" ? (
-          <div className="mysql-event-scroll-pane">
-            <div className="mysql-event-schedule-radios" role="radiogroup" aria-label={t("mysqlEvent.scheduleType")}>
-              <label className="mysql-event-radio-option">
-                <input
-                  type="radio"
-                  name="mysql-event-schedule-kind"
-                  value="at"
-                  checked={draft.scheduleKind === "at"}
-                  disabled={!canEdit}
-                  onChange={() => patchDraft({ scheduleKind: "at" })}
-                />
-                <span>{t("mysqlEvent.scheduleOneTime")}</span>
-              </label>
-              <label className="mysql-event-radio-option">
-                <input
-                  type="radio"
-                  name="mysql-event-schedule-kind"
-                  value="every"
-                  checked={draft.scheduleKind === "every"}
-                  disabled={!canEdit}
-                  onChange={() => patchDraft({ scheduleKind: "every" })}
-                />
-                <span>{t("mysqlEvent.scheduleRecurring")}</span>
-              </label>
-            </div>
+          <div className="obj-designer-form-scroll">
+            <div className="obj-designer-form-column">
+              <div className="obj-hig-section">
+                <p className="obj-hig-section-label">{t("mysqlEvent.section.schedule")}</p>
+                <div className="obj-hig-card">
+                  <div className="obj-hig-row">
+                    <span className="obj-hig-label">{t("mysqlEvent.scheduleType")}</span>
+                    <div className="obj-hig-radios" role="radiogroup" aria-label={t("mysqlEvent.scheduleType")}>
+                      <label className="obj-hig-check">
+                        <input
+                          type="radio"
+                          name="mysql-event-schedule-kind"
+                          value="at"
+                          checked={draft.scheduleKind === "at"}
+                          disabled={!canEdit}
+                          onChange={() => patchDraft({ scheduleKind: "at" })}
+                        />
+                        <span>{t("mysqlEvent.scheduleOneTime")}</span>
+                      </label>
+                      <label className="obj-hig-check">
+                        <input
+                          type="radio"
+                          name="mysql-event-schedule-kind"
+                          value="every"
+                          checked={draft.scheduleKind === "every"}
+                          disabled={!canEdit}
+                          onChange={() => patchDraft({ scheduleKind: "every" })}
+                        />
+                        <span>{t("mysqlEvent.scheduleRecurring")}</span>
+                      </label>
+                    </div>
+                  </div>
 
-            {draft.scheduleKind === "at" ? (
-              <div className="mysql-event-schedule-card">
-                <div className="mysql-event-field">
-                  <label htmlFor={atTimestampId}>{t("mysqlEvent.executeAt")}</label>
-                  <div className="mysql-event-input-inline">
-                    <input
-                      id={atTimestampId}
-                      type="text"
-                      value={draft.atTimestamp}
-                      disabled={!canEdit}
-                      placeholder={t("mysqlEvent.executeAtPlaceholder")}
-                      onChange={(e) => patchDraft({ atTimestamp: e.target.value })}
-                      spellCheck={false}
-                    />
-                    {canEdit ? (
-                      <button type="button" onClick={() => patchDraft({ atTimestamp: "CURRENT_TIMESTAMP" })}>
-                        {t("mysqlEvent.useCurrentTimestamp")}
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-                <label className="mysql-event-checkbox-option">
-                  <input
-                    type="checkbox"
-                    checked={draft.atIntervalEnabled}
-                    disabled={!canEdit}
-                    onChange={(e) => patchDraft({ atIntervalEnabled: e.target.checked })}
-                  />
-                  <span>{t("mysqlEvent.intervalOffset")}</span>
-                </label>
-                {draft.atIntervalEnabled ? (
-                  <div className="mysql-event-schedule-row">
-                    <div className="mysql-event-field">
-                      <label htmlFor={atIntervalValueId}>{t("mysqlEvent.intervalValue")}</label>
-                      <input
-                        id={atIntervalValueId}
-                        type="text"
-                        value={draft.atIntervalValue}
-                        disabled={!canEdit}
-                        onChange={(e) => patchDraft({ atIntervalValue: e.target.value })}
-                        spellCheck={false}
-                      />
-                    </div>
-                    <div className="mysql-event-field">
-                      <label htmlFor={atIntervalUnitId}>{t("mysqlEvent.intervalUnit")}</label>
-                      <select
-                        id={atIntervalUnitId}
-                        value={draft.atIntervalUnit}
-                        disabled={!canEdit}
-                        onChange={(e) => patchDraft({ atIntervalUnit: e.target.value })}
-                      >
-                        {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
-                          <option key={unit} value={unit}>{unit}</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <div className="mysql-event-schedule-card">
-                <div className="mysql-event-schedule-row">
-                  <div className="mysql-event-field">
-                    <label htmlFor={everyValueId}>{t("mysqlEvent.everyInterval")}</label>
-                    <input
-                      id={everyValueId}
-                      type="text"
-                      value={draft.everyValue}
-                      disabled={!canEdit}
-                      onChange={(e) => patchDraft({ everyValue: e.target.value })}
-                      spellCheck={false}
-                    />
-                  </div>
-                  <div className="mysql-event-field">
-                    <label htmlFor={everyUnitId}>{t("mysqlEvent.intervalUnit")}</label>
-                    <select
-                      id={everyUnitId}
-                      value={draft.everyField}
-                      disabled={!canEdit}
-                      onChange={(e) => patchDraft({ everyField: e.target.value })}
-                    >
-                      {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
-                        <option key={unit} value={unit}>{unit}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <label className="mysql-event-checkbox-option">
-                  <input
-                    type="checkbox"
-                    checked={draft.startsEnabled}
-                    disabled={!canEdit}
-                    onChange={(e) => patchDraft({ startsEnabled: e.target.checked })}
-                  />
-                  <span>{t("mysqlEvent.starts")}</span>
-                </label>
-                {draft.startsEnabled ? (
-                  <>
-                    <div className="mysql-event-field">
-                      <label htmlFor={startsId}>{t("mysqlEvent.starts")}</label>
-                      <input
-                        id={startsId}
-                        type="text"
-                        value={draft.starts}
-                        disabled={!canEdit}
-                        placeholder={t("mysqlEvent.executeAtPlaceholder")}
-                        onChange={(e) => patchDraft({ starts: e.target.value })}
-                        spellCheck={false}
-                      />
-                    </div>
-                    <label className="mysql-event-checkbox-option">
-                      <input
-                        type="checkbox"
-                        checked={draft.startsIntervalEnabled}
-                        disabled={!canEdit}
-                        onChange={(e) => patchDraft({ startsIntervalEnabled: e.target.checked })}
-                      />
-                      <span>{t("mysqlEvent.intervalOffset")}</span>
-                    </label>
-                    {draft.startsIntervalEnabled ? (
-                      <div className="mysql-event-schedule-row">
-                        <div className="mysql-event-field">
-                          <label htmlFor={startsIntervalValueId}>{t("mysqlEvent.intervalValue")}</label>
+                  {draft.scheduleKind === "at" ? (
+                    <>
+                      <div className="obj-hig-row">
+                        <label className="obj-hig-label" htmlFor={atTimestampId}>{t("mysqlEvent.executeAt")}</label>
+                        <div className="obj-hig-control">
                           <input
-                            id={startsIntervalValueId}
+                            id={atTimestampId}
+                            className="obj-hig-input-md"
                             type="text"
-                            value={draft.startsIntervalValue}
+                            value={draft.atTimestamp}
                             disabled={!canEdit}
-                            onChange={(e) => patchDraft({ startsIntervalValue: e.target.value })}
+                            placeholder={t("mysqlEvent.executeAtPlaceholder")}
+                            onChange={(e) => patchDraft({ atTimestamp: e.target.value })}
                             spellCheck={false}
                           />
+                          {canEdit ? (
+                            <button type="button" onClick={() => patchDraft({ atTimestamp: "CURRENT_TIMESTAMP" })}>
+                              {t("mysqlEvent.useCurrentTimestamp")}
+                            </button>
+                          ) : null}
                         </div>
-                        <div className="mysql-event-field">
-                          <label htmlFor={startsIntervalUnitId}>{t("mysqlEvent.intervalUnit")}</label>
-                          <select
-                            id={startsIntervalUnitId}
-                            value={draft.startsIntervalUnit}
+                      </div>
+
+                      <div className="obj-hig-row obj-hig-row-top">
+                        <span className="obj-hig-label">{t("mysqlEvent.intervalOffset")}</span>
+                        <div className="obj-hig-control-stack">
+                          <label className="obj-hig-check">
+                            <input
+                              type="checkbox"
+                              checked={draft.atIntervalEnabled}
+                              disabled={!canEdit}
+                              onChange={(e) => patchDraft({ atIntervalEnabled: e.target.checked })}
+                            />
+                            <span>{t("mysqlEvent.intervalOffset")}</span>
+                          </label>
+                          {draft.atIntervalEnabled ? (
+                            <div className="obj-hig-control">
+                              <input
+                                id={atIntervalValueId}
+                                className="obj-hig-input-xs"
+                                aria-label={t("mysqlEvent.intervalValue")}
+                                type="text"
+                                value={draft.atIntervalValue}
+                                disabled={!canEdit}
+                                onChange={(e) => patchDraft({ atIntervalValue: e.target.value })}
+                                spellCheck={false}
+                              />
+                              <select
+                                id={atIntervalUnitId}
+                                className="obj-hig-input-sm"
+                                aria-label={t("mysqlEvent.intervalUnit")}
+                                value={draft.atIntervalUnit}
+                                disabled={!canEdit}
+                                onChange={(e) => patchDraft({ atIntervalUnit: e.target.value })}
+                              >
+                                {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
+                                  <option key={unit} value={unit}>{unit}</option>
+                                ))}
+                              </select>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="obj-hig-row">
+                        <label className="obj-hig-label" htmlFor={everyValueId}>{t("mysqlEvent.everyInterval")}</label>
+                        <div className="obj-hig-control">
+                          <input
+                            id={everyValueId}
+                            className="obj-hig-input-xs"
+                            type="text"
+                            value={draft.everyValue}
                             disabled={!canEdit}
-                            onChange={(e) => patchDraft({ startsIntervalUnit: e.target.value })}
+                            onChange={(e) => patchDraft({ everyValue: e.target.value })}
+                            spellCheck={false}
+                          />
+                          <select
+                            id={everyUnitId}
+                            className="obj-hig-input-sm"
+                            aria-label={t("mysqlEvent.intervalUnit")}
+                            value={draft.everyField}
+                            disabled={!canEdit}
+                            onChange={(e) => patchDraft({ everyField: e.target.value })}
                           >
                             {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
                               <option key={unit} value={unit}>{unit}</option>
@@ -1095,148 +948,247 @@ export function MySqlEventDesigner({
                           </select>
                         </div>
                       </div>
-                    ) : null}
-                  </>
-                ) : null}
 
-                <label className="mysql-event-checkbox-option">
-                  <input
-                    type="checkbox"
-                    checked={draft.endsEnabled}
-                    disabled={!canEdit}
-                    onChange={(e) => patchDraft({ endsEnabled: e.target.checked })}
-                  />
-                  <span>{t("mysqlEvent.ends")}</span>
-                </label>
-                {draft.endsEnabled ? (
-                  <>
-                    <div className="mysql-event-field">
-                      <label htmlFor={endsId}>{t("mysqlEvent.ends")}</label>
+                      <div className="obj-hig-row obj-hig-row-top">
+                        <label className="obj-hig-label" htmlFor={startsId}>{t("mysqlEvent.starts")}</label>
+                        <div className="obj-hig-control-stack">
+                          <label className="obj-hig-check">
+                            <input
+                              type="checkbox"
+                              checked={draft.startsEnabled}
+                              disabled={!canEdit}
+                              onChange={(e) => patchDraft({ startsEnabled: e.target.checked })}
+                            />
+                            <span>{t("mysqlEvent.starts")}</span>
+                          </label>
+                          {draft.startsEnabled ? (
+                            <>
+                              <input
+                                id={startsId}
+                                className="obj-hig-input-md"
+                                type="text"
+                                value={draft.starts}
+                                disabled={!canEdit}
+                                placeholder={t("mysqlEvent.executeAtPlaceholder")}
+                                onChange={(e) => patchDraft({ starts: e.target.value })}
+                                spellCheck={false}
+                              />
+                              <label className="obj-hig-check">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.startsIntervalEnabled}
+                                  disabled={!canEdit}
+                                  onChange={(e) => patchDraft({ startsIntervalEnabled: e.target.checked })}
+                                />
+                                <span>{t("mysqlEvent.intervalOffset")}</span>
+                              </label>
+                              {draft.startsIntervalEnabled ? (
+                                <div className="obj-hig-control">
+                                  <input
+                                    id={startsIntervalValueId}
+                                    className="obj-hig-input-xs"
+                                    aria-label={t("mysqlEvent.intervalValue")}
+                                    type="text"
+                                    value={draft.startsIntervalValue}
+                                    disabled={!canEdit}
+                                    onChange={(e) => patchDraft({ startsIntervalValue: e.target.value })}
+                                    spellCheck={false}
+                                  />
+                                  <select
+                                    id={startsIntervalUnitId}
+                                    className="obj-hig-input-sm"
+                                    aria-label={t("mysqlEvent.intervalUnit")}
+                                    value={draft.startsIntervalUnit}
+                                    disabled={!canEdit}
+                                    onChange={(e) => patchDraft({ startsIntervalUnit: e.target.value })}
+                                  >
+                                    {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
+                                      <option key={unit} value={unit}>{unit}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="obj-hig-row obj-hig-row-top">
+                        <label className="obj-hig-label" htmlFor={endsId}>{t("mysqlEvent.ends")}</label>
+                        <div className="obj-hig-control-stack">
+                          <label className="obj-hig-check">
+                            <input
+                              type="checkbox"
+                              checked={draft.endsEnabled}
+                              disabled={!canEdit}
+                              onChange={(e) => patchDraft({ endsEnabled: e.target.checked })}
+                            />
+                            <span>{t("mysqlEvent.ends")}</span>
+                          </label>
+                          {draft.endsEnabled ? (
+                            <>
+                              <input
+                                id={endsId}
+                                className="obj-hig-input-md"
+                                type="text"
+                                value={draft.ends}
+                                disabled={!canEdit}
+                                placeholder={t("mysqlEvent.executeAtPlaceholder")}
+                                onChange={(e) => patchDraft({ ends: e.target.value })}
+                                spellCheck={false}
+                              />
+                              <label className="obj-hig-check">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.endsIntervalEnabled}
+                                  disabled={!canEdit}
+                                  onChange={(e) => patchDraft({ endsIntervalEnabled: e.target.checked })}
+                                />
+                                <span>{t("mysqlEvent.intervalOffset")}</span>
+                              </label>
+                              {draft.endsIntervalEnabled ? (
+                                <div className="obj-hig-control">
+                                  <input
+                                    id={endsIntervalValueId}
+                                    className="obj-hig-input-xs"
+                                    aria-label={t("mysqlEvent.intervalValue")}
+                                    type="text"
+                                    value={draft.endsIntervalValue}
+                                    disabled={!canEdit}
+                                    onChange={(e) => patchDraft({ endsIntervalValue: e.target.value })}
+                                    spellCheck={false}
+                                  />
+                                  <select
+                                    id={endsIntervalUnitId}
+                                    className="obj-hig-input-sm"
+                                    aria-label={t("mysqlEvent.intervalUnit")}
+                                    value={draft.endsIntervalUnit}
+                                    disabled={!canEdit}
+                                    onChange={(e) => patchDraft({ endsIntervalUnit: e.target.value })}
+                                  >
+                                    {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
+                                      <option key={unit} value={unit}>{unit}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="obj-hig-section">
+                <p className="obj-hig-section-label">{t("mysqlEvent.section.timeZone")}</p>
+                <div className="obj-hig-card">
+                  <div className="obj-hig-row">
+                    <label className="obj-hig-label" htmlFor={timeZoneId}>{t("mysqlEvent.timeZone")}</label>
+                    <div className="obj-hig-control">
                       <input
-                        id={endsId}
+                        id={timeZoneId}
+                        className="obj-hig-input-md"
                         type="text"
-                        value={draft.ends}
+                        value={draft.timeZone}
                         disabled={!canEdit}
-                        placeholder={t("mysqlEvent.executeAtPlaceholder")}
-                        onChange={(e) => patchDraft({ ends: e.target.value })}
+                        placeholder="SYSTEM / +08:00 / UTC"
+                        onChange={(e) => patchDraft({ timeZone: e.target.value })}
                         spellCheck={false}
                       />
                     </div>
-                    <label className="mysql-event-checkbox-option">
-                      <input
-                        type="checkbox"
-                        checked={draft.endsIntervalEnabled}
-                        disabled={!canEdit}
-                        onChange={(e) => patchDraft({ endsIntervalEnabled: e.target.checked })}
-                      />
-                      <span>{t("mysqlEvent.intervalOffset")}</span>
-                    </label>
-                    {draft.endsIntervalEnabled ? (
-                      <div className="mysql-event-schedule-row">
-                        <div className="mysql-event-field">
-                          <label htmlFor={endsIntervalValueId}>{t("mysqlEvent.intervalValue")}</label>
-                          <input
-                            id={endsIntervalValueId}
-                            type="text"
-                            value={draft.endsIntervalValue}
-                            disabled={!canEdit}
-                            onChange={(e) => patchDraft({ endsIntervalValue: e.target.value })}
-                            spellCheck={false}
-                          />
-                        </div>
-                        <div className="mysql-event-field">
-                          <label htmlFor={endsIntervalUnitId}>{t("mysqlEvent.intervalUnit")}</label>
-                          <select
-                            id={endsIntervalUnitId}
-                            value={draft.endsIntervalUnit}
-                            disabled={!canEdit}
-                            onChange={(e) => patchDraft({ endsIntervalUnit: e.target.value })}
-                          >
-                            {MYSQL_EVENT_INTERVAL_UNITS.map((unit) => (
-                              <option key={unit} value={unit}>{unit}</option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    ) : null}
-                  </>
-                ) : null}
+                  </div>
+                </div>
+                <p className="obj-hig-footnote">{t("mysqlEvent.timeZoneHint")}</p>
               </div>
-            )}
-
-            <div className="mysql-event-field">
-              <label htmlFor={timeZoneId}>{t("mysqlEvent.timeZone")}</label>
-              <input
-                id={timeZoneId}
-                type="text"
-                value={draft.timeZone}
-                disabled={!canEdit}
-                placeholder="SYSTEM / +08:00 / UTC"
-                onChange={(e) => patchDraft({ timeZone: e.target.value })}
-                spellCheck={false}
-              />
-              <p className="mysql-event-hint">{t("mysqlEvent.timeZoneHint")}</p>
             </div>
           </div>
         ) : null}
 
         {activeTab === "properties" ? (
-          <div className="mysql-event-scroll-pane">
-            <div className="mysql-event-field">
-              <label htmlFor={commentId}>{t("mysqlEvent.comment")}</label>
-              <textarea
-                id={commentId}
-                value={draft.comment}
-                disabled={!canEdit}
-                placeholder={t("mysqlEvent.commentPlaceholder")}
-                onChange={(e) => patchDraft({ comment: e.target.value })}
-              />
-            </div>
+          <div className="obj-designer-form-scroll">
+            <div className="obj-designer-form-column">
+              <div className="obj-hig-section">
+                <p className="obj-hig-section-label">{t("mysqlEvent.section.comment")}</p>
+                <div className="obj-hig-card">
+                  <div className="obj-hig-row obj-hig-row-top">
+                    <label className="obj-hig-label" htmlFor={commentId}>{t("mysqlEvent.comment")}</label>
+                    <div className="obj-hig-control-stack">
+                      <textarea
+                        id={commentId}
+                        className="obj-hig-textarea"
+                        value={draft.comment}
+                        disabled={!canEdit}
+                        placeholder={t("mysqlEvent.commentPlaceholder")}
+                        onChange={(e) => patchDraft({ comment: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
 
-            <dl className="object-document-properties">
-              <div>
-                <dt>{t("mysqlEvent.eventName")}</dt>
-                <dd>
-                  {draft.name || "—"}
-                  {mode === "edit" ? (
-                    <p className="mysql-event-hint">{t("mysqlEvent.eventNameReadOnlyHint")}</p>
-                  ) : null}
-                </dd>
+              <div className="obj-hig-section">
+                <p className="obj-hig-section-label">{t("mysqlEvent.section.properties")}</p>
+                <div className="obj-hig-card">
+                  <div className="obj-hig-row obj-hig-row-top">
+                    <span className="obj-hig-label">{t("mysqlEvent.eventName")}</span>
+                    <div className="obj-hig-control-stack">
+                      <span className="obj-hig-mono-badge">{draft.name || "—"}</span>
+                      {mode === "edit" ? (
+                        <p className="obj-hig-inline-hint">{t("mysqlEvent.eventNameReadOnlyHint")}</p>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="obj-hig-row">
+                    <span className="obj-hig-label">{t("mysqlEvent.database")}</span>
+                    <div className="obj-hig-control">
+                      <span className="obj-hig-mono-badge">{schema}</span>
+                    </div>
+                  </div>
+                  <div className="obj-hig-row">
+                    <span className="obj-hig-label">{t("objects.language")}</span>
+                    <div className="obj-hig-control">
+                      <span className="obj-hig-mono-badge">{event?.language || "SQL"}</span>
+                    </div>
+                  </div>
+                  <div className="obj-hig-row">
+                    <span className="obj-hig-label">{t("objects.eventStatus")}</span>
+                    <div className="obj-hig-control">
+                      <span className="obj-hig-status-pill" data-tone={statusIsEnabled ? "positive" : undefined}>
+                        <span className="obj-hig-status-dot" aria-hidden="true" />
+                        <span>{formatProgramStatus(effectiveStatusRaw, t)}</span>
+                      </span>
+                    </div>
+                  </div>
+                  <div className="obj-hig-row">
+                    <span className="obj-hig-label">{t("objects.owner")}</span>
+                    <div className="obj-hig-control">
+                      <span className="obj-hig-mono-badge">{draft.definer || "CURRENT_USER"}</span>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div>
-                <dt>{t("mysqlEvent.database")}</dt>
-                <dd>{schema}</dd>
-              </div>
-              <div>
-                <dt>{t("objects.language")}</dt>
-                <dd>{event?.language || "SQL"}</dd>
-              </div>
-              <div>
-                <dt>{t("objects.eventStatus")}</dt>
-                <dd>{formatProgramStatus(currentStatusRaw ?? (draft.status === "ENABLE" ? "ENABLED" : draft.status === "DISABLE" ? "DISABLED" : "SLAVESIDE_DISABLED"), t)}</dd>
-              </div>
-              <div>
-                <dt>{t("objects.owner")}</dt>
-                <dd>{draft.definer || "CURRENT_USER"}</dd>
-              </div>
-            </dl>
+            </div>
           </div>
         ) : null}
 
         {activeTab === "sql" ? (
-          <div className="mysql-event-sql-preview-pane">
+          <div className="obj-designer-sql-pane">
             <DefinitionReader value={previewSql} wrap dialect="mySql" />
           </div>
         ) : null}
 
         {activeTab === "dependencies" && mode === "edit" && event ? (
-          <div className="mysql-event-scroll-pane">
-            <ObjectDependencies
-              snapshot={snapshot}
-              objectKey={event.key}
-              onSelect={onSelectObject}
-              onSelectTable={onSelectTable}
-            />
+          <div className="obj-designer-form-scroll">
+            <div className="obj-designer-form-column">
+              <ObjectDependencies
+                snapshot={snapshot}
+                objectKey={event.key}
+                onSelect={onSelectObject}
+                onSelectTable={onSelectTable}
+              />
+            </div>
           </div>
         ) : null}
       </div>

@@ -381,4 +381,103 @@ describe("SchemaTree", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Drop Event" }));
     expect(onDropMySqlEvent).toHaveBeenCalledWith(disabledEvent);
   });
+
+  it("exposes + New View/Function/Procedure actions & context menus on PostgreSQL while hiding routines on SQLite", () => {
+    const pgView = {
+      key: { kind: "view" as const, schema: "public", name: "daily_totals" },
+      definition: "SELECT 1",
+      materialized: true,
+      comment: null,
+    };
+    const pgFunc = {
+      key: { kind: "function" as const, schema: "public", name: "calc_fee" },
+      definition: "CREATE FUNCTION public.calc_fee() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
+      arguments: "",
+      language: "sql",
+      resultType: "integer",
+      owner: "postgres",
+      table: null,
+      enabled: null,
+    };
+    const pgSnap = {
+      ...snapshot,
+      sourceId: "pg-src",
+      database: { name: "app", databaseType: "postgreSql" as const, version: "16.2" },
+      schemas: [{ name: "public", tables: [], views: [pgView], enums: [], programs: [pgFunc] }],
+    } as unknown as DatabaseSnapshot;
+
+    const onNewView = vi.fn();
+    const onRefreshMaterializedView = vi.fn();
+    const onDropView = vi.fn();
+    const onNewRoutine = vi.fn();
+    const onDropRoutine = vi.fn();
+
+    const { unmount } = render(
+      <SchemaTree
+        snapshot={pgSnap}
+        databaseMode
+        runtimeKind="desktop"
+        readOnlyLock={false}
+        onSelectTable={vi.fn()}
+        onOpenObject={vi.fn()}
+        onOpenView={vi.fn()}
+        onShowDefinition={vi.fn()}
+        onNewView={onNewView}
+        onRefreshMaterializedView={onRefreshMaterializedView}
+        onDropView={onDropView}
+        onNewRoutine={onNewRoutine}
+        onDropRoutine={onDropRoutine}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New View" }));
+    expect(onNewView).toHaveBeenCalledWith("public", false);
+    fireEvent.click(screen.getByRole("button", { name: "New Materialized View" }));
+    expect(onNewView).toHaveBeenCalledWith("public", true);
+    fireEvent.click(screen.getByRole("button", { name: "New Function" }));
+    expect(onNewRoutine).toHaveBeenCalledWith("public", "function");
+    fireEvent.click(screen.getByRole("button", { name: "New Procedure" }));
+    expect(onNewRoutine).toHaveBeenCalledWith("public", "procedure");
+
+    // Materialized view context menu -> Refresh & Drop
+    fireEvent.click(screen.getByRole("button", { name: /^Materialized Views/ }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "daily_totals" }));
+    expect(screen.getByRole("menuitem", { name: "Edit View" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Refresh Materialized View" }));
+    expect(onRefreshMaterializedView).toHaveBeenCalledWith(pgView);
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "daily_totals" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Drop Materialized View" }));
+    expect(onDropView).toHaveBeenCalledWith(pgView);
+
+    // Function context menu -> Edit Function & Drop Function
+    fireEvent.click(screen.getByRole("button", { name: /^Functions/ }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "calc_fee" }));
+    expect(screen.getByRole("menuitem", { name: "Edit Function" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Drop Function" }));
+    expect(onDropRoutine).toHaveBeenCalledWith(pgFunc);
+    unmount();
+
+    // SQLite shows + New View but hides Functions & Procedures completely
+    const sqliteSnap = {
+      ...snapshot,
+      sourceId: "sqlite-src",
+      database: { name: "local.db", databaseType: "sqlite" as const, version: "3.45" },
+      schemas: [{ name: "main", tables: [], views: [], enums: [], programs: [] }],
+    } as unknown as DatabaseSnapshot;
+    render(
+      <SchemaTree
+        snapshot={sqliteSnap}
+        databaseMode
+        runtimeKind="desktop"
+        readOnlyLock={false}
+        onSelectTable={vi.fn()}
+        onNewView={onNewView}
+        onNewRoutine={onNewRoutine}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "New View" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "New Function" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New Procedure" })).not.toBeInTheDocument();
+  });
 });

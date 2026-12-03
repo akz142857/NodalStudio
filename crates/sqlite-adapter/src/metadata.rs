@@ -88,6 +88,7 @@ pub async fn inspect_schema(
                 materialized: false,
                 comment: None,
                 indexes: vec![],
+                view_meta: None,
             });
         } else if kind == "trigger" {
             let key = ObjectKey::new(ObjectKind::Trigger, "main", name);
@@ -112,6 +113,7 @@ pub async fn inspect_schema(
                 table: Some(table),
                 enabled: None,
                 event_meta: None,
+                routine_meta: None,
             });
         } else if kind == "table" {
             let info = table_info.get(name);

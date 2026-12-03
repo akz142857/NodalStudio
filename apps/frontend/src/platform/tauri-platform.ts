@@ -40,6 +40,8 @@ import type {
   ExplainSchemaInput,
   ExecuteMySqlEventDdlInput,
   ExecuteReadonlyQueryInput,
+  ExecuteRoutineDdlInput,
+  ExecuteViewDdlInput,
   ExecuteWriteSqlInput,
   FetchNetworkTableRowInput,
   MySqlEventSchedulerStatus,
@@ -489,6 +491,14 @@ export class TauriPlatform implements NodalStudioPlatform {
 
   executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<SchemaDdlReceipt> {
     return invoke("execute_mysql_event_ddl", { input });
+  }
+
+  executeViewDdl(input: ExecuteViewDdlInput): Promise<SchemaDdlReceipt> {
+    return invoke("execute_view_ddl", { input });
+  }
+
+  executeRoutineDdl(input: ExecuteRoutineDdlInput): Promise<SchemaDdlReceipt> {
+    return invoke("execute_routine_ddl", { input });
   }
 
   getMySqlEventSchedulerStatus(sourceId: string): Promise<MySqlEventSchedulerStatus> {

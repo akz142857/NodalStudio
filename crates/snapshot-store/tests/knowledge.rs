@@ -1003,6 +1003,7 @@ async fn dotted_schema_independent_objects_are_unavailable_and_cannot_be_confirm
             definition: "SELECT 1".into(),
             materialized: false,
             comment: None,
+            view_meta: None,
         }],
         enums: vec![EnumDefinition {
             key: enumeration.clone(),

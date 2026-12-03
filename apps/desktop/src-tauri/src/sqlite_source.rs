@@ -23,7 +23,7 @@ enum Output {
     Query(QueryExecutionResult),
 }
 
-fn access(file: &SqliteFile) -> Result<crate::file_access::Access, String> {
+pub(crate) fn access(file: &SqliteFile) -> Result<crate::file_access::Access, String> {
     let path = Path::new(&file.path);
     if !path.is_absolute() {
         return Err("Choose a local SQLite database file.".into());
@@ -165,7 +165,7 @@ async fn execute_ddl(state: &AppState, input: DdlInput) -> Result<DdlReceipt, St
     )
 }
 
-async fn capture_after_ddl(
+pub(crate) async fn capture_after_ddl(
     state: &AppState,
     profile: DataSourceProfile,
     expected_path: &str,

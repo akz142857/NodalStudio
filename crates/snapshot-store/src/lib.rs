@@ -154,6 +154,8 @@ pub enum WriteAuditOperationKind {
     SchemaDdl,
     SqliteTableSave,
     CreateDatabase,
+    ViewDdl,
+    RoutineDdl,
 }
 
 impl WriteAuditOperationKind {
@@ -166,6 +168,8 @@ impl WriteAuditOperationKind {
             Self::SchemaDdl => "schemaDdl",
             Self::SqliteTableSave => "sqliteTableSave",
             Self::CreateDatabase => "createDatabase",
+            Self::ViewDdl => "viewDdl",
+            Self::RoutineDdl => "routineDdl",
         }
     }
 }
@@ -4061,5 +4065,46 @@ mod tests {
         );
         migrated.close().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persists_view_ddl_and_routine_ddl_write_audit_kinds() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_id = Uuid::new_v4();
+        store.save_data_source(&profile(source_id)).await.unwrap();
+
+        let view_entry = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id,
+            executed_at: "2026-12-03T10:00:00Z".into(),
+            operation_kind: WriteAuditOperationKind::ViewDdl,
+            risk_level: WriteAuditRiskLevel::Medium,
+            summary: "Create view public.active_users".into(),
+            statement_preview: Some("CREATE VIEW \"public\".\"active_users\" AS SELECT 1".into()),
+            rows_affected: None,
+            duration_ms: 12,
+            status: WriteAuditStatus::Succeeded,
+            error_message: None,
+        };
+        let routine_entry = WriteAuditLogEntry {
+            id: Uuid::new_v4(),
+            source_id,
+            executed_at: "2026-12-03T10:01:00Z".into(),
+            operation_kind: WriteAuditOperationKind::RoutineDdl,
+            risk_level: WriteAuditRiskLevel::High,
+            summary: "Drop function public.calc_tax".into(),
+            statement_preview: Some("DROP FUNCTION \"public\".\"calc_tax\"(integer)".into()),
+            rows_affected: None,
+            duration_ms: 8,
+            status: WriteAuditStatus::Succeeded,
+            error_message: None,
+        };
+        store.save_write_audit_log(&view_entry).await.unwrap();
+        store.save_write_audit_log(&routine_entry).await.unwrap();
+
+        let logs = store.list_write_audit_log(source_id, 10).await.unwrap();
+        assert_eq!(logs, vec![routine_entry, view_entry]);
+        assert_eq!(WriteAuditOperationKind::ViewDdl.as_str(), "viewDdl");
+        assert_eq!(WriteAuditOperationKind::RoutineDdl.as_str(), "routineDdl");
     }
 }

@@ -131,6 +131,10 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
     let mut compound_case_depth: usize = 0;
     let mut seen_code_token_in_stmt = false;
     let mut prev_mysql_token_allows_compound_begin = false;
+    let mut mysql_stmt_starts_with_create = false;
+    let mut mysql_stmt_is_routine = false;
+    let mut mysql_routine_paren_depth: usize = 0;
+    let mut mysql_seen_routine_params = false;
 
     while i < len {
         let ch = bytes[i];
@@ -260,6 +264,10 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
                 seen_code_token_in_stmt = false;
                 compound_case_depth = 0;
                 prev_mysql_token_allows_compound_begin = false;
+                mysql_stmt_starts_with_create = false;
+                mysql_stmt_is_routine = false;
+                mysql_routine_paren_depth = 0;
+                mysql_seen_routine_params = false;
                 continue;
             }
             prev_mysql_token_allows_compound_begin = false;
@@ -276,12 +284,26 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
             }
             if dialect == SqlDialectKind::MySql {
                 let word = &sql[word_start..i];
+                if !seen_code_token_in_stmt {
+                    mysql_stmt_starts_with_create = word.eq_ignore_ascii_case("CREATE");
+                }
+                if mysql_stmt_starts_with_create
+                    && !mysql_stmt_is_routine
+                    && (word.eq_ignore_ascii_case("FUNCTION")
+                        || word.eq_ignore_ascii_case("PROCEDURE"))
+                {
+                    mysql_stmt_is_routine = true;
+                }
                 if word.eq_ignore_ascii_case("BEGIN") {
                     let is_tx_start = !seen_code_token_in_stmt
                         && compound_begin_depth == 0
                         && next_mysql_token_is_tx_terminator(sql, i);
-                    let can_open_compound =
-                        compound_begin_depth > 0 || prev_mysql_token_allows_compound_begin;
+                    let routine_body_begin = mysql_stmt_is_routine
+                        && mysql_seen_routine_params
+                        && mysql_routine_paren_depth == 0;
+                    let can_open_compound = compound_begin_depth > 0
+                        || prev_mysql_token_allows_compound_begin
+                        || routine_body_begin;
                     if !is_tx_start && can_open_compound {
                         compound_begin_depth += 1;
                     }
@@ -329,6 +351,19 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
 
         if !ch.is_ascii_whitespace() {
             seen_code_token_in_stmt = true;
+            if dialect == SqlDialectKind::MySql
+                && mysql_stmt_is_routine
+                && !mysql_seen_routine_params
+            {
+                if ch == b'(' {
+                    mysql_routine_paren_depth += 1;
+                } else if ch == b')' && mysql_routine_paren_depth > 0 {
+                    mysql_routine_paren_depth -= 1;
+                    if mysql_routine_paren_depth == 0 {
+                        mysql_seen_routine_params = true;
+                    }
+                }
+            }
             prev_mysql_token_allows_compound_begin = ch == b':' || ch == b')';
         }
         i += 1;
@@ -1582,6 +1617,24 @@ mod tests {
         assert!(parts[0].starts_with("CREATE PROCEDURE p_test()"));
         assert!(parts[0].ends_with("END"));
         assert_eq!(parts[1], "SELECT 42");
+
+        let fn_with_characteristics = r"
+            CREATE DEFINER = CURRENT_USER() FUNCTION calc_tax(a DECIMAL(10, 2))
+            RETURNS DECIMAL(10, 2)
+            DETERMINISTIC
+            READS SQL DATA
+            COMMENT 'Tax helper'
+            BEGIN
+                DECLARE r DECIMAL(10, 2);
+                SET r = a * 0.10;
+                RETURN r;
+            END;
+            DROP TABLE users;
+        ";
+        let fn_parts = split_sql_statements(SqlDialectKind::MySql, fn_with_characteristics);
+        assert_eq!(fn_parts.len(), 2);
+        assert!(fn_parts[0].ends_with("END"));
+        assert_eq!(fn_parts[1], "DROP TABLE users");
     }
 
     #[test]

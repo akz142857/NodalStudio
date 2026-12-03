@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   CODE_SHORTCUTS,
+  databaseNewSqlShortcut,
   databaseNewTabShortcut,
   formatCommandShortcut,
   matchesCodeShortcut,
+  matchesDatabaseNewSqlShortcut,
   tabCycleBracketDirection,
   tabIndexShortcutDigit,
   terminalNewTabShortcut,
@@ -35,6 +37,17 @@ describe("command-shortcuts", () => {
     expect(matchesCodeShortcut(ctrlT, CODE_SHORTCUTS["reopen-tab"], false)).toBe(false);
     expect(matchesCodeShortcut(ctrlShiftT, databaseNewTabShortcut(), false)).toBe(false);
     expect(matchesCodeShortcut(ctrlShiftT, CODE_SHORTCUTS["reopen-tab"], false)).toBe(true);
+
+    expect(databaseNewSqlShortcut()).toBe("Mod+N");
+    const cmdN = new KeyboardEvent("keydown", { key: "n", metaKey: true });
+    const cmdT = new KeyboardEvent("keydown", { key: "t", metaKey: true });
+    const ctrlN = new KeyboardEvent("keydown", { key: "n", ctrlKey: true });
+    expect(matchesDatabaseNewSqlShortcut(cmdN, true)).toBe(true);
+    expect(matchesDatabaseNewSqlShortcut(cmdT, true)).toBe(true);
+    expect(matchesDatabaseNewSqlShortcut(ctrlN, true)).toBe(false);
+    expect(matchesDatabaseNewSqlShortcut(ctrlN, false)).toBe(true);
+    expect(matchesDatabaseNewSqlShortcut(ctrlT, false)).toBe(true);
+    expect(matchesDatabaseNewSqlShortcut(ctrlShiftT, false)).toBe(false);
   });
 
   it("recognizes tab index and bracket cycling shortcuts", () => {

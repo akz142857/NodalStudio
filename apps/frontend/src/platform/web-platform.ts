@@ -274,6 +274,8 @@ export class WebPlatform implements NodalStudioPlatform {
 
   executeSchemaDdl(): Promise<never> { return Promise.reject(new Error("Manual DDL requires the desktop app.")); }
   executeMySqlEventDdl(): Promise<never> { return Promise.reject(new Error("MySQL Event management requires the desktop app.")); }
+  executeViewDdl(): Promise<never> { return Promise.reject(new Error("View management requires the desktop app.")); }
+  executeRoutineDdl(): Promise<never> { return Promise.reject(new Error("Function and procedure management requires the desktop app.")); }
   getMySqlEventSchedulerStatus(): Promise<MySqlEventSchedulerStatus> { return Promise.resolve({ status: "UNKNOWN" }); }
   readTableDdl(): Promise<never> { return Promise.reject(new Error("Reading live table DDL requires the desktop app.")); }
 

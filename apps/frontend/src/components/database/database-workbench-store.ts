@@ -21,6 +21,9 @@ export type DatabaseObjectTab = {
   key: ObjectKey;
   showDefinition?: boolean;
   createEvent?: boolean;
+  createView?: boolean;
+  createViewMaterialized?: boolean;
+  createRoutine?: "function" | "procedure";
   preview: boolean;
   dirty?: boolean;
 };
@@ -72,6 +75,8 @@ export interface DatabaseWorkbenchState {
   openTableTab: (sourceId: string, schema: string, name: string, options?: { pin?: boolean }) => DatabaseTableTab;
   openObjectTab: (sourceId: string, key: ObjectKey, options?: { showDefinition?: boolean; pin?: boolean }) => DatabaseObjectTab;
   openNewMySqlEventTab: (sourceId: string, schema: string, options?: { title?: string }) => DatabaseObjectTab;
+  openNewViewTab: (sourceId: string, schema: string, options?: { title?: string; materialized?: boolean }) => DatabaseObjectTab;
+  openNewRoutineTab: (sourceId: string, schema: string, routineKind: "function" | "procedure", options?: { title?: string }) => DatabaseObjectTab;
   openSqlTab: (sourceId: string, options?: OpenSqlTabOptions) => DatabaseSqlTab;
   openAiCanvasTab: (sourceId: string, options?: { title?: string }) => DatabaseAiCanvasTab;
   activateTab: (sourceId: string, tabId: string) => void;
@@ -87,7 +92,7 @@ export interface DatabaseWorkbenchState {
   updateObjectTab: (
     sourceId: string,
     tabId: string,
-    patch: Partial<Pick<DatabaseObjectTab, "key" | "showDefinition" | "createEvent" | "preview" | "dirty">>,
+    patch: Partial<Pick<DatabaseObjectTab, "key" | "showDefinition" | "createEvent" | "createView" | "createViewMaterialized" | "createRoutine" | "preview" | "dirty">>,
   ) => void;
   closeTab: (sourceId: string, tabId: string, options?: { recordHistory?: boolean }) => void;
   closeOtherTabs: (sourceId: string, keepTabId: string) => void;
@@ -114,16 +119,35 @@ export function tabIsDirty(tab: DatabaseWorkbenchTab): boolean {
   return tab.kind !== "ai-canvas" && Boolean(tab.dirty);
 }
 
+export interface DatabaseTabLabels {
+  newEvent?: string;
+  newView?: string;
+  newMaterializedView?: string;
+  newFunction?: string;
+  newProcedure?: string;
+}
+
 export function formatDatabaseTabTitle(
   tab: DatabaseWorkbenchTab,
   aiCanvasLabel: string,
-  newEventLabel?: string,
+  labelsOrNewEvent?: string | DatabaseTabLabels,
 ): string {
+  const labels: DatabaseTabLabels = typeof labelsOrNewEvent === "string"
+    ? { newEvent: labelsOrNewEvent }
+    : (labelsOrNewEvent ?? {});
   switch (tab.kind) {
     case "table":
       return tab.name;
     case "object":
-      return tab.createEvent ? (newEventLabel || tab.key.name) : tab.key.name;
+      if (tab.createEvent) return labels.newEvent || tab.key.name;
+      if (tab.createView) {
+        return tab.createViewMaterialized
+          ? (labels.newMaterializedView || labels.newView || tab.key.name)
+          : (labels.newView || tab.key.name);
+      }
+      if (tab.createRoutine === "function") return labels.newFunction || tab.key.name;
+      if (tab.createRoutine === "procedure") return labels.newProcedure || tab.key.name;
+      return tab.key.name;
     case "sql":
       return tab.savedQuery?.name ?? tab.title;
     case "ai-canvas":
@@ -173,6 +197,9 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
         key: { kind: entry.key.kind, schema: entry.key.schema, name: entry.key.name },
         showDefinition: typeof entry.showDefinition === "boolean" ? entry.showDefinition : undefined,
         createEvent: entry.createEvent === true ? true : undefined,
+        createView: entry.createView === true ? true : undefined,
+        createViewMaterialized: entry.createViewMaterialized === true ? true : undefined,
+        createRoutine: entry.createRoutine === "function" || entry.createRoutine === "procedure" ? entry.createRoutine : undefined,
         preview: Boolean(entry.preview),
         dirty: false,
       };
@@ -249,6 +276,9 @@ function serializeTabForStorage(tab: DatabaseWorkbenchTab) {
         key: tab.key,
         showDefinition: tab.showDefinition,
         ...(tab.createEvent ? { createEvent: true } : {}),
+        ...(tab.createView ? { createView: true } : {}),
+        ...(tab.createViewMaterialized ? { createViewMaterialized: true } : {}),
+        ...(tab.createRoutine ? { createRoutine: tab.createRoutine } : {}),
         preview: tab.preview,
       };
     case "sql":
@@ -411,7 +441,11 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const pin = Boolean(options?.pin);
         const { stack } = getOrSeedStack(get().stacksBySource, sourceId);
         const existing = stack.tabs.find(
-          (tab): tab is DatabaseObjectTab => tab.kind === "object" && !tab.createEvent && sameObjectKey(tab.key, key),
+          (tab): tab is DatabaseObjectTab => tab.kind === "object"
+            && !tab.createEvent
+            && !tab.createView
+            && !tab.createRoutine
+            && sameObjectKey(tab.key, key),
         );
         if (existing) {
           const nextShowDefinition = options?.showDefinition !== undefined ? options.showDefinition : existing.showDefinition;
@@ -452,6 +486,65 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           kind: "object",
           key: { kind: "event", schema, name: options?.title?.trim() || "New Event" },
           createEvent: true,
+          preview: false,
+          dirty: false,
+        };
+        commitStack(sourceId, {
+          ...stack,
+          tabs: [...stack.tabs, created],
+          activeTabId: created.id,
+        });
+        return created;
+      },
+
+      openNewViewTab(sourceId, schema, options) {
+        const { stack } = getOrSeedStack(get().stacksBySource, sourceId);
+        const materialized = Boolean(options?.materialized);
+        const existing = stack.tabs.find(
+          (tab): tab is DatabaseObjectTab => tab.kind === "object"
+            && Boolean(tab.createView)
+            && Boolean(tab.createViewMaterialized) === materialized
+            && tab.key.schema === schema,
+        );
+        if (existing) {
+          commitStack(sourceId, { ...stack, activeTabId: existing.id });
+          return existing;
+        }
+        const created: DatabaseObjectTab = {
+          id: makeTabId("obj"),
+          kind: "object",
+          key: { kind: "view", schema, name: options?.title?.trim() || (materialized ? "New Materialized View" : "New View") },
+          showDefinition: true,
+          createView: true,
+          ...(materialized ? { createViewMaterialized: true } : {}),
+          preview: false,
+          dirty: false,
+        };
+        commitStack(sourceId, {
+          ...stack,
+          tabs: [...stack.tabs, created],
+          activeTabId: created.id,
+        });
+        return created;
+      },
+
+      openNewRoutineTab(sourceId, schema, routineKind, options) {
+        const { stack } = getOrSeedStack(get().stacksBySource, sourceId);
+        const existing = stack.tabs.find(
+          (tab): tab is DatabaseObjectTab => tab.kind === "object"
+            && tab.createRoutine === routineKind
+            && tab.key.schema === schema,
+        );
+        if (existing) {
+          commitStack(sourceId, { ...stack, activeTabId: existing.id });
+          return existing;
+        }
+        const defaultName = routineKind === "procedure" ? "New Procedure" : "New Function";
+        const created: DatabaseObjectTab = {
+          id: makeTabId("obj"),
+          kind: "object",
+          key: { kind: routineKind, schema, name: options?.title?.trim() || defaultName },
+          createRoutine: routineKind,
           preview: false,
           dirty: false,
         };
@@ -611,6 +704,9 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           sameObjectKey(next.key, target.key)
           && next.showDefinition === target.showDefinition
           && Boolean(next.createEvent) === Boolean(target.createEvent)
+          && Boolean(next.createView) === Boolean(target.createView)
+          && Boolean(next.createViewMaterialized) === Boolean(target.createViewMaterialized)
+          && next.createRoutine === target.createRoutine
           && next.preview === target.preview
           && next.dirty === target.dirty
         ) {

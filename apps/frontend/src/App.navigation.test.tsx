@@ -199,8 +199,20 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     if (mysql) expect(query).toHaveBeenCalledWith(expect.objectContaining({ sql: `${from}\nLIMIT 0;` }), expect.any(Function));
     expect(query).toHaveBeenCalledWith(expect.objectContaining({ sql: `${from}${mysql ? `\nWHERE (\`order_id\` = ${id})` : ""}\nLIMIT 101;` }), expect.any(Function));
     fireEvent.click(within(screen.getByRole("region", { name: "Table data" })).getByRole("button", { name: "Definition (read-only)" }));
-    expect(screen.getByRole("textbox", { name: "Read-only object definition" })).toHaveTextContent("SELECT 1 AS order_id");
+    expect(screen.getByRole("textbox", { name: "View SELECT query" })).toHaveTextContent("SELECT 1 AS order_id");
     expect(screen.getByRole("button", { name: "Database" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("opens a new SQL tab in Database mode when pressing Mod+N", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Load PostgreSQL object fixture" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+
+    const apple = usesAppleKeyboard();
+    fireEvent.keyDown(window, { key: "n", metaKey: apple, ctrlKey: !apple });
+
+    expect(await screen.findByRole("textbox", { name: "SQL editor" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "SQL 1" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("saves named queries by data source and opens them in Database tabs without executing or losing drafts", async () => {

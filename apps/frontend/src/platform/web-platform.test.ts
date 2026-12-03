@@ -100,10 +100,12 @@ describe("WebPlatform", () => {
     expect(localStorage.getItem("sqlaieditor.settings.app.v1")).toBeNull();
   });
 
-  it("rejects MySQL event DDL mutations and reports UNKNOWN scheduler status in Web Viewer", async () => {
+  it("rejects MySQL event, view, and routine DDL mutations and reports UNKNOWN scheduler status in Web Viewer", async () => {
     const platform = new WebPlatform();
     await expect(platform.getMySqlEventSchedulerStatus()).resolves.toEqual({ status: "UNKNOWN" });
     await expect(platform.executeMySqlEventDdl()).rejects.toThrow(/desktop app/i);
+    await expect(platform.executeViewDdl()).rejects.toThrow(/desktop app/i);
+    await expect(platform.executeRoutineDdl()).rejects.toThrow(/desktop app/i);
   });
 
   it("rejects SQL classification and controlled write SQL execution in Web Viewer", async () => {

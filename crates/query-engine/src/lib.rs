@@ -4,6 +4,7 @@ mod guard;
 mod mysql;
 pub mod mysql_event_ddl;
 mod mysql_value;
+pub mod object_ddl;
 mod postgres;
 pub mod schema_ddl;
 pub mod sql_risk;

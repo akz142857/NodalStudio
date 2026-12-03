@@ -31,6 +31,18 @@ pub enum SchemaEditError {
     Database(String),
 }
 
+impl SchemaEditError {
+    /// Returns a strictly sanitized static error category suitable for local audit logs.
+    #[must_use]
+    pub const fn audit_message(&self) -> &'static str {
+        match self {
+            Self::SingleStatement | Self::Parse(_) | Self::Unsupported => "Validation error",
+            Self::Connection(TableError::Timeout) => "Timed out",
+            Self::Connection(_) | Self::Database(_) => "Database error",
+        }
+    }
+}
+
 fn main_object(name: &ObjectName) -> bool {
     match name.0.as_slice() {
         [name] => name.as_ident().is_some(),
@@ -192,6 +204,83 @@ async fn execute_connected(
     transaction.commit().await.map_err(sql_error)
 }
 
+fn allowed_view_statement(statement: &Statement) -> bool {
+    match statement {
+        Statement::CreateView(view) => {
+            main_object(&view.name)
+                && !view.temporary
+                && !view.materialized
+                && !view.or_replace
+                && !view.or_alter
+        }
+        Statement::Drop {
+            object_type: ObjectType::View,
+            names,
+            temporary: false,
+            ..
+        } => matches!(names.as_slice(), [name] if main_object(name)),
+        _ => false,
+    }
+}
+
+fn validate_view_statement(sql: &str) -> Result<(), SchemaEditError> {
+    if sql.len() > SQL_LIMIT || sql.contains('\0') || !has_single_statement(sql) {
+        return Err(SchemaEditError::SingleStatement);
+    }
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .map_err(|error| SchemaEditError::Parse(error.to_string().chars().take(400).collect()))?;
+    match statements.as_slice() {
+        [statement] if allowed_view_statement(statement) => Ok(()),
+        [_] => Err(SchemaEditError::Unsupported),
+        _ => Err(SchemaEditError::SingleStatement),
+    }
+}
+
+/// Executes one or two `SQLite` view DDL statements (`CREATE VIEW`, `DROP VIEW`, or
+/// atomic `DROP VIEW IF EXISTS` + `CREATE VIEW`) inside a single `BEGIN IMMEDIATE` transaction.
+///
+/// # Errors
+/// Rejects invalid/non-view SQL, unavailable files, or failed transactions (rolling back cleanly).
+pub async fn execute_view_statements(
+    path: &Path,
+    statements: &[String],
+) -> Result<(), SchemaEditError> {
+    if statements.is_empty() || statements.len() > 2 {
+        return Err(SchemaEditError::SingleStatement);
+    }
+    for sql in statements {
+        validate_view_statement(sql)?;
+    }
+    let mut connection = connect_for_write(path).await?;
+    let result = execute_view_statements_connected(&mut connection, statements).await;
+    let _ = connection.close().await;
+    result
+}
+
+async fn execute_view_statements_connected(
+    connection: &mut SqliteConnection,
+    statements: &[String],
+) -> Result<(), SchemaEditError> {
+    let deadline = Instant::now() + TIME_LIMIT;
+    set_deadline(connection, CancellationToken::new(), deadline)
+        .await
+        .map_err(|_| TableError::Database)?;
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(sql_error)?;
+    for sql in statements {
+        sqlx::query(AssertSqlSafe(sql.clone()))
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql_error)?;
+        if Instant::now() >= deadline {
+            return Err(TableError::Timeout.into());
+        }
+    }
+    transaction.commit().await.map_err(sql_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +383,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 2);
+    }
+
+    #[tokio::test]
+    async fn view_statements_create_replace_rollback_and_drop_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("views.sqlite");
+        std::fs::write(&path, []).unwrap();
+        execute(
+            &path,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, active INTEGER, label TEXT)",
+        )
+        .await
+        .unwrap();
+
+        // Create view
+        execute_view_statements(
+            &path,
+            &["CREATE VIEW \"main\".\"active_items\" AS\nSELECT id, label FROM items WHERE active = 1".into()],
+        )
+        .await
+        .unwrap();
+
+        // Replace view atomically
+        execute_view_statements(
+            &path,
+            &[
+                "DROP VIEW IF EXISTS \"main\".\"active_items\"".into(),
+                "CREATE VIEW \"main\".\"active_items\" AS\nSELECT id FROM items WHERE active = 1"
+                    .into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Failed replace (both parse-time and runtime SQLite failure after DROP) rolls back
+        // and preserves the existing view!
+        assert!(
+            execute_view_statements(
+                &path,
+                &[
+                    "DROP VIEW IF EXISTS \"main\".\"active_items\"".into(),
+                    "CREATE VIEW \"main\".\"active_items\" AS\nSELECT (".into(),
+                ],
+            )
+            .await
+            .is_err()
+        );
+        // Runtime error after DROP VIEW IF EXISTS: colliding with existing table `items`.
+        assert!(
+            execute_view_statements(
+                &path,
+                &[
+                    "DROP VIEW IF EXISTS \"main\".\"active_items\"".into(),
+                    "CREATE VIEW \"main\".\"items\" AS\nSELECT 1".into(),
+                ],
+            )
+            .await
+            .is_err()
+        );
+
+        let mut check = connect_for_write(&path).await.unwrap();
+        let view_sql: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM main.sqlite_schema WHERE type = 'view' AND name = 'active_items'",
+        )
+        .fetch_optional(&mut check)
+        .await
+        .unwrap();
+        assert!(
+            view_sql
+                .as_deref()
+                .is_some_and(|sql| sql.contains("SELECT id FROM items")),
+            "failed replace must roll back and preserve original view"
+        );
+
+        // Reject non-view or multi-statement injection
+        assert!(
+            execute_view_statements(&path, &["DROP TABLE items".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            execute_view_statements(
+                &path,
+                &["CREATE VIEW \"main\".\"v2\" AS SELECT 1; DROP TABLE items".into()],
+            )
+            .await
+            .is_err()
+        );
+
+        // Drop view
+        execute_view_statements(&path, &["DROP VIEW \"main\".\"active_items\"".into()])
+            .await
+            .unwrap();
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type = 'view' AND name = 'active_items'",
+        )
+        .fetch_one(&mut check)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

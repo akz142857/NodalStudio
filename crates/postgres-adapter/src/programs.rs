@@ -47,6 +47,7 @@ async fn load_routines(
                 table: None,
                 enabled: None,
                 event_meta: None,
+                routine_meta: None,
             });
     }
     Ok(())
@@ -91,6 +92,7 @@ async fn load_triggers(
                 )),
                 enabled: row.try_get("enabled")?,
                 event_meta: None,
+                routine_meta: None,
             });
     }
     Ok(())

@@ -36,6 +36,10 @@ import { DatabaseExportDialog, type DatabaseExportTarget } from "./components/Da
 import { DatabaseWorkbench } from "./components/database/DatabaseWorkbench";
 import { MySqlEventConfirmDialog } from "./components/database/MySqlEventDesigner";
 import { buildMySqlEventDdlInput } from "./components/database/mysql-event-sql";
+import { RoutineConfirmDialog } from "./components/database/RoutineDesigner";
+import { buildRoutineDdlInput, deriveRoutineIdentityArguments } from "./components/database/routine-sql";
+import { ViewConfirmDialog } from "./components/database/ViewDesigner";
+import { buildViewDdlInput } from "./components/database/view-sql";
 import { createDatabaseWorkbenchStore, useDatabaseWorkbenchStore } from "./components/database/database-workbench-store";
 import { SchemaReportExportAction } from "./components/SchemaReportExportAction";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
@@ -43,7 +47,7 @@ import { useSystemAccent } from "./design-system/system-accent";
 import { useResolvedTheme } from "./design-system/theme";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewTabShortcut, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, formatCommandShortcut, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, clearQuerySessionsForSource, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
@@ -66,12 +70,14 @@ import type {
   DatabaseSnapshot,
   EffectiveSettings,
   MySqlEventAction,
+  RoutineDdlAction,
   SavedView,
   SchemaChangeSet,
   SemanticBundle,
   SaveAnnotationInput,
   SaveLogicalRelationshipInput,
   TableDefinition,
+  ViewDdlAction,
   ObjectKey,
 } from "./platform";
 import { defaultEffectiveSettings } from "./platform";
@@ -370,6 +376,12 @@ export function App() {
   const [pendingTreeEventAction, setPendingTreeEventAction] = useState<{ sourceId: string; action: MySqlEventAction }>();
   const [treeEventBusy, setTreeEventBusy] = useState(false);
   const [treeEventError, setTreeEventError] = useState<string>();
+  const [pendingTreeViewAction, setPendingTreeViewAction] = useState<{ sourceId: string; action: ViewDdlAction }>();
+  const [treeViewBusy, setTreeViewBusy] = useState(false);
+  const [treeViewError, setTreeViewError] = useState<string>();
+  const [pendingTreeRoutineAction, setPendingTreeRoutineAction] = useState<{ sourceId: string; action: RoutineDdlAction }>();
+  const [treeRoutineBusy, setTreeRoutineBusy] = useState(false);
+  const [treeRoutineError, setTreeRoutineError] = useState<string>();
   const liveSqlite = !historyPreview && Boolean(sqliteBinding)
     && resolveCapability("table-data-edit", runtime.data?.kind, snapshot?.database.databaseType).status === "supported";
   const currentTable = snapshot && selectedTable
@@ -1452,6 +1464,9 @@ export function App() {
     { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
       available: Boolean(ontologySnapshot) },
     { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows SQL query editor 浏览数据 查询 编辑器", shortcut: databaseShortcut },
+    { id: "new-sql-tab", group: "structure", icon: "codeDocument", label: t("databaseWorkbench.newSqlCommand"), keywords: "SQL query new tab editor 新建 查询 标签页",
+      available: Boolean(mode === "database" && desktopShortcuts && querySupported && !historyPreview && snapshot),
+      shortcut: formatCommandShortcut(databaseNewSqlShortcut(), appleKeyboard) },
     { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
       available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
     { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
@@ -1511,6 +1526,11 @@ export function App() {
         setModelSubView("ontology");
         return switchWorkspace("explore");
       case "open-database": return switchWorkspace("database");
+      case "new-sql-tab":
+        if (mode === "database" && desktopShortcuts && querySupported && !historyPreview && snapshot) {
+          window.dispatchEvent(new Event("nodalstudio:database-new-sql-tab"));
+        }
+        return;
       case "open-code": return openCodeReview();
       case "open-terminal": return openTerminal();
       case "open-agents": return switchWorkspace("agents");
@@ -1670,7 +1690,7 @@ export function App() {
         if (!event.repeat) createWorkspaceTab();
         return;
       }
-      if (mode === "database" && desktopShortcuts && matchesCodeShortcut(event, databaseNewTabShortcut(), appleKeyboard)) {
+      if (mode === "database" && desktopShortcuts && matchesDatabaseNewSqlShortcut(event, appleKeyboard)) {
         if (querySupported && !historyPreview && snapshot) {
           event.preventDefault();
           if (!event.repeat) createWorkspaceTab();
@@ -2078,6 +2098,55 @@ export function App() {
                       });
                     }
                   : undefined}
+                onNewView={mode === "database" && ddlTarget && ddlTarget.databaseType === snapshot.database.databaseType
+                  ? (schema, materialized) => {
+                      workbenchStore.getState().openNewViewTab(snapshot.sourceId, schema, {
+                        title: t(materialized ? "viewDesigner.newMaterializedView" : "viewDesigner.newViewTab"),
+                        materialized,
+                      });
+                    }
+                  : undefined}
+                onRefreshMaterializedView={ddlTarget?.databaseType === "postgreSql"
+                  ? (view) => {
+                      setTreeViewError(undefined);
+                      setPendingTreeViewAction({
+                        sourceId: snapshot.sourceId,
+                        action: { kind: "refreshMaterialized", schema: view.key.schema, name: view.key.name, concurrently: false },
+                      });
+                    }
+                  : undefined}
+                onDropView={ddlTarget && ddlTarget.databaseType === snapshot.database.databaseType
+                  ? (view) => {
+                      setTreeViewError(undefined);
+                      setPendingTreeViewAction({
+                        sourceId: snapshot.sourceId,
+                        action: { kind: "drop", schema: view.key.schema, name: view.key.name, materialized: view.materialized },
+                      });
+                    }
+                  : undefined}
+                onNewRoutine={mode === "database" && ddlTarget && ddlTarget.databaseType !== "sqlite" && ddlTarget.databaseType === snapshot.database.databaseType
+                  ? (schema, routineKind) => {
+                      workbenchStore.getState().openNewRoutineTab(snapshot.sourceId, schema, routineKind, {
+                        title: t(routineKind === "procedure" ? "routineDesigner.newProcedureTab" : "routineDesigner.newFunctionTab"),
+                      });
+                    }
+                  : undefined}
+                onDropRoutine={ddlTarget && ddlTarget.databaseType !== "sqlite" && ddlTarget.databaseType === snapshot.database.databaseType
+                  ? (program) => {
+                      const routineKind = program.key.kind === "procedure" ? "procedure" : "function";
+                      setTreeRoutineError(undefined);
+                      setPendingTreeRoutineAction({
+                        sourceId: snapshot.sourceId,
+                        action: {
+                          kind: "drop",
+                          routineKind,
+                          schema: program.key.schema,
+                          name: program.key.name,
+                          identityArguments: ddlTarget.databaseType === "postgreSql" ? deriveRoutineIdentityArguments(program) : null,
+                        },
+                      });
+                    }
+                  : undefined}
               />
             ) : null}
           </ConnectionPanel>
@@ -2145,6 +2214,130 @@ export function App() {
                 setTreeEventError(noticeReason(reason));
               }).finally(() => {
                 setTreeEventBusy(false);
+              });
+            }}
+          />
+        )}
+        {pendingTreeViewAction && pendingTreeViewAction.sourceId === sourceId && ddlTarget && ddlTarget.sourceId === sourceId && (
+          <ViewConfirmDialog
+            dialect={ddlTarget.databaseType}
+            action={pendingTreeViewAction.action}
+            connectionLabel={activeProfile?.displayName || (ddlTarget.databaseType === "sqlite" ? ddlTarget.filePath : `${ddlTarget.username}@${ddlTarget.host}:${ddlTarget.port}/${ddlTarget.database}`)}
+            environment={activeEnvironment}
+            readOnlyLock={activeReadOnlyLock}
+            busy={treeViewBusy}
+            error={treeViewError}
+            onCancel={() => {
+              setPendingTreeViewAction(undefined);
+              setTreeViewError(undefined);
+            }}
+            onConfirm={(effectiveAction) => {
+              const target = ddlTarget;
+              const pending = pendingTreeViewAction;
+              if (pending.sourceId !== sourceId || target.sourceId !== pending.sourceId) return;
+              const closeDroppedViewTab = () => {
+                if (effectiveAction.kind !== "drop") return;
+                const stack = workbenchStore.getState().stacksBySource[pending.sourceId];
+                const matchingTab = stack?.tabs.find(
+                  (tab) => tab.kind === "object" && !tab.createView
+                    && tab.key.kind === "view" && tab.key.schema === effectiveAction.schema && tab.key.name === effectiveAction.name,
+                );
+                if (matchingTab) {
+                  workbenchStore.getState().closeTab(pending.sourceId, matchingTab.id, { recordHistory: false });
+                }
+              };
+              setTreeViewBusy(true);
+              setTreeViewError(undefined);
+              void platform.executeViewDdl(buildViewDdlInput(target, effectiveAction)).then((receipt) => {
+                if (receipt.kind === "refreshed") {
+                  acceptSchemaDdl(target, receipt.capture);
+                  closeDroppedViewTab();
+                  setPendingTreeViewAction(undefined);
+                } else if (receipt.kind === "refreshFailed") {
+                  closeDroppedViewTab();
+                  publishNotice({
+                    id: "view-ddl-refresh-failed",
+                    title: effectiveAction.kind === "drop" ? t("viewDesigner.confirm.dropTitle") : t("viewDesigner.confirm.refreshTitle"),
+                    message: t("viewDesigner.feedback.refreshFailed", { value0: receipt.message }),
+                    createdAt: new Date().toISOString(),
+                  });
+                  setPendingTreeViewAction(undefined);
+                } else {
+                  publishNotice({
+                    id: "view-ddl-outcome-unknown",
+                    title: effectiveAction.kind === "drop" ? t("viewDesigner.confirm.dropTitle") : t("viewDesigner.confirm.refreshTitle"),
+                    message: t("viewDesigner.feedback.outcomeUnknown"),
+                    createdAt: new Date().toISOString(),
+                  });
+                  setPendingTreeViewAction(undefined);
+                }
+              }, (reason: unknown) => {
+                setTreeViewError(noticeReason(reason));
+              }).finally(() => {
+                setTreeViewBusy(false);
+              });
+            }}
+          />
+        )}
+        {pendingTreeRoutineAction && pendingTreeRoutineAction.sourceId === sourceId && ddlTarget && ddlTarget.databaseType !== "sqlite" && ddlTarget.sourceId === sourceId && (
+          <RoutineConfirmDialog
+            dialect={ddlTarget.databaseType}
+            action={pendingTreeRoutineAction.action}
+            connectionLabel={activeProfile?.displayName || `${ddlTarget.username}@${ddlTarget.host}:${ddlTarget.port}/${ddlTarget.database}`}
+            environment={activeEnvironment}
+            readOnlyLock={activeReadOnlyLock}
+            busy={treeRoutineBusy}
+            error={treeRoutineError}
+            onCancel={() => {
+              setPendingTreeRoutineAction(undefined);
+              setTreeRoutineError(undefined);
+            }}
+            onConfirm={(effectiveAction) => {
+              const target = ddlTarget;
+              const pending = pendingTreeRoutineAction;
+              if (pending.sourceId !== sourceId || target.sourceId !== pending.sourceId) return;
+              const closeDroppedRoutineTab = () => {
+                if (effectiveAction.kind !== "drop") return;
+                const stack = workbenchStore.getState().stacksBySource[pending.sourceId];
+                const matchingTab = stack?.tabs.find(
+                  (tab) => tab.kind === "object" && !tab.createRoutine
+                    && tab.key.kind === effectiveAction.routineKind
+                    && tab.key.schema === effectiveAction.schema
+                    && tab.key.name === effectiveAction.name,
+                );
+                if (matchingTab) {
+                  workbenchStore.getState().closeTab(pending.sourceId, matchingTab.id, { recordHistory: false });
+                }
+              };
+              setTreeRoutineBusy(true);
+              setTreeRoutineError(undefined);
+              void platform.executeRoutineDdl(buildRoutineDdlInput(target, effectiveAction)).then((receipt) => {
+                if (receipt.kind === "refreshed") {
+                  acceptSchemaDdl(target, receipt.capture);
+                  closeDroppedRoutineTab();
+                  setPendingTreeRoutineAction(undefined);
+                } else if (receipt.kind === "refreshFailed") {
+                  closeDroppedRoutineTab();
+                  publishNotice({
+                    id: "routine-ddl-refresh-failed",
+                    title: t(effectiveAction.routineKind === "procedure" ? "routineDesigner.confirm.dropProcedureTitle" : "routineDesigner.confirm.dropFunctionTitle"),
+                    message: t("routineDesigner.feedback.refreshFailed", { value0: receipt.message }),
+                    createdAt: new Date().toISOString(),
+                  });
+                  setPendingTreeRoutineAction(undefined);
+                } else {
+                  publishNotice({
+                    id: "routine-ddl-outcome-unknown",
+                    title: t(effectiveAction.routineKind === "procedure" ? "routineDesigner.confirm.dropProcedureTitle" : "routineDesigner.confirm.dropFunctionTitle"),
+                    message: t("routineDesigner.feedback.outcomeUnknown"),
+                    createdAt: new Date().toISOString(),
+                  });
+                  setPendingTreeRoutineAction(undefined);
+                }
+              }, (reason: unknown) => {
+                setTreeRoutineError(noticeReason(reason));
+              }).finally(() => {
+                setTreeRoutineBusy(false);
               });
             }}
           />
@@ -2601,7 +2794,7 @@ export function App() {
   );
 }
 
-type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
+type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "new-sql-tab" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
   | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities";
 
 const COMMAND_PALETTE_SHORTCUT = "Mod+Shift+P";

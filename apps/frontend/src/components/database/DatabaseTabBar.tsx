@@ -12,10 +12,11 @@ import {
 import { useI18n } from "../../i18n";
 import type { ConnectionEnvironment } from "../../platform";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
+import { databaseNewSqlShortcut, databaseNewTabShortcut, formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { formatDatabaseTabTitle, tabIsDirty, type DatabaseWorkbenchTab } from "./database-workbench-store";
+import { formatDatabaseTabTitle, tabIsDirty, type DatabaseTabLabels, type DatabaseWorkbenchTab } from "./database-workbench-store";
 
 export interface DatabaseTabBarProps {
   tabs: readonly DatabaseWorkbenchTab[];
@@ -66,12 +67,14 @@ function iconForTab(tab: DatabaseWorkbenchTab): ActionIconName {
   }
 }
 
-function tooltipForTab(tab: DatabaseWorkbenchTab, aiCanvasLabel: string, newEventLabel: string): string {
+function tooltipForTab(tab: DatabaseWorkbenchTab, aiCanvasLabel: string, labels: DatabaseTabLabels): string {
   switch (tab.kind) {
     case "table":
       return `${tab.schema}.${tab.name}`;
-    case "object":
-      return tab.createEvent ? `${tab.key.schema}.${newEventLabel}` : `${tab.key.schema}.${tab.key.name}`;
+    case "object": {
+      const displayName = formatDatabaseTabTitle(tab, aiCanvasLabel, labels);
+      return `${tab.key.schema}.${displayName}`;
+    }
     case "sql":
       return tab.savedQuery?.name ?? tab.title;
     case "ai-canvas":
@@ -126,7 +129,16 @@ export function DatabaseTabBar({
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [overviewFilter, setOverviewFilter] = useState("");
   const aiCanvasLabel = t("databaseWorkbench.aiCanvas");
-  const newEventLabel = t("mysqlEvent.newEventTab");
+  const tabLabels = useMemo<DatabaseTabLabels>(() => ({
+    newEvent: t("mysqlEvent.newEventTab"),
+    newView: t("viewDesigner.newViewTab"),
+    newMaterializedView: t("viewDesigner.newMaterializedView"),
+    newFunction: t("routineDesigner.newFunctionTab"),
+    newProcedure: t("routineDesigner.newProcedureTab"),
+  }), [t]);
+  const apple = usesAppleKeyboard();
+  const newSqlTooltip = `${t("databaseWorkbench.newSqlHint")} (${formatCommandShortcut(databaseNewSqlShortcut(), apple)} / ${formatCommandShortcut(databaseNewTabShortcut(), apple)})`;
+  const newSqlAriaShortcuts = apple ? "Meta+N Meta+T" : "Control+N Control+T";
 
   // Keep left/right overflow state synced with scroll container size, scroll position, and tab count.
   useEffect(() => {
@@ -276,11 +288,11 @@ export function DatabaseTabBar({
     const needle = overviewFilter.trim().toLocaleLowerCase();
     if (!needle) return tabs;
     return tabs.filter((tab) => {
-      const title = formatDatabaseTabTitle(tab, aiCanvasLabel, newEventLabel).toLocaleLowerCase();
-      const tip = tooltipForTab(tab, aiCanvasLabel, newEventLabel).toLocaleLowerCase();
+      const title = formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels).toLocaleLowerCase();
+      const tip = tooltipForTab(tab, aiCanvasLabel, tabLabels).toLocaleLowerCase();
       return title.includes(needle) || tip.includes(needle);
     });
-  }, [aiCanvasLabel, newEventLabel, overviewFilter, tabs]);
+  }, [aiCanvasLabel, overviewFilter, tabLabels, tabs]);
 
   const menuTab = menu && tabs.find((item) => item.id === menu.tab.id);
   const menuTabIndex = menuTab ? tabs.findIndex((item) => item.id === menuTab.id) : -1;
@@ -347,8 +359,8 @@ export function DatabaseTabBar({
               && !readOnlyLock
               && tab.origin?.kind !== "project"
               && tab.origin?.kind !== "unavailable";
-            const title = formatDatabaseTabTitle(tab, aiCanvasLabel, newEventLabel);
-            const tooltip = tooltipForTab(tab, aiCanvasLabel, newEventLabel);
+            const title = formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels);
+            const tooltip = tooltipForTab(tab, aiCanvasLabel, tabLabels);
             return (
               <div
                 key={tab.id}
@@ -523,7 +535,7 @@ export function DatabaseTabBar({
                         && !readOnlyLock
                         && tab.origin?.kind !== "project"
                         && tab.origin?.kind !== "unavailable";
-                      const title = formatDatabaseTabTitle(tab, aiCanvasLabel, newEventLabel);
+                      const title = formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels);
                       const subtitle = subtitleForTab(tab, t("databaseWorkbench.savedSql"));
                       return (
                         <li
@@ -580,7 +592,8 @@ export function DatabaseTabBar({
             ref={newSqlButtonRef}
             type="button"
             className="db-workbench-action-btn"
-            title={t("databaseWorkbench.newSqlHint")}
+            title={newSqlTooltip}
+            aria-keyshortcuts={newSqlAriaShortcuts}
             onClick={onNewSqlTab}
           >
             <ActionIcon name="add" />
@@ -604,7 +617,7 @@ export function DatabaseTabBar({
           x={menu.x}
           y={menu.y}
           origin={menu.origin}
-          name={formatDatabaseTabTitle(menuTab, aiCanvasLabel, newEventLabel)}
+          name={formatDatabaseTabTitle(menuTab, aiCanvasLabel, tabLabels)}
           showName={false}
           actions={menuActions}
           onClose={closeMenu}

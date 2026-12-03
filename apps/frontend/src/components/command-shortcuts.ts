@@ -8,6 +8,11 @@ export const WORKSPACE_SHORTCUTS = [
 export const QUERY_SAVE_SHORTCUT = "Mod+S";
 export const terminalNewTabShortcut = (apple: boolean) => apple ? "Mod+T" : "Ctrl+Shift+T";
 export const databaseNewTabShortcut = () => "Mod+T";
+export const databaseNewSqlShortcut = () => "Mod+N";
+export const databaseNewSqlShortcuts = () => ["Mod+N", "Mod+T"] as const;
+export function matchesDatabaseNewSqlShortcut(event: KeyboardEvent, mac: boolean): boolean {
+  return databaseNewSqlShortcuts().some((binding) => matchesCodeShortcut(event, binding, mac));
+}
 export const CODE_SHORTCUTS = {
   "new-draft": "Mod+N",
   "close-tab": "Mod+W",

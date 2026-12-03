@@ -1,7 +1,7 @@
 use crate::MySqlAdapterError;
 use schema_model::{
     ConstraintDefinition, ConstraintType, MySqlEventMetadata, ObjectDependency, ObjectKey,
-    ObjectKind, ProgramDefinition, SchemaDefinition,
+    ObjectKind, ProgramDefinition, RoutineMetadata, SchemaDefinition,
 };
 use sqlx::{MySqlConnection, Row};
 use std::{collections::BTreeMap, fmt::Write};
@@ -101,6 +101,7 @@ async fn load_events(
                 comment: comment.unwrap_or_default(),
                 body,
             }),
+            routine_meta: None,
         });
     }
     Ok(())
@@ -110,8 +111,15 @@ async fn load_routines(
     connection: &mut MySqlConnection,
     schema: &mut SchemaDefinition,
 ) -> Result<(), MySqlAdapterError> {
-    let rows = sqlx::query("SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind, ROUTINE_DEFINITION AS definition, DTD_IDENTIFIER AS result_type, DEFINER AS owner FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()")
-        .fetch_all(&mut *connection).await?;
+    let rows = sqlx::query(
+        "SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind, ROUTINE_DEFINITION AS definition, \
+         DTD_IDENTIFIER AS result_type, DEFINER AS owner, SECURITY_TYPE AS security_type, \
+         IS_DETERMINISTIC AS is_deterministic, SQL_DATA_ACCESS AS sql_data_access, \
+         ROUTINE_COMMENT AS routine_comment \
+         FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
     let params = sqlx::query("SELECT SPECIFIC_NAME AS routine_name, ROUTINE_TYPE AS kind, PARAMETER_MODE AS mode, PARAMETER_NAME AS name, DTD_IDENTIFIER AS data_type FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA=DATABASE() AND ORDINAL_POSITION>0 ORDER BY SPECIFIC_NAME,ROUTINE_TYPE,ORDINAL_POSITION").fetch_all(&mut *connection).await?;
     let mut parameters: std::collections::BTreeMap<(String, String), Vec<String>> =
         std::collections::BTreeMap::new();
@@ -133,6 +141,18 @@ async fn load_routines(
             .get(&(name, kind))
             .map(|p| p.join(", "))
             .unwrap_or_default();
+        let security_type = row
+            .try_get::<Option<String>, _>("security_type")?
+            .and_then(crate::non_empty);
+        let deterministic = row
+            .try_get::<Option<String>, _>("is_deterministic")?
+            .map(|value| value.trim().eq_ignore_ascii_case("YES"));
+        let sql_data_access = row
+            .try_get::<Option<String>, _>("sql_data_access")?
+            .and_then(crate::non_empty);
+        let comment = row
+            .try_get::<Option<String>, _>("routine_comment")?
+            .and_then(crate::non_empty);
         schema.programs.push(ProgramDefinition {
             key: ObjectKey::new(
                 if row.try_get::<String, _>("kind")? == "PROCEDURE" {
@@ -151,6 +171,12 @@ async fn load_routines(
             table: None,
             enabled: None,
             event_meta: None,
+            routine_meta: Some(RoutineMetadata {
+                security_type,
+                deterministic,
+                sql_data_access,
+                comment,
+            }),
         });
     }
     Ok(())
@@ -188,6 +214,7 @@ async fn load_triggers(
             table: Some(table),
             enabled: Some("enabled".into()),
             event_meta: None,
+            routine_meta: None,
         });
     }
     Ok(())

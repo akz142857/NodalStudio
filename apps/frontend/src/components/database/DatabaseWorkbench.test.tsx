@@ -217,7 +217,11 @@ describe("DatabaseWorkbench", () => {
     act(() => {
       store.getState().openObjectTab(snapshotWithView.sourceId, { kind: "view", schema: "public", name: "recent_orders" });
     });
-    expect(screen.getByRole("region", { name: "Object document" })).toHaveTextContent("recent_orders");
+    const viewDesigner = screen.getByRole("region", { name: "View designer" });
+    expect(viewDesigner).toHaveTextContent("recent_orders");
+    expect(within(viewDesigner).getByText(/Web Viewer is read-only/i)).toBeVisible();
+    expect(within(viewDesigner).queryByRole("button", { name: "Save View" })).not.toBeInTheDocument();
+    expect(within(viewDesigner).queryByRole("button", { name: "Drop View" })).not.toBeInTheDocument();
     expect(execute).not.toHaveBeenCalled();
 
     act(() => {
@@ -607,5 +611,41 @@ describe("DatabaseWorkbench", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Open database tabs" })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it("routes create-view and create-routine tabs to ViewDesigner and RoutineDesigner and retains dirty drafts across tab switches", () => {
+    const ddlTarget = {
+      databaseType: "postgreSql" as const,
+      sourceId: snapshotWithView.sourceId,
+      host: "127.0.0.1",
+      port: 5432,
+      database: snapshotWithView.database.name,
+      username: "postgres",
+      profileUpdatedAt: "2026-12-03T00:00:00Z",
+    };
+
+    const { store } = renderWorkbench({ ddlTarget });
+    act(() => {
+      store.getState().openNewViewTab(snapshotWithView.sourceId, "public");
+    });
+
+    expect(screen.getByRole("region", { name: "View designer" })).toBeVisible();
+    fireEvent.change(screen.getByLabelText("View name"), { target: { value: "draft_summary" } });
+
+    // Open New Function tab and edit name
+    act(() => {
+      store.getState().openNewRoutineTab(snapshotWithView.sourceId, "public", "function");
+    });
+    expect(screen.getByRole("region", { name: "Routine designer" })).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Routine name"), { target: { value: "calc_score" } });
+
+    // Switch back to New View tab — dirty draft must survive!
+    const tablist = screen.getByRole("tablist", { name: "Open database tabs" });
+    fireEvent.click(within(tablist).getByRole("tab", { name: "New View" }));
+    expect(screen.getByLabelText("View name")).toHaveValue("draft_summary");
+
+    // Switch back to New Function tab — dirty draft must survive!
+    fireEvent.click(within(tablist).getByRole("tab", { name: "New Function" }));
+    expect(screen.getByLabelText("Routine name")).toHaveValue("calc_score");
   });
 });

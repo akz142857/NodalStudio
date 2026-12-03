@@ -173,6 +173,77 @@ export interface MySqlEventSchedulerStatus {
   status: string;
 }
 
+export type MySqlViewAlgorithm = "UNDEFINED" | "MERGE" | "TEMPTABLE";
+export type SqlSecurityType = "DEFINER" | "INVOKER";
+export type ViewCheckOption = "NONE" | "CASCADED" | "LOCAL";
+
+export interface ViewMetadata {
+  algorithm?: string | null;
+  definer?: string | null;
+  sqlSecurity?: string | null;
+  checkOption?: string | null;
+  securityInvoker?: boolean | null;
+  securityBarrier?: boolean | null;
+}
+
+export interface ViewSpec {
+  schema: string;
+  name: string;
+  selectSql: string;
+  materialized?: boolean;
+  withData?: boolean;
+  algorithm?: MySqlViewAlgorithm | null;
+  definer?: string | null;
+  sqlSecurity?: SqlSecurityType | null;
+  checkOption?: ViewCheckOption | null;
+  securityInvoker?: boolean | null;
+  securityBarrier?: boolean | null;
+  comment?: string | null;
+}
+
+export type ViewDdlAction =
+  | { kind: "create"; spec: ViewSpec }
+  | { kind: "replace"; spec: ViewSpec }
+  | { kind: "refreshMaterialized"; schema: string; name: string; concurrently?: boolean }
+  | { kind: "drop"; schema: string; name: string; materialized?: boolean; cascade?: boolean };
+
+export interface ExecuteViewDdlInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql" | "sqlite";
+  sqliteFilePath?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  username?: string;
+  profileUpdatedAt?: string;
+  action: ViewDdlAction;
+}
+
+export type RoutineKind = "function" | "procedure";
+
+export interface RoutineMetadata {
+  securityType?: string | null;
+  deterministic?: boolean | null;
+  sqlDataAccess?: string | null;
+  comment?: string | null;
+}
+
+export type RoutineDdlAction =
+  | { kind: "create"; routineKind: RoutineKind; schema: string; name: string; ddlSql: string }
+  | { kind: "replace"; routineKind: RoutineKind; schema: string; name: string; existingSignature?: string | null; ddlSql: string }
+  | { kind: "drop"; routineKind: RoutineKind; schema: string; name: string; signature?: string | null; identityArguments?: string | null; cascade?: boolean };
+
+export interface ExecuteRoutineDdlInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  action: RoutineDdlAction;
+}
+
 export interface ProgramDefinition {
   key: ObjectKey;
   definition: string | null;
@@ -183,6 +254,7 @@ export interface ProgramDefinition {
   table: ObjectKey | null;
   enabled: string | null;
   eventMeta?: MySqlEventMetadata;
+  routineMeta?: RoutineMetadata;
 }
 export interface ObjectDependency { source: ObjectKey; target: ObjectKey }
 
@@ -192,6 +264,7 @@ export interface ViewDefinition {
   definition: string;
   materialized: boolean;
   comment: string | null;
+  viewMeta?: ViewMetadata;
 }
 
 export interface EnumDefinition {
@@ -801,6 +874,8 @@ export interface QueryHistoryEntry {
 export type WriteAuditOperationKind =
   | "writeSql"
   | "mysqlEventDdl"
+  | "viewDdl"
+  | "routineDdl"
   | "networkTableSave"
   | "schemaDdl"
   | "sqliteTableSave"
@@ -1087,6 +1162,8 @@ export interface NodalStudioPlatform {
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]>;
   executeSchemaDdl(input: import("./schema-ddl").SchemaDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
   executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  executeViewDdl(input: ExecuteViewDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  executeRoutineDdl(input: ExecuteRoutineDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
   getMySqlEventSchedulerStatus(sourceId: string): Promise<MySqlEventSchedulerStatus>;
   readTableDdl(input: { sourceId: string; connectionRevision: string; schema: string; name: string }): Promise<string>;
   loadSqliteTable(input: import("./sqlite-table").SqliteTableTarget, options: import("./sqlite-table").SqliteTableReadOptions): Promise<import("./sqlite-table").SqliteTableData>;
