@@ -56,9 +56,8 @@ export interface DatabaseWorkbenchProps {
   activeProfile?: DataSourceProfile;
   countProfile?: DataSourceProfile;
   connectionEnvironment?: ConnectionEnvironment;
-  readOnlyLock: boolean;
+  connectionReadOnlyLock: boolean;
   globalReadOnlyStatus?: GlobalReadOnlyStatus;
-  onRequestUnlockGlobalReadOnly?: () => void;
   settings: EffectiveSettings;
   semantics: SemanticBundle;
   savedQueries: readonly SavedQuery[];
@@ -113,9 +112,8 @@ export function DatabaseWorkbench({
   activeProfile,
   countProfile,
   connectionEnvironment,
-  readOnlyLock,
+  connectionReadOnlyLock,
   globalReadOnlyStatus,
-  onRequestUnlockGlobalReadOnly,
   settings,
   semantics,
   savedQueries,
@@ -135,6 +133,7 @@ export function DatabaseWorkbench({
   onSendToAgent,
 }: DatabaseWorkbenchProps) {
   const { t } = useI18n();
+  const readOnlyLock = connectionReadOnlyLock || Boolean(globalReadOnlyStatus?.enabled);
   const tabIdPrefix = useId();
   const panelId = useId();
   const dirtyCloseTitleId = useId();
@@ -661,11 +660,8 @@ export function DatabaseWorkbench({
             ontology={ontology}
             ddlTarget={ddlTarget}
             connectionEnvironment={connectionEnvironment}
-            readOnlyLock={readOnlyLock}
-            connectionReadOnlyLock={Boolean(activeProfile?.readOnlyLock)}
-            globalReadOnlyLocked={Boolean(globalReadOnlyStatus?.enabled)}
-            writeMode={activeTab.writeMode}
-            onWriteModeChange={(writeMode) => store.getState().updateSqlTab(sourceId, activeTab.id, { writeMode })}
+            connectionReadOnlyLock={connectionReadOnlyLock}
+            globalReadOnlyStatus={globalReadOnlyStatus}
             onSchemaDdlCommitted={onSchemaDdlCommitted}
             savedQueries={savedQueries}
             onSaveQuery={onSaveQuery}
@@ -712,7 +708,8 @@ export function DatabaseWorkbench({
           onCreateRelationship={onCreateRelationship}
           ontology={ontology}
           connectionEnvironment={connectionEnvironment}
-          readOnlyLock={readOnlyLock}
+          connectionReadOnlyLock={connectionReadOnlyLock}
+          globalReadOnlyStatus={globalReadOnlyStatus}
           savedQueries={savedQueries}
           onOpenSqlFromCanvas={(sql, options) => {
             store.getState().openSqlTab(sourceId, {
@@ -742,7 +739,6 @@ export function DatabaseWorkbench({
           canRunSql={canRunSql}
           canOpenAiCanvas={canOpenAiCanvas}
           environment={connectionEnvironment}
-          readOnlyLock={readOnlyLock}
           onActivateTab={(tabId) => store.getState().activateTab(sourceId, tabId)}
           onPinTab={(tabId) => store.getState().pinTab(sourceId, tabId)}
           onRequestCloseTab={requestCloseTab}
@@ -752,32 +748,6 @@ export function DatabaseWorkbench({
           onNewSqlTab={() => { store.getState().openSqlTab(sourceId); }}
           onOpenAiCanvas={() => { store.getState().openAiCanvasTab(sourceId, { title: aiCanvasLabel }); }}
         />
-      ) : null}
-      {isDesktop && !historyPreview && globalReadOnlyStatus?.enabled ? (
-        <div
-          className="db-global-readonly-strip"
-          role="note"
-          data-policy={globalReadOnlyStatus.enforcedByPolicy ? "true" : undefined}
-        >
-          <span className="db-global-readonly-strip-text">
-            <ActionIcon name="lock" />
-            <span>
-              {globalReadOnlyStatus.enforcedByPolicy
-                ? t("globalReadOnly.bannerPolicy", { value0: globalReadOnlyStatus.policySource || "Organization Policy" })
-                : t("globalReadOnly.bannerLocked")}
-            </span>
-          </span>
-          {!globalReadOnlyStatus.enforcedByPolicy && onRequestUnlockGlobalReadOnly ? (
-            <button
-              type="button"
-              className="db-global-readonly-unlock-btn"
-              onClick={onRequestUnlockGlobalReadOnly}
-            >
-              <ActionIcon name="unlock" />
-              <span>{t("globalReadOnly.unlockAction")}</span>
-            </button>
-          ) : null}
-        </div>
       ) : null}
       <div
         id={panelId}

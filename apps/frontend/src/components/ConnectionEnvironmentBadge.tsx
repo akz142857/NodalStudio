@@ -6,6 +6,7 @@ import "./connection-environment-badge.css";
 export interface ConnectionEnvironmentBadgeProps {
   environment?: ConnectionEnvironment;
   readOnlyLock?: boolean;
+  readOnlyLabel?: string;
   compact?: boolean;
   className?: string;
 }
@@ -25,6 +26,7 @@ const environmentTitleKey = {
 export function ConnectionEnvironmentBadge({
   environment,
   readOnlyLock,
+  readOnlyLabel,
   compact = false,
   className,
 }: ConnectionEnvironmentBadgeProps) {
@@ -56,7 +58,7 @@ export function ConnectionEnvironmentBadge({
           aria-label={t("connectionSafety.badgeTitle.readOnly")}
         >
           <ActionIcon name="lock" />
-          <span>{t("connectionSafety.badge.readOnly")}</span>
+          <span>{readOnlyLabel ?? t("connectionSafety.badge.readOnly")}</span>
         </span>
       ) : null}
     </span>

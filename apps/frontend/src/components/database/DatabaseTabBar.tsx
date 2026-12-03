@@ -27,7 +27,6 @@ export interface DatabaseTabBarProps {
   canRunSql: boolean;
   canOpenAiCanvas: boolean;
   environment?: ConnectionEnvironment;
-  readOnlyLock?: boolean;
   onActivateTab: (tabId: string) => void;
   onPinTab: (tabId: string) => void;
   onRequestCloseTab: (tabId: string) => void;
@@ -104,7 +103,6 @@ export function DatabaseTabBar({
   canRunSql,
   canOpenAiCanvas,
   environment,
-  readOnlyLock = false,
   onActivateTab,
   onPinTab,
   onRequestCloseTab,
@@ -354,11 +352,6 @@ export function DatabaseTabBar({
           {tabs.map((tab) => {
             const active = tab.id === activeTabId;
             const dirty = tabIsDirty(tab);
-            const writeArmed = tab.kind === "sql"
-              && tab.writeMode
-              && !readOnlyLock
-              && tab.origin?.kind !== "project"
-              && tab.origin?.kind !== "unavailable";
             const title = formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels);
             const tooltip = tooltipForTab(tab, aiCanvasLabel, tabLabels);
             return (
@@ -369,7 +362,6 @@ export function DatabaseTabBar({
                 data-active={active || undefined}
                 data-preview={tab.preview || undefined}
                 data-dirty={dirty || undefined}
-                data-write-mode={writeArmed || undefined}
                 onContextMenu={(event) => openContextMenu(event, tab)}
                 onAuxClick={(event) => {
                   if (event.button === 1) {
@@ -413,16 +405,6 @@ export function DatabaseTabBar({
                   </span>
                   <span className="db-workbench-tab-title">{title}</span>
                 </button>
-                {writeArmed ? (
-                  <span
-                    role="img"
-                    className="db-tab-write-badge"
-                    title={t("writeSql.tabWriteModeTooltip")}
-                    aria-label={t("writeSql.tabWriteModeBadge")}
-                  >
-                    {t("writeSql.tabWriteModeShort")}
-                  </span>
-                ) : null}
                 {dirty ? (
                   <span
                     role="img"
@@ -530,11 +512,6 @@ export function DatabaseTabBar({
                     {filteredOverviewTabs.map((tab) => {
                       const active = tab.id === activeTabId;
                       const dirty = tabIsDirty(tab);
-                      const writeArmed = tab.kind === "sql"
-                        && tab.writeMode
-                        && !readOnlyLock
-                        && tab.origin?.kind !== "project"
-                        && tab.origin?.kind !== "unavailable";
                       const title = formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels);
                       const subtitle = subtitleForTab(tab, t("databaseWorkbench.savedSql"));
                       return (
@@ -557,11 +534,6 @@ export function DatabaseTabBar({
                               <strong>{title}</strong>
                               {subtitle ? <small>{subtitle}</small> : null}
                             </span>
-                            {writeArmed ? (
-                              <span className="db-tab-write-badge" aria-hidden="true">
-                                {t("writeSql.tabWriteModeShort")}
-                              </span>
-                            ) : null}
                             {dirty ? <span className="db-tab-dirty-dot" aria-hidden="true" /> : null}
                           </button>
                           <button
@@ -584,8 +556,8 @@ export function DatabaseTabBar({
       ) : null}
 
       <div className="db-workbench-tabbar-actions">
-        {(environment === "production" || readOnlyLock) ? (
-          <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} compact />
+        {environment === "production" ? (
+          <ConnectionEnvironmentBadge environment={environment} compact />
         ) : null}
         {canRunSql ? (
           <button

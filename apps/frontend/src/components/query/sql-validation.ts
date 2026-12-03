@@ -45,7 +45,7 @@ function* sqlTokens(start: SqlNode | null) {
 }
 
 const writeVerbs = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"]);
-const explainMutatingVerbs = new Set([
+const potentialWriteVerbs = new Set([
   "INSERT",
   "UPDATE",
   "DELETE",
@@ -127,10 +127,25 @@ function isNonMutatingExplain(document: string, tokens: SqlNode[], word: (token:
   for (let i = bodyStart; i < tokens.length; i += 1) {
     collectNodeWords(document, tokens[i], bodyWords);
   }
-  return !bodyWords.some((candidate) => explainMutatingVerbs.has(candidate));
+  return !bodyWords.some((candidate) => potentialWriteVerbs.has(candidate));
 }
 
-function statementKind(document: string, statement: SqlNode, dialect: SqlDialect): "empty" | "query" | "ddl" | "unsupported" {
+const mysqlWriteSensitiveFunctions = new Set(["GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "LOAD_FILE"]);
+
+function hasWriteSensitiveQueryClause(document: string, tokens: SqlNode[], dialect: SqlDialect, word: (token: SqlNode | undefined) => string): boolean {
+  return tokens.some((token, index) => {
+    const tokenWord = word(token);
+    if (tokenWord === "INTO") return true;
+    if (tokenWord === "FOR" && ["UPDATE", "SHARE", "NO", "KEY"].includes(word(tokens[index + 1]))) return true;
+    return dialect === "mySql" && (
+      (tokenWord === "LOCK" && word(tokens[index + 1]) === "IN")
+      || (mysqlWriteSensitiveFunctions.has(tokenWord) && tokens[index + 1]?.name === "Parens")
+      || (token.name === "Operator" && document.slice(token.from, token.to) === ":=")
+    );
+  });
+}
+
+function statementKind(document: string, statement: SqlNode, dialect: SqlDialect): "empty" | "query" | "ddl" | "write" | "unsupported" {
   const tokens = [...sqlTokens(statement.firstChild)];
   let opening: SqlNode | undefined = tokens[0];
   if (!opening) return "empty";
@@ -141,28 +156,37 @@ function statementKind(document: string, statement: SqlNode, dialect: SqlDialect
   const word = (token: SqlNode | undefined) => token && /^(Keyword|Identifier)$/.test(token.name)
     ? document.slice(token.from, token.to).toUpperCase() : "";
   const verb = word(opening);
-  if (verb === "SELECT") return "query";
+  if (verb === "SELECT") {
+    const queryTokens = opening === tokens[0] ? tokens : [...sqlTokens(opening?.parent?.firstChild ?? null)];
+    return hasWriteSensitiveQueryClause(document, queryTokens, dialect, word) ? "write" : "query";
+  }
   if (verb === "WITH") {
     const command = tokens.find((token, index) => tokens[index - 1]?.name === "Parens"
       && (word(token) === "SELECT" || writeVerbs.has(word(token))));
-    return writeVerbs.has(word(command)) ? "unsupported" : "query";
+    const mutatingCte = tokens.some((token) => token.name === "Parens"
+      && statementKind(document, token, dialect) === "write");
+    return mutatingCte || writeVerbs.has(word(command)) || hasWriteSensitiveQueryClause(document, tokens, dialect, word)
+      ? "write" : "query";
   }
   if (opening !== tokens[0]) return "unsupported";
 
   if (dialect !== "sqlite") {
     if (verb === "SHOW" || verb === "DESCRIBE" || verb === "DESC") return "query";
-    if (verb === "EXPLAIN") return isNonMutatingExplain(document, tokens, word) ? "query" : "unsupported";
+    if (verb === "EXPLAIN" && tokens.length > 1) {
+      return isNonMutatingExplain(document, tokens, word) && !hasWriteSensitiveQueryClause(document, tokens, dialect, word)
+        ? "query" : "write";
+    }
   }
 
   const object = word(tokens[1]);
   if (verb === "ALTER" && object === "TABLE") return "ddl";
   if (verb === "DROP" && (object === "TABLE" || object === "INDEX")) return "ddl";
   if (verb === "CREATE" && (object === "TABLE" || object === "INDEX" || (object === "UNIQUE" && word(tokens[2]) === "INDEX"))) return "ddl";
-  return "unsupported";
+  return potentialWriteVerbs.has(verb) || verb === "RENAME" ? "write" : "unsupported";
 }
 
 type SqlExecutionPlan = { kind: "query"; statements: string[] }
-  | { kind: "empty" | "ddl" | "multiple" | "unsupported" };
+  | { kind: "empty" | "ddl" | "multiple" | "unsupported"; requiresWriteAccess?: true };
 
 /** Routes the editor action. Each query still passes through native validation. */
 export function planSqlExecution(document: string, dialect: SqlDialect): SqlExecutionPlan {
@@ -171,8 +195,17 @@ export function planSqlExecution(document: string, dialect: SqlDialect): SqlExec
   const nonempty = kinds.filter((kind) => kind !== "empty");
   const [first, second] = nonempty;
   if (!first) return { kind: "empty" };
-  if (!second) return first === "query" ? { kind: "query", statements: [document] } : { kind: first };
-  if (nonempty.some((kind) => kind !== "query")) return { kind: "multiple" };
+  if (!second) {
+    if (first === "query") return { kind: "query", statements: [document] };
+    if (first === "ddl") return { kind: "ddl", requiresWriteAccess: true };
+    if (first === "write") return { kind: "unsupported", requiresWriteAccess: true };
+    return { kind: first };
+  }
+  if (nonempty.some((kind) => kind !== "query")) {
+    return nonempty.some((kind) => kind === "write" || kind === "ddl")
+      ? { kind: "multiple", requiresWriteAccess: true }
+      : { kind: "multiple" };
+  }
 
   // Keep comments and any unparsed text between statements for native validation.
   const statements: string[] = [];

@@ -221,6 +221,28 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(screen.getByRole("tab", { name: "SQL 1" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("hides the database view deletion action until global read-only is unlocked", async () => {
+    const platform = await mount();
+    vi.spyOn(platform, "setGlobalDatabaseReadOnly").mockResolvedValue({ enabled: false, enforcedByPolicy: false });
+    const executeViewDdl = vi.spyOn(platform, "executeViewDdl");
+    fireEvent.click(screen.getByRole("button", { name: "Load MySQL object fixture" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    const tree = within(screen.getByRole("region", { name: "Database structure" }));
+    fireEvent.click(tree.getByRole("button", { name: /^Views/ }));
+    const view = tree.getByRole("button", { name: "recent_orders" });
+    fireEvent.contextMenu(view);
+    expect(screen.getByRole("menuitem", { name: "Show view definition" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Drop View" })).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    fireEvent.click(screen.getByRole("button", { name: /Global database read-only mode is ON/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Unlock for This Session" }));
+    await screen.findByRole("button", { name: /Database writes are unlocked/ });
+    fireEvent.contextMenu(view);
+    expect(screen.getByRole("menuitem", { name: "Drop View" })).toBeVisible();
+    expect(executeViewDdl).not.toHaveBeenCalled();
+  });
+
   it("saves named queries by data source and opens them in Database tabs without executing or losing drafts", async () => {
     clearQuerySessions();
     const platform = await mount();
@@ -486,7 +508,10 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(count.textContent).toBe(expectedCount);
     expect(readCounts.mock.calls.map(([input]) => input.target)).toEqual([undefined]);
   });
-  it.each(ddlFixtures)("confirms the exact $engine DDL selection and refreshes the model inside Query", async ({ engine, profile, snapshot }) => {
+  it("confirms the exact SQLite DDL selection and refreshes the model inside Query", async () => {
+    const engine = "SQLite";
+    const profile = sqliteProfile;
+    const snapshot = sqliteSnapshot;
     const showModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
     const close = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
     Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value(this: HTMLDialogElement) { this.open = true; } });
@@ -502,8 +527,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       };
       const ddl = vi.spyOn(platform, "executeSchemaDdl")
         .mockResolvedValueOnce({ kind: "refreshed", capture })
-        .mockResolvedValueOnce({ kind: "refreshFailed", message: "Test refresh failure" })
-        .mockResolvedValueOnce({ kind: "outcomeUnknown" });
+        .mockResolvedValueOnce({ kind: "refreshFailed", message: "Test refresh failure" });
       const query = vi.spyOn(platform, "executeReadonlyQuery");
       fireEvent.click(screen.getByRole("button", { name: `Load ${engine} fixture` }));
       fireEvent.click(screen.getByRole("button", { name: "Database" }));
@@ -520,16 +544,13 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       expect(ddl).not.toHaveBeenCalled();
 
       act(() => editor.dispatch({ selection: { anchor: documentSql.indexOf("CREATE"), head: documentSql.length } }));
-      const review = () => fireEvent.click(within(workspace).getByRole("button", { name: /^Review Schema Change…/ }));
+      const review = () => fireEvent.click(within(workspace).getByRole("button", { name: /^Review Write…/ }));
       const activeDialog = () => within(screen.getByRole("dialog", { name: `Confirm ${engine} schema change` }));
-      expect(within(workspace).getByText("Schema change", { exact: true })).toBeVisible();
       expect(within(workspace).queryByRole("combobox", { name: "Row limit" })).not.toBeInTheDocument();
-      expect(within(workspace).queryByRole("button", { name: `Run ${engine} DDL…` })).not.toBeInTheDocument();
       fireEvent.keyDown(editor.contentDOM, { key: "r", metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() });
       let dialog = activeDialog();
-      const target = profile.databaseType === "sqlite" ? { filePath: profile.sqlite!.path }
-        : { host: profile.host, port: profile.port, username: profile.username, database: profile.database, profileUpdatedAt: profile.updatedAt };
-      expect(dialog.getByText("filePath" in target ? target.filePath! : `${target.username}@${target.host}:${target.port} / ${target.database}`)).toBeVisible();
+      const target = { filePath: profile.sqlite!.path };
+      expect(dialog.getByText(target.filePath)).toBeVisible();
       expect(dialog.getByLabelText("SQL to execute")).toHaveTextContent(selected);
       expect(ddl).not.toHaveBeenCalled();
       fireEvent.keyDown(dialog.getByRole("button", { name: "Cancel" }), { key: "s", metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() });
@@ -554,12 +575,6 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       fireEvent.click(activeDialog().getByRole("button", { name: "Apply schema change" }));
       expect(await screen.findByText(/Schema change committed.*Test refresh failure/)).toBeVisible();
       expect(ddl).toHaveBeenCalledTimes(2);
-      if (profile.databaseType !== "sqlite") {
-        review();
-        fireEvent.click(activeDialog().getByRole("button", { name: "Apply schema change" }));
-        expect(await screen.findByText(/Could not confirm the schema change/)).toBeVisible();
-        expect(ddl).toHaveBeenCalledTimes(3);
-      }
     } finally {
       cleanup();
       clearQuerySessions();
@@ -567,6 +582,54 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       if (close) Object.defineProperty(HTMLDialogElement.prototype, "close", close); else Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
     }
   });
+
+  it.each(ddlFixtures.filter(({ profile }) => profile.databaseType !== "sqlite"))(
+    "reviews the selected $engine DDL through the write classifier and refreshes the model",
+    async ({ engine, profile, snapshot }) => {
+      const platform = await mount({ globalReadOnly: false });
+      const schema = snapshot.schemas[0];
+      const selected = "CREATE TABLE ddl_example (id INTEGER PRIMARY KEY);";
+      const documentSql = `SELECT 1;\n${selected}`;
+      const capture: CaptureSnapshotResult = {
+        snapshot: { ...snapshot, id: "ddl-refreshed", capturedAt: "2099-01-01T00:00:00Z",
+          schemas: [{ ...schema, tables: [...schema.tables, { ...schema.tables[0], key: { kind: "table", schema: schema.name, name: "ddl_example" } }] }] },
+        stored: true, changeSet: null,
+      };
+      const classify = vi.spyOn(platform, "classifySqlStatement").mockResolvedValue({
+        statementCount: 1, highestRisk: "medium", containsDdl: true, containsMysqlImplicitCommitDdl: engine === "MySQL",
+        canRollbackBatch: engine !== "MySQL", requiresTargetConfirmation: false,
+        statements: [{ index: 0, sql: selected, riskLevel: "medium", category: "ddl", reason: "Schema DDL.", isDdl: true }],
+      });
+      const execute = vi.spyOn(platform, "executeWriteSql").mockImplementation(({ queryId }) => Promise.resolve({
+        queryId, highestRisk: "medium", containsDdl: true, ddlRefreshed: true, refreshedCapture: capture,
+        statements: [], totalRowsAffected: 0, durationMs: 1, rolledBack: false,
+      }));
+      const executeReadonly = vi.spyOn(platform, "executeReadonlyQuery");
+      fireEvent.click(screen.getByRole("button", { name: `Load ${engine} fixture` }));
+      fireEvent.click(screen.getByRole("button", { name: "Database" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
+      const workspace = await screen.findByRole("region", { name: "Query workspace" });
+      const editor = EditorView.findFromDOM(workspace.querySelector<HTMLElement>(".cm-editor")!)!;
+      act(() => editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: documentSql },
+        selection: { anchor: documentSql.indexOf("CREATE"), head: documentSql.length },
+      }));
+      expect(within(workspace).getByRole("button", { name: /^Review Write…/ })).toBeEnabled();
+      fireEvent.keyDown(editor.contentDOM, { key: "r", metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() });
+      const dialog = within(await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" }));
+      expect(classify).toHaveBeenCalledExactlyOnceWith(profile.id, selected);
+      expect(dialog.getByText(selected)).toBeVisible();
+      expect(execute).not.toHaveBeenCalled();
+      fireEvent.click(dialog.getByRole("button", { name: "Confirm & Execute" }));
+      await waitFor(() => expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sourceId: profile.id, databaseType: profile.databaseType, sql: selected, acknowledgedRisk: "medium",
+      }), expect.any(Function)));
+      expect(executeReadonly).not.toHaveBeenCalled();
+      const tree = within(screen.getByRole("region", { name: "Database structure" }));
+      fireEvent.change(tree.getByRole("searchbox"), { target: { value: "ddl_example" } });
+      expect(await tree.findByRole("button", { name: /^ddl_example/ })).toBeVisible();
+    },
+  );
   it("opens SQLite in Database and keeps all drafts until one batch is saved", async () => {
     const platform = await mount({ globalReadOnly: false });
     const initial: SqliteTableData = {

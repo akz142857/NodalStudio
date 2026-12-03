@@ -81,7 +81,7 @@ describe("GlobalReadOnlyControl & GlobalReadOnlyUnlockDialog", () => {
 
     const unlockedBtn = screen.getByRole("button", { name: /unlocked for this session only/i });
     expect(unlockedBtn).toHaveAttribute("aria-pressed", "false");
-    expect(unlockedBtn).toHaveTextContent("Write Armed");
+    expect(unlockedBtn).toHaveTextContent("Global Lock Off");
     fireEvent.click(unlockedBtn);
     expect(onLockNow).toHaveBeenCalledTimes(1);
 

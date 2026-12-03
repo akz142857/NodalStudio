@@ -234,25 +234,19 @@ describe("database-workbench-store", () => {
     });
   });
 
-  it("never persists writeMode=true across store reload and resets writeMode=false on reopenLastClosedTab", () => {
-    const store1 = createDatabaseWorkbenchStore();
-    const sqlTab = store1.getState().openSqlTab("src-safe", { title: "Write Tab", writeMode: true });
-    expect(sqlTab.writeMode).toBe(true);
+  it("ignores obsolete write mode flags on restored SQL tabs and keeps their drafts", () => {
+    const sourceId = "legacy-write-tab";
+    const sql = "UPDATE orders SET status = 'draft';";
+    const store = createDatabaseWorkbenchStore();
+    const tab = store.getState().openSqlTab(sourceId, { title: "Write Tab", sql });
+    const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY)!;
+    const legacy = JSON.stringify({ [sourceId]: { tabs: [{ ...tab, writeMode: true }], activeTabId: tab.id } });
+    expect(raw).not.toContain("writeMode");
+    localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, legacy);
 
-    // Persisted JSON must not carry writeMode: true
-    const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY);
-    expect(raw).toBeTruthy();
-    expect(raw).not.toContain('"writeMode":true');
-
-    // Restoring from storage resets writeMode to false
-    const store2 = createDatabaseWorkbenchStore();
-    const restoredTab = store2.getState().stacksBySource["src-safe"]?.tabs[0];
-    expect(restoredTab?.kind === "sql" && restoredTab.writeMode).toBe(false);
-
-    // Closing a write-armed tab and reopening via Cmd+Shift+T also resets writeMode to false
-    store1.getState().closeTab("src-safe", sqlTab.id);
-    const reopened = store1.getState().reopenLastClosedTab("src-safe");
-    expect(reopened?.kind === "sql" && reopened.writeMode).toBe(false);
+    const restored = createDatabaseWorkbenchStore();
+    expect(restored.getState().stacksBySource[sourceId]?.tabs[0]).not.toHaveProperty("writeMode");
+    expect(loadQuerySession(tab.sessionId).draft).toBe(sql);
   });
 
   it("supports closeTab({ recordHistory: false }) and strips deleted savedQuery from recentlyClosed", () => {

@@ -68,7 +68,7 @@ function renderWorkbench(overrides: Partial<Parameters<typeof Harness>[0]> = {})
     historyPreview: false,
     querySupported: true,
     liveSqlite: false,
-    readOnlyLock: false,
+    connectionReadOnlyLock: false,
     savedQueries: [],
     ...overrides,
   };
@@ -377,7 +377,7 @@ describe("DatabaseWorkbench", () => {
     expect(screen.getByRole("heading", { name: "nightly_sync" })).toBeVisible();
   });
 
-  it("syncs per-SQL-tab Write mode with the workbench store, displays the W tab badge, and suppresses it when readOnlyLock is active", async () => {
+  it("shows one write review action for the active SQL tab and updates it when the lock changes", async () => {
     const ddlTarget = {
       databaseType: "postgreSql" as const,
       sourceId: snapshotWithView.sourceId,
@@ -387,44 +387,29 @@ describe("DatabaseWorkbench", () => {
       username: "postgres",
       profileUpdatedAt: "2026-12-03T00:00:00Z",
     };
-
     const { store, rerenderWith } = renderWorkbench({ ddlTarget });
     act(() => {
-      store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Migration SQL" });
-    });
-
-    expect(await screen.findByRole("textbox", { name: "SQL editor" })).toBeVisible();
-    const tablist = screen.getByRole("tablist", { name: "Open database tabs" });
-    const sqlTab = within(tablist).getByRole("tab", { name: "Migration SQL" });
-    expect(sqlTab.parentElement).not.toHaveAttribute("data-write-mode");
-    expect(within(sqlTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
-
-    // Toggle to Write mode inside QueryPage
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    expect(sqlTab.parentElement).toHaveAttribute("data-write-mode", "true");
-    expect(within(sqlTab.parentElement!).getByLabelText("Write mode enabled")).toHaveTextContent("W");
-
-    const storedTab = store.getState().stacksBySource[snapshotWithView.sourceId]?.tabs[0];
-    expect(storedTab?.kind === "sql" && storedTab.writeMode).toBe(true);
-
-    // Enabling readOnlyLock forces effective Read-Only and hides the W badge
-    rerenderWith({ ddlTarget, readOnlyLock: true });
-    expect(sqlTab.parentElement).not.toHaveAttribute("data-write-mode");
-    expect(within(sqlTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Write" })).toBeDisabled();
-
-    // Project-origin and unavailable-origin SQL tabs also suppress the W badge
-    rerenderWith({ ddlTarget, readOnlyLock: false });
-    act(() => {
       store.getState().openSqlTab(snapshotWithView.sourceId, {
-        title: "Project SQL",
-        writeMode: true,
-        origin: { kind: "unavailable" },
+        title: "Migration SQL",
+        sql: "CREATE TABLE migration_example (id INT);",
       });
     });
-    const projectTab = within(tablist).getByRole("tab", { name: "Project SQL" });
-    expect(projectTab.parentElement).not.toHaveAttribute("data-write-mode");
-    expect(within(projectTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
+
+    expect(await screen.findByRole("button", { name: /^Review Write/ })).toBeEnabled();
+    expect(screen.queryByRole("group", { name: "SQL execution mode" })).not.toBeInTheDocument();
+
+    rerenderWith({ ddlTarget, globalReadOnlyStatus: { enabled: true, enforcedByPolicy: false } });
+    expect(screen.getByRole("button", { name: "Write blocked" })).toBeDisabled();
+    expect(screen.queryByText("Connection read-only")).not.toBeInTheDocument();
+
+    rerenderWith({ ddlTarget, connectionReadOnlyLock: true });
+    expect(screen.getByRole("button", { name: "Write blocked" })).toBeDisabled();
+    expect(screen.getByText("Connection read-only")).toBeVisible();
+
+    rerenderWith({ ddlTarget });
+    act(() => { store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Read SQL", sql: "SELECT 1;" }); });
+    expect(await screen.findByRole("button", { name: /^Run Query/ })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^Review Write/ })).not.toBeInTheDocument();
   });
 
   it("retains dirty MySQL Event designer drafts across tab switches and preserves positive feedback across create -> edit", async () => {

@@ -202,23 +202,6 @@
   background: var(--ds-warning);
 }
 
-.db-tab-write-badge {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: var(--ds-radius-pill);
-  border: 1px solid color-mix(in srgb, var(--ds-warning) 45%, transparent);
-  background: var(--ds-warning-soft);
-  color: var(--ds-warning);
-  font-size: var(--ds-text-caption);
-  font-weight: var(--ds-weight-emphasis);
-  line-height: 1;
-}
-
 .db-workbench-tabbar .db-tab-close {
   flex: 0 0 auto;
   display: inline-flex;

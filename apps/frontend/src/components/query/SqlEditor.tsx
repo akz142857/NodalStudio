@@ -27,7 +27,7 @@ interface SqlEditorProps {
   onRun: (sqlText: string) => void;
   executing: boolean;
   disabled: boolean;
-  ddlEngine?: string;
+  placeholderText?: string;
   onStop: () => void;
 }
 
@@ -49,7 +49,7 @@ function completions(snapshot: DatabaseSnapshot | undefined, t: Translate): Comp
 
 
 export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor(
-  { value, snapshot, onChange, onSelectionChange, onRun, executing, disabled, ddlEngine, onStop },
+  { value, snapshot, onChange, onSelectionChange, onRun, executing, disabled, placeholderText, onStop },
   ref,
 ) {
   const { t: bt, locale } = useI18n();
@@ -73,6 +73,11 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     const sql = state.sliceDoc(from, to).trim();
     onSelectionChange?.(sql ? { document: state.doc.toString(), sql } : undefined);
   });
+  const editorLanguage = useEffectEvent(() => [
+    EditorState.phrases.of({ Completions: bt("queryEditor.completions") }),
+    placeholder(placeholderText ?? bt("business.writeAReadOnlySELECTQuery")),
+    EditorView.contentAttributes.of({ "aria-label": bt("business.sQLEditor") }),
+  ]);
 
   useImperativeHandle(ref, () => ({
     getCurrentStatementSql() {
@@ -96,7 +101,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
         sqlLanguage(dialect),
         syntaxHighlighting(sqlHighlightStyle),
         history(),
-        language.of([EditorState.phrases.of({ Completions: eventBt("queryEditor.completions") }), placeholder(ddlEngine ? eventBt("schemaDdl.editorPlaceholder", { value0: ddlEngine }) : eventBt("business.writeAReadOnlySELECTQuery")), EditorView.contentAttributes.of({ "aria-label": eventBt("business.sQLEditor") })]),
+        language.of(editorLanguage()),
         linter((view) => sqlSyntaxDiagnostics(view.state), { delay: 250 }),
         lineNumbers(),
         highlightActiveLine(),
@@ -147,11 +152,11 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       view.destroy();
       viewRef.current = undefined;
     };
-  }, [snapshot, dialect, language, eventBt, ddlEngine]);
+  }, [snapshot, dialect, language, eventBt]);
 
   useEffect(() => {
-    viewRef.current?.dispatch({ effects: language.reconfigure([EditorState.phrases.of({ Completions: bt("queryEditor.completions") }), placeholder(ddlEngine ? bt("schemaDdl.editorPlaceholder", { value0: ddlEngine }) : bt("business.writeAReadOnlySELECTQuery")), EditorView.contentAttributes.of({ "aria-label": bt("business.sQLEditor") })]) });
-  }, [bt, language, ddlEngine]);
+    viewRef.current?.dispatch({ effects: language.reconfigure(editorLanguage()) });
+  }, [bt, language, placeholderText]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;

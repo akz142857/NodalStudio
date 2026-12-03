@@ -3,7 +3,7 @@ import { ProjectSqlSave } from "../code-view/ProjectSqlSave";
 import { normalizeQueryError, queryErrorMessages } from "../../i18n/query-errors";
 import { useI18n, type Translate } from "../../i18n";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import type { CaptureSnapshotResult, ConnectionEnvironment, DatabaseSnapshot, QueryExecutionResult, QueryHistoryEntry, NodalStudioPlatform, SqlClassificationReport, WriteSqlExecutionResult } from "../../platform";
+import type { CaptureSnapshotResult, ConnectionEnvironment, DatabaseSnapshot, GlobalReadOnlyStatus, QueryExecutionResult, QueryHistoryEntry, NodalStudioPlatform, SqlClassificationReport, WriteSqlExecutionResult } from "../../platform";
 import { matchingOntologyDefinitions, type ConfirmedDefinition, type DefinitionRevision, type OntologyQueryDraft } from "../../platform/ontology-types";
 import { ddlEngineNames, schemaDdlTargetKey, type SchemaDdlInput, type SchemaDdlReceipt, type SchemaDdlTarget } from "../../platform/schema-ddl";
 import { QueryRunControls } from "./QueryRunControls";
@@ -102,11 +102,8 @@ interface QueryPageProps {
   onOntologyActiveChange?: (active: boolean) => void;
   ddlTarget?: SchemaDdlTarget;
   connectionEnvironment?: ConnectionEnvironment;
-  readOnlyLock?: boolean;
   connectionReadOnlyLock?: boolean;
-  globalReadOnlyLocked?: boolean;
-  writeMode?: boolean;
-  onWriteModeChange?: (writeMode: boolean) => void;
+  globalReadOnlyStatus?: GlobalReadOnlyStatus;
   onSchemaDdlCommitted?: (target: SchemaDdlTarget, capture?: CaptureSnapshotResult) => void;
   savedQueries?: readonly SavedQuery[];
   onOpenProjectFile?: (path: string) => void;
@@ -120,8 +117,15 @@ interface QueryPageProps {
   onOpenSqlFromCanvas?: (sql: string, options?: { title?: string; origin?: DraftOrigin; turnId?: string }) => void;
 }
 
-export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, readOnlyLock = false, connectionReadOnlyLock, globalReadOnlyLocked = false, writeMode, onWriteModeChange, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
+export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, connectionReadOnlyLock = false, globalReadOnlyStatus, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
   const { t: bt } = useI18n();
+  const globalReadOnlyLocked = Boolean(globalReadOnlyStatus?.enabled);
+  const readOnlyLock = connectionReadOnlyLock || globalReadOnlyLocked;
+  const writeBlockReason = globalReadOnlyLocked && globalReadOnlyStatus?.enforcedByPolicy
+    ? bt("globalReadOnly.policyBlockedError")
+    : connectionReadOnlyLock
+      ? bt("connectionSafety.readOnlyLockBlocked")
+      : globalReadOnlyLocked ? bt("globalReadOnly.sqlWriteBlocked") : undefined;
   const seedId = draftSeed?.sourceId === snapshot?.sourceId && draftSeed?.snapshotId === snapshot?.id
     ? draftSeed?.id : undefined;
   const [draftRequested, setDrafting] = useState(seedId !== undefined);
@@ -195,7 +199,6 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const history = desktopReady && historyRecord.sourceId === sourceId ? historyRecord.entries : [];
   const [executing, setExecuting] = useState(false);
   const [classifyingWrite, setClassifyingWrite] = useState(false);
-  const [localWriteMode, setLocalWriteMode] = useState(false);
   const [pendingWriteConfirm, setPendingWriteConfirm] = useState<PendingWriteConfirmation>();
   const [executionSelection, setExecutionSelection] = useState<{ sessionKey: string; document: string; sql: string }>();
   const [ddlPreview, setDdlPreview] = useState<SchemaDdlInput>();
@@ -208,34 +211,23 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const sourceRevision = useRef(0);
   const stopResizeRef = useRef<(() => void) | undefined>(undefined);
   const projectHandoff = session.origin?.kind === "project" ? session.origin.handoff : undefined;
-  const isNetworkDesktop = Boolean(
-    desktopReady
-    && snapshot
-    && (snapshot.database.databaseType === "postgreSql" || snapshot.database.databaseType === "mySql")
-    && !projectHandoff
-    && session.origin?.kind !== "unavailable",
-  );
   const liveDdlTarget = !readOnlyLock && !projectHandoff && session.origin?.kind !== "unavailable" && desktopReady && ddlTarget?.sourceId === sourceId && ddlTarget.databaseType === snapshot?.database.databaseType
     ? ddlTarget : undefined;
-  const liveWriteTarget: NetworkWriteTarget | undefined = !readOnlyLock
-    && isNetworkDesktop
-    && ddlTarget?.sourceId === sourceId
-    && (ddlTarget.databaseType === "postgreSql" || ddlTarget.databaseType === "mySql")
-    && ddlTarget.databaseType === snapshot?.database.databaseType
-    ? ddlTarget
-    : undefined;
-  const requestedWriteMode = writeMode ?? localWriteMode;
-  const effectiveWriteMode = Boolean(requestedWriteMode && !readOnlyLock && liveWriteTarget && !nonSqlTab);
-  const showExecutionModeSwitch = isNetworkDesktop && !nonSqlTab;
-  const ddlEngine = liveDdlTarget && ddlEngineNames[liveDdlTarget.databaseType];
+  const liveWriteTarget = liveDdlTarget?.databaseType !== "sqlite" ? liveDdlTarget : undefined;
+  const editorPlaceholder = liveWriteTarget ? bt("writeSql.editorPlaceholder")
+    : liveDdlTarget ? bt("schemaDdl.editorPlaceholder", { value0: ddlEngineNames[liveDdlTarget.databaseType] })
+    : bt("business.writeAReadOnlySELECTQuery");
   const dialect = snapshot?.database.databaseType ?? "postgreSql";
   const primarySql = executionSelection?.sessionKey === sessionKey && executionSelection.document === session.draft.replace(/\r\n?/g, "\n")
     ? executionSelection.sql : session.draft;
-  const executionKind = useMemo(() => planSqlExecution(primarySql, dialect).kind, [primarySql, dialect]);
-  const ddlBlockedByLock = !effectiveWriteMode && !drafting && !executing && executionKind === "ddl" && Boolean(readOnlyLock);
-  const action = effectiveWriteMode ? "write"
+  const executionPlan = useMemo(() => planSqlExecution(primarySql, dialect), [primarySql, dialect]);
+  const executionKind = executionPlan.kind;
+  const requiresWrite = executionPlan.kind !== "query" && executionPlan.requiresWriteAccess;
+  const blockedExecution = !nonSqlTab && !executing && requiresWrite
+    ? writeBlockReason : undefined;
+  const action = blockedExecution ? "blocked"
     : drafting || executing || executionKind === "query" || executionKind === "empty" ? "query"
-    : executionKind === "ddl" && liveDdlTarget ? "ddl" : "hint";
+    : (liveWriteTarget && requiresWrite) || (liveDdlTarget && executionKind === "ddl") ? "write" : "hint";
   const targetKey = liveDdlTarget && schemaDdlTargetKey(liveDdlTarget);
   const writeTargetKey = liveWriteTarget && schemaDdlTargetKey(liveWriteTarget);
   const activeDdlPreview = ddlPreview && schemaDdlTargetKey(ddlPreview) === targetKey ? ddlPreview : undefined;
@@ -246,18 +238,14 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const appleKeyboard = usesAppleKeyboard();
   const saveShortcut = formatCommandShortcut(QUERY_SAVE_SHORTCUT, appleKeyboard);
   const currentDdlTargetKey = useRef(targetKey);
+  const writeReviewRevision = useRef(0);
   useLayoutEffect(() => {
     currentDdlTargetKey.current = targetKey;
+    writeReviewRevision.current += 1;
     return () => { currentDdlTargetKey.current = undefined; };
   }, [targetKey]);
   if (ddlPreview && !activeDdlPreview) setDdlPreview(undefined);
   if (pendingWriteConfirm && !activeWriteConfirm) setPendingWriteConfirm(undefined);
-
-  function setExecutionWriteMode(next: boolean) {
-    if (next && (readOnlyLock || !liveWriteTarget)) return;
-    if (onWriteModeChange) onWriteModeChange(next);
-    else setLocalWriteMode(next);
-  }
 
   if (previousSession.sourceId !== sourceId || previousSession.sessionKey !== sessionKey) {
     const sourceChanged = previousSession.sourceId !== sourceId;
@@ -267,7 +255,6 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     setSaveFeedback(undefined);
     setExecuting(false);
     setClassifyingWrite(false);
-    setLocalWriteMode(false);
     setPendingWriteConfirm(undefined);
     setRunningCanvasTurnId(undefined);
     setFocusOutput(false);
@@ -338,9 +325,9 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     options: WriteSqlConfirmOptions,
   ) {
     if (!snapshot || !desktopReady || executing || activeQuery.current || ddlInFlight.current) return;
-    if (readOnlyLock) {
+    if (writeBlockReason) {
       setPendingWriteConfirm(undefined);
-      setSession((current) => ({ ...current, outcome: "failed", writeExecution: undefined, message: bt("connectionSafety.readOnlyLockWriteSqlBlocked"), activeTab: "message", outputCollapsed: false }));
+      setSession((current) => ({ ...current, outcome: "failed", writeExecution: undefined, message: writeBlockReason, activeTab: "message", outputCollapsed: false }));
       return;
     }
     const revision = sourceRevision.current;
@@ -449,46 +436,35 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     }
   }
 
-  async function runWriteSql(sqlText: string) {
-    if (!snapshot || !desktopReady || executing || classifyingWrite || activeQuery.current || ddlInFlight.current || activeDdlPreview || activeWriteConfirm || drafting || pendingOpen || choice) return;
-    if (readOnlyLock) {
-      setSession((current) => ({ ...current, outcome: undefined, writeExecution: undefined, message: bt("connectionSafety.readOnlyLockWriteSqlBlocked"), activeTab: "message", outputCollapsed: false }));
-      return;
-    }
-    if (!liveWriteTarget) {
-      setSession((current) => ({ ...current, outcome: undefined, writeExecution: undefined, message: bt("writeSql.targetUnavailable"), activeTab: "message", outputCollapsed: false }));
-      return;
-    }
-    if (!sqlText.trim()) {
-      setSession((current) => ({ ...current, outcome: undefined, writeExecution: undefined, message: bt("writeSql.enterSql"), activeTab: "message", outputCollapsed: false }));
-      editorRef.current?.focus();
-      return;
-    }
+  async function reviewSql(target: NetworkWriteTarget, sqlText: string) {
     const revision = sourceRevision.current;
-    const target = liveWriteTarget;
+    const targetRevision = writeReviewRevision.current;
+    const reviewTargetKey = schemaDdlTargetKey(target);
     setClassifyingWrite(true);
     try {
       const report = await platform.classifySqlStatement(target.sourceId, sqlText);
       if (sourceRevision.current !== revision) return;
       setClassifyingWrite(false);
+      if (targetRevision !== writeReviewRevision.current) return;
       if (report.statementCount === 0) {
         setSession((current) => ({ ...current, outcome: undefined, writeExecution: undefined, message: bt("writeSql.enterSql"), activeTab: "message", outputCollapsed: false }));
         editorRef.current?.focus();
         return;
       }
       if (report.highestRisk === "safe") {
-        await executeWriteSqlBatch(target, sqlText, report, { rollbackOnError: false });
+        await executeReadonlySql(sqlText, report.statements.map((statement) => statement.sql));
         return;
       }
       setPendingWriteConfirm({
         target,
-        targetKey: schemaDdlTargetKey(target),
+        targetKey: reviewTargetKey,
         sql: sqlText,
         report,
       });
     } catch (error) {
       if (sourceRevision.current !== revision) return;
       setClassifyingWrite(false);
+      if (targetRevision !== writeReviewRevision.current) return;
       const message = formatWriteSqlError(bt, error);
       setSession((current) => ({
         ...current,
@@ -502,20 +478,20 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     }
   }
 
-  async function run(sqlText: string) {
-    if (effectiveWriteMode) {
-      await runWriteSql(sqlText);
-      return;
-    }
-    if (!snapshot || !desktopReady || executing || classifyingWrite || activeQuery.current || ddlInFlight.current || activeDdlPreview || activeWriteConfirm || drafting || pendingOpen || choice) return;
+  async function run(sqlText: string, review = false) {
+    if (!snapshot || !desktopReady || nonSqlTab || executing || activeQuery.current || ddlInFlight.current || editorBlocked) return;
     if (session.origin?.kind === "unavailable" || (projectHandoff && (projectHandoff.sourceId !== sourceId || projectHandoff.snapshotId !== snapshot.id))) {
       setSession((current) => ({ ...current, outcome: "failed", message: bt("codeView.queryTargetError"), activeTab: "message", outputCollapsed: false }));
       return;
     }
     const plan = planSqlExecution(sqlText, dialect);
     const { kind } = plan;
-    if (kind === "ddl" && readOnlyLock) {
-      setSession((current) => ({ ...current, outcome: undefined, message: bt("connectionSafety.readOnlyLockDdlBlocked"), activeTab: "message", outputCollapsed: false }));
+    if (writeBlockReason && plan.kind !== "query" && plan.requiresWriteAccess) {
+      setSession((current) => ({ ...current, outcome: undefined, message: writeBlockReason, activeTab: "message", outputCollapsed: false }));
+      return;
+    }
+    if (liveWriteTarget && kind !== "empty" && (review || kind !== "query")) {
+      await reviewSql(liveWriteTarget, sqlText);
       return;
     }
     if (kind === "ddl" && liveDdlTarget) {
@@ -526,11 +502,16 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       const message = kind === "multiple" ? bt("queryExecution.multipleStatements")
         : kind === "ddl" ? bt("queryExecution.ddlUnavailable")
         : kind === "unsupported" ? bt(liveDdlTarget ? "queryExecution.unsupportedWithDdl" : "queryExecution.unsupported")
-        : bt(liveDdlTarget ? "queryExecution.enterStatement" : "queryExecution.enterQuery");
+        : bt(liveWriteTarget ? "writeSql.enterSql" : liveDdlTarget ? "queryExecution.enterStatement" : "queryExecution.enterQuery");
       setSession((current) => ({ ...current, outcome: undefined, message, activeTab: "message", outputCollapsed: false }));
       if (kind === "empty" || kind === "multiple") editorRef.current?.focus();
       return;
     }
+    await executeReadonlySql(sqlText, plan.statements);
+  }
+
+  async function executeReadonlySql(sqlText: string, statements: string[]) {
+    if (!snapshot) return;
     const currentApplied = appliedDraft && appliedDraft.sourceId === sourceId && appliedDraft.snapshotId === snapshot.id ? appliedDraft : undefined;
     const isUneditedDraft = Boolean(currentApplied && sqlText.trim() === currentApplied.sql.trim());
     const resultOrigin = currentApplied
@@ -543,7 +524,6 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     const revision = sourceRevision.current;
     activeQuery.current = execution;
     const rowLimit = session.rowLimit;
-    const { statements } = plan;
     const numbered = statements.length > 1;
     setExecuting(true);
     setElapsedMs(0);
@@ -961,53 +941,19 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     void run(key === "r" && event.shiftKey ? editorRef.current?.getCurrentStatementSql() ?? "" : editorRef.current?.getExecutableSql() ?? "");
   }}>
     <header className="query-toolbar">
-      <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={connectionReadOnlyLock ?? (readOnlyLock && !globalReadOnlyLocked)} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
+      <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={connectionReadOnlyLock} readOnlyLabel={bt("connectionSafety.badge.connectionReadOnly")} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
       <div className="query-toolbar-actions">
-        {showExecutionModeSwitch ? (
-          <div className="query-mode-switch" role="group" aria-label={bt("writeSql.modeLabel")} data-write-mode={effectiveWriteMode || undefined}>
-            <button
-              type="button"
-              className="query-mode-btn"
-              aria-pressed={!effectiveWriteMode}
-              disabled={executing || classifyingWrite}
-              title={bt("writeSql.modeReadOnlyTitle")}
-              onClick={() => setExecutionWriteMode(false)}
-            >
-              <ActionIcon name="shield" />
-              <span>{bt("writeSql.modeReadOnly")}</span>
-            </button>
-            <button
-              type="button"
-              className="query-mode-btn"
-              data-mode="write"
-              aria-pressed={effectiveWriteMode}
-              disabled={executing || classifyingWrite || readOnlyLock || !liveWriteTarget}
-              title={
-                globalReadOnlyLocked && !(connectionReadOnlyLock ?? false)
-                  ? bt("globalReadOnly.writeSqlTabTooltip")
-                  : readOnlyLock
-                    ? bt("connectionSafety.readOnlyLockWriteSqlBlocked")
-                    : !liveWriteTarget
-                      ? bt("writeSql.targetUnavailable")
-                      : bt("writeSql.modeWriteTitle")
-              }
-              onClick={() => setExecutionWriteMode(true)}
-            >
-              <ActionIcon name={readOnlyLock ? "lock" : "edit"} />
-              <span>{bt("writeSql.modeWrite")}</span>
-            </button>
-          </div>
-        ) : null}
-        {ddlBlockedByLock ? <span className="query-readonly-lock" title={bt("connectionSafety.readOnlyLockDdlBlocked")}><ActionIcon name="lock" />{bt("connectionSafety.readOnlyLocked")}</span>
-          : !effectiveWriteMode && (action === "ddl" || applyingDdl) ? <span className="query-schema-change"><ActionIcon name="warning" />{bt("queryExecution.schemaChange")}</span>
-          : (effectiveWriteMode || action === "query") && <>
-            {!showExecutionModeSwitch ? <span className="query-readonly" title={bt("business.queriesRunInAReadOnlyTransaction")}><ActionIcon name="shield" />{bt("business.readOnly")}</span> : null}
+        {!applyingDdl && action === "query" && <>
             <label className="query-limit">{bt("business.rowLimit")}<select value={[100, 500, 1000].includes(session.rowLimit) ? session.rowLimit : "custom"} onChange={(event) => setSession((current) => ({ ...current, rowLimit: event.target.value === "custom" ? 5000 : Number(event.target.value) }))}><option value={100}>100</option><option value={500}>500</option><option value={1000}>1,000</option><option value="custom">{bt("business.custom")}</option></select></label>
             {![100, 500, 1000].includes(session.rowLimit) ? <label className="query-custom-limit"><input aria-label={bt("business.customRowLimit")} type="number" min={1} max={5000} value={session.rowLimit} onChange={(event) => setSession((current) => ({ ...current, rowLimit: Math.min(5000, Math.max(1, Number(event.target.value) || 1)) }))} /></label> : null}
           </>}
-        <QueryRunControls action={action} writeMode={effectiveWriteMode} executing={executing} disabled={!desktopReady || nonSqlTab || editorBlocked || ddlBlockedByLock}
-          disabledReason={ddlBlockedByLock ? bt("connectionSafety.readOnlyLockDdlBlocked") : undefined}
-          onRun={() => void run(editorRef.current?.getExecutableSql() ?? "")} onRunCurrent={() => void run(editorRef.current?.getCurrentStatementSql() ?? "")} onStop={stopQuery} />
+        <QueryRunControls action={action} executing={executing} disabled={!desktopReady || nonSqlTab || editorBlocked}
+          blockedReason={blockedExecution}
+          onRun={() => void run(editorRef.current?.getExecutableSql() ?? "")}
+          onRunCurrent={() => void run(editorRef.current?.getCurrentStatementSql() ?? "")}
+          onReview={liveWriteTarget && executionKind === "query" && !nonSqlTab
+            ? () => void run(editorRef.current?.getExecutableSql() ?? "", true) : undefined}
+          onStop={stopQuery} />
       </div>
     </header>
     {!desktopReady && (snapshot || runtimeKind !== "desktop") ? <div className="query-runtime-notice">{runtimeKind === "web" ? bt("business.queryIsAvailableOnlyInTheDesktopAppThe") : capability.scope}</div> : null}
@@ -1083,7 +1029,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         <SqlEditor key={sessionKey} ref={editorRef} value={session.draft} snapshot={snapshot}
           onChange={(draft) => { setSaveFeedback(undefined); setSession((current) => ({ ...current, draft })); }}
           onSelectionChange={(selection) => setExecutionSelection(selection ? { ...selection, sessionKey } : undefined)}
-          onRun={(sqlText) => void run(sqlText)} executing={executing} disabled={!desktopReady || editorBlocked} ddlEngine={ddlEngine} onStop={stopQuery} />
+          onRun={(sqlText) => void run(sqlText)} executing={executing} disabled={!desktopReady || editorBlocked} placeholderText={editorPlaceholder} onStop={stopQuery} />
       </div> : null}
       {workbenchTabMode !== "sql" && canOpenCanvas && snapshot && settings && semantics ? <div className="query-draft-pane" role={workbenchTabMode ? undefined : "tabpanel"} id={workbenchTabMode ? undefined : `${editorId}-draft-panel`} aria-labelledby={workbenchTabMode ? undefined : `${editorId}-draft`} hidden={!drafting}><QueryDraftPanel platform={platform} snapshot={snapshot} settings={settings} semantics={semantics} seed={draftSeed} initialTable={selectedTable} canDraftSql={canDraftSql} execution={draftExecution?.sourceId === sourceId && draftExecution.snapshotId === snapshot.id ? draftExecution : undefined} onOpenSettings={() => onOpenAiSettings?.()} onLocateTable={onLocateTable} onLocateColumn={onLocateColumn} onCreateRelationship={onCreateRelationship} ontologyEntries={ontology?.entries} onOpenOntology={(id) => { if (ontologyScopeKey) setOntologyChoice({ scopeKey: ontologyScopeKey, matches: [id] }); }} onReviewOntology={(id) => ontology?.review(id)} onResolveOntology={openMatchingOntology} ontologyLoading={ontology?.loading} onUseSql={(sql, turnId) => { if (onOpenSqlFromCanvas) onOpenSqlFromCanvas(sql, { turnId }); else setGeneratedRequest({ sourceId, snapshotId: snapshot.id, sql, binding: draftBinding, turnId }); }} onRunSql={desktopReady ? (sql, turnId) => void runCanvasSql(sql, turnId) : undefined} runningTurnId={runningCanvasTurnId} onStopRun={stopQuery} /></div> : null}
       {ontologyPanel ? <div className="query-ontology-pane" role="tabpanel" id={`${editorId}-ontology-panel`} aria-labelledby={`${editorId}-ontology`} hidden={!showingOntology}>{ontologyPanel}</div> : null}

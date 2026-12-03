@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   CaptureSnapshotResult,
   DatabaseSnapshot,
   NodalStudioPlatform,
+  QueryExecutionResult,
   SqlClassificationReport,
   WriteSqlExecutionResult,
 } from "../../platform";
@@ -59,7 +60,7 @@ function makePlatform(overrides: Partial<NodalStudioPlatform> = {}) {
   } as unknown as NodalStudioPlatform;
 }
 
-describe("QueryPage controlled write SQL mode", () => {
+describe("QueryPage write review", () => {
   beforeEach(() => {
     localStorage.clear();
     clearQuerySessions();
@@ -72,75 +73,57 @@ describe("QueryPage controlled write SQL mode", () => {
     clearQuerySessions();
   });
 
-  it("defaults to Read-Only, allows toggling to Write on desktop PG/MySQL, and hides the toggle on SQLite and Web Viewer", () => {
+  it("offers a query action without an execution-mode switch, including on a locked connection", () => {
     const platform = makePlatform();
-    const { rerender } = render(
-      <QueryPage
-        platform={platform}
-        snapshot={pgSnapshot}
-        runtimeKind="desktop"
-        ddlTarget={pgTarget}
-      />,
-    );
+    const props = { platform, snapshot: pgSnapshot, runtimeKind: "desktop", ddlTarget: pgTarget } as const;
+    const { rerender } = render(<QueryPage {...props} />);
 
-    const modeGroup = screen.getByRole("group", { name: "SQL execution mode" });
-    const readOnlyBtn = within(modeGroup).getByRole("button", { name: "Read-Only" });
-    const writeBtn = within(modeGroup).getByRole("button", { name: "Write" });
-    expect(readOnlyBtn).toHaveAttribute("aria-pressed", "true");
-    expect(writeBtn).toHaveAttribute("aria-pressed", "false");
-    expect(writeBtn).toBeEnabled();
-
-    fireEvent.click(writeBtn);
-    expect(writeBtn).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: /^Run SQL/ })).toBeVisible();
-
-    // Hidden on SQLite
-    rerender(
-      <QueryPage
-        platform={platform}
-        snapshot={sqliteSnapshot}
-        runtimeKind="desktop"
-      />,
-    );
     expect(screen.queryByRole("group", { name: "SQL execution mode" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Review Write/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Run query/i })).toBeEnabled();
 
-    // Hidden on Web Viewer
-    rerender(
-      <QueryPage
-        platform={platform}
-        snapshot={pgSnapshot}
-        runtimeKind="web"
-        ddlTarget={pgTarget}
-      />,
-    );
-    expect(screen.queryByRole("group", { name: "SQL execution mode" })).not.toBeInTheDocument();
+    rerender(<QueryPage {...props} connectionReadOnlyLock />);
+    expect(screen.getByText("Connection read-only")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Run query/i })).toBeEnabled();
+
+    rerender(<QueryPage {...props} snapshot={sqliteSnapshot} ddlTarget={undefined} />);
+    expect(screen.getByRole("button", { name: /Run query/i })).toBeEnabled();
+    rerender(<QueryPage {...props} runtimeKind="web" />);
+    expect(screen.getByRole("button", { name: /Run query/i })).toBeDisabled();
   });
 
-  it("blocks switching to Write mode and forces Read-Only when readOnlyLock is enabled", () => {
-    const onWriteModeChange = vi.fn();
-    const platform = makePlatform();
-    render(
-      <QueryPage
-        platform={platform}
-        snapshot={pgSnapshot}
-        runtimeKind="desktop"
-        ddlTarget={pgTarget}
-        readOnlyLock
-        writeMode
-        onWriteModeChange={onWriteModeChange}
-      />,
-    );
+  it("explains blocked writes inline and distinguishes global, connection, and policy locks", () => {
+    const workspace = queryWorkspaceKey(pgSnapshot.sourceId);
+    saveQuerySession(workspace, {
+      ...loadQuerySession(workspace),
+      draft: "SELECT 1; UPDATE public.orders SET status = 'paid';",
+    });
+    const classifySqlStatement = vi.fn();
+    const executeWriteSql = vi.fn();
+    const platform = makePlatform({ classifySqlStatement, executeWriteSql });
+    const props = { platform, snapshot: pgSnapshot, runtimeKind: "desktop", ddlTarget: pgTarget } as const;
+    const globalLock = { enabled: true, enforcedByPolicy: false };
+    const { rerender } = render(<QueryPage {...props} globalReadOnlyStatus={globalLock} />);
+    const execution = screen.getByRole("group", { name: "Query execution" });
+    const run = within(execution).getByRole("button", { name: "Write blocked" });
 
-    const modeGroup = screen.getByRole("group", { name: "SQL execution mode" });
-    const readOnlyBtn = within(modeGroup).getByRole("button", { name: "Read-Only" });
-    const writeBtn = within(modeGroup).getByRole("button", { name: "Write" });
-    expect(readOnlyBtn).toHaveAttribute("aria-pressed", "true");
-    expect(writeBtn).toHaveAttribute("aria-pressed", "false");
-    expect(writeBtn).toBeDisabled();
-    expect(writeBtn).toHaveAttribute("title", "Read-only lock is enabled for this connection. Write SQL mode is disabled.");
+    expect(run).toBeDisabled();
+    expect(execution).toHaveAccessibleDescription("Global Read-Only is on. Use the top bar to unlock writes for this session.");
+    expect(screen.queryByText("Connection read-only")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "SQL execution mode" })).not.toBeInTheDocument();
 
-    fireEvent.click(writeBtn);
-    expect(onWriteModeChange).not.toHaveBeenCalled();
+    rerender(<QueryPage {...props} globalReadOnlyStatus={globalLock} connectionReadOnlyLock />);
+    expect(screen.getByText("Connection read-only")).toBeVisible();
+    expect(execution).toHaveAccessibleDescription(/Disable Read-Only Lock in connection settings/);
+
+    rerender(<QueryPage {...props} globalReadOnlyStatus={{ ...globalLock, enforcedByPolicy: true }} connectionReadOnlyLock />);
+    expect(execution).toHaveAccessibleDescription("Database write operations are disabled by organization policy.");
+
+    rerender(<QueryPage {...props} />);
+    expect(screen.queryByRole("button", { name: "Write blocked" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Review Write/ })).toBeEnabled();
+    expect(classifySqlStatement).not.toHaveBeenCalled();
+    expect(executeWriteSql).not.toHaveBeenCalled();
   });
 
   it("classifies SQL, opens confirmation modal, executes write SQL, renders rowsAffected + RETURNING grid + notices", async () => {
@@ -215,8 +198,7 @@ describe("QueryPage controlled write SQL mode", () => {
     );
 
     // Toggle to Write mode and run
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
 
     await waitFor(() => expect(classifySqlStatement).toHaveBeenCalledWith(pgSnapshot.sourceId, sql));
     const dialog = await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" });
@@ -239,11 +221,10 @@ describe("QueryPage controlled write SQL mode", () => {
     expect(screen.getByText("NOTICE: audit trigger recorded order 10")).toBeVisible();
   });
 
-  it("executes safe read-only statements in Write mode directly without confirmation popup", async () => {
+  it("routes ordinary queries and SQL classified as safe through the read-only endpoint", async () => {
     const sql = "SELECT 1 AS ok;";
     const workspace = queryWorkspaceKey(pgSnapshot.sourceId);
     saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: sql });
-
     const safeReport: SqlClassificationReport = {
       statementCount: 1,
       highestRisk: "safe",
@@ -251,55 +232,59 @@ describe("QueryPage controlled write SQL mode", () => {
       containsMysqlImplicitCommitDdl: false,
       canRollbackBatch: true,
       requiresTargetConfirmation: false,
-      statements: [
-        { index: 0, sql, riskLevel: "safe", category: "readOnly", reason: "Read-only SELECT.", isDdl: false },
-      ],
+      statements: [{ index: 0, sql, riskLevel: "safe", category: "readOnly", reason: "Read-only SELECT.", isDdl: false }],
     };
-    const writeResult: WriteSqlExecutionResult = {
-      queryId: "safe-q-1",
-      highestRisk: "safe",
-      totalRowsAffected: 0,
-      durationMs: 2,
-      rolledBack: false,
-      containsDdl: false,
-      ddlRefreshed: false,
-      statements: [
-        {
-          index: 0,
-          sql,
-          riskLevel: "safe",
-          isDdl: false,
-          rowsAffected: 0,
-          columns: [{ name: "ok", databaseType: "int4" }],
-          rows: [[{ kind: "number", value: 1 }]],
-          truncated: false,
-          durationMs: 2,
-          notices: [],
-        },
-      ],
+    const result: QueryExecutionResult = {
+      queryId: "safe-q-1", columns: [{ name: "ok", databaseType: "int4" }],
+      rows: [[{ kind: "number", value: 1 }]], rowCount: 1, durationMs: 2, truncated: false, notices: [],
     };
     const classifySqlStatement = vi.fn().mockResolvedValue(safeReport);
-    const executeWriteSql = vi.fn().mockResolvedValue(writeResult);
-    const platform = makePlatform({ classifySqlStatement, executeWriteSql });
+    const executeReadonlyQuery = vi.fn().mockResolvedValue(result);
+    const executeWriteSql = vi.fn();
+    const platform = makePlatform({ classifySqlStatement, executeReadonlyQuery, executeWriteSql });
+    render(<QueryPage platform={platform} snapshot={pgSnapshot} runtimeKind="desktop" ddlTarget={pgTarget} />);
 
-    render(
-      <QueryPage
-        platform={platform}
-        snapshot={pgSnapshot}
-        runtimeKind="desktop"
-        ddlTarget={pgTarget}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
-
-    await waitFor(() => expect(executeWriteSql).toHaveBeenCalledWith(expect.objectContaining({
-      acknowledgedRisk: "safe",
-      sql,
-    }), expect.any(Function)));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
     expect(await screen.findByRole("cell", { name: "1" })).toBeVisible();
+    expect(classifySqlStatement).not.toHaveBeenCalled();
+    expect(executeReadonlyQuery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sql }), expect.any(Function));
+
+    fireEvent.click(screen.getByRole("button", { name: "Query execution options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Review SQL…" }));
+    await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledTimes(2));
+    expect(classifySqlStatement).toHaveBeenCalledExactlyOnceWith(pgSnapshot.sourceId, sql);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(executeWriteSql).not.toHaveBeenCalled();
+  });
+
+  it("discards a pending write review if global read-only is restored", async () => {
+    const sql = "UPDATE orders SET status = 'paid';";
+    const workspace = queryWorkspaceKey(pgSnapshot.sourceId);
+    saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: sql });
+    let finishReview!: (report: SqlClassificationReport) => void;
+    const classifySqlStatement = vi.fn<NodalStudioPlatform["classifySqlStatement"]>()
+      .mockImplementation(() => new Promise((resolve) => { finishReview = resolve; }));
+    const executeWriteSql = vi.fn();
+    const platform = makePlatform({ classifySqlStatement, executeWriteSql });
+    const props = { platform, snapshot: pgSnapshot, runtimeKind: "desktop", ddlTarget: pgTarget } as const;
+    const { rerender } = render(<QueryPage {...props} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
+    expect(classifySqlStatement).toHaveBeenCalledExactlyOnceWith(pgSnapshot.sourceId, sql);
+    rerender(<QueryPage {...props} globalReadOnlyStatus={{ enabled: true, enforcedByPolicy: false }} />);
+    expect(screen.getByRole("button", { name: "Write blocked" })).toBeDisabled();
+    rerender(<QueryPage {...props} />);
+    await act(() => {
+      finishReview({
+        statementCount: 1, highestRisk: "high", containsDdl: false, containsMysqlImplicitCommitDdl: false,
+        canRollbackBatch: true, requiresTargetConfirmation: false,
+        statements: [{ index: 0, sql, riskLevel: "high", category: "dmlWithoutWhere", reason: "Unscoped UPDATE.", isDdl: false }],
+      });
+      return Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: /^Review Write/ })).toBeEnabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(executeWriteSql).not.toHaveBeenCalled();
   });
 
   it("invokes onSchemaDdlCommitted when DDL succeeds with a refreshed snapshot and shows DDL refreshed badge", async () => {
@@ -352,8 +337,7 @@ describe("QueryPage controlled write SQL mode", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm & Execute" }));
@@ -395,8 +379,7 @@ describe("QueryPage controlled write SQL mode", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm & Execute" }));
@@ -498,8 +481,7 @@ describe("QueryPage controlled write SQL mode", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
     const dialog1 = await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" });
     fireEvent.click(within(dialog1).getByRole("button", { name: "Confirm & Execute" }));
 
@@ -511,7 +493,7 @@ describe("QueryPage controlled write SQL mode", () => {
     expect(screen.getByRole("cell", { name: "500" })).toBeVisible();
 
     // Run again and simulate rolled-back batch
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
     const dialog2 = await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" });
     fireEvent.click(within(dialog2).getByRole("button", { name: "Confirm & Execute" }));
 
@@ -568,8 +550,7 @@ describe("QueryPage controlled write SQL mode", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Write" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Review Write/ }));
 
     const msg = await screen.findByText("Connection target was modified; reload and try again.");
     expect(msg).toBeVisible();

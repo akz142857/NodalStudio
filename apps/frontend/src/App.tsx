@@ -422,6 +422,8 @@ export function App() {
     : undefined;
   const headerEnvironment = activeEnvironment ?? activeConnectionProfile?.environment;
   const headerReadOnlyLock = activeProfile ? activeConnectionReadOnlyLock : Boolean(activeConnectionProfile?.readOnlyLock);
+  const showHeaderReadOnlyLock = headerReadOnlyLock && !inSqlEditor
+    && !(mode === "database" && activeDatabaseTab?.kind === "ai-canvas");
   const applyGlobalReadOnly = useCallback(async (enabled: boolean) => {
     if (!platform.setGlobalDatabaseReadOnly) return;
     setGlobalReadOnlyBusy(true);
@@ -2010,11 +2012,11 @@ export function App() {
               onLockNow={() => { void applyGlobalReadOnly(true); }}
             />
           ) : null}
-          {mode !== "code" && mode !== "terminal" && mode !== "agents" && (headerEnvironment === "production" || headerReadOnlyLock) ? (
+          {mode !== "code" && mode !== "terminal" && mode !== "agents" && (headerEnvironment === "production" || showHeaderReadOnlyLock) ? (
             <div className="topbar-connection-safety" data-testid="topbar-connection-safety">
               <ConnectionEnvironmentBadge
                 environment={headerEnvironment}
-                readOnlyLock={headerReadOnlyLock}
+                readOnlyLock={showHeaderReadOnlyLock}
               />
             </div>
           ) : null}
@@ -2532,12 +2534,8 @@ export function App() {
             activeProfile={activeProfile}
             countProfile={countProfile}
             connectionEnvironment={activeEnvironment}
-            readOnlyLock={activeReadOnlyLock}
-            globalReadOnlyStatus={hasGlobalReadOnlyApi ? globalReadOnlyStatus : undefined}
-            onRequestUnlockGlobalReadOnly={hasGlobalReadOnlyApi && !globalReadOnlyStatus.enforcedByPolicy ? () => {
-              setGlobalReadOnlyError(undefined);
-              setGlobalUnlockOpen(true);
-            } : undefined}
+            connectionReadOnlyLock={activeConnectionReadOnlyLock}
+            globalReadOnlyStatus={globalReadOnlyEnabled ? globalReadOnlyStatus : undefined}
             settings={settings}
             semantics={semantics}
             savedQueries={savedQueries}

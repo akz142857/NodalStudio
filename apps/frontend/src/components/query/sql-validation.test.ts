@@ -84,6 +84,17 @@ describe("Query editor execution routing", () => {
   });
 
   it.each([
+    ["postgreSql", "WITH removed AS (DELETE FROM orders RETURNING id) SELECT id FROM removed;"],
+    ["postgreSql", "SELECT id INTO order_ids FROM orders;"],
+    ["postgreSql", "SELECT * FROM orders FOR NO KEY UPDATE;"],
+    ["mySql", "SELECT * FROM orders LOCK IN SHARE MODE;"],
+    ["mySql", "SELECT GET_LOCK('orders', 1);"],
+    ["mySql", "EXPLAIN ANALYZE SELECT * FROM orders;"],
+  ] as const)("offers write review for %s SQL with write-sensitive clauses: %s", (dialect, sql) => {
+    expect(planSqlExecution(sql, dialect)).toMatchObject({ requiresWriteAccess: true });
+  });
+
+  it.each([
     ["mySql", "SHOW TABLES;", "query"],
     ["mySql", "SHOW CREATE TABLE orders;", "query"],
     ["mySql", "DESCRIBE orders;", "query"],

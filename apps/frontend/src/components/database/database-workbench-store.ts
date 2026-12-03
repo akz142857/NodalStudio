@@ -35,7 +35,6 @@ export type DatabaseSqlTab = {
   sessionId: string;
   origin?: DraftOrigin;
   savedQuery?: Pick<SavedQuery, "id" | "name">;
-  writeMode: boolean;
   preview: false;
   dirty: boolean;
 };
@@ -65,7 +64,6 @@ export interface OpenSqlTabOptions {
   sql?: string;
   origin?: DraftOrigin;
   savedQuery?: Pick<SavedQuery, "id" | "name">;
-  writeMode?: boolean;
   sessionId?: string;
 }
 
@@ -87,7 +85,7 @@ export interface DatabaseWorkbenchState {
   updateSqlTab: (
     sourceId: string,
     tabId: string,
-    patch: Partial<Pick<DatabaseSqlTab, "title" | "origin" | "savedQuery" | "writeMode" | "dirty">>,
+    patch: Partial<Pick<DatabaseSqlTab, "title" | "origin" | "savedQuery" | "dirty">>,
   ) => void;
   updateObjectTab: (
     sourceId: string,
@@ -219,8 +217,6 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
         sessionId: entry.sessionId,
         origin: session.origin,
         savedQuery: savedQuery ?? session.savedQuery,
-        // Safe-Write default: always restore SQL tabs in Read-Only mode on startup.
-        writeMode: false,
         preview: false,
         dirty: false,
       };
@@ -334,7 +330,6 @@ function buildInitialStackForSource(sourceId: string): SourceTabStack {
       sessionId: legacySessionKey,
       origin: legacySession.origin,
       savedQuery: legacySession.savedQuery,
-      writeMode: false,
       preview: false,
       dirty: Boolean(legacySession.draft.trim() && !legacySession.savedQuery),
     };
@@ -589,7 +584,6 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
           sessionId,
           origin: options?.origin,
           savedQuery: options?.savedQuery,
-          writeMode: Boolean(options?.writeMode),
           preview: false,
           dirty: initialDirty,
         };
@@ -682,7 +676,6 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const next: DatabaseSqlTab = { ...target, ...patch };
         if (
           next.title === target.title
-          && next.writeMode === target.writeMode
           && next.dirty === target.dirty
           && next.savedQuery?.id === target.savedQuery?.id
           && next.savedQuery?.name === target.savedQuery?.name
@@ -800,7 +793,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const restored: DatabaseWorkbenchTab = reopened.kind === "table" || reopened.kind === "object"
           ? { ...reopened, preview: false, dirty: false }
           : reopened.kind === "sql"
-            ? { ...reopened, dirty: false, writeMode: false }
+            ? { ...reopened, dirty: false }
             : reopened;
         commitStack(sourceId, {
           ...stack,

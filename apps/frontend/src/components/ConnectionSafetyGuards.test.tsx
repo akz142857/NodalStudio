@@ -63,7 +63,7 @@ describe("ConnectionSafetyGuards", () => {
     expect(saveSqliteTable).not.toHaveBeenCalled();
   });
 
-  it("shows PROD and RO badges in QueryPage and blocks DDL execution when readOnlyLock is enabled", () => {
+  it("shows PROD and the connection lock in QueryPage and blocks DDL execution", () => {
     const executeSchemaDdl = vi.fn();
     const listQueryHistory = vi.fn().mockResolvedValue([]);
     const platform = { executeSchemaDdl, listQueryHistory } as unknown as NodalStudioPlatform;
@@ -83,7 +83,7 @@ describe("ConnectionSafetyGuards", () => {
         snapshot={reportSnapshot}
         runtimeKind="desktop"
         connectionEnvironment="production"
-        readOnlyLock
+        connectionReadOnlyLock
         ddlTarget={{
           databaseType: "postgreSql",
           sourceId: reportSnapshot.sourceId,
@@ -98,15 +98,11 @@ describe("ConnectionSafetyGuards", () => {
 
     const toolbar = screen.getByRole("region", { name: "Query workspace" });
     expect(within(toolbar).getByText("PROD")).toBeVisible();
-    expect(within(toolbar).getByText("RO")).toBeVisible();
-    expect(within(toolbar).getByText("Read-only locked")).toBeVisible();
+    expect(within(toolbar).getByText("Connection read-only")).toBeVisible();
 
-    const runButton = screen.getByRole("button", { name: /Check SQL/ });
+    const runButton = screen.getByRole("button", { name: "Write blocked" });
     expect(runButton).toBeDisabled();
-    expect(runButton).toHaveAttribute(
-      "title",
-      "Read-only lock is enabled for this connection. Schema DDL changes are disabled.",
-    );
+    expect(screen.getByRole("group", { name: "Query execution" })).toHaveAccessibleDescription(/Disable Read-Only Lock in connection settings/);
 
     fireEvent.click(runButton);
     expect(executeSchemaDdl).not.toHaveBeenCalled();
