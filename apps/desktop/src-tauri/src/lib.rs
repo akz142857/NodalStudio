@@ -167,6 +167,7 @@ struct AppState {
     cloud_operations: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
     active_queries: Arc<Mutex<HashMap<Uuid, ActiveQueryEntry>>>,
     write_gates: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
+    global_read_only: write_guard::GlobalReadOnlyState,
     sessions: ConnectionSessions,
 }
 
@@ -2505,6 +2506,7 @@ pub fn run() {
                 cloud_operations: Arc::new(Mutex::new(HashMap::new())),
                 active_queries: Arc::new(Mutex::new(HashMap::new())),
                 write_gates: Arc::new(Mutex::new(HashMap::new())),
+                global_read_only: write_guard::GlobalReadOnlyState::new(true),
             });
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
@@ -2722,6 +2724,8 @@ pub fn run() {
                 list_query_history,
                 delete_query_history,
                 clear_query_history,
+                write_guard::get_global_database_read_only,
+                write_guard::set_global_database_read_only,
                 write_guard::list_write_audit_log,
                 write_guard::clear_write_audit_log,
                 list_snapshots,
@@ -3044,6 +3048,7 @@ mod tests {
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
             write_gates: Arc::default(),
+            global_read_only: write_guard::GlobalReadOnlyState::new(false),
             sessions: ConnectionSessions::default(),
         };
         let id = Uuid::new_v4();
@@ -3092,6 +3097,7 @@ mod tests {
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
             write_gates: Arc::default(),
+            global_read_only: write_guard::GlobalReadOnlyState::new(false),
             sessions: ConnectionSessions::default(),
         };
         let initial_time = Utc::now() - chrono::Duration::minutes(5);

@@ -45,6 +45,7 @@ interface ConnectionPanelProps {
   onRefresh?: () => void;
   refreshDisabled?: boolean;
   onSourceDeleted?: (sourceId: string) => void;
+  globalReadOnly?: boolean;
   defaultDatabaseType: SaveDataSourceInput["databaseType"];
   defaultSslMode: SslMode;
 }
@@ -107,7 +108,7 @@ function connectionDetailsDiffer(
   );
 }
 
-export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase, sourcesRevision, children, platform, onSnapshot, onOpenDatabase, onDatabaseCleared, onActiveConnectionChange, onSourceSaved, onSourceOpenStart, onSourceDeleted, onRefresh, refreshDisabled, defaultDatabaseType, defaultSslMode }: ConnectionPanelProps) {
+export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase, sourcesRevision, children, platform, onSnapshot, onOpenDatabase, onDatabaseCleared, onActiveConnectionChange, onSourceSaved, onSourceOpenStart, onSourceDeleted, onRefresh, refreshDisabled, globalReadOnly = false, defaultDatabaseType, defaultSslMode }: ConnectionPanelProps) {
   const { t: bt } = useI18n();
   const sslModeDescriptions: Record<SslMode, string> = {
     disable: bt("business.tLSIsDisabledForThisConnection"),
@@ -622,8 +623,8 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
             validateSelection={catalog?.state === "ready"}
             disabled={!enabled || (pending && !pendingDatabase) || activeServer.connectionSync?.pending}
             busy={Boolean(databaseStatus)} loading={!catalog || catalog.state === "loading"} describedBy={databaseStatus ? databaseStatusId : undefined}
-            labelAction={<Button variant="ghost" size="small" className="source-database-add" aria-label={bt("serverConnection.newDatabase")} title={activeServer.readOnlyLock ? bt("connectionSafety.readOnlyLockCreateDatabaseHint") : bt("serverConnection.newDatabase")}
-              disabled={!enabled || pending || Boolean(databaseStatus) || activeServer.connectionSync?.pending || Boolean(activeServer.readOnlyLock)} onClick={() => setServerBrowser({ server: activeServer, mode: "create" })}><ActionIcon name="add" /></Button>}
+            labelAction={<Button variant="ghost" size="small" className="source-database-add" aria-label={bt("serverConnection.newDatabase")} title={globalReadOnly ? bt("globalReadOnly.blockedError") : activeServer.readOnlyLock ? bt("connectionSafety.readOnlyLockCreateDatabaseHint") : bt("serverConnection.newDatabase")}
+              disabled={!enabled || pending || Boolean(databaseStatus) || activeServer.connectionSync?.pending || Boolean(activeServer.readOnlyLock) || globalReadOnly} onClick={() => setServerBrowser({ server: activeServer, mode: "create" })}><ActionIcon name="add" /></Button>}
             onOpen={() => void loadDatabases(activeServer)}
             emptyMessage={catalog?.state === "error" ? translateConnectionFailure(catalog.failure, bt)
               : catalog?.state !== "ready" ? bt("serverConnection.loading") : bt(databaseOptions.length ? "serverConnection.noSearchResults" : "serverConnection.noDatabases")}
@@ -645,6 +646,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
       </div>}
       {serverBrowser ? <DatabaseServerBrowser key={serverBrowser.server.id} server={serverBrowser.server} platform={platform}
         loadCatalog={loadDatabases} startCreating={serverBrowser.mode === "create"} firstSelection={serverBrowser.mode === "first"}
+        globalReadOnly={globalReadOnly}
         onOpenStart={onSourceOpenStart} onClose={() => setServerBrowser(undefined)}
         onOpen={(profile, capture) => {
           setDatabaseError(undefined);

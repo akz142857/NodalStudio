@@ -8,6 +8,7 @@ import type {
   DataSourceProfile,
   DatabaseSnapshot,
   EffectiveSettings,
+  GlobalReadOnlyStatus,
   NodalStudioPlatform,
   SemanticBundle,
   TableDefinition,
@@ -56,6 +57,8 @@ export interface DatabaseWorkbenchProps {
   countProfile?: DataSourceProfile;
   connectionEnvironment?: ConnectionEnvironment;
   readOnlyLock: boolean;
+  globalReadOnlyStatus?: GlobalReadOnlyStatus;
+  onRequestUnlockGlobalReadOnly?: () => void;
   settings: EffectiveSettings;
   semantics: SemanticBundle;
   savedQueries: readonly SavedQuery[];
@@ -111,6 +114,8 @@ export function DatabaseWorkbench({
   countProfile,
   connectionEnvironment,
   readOnlyLock,
+  globalReadOnlyStatus,
+  onRequestUnlockGlobalReadOnly,
   settings,
   semantics,
   savedQueries,
@@ -745,6 +750,27 @@ export function DatabaseWorkbench({
           onNewSqlTab={() => { store.getState().openSqlTab(sourceId); }}
           onOpenAiCanvas={() => { store.getState().openAiCanvasTab(sourceId, { title: aiCanvasLabel }); }}
         />
+      ) : null}
+      {isDesktop && !historyPreview && globalReadOnlyStatus?.enabled ? (
+        <div
+          className="db-global-readonly-strip"
+          role="note"
+          data-policy={globalReadOnlyStatus.enforcedByPolicy ? "true" : undefined}
+        >
+          <span className="db-global-readonly-strip-text">
+            <ActionIcon name="lock" />
+            <span>
+              {globalReadOnlyStatus.enforcedByPolicy
+                ? t("globalReadOnly.bannerPolicy", { value0: globalReadOnlyStatus.policySource || "Organization Policy" })
+                : t("globalReadOnly.bannerLocked")}
+            </span>
+          </span>
+          {!globalReadOnlyStatus.enforcedByPolicy && onRequestUnlockGlobalReadOnly ? (
+            <button type="button" onClick={onRequestUnlockGlobalReadOnly}>
+              {t("globalReadOnly.unlockAction")}
+            </button>
+          ) : null}
+        </div>
       ) : null}
       <div
         id={panelId}

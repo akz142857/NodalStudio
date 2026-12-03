@@ -1,0 +1,269 @@
+/* Topbar Apple HIG Global Database Read-Only Toggle & Session Unlock Sheet */
+
+.global-readonly-control {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.topbar .global-readonly-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ds-toolbar-height);
+  min-height: 0;
+  padding: 0 10px;
+  border: 1px solid var(--toolbar-material-edge, var(--ds-border));
+  border-radius: var(--ds-radius-pill);
+  background: var(--toolbar-material-fill, var(--ds-surface));
+  -webkit-backdrop-filter: var(--toolbar-material-filter, none);
+  backdrop-filter: var(--toolbar-material-filter, none);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--ds-motion-fast),
+    border-color var(--ds-motion-fast),
+    color var(--ds-motion-fast);
+}
+
+.topbar .global-readonly-pill > svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.topbar .global-readonly-pill[data-state="locked"] {
+  border-color: color-mix(in srgb, var(--ds-accent) 36%, var(--ds-border));
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+}
+
+.topbar .global-readonly-pill[data-state="locked"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--ds-accent) 55%, var(--ds-border));
+  background: color-mix(in srgb, var(--ds-accent) 18%, var(--ds-surface));
+}
+
+.topbar .global-readonly-pill[data-state="unlocked"] {
+  border-color: color-mix(in srgb, var(--ds-warning) 48%, var(--ds-border));
+  background: var(--ds-warning-soft);
+  color: var(--ds-warning);
+}
+
+.topbar .global-readonly-pill[data-state="unlocked"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--ds-warning) 68%, var(--ds-border));
+  background: color-mix(in srgb, var(--ds-warning) 20%, var(--ds-surface));
+}
+
+.topbar .global-readonly-pill[data-state="policy"] {
+  border-color: var(--ds-separator);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+  cursor: default;
+}
+
+.topbar .global-readonly-pill:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-offset);
+}
+
+@container app-shell (max-width: 940px) {
+  .topbar .global-readonly-pill > span {
+    display: none;
+  }
+
+  .topbar .global-readonly-pill {
+    padding: 0 9px;
+  }
+}
+
+/* ── Session Unlock Confirmation Sheet ──────────────────────────────────── */
+
+.global-readonly-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--ds-space-4);
+  background: var(--ds-overlay);
+  z-index: var(--ds-layer-popover);
+}
+
+.global-readonly-dialog {
+  width: min(460px, calc(var(--ds-viewport-width) - var(--ds-space-6)));
+  max-height: calc(var(--ds-viewport-height) - var(--ds-space-6));
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-3);
+  padding: var(--ds-dialog-padding);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow-dialog);
+}
+
+.global-readonly-dialog[data-environment="production"] {
+  border-color: color-mix(in srgb, var(--ds-danger) 55%, var(--ds-border));
+}
+
+.global-readonly-dialog-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--ds-space-3);
+}
+
+.global-readonly-dialog-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ds-radius-group);
+  color: var(--ds-warning);
+  background: var(--ds-warning-soft);
+  flex-shrink: 0;
+}
+
+.global-readonly-dialog-icon[data-prod="true"] {
+  color: var(--ds-danger);
+  background: var(--ds-danger-soft);
+}
+
+.global-readonly-dialog-icon > svg {
+  width: 19px;
+  height: 19px;
+}
+
+.global-readonly-dialog-heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-1);
+  min-width: 0;
+}
+
+.global-readonly-dialog-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.global-readonly-dialog-heading h3 {
+  margin: 0;
+  font-size: var(--ds-text-heading);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.global-readonly-dialog-heading p {
+  margin: 0;
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+  line-height: var(--ds-leading);
+}
+
+.global-readonly-notes {
+  margin: 0;
+  padding: var(--ds-space-2) var(--ds-space-3);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: var(--ds-leading);
+}
+
+.global-readonly-notes > li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ds-space-2);
+}
+
+.global-readonly-notes > li > svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  flex: none;
+  color: var(--ds-accent);
+}
+
+.global-readonly-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 42%, transparent);
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+}
+
+.global-readonly-banner > svg {
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  flex: none;
+}
+
+.global-readonly-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ds-space-2);
+  margin-top: var(--ds-space-1);
+}
+
+/* ── Compact Workbench Strip When Blocked by Global Read-Only ───────────── */
+
+.db-global-readonly-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+  padding: 5px var(--ds-space-4);
+  border-bottom: 1px solid var(--ds-separator);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.db-global-readonly-strip[data-policy="true"] {
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+}
+
+.db-global-readonly-strip-text {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.db-global-readonly-strip-text > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.db-global-readonly-strip > button {
+  min-height: 22px;
+  height: 22px;
+  padding: 0 var(--ds-space-2);
+  font-size: var(--ds-text-caption);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

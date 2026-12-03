@@ -87,6 +87,7 @@ export type {
   QueryErrorKind,
   QueryExecutionResult,
   QueryHistoryEntry,
+  GlobalReadOnlyStatus,
   WriteAuditLogEntry,
   WriteAuditOperationKind,
   WriteAuditRiskLevel,

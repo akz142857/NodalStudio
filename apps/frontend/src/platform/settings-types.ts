@@ -223,6 +223,7 @@ export interface OrganizationPolicy {
   source: string;
   expiresAt: string | null;
   forceOffline: boolean;
+  forceDatabaseReadOnly?: boolean;
   allowRemoteAi: boolean;
   allowCloudSync: boolean;
   allowDiagnostics: boolean;

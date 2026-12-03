@@ -397,6 +397,7 @@ async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_c
         cloud_operations: Arc::default(),
         active_queries: Arc::default(),
         write_gates: Arc::default(),
+        global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
     };
     let mut candidate = original.clone();
     candidate.host = "127.0.0.1".into();

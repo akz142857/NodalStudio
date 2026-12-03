@@ -98,12 +98,18 @@ vi.mock("./components/SchemaCanvas", () => ({ SchemaCanvas: (props: SchemaCanvas
   <button onClick={() => props.onSelectTable(props.snapshot.schemas[1].tables[0], "id")}>Inspect archived field</button>
   <button onClick={() => props.onSelectTable(undefined)}>Clear canvas selection</button>
 </section> }));
-async function mount() {
+async function mount(options?: { globalReadOnly?: boolean }) {
   const platform = getPlatform();
   vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Navigation runtime", version: "test" });
   vi.spyOn(platform, "getSemantics").mockResolvedValue(reportSemantics);
+  if (options?.globalReadOnly === false && platform.getGlobalDatabaseReadOnly) {
+    vi.spyOn(platform, "getGlobalDatabaseReadOnly").mockResolvedValue({ enabled: false, enforcedByPolicy: false });
+  }
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
   await screen.findByText("Navigation runtime");
+  if (options?.globalReadOnly === false) {
+    await screen.findByRole("button", { name: /Database writes are unlocked/ });
+  }
   return platform;
 }
 
@@ -355,7 +361,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
   it("keeps SQLite drafts when viewing table DDL and switching to a SQL tab", async () => {
     const clipboard = stubClipboard();
     try {
-      const platform = await mount();
+      const platform = await mount({ globalReadOnly: false });
       const ddl = 'CREATE TABLE "orders" ("id" INTEGER PRIMARY KEY, "customer_id" TEXT);';
       const readDdl = vi.spyOn(platform, "readTableDdl").mockResolvedValue(ddl);
       const readQuery = vi.spyOn(platform, "executeReadonlyQuery").mockImplementation(({ queryId }) => Promise.resolve({
@@ -487,7 +493,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value(this: HTMLDialogElement) { this.open = false; } });
     clearQuerySessions();
     try {
-      const platform = await mount();
+      const platform = await mount({ globalReadOnly: false });
       const schema = snapshot.schemas[0];
       const capture: CaptureSnapshotResult = {
         snapshot: { ...snapshot, id: "ddl-refreshed", capturedAt: "2099-01-01T00:00:00Z",
@@ -562,7 +568,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     }
   });
   it("opens SQLite in Database and keeps all drafts until one batch is saved", async () => {
-    const platform = await mount();
+    const platform = await mount({ globalReadOnly: false });
     const initial: SqliteTableData = {
       version: "table-version",
       statement: 'SELECT "label" FROM main."orders" LIMIT 101',
@@ -671,7 +677,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
   it("releases clean SQLite editors when switching tables and keeps editors with drafts", async () => {
-    const platform = await mount();
+    const platform = await mount({ globalReadOnly: false });
     vi.spyOn(platform, "loadSqliteTable").mockImplementation(({ table }) => Promise.resolve({
       version: "fixture",
       columns: [{ name: "label", declaredType: "TEXT", generated: false, primaryKey: false }],
@@ -703,7 +709,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
   });
 
   it("keeps off-page changes tied to their original rows across sorting and filtering", async () => {
-    const platform = await mount();
+    const platform = await mount({ globalReadOnly: false });
     const data: SqliteTableData = {
       version: "version",
       columns: [{ name: "label", declaredType: "TEXT", generated: false, primaryKey: false }],

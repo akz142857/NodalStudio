@@ -115,6 +115,7 @@ async fn run_case(
         cloud_operations: Arc::default(),
         active_queries: Arc::default(),
         write_gates: Arc::default(),
+        global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
     };
     if case.operation == "table" {
         return table_understanding::run_live_acceptance(

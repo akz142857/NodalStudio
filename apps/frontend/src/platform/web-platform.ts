@@ -18,6 +18,7 @@ import type {
   VerifyAndRefreshDataSourceResult,
   NodalStudioPlatform,
   MySqlEventSchedulerStatus,
+  GlobalReadOnlyStatus,
   WriteAuditLogEntry,
   LogicalRelationship,
   IgnoredRelationshipInference,
@@ -290,6 +291,12 @@ export class WebPlatform implements NodalStudioPlatform {
   listQueryHistory(): Promise<[]> { return Promise.resolve([]); }
   deleteQueryHistory(): Promise<boolean> { return Promise.resolve(false); }
   clearQueryHistory(): Promise<number> { return Promise.resolve(0); }
+  getGlobalDatabaseReadOnly(): Promise<GlobalReadOnlyStatus> {
+    return Promise.resolve({ enabled: true, enforcedByPolicy: false, policySource: null });
+  }
+  setGlobalDatabaseReadOnly(): Promise<never> {
+    return Promise.reject(new Error("Web Viewer is always read-only."));
+  }
   listWriteAuditLog(): Promise<WriteAuditLogEntry[]> { return Promise.resolve([]); }
   clearWriteAuditLog(): Promise<number> { return Promise.resolve(0); }
 

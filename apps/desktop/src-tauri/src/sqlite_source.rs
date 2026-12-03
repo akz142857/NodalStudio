@@ -608,6 +608,7 @@ mod tests {
             cloud_operations: std::sync::Arc::default(),
             active_queries: std::sync::Arc::default(),
             write_gates: std::sync::Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
         }
     }
     fn query_request(sql: &str) -> ExecuteQueryRequest {

@@ -59,6 +59,7 @@ import type {
   RuntimeInfo,
   QueryExecutionResult,
   QueryHistoryEntry,
+  GlobalReadOnlyStatus,
   WriteAuditLogEntry,
   SchemaChangeSet,
   SemanticBundle,
@@ -547,6 +548,14 @@ export class TauriPlatform implements NodalStudioPlatform {
 
   clearQueryHistory(sourceId: string): Promise<number> {
     return invoke<number>("clear_query_history", { input: { sourceId } });
+  }
+
+  getGlobalDatabaseReadOnly(): Promise<GlobalReadOnlyStatus> {
+    return invoke<GlobalReadOnlyStatus>("get_global_database_read_only");
+  }
+
+  setGlobalDatabaseReadOnly(enabled: boolean): Promise<GlobalReadOnlyStatus> {
+    return invoke<GlobalReadOnlyStatus>("set_global_database_read_only", { input: { enabled } });
   }
 
   listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]> {

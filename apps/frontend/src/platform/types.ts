@@ -983,6 +983,12 @@ export interface WriteSqlExecutionResult {
 
 export type WriteAuditStatus = "succeeded" | "failed" | "rolledBack" | "cancelled";
 
+export interface GlobalReadOnlyStatus {
+  enabled: boolean;
+  enforcedByPolicy: boolean;
+  policySource?: string | null;
+}
+
 export interface WriteAuditLogEntry {
   id: string;
   sourceId: string;
@@ -1176,6 +1182,8 @@ export interface NodalStudioPlatform {
   listQueryHistory(sourceId: string, limit?: number): Promise<QueryHistoryEntry[]>;
   deleteQueryHistory(sourceId: string, historyId: string): Promise<boolean>;
   clearQueryHistory(sourceId: string): Promise<number>;
+  getGlobalDatabaseReadOnly?(): Promise<GlobalReadOnlyStatus>;
+  setGlobalDatabaseReadOnly?(enabled: boolean): Promise<GlobalReadOnlyStatus>;
   listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]>;
   clearWriteAuditLog(sourceId: string): Promise<number>;
   getSemantics(sourceId: string): Promise<SemanticBundle>;

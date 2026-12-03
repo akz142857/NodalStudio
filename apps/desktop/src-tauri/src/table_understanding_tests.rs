@@ -56,6 +56,7 @@ async fn fixture(endpoint: &str) -> (AppState, TableInput, DataSourceSettings) {
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
             write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
         },
         input,
         settings,

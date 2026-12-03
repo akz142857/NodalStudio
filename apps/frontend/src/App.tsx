@@ -12,6 +12,7 @@ import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayou
 import { ModelViewNavigation } from "./components/ModelViewNavigation";
 import { ConnectionPanel } from "./components/ConnectionPanel";
 import { ConnectionEnvironmentBadge } from "./components/ConnectionEnvironmentBadge";
+import { GlobalReadOnlyControl, GlobalReadOnlyUnlockDialog } from "./components/GlobalReadOnlyControl";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
 import { Segmented } from "./components/Segmented";
@@ -343,12 +344,61 @@ export function App() {
     ? dataSources.find((source) => source.id === activeProfile.serverSourceId)
     : undefined;
   const activeEnvironment = activeProfile?.environment ?? activeParentServer?.environment;
-  const activeReadOnlyLock = Boolean(activeProfile?.readOnlyLock || activeParentServer?.readOnlyLock);
+  const activeConnectionReadOnlyLock = Boolean(activeProfile?.readOnlyLock || activeParentServer?.readOnlyLock);
+  const [globalUnlockOpen, setGlobalUnlockOpen] = useState(false);
+  const [globalReadOnlyBusy, setGlobalReadOnlyBusy] = useState(false);
+  const [globalReadOnlyError, setGlobalReadOnlyError] = useState<string>();
+  const hasGlobalReadOnlyApi = runtime.data?.kind === "desktop" && typeof platform.getGlobalDatabaseReadOnly === "function";
+  const globalReadOnlyQuery = useQuery({
+    queryKey: ["global-database-read-only"],
+    enabled: hasGlobalReadOnlyApi,
+    queryFn: () => platform.getGlobalDatabaseReadOnly!(),
+  });
+  const policyManagedGlobalReadOnly = settings.managed.find((item) => item.path === "database.globalReadOnly");
+  const globalReadOnlyStatus = useMemo(() => {
+    if (policyManagedGlobalReadOnly) {
+      return {
+        enabled: true,
+        enforcedByPolicy: true,
+        policySource: policyManagedGlobalReadOnly.source,
+      };
+    }
+    if (globalReadOnlyQuery.data) return globalReadOnlyQuery.data;
+    if (hasGlobalReadOnlyApi) {
+      return {
+        enabled: true,
+        enforcedByPolicy: false,
+        policySource: null,
+      };
+    }
+    return {
+      enabled: false,
+      enforcedByPolicy: false,
+      policySource: null,
+    };
+  }, [globalReadOnlyQuery.data, hasGlobalReadOnlyApi, policyManagedGlobalReadOnly]);
+  const globalReadOnlyEnabled = runtime.data?.kind === "desktop" && globalReadOnlyStatus.enabled;
+  const activeReadOnlyLock = Boolean(globalReadOnlyEnabled || activeConnectionReadOnlyLock);
   const activeConnectionProfile = activeConnectionId
     ? dataSources.find((source) => source.id === activeConnectionId)
     : undefined;
   const headerEnvironment = activeEnvironment ?? activeConnectionProfile?.environment;
-  const headerReadOnlyLock = activeProfile ? activeReadOnlyLock : Boolean(activeConnectionProfile?.readOnlyLock);
+  const headerReadOnlyLock = activeProfile ? activeConnectionReadOnlyLock : Boolean(activeConnectionProfile?.readOnlyLock);
+  const applyGlobalReadOnly = useCallback(async (enabled: boolean) => {
+    if (!platform.setGlobalDatabaseReadOnly) return;
+    setGlobalReadOnlyBusy(true);
+    setGlobalReadOnlyError(undefined);
+    try {
+      const next = await platform.setGlobalDatabaseReadOnly(enabled);
+      queryClient.setQueryData(["global-database-read-only"], next);
+      if (!enabled) setGlobalUnlockOpen(false);
+    } catch (reason) {
+      setGlobalReadOnlyError(reason instanceof Error ? reason.message : String(reason));
+      void queryClient.invalidateQueries({ queryKey: ["global-database-read-only"] });
+    } finally {
+      setGlobalReadOnlyBusy(false);
+    }
+  }, [queryClient]);
   const hasSavedConnections = dataSources.some(isSavedConnection);
   const countProfile = activeProfile && querySupported && !historyPreview && activeProfile.databaseType === snapshot?.database.databaseType
     && (activeProfile.databaseType === "sqlite" ||
@@ -1908,6 +1958,17 @@ export function App() {
           canOpenInQuery={Boolean(querySupported && snapshot && recentSnapshots.data?.[0] === snapshot.id)}
           onLocate={locateSearchResult} onShowRelated={showRelatedTables} onOpenInQuery={openSearchResultInQuery} />}
         <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")}>
+          {mode !== "code" && mode !== "terminal" && mode !== "agents" && hasGlobalReadOnlyApi ? (
+            <GlobalReadOnlyControl
+              status={globalReadOnlyStatus}
+              busy={globalReadOnlyBusy}
+              onRequestUnlock={() => {
+                setGlobalReadOnlyError(undefined);
+                setGlobalUnlockOpen(true);
+              }}
+              onLockNow={() => { void applyGlobalReadOnly(true); }}
+            />
+          ) : null}
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && (headerEnvironment === "production" || headerReadOnlyLock) ? (
             <div className="topbar-connection-safety" data-testid="topbar-connection-safety">
               <ConnectionEnvironmentBadge
@@ -2038,6 +2099,7 @@ export function App() {
             }}
             defaultDatabaseType={settings.app.connectionDefaults.databaseEngine}
             defaultSslMode={settings.app.connectionDefaults.sslMode}
+            globalReadOnly={globalReadOnlyEnabled}
             activeSourceId={snapshot?.sourceId}
             initializingDatabase={Boolean(initializingDatabaseSnapshot && initializingDatabaseSnapshot === snapshot && semanticsSettledSnapshot !== snapshot)}
           >
@@ -2430,6 +2492,11 @@ export function App() {
             countProfile={countProfile}
             connectionEnvironment={activeEnvironment}
             readOnlyLock={activeReadOnlyLock}
+            globalReadOnlyStatus={hasGlobalReadOnlyApi ? globalReadOnlyStatus : undefined}
+            onRequestUnlockGlobalReadOnly={hasGlobalReadOnlyApi && !globalReadOnlyStatus.enforcedByPolicy ? () => {
+              setGlobalReadOnlyError(undefined);
+              setGlobalUnlockOpen(true);
+            } : undefined}
             settings={settings}
             semantics={semantics}
             savedQueries={savedQueries}
@@ -2725,6 +2792,18 @@ export function App() {
           </div>
         </aside>
       </section>
+      {globalUnlockOpen && !globalReadOnlyStatus.enforcedByPolicy ? (
+        <GlobalReadOnlyUnlockDialog
+          environment={headerEnvironment}
+          busy={globalReadOnlyBusy}
+          error={globalReadOnlyError}
+          onCancel={() => {
+            setGlobalUnlockOpen(false);
+            setGlobalReadOnlyError(undefined);
+          }}
+          onConfirm={() => { void applyGlobalReadOnly(false); }}
+        />
+      ) : null}
       {settingsOpen ? (
         <Suspense fallback={<div className="page-loading-overlay" role="status">{t("navigation.loadingWorkspace")}</div>}><SettingsPage
           key={settingsCategory}
@@ -2761,9 +2840,16 @@ export function App() {
               platform.getSettings(snapshot?.sourceId).then((next) => {
                 if (activeSemanticSession.current === semanticSession) setSettings(next);
               }),
+              hasGlobalReadOnlyApi ? globalReadOnlyQuery.refetch() : Promise.resolve(),
               refreshSemantics(),
               snapshot ? recentSnapshots.refetch() : Promise.resolve(),
             ]);
+          }}
+          globalReadOnlyStatus={hasGlobalReadOnlyApi ? globalReadOnlyStatus : undefined}
+          onLockGlobalReadOnly={() => { void applyGlobalReadOnly(true); }}
+          onRequestUnlockGlobalReadOnly={() => {
+            setGlobalReadOnlyError(undefined);
+            setGlobalUnlockOpen(true);
           }}
           onDataSourcesChanged={refreshDataSources}
           onFactoryReset={() => {

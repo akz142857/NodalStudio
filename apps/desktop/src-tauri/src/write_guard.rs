@@ -1,13 +1,25 @@
-//! Unified backend write guard and purely local write-audit helpers.
+//! Unified backend write guard, process-scoped global database read-only gate,
+//! and purely local write-audit helpers.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use chrono::{DateTime, Utc};
 use schema_model::{DataSourceProfile, DatabaseType};
-use serde::Deserialize;
-use snapshot_store::WriteAuditLogEntry;
+use serde::{Deserialize, Serialize};
+use settings_model::OrganizationPolicy;
+use snapshot_store::{LocalSnapshotStore, WriteAuditLogEntry};
 use tauri::State;
 use uuid::Uuid;
 
 use crate::{AppState, SourceInput, safe_store_error};
+
+pub const GLOBAL_READ_ONLY_MESSAGE: &str = "Global database read-only mode is enabled. Unlock it for this session in the top bar or Settings to run write operations.";
+
+pub const POLICY_READ_ONLY_MESSAGE: &str =
+    "Database write operations are disabled by organization policy.";
 
 pub const READ_ONLY_LOCK_MESSAGE: &str = "This connection is locked in read-only mode. Disable the read-only lock in connection settings to run write operations.";
 
@@ -16,6 +28,68 @@ pub const SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE: &str = "Select a specific
 pub const WRITE_IN_PROGRESS_MESSAGE: &str = "Another write operation is already running for this data source. Wait for it to finish before retrying.";
 
 pub const DEFAULT_STATEMENT_PREVIEW_MAX_CHARS: usize = 2_000;
+
+/// Process-scoped in-memory global database read-only gate.
+///
+/// Production startup initializes this to `true` (locked) and never persists an
+/// unlocked state to disk, so every restart automatically returns to global
+/// read-only mode.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobalReadOnlyState(Arc<AtomicBool>);
+
+impl GlobalReadOnlyState {
+    #[must_use]
+    pub(crate) fn new(locked: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(locked)))
+    }
+
+    #[must_use]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_locked(&self, locked: bool) {
+        self.0.store(locked, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalReadOnlyStatus {
+    pub enabled: bool,
+    pub enforced_by_policy: bool,
+    pub policy_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalWriteBlockReason {
+    PolicyEnforced,
+    GlobalReadOnly,
+}
+
+impl GlobalWriteBlockReason {
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::PolicyEnforced => POLICY_READ_ONLY_MESSAGE,
+            Self::GlobalReadOnly => GLOBAL_READ_ONLY_MESSAGE,
+        }
+    }
+
+    #[must_use]
+    pub const fn error_code(self) -> &'static str {
+        match self {
+            Self::PolicyEnforced => "policyReadOnlyEnforced",
+            Self::GlobalReadOnly => "globalReadOnlyEnabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetGlobalReadOnlyInput {
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +116,85 @@ impl WriteTargetFingerprint {
     }
 }
 
+/// Loads the active organization policy, resetting expired policies to local defaults.
+pub(crate) async fn active_organization_policy(
+    store: &LocalSnapshotStore,
+) -> Result<OrganizationPolicy, String> {
+    let mut policy = store
+        .get_organization_policy()
+        .await
+        .map_err(safe_store_error)?;
+    if policy.expires_at.as_deref().is_some_and(|value| {
+        DateTime::parse_from_rfc3339(value).is_ok_and(|expires| expires <= Utc::now())
+    }) {
+        policy = OrganizationPolicy::default();
+    }
+    Ok(policy)
+}
+
+pub(crate) async fn current_global_read_only_status(
+    state: &AppState,
+) -> Result<GlobalReadOnlyStatus, String> {
+    let policy = active_organization_policy(&state.store).await?;
+    if policy.force_database_read_only {
+        state.global_read_only.set_locked(true);
+        return Ok(GlobalReadOnlyStatus {
+            enabled: true,
+            enforced_by_policy: true,
+            policy_source: Some(policy.source),
+        });
+    }
+    Ok(GlobalReadOnlyStatus {
+        enabled: state.global_read_only.is_locked(),
+        enforced_by_policy: false,
+        policy_source: None,
+    })
+}
+
+pub(crate) async fn set_global_read_only_state(
+    state: &AppState,
+    enabled: bool,
+) -> Result<GlobalReadOnlyStatus, String> {
+    let policy = active_organization_policy(&state.store).await?;
+    if policy.force_database_read_only {
+        state.global_read_only.set_locked(true);
+        if !enabled {
+            return Err(POLICY_READ_ONLY_MESSAGE.to_owned());
+        }
+        return Ok(GlobalReadOnlyStatus {
+            enabled: true,
+            enforced_by_policy: true,
+            policy_source: Some(policy.source),
+        });
+    }
+    state.global_read_only.set_locked(enabled);
+    Ok(GlobalReadOnlyStatus {
+        enabled,
+        enforced_by_policy: false,
+        policy_source: None,
+    })
+}
+
+pub(crate) async fn check_global_write_allowed(
+    state: &AppState,
+) -> Result<Result<(), GlobalWriteBlockReason>, String> {
+    let status = current_global_read_only_status(state).await?;
+    if status.enforced_by_policy {
+        return Ok(Err(GlobalWriteBlockReason::PolicyEnforced));
+    }
+    if status.enabled {
+        return Ok(Err(GlobalWriteBlockReason::GlobalReadOnly));
+    }
+    Ok(Ok(()))
+}
+
+pub async fn ensure_global_write_allowed(state: &AppState) -> Result<(), String> {
+    match check_global_write_allowed(state).await? {
+        Ok(()) => Ok(()),
+        Err(reason) => Err(reason.message().to_owned()),
+    }
+}
+
 pub fn ensure_profile_writable(profile: &DataSourceProfile) -> Result<(), String> {
     if profile.read_only_lock {
         return Err(READ_ONLY_LOCK_MESSAGE.to_owned());
@@ -60,6 +213,7 @@ pub async fn verify_network_write_allowed(
     state: &AppState,
     target: &WriteTargetFingerprint,
 ) -> Result<DataSourceProfile, String> {
+    ensure_global_write_allowed(state).await?;
     let profile = state
         .store
         .get_data_source(target.source_id)
@@ -78,6 +232,7 @@ pub async fn verify_source_write_allowed(
     state: &AppState,
     source_id: Uuid,
 ) -> Result<DataSourceProfile, String> {
+    ensure_global_write_allowed(state).await?;
     let profile = state
         .store
         .get_data_source(source_id)
@@ -111,6 +266,21 @@ pub fn format_table_save_summary(
     deleted: usize,
 ) -> String {
     format!("Table {table}: +{inserted} / ~{updated} / -{deleted}")
+}
+
+#[tauri::command]
+pub async fn get_global_database_read_only(
+    state: State<'_, AppState>,
+) -> Result<GlobalReadOnlyStatus, String> {
+    current_global_read_only_status(&state).await
+}
+
+#[tauri::command]
+pub async fn set_global_database_read_only(
+    input: SetGlobalReadOnlyInput,
+    state: State<'_, AppState>,
+) -> Result<GlobalReadOnlyStatus, String> {
+    set_global_read_only_state(&state, input.enabled).await
 }
 
 #[derive(Deserialize)]
@@ -188,7 +358,7 @@ mod tests {
         }
     }
 
-    async fn test_state(profile: Option<&DataSourceProfile>) -> AppState {
+    async fn test_state(profile: Option<&DataSourceProfile>, global_read_only: bool) -> AppState {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         if let Some(profile) = profile {
             store.save_data_source(profile).await.unwrap();
@@ -201,13 +371,14 @@ mod tests {
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
             write_gates: Arc::default(),
+            global_read_only: GlobalReadOnlyState::new(global_read_only),
         }
     }
 
     #[tokio::test]
     async fn network_write_guard_allows_matching_unlocked_profile() {
         let profile = sample_profile(false);
-        let state = test_state(Some(&profile)).await;
+        let state = test_state(Some(&profile), false).await;
         let verified = verify_network_write_allowed(&state, &fingerprint_for(&profile))
             .await
             .unwrap();
@@ -217,7 +388,7 @@ mod tests {
     #[tokio::test]
     async fn network_write_guard_blocks_read_only_locked_profile() {
         let profile = sample_profile(true);
-        let state = test_state(Some(&profile)).await;
+        let state = test_state(Some(&profile), false).await;
         let err = verify_network_write_allowed(&state, &fingerprint_for(&profile))
             .await
             .unwrap_err();
@@ -225,9 +396,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_read_only_blocks_all_writes_until_session_unlocked_and_policy_cannot_be_bypassed()
+     {
+        let profile = sample_profile(false);
+        let state = test_state(Some(&profile), true).await;
+
+        // Default locked blocks both network and source-level writes before touching profile
+        let net_err = verify_network_write_allowed(&state, &fingerprint_for(&profile))
+            .await
+            .unwrap_err();
+        assert_eq!(net_err, GLOBAL_READ_ONLY_MESSAGE);
+        let src_err = verify_source_write_allowed(&state, profile.id)
+            .await
+            .unwrap_err();
+        assert_eq!(src_err, GLOBAL_READ_ONLY_MESSAGE);
+
+        // Session unlock permits writes on unlocked profile
+        let unlocked = set_global_read_only_state(&state, false).await.unwrap();
+        assert!(!unlocked.enabled);
+        assert!(!unlocked.enforced_by_policy);
+        assert_eq!(
+            verify_network_write_allowed(&state, &fingerprint_for(&profile))
+                .await
+                .unwrap(),
+            profile
+        );
+
+        // Enforcing organization policy immediately blocks writes AND rejects unlock attempts
+        state
+            .store
+            .save_organization_policy(&OrganizationPolicy {
+                version: 2,
+                source: "Corp Security".into(),
+                force_database_read_only: true,
+                ..OrganizationPolicy::default()
+            })
+            .await
+            .unwrap();
+
+        let status = current_global_read_only_status(&state).await.unwrap();
+        assert!(status.enabled);
+        assert!(status.enforced_by_policy);
+        assert_eq!(status.policy_source.as_deref(), Some("Corp Security"));
+
+        let policy_err = verify_network_write_allowed(&state, &fingerprint_for(&profile))
+            .await
+            .unwrap_err();
+        assert_eq!(policy_err, POLICY_READ_ONLY_MESSAGE);
+
+        let unlock_err = set_global_read_only_state(&state, false).await.unwrap_err();
+        assert_eq!(unlock_err, POLICY_READ_ONLY_MESSAGE);
+
+        // Even if policy later expires, the in-memory gate remains safely locked until explicit unlock
+        state
+            .store
+            .save_organization_policy(&OrganizationPolicy {
+                version: 3,
+                source: "Corp Security".into(),
+                expires_at: Some("2020-01-01T00:00:00Z".into()),
+                force_database_read_only: true,
+                ..OrganizationPolicy::default()
+            })
+            .await
+            .unwrap();
+        let after_expiry = current_global_read_only_status(&state).await.unwrap();
+        assert!(after_expiry.enabled);
+        assert!(!after_expiry.enforced_by_policy);
+    }
+
+    #[tokio::test]
     async fn network_write_guard_blocks_mismatched_target_fingerprint() {
         let profile = sample_profile(false);
-        let state = test_state(Some(&profile)).await;
+        let state = test_state(Some(&profile), false).await;
         let base = fingerprint_for(&profile);
 
         let mut wrong_host = base.clone();
@@ -282,7 +522,7 @@ mod tests {
     #[tokio::test]
     async fn source_write_guard_blocks_locked_and_missing_sources() {
         let locked = sample_profile(true);
-        let state = test_state(Some(&locked)).await;
+        let state = test_state(Some(&locked), false).await;
         assert_eq!(
             verify_source_write_allowed(&state, locked.id)
                 .await
@@ -308,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn record_write_audit_is_best_effort_even_after_store_closes() {
         let profile = sample_profile(false);
-        let state = test_state(Some(&profile)).await;
+        let state = test_state(Some(&profile), false).await;
         let entry = WriteAuditLogEntry {
             id: Uuid::new_v4(),
             source_id: profile.id,
@@ -353,7 +593,7 @@ mod tests {
                 let mut profile = sample_profile(false);
                 profile.database_type = database_type;
                 profile.database = db_name.into();
-                let state = test_state(Some(&profile)).await;
+                let state = test_state(Some(&profile), false).await;
                 let err = verify_network_write_allowed(&state, &fingerprint_for(&profile))
                     .await
                     .unwrap_err();

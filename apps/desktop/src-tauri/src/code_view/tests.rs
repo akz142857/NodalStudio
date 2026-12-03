@@ -390,6 +390,7 @@ async fn captured_source(
         cloud_operations: Arc::default(),
         active_queries: Arc::default(),
         write_gates: Arc::default(),
+        global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
     };
     (state, profile, snapshot)
 }
@@ -435,6 +436,7 @@ async fn migration_suggests_only_an_exact_unambiguous_local_history_link() {
         cloud_operations: Arc::default(),
         active_queries: Arc::default(),
         write_gates: Arc::default(),
+        global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
     };
     let git = GitVersion {
         branch: Some("main".into()),

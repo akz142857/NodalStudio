@@ -249,6 +249,12 @@ async fn create_database(
         .await
         .map_err(configuration)?;
     let server = input.load_server(state).await?;
+    if let Err(reason) = crate::write_guard::check_global_write_allowed(state)
+        .await
+        .map_err(configuration)?
+    {
+        return Err(configuration(reason.message()).with_code(reason.error_code()));
+    }
     crate::write_guard::ensure_profile_writable(&server)
         .map_err(|message| configuration(message).with_code("connectionReadOnlyLocked"))?;
     let quoted = match server.database_type {
@@ -548,6 +554,7 @@ mod tests {
             cloud_operations: std::sync::Arc::default(),
             active_queries: std::sync::Arc::default(),
             write_gates: std::sync::Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
         };
 
         let failure = create_database(
@@ -563,6 +570,78 @@ mod tests {
         .unwrap_err();
         assert_eq!(failure.code, Some("connectionReadOnlyLocked"));
         assert_eq!(failure.message, crate::write_guard::READ_ONLY_LOCK_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn create_database_blocks_global_and_policy_read_only() {
+        let now = Utc::now();
+        let server = DataSourceProfile {
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment: Some(schema_model::ConnectionEnvironment::Development),
+            read_only_lock: false,
+            id: Uuid::new_v4(),
+            display_name: "Dev MySQL".into(),
+            host: "dev.mysql.internal".into(),
+            port: 3306,
+            database: String::new(),
+            username: "admin".into(),
+            database_type: DatabaseType::MySql,
+            ssl_mode: schema_model::SslMode::Prefer,
+            security: schema_model::ConnectionSecurity::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
+            .await
+            .unwrap();
+        store.save_data_source(&server).await.unwrap();
+        let state = AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            snapshot_captures: std::sync::Arc::default(),
+            cloud_operations: std::sync::Arc::default(),
+            active_queries: std::sync::Arc::default(),
+            write_gates: std::sync::Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(true),
+        };
+
+        let global_failure = create_database(
+            DatabaseInput {
+                source_id: server.id,
+                database: "analytics".into(),
+                server_updated_at: server.updated_at,
+                refresh: false,
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(global_failure.code, Some("globalReadOnlyEnabled"));
+
+        state
+            .store
+            .save_organization_policy(&settings_model::OrganizationPolicy {
+                source: "Security Policy".into(),
+                force_database_read_only: true,
+                ..settings_model::OrganizationPolicy::default()
+            })
+            .await
+            .unwrap();
+        let policy_failure = create_database(
+            DatabaseInput {
+                source_id: server.id,
+                database: "analytics".into(),
+                server_updated_at: server.updated_at,
+                refresh: false,
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(policy_failure.code, Some("policyReadOnlyEnforced"));
     }
 
     #[test]
@@ -655,6 +734,7 @@ mod tests {
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
             write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
         };
         struct FixtureCredentials(Vec<Uuid>);
         impl Drop for FixtureCredentials {

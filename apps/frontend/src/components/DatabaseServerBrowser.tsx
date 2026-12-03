@@ -14,12 +14,13 @@ export type DatabaseCatalogResult =
 
 const mysqlSystemDatabases = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
 
-export function DatabaseServerBrowser({ server, platform, loadCatalog, startCreating = false, firstSelection = false, onOpenStart, onOpen, onClose }: {
+export function DatabaseServerBrowser({ server, platform, loadCatalog, startCreating = false, firstSelection = false, globalReadOnly = false, onOpenStart, onOpen, onClose }: {
   server: DataSourceProfile;
   platform: NodalStudioPlatform;
   loadCatalog: (server: DataSourceProfile) => Promise<DatabaseCatalogResult>;
   startCreating?: boolean;
   firstSelection?: boolean;
+  globalReadOnly?: boolean;
   onOpenStart?: () => void;
   onOpen: (profile: DataSourceProfile, capture: CaptureSnapshotResult) => void;
   onClose: () => void;
@@ -37,7 +38,8 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
   const [catalog, setCatalog] = useState<DatabaseCatalogResult | { state: "loading" }>({ state: "loading" });
   const [query, setQuery] = useState("");
   const [selection, setSelection] = useState<string>();
-  const [draft, setDraft] = useState<string | undefined>(startCreating && !server.readOnlyLock ? "" : undefined);
+  const createBlocked = Boolean(server.readOnlyLock || globalReadOnly);
+  const [draft, setDraft] = useState<string | undefined>(startCreating && !createBlocked ? "" : undefined);
   const [activity, setActivity] = useState<{ action: "creating" | "opening"; database: string }>();
   const [error, setError] = useState<string>();
   const [created, setCreated] = useState<string>();
@@ -221,8 +223,8 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
           <footer>
             {creating ? <Button variant="ghost" disabled={busy} onClick={back}>
               <ActionIcon name="chevronLeft" />{t("business.back")}
-            </Button> : <Button variant="ghost" disabled={busy || loading || Boolean(server.readOnlyLock)} title={server.readOnlyLock ? t("connectionSafety.readOnlyLockCreateDatabaseHint") : undefined} onClick={() => {
-              if (server.readOnlyLock) return;
+            </Button> : <Button variant="ghost" disabled={busy || loading || createBlocked} title={globalReadOnly ? t("globalReadOnly.blockedError") : server.readOnlyLock ? t("connectionSafety.readOnlyLockCreateDatabaseHint") : undefined} onClick={() => {
+              if (createBlocked) return;
               catalogScroll.current = catalogView.current?.scrollTop ?? 0;
               setError(undefined);
               setCreated(undefined);
