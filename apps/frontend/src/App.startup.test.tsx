@@ -167,4 +167,43 @@ describe("startup workspace restoration", () => {
       Reflect.deleteProperty(platform, "terminal");
     }
   });
+
+  it("supports Cmd/Ctrl+N temporary draft files in Code mode when no projects exist", async () => {
+    const platform = getPlatform();
+    const savedAppSettings = defaultEffectiveSettings();
+    savedAppSettings.app.legacyStorageMigrationVersion = 3;
+    savedAppSettings.app.general.reopenLastWorkspace = false;
+    vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Startup runtime", version: "test" });
+    vi.spyOn(platform, "listDataSources").mockResolvedValue([]);
+    vi.spyOn(platform, "getSettings").mockResolvedValue(savedAppSettings);
+    vi.spyOn(platform, "updateAppSettings").mockImplementation((next) => Promise.resolve({ ...savedAppSettings, app: next }));
+    Object.defineProperty(platform, "codeReview", {
+      configurable: true,
+      value: {
+        current: vi.fn().mockResolvedValue(null),
+        choose: vi.fn().mockResolvedValue(null),
+        projects: {
+          list: vi.fn().mockResolvedValue({ projects: [], groups: [] }),
+          editGroups: vi.fn().mockResolvedValue(undefined),
+          open: vi.fn().mockRejectedValue(new Error("unexpected")),
+          pin: vi.fn().mockResolvedValue(undefined),
+          relocate: vi.fn().mockResolvedValue(null),
+          remove: vi.fn().mockResolvedValue(null),
+        },
+        changes: vi.fn().mockResolvedValue({ files: [], limited: false }),
+        directory: vi.fn().mockResolvedValue({ entries: [], limited: false }),
+        file: vi.fn().mockResolvedValue({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+      },
+    });
+    try {
+      render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
+      await screen.findByText("Add a local project folder.");
+      const apple = /Mac|iPhone|iPad/i.test(navigator.platform);
+      fireEvent.keyDown(window, { key: "n", metaKey: apple, ctrlKey: !apple });
+      const draft = await screen.findByRole("textbox", { name: "Untitled-1" });
+      expect(draft).toHaveFocus();
+    } finally {
+      Reflect.deleteProperty(platform, "codeReview");
+    }
+  });
 });

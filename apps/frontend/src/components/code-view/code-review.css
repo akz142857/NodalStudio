@@ -178,6 +178,8 @@
   overflow: hidden;
 }
 
+.code-review > .code-review-detail { flex: 1 1 0; }
+
 .code-review-workspace[data-sidebar="closed"] .code-review-detail { grid-column: 2; }
 
 .code-review-sidebar-controls {

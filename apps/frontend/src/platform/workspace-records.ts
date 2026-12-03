@@ -111,6 +111,7 @@ export function deleteWorkspaceRecordInBackground(
 const PREF_KEYS = [
   "nodalstudio.code.markdownPreview",
   "nodalstudio:code-review:compact-folders",
+  "nodalstudio:code-review:last-project-id",
   "nodalstudio:code-review:preview-tab",
   "nodalstudio:table-data:row-panel-width",
 ] as const;
@@ -119,6 +120,7 @@ const LINE_COMMENTS_STORAGE_KEY = "nodalstudio:code-review:line-comments:v1";
 const NON_NOTE_CODE_REVIEW_KEYS = new Set<string>([
   LINE_COMMENTS_STORAGE_KEY,
   "nodalstudio:code-review:compact-folders",
+  "nodalstudio:code-review:last-project-id",
   "nodalstudio:code-review:preview-tab",
 ]);
 

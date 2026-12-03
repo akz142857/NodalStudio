@@ -2599,3 +2599,160 @@ it("defers external file and Changes reloads while composing a review note", asy
   expect(file).not.toHaveBeenCalled();
   expect(changes).not.toHaveBeenCalled();
 });
+
+it("defaults to the first project on startup when none was opened before, remembers the last opened project, and falls back if unavailable", async () => {
+  localStorage.removeItem("nodalstudio:code-review:last-project-id");
+  const nodal: CodeSavedProject = { id: "nodal", name: "NodalStudio", path: "/workspace/NodalStudio", pinned: false };
+  const harness: CodeSavedProject = { id: "harness", name: "opsique-mono-harness", path: "/workspace/opsique-mono-harness", pinned: false };
+  const temp: CodeSavedProject = { id: "temp", name: "Temp", path: "/workspace/Temp", pinned: false };
+  const saved = [temp, harness, nodal];
+  const makeProject = (entry: CodeSavedProject): CodeReviewProject => ({
+    id: `session-${entry.id}`,
+    savedProjectId: entry.id,
+    key: entry.id,
+    name: entry.name,
+    git: "folder",
+    baseline: null,
+  });
+
+  const openFirstLaunch = vi.fn((id: string) => Promise.resolve(makeProject(saved.find((entry) => entry.id === id)!)));
+  const firstLaunch = renderWorkspace({
+    current: () => Promise.resolve(null),
+    choose: () => Promise.resolve(null),
+    projects: {
+      list: () => Promise.resolve({ projects: saved, groups: [] }),
+      editGroups: () => Promise.resolve(),
+      open: openFirstLaunch,
+      pin: () => Promise.resolve(),
+      relocate: () => Promise.resolve(null),
+      remove: () => Promise.resolve(null),
+    },
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+  });
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "NodalStudio" })).toHaveAttribute("aria-current", "true"));
+  expect(openFirstLaunch).toHaveBeenCalledWith("nodal");
+
+  // Select Temp so it becomes the remembered last project.
+  fireEvent.click(screen.getByRole("button", { name: "Temp" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Temp" })).toHaveAttribute("aria-current", "true"));
+  expect(localStorage.getItem("nodalstudio:code-review:last-project-id")).toBe("temp");
+  firstLaunch.unmount();
+
+  // Reopen in a fresh app launch: should remember Temp.
+  const openSecondLaunch = vi.fn((id: string) => Promise.resolve(makeProject(saved.find((entry) => entry.id === id)!)));
+  const secondLaunch = renderWorkspace({
+    current: () => Promise.resolve(null),
+    choose: () => Promise.resolve(null),
+    projects: {
+      list: () => Promise.resolve({ projects: saved, groups: [] }),
+      editGroups: () => Promise.resolve(),
+      open: openSecondLaunch,
+      pin: () => Promise.resolve(),
+      relocate: () => Promise.resolve(null),
+      remove: () => Promise.resolve(null),
+    },
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+  });
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "Temp" })).toHaveAttribute("aria-current", "true"));
+  expect(openSecondLaunch).toHaveBeenCalledWith("temp");
+  secondLaunch.unmount();
+
+  // If the remembered project becomes unavailable on disk, fall back to the first project.
+  const openThirdLaunch = vi.fn((id: string) => (
+    id === "temp"
+      ? Promise.reject(new Error("codeReviewSavedProjectUnavailable"))
+      : Promise.resolve(makeProject(saved.find((entry) => entry.id === id)!))
+  ));
+  renderWorkspace({
+    current: () => Promise.resolve(null),
+    choose: () => Promise.resolve(null),
+    projects: {
+      list: () => Promise.resolve({ projects: saved, groups: [] }),
+      editGroups: () => Promise.resolve(),
+      open: openThirdLaunch,
+      pin: () => Promise.resolve(),
+      relocate: () => Promise.resolve(null),
+      remove: () => Promise.resolve(null),
+    },
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+  });
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "NodalStudio" })).toHaveAttribute("aria-current", "true"));
+  expect(openThirdLaunch).toHaveBeenNthCalledWith(1, "temp");
+  expect(openThirdLaunch).toHaveBeenNthCalledWith(2, "nodal");
+});
+
+it("allows creating, editing, switching, searching, and closing temporary Cmd+N drafts when no projects exist", async () => {
+  localStorage.removeItem("nodalstudio:code-review:last-project-id");
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(null),
+    choose: () => Promise.resolve(null),
+    projects: {
+      list: () => Promise.resolve({ projects: [], groups: [] }),
+      editGroups: () => Promise.resolve(),
+      open: () => Promise.reject(new Error("unexpected open")),
+      pin: () => Promise.resolve(),
+      relocate: () => Promise.resolve(null),
+      remove: () => Promise.resolve(null),
+    },
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+  };
+  const shortcut = (name: CodeShortcut) => {
+    const event = new Event(codeShortcutEvent(name), { cancelable: true });
+    act(() => { window.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  };
+
+  const view = renderWorkspace(api);
+  await screen.findByText("Add a local project folder.");
+
+  // Cmd+N creates Untitled-1 and focuses the editor.
+  shortcut("new-draft");
+  const firstDraft = screen.getByRole("textbox", { name: "Untitled-1" });
+  expect(firstDraft).toHaveFocus();
+  const firstEditor = EditorView.findFromDOM(firstDraft)!;
+  act(() => firstEditor.dispatch({ changes: { from: 0, insert: "const hello = 'scratch';" } }));
+
+  // Cmd+F opens Find inside the active draft editor.
+  act(() => { window.dispatchEvent(new Event("nodalstudio:code-find")); });
+  expect(await screen.findByRole("searchbox", { name: "Find in file" })).toHaveFocus();
+  fireEvent.keyDown(screen.getByRole("searchbox", { name: "Find in file" }), { key: "Escape" });
+
+  // Clicking the + toolbar button creates Untitled-2.
+  fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
+  const secondDraft = screen.getByRole("textbox", { name: "Untitled-2" });
+  expect(secondDraft).toHaveFocus();
+  const tabs = within(screen.getByRole("navigation", { name: "Open files" }));
+  expect(tabs.getByRole("button", { name: "Untitled-2" })).toHaveAttribute("aria-current", "true");
+
+  // Switching back to Untitled-1 preserves its text.
+  shortcut("previous-tab");
+  expect(tabs.getByRole("button", { name: "Untitled-1" })).toHaveAttribute("aria-current", "true");
+  expect(screen.getByRole("textbox", { name: "Untitled-1" })).toHaveTextContent("const hello = 'scratch';");
+
+  // Unmounting and remounting (e.g. switching workspace modes) preserves scratch drafts.
+  view.unmount();
+  renderWorkspace(api);
+  expect(await screen.findByRole("textbox", { name: "Untitled-1" })).toHaveTextContent("const hello = 'scratch';");
+
+  // Closing empty Untitled-2 closes immediately without confirmation; closing non-empty Untitled-1 prompts confirmation.
+  const restoredTabs = within(screen.getByRole("navigation", { name: "Open files" }));
+  fireEvent.click(restoredTabs.getByRole("button", { name: "Close Untitled-2" }));
+  expect(restoredTabs.queryByRole("button", { name: "Untitled-2" })).toBeNull();
+
+  shortcut("close-tab");
+  const confirm = screen.getByRole("dialog", { name: "Discard unsaved drafts?" });
+  fireEvent.click(within(confirm).getByRole("button", { name: "Discard and close" }));
+  expect(restoredTabs.queryByRole("button", { name: "Untitled-1" })).toBeNull();
+  expect(screen.getByText("Select a saved project or add a local folder.")).toBeVisible();
+});
