@@ -11,8 +11,11 @@ use mysql_adapter::MySqlAdapterError;
 use postgres_adapter::{PostgresAdapterError, PostgresConnectionOptions};
 use schema_model::{DataSourceProfile, DatabaseInfo, DatabaseType, SshAuthentication};
 use serde::{Deserialize, Serialize};
+use snapshot_store::{
+    WriteAuditLogEntry, WriteAuditOperationKind, WriteAuditRiskLevel, WriteAuditStatus,
+};
 use sqlx::{AssertSqlSafe, MySqlPool, PgPool};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::State;
 use uuid::Uuid;
 
@@ -246,6 +249,14 @@ async fn create_database(
         .await
         .map_err(configuration)?;
     let server = input.load_server(state).await?;
+    if let Err(reason) = crate::write_guard::check_global_write_allowed(state)
+        .await
+        .map_err(configuration)?
+    {
+        return Err(configuration(reason.message()).with_code(reason.error_code()));
+    }
+    crate::write_guard::ensure_profile_writable(&server)
+        .map_err(|message| configuration(message).with_code("connectionReadOnlyLocked"))?;
     let quoted = match server.database_type {
         DatabaseType::MySql => quoted_mysql_database(database),
         DatabaseType::PostgreSql => quoted_postgres_database(database),
@@ -277,8 +288,11 @@ async fn create_database(
         }
     };
     // The only dynamic SQL is a validated and quoted identifier.
-    let statement = AssertSqlSafe(format!("CREATE DATABASE {quoted}"));
-    tokio::time::timeout(CATALOG_TIMEOUT, async {
+    let sql_text = format!("CREATE DATABASE {quoted}");
+    let statement = AssertSqlSafe(sql_text.clone());
+    let started = Instant::now();
+    let executed_at = Utc::now().to_rfc3339();
+    let exec_result = tokio::time::timeout(CATALOG_TIMEOUT, async {
         match &session.pool {
             DatabasePool::MySql(pool) => sqlx::query(statement).execute(pool).await.map(|_| ()),
             DatabasePool::Postgres(pool) => sqlx::query(statement).execute(pool).await.map(|_| ()),
@@ -292,8 +306,31 @@ async fn create_database(
         )
         .with_code("serverDatabaseCreateTimeout")
         .after_ssh(ssh_connected)
-    })?
-    .map_err(|error| creation_failure(&error).after_ssh(ssh_connected))?;
+    })
+    .and_then(|res| res.map_err(|error| creation_failure(&error).after_ssh(ssh_connected)));
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_entry = WriteAuditLogEntry {
+        id: Uuid::new_v4(),
+        source_id: server.id,
+        executed_at,
+        operation_kind: WriteAuditOperationKind::CreateDatabase,
+        risk_level: WriteAuditRiskLevel::Medium,
+        summary: format!("Create database {database}"),
+        statement_preview: Some(crate::write_guard::truncate_statement_preview(
+            &sql_text,
+            crate::write_guard::DEFAULT_STATEMENT_PREVIEW_MAX_CHARS,
+        )),
+        rows_affected: None,
+        duration_ms,
+        status: if exec_result.is_ok() {
+            WriteAuditStatus::Succeeded
+        } else {
+            WriteAuditStatus::Failed
+        },
+        error_message: exec_result.as_ref().err().map(|err| err.message.clone()),
+    };
+    crate::write_guard::record_write_audit(state, audit_entry).await;
+    exec_result?;
     Ok(if normalize_name {
         database.to_lowercase()
     } else {
@@ -330,6 +367,23 @@ pub(super) async fn open_server_database(
     state: State<'_, AppState>,
 ) -> Result<OpenDatabaseResult, ConnectionFailure> {
     open_database(input, &state).await
+}
+
+fn can_reuse_cached_profile(
+    saved: &DataSourceProfile,
+    server: &DataSourceProfile,
+    candidate: &DataSourceProfile,
+) -> bool {
+    saved.updated_at >= server.updated_at
+        && saved.host == candidate.host
+        && saved.port == candidate.port
+        && saved.username == candidate.username
+        && saved.database_type == candidate.database_type
+        && saved.ssl_mode == candidate.ssl_mode
+        && saved.security == candidate.security
+        && saved.environment == candidate.environment
+        && saved.read_only_lock == candidate.read_only_lock
+        && connection_credentials::require_binding(saved).is_ok()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -391,14 +445,7 @@ async fn open_database(
     }
     if !input.refresh
         && let Some(saved) = &previous
-        && saved.updated_at >= server.updated_at
-        && saved.host == profile.host
-        && saved.port == profile.port
-        && saved.username == profile.username
-        && saved.database_type == profile.database_type
-        && saved.ssl_mode == profile.ssl_mode
-        && saved.security == profile.security
-        && connection_credentials::require_binding(saved).is_ok()
+        && can_reuse_cached_profile(saved, &server, &profile)
         && let Some(snapshot) = state
             .store
             .latest_snapshot(saved.id)
@@ -436,6 +483,8 @@ async fn open_database(
         database_type: profile.database_type,
         ssl_mode: profile.ssl_mode,
         security: profile.security.clone(),
+        environment: profile.environment,
+        read_only_lock: profile.read_only_lock,
     };
     let capture = capture_snapshot_using(
         CaptureSnapshotInput {
@@ -470,6 +519,169 @@ mod tests {
             "\"Sales.\"\"East\"\"\""
         );
         assert!(quoted_postgres_database("a\0b").is_err());
+    }
+
+    #[tokio::test]
+    async fn create_database_blocks_read_only_locked_server() {
+        let now = Utc::now();
+        let server = DataSourceProfile {
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment: Some(schema_model::ConnectionEnvironment::Production),
+            read_only_lock: true,
+            id: Uuid::new_v4(),
+            display_name: "Prod MySQL".into(),
+            host: "prod.mysql.internal".into(),
+            port: 3306,
+            database: String::new(),
+            username: "admin".into(),
+            database_type: DatabaseType::MySql,
+            ssl_mode: schema_model::SslMode::Require,
+            security: schema_model::ConnectionSecurity::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
+            .await
+            .unwrap();
+        store.save_data_source(&server).await.unwrap();
+        let state = AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            snapshot_captures: std::sync::Arc::default(),
+            cloud_operations: std::sync::Arc::default(),
+            active_queries: std::sync::Arc::default(),
+            write_gates: std::sync::Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
+        };
+
+        let failure = create_database(
+            DatabaseInput {
+                source_id: server.id,
+                database: "analytics".into(),
+                server_updated_at: server.updated_at,
+                refresh: false,
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code, Some("connectionReadOnlyLocked"));
+        assert_eq!(failure.message, crate::write_guard::READ_ONLY_LOCK_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn create_database_blocks_global_and_policy_read_only() {
+        let now = Utc::now();
+        let server = DataSourceProfile {
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment: Some(schema_model::ConnectionEnvironment::Development),
+            read_only_lock: false,
+            id: Uuid::new_v4(),
+            display_name: "Dev MySQL".into(),
+            host: "dev.mysql.internal".into(),
+            port: 3306,
+            database: String::new(),
+            username: "admin".into(),
+            database_type: DatabaseType::MySql,
+            ssl_mode: schema_model::SslMode::Prefer,
+            security: schema_model::ConnectionSecurity::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
+            .await
+            .unwrap();
+        store.save_data_source(&server).await.unwrap();
+        let state = AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            snapshot_captures: std::sync::Arc::default(),
+            cloud_operations: std::sync::Arc::default(),
+            active_queries: std::sync::Arc::default(),
+            write_gates: std::sync::Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(true),
+        };
+
+        let global_failure = create_database(
+            DatabaseInput {
+                source_id: server.id,
+                database: "analytics".into(),
+                server_updated_at: server.updated_at,
+                refresh: false,
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(global_failure.code, Some("globalReadOnlyEnabled"));
+
+        state
+            .store
+            .save_organization_policy(&settings_model::OrganizationPolicy {
+                source: "Security Policy".into(),
+                force_database_read_only: true,
+                ..settings_model::OrganizationPolicy::default()
+            })
+            .await
+            .unwrap();
+        let policy_failure = create_database(
+            DatabaseInput {
+                source_id: server.id,
+                database: "analytics".into(),
+                server_updated_at: server.updated_at,
+                refresh: false,
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(policy_failure.code, Some("policyReadOnlyEnforced"));
+    }
+
+    #[test]
+    fn cached_database_profile_invalidates_when_parent_safety_settings_change() {
+        let now = Utc::now();
+        let server = DataSourceProfile {
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment: Some(schema_model::ConnectionEnvironment::Production),
+            read_only_lock: true,
+            id: Uuid::new_v4(),
+            display_name: "Prod Server".into(),
+            host: "prod.internal".into(),
+            port: 3306,
+            database: String::new(),
+            username: "admin".into(),
+            database_type: DatabaseType::MySql,
+            ssl_mode: schema_model::SslMode::Require,
+            security: schema_model::ConnectionSecurity::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let candidate = DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: "Prod Server · orders".into(),
+            database: "orders".into(),
+            server_source_id: Some(server.id),
+            updated_at: now,
+            ..server.clone()
+        };
+        assert!(can_reuse_cached_profile(&candidate, &server, &candidate));
+
+        let mut stale_env = candidate.clone();
+        stale_env.environment = Some(schema_model::ConnectionEnvironment::Development);
+        assert!(!can_reuse_cached_profile(&stale_env, &server, &candidate));
+
+        let mut stale_lock = candidate.clone();
+        stale_lock.read_only_lock = false;
+        assert!(!can_reuse_cached_profile(&stale_lock, &server, &candidate));
     }
 
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
@@ -521,6 +733,8 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
         };
         struct FixtureCredentials(Vec<Uuid>);
         impl Drop for FixtureCredentials {

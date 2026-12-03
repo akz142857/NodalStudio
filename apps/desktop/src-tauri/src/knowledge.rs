@@ -307,6 +307,8 @@ mod tests {
         let mut profile = DataSourceProfile {
             server_source_id: None,
             connection_sync: None,
+            environment: None,
+            read_only_lock: false,
             sqlite: None,
             id: source,
             display_name: "Original".into(),
@@ -331,6 +333,8 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
         };
         let answers = TableAiState::default();
         let mut input = DraftInput {

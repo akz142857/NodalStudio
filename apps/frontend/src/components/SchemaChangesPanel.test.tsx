@@ -186,3 +186,83 @@ it("translates risk summaries and details while retaining CSS risk identifiers",
   expect(detail).toHaveTextContent("中");
   expect(container.querySelectorAll("select.ds-select")).toHaveLength(2);
 });
+
+it("renders Event diff property rows with Event status label (not Trigger status) in SchemaChangesPanel", async () => {
+  const beforeEvent: DatabaseSnapshot = {
+    ...before,
+    database: { name: "app", databaseType: "mySql", version: "8.0.36" },
+    schemas: [
+      {
+        name: "app",
+        tables: [],
+        views: [],
+        enums: [],
+        programs: [
+          {
+            key: { kind: "event", schema: "app", name: "daily_rollup" },
+            definition: "CALL rollup();",
+            arguments: "",
+            language: "SQL",
+            resultType: null,
+            owner: "ops@%",
+            table: null,
+            enabled: "ENABLED",
+          },
+        ],
+      },
+    ],
+  };
+  const afterEvent: DatabaseSnapshot = {
+    ...beforeEvent,
+    id: "after-event",
+    schemas: [
+      {
+        ...beforeEvent.schemas[0],
+        programs: [
+          {
+            ...beforeEvent.schemas[0].programs![0],
+            enabled: "DISABLED",
+          },
+        ],
+      },
+    ],
+  };
+  const eventChangeSet: SchemaChangeSet = {
+    id: "cs-event",
+    beforeSnapshotId: beforeEvent.id,
+    afterSnapshotId: afterEvent.id,
+    createdAt: "2026-12-03T00:00:00Z",
+    operations: [
+      {
+        operationType: "alterProgram",
+        object: { kind: "event", schema: "app", name: "daily_rollup" },
+        risk: "medium",
+        before: "ENABLED",
+        after: "DISABLED",
+      },
+    ],
+    riskSummary: { informational: 0, low: 0, medium: 1, high: 0 },
+  };
+
+  function ChineseEventChanges() {
+    const i18n = useI18n("zhCn");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    return (
+      <I18nProvider value={i18n}>
+        <QueryClientProvider client={client}>
+          <SchemaChangesPanel
+            changeSet={eventChangeSet}
+            currentSnapshot={afterEvent}
+            platform={{ getSnapshot: vi.fn().mockResolvedValue(beforeEvent) } as unknown as NodalStudioPlatform}
+            runtimeKind="desktop"
+          />
+        </QueryClientProvider>
+      </I18nProvider>
+    );
+  }
+
+  render(<ChineseEventChanges />);
+  const row = await screen.findByRole("row", { name: /事件状态.*已启用.*已禁用/ });
+  expect(row).toBeVisible();
+  expect(screen.queryByText("触发器状态")).not.toBeInTheDocument();
+});

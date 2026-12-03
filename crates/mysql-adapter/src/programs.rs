@@ -1,7 +1,7 @@
 use crate::MySqlAdapterError;
 use schema_model::{
-    ConstraintDefinition, ConstraintType, ObjectDependency, ObjectKey, ObjectKind,
-    ProgramDefinition, SchemaDefinition,
+    ConstraintDefinition, ConstraintType, MySqlEventMetadata, ObjectDependency, ObjectKey,
+    ObjectKind, ProgramDefinition, RoutineMetadata, SchemaDefinition,
 };
 use sqlx::{MySqlConnection, Row};
 use std::{collections::BTreeMap, fmt::Write};
@@ -24,51 +24,84 @@ async fn load_events(
 ) -> Result<(), MySqlAdapterError> {
     let rows = sqlx::query(
         "SELECT EVENT_NAME AS name, EVENT_DEFINITION AS definition, DEFINER AS owner, STATUS AS status, \
-         CAST(EXECUTE_AT AS CHAR) AS execute_at, INTERVAL_VALUE AS interval_value, INTERVAL_FIELD AS interval_field, \
-         CAST(STARTS AS CHAR) AS starts, CAST(ENDS AS CHAR) AS ends, TIME_ZONE AS time_zone, ON_COMPLETION AS completion \
+         EVENT_TYPE AS schedule_type, CAST(EXECUTE_AT AS CHAR) AS execute_at, \
+         CAST(INTERVAL_VALUE AS CHAR) AS interval_value, INTERVAL_FIELD AS interval_field, \
+         CAST(STARTS AS CHAR) AS starts, CAST(ENDS AS CHAR) AS ends, TIME_ZONE AS time_zone, \
+         ON_COMPLETION AS completion, EVENT_COMMENT AS comment \
          FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE()",
     )
     .fetch_all(&mut *connection)
     .await?;
     for row in rows {
-        let mut schedule = if let Some(at) = row.try_get::<Option<String>, _>("execute_at")? {
-            format!("-- Schedule: AT {at}")
-        } else {
-            let value: Option<String> = row.try_get("interval_value")?;
-            let unit: Option<String> = row.try_get("interval_field")?;
-            format!(
-                "-- Schedule: EVERY {} {}",
-                value.unwrap_or_default(),
-                unit.unwrap_or_default()
-            )
-        };
-        for (field, label) in [("starts", "STARTS"), ("ends", "ENDS")] {
-            if let Some(value) = row.try_get::<Option<String>, _>(field)? {
-                let _ = write!(schedule, " {label} {value}");
-            }
-        }
+        let name: String = row.try_get("name")?;
+        let definer: String = row.try_get("owner")?;
+        let status: Option<String> = row.try_get("status")?;
+        let schedule_type: Option<String> = row.try_get("schedule_type")?;
+        let execute_at: Option<String> = row.try_get("execute_at")?;
+        let interval_value: Option<String> = row.try_get("interval_value")?;
+        let interval_field: Option<String> = row.try_get("interval_field")?;
+        let starts: Option<String> = row.try_get("starts")?;
+        let ends: Option<String> = row.try_get("ends")?;
         let zone: String = row.try_get("time_zone")?;
         let completion: String = row.try_get("completion")?;
+        let comment: Option<String> = row.try_get("comment")?;
         let body: Option<String> = row.try_get("definition")?;
+
+        let mut schedule = if let Some(at) = execute_at.as_deref() {
+            format!("-- Schedule: AT {at}")
+        } else {
+            format!(
+                "-- Schedule: EVERY {} {}",
+                interval_value.as_deref().unwrap_or_default(),
+                interval_field.as_deref().unwrap_or_default()
+            )
+        };
+        if let Some(value) = starts.as_deref() {
+            let _ = write!(schedule, " STARTS {value}");
+        }
+        if let Some(value) = ends.as_deref() {
+            let _ = write!(schedule, " ENDS {value}");
+        }
         let mut definition =
             format!("{schedule}\n-- Time zone: {zone} · On completion: {completion}");
-        if let Some(body) = body {
+        if let Some(body_sql) = body.as_deref() {
             definition.push_str("\n\n");
-            definition.push_str(&body);
+            definition.push_str(body_sql);
         }
+
+        let resolved_schedule_type = schedule_type.unwrap_or_else(|| {
+            if execute_at.is_some() {
+                "ONE TIME".into()
+            } else {
+                "RECURRING".into()
+            }
+        });
+        let resolved_status = status.clone().unwrap_or_else(|| "DISABLED".into());
+
         schema.programs.push(ProgramDefinition {
-            key: ObjectKey::new(
-                ObjectKind::Event,
-                &schema.name,
-                row.try_get::<String, _>("name")?,
-            ),
+            key: ObjectKey::new(ObjectKind::Event, &schema.name, name),
             definition: Some(definition),
             arguments: String::new(),
             language: "SQL".into(),
             result_type: None,
-            owner: row.try_get("owner")?,
+            owner: definer.clone(),
             table: None,
-            enabled: row.try_get("status")?,
+            enabled: status,
+            event_meta: Some(MySqlEventMetadata {
+                definer,
+                status: resolved_status,
+                on_completion: completion,
+                schedule_type: resolved_schedule_type,
+                execute_at,
+                interval_value,
+                interval_field,
+                starts,
+                ends,
+                time_zone: zone,
+                comment: comment.unwrap_or_default(),
+                body,
+            }),
+            routine_meta: None,
         });
     }
     Ok(())
@@ -78,8 +111,15 @@ async fn load_routines(
     connection: &mut MySqlConnection,
     schema: &mut SchemaDefinition,
 ) -> Result<(), MySqlAdapterError> {
-    let rows = sqlx::query("SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind, ROUTINE_DEFINITION AS definition, DTD_IDENTIFIER AS result_type, DEFINER AS owner FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()")
-        .fetch_all(&mut *connection).await?;
+    let rows = sqlx::query(
+        "SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind, ROUTINE_DEFINITION AS definition, \
+         DTD_IDENTIFIER AS result_type, DEFINER AS owner, SECURITY_TYPE AS security_type, \
+         IS_DETERMINISTIC AS is_deterministic, SQL_DATA_ACCESS AS sql_data_access, \
+         ROUTINE_COMMENT AS routine_comment \
+         FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
     let params = sqlx::query("SELECT SPECIFIC_NAME AS routine_name, ROUTINE_TYPE AS kind, PARAMETER_MODE AS mode, PARAMETER_NAME AS name, DTD_IDENTIFIER AS data_type FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA=DATABASE() AND ORDINAL_POSITION>0 ORDER BY SPECIFIC_NAME,ROUTINE_TYPE,ORDINAL_POSITION").fetch_all(&mut *connection).await?;
     let mut parameters: std::collections::BTreeMap<(String, String), Vec<String>> =
         std::collections::BTreeMap::new();
@@ -101,6 +141,18 @@ async fn load_routines(
             .get(&(name, kind))
             .map(|p| p.join(", "))
             .unwrap_or_default();
+        let security_type = row
+            .try_get::<Option<String>, _>("security_type")?
+            .and_then(crate::non_empty);
+        let deterministic = row
+            .try_get::<Option<String>, _>("is_deterministic")?
+            .map(|value| value.trim().eq_ignore_ascii_case("YES"));
+        let sql_data_access = row
+            .try_get::<Option<String>, _>("sql_data_access")?
+            .and_then(crate::non_empty);
+        let comment = row
+            .try_get::<Option<String>, _>("routine_comment")?
+            .and_then(crate::non_empty);
         schema.programs.push(ProgramDefinition {
             key: ObjectKey::new(
                 if row.try_get::<String, _>("kind")? == "PROCEDURE" {
@@ -118,6 +170,13 @@ async fn load_routines(
             owner: row.try_get("owner")?,
             table: None,
             enabled: None,
+            event_meta: None,
+            routine_meta: Some(RoutineMetadata {
+                security_type,
+                deterministic,
+                sql_data_access,
+                comment,
+            }),
         });
     }
     Ok(())
@@ -154,6 +213,8 @@ async fn load_triggers(
             owner: row.try_get("owner")?,
             table: Some(table),
             enabled: Some("enabled".into()),
+            event_meta: None,
+            routine_meta: None,
         });
     }
     Ok(())

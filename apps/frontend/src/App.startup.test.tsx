@@ -131,4 +131,40 @@ describe("startup workspace restoration", () => {
     expect(screen.getByText(/Fixture storage-pool-timeout/)).toBeVisible();
     expect(capture).not.toHaveBeenCalled();
   });
+
+  it("defaults to Code mode on first desktop launch and remembers Terminal on next launch", async () => {
+    const platform = getPlatform();
+    const savedAppSettings = defaultEffectiveSettings();
+    savedAppSettings.app.legacyStorageMigrationVersion = 3;
+    savedAppSettings.app.general.reopenLastWorkspace = false;
+    vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Startup runtime", version: "test", terminalAvailable: true });
+    vi.spyOn(platform, "listDataSources").mockResolvedValue([]);
+    vi.spyOn(platform, "getSettings").mockResolvedValue(savedAppSettings);
+    vi.spyOn(platform, "updateAppSettings").mockImplementation((next) => Promise.resolve({ ...savedAppSettings, app: next }));
+    Object.defineProperty(platform, "codeReview", {
+      configurable: true,
+      value: {
+        current: vi.fn().mockResolvedValue(null),
+        changes: vi.fn().mockResolvedValue({ files: [], limited: false }),
+        directory: vi.fn().mockResolvedValue({ entries: [], limited: false }),
+      },
+    });
+    Object.defineProperty(platform, "terminal", { configurable: true, value: {} });
+    try {
+      const first = render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
+      const firstNav = await screen.findByRole("group", { name: "View mode" });
+      await waitFor(() => expect(firstNav.querySelector('button[aria-pressed="true"]')).toHaveTextContent("Code"));
+
+      fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+      await waitFor(() => expect(firstNav.querySelector('button[aria-pressed="true"]')).toHaveTextContent("Terminal"));
+      first.unmount();
+
+      render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
+      const secondNav = await screen.findByRole("group", { name: "View mode" });
+      await waitFor(() => expect(secondNav.querySelector('button[aria-pressed="true"]')).toHaveTextContent("Terminal"));
+    } finally {
+      Reflect.deleteProperty(platform, "codeReview");
+      Reflect.deleteProperty(platform, "terminal");
+    }
+  });
 });

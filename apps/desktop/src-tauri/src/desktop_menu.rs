@@ -5,8 +5,26 @@ use tauri::{
 };
 
 const CLOSE: &str = "workspace-close";
+const CLOSE_EVENT: &str = "nodalstudio-native-close";
 const CLOSE_WINDOW: &str = "workspace-close-window";
-const NEW_TERMINAL_TAB: &str = "workspace-new-terminal-tab";
+const NEW_TAB: &str = "workspace-new-tab";
+const NEW_TAB_EVENT: &str = "nodalstudio-native-new-tab";
+const NEW_TAB_LABEL: &str = "New Tab";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    EmitToMain(&'static str),
+    CloseWindow,
+}
+
+fn menu_action_for_id(id: &str) -> Option<MenuAction> {
+    match id {
+        NEW_TAB => Some(MenuAction::EmitToMain(NEW_TAB_EVENT)),
+        CLOSE => Some(MenuAction::EmitToMain(CLOSE_EVENT)),
+        CLOSE_WINDOW => Some(MenuAction::CloseWindow),
+        _ => None,
+    }
+}
 
 fn remove_close_window_item(submenu: &Submenu<Wry>) -> tauri::Result<()> {
     for item in submenu.items()? {
@@ -37,8 +55,8 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             remove_close_window_item(submenu)?;
             submenu.prepend(&MenuItem::with_id(
                 app,
-                NEW_TERMINAL_TAB,
-                "New Terminal Tab",
+                NEW_TAB,
+                NEW_TAB_LABEL,
                 true,
                 Some("Cmd+T"),
             )?)?;
@@ -68,16 +86,46 @@ pub(super) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    match event.id().as_ref() {
-        NEW_TERMINAL_TAB => {
-            let _ = window.emit_to("main", "nodalstudio-native-new-terminal-tab", ());
+    match menu_action_for_id(event.id().as_ref()) {
+        Some(MenuAction::EmitToMain(event_name)) => {
+            let _ = window.emit_to("main", event_name, ());
         }
-        CLOSE => {
-            let _ = window.emit_to("main", "nodalstudio-native-close", ());
-        }
-        CLOSE_WINDOW => {
+        Some(MenuAction::CloseWindow) => {
             let _ = window.close();
         }
-        _ => {}
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL,
+        menu_action_for_id,
+    };
+
+    #[test]
+    fn new_tab_menu_item_uses_workspace_new_tab_contract() {
+        assert_eq!(NEW_TAB, "workspace-new-tab");
+        assert_eq!(NEW_TAB_LABEL, "New Tab");
+        assert_eq!(
+            menu_action_for_id(NEW_TAB),
+            Some(MenuAction::EmitToMain(NEW_TAB_EVENT))
+        );
+        assert_eq!(NEW_TAB_EVENT, "nodalstudio-native-new-tab");
+    }
+
+    #[test]
+    fn close_and_unknown_menu_actions_map_expectedly() {
+        assert_eq!(
+            menu_action_for_id(CLOSE),
+            Some(MenuAction::EmitToMain(CLOSE_EVENT))
+        );
+        assert_eq!(
+            menu_action_for_id(CLOSE_WINDOW),
+            Some(MenuAction::CloseWindow)
+        );
+        assert_eq!(menu_action_for_id("workspace-new-terminal-tab"), None);
+        assert_eq!(menu_action_for_id("unknown"), None);
     }
 }

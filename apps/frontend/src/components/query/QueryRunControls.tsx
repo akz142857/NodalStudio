@@ -6,15 +6,18 @@ import { focusMenuItem } from "../popup-layout";
 
 const actionLabels = {
   query: "queryExecution.runQuery",
+  write: "writeSql.runWrite",
   ddl: "queryExecution.reviewDdl",
   hint: "queryExecution.showHint",
 } as const;
-const actionIcons = { query: "play", ddl: "codeDocument", hint: "info" } as const;
+const actionIcons = { query: "play", write: "play", ddl: "codeDocument", hint: "info" } as const;
 
 interface Actions {
   action: keyof typeof actionLabels;
+  writeMode?: boolean;
   executing: boolean;
   disabled: boolean;
+  disabledReason?: string;
   onRun: () => void;
   onRunCurrent: () => void;
   onStop: () => void;
@@ -43,13 +46,13 @@ export function QueryRunControls(props: Actions) {
   }, [open]);
   function perform(action: () => void) { setOpen(false); trigger.current?.focus({ preventScroll: true }); action(); }
   return <div className="query-execution-controls" role="group" aria-label={bt("business.queryExecution")} ref={root}
-    data-executing={props.executing || undefined} data-unavailable={props.disabled && !props.executing || undefined}
+    data-executing={props.executing || undefined} data-unavailable={props.disabled && !props.executing || undefined} data-write-mode={props.writeMode || undefined}
     onBlur={(event) => { if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(false); }} onKeyDown={(event) => {
     if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus({ preventScroll: true }); }
   }}>
     {props.executing ? <button type="button" className="query-cancel" title={bt("business.stopDetail", { value0: queryKeys.stop })} onClick={props.onStop}><ActionIcon name="stop" />{bt("business.stop")} <kbd>{queryKeys.stop}</kbd></button>
       : <button type="button" className="query-run" disabled={props.disabled} aria-haspopup={props.action === "ddl" ? "dialog" : undefined}
-        title={bt("business.runSelectionOrEditorSQLCtrlEnterAlsoSupported", { value0: queryKeys.run })} onClick={props.onRun}>
+        title={props.disabled && props.disabledReason ? props.disabledReason : bt("business.runSelectionOrEditorSQLCtrlEnterAlsoSupported", { value0: queryKeys.run })} onClick={props.onRun}>
         <ActionIcon name={actionIcons[props.action]} />{bt(actionLabels[props.action])} <kbd>{queryKeys.run}</kbd>
       </button>}
     <button ref={trigger} type="button" className="query-execution-disclosure" aria-label={bt("business.queryExecutionOptions")} aria-haspopup="menu" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}><ActionIcon name="chevronDown" /></button>

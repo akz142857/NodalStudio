@@ -1372,3 +1372,180 @@ describe("manual connection sync", () => {
     expect(within(dialog).getByRole("button", { name: "Export" })).toBeDisabled();
   });
 });
+
+describe("connection environment tiers and read-only lock", () => {
+  it("submits environment and read-only lock when creating a new connection", async () => {
+    const prodProfile: DataSourceProfile = {
+      ...profile,
+      displayName: "RDS Flow Prod",
+      environment: "production",
+      readOnlyLock: true,
+    };
+    const saveAndMapDataSource = vi.fn().mockResolvedValue({ profile: prodProfile, capture: captureResult });
+    const testPostgresConnection = vi.fn().mockResolvedValue(connectionResult);
+    renderPanel(platformMock({ saveAndMapDataSource, testPostgresConnection }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add database" }));
+    fireEvent.change(screen.getByLabelText("Name (optional)"), { target: { value: "RDS Flow Prod" } });
+    enterServerAccount();
+    enterDatabaseName(profile.database);
+    fireEvent.change(screen.getByLabelText("Environment"), { target: { value: "production" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Read-only lock" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect and open" }));
+    await waitFor(() => expect(saveAndMapDataSource).toHaveBeenCalledOnce());
+    expect(saveAndMapDataSource).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayName: "RDS Flow Prod",
+        environment: "production",
+        readOnlyLock: true,
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("supports environment and read-only lock fields for SQLite connections", async () => {
+    const pickWorkspacePath = vi.fn().mockResolvedValue("/tmp/prod.sqlite");
+    const testPostgresConnection = vi.fn().mockResolvedValue({
+      database: { name: "prod.sqlite", databaseType: "sqlite", version: "3.51" },
+      sslActive: null,
+      serverReadOnly: false,
+    });
+    const sqliteProfile: DataSourceProfile = {
+      ...profile,
+      databaseType: "sqlite",
+      sqlite: { path: "/tmp/prod.sqlite" },
+      environment: "staging",
+      readOnlyLock: true,
+    };
+    const saveAndMapDataSource = vi.fn().mockResolvedValue({ profile: sqliteProfile, capture: captureResult });
+    renderPanel(platformMock({ pickWorkspacePath, testPostgresConnection, saveAndMapDataSource }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add database" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Database engine" }), { target: { value: "sqlite" } });
+    fireEvent.click(screen.getByRole("button", { name: "Choose database file" }));
+    await waitFor(() => expect(screen.getByDisplayValue("/tmp/prod.sqlite")).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText("Environment"), { target: { value: "staging" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Read-only lock" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Open SQLite file" }));
+    await waitFor(() => expect(saveAndMapDataSource).toHaveBeenCalledOnce());
+    expect(saveAndMapDataSource).toHaveBeenCalledWith(
+      expect.objectContaining({
+        databaseType: "sqlite",
+        environment: "staging",
+        readOnlyLock: true,
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("saves environment and read-only lock edits on an existing connection without password re-entry or live verification", async () => {
+    const updatedProfile: DataSourceProfile = {
+      ...profile,
+      environment: "production",
+      readOnlyLock: true,
+    };
+    const saveDataSource = vi.fn().mockResolvedValue(updatedProfile);
+    const testPostgresConnection = vi.fn();
+    const verifyAndRefreshDataSource = vi.fn();
+    renderPanel(platformMock({ saveDataSource, testPostgresConnection, verifyAndRefreshDataSource }));
+
+    await editCurrentConnection();
+    expect(screen.getByLabelText("Environment")).toHaveValue("");
+    expect(screen.getByRole("checkbox", { name: "Read-only lock" })).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Environment"), { target: { value: "production" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Read-only lock" }));
+
+    const saveButton = screen.getByRole("button", { name: "Save changes" });
+    expect(saveButton).toBeEnabled();
+    fireEvent.click(saveButton);
+
+    await waitFor(() => expect(saveDataSource).toHaveBeenCalledWith(expect.objectContaining({
+      id: profile.id,
+      environment: "production",
+      readOnlyLock: true,
+      password: "",
+    })));
+    expect(testPostgresConnection).not.toHaveBeenCalled();
+    expect(verifyAndRefreshDataSource).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    const picker = screen.getByRole("button", { name: "Connection: Flow" });
+    expect(within(picker).getByText("PROD")).toBeVisible();
+    expect(within(picker).getByText("RO")).toBeVisible();
+  });
+
+  it("displays PROD and read-only lock badges in the switcher menu and connection manager", async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value: function(this: HTMLDialogElement) { this.open = true; } });
+    Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value: function(this: HTMLDialogElement) { this.open = false; } });
+    try {
+      const prodProfile: DataSourceProfile = {
+        ...profile,
+        id: "prod-1",
+        displayName: "RDS Prod",
+        environment: "production",
+        readOnlyLock: true,
+      };
+      const devProfile: DataSourceProfile = {
+        ...profile,
+        id: "dev-1",
+        displayName: "Local Dev",
+        environment: "development",
+        readOnlyLock: false,
+      };
+      const platform = platformMock({ listDataSources: vi.fn().mockResolvedValue([prodProfile, devProfile]) });
+      renderPanel(platform, prodProfile.id);
+
+      const picker = await screen.findByRole("button", { name: "Connection: RDS Prod" });
+      expect(within(picker).getByText("PROD")).toBeVisible();
+      expect(within(picker).getByText("RO")).toBeVisible();
+
+      fireEvent.click(picker);
+      const switcher = screen.getByRole("menu", { name: "Switch connection" });
+      expect(within(switcher).getByText("PROD")).toBeVisible();
+      expect(within(switcher).getByText("RO")).toBeVisible();
+      expect(within(switcher).getByText("DEV")).toBeVisible();
+
+      fireEvent.click(within(switcher).getByRole("menuitem", { name: "Manage connections…" }));
+      const manager = screen.getByRole("dialog", { name: "Manage connections" });
+      expect(within(manager).getByText("PROD")).toBeVisible();
+      expect(within(manager).getByText("RO")).toBeVisible();
+      expect(within(manager).getByText("DEV")).toBeVisible();
+    } finally {
+      cleanup();
+      Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+      Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+    }
+  });
+
+  it("disables database creation on a read-only-locked server connection", async () => {
+    const lockedServer: DataSourceProfile = {
+      ...profile,
+      id: "locked-server",
+      displayName: "Prod Server",
+      database: "",
+      environment: "production",
+      readOnlyLock: true,
+    };
+    const childDb: DataSourceProfile = {
+      ...lockedServer,
+      id: "locked-child",
+      database: "orders",
+      serverSourceId: lockedServer.id,
+    };
+    const platform = platformMock({
+      listDataSources: vi.fn().mockResolvedValue([lockedServer, childDb]),
+      listServerDatabases: vi.fn().mockResolvedValue(["orders"]),
+    });
+    renderPanel(platform, childDb.id);
+
+    const newDbButton = await screen.findByRole("button", { name: "New database…" });
+    expect(newDbButton).toBeDisabled();
+    expect(newDbButton).toHaveAttribute(
+      "title",
+      "Read-only lock is enabled for this server. Creating databases is disabled.",
+    );
+  });
+});

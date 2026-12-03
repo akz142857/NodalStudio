@@ -397,6 +397,8 @@ fn direct_profile(database: &str, port: u16) -> DataSourceProfile {
     DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
+        environment: None,
+        read_only_lock: false,
         id: Uuid::new_v4(),
         display_name: database.to_owned(),
         host: "127.0.0.1".into(),

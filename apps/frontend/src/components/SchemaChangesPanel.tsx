@@ -4,7 +4,7 @@ import { OperationFeedback } from "./OperationFeedback";
 import { useMemo, useState } from "react";
 import type { DatabaseSnapshot, NodalStudioPlatform, RuntimeInfo, SchemaChangeSet, SchemaOperation } from "../platform";
 import type { RiskLevel } from "../platform/types";
-import { changeLabel, operationProperties, PROPERTY_LABELS, propertyValue } from "./schema-change-details";
+import { changeLabel, operationProperties, propertyLabel, propertyValue } from "./schema-change-details";
 import { useComparisonSnapshot, type SnapshotState } from "./use-comparison-snapshot";
 
 interface SchemaChangesPanelProps {
@@ -90,7 +90,7 @@ function OperationDetail({ operation, before, after }: { operation: SchemaOperat
           <thead><tr><th scope="col">{bt("business.property")}</th><th scope="col">{bt("business.beforeDetail")}</th><th scope="col">{bt("business.after")}</th></tr></thead>
           <tbody>{visibleRows.map(({ key, changed }) => (
             <tr key={key} data-changed={changed}>
-              <th scope="row">{translateUiLabel(PROPERTY_LABELS[key] ?? changeLabel(key), bt)}{changed ? <> <small>{bt("business.changedDetail")}</small></> : null}</th>
+              <th scope="row">{propertyLabel(key, operation.object.kind, bt)}{changed ? <> <small>{bt("business.changedDetail")}</small></> : null}</th>
               <td><pre>{beforeProperties ? propertyValue(beforeProperties[key], bt, key) : detailStatus(bt, before, operation, "before")}</pre></td>
               <td><pre>{afterProperties ? propertyValue(afterProperties[key], bt, key) : detailStatus(bt, after, operation, "after")}</pre></td>
             </tr>

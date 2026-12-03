@@ -122,4 +122,17 @@ fn assert_event_definition(schema: &SchemaDefinition) {
     let definition = event.definition.as_deref().unwrap();
     assert!(definition.contains("EVERY 1 DAY"));
     assert!(definition.contains("@catalog_checked"));
+    let meta = event
+        .event_meta
+        .as_ref()
+        .expect("events include structured event_meta");
+    assert_eq!(meta.status, "DISABLED");
+    assert_eq!(meta.schedule_type, "RECURRING");
+    assert_eq!(meta.interval_value.as_deref(), Some("1"));
+    assert_eq!(meta.interval_field.as_deref(), Some("DAY"));
+    assert!(
+        meta.body
+            .as_deref()
+            .is_some_and(|body| body.contains("@catalog_checked"))
+    );
 }

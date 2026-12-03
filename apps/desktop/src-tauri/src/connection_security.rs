@@ -662,6 +662,8 @@ mod tests {
             ssh_key_passphrase: None,
             database_type: DatabaseType::PostgreSql,
             ssl_mode: SslMode::VerifyFull,
+            environment: None,
+            read_only_lock: false,
             security: ConnectionSecurity {
                 tls: TlsConfig {
                     ca_certificate: file("ca.pem"),

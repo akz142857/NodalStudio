@@ -1,0 +1,346 @@
+.write-sql-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--ds-space-4);
+  background: var(--ds-overlay);
+  z-index: var(--ds-layer-popover);
+}
+
+.write-sql-dialog {
+  width: min(640px, calc(var(--ds-viewport-width) - var(--ds-space-6)));
+  max-height: calc(var(--ds-viewport-height) - var(--ds-space-6));
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-3);
+  padding: var(--ds-dialog-padding);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow-dialog);
+}
+
+.write-sql-dialog[data-risk="high"] {
+  border-color: color-mix(in srgb, var(--ds-danger) 55%, var(--ds-border));
+}
+
+.write-sql-dialog-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--ds-space-3);
+}
+
+.write-sql-dialog-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ds-radius-group);
+  color: var(--ds-warning);
+  background: var(--ds-warning-soft);
+}
+
+.write-sql-dialog-icon[data-risk="high"] {
+  color: var(--ds-danger);
+  background: var(--ds-danger-soft);
+}
+
+.write-sql-dialog-icon > svg {
+  width: 20px;
+  height: 20px;
+}
+
+.write-sql-dialog-heading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  min-width: 0;
+}
+
+.write-sql-dialog-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.write-sql-dialog-title-row h3 {
+  margin: 0;
+  font-size: var(--ds-text-heading);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+
+.write-sql-risk-badge,
+.write-sql-risk-pill,
+.write-sql-category-pill,
+.write-sql-ddl-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--ds-space-2);
+  border-radius: var(--ds-radius-pill);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  white-space: nowrap;
+}
+
+.write-sql-risk-badge[data-risk="medium"],
+.write-sql-risk-pill[data-risk="medium"] {
+  background: var(--ds-warning-soft);
+  border: 1px solid color-mix(in srgb, var(--ds-warning) 42%, transparent);
+  color: var(--ds-warning);
+}
+
+.write-sql-risk-badge[data-risk="high"],
+.write-sql-risk-pill[data-risk="high"] {
+  background: var(--ds-danger-soft);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 42%, transparent);
+  color: var(--ds-danger);
+}
+
+.write-sql-risk-badge[data-risk="safe"],
+.write-sql-risk-pill[data-risk="safe"] {
+  background: var(--ds-positive-soft);
+  border: 1px solid color-mix(in srgb, var(--ds-positive) 38%, transparent);
+  color: var(--ds-positive);
+}
+
+.write-sql-category-pill,
+.write-sql-ddl-pill {
+  background: var(--ds-subtle);
+  border: 1px solid var(--ds-separator);
+  color: var(--ds-secondary);
+}
+
+.write-sql-ddl-pill {
+  color: var(--ds-accent);
+  border-color: color-mix(in srgb, var(--ds-accent) 36%, transparent);
+  background: var(--ds-accent-soft);
+}
+
+.write-sql-target-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2) var(--ds-space-4);
+  margin: 0;
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-subtle);
+  font-size: var(--ds-text-caption);
+}
+
+.write-sql-target-meta > div {
+  display: flex;
+  align-items: baseline;
+  gap: var(--ds-space-1);
+  min-width: 0;
+}
+
+.write-sql-target-meta dt {
+  color: var(--ds-secondary);
+  font-weight: var(--ds-weight-medium);
+}
+
+.write-sql-target-meta dd {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  color: var(--ds-text);
+  overflow-wrap: anywhere;
+}
+
+.write-sql-target-meta code {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+}
+
+.write-sql-dialect-tag {
+  padding: 1px var(--ds-space-1);
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-control);
+  border: 1px solid var(--ds-separator);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.write-sql-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-subtle);
+  color: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+}
+
+.write-sql-banner > svg {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+}
+
+.write-sql-banner[data-tone="warning"] {
+  background: var(--ds-warning-soft);
+  border-color: color-mix(in srgb, var(--ds-warning) 38%, transparent);
+  color: var(--ds-warning);
+}
+
+.write-sql-banner[data-tone="danger"] {
+  background: var(--ds-danger-soft);
+  border-color: color-mix(in srgb, var(--ds-danger) 42%, transparent);
+  color: var(--ds-danger);
+}
+
+.write-sql-statements-section,
+.write-sql-tx-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+}
+
+.write-sql-section-header {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-secondary);
+}
+
+.write-sql-statement-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  max-height: 280px;
+  overflow: auto;
+}
+
+.write-sql-statement-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-field);
+}
+
+.write-sql-statement-item[data-risk="high"] {
+  border-color: color-mix(in srgb, var(--ds-danger) 42%, transparent);
+}
+
+.write-sql-statement-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-1);
+}
+
+.write-sql-statement-index {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.write-sql-statement-reason {
+  margin: 0;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: var(--ds-leading);
+}
+
+.write-sql-statement-sql {
+  margin: 0;
+  padding: var(--ds-space-2);
+  border-radius: var(--ds-radius-small);
+  background: var(--ds-subtle);
+  border: 1px solid var(--ds-separator);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 120px;
+  overflow: auto;
+  color: var(--ds-text);
+}
+
+.write-sql-rollback-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-subtle);
+  border: 1px solid var(--ds-separator);
+}
+
+.write-sql-rollback-option {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-text);
+  cursor: pointer;
+}
+
+.write-sql-rollback-option[data-disabled="true"] {
+  color: var(--ds-secondary);
+  opacity: 0.7;
+  cursor: default;
+}
+
+.write-sql-tx-hint {
+  margin: 0;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  line-height: var(--ds-leading);
+}
+
+.write-sql-target-gate {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-3);
+  border-radius: var(--ds-radius-control);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 42%, transparent);
+  background: var(--ds-danger-soft);
+}
+
+.write-sql-target-gate label {
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-danger);
+}
+
+.write-sql-target-gate input {
+  width: 100%;
+  box-sizing: border-box;
+  height: var(--ds-toolbar-height);
+  padding: 0 var(--ds-space-2);
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 55%, var(--ds-border));
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-control);
+}
+
+.write-sql-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+  margin-top: var(--ds-space-1);
+}

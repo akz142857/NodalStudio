@@ -17,6 +17,9 @@ import type {
   SnapshotSummary,
   VerifyAndRefreshDataSourceResult,
   NodalStudioPlatform,
+  MySqlEventSchedulerStatus,
+  GlobalReadOnlyStatus,
+  WriteAuditLogEntry,
   LogicalRelationship,
   IgnoredRelationshipInference,
   RelationshipValidation,
@@ -260,19 +263,42 @@ export class WebPlatform implements NodalStudioPlatform {
     return Promise.reject(new Error("Query execution requires the desktop app."));
   }
 
+  classifySqlStatement(): Promise<never> {
+    return Promise.reject(new Error("SQL classification and write execution require the desktop app."));
+  }
+
+  executeWriteSql(): Promise<never> {
+    return Promise.reject(new Error("Controlled write SQL execution requires the desktop app."));
+  }
+
   readTableRowCounts(): Promise<[]> { return Promise.resolve([]); }
 
   executeSchemaDdl(): Promise<never> { return Promise.reject(new Error("Manual DDL requires the desktop app.")); }
+  executeMySqlEventDdl(): Promise<never> { return Promise.reject(new Error("MySQL Event management requires the desktop app.")); }
+  executeViewDdl(): Promise<never> { return Promise.reject(new Error("View management requires the desktop app.")); }
+  executeRoutineDdl(): Promise<never> { return Promise.reject(new Error("Function and procedure management requires the desktop app.")); }
+  getMySqlEventSchedulerStatus(): Promise<MySqlEventSchedulerStatus> { return Promise.resolve({ status: "UNKNOWN" }); }
   readTableDdl(): Promise<never> { return Promise.reject(new Error("Reading live table DDL requires the desktop app.")); }
 
   loadSqliteTable(): Promise<never> { return Promise.reject(new Error("Table data requires the desktop app.")); }
   countSqliteTableRows(): Promise<never> { return Promise.reject(new Error("Table data requires the desktop app.")); }
   saveSqliteTable(): Promise<never> { return Promise.reject(new Error("Table editing requires the desktop app.")); }
+  fetchNetworkTableRow(): Promise<never> { return Promise.reject(new Error("Network table row loading requires the desktop app.")); }
+  previewNetworkTableChanges(): Promise<never> { return Promise.reject(new Error("Network table editing requires the desktop app.")); }
+  saveNetworkTableChanges(): Promise<never> { return Promise.reject(new Error("Network table editing requires the desktop app.")); }
 
   cancelQuery(): Promise<boolean> { return Promise.resolve(false); }
   listQueryHistory(): Promise<[]> { return Promise.resolve([]); }
   deleteQueryHistory(): Promise<boolean> { return Promise.resolve(false); }
   clearQueryHistory(): Promise<number> { return Promise.resolve(0); }
+  getGlobalDatabaseReadOnly(): Promise<GlobalReadOnlyStatus> {
+    return Promise.resolve({ enabled: true, enforcedByPolicy: false, policySource: null });
+  }
+  setGlobalDatabaseReadOnly(): Promise<never> {
+    return Promise.reject(new Error("Web Viewer is always read-only."));
+  }
+  listWriteAuditLog(): Promise<WriteAuditLogEntry[]> { return Promise.resolve([]); }
+  clearWriteAuditLog(): Promise<number> { return Promise.resolve(0); }
 
   getSemantics(): Promise<SemanticBundle> {
     if (this.bundle) {

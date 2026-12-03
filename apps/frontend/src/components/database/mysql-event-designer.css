@@ -1,0 +1,67 @@
+/* SchemaTree group action & MySQL Event status dot styles.
+   Designer layout lives in object-designer.css. */
+
+.tree-type-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.tree-type-row > .tree-row-type {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tree-event-scheduler-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--ds-space-1);
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid var(--ds-warning);
+  background: var(--ds-warning-soft);
+  color: var(--ds-warning);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-medium);
+  flex-shrink: 0;
+  margin-right: var(--ds-space-1);
+}
+
+.tree-group-add-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin-right: var(--ds-space-1);
+  border: 0;
+  border-radius: var(--ds-radius-small);
+  background: transparent;
+  color: var(--ds-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tree-group-add-action:hover,
+.tree-group-add-action:focus-visible {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.tree-group-add-action > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.tree-event-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--ds-radius-pill);
+  flex: 0 0 auto;
+  background: var(--ds-tertiary);
+}
+
+.tree-event-status-dot[data-status="enabled"] {
+  background: var(--ds-positive);
+}

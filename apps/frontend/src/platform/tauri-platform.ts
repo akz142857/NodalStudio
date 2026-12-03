@@ -42,7 +42,19 @@ import type {
   DomainGroup,
   DriftReport,
   ExplainSchemaInput,
+  ExecuteMySqlEventDdlInput,
   ExecuteReadonlyQueryInput,
+  ExecuteRoutineDdlInput,
+  ExecuteViewDdlInput,
+  ExecuteWriteSqlInput,
+  FetchNetworkTableRowInput,
+  MySqlEventSchedulerStatus,
+  NetworkRowData,
+  NetworkTableChangesInput,
+  NetworkTableChangesPreview,
+  SaveNetworkTableChangesResult,
+  SqlClassificationReport,
+  WriteSqlExecutionResult,
   ExportGitWorkspaceResult,
   ImportGitWorkspaceResult,
   IgnoredRelationshipInference,
@@ -51,6 +63,8 @@ import type {
   RuntimeInfo,
   QueryExecutionResult,
   QueryHistoryEntry,
+  GlobalReadOnlyStatus,
+  WriteAuditLogEntry,
   SchemaChangeSet,
   SemanticBundle,
   SavedView,
@@ -84,8 +98,8 @@ import type {
 } from "./settings-types";
 
 export class TauriPlatform implements NodalStudioPlatform {
-  onNativeNewTerminalTabShortcut(callback: () => void): Promise<() => void> {
-    return listen("nodalstudio-native-new-terminal-tab", callback);
+  onNativeNewTabShortcut(callback: () => void): Promise<() => void> {
+    return listen("nodalstudio-native-new-tab", callback);
   }
   onNativeCloseShortcut(callback: (closeWindow: () => void) => void): Promise<() => void> {
     return listen("nodalstudio-native-close", () => callback(() => {
@@ -462,6 +476,19 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke<QueryExecutionResult>("execute_readonly_query", { input: request, projectHandoff, onRegistered });
   }
 
+  classifySqlStatement(sourceId: string, sql: string): Promise<SqlClassificationReport> {
+    return invoke<SqlClassificationReport>("classify_sql_statement", { input: { sourceId, sql } });
+  }
+
+  executeWriteSql(input: ExecuteWriteSqlInput, receiveRegistration?: () => void): Promise<WriteSqlExecutionResult> {
+    let onRegistered: Channel<null> | undefined;
+    if (receiveRegistration) {
+      onRegistered = new Channel<null>();
+      onRegistered.onmessage = receiveRegistration;
+    }
+    return invoke<WriteSqlExecutionResult>("execute_write_sql", { input, onRegistered });
+  }
+
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]> {
     return invoke("read_table_row_counts", { input });
   }
@@ -472,6 +499,22 @@ export class TauriPlatform implements NodalStudioPlatform {
       return invoke("execute_sqlite_ddl", { input: { sourceId, filePath, sql } });
     }
     return invoke("execute_network_ddl", { input });
+  }
+
+  executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<SchemaDdlReceipt> {
+    return invoke("execute_mysql_event_ddl", { input });
+  }
+
+  executeViewDdl(input: ExecuteViewDdlInput): Promise<SchemaDdlReceipt> {
+    return invoke("execute_view_ddl", { input });
+  }
+
+  executeRoutineDdl(input: ExecuteRoutineDdlInput): Promise<SchemaDdlReceipt> {
+    return invoke("execute_routine_ddl", { input });
+  }
+
+  getMySqlEventSchedulerStatus(sourceId: string): Promise<MySqlEventSchedulerStatus> {
+    return invoke("get_mysql_event_scheduler_status", { input: { sourceId } });
   }
 
   readTableDdl(input: Parameters<NodalStudioPlatform["readTableDdl"]>[0]): Promise<string> {
@@ -490,6 +533,18 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke("save_sqlite_table", { input });
   }
 
+  fetchNetworkTableRow(input: FetchNetworkTableRowInput): Promise<NetworkRowData> {
+    return invoke<NetworkRowData>("fetch_network_table_row", { input });
+  }
+
+  previewNetworkTableChanges(input: NetworkTableChangesInput): Promise<NetworkTableChangesPreview> {
+    return invoke<NetworkTableChangesPreview>("preview_network_table_changes", { input });
+  }
+
+  saveNetworkTableChanges(input: NetworkTableChangesInput): Promise<SaveNetworkTableChangesResult> {
+    return invoke<SaveNetworkTableChangesResult>("save_network_table_changes", { input });
+  }
+
   cancelQuery(queryId: string): Promise<boolean> {
     return invoke<boolean>("cancel_query", { input: { queryId } });
   }
@@ -504,6 +559,22 @@ export class TauriPlatform implements NodalStudioPlatform {
 
   clearQueryHistory(sourceId: string): Promise<number> {
     return invoke<number>("clear_query_history", { input: { sourceId } });
+  }
+
+  getGlobalDatabaseReadOnly(): Promise<GlobalReadOnlyStatus> {
+    return invoke<GlobalReadOnlyStatus>("get_global_database_read_only");
+  }
+
+  setGlobalDatabaseReadOnly(enabled: boolean): Promise<GlobalReadOnlyStatus> {
+    return invoke<GlobalReadOnlyStatus>("set_global_database_read_only", { input: { enabled } });
+  }
+
+  listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]> {
+    return invoke<WriteAuditLogEntry[]>("list_write_audit_log", { input: { sourceId, limit } });
+  }
+
+  clearWriteAuditLog(sourceId: string): Promise<number> {
+    return invoke<number>("clear_write_audit_log", { input: { sourceId } });
   }
 
   getSemantics(sourceId: string): Promise<SemanticBundle> {

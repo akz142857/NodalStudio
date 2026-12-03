@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import type { DataSourceProfile } from "../platform";
 import { isServerConnection } from "../platform/database-server";
 import { ActionIcon } from "./ActionIcon";
+import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
 import { anchorMoved, appUiScale, focusMenuItem } from "./popup-layout";
 
 type InitialFocus = "selected" | "first" | "last";
@@ -60,7 +61,13 @@ export function DataSourcePicker({ profiles, activeProfile, disabled, onSelect, 
         setOpening({ sourceId: activeSourceId, focus: event.key === "ArrowDown" ? "first" : "last" });
       }}>
       <ActionIcon name="database" />
-      <span className="source-navigation-label"><strong>{activeProfile?.displayName ?? bt("serverConnection.selectConnection")}</strong><span>{activeProfile ? `${engine(activeProfile)} · ${address(activeProfile)}` : bt("business.savedConnection", { value0: profiles.length, value1: locale === "zh-CN" ? "" : (profiles.length === 1 ? "" : "s") })}</span></span>
+      <span className="source-navigation-label">
+        <span className="source-navigation-title-row">
+          <strong>{activeProfile?.displayName ?? bt("serverConnection.selectConnection")}</strong>
+          {activeProfile ? <ConnectionEnvironmentBadge environment={activeProfile.environment} readOnlyLock={activeProfile.readOnlyLock} compact /> : null}
+        </span>
+        <span>{activeProfile ? `${engine(activeProfile)} · ${address(activeProfile)}` : bt("business.savedConnection", { value0: profiles.length, value1: locale === "zh-CN" ? "" : (profiles.length === 1 ? "" : "s") })}</span>
+      </span>
       <ActionIcon name="chevronDown" />
     </button>
     {open && opening ? <DataSourceMenu id={menuId} trigger={trigger} profiles={profiles} activeSourceId={activeSourceId}
@@ -171,7 +178,12 @@ function DataSourceMenu({ id, trigger, profiles, activeSourceId, initialFocus, o
           : `${profile.database} — ${engine(profile)} · ${profile.displayName} · ${address(profile)}`}
         onClick={() => onSelect(profile)}>
         <ActionIcon name="database" />
-        <span className="data-source-menu-label"><strong>{profile.displayName}</strong><span>{engine(profile)} · {isServerConnection(profile) ? bt("serverConnection.serverConnection") : profile.database}</span>
+        <span className="data-source-menu-label">
+          <span className="data-source-menu-title-row">
+            <strong>{profile.displayName}</strong>
+            <ConnectionEnvironmentBadge environment={profile.environment} readOnlyLock={profile.readOnlyLock} compact />
+          </span>
+          <span>{engine(profile)} · {isServerConnection(profile) ? bt("serverConnection.serverConnection") : profile.database}</span>
           <small>{address(profile)}{profile.connectionSync?.pending ? ` · ${bt("connectionSync.pendingSetup")}` : ""}</small>
         </span>
         <span className="data-source-menu-check" aria-hidden="true">✓</span>

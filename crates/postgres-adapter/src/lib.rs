@@ -7,7 +7,7 @@ use schema_model::{
     ColumnDefinition, ConstraintDefinition, ConstraintType, DatabaseInfo, DatabaseSnapshot,
     DatabaseType, EnumDefinition, ForeignKeyDefinition, IdentityKind, IndexDefinition, MatchType,
     ObjectKey, ObjectKind, PrimaryKeyDefinition, ReferentialAction, SchemaDefinition,
-    TableDefinition, TableKind, ViewDefinition,
+    TableDefinition, TableKind, ViewDefinition, ViewMetadata,
 };
 use sqlx::{
     PgPool, Row,
@@ -608,7 +608,8 @@ async fn load_views(
             relation.relname AS view_name,
             pg_get_viewdef(relation.oid, TRUE) AS definition,
             relation.relkind = 'm' AS materialized,
-            obj_description(relation.oid, 'pg_class') AS comment
+            obj_description(relation.oid, 'pg_class') AS comment,
+            relation.reloptions AS reloptions
         FROM pg_class relation
         JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
         WHERE relation.relkind IN ('v', 'm')
@@ -623,6 +624,7 @@ async fn load_views(
     for row in rows {
         let schema_name: String = row.try_get("schema_name")?;
         let view_name: String = row.try_get("view_name")?;
+        let reloptions: Option<Vec<String>> = row.try_get("reloptions")?;
         find_schema_mut(schemas, &schema_name)?
             .views
             .push(ViewDefinition {
@@ -631,9 +633,39 @@ async fn load_views(
                 definition: row.try_get("definition")?,
                 materialized: row.try_get("materialized")?,
                 comment: row.try_get("comment")?,
+                view_meta: Some(parse_pg_view_reloptions(reloptions.as_deref())),
             });
     }
     Ok(())
+}
+
+fn parse_pg_reloption_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "on" | "1" | "yes" => Some(true),
+        "false" | "f" | "off" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_pg_view_reloptions(reloptions: Option<&[String]>) -> ViewMetadata {
+    let mut meta = ViewMetadata::default();
+    let Some(options) = reloptions else {
+        return meta;
+    };
+    for entry in options {
+        let Some((raw_key, raw_value)) = entry.split_once('=') else {
+            continue;
+        };
+        let value = raw_value.trim();
+        if raw_key.trim().eq_ignore_ascii_case("security_invoker") {
+            meta.security_invoker = parse_pg_reloption_bool(value);
+        } else if raw_key.trim().eq_ignore_ascii_case("security_barrier") {
+            meta.security_barrier = parse_pg_reloption_bool(value);
+        } else if raw_key.trim().eq_ignore_ascii_case("check_option") && !value.is_empty() {
+            meta.check_option = Some(value.to_ascii_uppercase());
+        }
+    }
+    meta
 }
 
 async fn load_enums(
@@ -751,5 +783,26 @@ mod tests {
         );
         assert_eq!(parse_match_type("f").unwrap(), MatchType::Full);
         assert_eq!(parse_identity("d"), Some(IdentityKind::ByDefault));
+    }
+
+    #[test]
+    fn parses_postgres_view_reloptions() {
+        assert_eq!(parse_pg_view_reloptions(None), ViewMetadata::default());
+        let opts = vec![
+            "security_invoker=true".to_owned(),
+            "security_barrier=false".to_owned(),
+            "check_option=local".to_owned(),
+        ];
+        assert_eq!(
+            parse_pg_view_reloptions(Some(&opts)),
+            ViewMetadata {
+                algorithm: None,
+                definer: None,
+                sql_security: None,
+                check_option: Some("LOCAL".into()),
+                security_invoker: Some(true),
+                security_barrier: Some(false),
+            }
+        );
     }
 }

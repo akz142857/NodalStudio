@@ -174,7 +174,7 @@ pub struct GeneralSettings {
 }
 
 fn default_last_view_mode() -> String {
-    "explore".into()
+    "code".into()
 }
 
 impl Default for GeneralSettings {
@@ -657,6 +657,8 @@ pub struct OrganizationPolicy {
     pub source: String,
     pub expires_at: Option<String>,
     pub force_offline: bool,
+    #[serde(default)]
+    pub force_database_read_only: bool,
     pub allow_remote_ai: bool,
     pub allow_cloud_sync: bool,
     pub allow_diagnostics: bool,
@@ -671,6 +673,7 @@ impl Default for OrganizationPolicy {
             source: "Local defaults".into(),
             expires_at: None,
             force_offline: false,
+            force_database_read_only: false,
             allow_remote_ai: true,
             allow_cloud_sync: true,
             allow_diagnostics: true,
@@ -872,6 +875,12 @@ pub fn apply_settings_layers(
         lock(
             "privacy.offlineMode",
             "The organization requires offline operation.",
+        );
+    }
+    if policy.force_database_read_only {
+        lock(
+            "database.globalReadOnly",
+            "The organization enforces global database read-only mode.",
         );
     }
     if !policy.allow_diagnostics || app.privacy.offline_mode {
@@ -1198,6 +1207,40 @@ mod tests {
         assert!(!effective.app.privacy.diagnostics_enabled);
         assert!(!effective.app.updates.automatic_checks);
         assert!(!effective.source.unwrap().cloud.enabled);
+    }
+
+    #[test]
+    fn organization_policy_enforces_global_database_read_only_and_defaults_backward_compatibly() {
+        let legacy_json = r#"{
+            "version": 1,
+            "source": "Legacy org",
+            "expiresAt": null,
+            "forceOffline": false,
+            "allowRemoteAi": true,
+            "allowCloudSync": true,
+            "allowDiagnostics": true,
+            "allowUpdateChecks": true,
+            "maxRetentionDays": null
+        }"#;
+        let parsed: OrganizationPolicy = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.force_database_read_only);
+
+        let effective = apply_policy(
+            AppSettings::default(),
+            None,
+            &OrganizationPolicy {
+                source: "Security Policy".into(),
+                force_database_read_only: true,
+                ..OrganizationPolicy::default()
+            },
+        );
+        assert!(
+            effective
+                .managed
+                .iter()
+                .any(|item| item.path == "database.globalReadOnly"
+                    && item.source == "Security Policy")
+        );
     }
 
     #[test]

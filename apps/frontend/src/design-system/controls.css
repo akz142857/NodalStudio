@@ -57,6 +57,8 @@
 .ds-surface :where(button, input, select, textarea):disabled { opacity: .5; cursor: default; }
 .ds-surface .ds-primary { border-color: var(--ds-accent-fill); color: var(--ds-on-accent); background: var(--ds-accent-fill); }
 .ds-surface .ds-primary:hover:not(:disabled) { border-color: var(--ds-accent-hover); background: var(--ds-accent-hover); }
+.ds-surface .ds-danger { border-color: var(--ds-danger-fill); color: var(--ds-on-accent); background: var(--ds-danger-fill); }
+.ds-surface .ds-danger:hover:not(:disabled) { border-color: var(--ds-danger-hover); background: var(--ds-danger-hover); }
 .ds-surface .ds-switch {
   appearance: none;
   position: relative;

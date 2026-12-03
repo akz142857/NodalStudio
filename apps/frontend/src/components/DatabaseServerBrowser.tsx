@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import { translateConnectionFailure } from "../i18n/connection-errors";
 import type { CaptureSnapshotResult, DataSourceProfile, NodalStudioPlatform } from "../platform";
 import { ActionIcon } from "./ActionIcon";
+import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
 import { connectionFailure } from "./connection-test-state";
 
 export type DatabaseCatalogResult =
@@ -13,12 +14,13 @@ export type DatabaseCatalogResult =
 
 const mysqlSystemDatabases = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
 
-export function DatabaseServerBrowser({ server, platform, loadCatalog, startCreating = false, firstSelection = false, onOpenStart, onOpen, onClose }: {
+export function DatabaseServerBrowser({ server, platform, loadCatalog, startCreating = false, firstSelection = false, globalReadOnly = false, onOpenStart, onOpen, onClose }: {
   server: DataSourceProfile;
   platform: NodalStudioPlatform;
   loadCatalog: (server: DataSourceProfile) => Promise<DatabaseCatalogResult>;
   startCreating?: boolean;
   firstSelection?: boolean;
+  globalReadOnly?: boolean;
   onOpenStart?: () => void;
   onOpen: (profile: DataSourceProfile, capture: CaptureSnapshotResult) => void;
   onClose: () => void;
@@ -36,7 +38,8 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
   const [catalog, setCatalog] = useState<DatabaseCatalogResult | { state: "loading" }>({ state: "loading" });
   const [query, setQuery] = useState("");
   const [selection, setSelection] = useState<string>();
-  const [draft, setDraft] = useState<string | undefined>(startCreating ? "" : undefined);
+  const createBlocked = Boolean(server.readOnlyLock || globalReadOnly);
+  const [draft, setDraft] = useState<string | undefined>(startCreating && !createBlocked ? "" : undefined);
   const [activity, setActivity] = useState<{ action: "creating" | "opening"; database: string }>();
   const [error, setError] = useState<string>();
   const [created, setCreated] = useState<string>();
@@ -147,7 +150,10 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
         <header className="database-server-header">
           <h2 id={heading}>{t(creating ? "serverConnection.createTitle" : "serverConnection.openTitle")}</h2>
           <p id={description}>
-            <strong>{server.displayName}</strong>
+            <strong className="database-server-title-row">
+              <span>{server.displayName}</span>
+              <ConnectionEnvironmentBadge environment={server.environment} readOnlyLock={server.readOnlyLock} compact />
+            </strong>
             <span>{postgres ? "PostgreSQL" : "MySQL"} · {address}{server.security?.ssh ? " · SSH" : null}</span>
             {firstSelection && !creating ? <span>{t("connectionSetup.chooseHelp")}</span> : null}
           </p>
@@ -217,7 +223,8 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
           <footer>
             {creating ? <Button variant="ghost" disabled={busy} onClick={back}>
               <ActionIcon name="chevronLeft" />{t("business.back")}
-            </Button> : <Button variant="ghost" disabled={busy || loading} onClick={() => {
+            </Button> : <Button variant="ghost" disabled={busy || loading || createBlocked} title={globalReadOnly ? t("globalReadOnly.blockedError") : server.readOnlyLock ? t("connectionSafety.readOnlyLockCreateDatabaseHint") : undefined} onClick={() => {
+              if (createBlocked) return;
               catalogScroll.current = catalogView.current?.scrollTop ?? 0;
               setError(undefined);
               setCreated(undefined);

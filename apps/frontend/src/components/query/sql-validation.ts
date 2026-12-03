@@ -45,8 +45,92 @@ function* sqlTokens(start: SqlNode | null) {
 }
 
 const writeVerbs = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"]);
+const explainMutatingVerbs = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "REPLACE",
+  "MERGE",
+  "CREATE",
+  "ALTER",
+  "DROP",
+  "TRUNCATE",
+  "CALL",
+  "EXECUTE",
+  "COPY",
+  "DO",
+  "GRANT",
+  "REVOKE",
+  "REFRESH",
+  "LOCK",
+]);
+const explainOptionWords = new Set([
+  "VERBOSE",
+  "COSTS",
+  "SETTINGS",
+  "GENERIC_PLAN",
+  "BUFFERS",
+  "SERIALIZE",
+  "WAL",
+  "TIMING",
+  "SUMMARY",
+  "MEMORY",
+  "FORMAT",
+  "JSON",
+  "TEXT",
+  "XML",
+  "YAML",
+  "TREE",
+  "TRADITIONAL",
+  "EXTENDED",
+  "PARTITIONS",
+]);
 
-function statementKind(document: string, statement: SqlNode): "empty" | "query" | "ddl" | "unsupported" {
+function collectNodeWords(document: string, node: SqlNode, out: string[]): void {
+  if (node.name === "String" || node.name === "BlockComment" || node.name === "LineComment" || node.name === "QuotedIdentifier") {
+    return;
+  }
+  if (/^(Keyword|Identifier)$/.test(node.name)) {
+    out.push(document.slice(node.from, node.to).toUpperCase());
+    return;
+  }
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    collectNodeWords(document, child, out);
+  }
+}
+
+function isNonMutatingExplain(document: string, tokens: SqlNode[], word: (token: SqlNode | undefined) => string): boolean {
+  let bodyStart = 1;
+  while (bodyStart < tokens.length) {
+    const token = tokens[bodyStart];
+    if (token.name === "Parens") {
+      const innerWords: string[] = [];
+      collectNodeWords(document, token, innerWords);
+      if (innerWords.some((candidate) => candidate === "ANALYZE" || candidate === "ANALYSE")) {
+        return false;
+      }
+      bodyStart += 1;
+      continue;
+    }
+    const tokenWord = word(token);
+    if (tokenWord === "ANALYZE" || tokenWord === "ANALYSE") {
+      return false;
+    }
+    if (explainOptionWords.has(tokenWord) || token.name === "Operator") {
+      bodyStart += 1;
+      continue;
+    }
+    break;
+  }
+  if (bodyStart >= tokens.length) return false;
+  const bodyWords: string[] = [];
+  for (let i = bodyStart; i < tokens.length; i += 1) {
+    collectNodeWords(document, tokens[i], bodyWords);
+  }
+  return !bodyWords.some((candidate) => explainMutatingVerbs.has(candidate));
+}
+
+function statementKind(document: string, statement: SqlNode, dialect: SqlDialect): "empty" | "query" | "ddl" | "unsupported" {
   const tokens = [...sqlTokens(statement.firstChild)];
   let opening: SqlNode | undefined = tokens[0];
   if (!opening) return "empty";
@@ -65,6 +149,11 @@ function statementKind(document: string, statement: SqlNode): "empty" | "query" 
   }
   if (opening !== tokens[0]) return "unsupported";
 
+  if (dialect !== "sqlite") {
+    if (verb === "SHOW" || verb === "DESCRIBE" || verb === "DESC") return "query";
+    if (verb === "EXPLAIN") return isNonMutatingExplain(document, tokens, word) ? "query" : "unsupported";
+  }
+
   const object = word(tokens[1]);
   if (verb === "ALTER" && object === "TABLE") return "ddl";
   if (verb === "DROP" && (object === "TABLE" || object === "INDEX")) return "ddl";
@@ -78,7 +167,7 @@ type SqlExecutionPlan = { kind: "query"; statements: string[] }
 /** Routes the editor action. Each query still passes through native validation. */
 export function planSqlExecution(document: string, dialect: SqlDialect): SqlExecutionPlan {
   const nodes = sqlLanguage(dialect).language.parser.parse(document).topNode.getChildren("Statement");
-  const kinds = nodes.map((node) => statementKind(document, node));
+  const kinds = nodes.map((node) => statementKind(document, node, dialect));
   const nonempty = kinds.filter((kind) => kind !== "empty");
   const [first, second] = nonempty;
   if (!first) return { kind: "empty" };

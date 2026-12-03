@@ -26,7 +26,11 @@ pub(crate) fn cells_from_row(
     Ok((cells, bytes))
 }
 
-fn cell_from_bytes(kind: &str, bytes: &[u8], limit: usize) -> Result<QueryCell, QueryError> {
+pub(crate) fn cell_from_bytes(
+    kind: &str,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<QueryCell, QueryError> {
     if matches!(
         kind,
         "BINARY"

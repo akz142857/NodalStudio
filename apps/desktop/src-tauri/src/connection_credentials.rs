@@ -190,6 +190,8 @@ mod tests {
             database_type: schema_model::DatabaseType::PostgreSql,
             ssl_mode: schema_model::SslMode::Require,
             security: ConnectionSecurity::default(),
+            environment: None,
+            read_only_lock: false,
         };
         let now = chrono::Utc::now();
         let offline = crate::data_source_profile_from_input(&input, id, now, now);
@@ -319,6 +321,8 @@ mod tests {
             ssh_key_passphrase: None,
             database_type: DatabaseType::PostgreSql,
             ssl_mode: SslMode::VerifyFull,
+            environment: None,
+            read_only_lock: false,
             security: ConnectionSecurity {
                 tls: TlsConfig {
                     ca_certificate: file("ca.pem"),

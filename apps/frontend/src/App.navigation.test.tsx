@@ -98,12 +98,18 @@ vi.mock("./components/SchemaCanvas", () => ({ SchemaCanvas: (props: SchemaCanvas
   <button onClick={() => props.onSelectTable(props.snapshot.schemas[1].tables[0], "id")}>Inspect archived field</button>
   <button onClick={() => props.onSelectTable(undefined)}>Clear canvas selection</button>
 </section> }));
-async function mount() {
+async function mount(options?: { globalReadOnly?: boolean }) {
   const platform = getPlatform();
   vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Navigation runtime", version: "test" });
   vi.spyOn(platform, "getSemantics").mockResolvedValue(reportSemantics);
+  if (options?.globalReadOnly === false && platform.getGlobalDatabaseReadOnly) {
+    vi.spyOn(platform, "getGlobalDatabaseReadOnly").mockResolvedValue({ enabled: false, enforcedByPolicy: false });
+  }
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
   await screen.findByText("Navigation runtime");
+  if (options?.globalReadOnly === false) {
+    await screen.findByRole("button", { name: /Database writes are unlocked/ });
+  }
   return platform;
 }
 
@@ -186,7 +192,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     if (engine === "MySQL") {
       fireEvent.click(tree.getByRole("button", { name: /^Events/ }));
       fireEvent.click(tree.getByRole("button", { name: "fixture_event" }));
-      expect(screen.getByRole("region", { name: "Object document" })).toHaveTextContent("fixture_event");
+      expect(screen.getByRole("region", { name: "MySQL Event designer" })).toHaveTextContent("fixture_event");
     } else {
       expect(tree.queryByRole("button", { name: /^Events/ })).not.toBeInTheDocument();
     }
@@ -199,18 +205,29 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     if (mysql) expect(query).toHaveBeenCalledWith(expect.objectContaining({ sql: `${from}\nLIMIT 0;` }), expect.any(Function));
     expect(query).toHaveBeenCalledWith(expect.objectContaining({ sql: `${from}${mysql ? `\nWHERE (\`order_id\` = ${id})` : ""}\nLIMIT 101;` }), expect.any(Function));
     fireEvent.click(within(screen.getByRole("region", { name: "Table data" })).getByRole("button", { name: "Definition (read-only)" }));
-    expect(screen.getByRole("textbox", { name: "Read-only object definition" })).toHaveTextContent("SELECT 1 AS order_id");
+    expect(screen.getByRole("textbox", { name: "View SELECT query" })).toHaveTextContent("SELECT 1 AS order_id");
     expect(screen.getByRole("button", { name: "Database" })).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("saves named queries by data source and opens them without executing or losing the previous draft", async () => {
+  it("opens a new SQL tab in Database mode when pressing Mod+N", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Load PostgreSQL object fixture" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+
+    const apple = usesAppleKeyboard();
+    fireEvent.keyDown(window, { key: "n", metaKey: apple, ctrlKey: !apple });
+
+    expect(await screen.findByRole("textbox", { name: "SQL editor" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "SQL 1" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("saves named queries by data source and opens them in Database tabs without executing or losing drafts", async () => {
     clearQuerySessions();
     const platform = await mount();
     const execute = vi.spyOn(platform, "executeReadonlyQuery");
     fireEvent.click(screen.getByRole("button", { name: "Load SQLite object fixture" }));
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
     fireEvent.click(screen.getByRole("button", { name: "New Query" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open" }, { timeout: 5000 }));
     const editor = await screen.findByRole("textbox", { name: "SQL editor" });
     const editorView = EditorView.findFromDOM(editor)!;
     const saveShortcut = { key: "s", metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() };
@@ -224,45 +241,52 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(dialog.getByRole("button", { name: "Save" })).toBeVisible();
     fireEvent.click(dialog.getByRole("button", { name: "Save" }));
     expect(screen.getByText("Query saved on this device.")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Orders check" })).toBeVisible();
+    expect(within(screen.getByRole("navigation", { name: "Queries" })).getByRole("button", { name: "Orders check" })).toBeVisible();
     act(() => editorView.dispatch({ changes: { from: 0, to: 9, insert: "SELECT 8;" } }));
     fireEvent.keyDown(screen.getByRole("searchbox", { name: "Search database objects" }), saveShortcut);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.getByText("Query saved on this device.")).toBeVisible();
-    act(() => editorView.dispatch({ changes: { from: 0, to: 9, insert: "SELECT 9;" } }));
-    fireEvent.click(screen.getByRole("button", { name: "Database" }));
-    expect(fireEvent.keyDown(screen.getByRole("searchbox", { name: "Search database objects" }), saveShortcut)).toBe(true);
-    expect(screen.getByRole("button", { name: "Orders check" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Query" }));
-    fireEvent.click(screen.getByRole("button", { name: "Orders check" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open" }, { timeout: 5000 }));
-    expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 8;");
+
+    // Open a second parallel SQL tab without losing the saved query tab.
+    fireEvent.click(screen.getByRole("button", { name: "New Query" }));
+    const secondEditor = await screen.findByRole("textbox", { name: "SQL editor" });
+    const secondView = EditorView.findFromDOM(secondEditor)!;
+    act(() => secondView.dispatch({ changes: { from: 0, insert: "SELECT 9;" } }));
+
+    // Clicking the saved query in the sidebar activates its existing tab without duplicating or executing.
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Queries" })).getByRole("button", { name: "Orders check" }));
+    expect(await screen.findByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 8;");
     expect(execute).not.toHaveBeenCalled();
+
+    // Switching back to the second SQL tab preserves its unsaved draft.
+    fireEvent.click(screen.getByRole("tab", { name: "SQL 2" }));
+    expect(await screen.findByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 9;");
+    fireEvent.click(screen.getByRole("tab", { name: "Orders check" }));
+
     fireEvent.change(screen.getByRole("searchbox", { name: "Search database objects" }), { target: { value: "missing object" } });
-    expect(screen.getByRole("button", { name: "Orders check" })).toBeVisible();
+    expect(within(screen.getByRole("navigation", { name: "Queries" })).getByRole("button", { name: "Orders check" })).toBeVisible();
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Delete Orders check" }));
-    expect(screen.queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Queries" })).queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 8;");
     fireEvent.keyDown(screen.getByRole("textbox", { name: "SQL editor" }), saveShortcut);
     const newName = within(screen.getByRole("dialog", { name: "Save Query" }));
     expect(newName.getByRole("textbox", { name: "Query name" })).toHaveValue("");
     fireEvent.click(newName.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Restore previous SQL draft" }));
-    expect(screen.getByRole("textbox", { name: "SQL editor" })).toHaveTextContent("SELECT 9;");
     fireEvent.click(screen.getByRole("button", { name: "Load MySQL object fixture" }));
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
-    expect(screen.queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Queries" })).queryByRole("button", { name: "Orders check" })).not.toBeInTheDocument();
     clearQuerySessions();
   });
 
-  it("shows Quick Query results in the Database grid and keeps the SQL draft with its table", async () => {
+  it("hosts parallel table data and SQL editor tabs in Database without losing state when switching", async () => {
+    clearQuerySessions();
     const platform = await mount();
     const run = vi.spyOn(platform, "executeReadonlyQuery").mockImplementation(({ queryId, sql }) => {
-      const quick = sql === "SELECT 42 AS answer;";
+      const custom = sql.includes("42 AS answer");
       return Promise.resolve({
-        queryId, columns: [{ name: quick ? "answer" : "id", databaseType: "INT" }],
-        rows: [[{ kind: "number", value: quick ? 42 : 7 }]], rowCount: 1, durationMs: 1, truncated: false, notices: [],
+        queryId, columns: [{ name: custom ? "answer" : "id", databaseType: "INT" }],
+        rows: [[{ kind: "number", value: custom ? 42 : 7 }]], rowCount: 1, durationMs: 1, truncated: false, notices: [],
       });
     });
     fireEvent.click(screen.getByRole("button", { name: "Load MySQL fixture" }));
@@ -270,63 +294,25 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     pickOrders();
     const table = within(await screen.findByRole("region", { name: "Table data" }));
     expect(await table.findByRole("cell", { name: "7" })).toBeVisible();
-    const resultGrid = () => table.getByRole("region", { name: "Query results" });
-    fireEvent.scroll(resultGrid(), { target: { scrollLeft: 80, scrollTop: 140 } });
-    let dock = within(screen.getByRole("region", { name: "Quick Query" }));
-    expect(screen.getByRole("region", { name: "Quick Query" }).parentElement).toHaveAttribute("data-docked");
-    expect(dock.getByRole("button", { name: "Quick Query" })).toHaveAttribute("aria-expanded", "true");
-    const editor = dock.getByRole<HTMLTextAreaElement>("textbox", { name: "SQL editor" });
-    expect(editor).toHaveValue("SELECT *\nFROM `public`.`orders`\nLIMIT 100;");
     expect(run).toHaveBeenCalledTimes(1);
-    const query = "SELECT 42 AS answer;";
-    const draft = `${query}\nSELECT 9;`;
-    fireEvent.change(editor, { target: { value: draft } });
-    editor.setSelectionRange(0, query.length);
-    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
-    expect(await table.findByRole("cell", { name: "42" })).toBeVisible();
-    expect(table.getByText("Quick Query results")).toBeVisible();
-    fireEvent.click(table.getByRole("button", { name: "Current SQL" }));
-    const statement = screen.getByRole("dialog", { name: "Current SQL" });
-    expect(statement).toHaveTextContent(query);
-    expect(statement).not.toHaveTextContent("SELECT 9;");
-    fireEvent.click(within(statement).getByRole("button", { name: "Close" }));
-    const placeQuickQuery = (name: string) => {
-      fireEvent.click(dock.getByRole("button", { name: "Position Quick Query" }));
-      fireEvent.click(screen.getByRole("menuitem", { name }));
-    };
-    placeQuickQuery("Float Quick Query");
-    expect(screen.getByRole("region", { name: "Quick Query" }).parentElement).not.toHaveAttribute("data-docked");
-    expect(table.getByRole("cell", { name: "42" })).toBeVisible();
-    expect(editor).toHaveValue(draft);
-    placeQuickQuery("Dock at Top");
-    expect(screen.getByRole("region", { name: "Quick Query" }).parentElement).toHaveAttribute("data-docked");
-    expect(table.getByRole("cell", { name: "42" })).toBeVisible();
-    fireEvent.scroll(resultGrid(), { target: { scrollLeft: 160, scrollTop: 280 } });
-    expect(dock.queryByRole("table")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("table")).toHaveLength(1);
-    expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ sourceId: "ddl-mySql", sql: query, rowLimit: 100 }), expect.any(Function));
-    expect(table.queryByRole("cell", { name: "7" })).not.toBeInTheDocument();
-    expect(table.queryByRole("button", { name: "Filter" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Database" })).toHaveAttribute("aria-pressed", "true");
-    fireEvent.keyDown(editor, { key: "Escape" });
-    expect(dock.getByRole("button", { name: "Quick Query" })).toHaveFocus();
-    expect(dock.queryByRole("textbox")).toBeNull();
-    expect(table.getByRole("cell", { name: "42" })).toBeVisible();
-    fireEvent.click(table.getByRole("button", { name: "Back to data" }));
-    expect(await table.findByRole("cell", { name: "7" })).toBeVisible();
-    await waitFor(() => expect(resultGrid()).toMatchObject({ scrollLeft: 80, scrollTop: 140 }));
-    expect(table.getByRole("button", { name: "Filter" })).toBeVisible();
 
-    const tree = within(screen.getByRole("region", { name: "Database structure" }));
-    fireEvent.change(tree.getByRole("searchbox"), { target: { value: "public.customers" } });
-    fireEvent.click(tree.getByRole("button", { name: /^customers/ }));
-    dock = within(screen.getByRole("region", { name: "Quick Query" }));
-    expect(dock.getByRole("textbox")).toHaveValue("SELECT *\nFROM `public`.`customers`\nLIMIT 100;");
-    expect(screen.queryByRole("cell", { name: "42" })).toBeNull();
-    pickOrders();
-    dock = within(screen.getByRole("region", { name: "Quick Query" }));
-    expect(dock.getByRole("textbox")).toHaveValue(draft);
-    await within(screen.getByRole("region", { name: "Table data" })).findByRole("cell", { name: "7" });
+    // Open a SQL tab alongside the orders table tab and execute a custom query.
+    fireEvent.click(screen.getByRole("button", { name: "New SQL" }));
+    const editor = await screen.findByRole("textbox", { name: "SQL editor" });
+    const editorView = EditorView.findFromDOM(editor)!;
+    const query = "SELECT 42 AS answer;";
+    act(() => editorView.dispatch({ changes: { from: 0, insert: query } }));
+    fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
+    expect(await screen.findByRole("cell", { name: "42" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Database" })).toHaveAttribute("aria-pressed", "true");
+    expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ sourceId: "ddl-mySql", sql: query, rowLimit: 100 }), expect.any(Function));
+
+    // Switch back to the orders table tab and then back to SQL 1; both retain their state.
+    fireEvent.click(screen.getByRole("tab", { name: "orders" }));
+    expect(await within(await screen.findByRole("region", { name: "Table data" })).findByRole("cell", { name: "7" })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "SQL 1" }));
+    expect(await screen.findByRole("cell", { name: "42" })).toBeVisible();
+    clearQuerySessions();
   });
 
   it("shows the correct MySQL column comment and copies the context row or field name", async () => {
@@ -372,10 +358,10 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       clipboard.restore();
     }
   });
-  it("keeps SQLite drafts when viewing table DDL and switching to Quick Query results", async () => {
+  it("keeps SQLite drafts when viewing table DDL and switching to a SQL tab", async () => {
     const clipboard = stubClipboard();
     try {
-      const platform = await mount();
+      const platform = await mount({ globalReadOnly: false });
       const ddl = 'CREATE TABLE "orders" ("id" INTEGER PRIMARY KEY, "customer_id" TEXT);';
       const readDdl = vi.spyOn(platform, "readTableDdl").mockResolvedValue(ddl);
       const readQuery = vi.spyOn(platform, "executeReadonlyQuery").mockImplementation(({ queryId }) => Promise.resolve({
@@ -438,15 +424,15 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Update Statement" }));
       expect(clipboard.writeText).toHaveBeenLastCalledWith(`UPDATE "main"."orders" SET "id" = 2, "customer_id" = 'O''Reilly' WHERE "id" = 1;`);
       expect(workspace.getByText("Pending changes: 1")).toBeVisible();
-      const dock = within(screen.getByRole("region", { name: "Quick Query" }));
-      fireEvent.change(dock.getByRole("textbox"), { target: { value: "SELECT 42 AS answer;" } });
-      fireEvent.click(dock.getByRole("button", { name: "Run" }));
-      await screen.findByRole("cell", { name: "42" });
-      const results = within(screen.getByRole("region", { name: "Table data" }));
-      expect(results.getByRole("cell", { name: "42" })).toBeVisible();
-      expect(screen.getAllByRole("table")).toHaveLength(1);
+
+      // Open a parallel SQL tab, run a query, and switch back to the dirty SQLite table tab.
+      fireEvent.click(screen.getByRole("button", { name: "New SQL" }));
+      const sqlEditor = await screen.findByRole("textbox", { name: "SQL editor" });
+      act(() => EditorView.findFromDOM(sqlEditor)!.dispatch({ changes: { from: 0, insert: "SELECT 42 AS answer;" } }));
+      fireEvent.click(screen.getByRole("button", { name: /^Run/ }));
+      expect(await screen.findByRole("cell", { name: "42" })).toBeVisible();
       expect(readQuery).toHaveBeenCalledTimes(1);
-      fireEvent.click(results.getByRole("button", { name: "Back to data" }));
+      fireEvent.click(screen.getByRole("tab", { name: "orders" }));
       expect(workspace.getByText("Pending changes: 1")).toBeVisible();
       expect(workspace.getByRole("textbox", { name: "customer_id" })).toHaveValue("O'Reilly");
     } finally {
@@ -507,7 +493,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value(this: HTMLDialogElement) { this.open = false; } });
     clearQuerySessions();
     try {
-      const platform = await mount();
+      const platform = await mount({ globalReadOnly: false });
       const schema = snapshot.schemas[0];
       const capture: CaptureSnapshotResult = {
         snapshot: { ...snapshot, id: "ddl-refreshed", capturedAt: "2099-01-01T00:00:00Z",
@@ -520,7 +506,8 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
         .mockResolvedValueOnce({ kind: "outcomeUnknown" });
       const query = vi.spyOn(platform, "executeReadonlyQuery");
       fireEvent.click(screen.getByRole("button", { name: `Load ${engine} fixture` }));
-      fireEvent.click(screen.getByRole("button", { name: "Query" }));
+      fireEvent.click(screen.getByRole("button", { name: "Database" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
       const workspace = await screen.findByRole("region", { name: "Query workspace" });
       expect(within(workspace).getByText(`Write a SELECT query or one ${engine} DDL statement…`)).toBeVisible();
       const editor = EditorView.findFromDOM(workspace.querySelector<HTMLElement>(".cm-editor")!)!;
@@ -556,7 +543,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       expect(await screen.findByText("Schema change committed. The model has been refreshed.")).toBeVisible();
       expect(ddl).toHaveBeenCalledExactlyOnceWith({ databaseType: profile.databaseType, sourceId: profile.id, ...target, sql: selected });
       expect(query).not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: "Query" })).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("button", { name: "Database" })).toHaveAttribute("aria-pressed", "true");
       const tree = within(screen.getByRole("region", { name: "Database structure" }));
       fireEvent.change(tree.getByRole("searchbox"), { target: { value: "ddl_example" } });
       expect(tree.getByRole("button", { name: /^ddl_example/ })).toBeVisible();
@@ -581,7 +568,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     }
   });
   it("opens SQLite in Database and keeps all drafts until one batch is saved", async () => {
-    const platform = await mount();
+    const platform = await mount({ globalReadOnly: false });
     const initial: SqliteTableData = {
       version: "table-version",
       statement: 'SELECT "label" FROM main."orders" LIMIT 101',
@@ -599,7 +586,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     const readOnly = vi.spyOn(platform, "executeReadonlyQuery");
     fireEvent.click(screen.getByRole("button", { name: "Load SQLite fixture" }));
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
-    expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Model", "Database", "Query", "Agents"]);
+    expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Agents", "Model", "Database"]);
     const tree = within(screen.getByRole("region", { name: "Database structure" }));
     fireEvent.change(tree.getByRole("searchbox"), { target: { value: "main.orders" } });
     fireEvent.click(tree.getByRole("button", { name: /^orders/ }));
@@ -690,7 +677,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
   it("releases clean SQLite editors when switching tables and keeps editors with drafts", async () => {
-    const platform = await mount();
+    const platform = await mount({ globalReadOnly: false });
     vi.spyOn(platform, "loadSqliteTable").mockImplementation(({ table }) => Promise.resolve({
       version: "fixture",
       columns: [{ name: "label", declaredType: "TEXT", generated: false, primaryKey: false }],
@@ -722,7 +709,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
   });
 
   it("keeps off-page changes tied to their original rows across sorting and filtering", async () => {
-    const platform = await mount();
+    const platform = await mount({ globalReadOnly: false });
     const data: SqliteTableData = {
       version: "version",
       columns: [{ name: "label", declaredType: "TEXT", generated: false, primaryKey: false }],
@@ -832,7 +819,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       expect(query).toHaveBeenCalledOnce();
       expect(query).toHaveBeenCalledWith(expect.objectContaining({ sourceId: reportSnapshot.sourceId, rowLimit: 101, tableBrowse: true,
         sql: 'SELECT *, CAST("id" AS TEXT) AS "__nodal_cursor_0"\nFROM "public"."orders"\nORDER BY "id" ASC\nLIMIT 101;' }), expect.any(Function));
-      fireEvent.click(screen.getByRole("button", { name: "Query" }));
+      fireEvent.click(screen.getByRole("tab", { name: "SQL 1" }));
       const queryWorkspace = await screen.findByRole("region", { name: /Query workspace/i });
       expect(queryWorkspace.querySelector(".cm-content")).toHaveTextContent("SELECT 42;");
       expect(within(queryWorkspace).getByRole("combobox", { name: "Row limit" })).toHaveValue("500");
@@ -1354,9 +1341,9 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
 
     cleanup();
     await mount();
-    loadSource();
     load.mockClear();
     query.mockClear();
+    loadSource();
     const restored = await openTable("orders");
     expect(header(restored, "id")).toHaveAttribute("aria-sort", "descending");
     if (engine === "SQLite") {
@@ -1492,9 +1479,9 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
 
     cleanup();
     await mount();
-    loadSource();
     load.mockClear();
     query.mockClear();
+    loadSource();
     const restored = openFilters(await openTable("orders"), "Filter (1)");
     expect(restored.getByRole("combobox", { name: "Match conditions" })).toHaveValue("any");
     expect(restored.getByRole("searchbox", { name: "End value" })).toHaveValue("8");
@@ -1797,5 +1784,31 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     await act(async () => { fail(new Error("Local storage unavailable")); await Promise.resolve(); });
     await waitFor(() => expect(screen.getByTestId("navigation-ready")).toHaveTextContent("true"));
     expect(screen.getByTestId("locate-request")).toHaveTextContent("public.orders");
+  });
+
+  it("displays prominent PROD and RO badges in the topbar for a production read-only-locked profile", async () => {
+    const platform = getPlatform();
+    const prodProfile: DataSourceProfile = {
+      id: reportSnapshot.sourceId,
+      displayName: "RDS Prod",
+      databaseType: "postgreSql",
+      database: reportSnapshot.database.name,
+      host: "prod.db.internal",
+      port: 5432,
+      username: "readonly",
+      sslMode: "require",
+      environment: "production",
+      readOnlyLock: true,
+      createdAt: reportSnapshot.capturedAt,
+      updatedAt: reportSnapshot.capturedAt,
+    };
+    vi.spyOn(platform, "listDataSources").mockResolvedValue([prodProfile]);
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Load navigation fixture" }));
+
+    const safety = await screen.findByTestId("topbar-connection-safety");
+    expect(within(safety).getByText("PROD")).toBeVisible();
+    expect(within(safety).getByText("RO")).toBeVisible();
+    expect(safety.closest("header.topbar")).toHaveAttribute("data-connection-environment", "production");
   });
 });

@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt::Write, time::Duration};
 use schema_model::{
     ColumnDefinition, DatabaseInfo, DatabaseSnapshot, DatabaseType, ForeignKeyDefinition,
     IdentityKind, IndexDefinition, MatchType, ObjectKey, PrimaryKeyDefinition, ReferentialAction,
-    SchemaDefinition, TableDefinition, TableKind, ViewDefinition,
+    SchemaDefinition, TableDefinition, TableKind, ViewDefinition, ViewMetadata,
 };
 use sqlx::{
     MySqlPool, Row,
@@ -447,8 +447,23 @@ async fn load_views(
     connection: &mut sqlx::MySqlConnection,
     schema: &mut SchemaDefinition,
 ) -> Result<(), MySqlAdapterError> {
-    let rows=sqlx::query("SELECT TABLE_NAME AS table_name, VIEW_DEFINITION AS view_definition FROM information_schema.views WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME").fetch_all(&mut *connection).await?;
+    let rows = sqlx::query(
+        "SELECT TABLE_NAME AS table_name, VIEW_DEFINITION AS view_definition, \
+         DEFINER AS definer, SECURITY_TYPE AS security_type, CHECK_OPTION AS check_option \
+         FROM information_schema.views WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
     for row in rows {
+        let definer = row
+            .try_get::<Option<String>, _>("definer")?
+            .and_then(non_empty);
+        let sql_security = row
+            .try_get::<Option<String>, _>("security_type")?
+            .and_then(non_empty);
+        let check_option = row
+            .try_get::<Option<String>, _>("check_option")?
+            .and_then(non_empty);
         schema.views.push(ViewDefinition {
             indexes: Vec::new(),
             key: ObjectKey::new(
@@ -459,6 +474,14 @@ async fn load_views(
             definition: row.try_get("view_definition")?,
             materialized: false,
             comment: None,
+            view_meta: Some(ViewMetadata {
+                algorithm: Some("UNDEFINED".into()),
+                definer,
+                sql_security,
+                check_option,
+                security_invoker: None,
+                security_barrier: None,
+            }),
         });
     }
     Ok(())

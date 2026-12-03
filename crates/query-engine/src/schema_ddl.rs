@@ -8,7 +8,7 @@ use sqlx::{AssertSqlSafe, MySqlPool, PgPool};
 use std::time::Duration;
 
 const SQL_LIMIT: usize = 256 * 1024;
-const WIRE_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const WIRE_TIMEOUT: Duration = Duration::from_secs(35);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -23,12 +23,32 @@ pub enum DdlError {
     Unsupported,
     #[error("MySQL DDL cannot contain executable comments or optimizer hints.")]
     MySqlComment,
+    #[error("{0}")]
+    Validation(String),
     #[error("Could not execute DDL: {0}")]
     Database(String),
     #[error("The database did not finish the statement before the deadline.")]
     Timeout,
     #[error("The server did not confirm the outcome. Refresh the schema before retrying.")]
     OutcomeUnknown,
+}
+
+impl DdlError {
+    /// Returns a strictly sanitized static error category suitable for local audit logs,
+    /// guaranteed never to contain raw database error messages or application row values.
+    #[must_use]
+    pub const fn audit_message(&self) -> &'static str {
+        match self {
+            Self::SingleStatement
+            | Self::Parse(_)
+            | Self::Unsupported
+            | Self::MySqlComment
+            | Self::Validation(_) => "Validation error",
+            Self::Database(_) => "Database error",
+            Self::Timeout => "Timed out",
+            Self::OutcomeUnknown => "Outcome unknown",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -136,14 +156,14 @@ fn validate(sql: &str, target: Target<'_>) -> Result<(), DdlError> {
     }
 }
 
-fn database_error(error: &sqlx::Error) -> DdlError {
+pub(crate) fn database_error(error: &sqlx::Error) -> DdlError {
     DdlError::Database(error.as_database_error().map_or_else(
         || "The database connection did not complete the operation.".into(),
         |database| database.message().chars().take(400).collect(),
     ))
 }
 
-fn after_dispatch(error: &sqlx::Error) -> DdlError {
+pub(crate) fn after_dispatch(error: &sqlx::Error) -> DdlError {
     if error.as_database_error().is_some() {
         database_error(error)
     } else {
@@ -270,5 +290,21 @@ mod tests {
             ),
             Err(DdlError::MySqlComment)
         ));
+    }
+
+    #[test]
+    fn audit_message_never_exposes_raw_database_error_details() {
+        let secret = "SSN-999-88-7777";
+        let db_err = DdlError::Database(format!("Duplicate entry '{secret}' for key 'ssn_idx'"));
+        assert_eq!(db_err.audit_message(), "Database error");
+        assert!(!db_err.audit_message().contains(secret));
+        assert!(db_err.to_string().contains(secret));
+
+        assert_eq!(
+            DdlError::Validation(format!("bad {secret}")).audit_message(),
+            "Validation error"
+        );
+        assert_eq!(DdlError::Timeout.audit_message(), "Timed out");
+        assert_eq!(DdlError::OutcomeUnknown.audit_message(), "Outcome unknown");
     }
 }

@@ -24,6 +24,17 @@
   background: var(--ds-sidebar);
 }
 
+.topbar[data-connection-environment="production"] {
+  border-bottom-color: color-mix(in srgb, var(--ds-danger) 65%, var(--ds-separator));
+}
+
+.topbar-connection-safety {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--ds-toolbar-height);
+  padding-inline: var(--ds-space-1);
+}
+
 .topbar[data-code-workspace] > .runtime-actions { grid-column: -2; justify-self: end; }
 
 .segmented {

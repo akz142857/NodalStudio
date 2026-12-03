@@ -3,8 +3,12 @@ compile_error!("Syntax-only builds cannot enable the full Code extension host.")
 #[cfg(all(not(target_os = "macos"), feature = "code-extensions"))]
 compile_error!("The full Code extension host is supported only on macOS.");
 
+mod mysql_events;
+mod network_table_edit;
+mod object_ddl;
 mod schema_ddl;
 mod sqlite_source;
+mod write_guard;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -147,13 +151,23 @@ const CLOUD_REFRESH_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.cloud.re
 const AI_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.ai";
 const RETIRED_MODEL_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.model";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveQueryKind {
+    Read,
+    Write,
+}
+
+type ActiveQueryEntry = (Uuid, CancellationToken, ActiveQueryKind);
+
 #[derive(Clone)]
 struct AppState {
     store: LocalSnapshotStore,
     ai_limiter: Arc<Semaphore>,
     snapshot_captures: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
     cloud_operations: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
-    active_queries: Arc<Mutex<HashMap<Uuid, (Uuid, CancellationToken)>>>,
+    active_queries: Arc<Mutex<HashMap<Uuid, ActiveQueryEntry>>>,
+    write_gates: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
+    global_read_only: write_guard::GlobalReadOnlyState,
     sessions: ConnectionSessions,
 }
 
@@ -276,6 +290,10 @@ struct SaveDataSourceInput {
     ssl_mode: SslMode,
     #[serde(default)]
     security: schema_model::ConnectionSecurity,
+    #[serde(default)]
+    environment: Option<schema_model::ConnectionEnvironment>,
+    #[serde(default)]
+    read_only_lock: bool,
 }
 
 impl SaveDataSourceInput {
@@ -1049,6 +1067,8 @@ async fn save_data_source_using(
             // A name edit also works for an imported model with no local file binding.
             let mut profile = previous.clone();
             profile.display_name = input.display_name.trim().to_owned();
+            profile.environment = input.environment;
+            profile.read_only_lock = input.read_only_lock;
             profile.updated_at = now;
             state
                 .store
@@ -1104,7 +1124,51 @@ async fn save_data_source_using(
         previous.rollback()?;
         return Err(safe_store_error(error));
     }
+    if profile.is_server_connection() {
+        propagate_server_safety_to_children(state, &profile, now).await?;
+    }
     Ok(profile)
+}
+
+async fn propagate_server_safety_to_children(
+    state: &AppState,
+    server: &DataSourceProfile,
+    updated_at: chrono::DateTime<Utc>,
+) -> Result<(), String> {
+    let child_ids: Vec<Uuid> = state
+        .store
+        .list_data_sources()
+        .await
+        .map_err(safe_store_error)?
+        .into_iter()
+        .filter(|candidate| candidate.server_source_id == Some(server.id))
+        .map(|child| child.id)
+        .collect();
+    for child_id in child_ids {
+        let _child_operation = acquire_cloud_operation(state, child_id).await?;
+        let Some(mut child) = state
+            .store
+            .get_data_source(child_id)
+            .await
+            .map_err(safe_store_error)?
+        else {
+            continue;
+        };
+        if child.server_source_id == Some(server.id)
+            && (child.environment != server.environment
+                || child.read_only_lock != server.read_only_lock)
+        {
+            child.environment = server.environment;
+            child.read_only_lock = server.read_only_lock;
+            child.updated_at = updated_at;
+            state
+                .store
+                .save_data_source(&child)
+                .await
+                .map_err(safe_store_error)?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1359,6 +1423,8 @@ fn data_source_profile_from_input(
         server_source_id: None,
         sqlite: input.sqlite.clone(),
         connection_sync: None,
+        environment: input.environment,
+        read_only_lock: input.read_only_lock,
         id,
         display_name: input.display_name.trim().to_owned(),
         host: if input.database_type == DatabaseType::Sqlite {
@@ -1487,6 +1553,15 @@ async fn snapshot_capture_gate(state: &AppState, source_id: Uuid) -> Arc<Semapho
     let mut captures = state.snapshot_captures.lock().await;
     Arc::clone(
         captures
+            .entry(source_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(1))),
+    )
+}
+
+pub(crate) async fn source_write_gate(state: &AppState, source_id: Uuid) -> Arc<Semaphore> {
+    let mut gates = state.write_gates.lock().await;
+    Arc::clone(
+        gates
             .entry(source_id)
             .or_insert_with(|| Arc::new(Semaphore::new(1))),
     )
@@ -2430,6 +2505,8 @@ pub fn run() {
                 snapshot_captures: Arc::new(Mutex::new(HashMap::new())),
                 cloud_operations: Arc::new(Mutex::new(HashMap::new())),
                 active_queries: Arc::new(Mutex::new(HashMap::new())),
+                write_gates: Arc::new(Mutex::new(HashMap::new())),
+                global_read_only: write_guard::GlobalReadOnlyState::new(true),
             });
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
@@ -2629,6 +2706,8 @@ pub fn run() {
                 capture_postgres_snapshot,
                 execute_readonly_query,
                 execute_table_preview_query,
+                classify_sql_statement,
+                execute_write_sql,
                 table_ddl::read_table_ddl,
                 table_row_counts::read_table_row_counts,
                 sqlite_source::load_sqlite_table,
@@ -2636,10 +2715,21 @@ pub fn run() {
                 sqlite_source::save_sqlite_table,
                 sqlite_source::execute_sqlite_ddl,
                 schema_ddl::execute_network_ddl,
+                mysql_events::execute_mysql_event_ddl,
+                mysql_events::get_mysql_event_scheduler_status,
+                object_ddl::execute_view_ddl,
+                object_ddl::execute_routine_ddl,
+                network_table_edit::fetch_network_table_row,
+                network_table_edit::preview_network_table_changes,
+                network_table_edit::save_network_table_changes,
                 cancel_query,
                 list_query_history,
                 delete_query_history,
                 clear_query_history,
+                write_guard::get_global_database_read_only,
+                write_guard::set_global_database_read_only,
+                write_guard::list_write_audit_log,
+                write_guard::clear_write_audit_log,
                 list_snapshots,
                 list_recent_snapshot_ids,
                 get_snapshot,
@@ -2921,6 +3011,8 @@ mod tests {
             database_type: DatabaseType::PostgreSql,
             ssl_mode: SslMode::Prefer,
             security: schema_model::ConnectionSecurity::default(),
+            environment: None,
+            read_only_lock: false,
         };
         assert!(validate_connection_input(&input).is_err());
     }
@@ -2941,6 +3033,8 @@ mod tests {
             database_type: DatabaseType::PostgreSql,
             ssl_mode: SslMode::Prefer,
             security: schema_model::ConnectionSecurity::default(),
+            environment: None,
+            read_only_lock: false,
         };
         assert!(validate_connection_profile_input(&input).is_ok());
         assert!(validate_connection_input(&input).is_err());
@@ -2955,6 +3049,8 @@ mod tests {
             snapshot_captures: Arc::default(),
             cloud_operations: Arc::default(),
             active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: write_guard::GlobalReadOnlyState::new(false),
             sessions: ConnectionSessions::default(),
         };
         let id = Uuid::new_v4();
@@ -2972,6 +3068,8 @@ mod tests {
             database_type: DatabaseType::PostgreSql,
             ssl_mode: SslMode::Require,
             security: schema_model::ConnectionSecurity::default(),
+            environment: None,
+            read_only_lock: false,
         };
         let now = Utc::now();
         let mut profile = data_source_profile_from_input(&input, id, now, now);
@@ -2989,6 +3087,88 @@ mod tests {
             state.store.get_data_source(id).await.unwrap(),
             Some(profile)
         );
+    }
+
+    #[tokio::test]
+    async fn server_safety_updates_propagate_to_child_databases() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let state = AppState {
+            store,
+            ai_limiter: Arc::new(Semaphore::new(1)),
+            snapshot_captures: Arc::default(),
+            cloud_operations: Arc::default(),
+            active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: write_guard::GlobalReadOnlyState::new(false),
+            sessions: ConnectionSessions::default(),
+        };
+        let initial_time = Utc::now() - chrono::Duration::minutes(5);
+        let server_id = Uuid::new_v4();
+        let server = DataSourceProfile {
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment: Some(schema_model::ConnectionEnvironment::Production),
+            read_only_lock: true,
+            id: server_id,
+            display_name: "RDS Prod".into(),
+            host: "rds.prod.internal".into(),
+            port: 3306,
+            database: String::new(),
+            username: "admin".into(),
+            database_type: DatabaseType::MySql,
+            ssl_mode: SslMode::Require,
+            security: schema_model::ConnectionSecurity::default(),
+            created_at: initial_time,
+            updated_at: initial_time,
+        };
+        let child = DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: "RDS Prod · orders".into(),
+            database: "orders".into(),
+            server_source_id: Some(server_id),
+            environment: Some(schema_model::ConnectionEnvironment::Development),
+            read_only_lock: false,
+            ..server.clone()
+        };
+        let unrelated = DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: "Local Dev".into(),
+            database: "dev".into(),
+            server_source_id: None,
+            environment: Some(schema_model::ConnectionEnvironment::Development),
+            read_only_lock: false,
+            ..server.clone()
+        };
+        state.store.save_data_source(&server).await.unwrap();
+        state.store.save_data_source(&child).await.unwrap();
+        state.store.save_data_source(&unrelated).await.unwrap();
+
+        let propagated_at = Utc::now();
+        propagate_server_safety_to_children(&state, &server, propagated_at)
+            .await
+            .unwrap();
+
+        let refreshed_child = state
+            .store
+            .get_data_source(child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refreshed_child.environment,
+            Some(schema_model::ConnectionEnvironment::Production)
+        );
+        assert!(refreshed_child.read_only_lock);
+        assert_eq!(refreshed_child.updated_at, propagated_at);
+
+        let refreshed_unrelated = state
+            .store
+            .get_data_source(unrelated.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed_unrelated, unrelated);
     }
 
     #[tokio::test]

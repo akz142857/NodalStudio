@@ -38,15 +38,7 @@ pub(crate) async fn effective_settings(
     } else {
         None
     };
-    let mut policy = store
-        .get_organization_policy()
-        .await
-        .map_err(safe_store_error)?;
-    if policy.expires_at.as_deref().is_some_and(|value| {
-        chrono::DateTime::parse_from_rfc3339(value).is_ok_and(|expires| expires <= Utc::now())
-    }) {
-        policy = OrganizationPolicy::default();
-    }
+    let policy = crate::write_guard::active_organization_policy(store).await?;
     Ok(apply_settings_layers(app, source, project, &policy))
 }
 
@@ -63,11 +55,7 @@ pub(crate) async fn update_app_settings(
         .save_app_settings(&settings)
         .await
         .map_err(safe_store_error)?;
-    let policy = state
-        .store
-        .get_organization_policy()
-        .await
-        .map_err(safe_store_error)?;
+    let policy = crate::write_guard::active_organization_policy(&state.store).await?;
     let effective = apply_policy(settings, None, &policy);
     state.notify_offline(effective.app.privacy.offline_mode);
     Ok(effective)
@@ -91,11 +79,7 @@ pub(crate) async fn update_data_source_settings(
         .get_app_settings()
         .await
         .map_err(safe_store_error)?;
-    let policy = state
-        .store
-        .get_organization_policy()
-        .await
-        .map_err(safe_store_error)?;
+    let policy = crate::write_guard::active_organization_policy(&state.store).await?;
     Ok(apply_policy(app, Some(settings), &policy))
 }
 
@@ -129,7 +113,11 @@ pub(crate) async fn update_organization_policy(
         .get_app_settings()
         .await
         .map_err(safe_store_error)?;
-    let effective = apply_policy(app, None, &policy);
+    let active_policy = crate::write_guard::active_organization_policy(&state.store).await?;
+    if active_policy.force_database_read_only {
+        state.global_read_only.set_locked(true);
+    }
+    let effective = apply_policy(app, None, &active_policy);
     state.notify_offline(effective.app.privacy.offline_mode);
     Ok(effective)
 }
@@ -190,6 +178,10 @@ pub(crate) async fn refresh_organization_policy(
         .save_organization_policy(&policy)
         .await
         .map_err(safe_store_error)?;
+    let active_policy = crate::write_guard::active_organization_policy(&state.store).await?;
+    if active_policy.force_database_read_only {
+        state.global_read_only.set_locked(true);
+    }
     let effective = effective_settings(&state.store, Some(input.source_id)).await?;
     state.notify_offline(effective.app.privacy.offline_mode);
     Ok(effective)

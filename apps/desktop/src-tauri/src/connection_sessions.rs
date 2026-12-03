@@ -200,18 +200,20 @@ impl ConnectionSessions {
         }
         let pool = match profile.database_type {
             DatabaseType::MySql => {
-                let options = mysql_connection_options_from_profile(profile, password)
+                let mut options = mysql_connection_options_from_profile(profile, password)
                     .with_socket(route.tunnel.mysql_socket())
                     .with_connect_timeout(timeout);
+                options.max_connections = 6;
                 mysql_adapter::connect_reusable(&options)
                     .await
                     .map(DatabasePool::MySql)
                     .map_err(connection_diagnostics::mysql)
             }
             DatabaseType::PostgreSql => {
-                let options = connection_options_from_profile(profile, password)
+                let mut options = connection_options_from_profile(profile, password)
                     .with_socket(route.tunnel.postgres_socket())
                     .with_connect_timeout(timeout);
+                options.max_connections = 6;
                 let result = if profile.is_server_connection() {
                     connect_postgres_maintenance(&options).await
                 } else {

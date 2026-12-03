@@ -3,7 +3,7 @@ import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n } from "../i18n";
 import type { ModelTableChange } from "../graph/model-table-changes";
 import type { DatabaseSnapshot, NodalStudioPlatform, RuntimeInfo, SchemaChangeSet, SchemaOperation } from "../platform";
-import { changeLabel, operationProperties, PROPERTY_LABELS, propertyValue } from "./schema-change-details";
+import { changeLabel, operationProperties, propertyLabel, propertyValue } from "./schema-change-details";
 import { useComparisonSnapshot } from "./use-comparison-snapshot";
 import "./model-table-changes.css";
 
@@ -77,7 +77,7 @@ function ModelOperationValues({ operation, before, after }: {
       ? value.join(", ") : propertyValue(value, t, key);
   if (left && right && changed.length) return <div className="model-table-property-changes">
     {changed.map((key) => <div key={key}>
-      <small>{translateUiLabel(PROPERTY_LABELS[key] ?? changeLabel(key), t)}</small>
+      <small>{propertyLabel(key, operation.object.kind, t)}</small>
       <dl className="model-table-change-values">
         <div><dt>{t("business.beforeDetail")}</dt><dd>{formatValue(left[key], key)}</dd></div>
         <div><dt>{t("business.after")}</dt><dd>{formatValue(right[key], key)}</dd></div>

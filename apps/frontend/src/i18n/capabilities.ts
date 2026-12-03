@@ -182,6 +182,30 @@ export const capabilityMessages = {
       "web-mysql": "capabilities.readOnlyQuery.webPostgres.scope"
     }
   },
+  "controlled-write-sql": {
+    "name": "capabilities.controlledWriteSql.name",
+    "category": "capabilities.databaseConnection.category",
+    "targets": {
+      "desktop-sqlite": "capabilities.controlledWriteSql.desktopSqlite.scope",
+      "web-sqlite": "capabilities.controlledWriteSql.web.scope",
+      "desktop-postgres": "capabilities.controlledWriteSql.desktopPostgres.scope",
+      "desktop-mysql": "capabilities.controlledWriteSql.desktopMysql.scope",
+      "web-postgres": "capabilities.controlledWriteSql.web.scope",
+      "web-mysql": "capabilities.controlledWriteSql.web.scope"
+    }
+  },
+  "database-workbench": {
+    "name": "capabilities.databaseWorkbench.name",
+    "category": "capabilities.databaseConnection.category",
+    "targets": {
+      "desktop-sqlite": "capabilities.databaseWorkbench.desktop.scope",
+      "web-sqlite": "capabilities.databaseWorkbench.web.scope",
+      "desktop-postgres": "capabilities.databaseWorkbench.desktop.scope",
+      "desktop-mysql": "capabilities.databaseWorkbench.desktop.scope",
+      "web-postgres": "capabilities.databaseWorkbench.web.scope",
+      "web-mysql": "capabilities.databaseWorkbench.web.scope"
+    }
+  },
   "event-trigger": {
     "name": "capabilities.eventTrigger.name",
     "category": "capabilities.databaseConnection.category",
@@ -272,8 +296,8 @@ export const capabilityMessages = {
     "targets": {
       "desktop-sqlite": "capabilities.tableEdit.sqlite",
       "web-sqlite": "capabilities.tableEdit.other",
-      "desktop-postgres": "capabilities.tableEdit.other",
-      "desktop-mysql": "capabilities.tableEdit.other",
+      "desktop-postgres": "capabilities.tableEdit.postgres",
+      "desktop-mysql": "capabilities.tableEdit.mysql",
       "web-postgres": "capabilities.tableEdit.other",
       "web-mysql": "capabilities.tableEdit.other"
     }

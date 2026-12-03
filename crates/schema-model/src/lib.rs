@@ -91,6 +91,14 @@ pub struct SqliteFile {
     pub access_directory: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionEnvironment {
+    Production,
+    Staging,
+    Development,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataSourceProfile {
@@ -101,6 +109,10 @@ pub struct DataSourceProfile {
     /// Local provenance for a database opened from a saved server connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_source_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<ConnectionEnvironment>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_lock: bool,
     pub id: Uuid,
     pub display_name: String,
     pub host: String,
@@ -589,6 +601,47 @@ pub enum ConstraintType {
     Exclusion,
 }
 
+/// Structured metadata for a `MySQL` scheduled event (`information_schema.EVENTS`).
+///
+/// `body` preserves SQL `NULL` as `None` when the inspecting account lacks privileges to
+/// read `EVENT_DEFINITION`; never coerce `NULL` to an empty string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MySqlEventMetadata {
+    pub definer: String,
+    pub status: String,
+    pub on_completion: String,
+    pub schedule_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<String>,
+    pub time_zone: String,
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// Structured optional metadata for a stored function or procedure.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deterministic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_data_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
 /// Catalog-visible executable object; NULL definition means unavailable, never empty SQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -601,6 +654,10 @@ pub struct ProgramDefinition {
     pub owner: String,
     pub table: Option<ObjectKey>,
     pub enabled: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_meta: Option<MySqlEventMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_meta: Option<RoutineMetadata>,
 }
 
 /// A dependency confirmed by database metadata, not guessed from SQL text.
@@ -609,6 +666,24 @@ pub struct ProgramDefinition {
 pub struct ObjectDependency {
     pub source: ObjectKey,
     pub target: ObjectKey,
+}
+
+/// Structured optional metadata for a database view (`PostgreSQL` `reloptions` or `MySQL` `information_schema.views`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_security: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_option: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_invoker: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_barrier: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +695,8 @@ pub struct ViewDefinition {
     pub definition: String,
     pub materialized: bool,
     pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_meta: Option<ViewMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,5 +840,173 @@ mod tests {
             serde_json::to_value(DatabaseType::Sqlite).unwrap(),
             "sqlite"
         );
+    }
+
+    #[test]
+    fn connection_safety_fields_default_for_legacy_json_and_omit_defaults_on_serialize() {
+        let legacy = serde_json::json!({
+            "id": Uuid::nil(),
+            "displayName": "Legacy Prod",
+            "host": "db.internal",
+            "port": 5432,
+            "database": "app",
+            "username": "reader",
+            "databaseType": "postgreSql",
+            "sslMode": "require",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        let mut profile: DataSourceProfile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(profile.environment, None);
+        assert!(!profile.read_only_lock);
+
+        let serialized_default = serde_json::to_value(&profile).unwrap();
+        assert!(serialized_default.get("environment").is_none());
+        assert!(serialized_default.get("readOnlyLock").is_none());
+
+        profile.environment = Some(ConnectionEnvironment::Production);
+        profile.read_only_lock = true;
+        let serialized_explicit = serde_json::to_value(&profile).unwrap();
+        assert_eq!(serialized_explicit["environment"], "production");
+        assert_eq!(serialized_explicit["readOnlyLock"], true);
+
+        let roundtripped: DataSourceProfile = serde_json::from_value(serialized_explicit).unwrap();
+        assert_eq!(roundtripped, profile);
+
+        assert_eq!(
+            serde_json::to_value(ConnectionEnvironment::Staging).unwrap(),
+            "staging"
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionEnvironment::Development).unwrap(),
+            "development"
+        );
+    }
+
+    #[test]
+    fn program_definition_event_meta_preserves_legacy_json_and_nullable_body() {
+        let legacy = serde_json::json!({
+            "key": { "kind": "event", "schema": "app", "name": "daily_rollup" },
+            "definition": "-- Schedule: EVERY 1 DAY\n-- Time zone: +08:00 · On completion: PRESERVE",
+            "arguments": "",
+            "language": "SQL",
+            "resultType": null,
+            "owner": "admin@%",
+            "table": null,
+            "enabled": "ENABLED"
+        });
+        let mut program: ProgramDefinition = serde_json::from_value(legacy).unwrap();
+        assert!(program.event_meta.is_none());
+
+        let serialized_legacy = serde_json::to_value(&program).unwrap();
+        assert!(serialized_legacy.get("eventMeta").is_none());
+
+        program.event_meta = Some(MySqlEventMetadata {
+            definer: "admin@%".into(),
+            status: "ENABLED".into(),
+            on_completion: "PRESERVE".into(),
+            schedule_type: "RECURRING".into(),
+            execute_at: None,
+            interval_value: Some("1".into()),
+            interval_field: Some("DAY".into()),
+            starts: Some("2026-01-01 00:00:00".into()),
+            ends: None,
+            time_zone: "+08:00".into(),
+            comment: "Nightly rollup".into(),
+            body: None,
+        });
+        let serialized_without_body = serde_json::to_value(&program).unwrap();
+        let meta_json = &serialized_without_body["eventMeta"];
+        assert_eq!(meta_json["definer"], "admin@%");
+        assert_eq!(meta_json["scheduleType"], "RECURRING");
+        assert_eq!(meta_json["intervalValue"], "1");
+        assert_eq!(meta_json["intervalField"], "DAY");
+        assert!(meta_json.get("executeAt").is_none());
+        assert!(meta_json.get("ends").is_none());
+        assert!(meta_json.get("body").is_none());
+
+        let roundtripped_null_body: ProgramDefinition =
+            serde_json::from_value(serialized_without_body).unwrap();
+        assert_eq!(roundtripped_null_body, program);
+        assert_eq!(
+            roundtripped_null_body
+                .event_meta
+                .as_ref()
+                .and_then(|meta| meta.body.as_deref()),
+            None
+        );
+
+        if let Some(meta) = program.event_meta.as_mut() {
+            meta.body = Some("BEGIN CALL run_rollup(); END".into());
+        }
+        let serialized_with_body = serde_json::to_value(&program).unwrap();
+        assert_eq!(
+            serialized_with_body["eventMeta"]["body"],
+            "BEGIN CALL run_rollup(); END"
+        );
+        let roundtripped_with_body: ProgramDefinition =
+            serde_json::from_value(serialized_with_body).unwrap();
+        assert_eq!(roundtripped_with_body, program);
+    }
+
+    #[test]
+    fn view_meta_and_routine_meta_preserve_legacy_json_and_roundtrip() {
+        let legacy_view = serde_json::json!({
+            "key": { "kind": "view", "schema": "public", "name": "active_users" },
+            "definition": "SELECT id FROM users WHERE active = true",
+            "materialized": false,
+            "comment": null
+        });
+        let mut view: ViewDefinition = serde_json::from_value(legacy_view).unwrap();
+        assert!(view.view_meta.is_none());
+        let serialized_legacy_view = serde_json::to_value(&view).unwrap();
+        assert!(serialized_legacy_view.get("viewMeta").is_none());
+
+        view.view_meta = Some(ViewMetadata {
+            algorithm: Some("MERGE".into()),
+            definer: Some("admin@%".into()),
+            sql_security: Some("INVOKER".into()),
+            check_option: Some("LOCAL".into()),
+            security_invoker: Some(true),
+            security_barrier: Some(false),
+        });
+        let serialized_view = serde_json::to_value(&view).unwrap();
+        assert_eq!(serialized_view["viewMeta"]["algorithm"], "MERGE");
+        assert_eq!(serialized_view["viewMeta"]["sqlSecurity"], "INVOKER");
+        assert_eq!(serialized_view["viewMeta"]["checkOption"], "LOCAL");
+        assert_eq!(serialized_view["viewMeta"]["securityInvoker"], true);
+        assert_eq!(serialized_view["viewMeta"]["securityBarrier"], false);
+        let roundtripped_view: ViewDefinition = serde_json::from_value(serialized_view).unwrap();
+        assert_eq!(roundtripped_view, view);
+
+        let legacy_routine = serde_json::json!({
+            "key": { "kind": "function", "schema": "app", "name": "calc_tax" },
+            "definition": "RETURN amount * 0.1;",
+            "arguments": "IN amount decimal(10,2)",
+            "language": "SQL",
+            "resultType": "decimal(10,2)",
+            "owner": "admin@%",
+            "table": null,
+            "enabled": null
+        });
+        let mut routine: ProgramDefinition = serde_json::from_value(legacy_routine).unwrap();
+        assert!(routine.routine_meta.is_none());
+        let serialized_legacy_routine = serde_json::to_value(&routine).unwrap();
+        assert!(serialized_legacy_routine.get("routineMeta").is_none());
+
+        routine.routine_meta = Some(RoutineMetadata {
+            security_type: Some("INVOKER".into()),
+            deterministic: Some(true),
+            sql_data_access: Some("NO SQL".into()),
+            comment: Some("Tax helper".into()),
+        });
+        let serialized_routine = serde_json::to_value(&routine).unwrap();
+        assert_eq!(serialized_routine["routineMeta"]["securityType"], "INVOKER");
+        assert_eq!(serialized_routine["routineMeta"]["deterministic"], true);
+        assert_eq!(serialized_routine["routineMeta"]["sqlDataAccess"], "NO SQL");
+        assert_eq!(serialized_routine["routineMeta"]["comment"], "Tax helper");
+        let roundtripped_routine: ProgramDefinition =
+            serde_json::from_value(serialized_routine).unwrap();
+        assert_eq!(roundtripped_routine, routine);
     }
 }

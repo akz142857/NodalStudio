@@ -99,6 +99,151 @@ export interface ConstraintDefinition {
   definition: string;
 }
 
+export type MySqlEventStatus = "ENABLED" | "DISABLED" | "SLAVESIDE_DISABLED";
+export type MySqlEventOnCompletion = "PRESERVE" | "NOT PRESERVE";
+export type MySqlEventScheduleType = "ONE TIME" | "RECURRING";
+export type MySqlEventTargetStatus = "ENABLE" | "DISABLE" | "DISABLE ON SLAVE";
+
+export interface MySqlEventMetadata {
+  definer: string;
+  status: MySqlEventStatus;
+  onCompletion: MySqlEventOnCompletion;
+  scheduleType: MySqlEventScheduleType;
+  executeAt?: string | null;
+  intervalValue?: string | null;
+  intervalField?: string | null;
+  starts?: string | null;
+  ends?: string | null;
+  timeZone: string;
+  comment: string;
+  body?: string | null;
+}
+
+export interface MySqlEventIntervalOffset {
+  value: string;
+  unit: string;
+}
+
+export type MySqlEventScheduleSpec =
+  | {
+      kind: "at";
+      timestamp: string;
+      interval?: MySqlEventIntervalOffset | null;
+    }
+  | {
+      kind: "every";
+      intervalValue: string;
+      intervalField: string;
+      starts?: string | null;
+      startsInterval?: MySqlEventIntervalOffset | null;
+      ends?: string | null;
+      endsInterval?: MySqlEventIntervalOffset | null;
+    };
+
+export interface MySqlEventSpec {
+  schema: string;
+  name: string;
+  definer?: string | null;
+  schedule: MySqlEventScheduleSpec;
+  onCompletion: MySqlEventOnCompletion;
+  status: MySqlEventTargetStatus;
+  comment?: string | null;
+  body: string;
+  timeZone?: string | null;
+}
+
+export type MySqlEventAction =
+  | { kind: "create"; spec: MySqlEventSpec }
+  | { kind: "alter"; spec: MySqlEventSpec }
+  | { kind: "setStatus"; schema: string; name: string; status: MySqlEventTargetStatus }
+  | { kind: "drop"; schema: string; name: string };
+
+export interface ExecuteMySqlEventDdlInput {
+  sourceId: string;
+  databaseType: "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  action: MySqlEventAction;
+}
+
+export interface MySqlEventSchedulerStatus {
+  status: string;
+}
+
+export type MySqlViewAlgorithm = "UNDEFINED" | "MERGE" | "TEMPTABLE";
+export type SqlSecurityType = "DEFINER" | "INVOKER";
+export type ViewCheckOption = "NONE" | "CASCADED" | "LOCAL";
+
+export interface ViewMetadata {
+  algorithm?: string | null;
+  definer?: string | null;
+  sqlSecurity?: string | null;
+  checkOption?: string | null;
+  securityInvoker?: boolean | null;
+  securityBarrier?: boolean | null;
+}
+
+export interface ViewSpec {
+  schema: string;
+  name: string;
+  selectSql: string;
+  materialized?: boolean;
+  withData?: boolean;
+  algorithm?: MySqlViewAlgorithm | null;
+  definer?: string | null;
+  sqlSecurity?: SqlSecurityType | null;
+  checkOption?: ViewCheckOption | null;
+  securityInvoker?: boolean | null;
+  securityBarrier?: boolean | null;
+  comment?: string | null;
+}
+
+export type ViewDdlAction =
+  | { kind: "create"; spec: ViewSpec }
+  | { kind: "replace"; spec: ViewSpec }
+  | { kind: "refreshMaterialized"; schema: string; name: string; concurrently?: boolean }
+  | { kind: "drop"; schema: string; name: string; materialized?: boolean; cascade?: boolean };
+
+export interface ExecuteViewDdlInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql" | "sqlite";
+  sqliteFilePath?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  username?: string;
+  profileUpdatedAt?: string;
+  action: ViewDdlAction;
+}
+
+export type RoutineKind = "function" | "procedure";
+
+export interface RoutineMetadata {
+  securityType?: string | null;
+  deterministic?: boolean | null;
+  sqlDataAccess?: string | null;
+  comment?: string | null;
+}
+
+export type RoutineDdlAction =
+  | { kind: "create"; routineKind: RoutineKind; schema: string; name: string; ddlSql: string }
+  | { kind: "replace"; routineKind: RoutineKind; schema: string; name: string; existingSignature?: string | null; ddlSql: string }
+  | { kind: "drop"; routineKind: RoutineKind; schema: string; name: string; signature?: string | null; identityArguments?: string | null; cascade?: boolean };
+
+export interface ExecuteRoutineDdlInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  action: RoutineDdlAction;
+}
+
 export interface ProgramDefinition {
   key: ObjectKey;
   definition: string | null;
@@ -108,6 +253,8 @@ export interface ProgramDefinition {
   owner: string;
   table: ObjectKey | null;
   enabled: string | null;
+  eventMeta?: MySqlEventMetadata;
+  routineMeta?: RoutineMetadata;
 }
 export interface ObjectDependency { source: ObjectKey; target: ObjectKey }
 
@@ -117,6 +264,7 @@ export interface ViewDefinition {
   definition: string;
   materialized: boolean;
   comment: string | null;
+  viewMeta?: ViewMetadata;
 }
 
 export interface EnumDefinition {
@@ -161,6 +309,8 @@ export interface DatabaseSnapshot {
 
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
 
+export type ConnectionEnvironment = "production" | "staging" | "development";
+
 export interface ConnectionSecurity {
   tls: { caCertificate?: string | null; clientCertificate?: string | null; clientKey?: string | null };
   ssh?: { host: string; port: number; username: string; authentication: "agent" | "privateKey" | "password"; privateKey?: string | null; knownHosts?: string | null } | null;
@@ -182,6 +332,8 @@ export interface SaveDataSourceInput {
   databaseType: "postgreSql" | "mySql" | "sqlite";
   sslMode: SslMode;
   security?: ConnectionSecurity;
+  environment?: ConnectionEnvironment;
+  readOnlyLock?: boolean;
 }
 
 export interface DataSourceProfile {
@@ -197,6 +349,8 @@ export interface DataSourceProfile {
   databaseType: "postgreSql" | "mySql" | "sqlite";
   sslMode: SslMode;
   security?: ConnectionSecurity;
+  environment?: ConnectionEnvironment;
+  readOnlyLock?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -717,11 +871,231 @@ export interface QueryHistoryEntry {
   errorKind: QueryErrorKind | null;
 }
 
+export type WriteAuditOperationKind =
+  | "writeSql"
+  | "mysqlEventDdl"
+  | "viewDdl"
+  | "routineDdl"
+  | "networkTableSave"
+  | "schemaDdl"
+  | "sqliteTableSave"
+  | "createDatabase";
+
+export type WriteAuditRiskLevel = "safe" | "medium" | "high";
+
+export type SqlRiskLevel = WriteAuditRiskLevel;
+
+export type SqlStatementCategory =
+  | "readOnly"
+  | "dmlWithWhere"
+  | "dmlWithoutWhere"
+  | "insertOrReplace"
+  | "ddl"
+  | "dropOrTruncate"
+  | "procedureCall"
+  | "crossDatabaseWrite"
+  | "unparsedHighRisk";
+
+export type SqlRiskReasonCode =
+  | "readOnly"
+  | "dmlWithWhere"
+  | "dmlWithoutWhere"
+  | "insertOrReplace"
+  | "mergeWithDelete"
+  | "ddl"
+  | "dropOrTruncate"
+  | "procedureCall"
+  | "crossDatabaseWrite"
+  | "explainAnalyze"
+  | "mutatingCteOrQuery"
+  | "executableComment"
+  | "unparsedHighRisk"
+  | "multiStatementFragment"
+  | "privilegedOrUnknownStatement";
+
+export interface ClassifiedSqlStatement {
+  index: number;
+  sql: string;
+  riskLevel: SqlRiskLevel;
+  category: SqlStatementCategory;
+  reasonCode?: SqlRiskReasonCode;
+  reason: string;
+  isDdl: boolean;
+  isImplicitCommitDdl?: boolean;
+}
+
+export interface SqlClassificationReport {
+  statementCount: number;
+  highestRisk: SqlRiskLevel;
+  containsDdl: boolean;
+  containsMysqlImplicitCommitDdl: boolean;
+  canRollbackBatch: boolean;
+  requiresTargetConfirmation: boolean;
+  confirmationTarget?: string | null;
+  statements: ClassifiedSqlStatement[];
+}
+
+export interface ExecuteWriteSqlInput {
+  queryId: string;
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  sql: string;
+  rowLimit: number;
+  timeoutMs: number;
+  rollbackOnError: boolean;
+  acknowledgedRisk: SqlRiskLevel;
+  confirmationInput?: string;
+}
+
+export interface WriteSqlStatementResult {
+  index: number;
+  sql: string;
+  category?: SqlStatementCategory;
+  riskLevel: SqlRiskLevel;
+  isDdl?: boolean;
+  rowsAffected: number;
+  columns: QueryColumn[];
+  rows: QueryCell[][];
+  rowCount?: number;
+  truncated: boolean;
+  durationMs: number;
+  notices: string[];
+}
+
+export interface WriteSqlExecutionResult {
+  queryId: string;
+  classification?: SqlClassificationReport;
+  highestRisk?: SqlRiskLevel;
+  totalRowsAffected: number;
+  durationMs: number;
+  rolledBack: boolean;
+  containsDdl?: boolean;
+  ddlRefreshed: boolean;
+  refreshedCapture?: CaptureSnapshotResult | null;
+  refreshError?: string | null;
+  statements: WriteSqlStatementResult[];
+}
+
+export type WriteAuditStatus = "succeeded" | "failed" | "rolledBack" | "cancelled";
+
+export interface GlobalReadOnlyStatus {
+  enabled: boolean;
+  enforcedByPolicy: boolean;
+  policySource?: string | null;
+}
+
+export interface WriteAuditLogEntry {
+  id: string;
+  sourceId: string;
+  executedAt: string;
+  operationKind: WriteAuditOperationKind;
+  riskLevel: WriteAuditRiskLevel;
+  summary: string;
+  statementPreview?: string | null;
+  rowsAffected?: number | null;
+  durationMs: number;
+  status: WriteAuditStatus;
+  errorMessage?: string | null;
+}
+
+export type NetworkCellValue =
+  | { kind: "null" }
+  | { kind: "default" }
+  | { kind: "boolean"; value: boolean }
+  | { kind: "number"; value: string }
+  | { kind: "text"; value: string }
+  | { kind: "json"; value: string };
+
+export interface NetworkColumnMeta {
+  name: string;
+  databaseType: string;
+  nullable: boolean;
+  generated?: boolean;
+}
+
+export interface NetworkKeyPredicate {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+}
+
+export interface NetworkInsertField {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+}
+
+export interface NetworkFieldUpdate {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+  originalValue?: NetworkCellValue;
+  skipOptimisticCheck?: boolean;
+}
+
+export interface NetworkExpectedField {
+  column: string;
+  databaseType: string;
+  value: NetworkCellValue;
+}
+
+export type NetworkTableRowChange =
+  | { kind: "insert"; fields: NetworkInsertField[] }
+  | { kind: "update"; key: NetworkKeyPredicate[]; fields: NetworkFieldUpdate[] }
+  | { kind: "delete"; key: NetworkKeyPredicate[]; expectedOriginalFields?: NetworkExpectedField[] };
+
+export interface FetchNetworkTableRowInput {
+  sourceId: string;
+  schema: string;
+  table: string;
+  key: NetworkKeyPredicate[];
+}
+
+export interface NetworkRowData {
+  columns: QueryColumn[];
+  cells: QueryCell[];
+}
+
+export interface NetworkTableChangesInput {
+  sourceId: string;
+  databaseType: "postgreSql" | "mySql";
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  profileUpdatedAt: string;
+  schema: string;
+  table: string;
+  keyColumns: string[];
+  columns: NetworkColumnMeta[];
+  changes: NetworkTableRowChange[];
+}
+
+export interface NetworkTableChangesPreview {
+  statements: string[];
+  insertCount: number;
+  updateCount: number;
+  deleteCount: number;
+}
+
+export interface SaveNetworkTableChangesResult {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  totalAffected: number;
+  durationMs: number;
+}
+
 export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecutionResult; format: "csv" | "json" | "xlsx"; selectedRows: number[] | null; protectFormulas: boolean }
 
 export interface NodalStudioPlatform {
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
-  onNativeNewTerminalTabShortcut?(callback: () => void): Promise<() => void>;
+  onNativeNewTabShortcut?(callback: () => void): Promise<() => void>;
   setWindowThemeBackground?(light: boolean): Promise<void>;
   readonly codeView?: CodeViewPlatform;
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
@@ -789,16 +1163,29 @@ export interface NodalStudioPlatform {
   getSnapshot(snapshotId: string): Promise<DatabaseSnapshot>;
   compareSnapshots(beforeSnapshotId: string, afterSnapshotId: string): Promise<SchemaChangeSet>;
   executeReadonlyQuery(input: ExecuteReadonlyQueryInput, onRegistered?: () => void): Promise<QueryExecutionResult>;
+  classifySqlStatement(sourceId: string, sql: string): Promise<SqlClassificationReport>;
+  executeWriteSql(input: ExecuteWriteSqlInput, onRegistered?: () => void): Promise<WriteSqlExecutionResult>;
   readTableRowCounts(input: import("./table-row-counts").TableRowCountRequest): Promise<import("./table-row-counts").TableRowCount[]>;
   executeSchemaDdl(input: import("./schema-ddl").SchemaDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  executeMySqlEventDdl(input: ExecuteMySqlEventDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  executeViewDdl(input: ExecuteViewDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  executeRoutineDdl(input: ExecuteRoutineDdlInput): Promise<import("./schema-ddl").SchemaDdlReceipt>;
+  getMySqlEventSchedulerStatus(sourceId: string): Promise<MySqlEventSchedulerStatus>;
   readTableDdl(input: { sourceId: string; connectionRevision: string; schema: string; name: string }): Promise<string>;
   loadSqliteTable(input: import("./sqlite-table").SqliteTableTarget, options: import("./sqlite-table").SqliteTableReadOptions): Promise<import("./sqlite-table").SqliteTableData>;
   countSqliteTableRows(input: import("./sqlite-table").SqliteTableTarget, filter?: import("./table-data-filter").TableFilter): Promise<string>;
   saveSqliteTable(input: import("./sqlite-table").SaveSqliteTableInput): Promise<void>;
+  fetchNetworkTableRow(input: FetchNetworkTableRowInput): Promise<NetworkRowData>;
+  previewNetworkTableChanges(input: NetworkTableChangesInput): Promise<NetworkTableChangesPreview>;
+  saveNetworkTableChanges(input: NetworkTableChangesInput): Promise<SaveNetworkTableChangesResult>;
   cancelQuery(queryId: string): Promise<boolean>;
   listQueryHistory(sourceId: string, limit?: number): Promise<QueryHistoryEntry[]>;
   deleteQueryHistory(sourceId: string, historyId: string): Promise<boolean>;
   clearQueryHistory(sourceId: string): Promise<number>;
+  getGlobalDatabaseReadOnly?(): Promise<GlobalReadOnlyStatus>;
+  setGlobalDatabaseReadOnly?(enabled: boolean): Promise<GlobalReadOnlyStatus>;
+  listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]>;
+  clearWriteAuditLog(sourceId: string): Promise<number>;
   getSemantics(sourceId: string): Promise<SemanticBundle>;
   previewRelationshipBatch(input: import("./relationship-batches").ReviewRequest): Promise<import("./relationship-batches").ReviewPreview>;
   applyRelationshipBatch(input: import("./relationship-batches").ApplyReviewBatch): Promise<import("./relationship-batches").ReviewBatch>;

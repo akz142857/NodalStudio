@@ -453,6 +453,8 @@ fn profile(source: Uuid) -> schema_model::DataSourceProfile {
     schema_model::DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
+        environment: None,
+        read_only_lock: false,
         sqlite: None,
         id: source,
         display_name: "Original".into(),
@@ -1001,6 +1003,7 @@ async fn dotted_schema_independent_objects_are_unavailable_and_cannot_be_confirm
             definition: "SELECT 1".into(),
             materialized: false,
             comment: None,
+            view_meta: None,
         }],
         enums: vec![EnumDefinition {
             key: enumeration.clone(),

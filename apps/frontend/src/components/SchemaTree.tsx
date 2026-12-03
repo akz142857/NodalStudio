@@ -3,7 +3,7 @@ import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n } from "../i18n";
 import { memo, useCallback, useContext, useMemo, useState, type MouseEvent, type KeyboardEvent, type ReactNode, type CSSProperties } from "react";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform";
-import type { EnumDefinition, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
+import type { EnumDefinition, MySqlEventTargetStatus, RoutineKind, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { OperationFeedback } from "./OperationFeedback";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "./SchemaObjectMenu";
@@ -13,7 +13,11 @@ import { ObjectDependencies, ProgramDetails } from "./SchemaProgramDetails";
 import { SchemaEnumDetails } from "./SchemaEnumDetails";
 import { dumpSqlMenu } from "./database-export-menu";
 import { ConnectionSourceContext } from "./connection-source-context";
-import { findDocumentObject } from "./object-document-model";
+import { findDocumentObject, formatProgramStatus } from "./object-document-model";
+import { formatMySqlEventFromProgram, mapMySqlEventStatusToTarget } from "./database/mysql-event-sql";
+import { formatRoutineDdl } from "./database/routine-sql";
+import { formatViewDdlFromDefinition } from "./database/view-sql";
+import "./database/mysql-event-designer.css";
 import { tableRowCountKey } from "../platform/table-row-counts";
 import type { TableRowCounts } from "./use-table-row-counts";
 import type { SavedQuery } from "./query/saved-queries";
@@ -33,14 +37,28 @@ interface SchemaTreeProps {
   selectedObject?: ObjectKey;
   onCloseObject?: () => void;
   onOpenObject?: (key: ObjectKey) => void;
+  onPinObject?: (key: ObjectKey) => void;
   onSelectTable: (table: TableDefinition) => void;
+  onPinTable?: (table: TableDefinition) => void;
   onOpenTable?: (table: TableDefinition) => void;
   onOpenView?: (view: ViewDefinition) => void;
+  onPinView?: (view: ViewDefinition) => void;
   onShowDefinition?: (key: ObjectKey) => void;
   onExportTable?: (table: TableDefinition) => void;
   onDumpSchema?: (schema: string, mode: DumpMode) => void;
   onOpenQuery?: (table: TableDefinition) => void;
   onAskAgent?: (table: TableDefinition) => void;
+  runtimeKind?: "desktop" | "web";
+  readOnlyLock?: boolean;
+  eventSchedulerStatus?: string;
+  onNewMySqlEvent?: (schema: string) => void;
+  onToggleMySqlEventStatus?: (event: ProgramDefinition, status: MySqlEventTargetStatus) => void;
+  onDropMySqlEvent?: (event: ProgramDefinition) => void;
+  onNewView?: (schema: string, materialized: boolean) => void;
+  onRefreshMaterializedView?: (view: ViewDefinition) => void;
+  onDropView?: (view: ViewDefinition) => void;
+  onNewRoutine?: (schema: string, kind: RoutineKind) => void;
+  onDropRoutine?: (program: ProgramDefinition) => void;
 }
 
 type OpenState = Record<string, boolean>;
@@ -78,20 +96,26 @@ function schemaGroups(schema: SchemaDefinition, dialect: DatabaseSnapshot["datab
     { type: "triggers", objects: programs.filter(({ key }) => key.kind === "trigger") },
   ];
   return groups.filter(({ type, objects }) => objects.length > 0 || (databaseMode && (
-    type === "tables" || type === "views" || (type === "functions" && dialect !== "sqlite")
-    || (type === "materializedViews" && dialect === "postgreSql") || (type === "events" && dialect === "mySql")
+    type === "tables" || type === "views"
+    || ((type === "functions" || type === "procedures") && dialect !== "sqlite")
+    || (type === "materializedViews" && dialect === "postgreSql")
+    || (type === "events" && dialect === "mySql")
   )));
 }
 
-const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName, selectedProgram, menuObject, rowCounts, onSelectTable, onOpenObject, onOpenView, onShowMenu, databaseMode }: {
+const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, selectedName, selectedProgram, menuObject, rowCounts, onSelectTable, onPinTable, onOpenObject, onPinObject, onOpenView, onPinView, onShowMenu, databaseMode }: {
   objects: readonly SchemaObject[];
+  dialect: DatabaseSnapshot["database"]["databaseType"];
   selectedName?: string;
   selectedProgram?: ProgramDefinition;
   menuObject?: SchemaObject;
   rowCounts?: TableRowCounts;
   onSelectTable: (table: TableDefinition) => void;
+  onPinTable?: (table: TableDefinition) => void;
   onOpenObject: (key: ObjectKey) => void;
+  onPinObject?: (key: ObjectKey) => void;
   onOpenView?: (view: ViewDefinition) => void;
+  onPinView?: (view: ViewDefinition) => void;
   onShowMenu: (event: RowEvent, object: MenuObject) => void;
   databaseMode: boolean;
 }) {
@@ -100,6 +124,13 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
   const rows = objects.map((object) => {
     const { schema, name } = object.key;
     const table = "columns" in object ? object : undefined;
+    const isView = "materialized" in object;
+    const isRoutine = "arguments" in object && (object.key.kind === "function" || object.key.kind === "procedure");
+    const mysqlEvent = dialect === "mySql" && "arguments" in object && object.key.kind === "event" ? object : undefined;
+    const eventRawStatus = mysqlEvent ? (mysqlEvent.eventMeta?.status ?? mysqlEvent.enabled) : undefined;
+    const eventEnabled = eventRawStatus === "ENABLED";
+    const eventStatusLabel = mysqlEvent ? formatProgramStatus(eventRawStatus, t) : undefined;
+    const supportsContextMenu = Boolean(table || isView || isRoutine || mysqlEvent);
     const selected = "arguments" in object ? selectedProgram === object : name === selectedName;
     const countKey = table && rowCounts ? tableRowCountKey(table.key) : undefined;
     const count = countKey ? rowCounts?.values.get(countKey) : undefined;
@@ -113,13 +144,22 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
     const countLabel = table && rowCounts ? t("tableData.countTableRows", { value0: name }) : undefined;
     return <div className="tree-object-row" key={name}>
       <button type="button" className="tree-row tree-row-object" title={name}
-        aria-current={selected ? "true" : undefined} aria-keyshortcuts={table ? "Shift+F10" : undefined}
+        aria-current={selected ? "true" : undefined} aria-description={eventStatusLabel ?? undefined} aria-keyshortcuts={supportsContextMenu ? "Shift+F10" : undefined}
         onClick={() => table ? onSelectTable(table) : onOpenView && "materialized" in object ? onOpenView(object) : onOpenObject(object.key)}
+        onDoubleClick={() => table ? onPinTable?.(table) : onPinView && "materialized" in object ? onPinView(object) : onPinObject?.(object.key)}
         onDragStart={"arguments" in object ? undefined : (event) => event.preventDefault()}
-        onContextMenu={table ? (event) => onShowMenu(event, table) : undefined}
-        onKeyDown={table ? (event) => {
-          if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) onShowMenu(event, table);
+        onContextMenu={supportsContextMenu ? (event) => onShowMenu(event, object) : undefined}
+        onKeyDown={supportsContextMenu ? (event) => {
+          if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) onShowMenu(event, object);
         } : undefined}>
+        {mysqlEvent ? (
+          <span
+            className="tree-event-status-dot"
+            data-status={eventEnabled ? "enabled" : "disabled"}
+            title={eventStatusLabel ?? undefined}
+            aria-hidden="true"
+          />
+        ) : null}
         <span className="tree-label">{name}</span>
         {!databaseMode && "materialized" in object && object.materialized ? <small>{t("business.materializedView")}</small> : null}
       </button>
@@ -145,7 +185,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, selectedName,
 });
 
 /** Filtering expands matches without changing the user's normal disclosure state. */
-export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onOpenTable, onOpenView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onCloseObject }: SchemaTreeProps) {
+export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent, onNewView, onRefreshMaterializedView, onDropView, onNewRoutine, onDropRoutine }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
   const TYPE_LABEL = { tables: bt("business.tables"), views: bt("business.views"), materializedViews: bt("objects.materializedViews"), enums: bt("business.enums"), functions: bt("objects.functions"), procedures: bt("objects.procedures"), triggers: bt("objects.triggers"), events: bt("objects.events") } as const;
@@ -239,6 +279,41 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
       return name;
     }, { running: bt("business.copyingObjectName"), success: (name) => bt("business.copied", { value0: name }), failure: bt("business.unableToCopyObjectName") });
   };
+  const copyDdl = (program: ProgramDefinition) => {
+    setLastCopy(program.key);
+    void copy.run(async () => {
+      if (!navigator.clipboard?.writeText) throw new Error(bt("business.clipboardWritingIsUnavailableInThisRuntime"));
+      const ddl = program.key.kind === "event"
+        ? formatMySqlEventFromProgram(program)
+        : snapshot.database.databaseType !== "sqlite"
+          ? formatRoutineDdl(snapshot.database.databaseType, program)
+          : (program.definition ?? "");
+      await navigator.clipboard.writeText(ddl);
+      return `${program.key.schema}.${program.key.name}`;
+    }, {
+      running: bt(program.key.kind === "event" ? "mysqlEvent.copyDdl" : "routineDesigner.copyDdl"),
+      success: () => bt(program.key.kind === "event" ? "mysqlEvent.copiedDdl" : "routineDesigner.copiedDdl"),
+      failure: bt(program.key.kind === "event" ? "mysqlEvent.copyDdlFailed" : "routineDesigner.copyDdlFailed"),
+    });
+  };
+  const copyViewDdl = (view: ViewDefinition) => {
+    setLastCopy(view.key);
+    void copy.run(async () => {
+      if (!navigator.clipboard?.writeText) throw new Error(bt("business.clipboardWritingIsUnavailableInThisRuntime"));
+      const ddl = formatViewDdlFromDefinition(snapshot.database.databaseType, view);
+      await navigator.clipboard.writeText(ddl);
+      return `${view.key.schema}.${view.key.name}`;
+    }, {
+      running: bt("viewDesigner.copyDdl"),
+      success: () => bt("viewDesigner.copiedDdl"),
+      failure: bt("viewDesigner.copyDdlFailed"),
+    });
+  };
+  const normalizedScheduler = eventSchedulerStatus?.trim().toUpperCase();
+  const schedulerWarning = normalizedScheduler === "OFF" || normalizedScheduler === "DISABLED" ? normalizedScheduler : undefined;
+  const canMutateDesktop = runtimeKind === "desktop" && !readOnlyLock;
+  const canMutateMySqlEvents = snapshot.database.databaseType === "mySql" && canMutateDesktop;
+  const canMutateRoutines = snapshot.database.databaseType !== "sqlite" && canMutateDesktop;
   const menuObject = activeMenu?.object;
   const menuName = typeof menuObject === "string" ? menuObject : menuObject && `${menuObject.key.schema}.${menuObject.key.name}`;
   const actions: SchemaObjectMenuAction[] = typeof menuObject === "string"
@@ -253,10 +328,67 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
         ...(onOpenQuery ? [{ label: bt("business.openReadOnlyQuery"), run: () => onOpenQuery(menuObject) }] : []),
         ...(onAskAgent ? [{ label: bt("business.askAgentAboutTable"), leading: <ActionIcon name="ai" />, run: () => onAskAgent(menuObject) }] : []),
       ] : "values" in menuObject ? [{ label: bt("business.showEnumDetails"), run: () => openObject(menuObject.key) }]
-        : "arguments" in menuObject ? [{ label: bt("objects.showDetails"), run: () => openObject(menuObject.key) }]
+        : "arguments" in menuObject ? (
+          snapshot.database.databaseType === "mySql" && menuObject.key.kind === "event"
+            ? (() => {
+                const targetStatus = mapMySqlEventStatusToTarget(menuObject.eventMeta?.status ?? menuObject.enabled);
+                const nextStatus: MySqlEventTargetStatus = targetStatus === "ENABLE" ? "DISABLE" : "ENABLE";
+                return [
+                  { label: bt("mysqlEvent.openDesigner"), run: () => openObject(menuObject.key) },
+                  ...(canMutateMySqlEvents && onToggleMySqlEventStatus
+                    ? [{
+                        label: bt(nextStatus === "ENABLE" ? "mysqlEvent.enableEvent" : "mysqlEvent.disableEvent"),
+                        run: () => onToggleMySqlEventStatus(menuObject, nextStatus),
+                      }]
+                    : []),
+                  { label: bt("mysqlEvent.copyDdl"), run: () => copyDdl(menuObject) },
+                  ...(canMutateMySqlEvents && onDropMySqlEvent
+                    ? [{
+                        label: bt("mysqlEvent.dropEvent"),
+                        separatorBefore: true,
+                        run: () => onDropMySqlEvent(menuObject),
+                      }]
+                    : []),
+                ];
+              })()
+            : (menuObject.key.kind === "function" || menuObject.key.kind === "procedure") && snapshot.database.databaseType !== "sqlite"
+              ? [
+                  {
+                    label: bt(
+                      databaseMode && canMutateRoutines
+                        ? (menuObject.key.kind === "procedure" ? "routineDesigner.editProcedure" : "routineDesigner.editFunction")
+                        : "objects.showDetails",
+                    ),
+                    run: () => openObject(menuObject.key),
+                  },
+                  { label: bt("routineDesigner.copyDdl"), run: () => copyDdl(menuObject) },
+                  ...(databaseMode && canMutateRoutines && onDropRoutine
+                    ? [{
+                        label: bt(menuObject.key.kind === "procedure" ? "routineDesigner.dropProcedure" : "routineDesigner.dropFunction"),
+                        separatorBefore: true,
+                        run: () => onDropRoutine(menuObject),
+                      }]
+                    : []),
+                ]
+              : [{ label: bt("objects.showDetails"), run: () => openObject(menuObject.key) }]
+        )
         : [
           ...(onOpenView ? [{ label: bt("objects.openViewData"), run: () => onOpenView(menuObject) }] : []),
-          { label: bt("business.showViewDefinition"), run: () => onShowDefinition ? onShowDefinition(menuObject.key) : openObject(menuObject.key) },
+          {
+            label: bt(databaseMode && canMutateDesktop ? "viewDesigner.editView" : "business.showViewDefinition"),
+            run: () => onShowDefinition ? onShowDefinition(menuObject.key) : openObject(menuObject.key),
+          },
+          { label: bt("viewDesigner.copyDdl"), run: () => copyViewDdl(menuObject) },
+          ...(databaseMode && canMutateDesktop && snapshot.database.databaseType === "postgreSql" && menuObject.materialized && onRefreshMaterializedView
+            ? [{ label: bt("viewDesigner.refreshMaterialized"), run: () => onRefreshMaterializedView(menuObject) }]
+            : []),
+          ...(databaseMode && canMutateDesktop && onDropView
+            ? [{
+                label: bt(menuObject.materialized ? "viewDesigner.dropMaterializedView" : "viewDesigner.dropView"),
+                separatorBefore: true,
+                run: () => onDropView(menuObject),
+              }]
+            : []),
         ]),
       { label: bt("business.copyQualifiedName"), run: () => copyName(menuObject.key) },
     ] : [];
@@ -335,12 +467,56 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
           const selectedProgram = selectedName !== undefined ? programPreview : undefined;
           const groupMenu = menuObject && typeof menuObject !== "string" && menuObject.key.schema === name && objectType(menuObject, databaseMode) === type
             ? menuObject : undefined;
-          return <div className="tree-node tree-node-type" key={key}>
+          const isMySqlEventsGroup = snapshot.database.databaseType === "mySql" && type === "events" && databaseMode;
+          const showNewEventAction = isMySqlEventsGroup && canMutateMySqlEvents && Boolean(onNewMySqlEvent);
+          const showNewViewAction = databaseMode && canMutateDesktop && Boolean(onNewView) && (type === "views" || (type === "materializedViews" && snapshot.database.databaseType === "postgreSql"));
+          const showNewRoutineAction = databaseMode && canMutateRoutines && Boolean(onNewRoutine) && (type === "functions" || type === "procedures");
+          const groupAddConfig = showNewEventAction
+            ? { label: bt("mysqlEvent.newEvent"), onClick: () => onNewMySqlEvent?.(name) }
+            : showNewViewAction
+              ? {
+                  label: bt(type === "materializedViews" ? "viewDesigner.newMaterializedView" : "viewDesigner.newView"),
+                  onClick: () => onNewView?.(name, type === "materializedViews"),
+                }
+              : showNewRoutineAction
+                ? {
+                    label: bt(type === "procedures" ? "routineDesigner.newProcedure" : "routineDesigner.newFunction"),
+                    onClick: () => onNewRoutine?.(name, type === "procedures" ? "procedure" : "function"),
+                  }
+                : undefined;
+          const hasTypeRowExtras = (isMySqlEventsGroup && Boolean(schedulerWarning)) || Boolean(groupAddConfig);
+          const groupButton = (
             <button type="button" className="tree-row tree-row-type" aria-expanded={typeOpen} onClick={() => toggle(key)}>
               <TreeDisclosureIcon open={typeOpen} /><ActionIcon name={OBJECT_TYPE_ICONS[type]} /><span className="tree-label">{TYPE_LABEL[type]}</span><small>{objects.length}</small>
             </button>
-            {typeOpen ? objects.length > 0 ? <SchemaObjectRows objects={objects} selectedName={selectedName} selectedProgram={selectedProgram} menuObject={groupMenu}
-              rowCounts={type === "tables" ? rowCounts : undefined} onSelectTable={chooseTable} onOpenObject={openObject} onOpenView={onOpenView} onShowMenu={showMenu} databaseMode={databaseMode} />
+          );
+          return <div className="tree-node tree-node-type" key={key}>
+            {hasTypeRowExtras ? (
+              <div className="tree-type-row">
+                {groupButton}
+                {isMySqlEventsGroup && schedulerWarning ? (
+                  <span
+                    className="tree-event-scheduler-badge"
+                    title={bt("mysqlEvent.schedulerOffWarning", { value0: schedulerWarning })}
+                  >
+                    {bt("mysqlEvent.schedulerOffBadge", { value0: schedulerWarning })}
+                  </span>
+                ) : null}
+                {groupAddConfig ? (
+                  <button
+                    type="button"
+                    className="tree-group-add-action"
+                    aria-label={groupAddConfig.label}
+                    title={groupAddConfig.label}
+                    onClick={groupAddConfig.onClick}
+                  >
+                    <ActionIcon name="add" />
+                  </button>
+                ) : null}
+              </div>
+            ) : groupButton}
+            {typeOpen ? objects.length > 0 ? <SchemaObjectRows objects={objects} dialect={snapshot.database.databaseType} selectedName={selectedName} selectedProgram={selectedProgram} menuObject={groupMenu}
+              rowCounts={type === "tables" ? rowCounts : undefined} onSelectTable={chooseTable} onPinTable={onPinTable} onOpenObject={openObject} onPinObject={onPinObject} onOpenView={onOpenView} onPinView={onPinView} onShowMenu={showMenu} databaseMode={databaseMode} />
               : <p className="tree-group-empty">{bt("objects.emptyGroup")}</p> : null}
           </div>;
         }) : null}

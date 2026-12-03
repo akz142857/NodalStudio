@@ -302,4 +302,182 @@ describe("SchemaTree", () => {
     rerender(<SchemaTree snapshot={refreshed} onSelectTable={vi.fn()} />);
     expect(screen.getByText("orders")).toBeVisible();
   });
+
+  it("renders MySQL events status dots, scheduler warning badge, + New Event action, and event quick actions menu", () => {
+    const enabledEvent = {
+      key: { kind: "event" as const, schema: "app", name: "hourly_rollup" },
+      definition: "CALL rollup();",
+      arguments: "",
+      language: "SQL",
+      resultType: null,
+      owner: "app@%",
+      table: null,
+      enabled: "ENABLED",
+      eventMeta: {
+        definer: "app@%",
+        status: "ENABLED" as const,
+        onCompletion: "PRESERVE" as const,
+        scheduleType: "RECURRING" as const,
+        intervalValue: "1",
+        intervalField: "HOUR",
+        timeZone: "+08:00",
+        comment: "",
+        body: "CALL rollup();",
+      },
+    };
+    const disabledEvent = {
+      ...enabledEvent,
+      key: { kind: "event" as const, schema: "app", name: "paused_job" },
+      enabled: "DISABLED",
+      eventMeta: { ...enabledEvent.eventMeta, status: "DISABLED" as const },
+    };
+    const mysqlSnap = {
+      ...snapshot,
+      sourceId: "mysql-src",
+      database: { name: "app", databaseType: "mySql" as const, version: "8.0.36" },
+      schemas: [{ name: "app", tables: [], views: [], enums: [], programs: [enabledEvent, disabledEvent] }],
+    } as unknown as DatabaseSnapshot;
+
+    const onNewMySqlEvent = vi.fn();
+    const onOpenObject = vi.fn();
+    const onToggleMySqlEventStatus = vi.fn();
+    const onDropMySqlEvent = vi.fn();
+
+    render(
+      <SchemaTree
+        snapshot={mysqlSnap}
+        databaseMode
+        runtimeKind="desktop"
+        readOnlyLock={false}
+        eventSchedulerStatus="OFF"
+        onSelectTable={vi.fn()}
+        onOpenObject={onOpenObject}
+        onNewMySqlEvent={onNewMySqlEvent}
+        onToggleMySqlEventStatus={onToggleMySqlEventStatus}
+        onDropMySqlEvent={onDropMySqlEvent}
+      />,
+    );
+
+    expect(screen.getByText("Scheduler OFF")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "New Event" }));
+    expect(onNewMySqlEvent).toHaveBeenCalledWith("app");
+
+    fireEvent.click(screen.getByRole("button", { name: /Events/ }));
+    const enabledBtn = screen.getByRole("button", { name: "hourly_rollup" });
+    const disabledBtn = screen.getByRole("button", { name: "paused_job" });
+    expect(enabledBtn.querySelector('.tree-event-status-dot[data-status="enabled"]')).not.toBeNull();
+    expect(disabledBtn.querySelector('.tree-event-status-dot[data-status="disabled"]')).not.toBeNull();
+
+    // Open menu on enabled event -> Disable Event / Drop Event / Open Designer / Copy DDL
+    fireEvent.contextMenu(enabledBtn);
+    expect(screen.getByRole("menuitem", { name: "Open Designer" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy DDL" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Disable Event" }));
+    expect(onToggleMySqlEventStatus).toHaveBeenCalledWith(enabledEvent, "DISABLE");
+
+    // Open menu on disabled event -> Enable Event & Drop Event
+    fireEvent.contextMenu(disabledBtn);
+    expect(screen.getByRole("menuitem", { name: "Enable Event" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Drop Event" }));
+    expect(onDropMySqlEvent).toHaveBeenCalledWith(disabledEvent);
+  });
+
+  it("exposes + New View/Function/Procedure actions & context menus on PostgreSQL while hiding routines on SQLite", () => {
+    const pgView = {
+      key: { kind: "view" as const, schema: "public", name: "daily_totals" },
+      definition: "SELECT 1",
+      materialized: true,
+      comment: null,
+    };
+    const pgFunc = {
+      key: { kind: "function" as const, schema: "public", name: "calc_fee" },
+      definition: "CREATE FUNCTION public.calc_fee() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;",
+      arguments: "",
+      language: "sql",
+      resultType: "integer",
+      owner: "postgres",
+      table: null,
+      enabled: null,
+    };
+    const pgSnap = {
+      ...snapshot,
+      sourceId: "pg-src",
+      database: { name: "app", databaseType: "postgreSql" as const, version: "16.2" },
+      schemas: [{ name: "public", tables: [], views: [pgView], enums: [], programs: [pgFunc] }],
+    } as unknown as DatabaseSnapshot;
+
+    const onNewView = vi.fn();
+    const onRefreshMaterializedView = vi.fn();
+    const onDropView = vi.fn();
+    const onNewRoutine = vi.fn();
+    const onDropRoutine = vi.fn();
+
+    const { unmount } = render(
+      <SchemaTree
+        snapshot={pgSnap}
+        databaseMode
+        runtimeKind="desktop"
+        readOnlyLock={false}
+        onSelectTable={vi.fn()}
+        onOpenObject={vi.fn()}
+        onOpenView={vi.fn()}
+        onShowDefinition={vi.fn()}
+        onNewView={onNewView}
+        onRefreshMaterializedView={onRefreshMaterializedView}
+        onDropView={onDropView}
+        onNewRoutine={onNewRoutine}
+        onDropRoutine={onDropRoutine}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New View" }));
+    expect(onNewView).toHaveBeenCalledWith("public", false);
+    fireEvent.click(screen.getByRole("button", { name: "New Materialized View" }));
+    expect(onNewView).toHaveBeenCalledWith("public", true);
+    fireEvent.click(screen.getByRole("button", { name: "New Function" }));
+    expect(onNewRoutine).toHaveBeenCalledWith("public", "function");
+    fireEvent.click(screen.getByRole("button", { name: "New Procedure" }));
+    expect(onNewRoutine).toHaveBeenCalledWith("public", "procedure");
+
+    // Materialized view context menu -> Refresh & Drop
+    fireEvent.click(screen.getByRole("button", { name: /^Materialized Views/ }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "daily_totals" }));
+    expect(screen.getByRole("menuitem", { name: "Edit View" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Refresh Materialized View" }));
+    expect(onRefreshMaterializedView).toHaveBeenCalledWith(pgView);
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "daily_totals" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Drop Materialized View" }));
+    expect(onDropView).toHaveBeenCalledWith(pgView);
+
+    // Function context menu -> Edit Function & Drop Function
+    fireEvent.click(screen.getByRole("button", { name: /^Functions/ }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "calc_fee" }));
+    expect(screen.getByRole("menuitem", { name: "Edit Function" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Drop Function" }));
+    expect(onDropRoutine).toHaveBeenCalledWith(pgFunc);
+    unmount();
+
+    // SQLite shows + New View but hides Functions & Procedures completely
+    const sqliteSnap = {
+      ...snapshot,
+      sourceId: "sqlite-src",
+      database: { name: "local.db", databaseType: "sqlite" as const, version: "3.45" },
+      schemas: [{ name: "main", tables: [], views: [], enums: [], programs: [] }],
+    } as unknown as DatabaseSnapshot;
+    render(
+      <SchemaTree
+        snapshot={sqliteSnap}
+        databaseMode
+        runtimeKind="desktop"
+        readOnlyLock={false}
+        onSelectTable={vi.fn()}
+        onNewView={onNewView}
+        onNewRoutine={onNewRoutine}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "New View" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "New Function" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New Procedure" })).not.toBeInTheDocument();
+  });
 });

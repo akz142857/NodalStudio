@@ -2,12 +2,19 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { defaultEffectiveSettings, getPlatform } from "./platform";
+import { defaultEffectiveSettings, getPlatform, type CaptureSnapshotResult } from "./platform";
+import { reportSnapshot } from "./test/schema-report-fixture";
 
 const gates = vi.hoisted(() => {
   const gate = () => { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; };
   return { query: gate(), settings: gate(), ddl: gate() };
 });
+vi.mock("./components/ConnectionPanel", () => ({
+  ConnectionPanel: ({ onSnapshot }: { onSnapshot: (result: CaptureSnapshotResult) => void }) => (
+    <button type="button" onClick={() => onSnapshot({ snapshot: reportSnapshot, stored: true, changeSet: null })}>Load fixture</button>
+  ),
+}));
+vi.mock("./components/SchemaCanvas", () => ({ SchemaCanvas: () => <div>Canvas loaded</div> }));
 vi.mock("./components/query/QueryPage", async () => { await gates.query.promise; return { QueryPage: () => <div>Query loaded</div> }; });
 vi.mock("./components/SettingsPage", async () => { await gates.settings.promise; return { SettingsPage: ({ onClose }: { onClose: () => void }) => <button onClick={onClose}>Close loaded settings</button> }; });
 vi.mock("./components/DdlImportPanel", async () => { await gates.ddl.promise; return { DdlImportPanel: ({ onClose }: { onClose: () => void }) => <button onClick={onClose}>Close loaded DDL</button> }; });
@@ -24,13 +31,14 @@ it("keeps the shell mounted and selection visible while each first-use page load
   vi.spyOn(platform, "listDataSources").mockResolvedValue([]);
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
   const modes = await screen.findByRole("group", { name: "View mode" });
-  const query = within(modes).getByRole("button", { name: "Query" });
-  await vi.waitFor(() => expect(query).toBeEnabled());
+  const database = within(modes).getByRole("button", { name: "Database" });
   const shell = modes.closest("main")!;
-  fireEvent.click(query);
+  fireEvent.click(screen.getByRole("button", { name: "Load fixture" }));
+  fireEvent.click(database);
+  fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
   expect(modes).toBeVisible();
-  expect(query).toHaveAttribute("aria-pressed", "true");
-  expect(query).toHaveClass("active");
+  expect(database).toHaveAttribute("aria-pressed", "true");
+  expect(database).toHaveClass("active");
   expect(within(shell).getByRole("status")).toHaveTextContent("Loading");
   await act(async () => { gates.query.resolve(); await gates.query.promise; });
   expect(await screen.findByText("Query loaded")).toBeVisible();

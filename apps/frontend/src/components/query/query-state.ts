@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { codeQueryHandoffSchema } from "../../platform/code-view";
-import type { QueryExecutionResult } from "../../platform";
+import type { QueryExecutionResult, WriteSqlExecutionResult } from "../../platform";
 import { setUpdateBlocker } from "../../platform/update-guard";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import type { SavedQuery } from "./saved-queries";
@@ -29,6 +29,7 @@ export interface QuerySession {
   savedQuery?: Pick<SavedQuery, "id" | "name">;
   outputSourceId?: string;
   output?: { results: QueryExecutionResult[]; numbered: boolean };
+  writeExecution?: WriteSqlExecutionResult;
   message?: string;
   activeTab: QueryTab;
   rowLimit: number;
@@ -129,6 +130,37 @@ export function recoverQueryDraft(fromWorkspace: string, workspace: string, curr
     saveQuerySession(fromWorkspace, { ...previous, draft: "", previousDraft: undefined, savedQuery: undefined, origin: undefined });
   }
   return recovered;
+}
+
+/** Clears all in-memory and persisted SQL drafts/results associated with a removed data source. */
+export function clearQuerySessionsForSource(sourceId: string): void {
+  const base = queryWorkspaceKey(sourceId);
+  const matchesSource = (workspace: string) => workspace === base || workspace.startsWith(`${base}:`);
+
+  const storageKeys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
+  for (const key of storageKeys) {
+    if (!key?.startsWith(draftPrefix)) continue;
+    let workspace: string;
+    try {
+      workspace = decodeURIComponent(key.slice(draftPrefix.length));
+    } catch {
+      continue;
+    }
+    if (matchesSource(workspace)) {
+      localStorage.removeItem(key);
+      deleteWorkspaceRecordInBackground("query_draft", workspace, "draft");
+    }
+  }
+
+  for (const workspace of Array.from(sessions.keys())) {
+    if (matchesSource(workspace)) {
+      setUpdateBlocker(`query-draft:${workspace}`, undefined);
+      sessions.delete(workspace);
+    }
+  }
+
+  queryAgentStore.clearSource(sourceId);
+  queryResultStore.clearSource(sourceId);
 }
 
 /** Called after an explicitly requested factory reset. Other preferences are untouched. */

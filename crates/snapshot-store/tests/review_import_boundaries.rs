@@ -10,6 +10,8 @@ fn profile(id: Uuid, host: &str) -> DataSourceProfile {
     DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
+        environment: None,
+        read_only_lock: false,
         id,
         display_name: "Existing source".into(),
         host: host.into(),

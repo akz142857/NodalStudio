@@ -51,7 +51,7 @@ const categories = [
   ["ai", "AI", "provider model context privacy explanation reply preferences instructions language detail terminology"],
   ["model-connections", "Model Connections", "openai claude anthropic gemini api key model connection agent provider"],
   ["cloud", "Cloud Sync", "iCloud Drive Google Drive connection folder personal team project sync offline queue conflict"],
-  ["privacy", "Privacy & Security", "offline diagnostics token keychain log"],
+  ["privacy", "Privacy & Security", "offline diagnostics token keychain log database read-only readonly write"],
   ["notifications", "Notifications", "schema change conflict warning quiet"],
   ["shortcuts", "Keyboard Shortcuts", "keyboard command focus refresh sidebar"],
   ["updates", "Updates & About", "version update channel license logs"],
@@ -94,7 +94,7 @@ const debugShortcutRows = [
   ["codeReview.debug.stepOut", CODE_SHORTCUTS["debug-step-out"]],
   ["settings.codeShortcut.stopDebug", CODE_SHORTCUTS["debug-stop"]],
 ] as const;
-const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
+const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全 数据库 只读 全局只读 写入","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
 const navigationGroups = [
   { title: "settings.group.workspace", items: categories.slice(0, 6) },
   { title: "settings.group.services", items: categories.slice(6, 10) },
@@ -122,6 +122,9 @@ type SettingsPageProps = {
   onReload: () => Promise<void>;
   onDataSourcesChanged: () => Promise<void>;
   onFactoryReset: () => Promise<void>;
+  globalReadOnlyStatus?: import("../platform").GlobalReadOnlyStatus;
+  onLockGlobalReadOnly?: () => void;
+  onRequestUnlockGlobalReadOnly?: () => void;
 };
 
 export function SettingsPage(props: SettingsPageProps) {
@@ -150,6 +153,9 @@ function SettingsContent({
   onReload,
   onDataSourcesChanged,
   onFactoryReset,
+  globalReadOnlyStatus,
+  onLockGlobalReadOnly,
+  onRequestUnlockGlobalReadOnly,
 }: SettingsPageProps) {
   const { t, locale, plural } = useI18n();
   const connections = dataSources.filter(isSavedConnection);
@@ -879,6 +885,25 @@ function SettingsContent({
 
           {visibleCategory === "privacy" ? (
             <SettingsSection title={t("settings.privacySecurity")} description={t("settings.aSingleViewOfEveryExternalCapabilityAnd")}>
+              {runtime?.kind === "desktop" && globalReadOnlyStatus ? (
+                <SettingsGroup title={t("globalReadOnly.settingsGroup")}>
+                  <ToggleRow
+                    label={t("globalReadOnly.settingsLabel")}
+                    description={
+                      globalReadOnlyStatus.enforcedByPolicy
+                        ? t("globalReadOnly.settingsPolicyNote", { value0: globalReadOnlyStatus.policySource || "Organization Policy" })
+                        : t("globalReadOnly.settingsDescription")
+                    }
+                    checked={globalReadOnlyStatus.enabled}
+                    managed={isManaged("database.globalReadOnly") || (globalReadOnlyStatus.enforcedByPolicy ? { source: globalReadOnlyStatus.policySource || "Organization Policy", reason: t("globalReadOnly.policyBlockedError") } : undefined)}
+                    onChange={(enabled) => {
+                      if (globalReadOnlyStatus.enforcedByPolicy) return;
+                      if (enabled) onLockGlobalReadOnly?.();
+                      else onRequestUnlockGlobalReadOnly?.();
+                    }}
+                  />
+                </SettingsGroup>
+              ) : null}
               <div className="settings-disclosure settings-policy-disclosure">
                 <Button variant="ghost" aria-expanded={privacyOpen} onClick={() => setPrivacyOpen((open) => !open)}>
                   {t("submission.privacyPolicy")}<ActionIcon name={privacyOpen ? "chevronUp" : "chevronDown"} />
