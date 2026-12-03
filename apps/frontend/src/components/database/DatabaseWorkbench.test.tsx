@@ -573,6 +573,39 @@ describe("DatabaseWorkbench", () => {
     const closeTabB = within(tabB.parentElement!).getByRole("button", { name: "Close Tab B" });
     closeTabB.focus();
     fireEvent.click(closeTabB);
-    expect(document.activeElement).toBe(within(tablist.parentElement!).getByRole("button", { name: "New SQL" }));
+    expect(document.activeElement).toBe(
+      within(tablist.closest<HTMLElement>(".db-workbench-tabbar")!).getByRole("button", { name: "New SQL" }),
+    );
+  });
+
+  it("provides a Code-style tab count overview popover with search filtering, activation, and Escape focus restore", () => {
+    const { store } = renderWorkbench();
+    act(() => {
+      store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Orders Query" });
+      store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Invoices Report" });
+      store.getState().openTableTab(snapshotWithView.sourceId, "public", "users");
+    });
+
+    const trigger = screen.getByRole("button", { name: "3 open tabs" });
+    expect(trigger).toHaveTextContent("3");
+    fireEvent.click(trigger);
+
+    const popover = screen.getByRole("dialog", { name: "Open database tabs" });
+    const search = within(popover).getByPlaceholderText("Filter open tabs…");
+    fireEvent.change(search, { target: { value: "Orders" } });
+
+    expect(within(popover).getByRole("button", { name: /^Orders Query/i })).toBeVisible();
+    expect(within(popover).queryByRole("button", { name: /^Invoices Report/i })).not.toBeInTheDocument();
+
+    fireEvent.click(within(popover).getByRole("button", { name: /^Orders Query/i }));
+    expect(screen.queryByRole("dialog", { name: "Open database tabs" })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Orders Query" })).toHaveAttribute("aria-selected", "true");
+
+    // Reopen and press Escape to close and restore focus to overview trigger
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "Open database tabs" })).toBeVisible();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Open database tabs" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
   });
 });
