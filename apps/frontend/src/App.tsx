@@ -46,7 +46,7 @@ import { CommandPalette, type AppCommand } from "./components/CommandPalette";
 import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewTabShortcut, formatCommandShortcut, matchesCodeShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import { tablePreviewSql } from "./components/query/query-format";
-import { clearQuerySessions, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
+import { clearQuerySessions, clearQuerySessionsForSource, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
 import { isSavedConnection, isServerConnection, propagateServerSafetyToChildren } from "./platform/database-server";
 import { clearSavedQueries, deleteNamedQuery, listSavedQueries, saveNamedQuery, type SavedQuery } from "./components/query/saved-queries";
 import type { SchemaSearchResult } from "./graph/schema-search";
@@ -367,7 +367,7 @@ export function App() {
     ),
     retry: false,
   });
-  const [pendingTreeEventAction, setPendingTreeEventAction] = useState<MySqlEventAction>();
+  const [pendingTreeEventAction, setPendingTreeEventAction] = useState<{ sourceId: string; action: MySqlEventAction }>();
   const [treeEventBusy, setTreeEventBusy] = useState(false);
   const [treeEventError, setTreeEventError] = useState<string>();
   const liveSqlite = !historyPreview && Boolean(sqliteBinding)
@@ -655,22 +655,48 @@ export function App() {
     setSemanticsSettledSnapshot(undefined);
     setQueryDraftSeed(undefined);
     setPreflightOpen(false);
+    setPendingTreeEventAction(undefined);
+    setTreeEventError(undefined);
     latestWorkspace.current = undefined;
   }, [setPreflightOpen]);
 
   const refreshDataSources = useCallback(async () => {
     const next = await platform.listDataSources();
+    const nextIds = new Set(next.map((profile) => profile.id));
+    const nextServerIds = new Set(next.filter(isServerConnection).map((profile) => profile.id));
+    const removedIds = new Set<string>();
+    for (const prev of dataSources) {
+      if (!nextIds.has(prev.id)) {
+        removedIds.add(prev.id);
+      } else if (prev.serverSourceId && !nextServerIds.has(prev.serverSourceId)) {
+        removedIds.add(prev.id);
+      }
+    }
+    for (const profile of next) {
+      if (profile.serverSourceId && !nextServerIds.has(profile.serverSourceId)) {
+        removedIds.add(profile.id);
+      }
+    }
+    for (const removedId of removedIds) {
+      queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId: removedId }) });
+      clearSavedQueries(removedId);
+      clearQuerySessionsForSource(removedId);
+      workbenchStore.getState().removeSource(removedId);
+    }
+    if (removedIds.size > 0) {
+      setSavedQueryCatalog((catalog) => (catalog && removedIds.has(catalog.sourceId) ? undefined : catalog));
+    }
     const openedSourceId = domainWorkspace.current.snapshot?.sourceId;
     const openedProfile = next.find((profile) => profile.id === openedSourceId);
     const removedConnection = !openedProfile && dataSources.some((profile) => profile.id === openedSourceId);
     const removedServer = openedProfile?.serverSourceId
-      && !next.some((profile) => profile.id === openedProfile.serverSourceId && isServerConnection(profile));
+      && !nextServerIds.has(openedProfile.serverSourceId);
     if (removedConnection || removedServer) {
       clearOpenDatabase();
     }
     setSourcesRevision((current) => current + 1);
     setDataSources(next);
-  }, [clearOpenDatabase, dataSources]);
+  }, [clearOpenDatabase, dataSources, queryClient, workbenchStore]);
 
   useLayoutEffect(() => {
     syncRefreshRef.current = async () => {
@@ -1984,6 +2010,7 @@ export function App() {
             onSourceDeleted={(sourceId) => {
               queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId }) });
               clearSavedQueries(sourceId);
+              clearQuerySessionsForSource(sourceId);
               workbenchStore.getState().removeSource(sourceId);
               setSavedQueryCatalog((catalog) => catalog?.sourceId === sourceId ? undefined : catalog);
               setDataSources((current) => current.filter((source) => source.id !== sourceId));
@@ -2036,13 +2063,19 @@ export function App() {
                 onToggleMySqlEventStatus={ddlTarget?.databaseType === "mySql"
                   ? (event, status) => {
                       setTreeEventError(undefined);
-                      setPendingTreeEventAction({ kind: "setStatus", schema: event.key.schema, name: event.key.name, status });
+                      setPendingTreeEventAction({
+                        sourceId: snapshot.sourceId,
+                        action: { kind: "setStatus", schema: event.key.schema, name: event.key.name, status },
+                      });
                     }
                   : undefined}
                 onDropMySqlEvent={ddlTarget?.databaseType === "mySql"
                   ? (event) => {
                       setTreeEventError(undefined);
-                      setPendingTreeEventAction({ kind: "drop", schema: event.key.schema, name: event.key.name });
+                      setPendingTreeEventAction({
+                        sourceId: snapshot.sourceId,
+                        action: { kind: "drop", schema: event.key.schema, name: event.key.name },
+                      });
                     }
                   : undefined}
               />
@@ -2055,9 +2088,9 @@ export function App() {
         {tableDdlTarget && tableDdlTarget.sourceId === sourceId && countProfile && (
           <TableDdlDialog platform={platform} profile={countProfile} table={tableDdlTarget.table} onClose={() => setTableDdlTarget(undefined)} />
         )}
-        {pendingTreeEventAction && ddlTarget?.databaseType === "mySql" && (
+        {pendingTreeEventAction && pendingTreeEventAction.sourceId === sourceId && ddlTarget?.databaseType === "mySql" && ddlTarget.sourceId === sourceId && (
           <MySqlEventConfirmDialog
-            action={pendingTreeEventAction}
+            action={pendingTreeEventAction.action}
             connectionLabel={activeProfile?.displayName || `${ddlTarget.username}@${ddlTarget.host}:${ddlTarget.port}/${ddlTarget.database}`}
             environment={activeEnvironment}
             readOnlyLock={activeReadOnlyLock}
@@ -2069,25 +2102,29 @@ export function App() {
             }}
             onConfirm={() => {
               const target = ddlTarget;
-              const action = pendingTreeEventAction;
-              if (target.databaseType !== "mySql") return;
+              const pending = pendingTreeEventAction;
+              if (target.databaseType !== "mySql" || pending.sourceId !== sourceId || target.sourceId !== pending.sourceId) return;
+              const { action } = pending;
+              const closeDroppedEventTab = () => {
+                if (action.kind !== "drop") return;
+                const stack = workbenchStore.getState().stacksBySource[pending.sourceId];
+                const matchingTab = stack?.tabs.find(
+                  (tab) => tab.kind === "object" && !tab.createEvent
+                    && tab.key.kind === "event" && tab.key.schema === action.schema && tab.key.name === action.name,
+                );
+                if (matchingTab) {
+                  workbenchStore.getState().closeTab(pending.sourceId, matchingTab.id, { recordHistory: false });
+                }
+              };
               setTreeEventBusy(true);
               setTreeEventError(undefined);
               void platform.executeMySqlEventDdl(buildMySqlEventDdlInput(target, action)).then((receipt) => {
                 if (receipt.kind === "refreshed") {
                   acceptSchemaDdl(target, receipt.capture);
-                  if (action.kind === "drop" && sourceId) {
-                    const stack = workbenchStore.getState().stacksBySource[sourceId];
-                    const matchingTab = stack?.tabs.find(
-                      (tab) => tab.kind === "object" && !tab.createEvent
-                        && tab.key.kind === "event" && tab.key.schema === action.schema && tab.key.name === action.name,
-                    );
-                    if (matchingTab) {
-                      workbenchStore.getState().closeTab(sourceId, matchingTab.id);
-                    }
-                  }
+                  closeDroppedEventTab();
                   setPendingTreeEventAction(undefined);
                 } else if (receipt.kind === "refreshFailed") {
+                  closeDroppedEventTab();
                   publishNotice({
                     id: "mysql-event-refresh-failed",
                     title: action.kind === "drop" ? t("mysqlEvent.confirm.dropTitle") : t("mysqlEvent.confirm.setStatusTitle"),

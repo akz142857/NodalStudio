@@ -5,6 +5,7 @@ import type {
   ConnectionEnvironment,
   SqlClassificationReport,
   SqlRiskLevel,
+  SqlRiskReasonCode,
   SqlStatementCategory,
 } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
@@ -55,6 +56,41 @@ const categoryLabelKey: Record<
   procedureCall: "writeSql.confirm.category.procedureCall",
   crossDatabaseWrite: "writeSql.confirm.category.crossDatabaseWrite",
   unparsedHighRisk: "writeSql.confirm.category.unparsedHighRisk",
+};
+
+const reasonLabelKey: Record<
+  SqlRiskReasonCode,
+  | "writeSql.confirm.reason.readOnly"
+  | "writeSql.confirm.reason.dmlWithWhere"
+  | "writeSql.confirm.reason.dmlWithoutWhere"
+  | "writeSql.confirm.reason.insertOrReplace"
+  | "writeSql.confirm.reason.mergeWithDelete"
+  | "writeSql.confirm.reason.ddl"
+  | "writeSql.confirm.reason.dropOrTruncate"
+  | "writeSql.confirm.reason.procedureCall"
+  | "writeSql.confirm.reason.crossDatabaseWrite"
+  | "writeSql.confirm.reason.explainAnalyze"
+  | "writeSql.confirm.reason.mutatingCteOrQuery"
+  | "writeSql.confirm.reason.executableComment"
+  | "writeSql.confirm.reason.unparsedHighRisk"
+  | "writeSql.confirm.reason.multiStatementFragment"
+  | "writeSql.confirm.reason.privilegedOrUnknownStatement"
+> = {
+  readOnly: "writeSql.confirm.reason.readOnly",
+  dmlWithWhere: "writeSql.confirm.reason.dmlWithWhere",
+  dmlWithoutWhere: "writeSql.confirm.reason.dmlWithoutWhere",
+  insertOrReplace: "writeSql.confirm.reason.insertOrReplace",
+  mergeWithDelete: "writeSql.confirm.reason.mergeWithDelete",
+  ddl: "writeSql.confirm.reason.ddl",
+  dropOrTruncate: "writeSql.confirm.reason.dropOrTruncate",
+  procedureCall: "writeSql.confirm.reason.procedureCall",
+  crossDatabaseWrite: "writeSql.confirm.reason.crossDatabaseWrite",
+  explainAnalyze: "writeSql.confirm.reason.explainAnalyze",
+  mutatingCteOrQuery: "writeSql.confirm.reason.mutatingCteOrQuery",
+  executableComment: "writeSql.confirm.reason.executableComment",
+  unparsedHighRisk: "writeSql.confirm.reason.unparsedHighRisk",
+  multiStatementFragment: "writeSql.confirm.reason.multiStatementFragment",
+  privilegedOrUnknownStatement: "writeSql.confirm.reason.privilegedOrUnknownStatement",
 };
 
 export function WriteSqlConfirmDialog({
@@ -159,8 +195,12 @@ export function WriteSqlConfirmDialog({
             <header className="write-sql-section-header">
               <span>{t("writeSql.confirm.statementsHeading", { count: report.statementCount })}</span>
             </header>
-            <ol className="write-sql-statement-list">
-              {report.statements.map((stmt, idx) => (
+            <ol className="write-sql-statement-list" tabIndex={0}>
+              {report.statements.map((stmt, idx) => {
+                const reasonText = stmt.reasonCode && Object.hasOwn(reasonLabelKey, stmt.reasonCode)
+                  ? t(reasonLabelKey[stmt.reasonCode])
+                  : stmt.reason;
+                return (
                 <li key={`${stmt.index}-${idx}`} className="write-sql-statement-item" data-risk={stmt.riskLevel}>
                   <div className="write-sql-statement-meta">
                     <span className="write-sql-statement-index">
@@ -176,14 +216,15 @@ export function WriteSqlConfirmDialog({
                       <span className="write-sql-ddl-pill">{t("writeSql.result.ddlBadge")}</span>
                     ) : null}
                   </div>
-                  {stmt.reason ? (
-                    <p className="write-sql-statement-reason">{stmt.reason}</p>
+                  {reasonText ? (
+                    <p className="write-sql-statement-reason">{reasonText}</p>
                   ) : null}
-                  <pre className="write-sql-statement-sql">
+                  <pre className="write-sql-statement-sql" tabIndex={0}>
                     <code>{stmt.sql}</code>
                   </pre>
                 </li>
-              ))}
+                );
+              })}
             </ol>
           </section>
 

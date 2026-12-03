@@ -125,25 +125,28 @@ export function assessNetworkTableEditability({
   }
 
   const columnsByName = new Map(table.columns.map((column) => [column.name, column]));
-  const isNonNullKey = (keyColumns: readonly string[]): boolean =>
+  const isUsableKey = (keyColumns: readonly string[]): boolean =>
     keyColumns.length > 0 && keyColumns.every((columnName) => {
       const column = columnsByName.get(columnName);
-      return column !== undefined && !column.nullable;
+      return column !== undefined
+        && !column.nullable
+        && !column.generated
+        && !isBinaryDatabaseType(column.formattedType || column.typeName);
     });
 
-  if (table.primaryKey && isNonNullKey(table.primaryKey.columns)) {
+  if (table.primaryKey && isUsableKey(table.primaryKey.columns)) {
     return { editable: true, keyColumns: [...table.primaryKey.columns] };
   }
 
   for (const index of table.indexes) {
-    if (index.unique && !index.predicate && isNonNullKey(index.columns)) {
+    if (index.unique && !index.predicate && isUsableKey(index.columns)) {
       return { editable: true, keyColumns: [...index.columns] };
     }
   }
 
   if (verifiedUniqueKeys) {
     for (const candidate of verifiedUniqueKeys) {
-      if (isNonNullKey(candidate)) {
+      if (isUsableKey(candidate)) {
         return { editable: true, keyColumns: [...candidate] };
       }
     }

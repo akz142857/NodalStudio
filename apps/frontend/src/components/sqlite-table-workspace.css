@@ -78,7 +78,7 @@
 }
 
 .table-data-title { min-width: 0; }
-.table-data-heading { display: flex; min-width: 0; align-items: center; gap: var(--ds-space-2); }
+.table-data-heading { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: var(--ds-space-2); }
 .table-data-mode {
   flex: none;
   padding: 1px var(--ds-space-2);
@@ -599,15 +599,15 @@
   font-weight: var(--ds-weight-medium);
 }
 
-.table-data-preview-result .query-result-table tbody tr[data-change="insert"] > :is(th, td) {
+.table-data-preview-result .query-result-table tbody tr[data-change="insert"]:not([data-selected], :focus-visible) > :is(th, td) {
   background: color-mix(in srgb, var(--ds-positive-soft) 75%, var(--ds-surface));
 }
 
-.table-data-preview-result .query-result-table tbody tr[data-change="update"] > :is(th, td) {
+.table-data-preview-result .query-result-table tbody tr[data-change="update"]:not([data-selected], :focus-visible) > :is(th, td) {
   background: color-mix(in srgb, var(--ds-warning-soft) 75%, var(--ds-surface));
 }
 
-.table-data-preview-result .query-result-table tbody tr[data-change="delete"] > :is(th, td) {
+.table-data-preview-result .query-result-table tbody tr[data-change="delete"]:not([data-selected], :focus-visible) > :is(th, td) {
   background: color-mix(in srgb, var(--ds-danger-soft) 75%, var(--ds-surface));
   color: var(--ds-danger);
 }

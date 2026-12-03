@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider, useI18n } from "../../i18n";
 import type { SqlClassificationReport } from "../../platform";
 import { WriteSqlConfirmDialog } from "./WriteSqlConfirmDialog";
 
@@ -254,5 +255,55 @@ describe("WriteSqlConfirmDialog", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
     expect(within(dialog).getByRole("button", { name: "Executing…" })).toBeDisabled();
+  });
+
+  it("localizes statement reasonCode in zh-CN and exposes keyboard-focusable SQL preview regions", () => {
+    const localizedReport: SqlClassificationReport = {
+      ...highRiskProdReport,
+      statements: [
+        {
+          index: 0,
+          sql: "DELETE FROM orders;",
+          riskLevel: "high",
+          category: "dmlWithoutWhere",
+          reasonCode: "dmlWithoutWhere",
+          reason: "English fallback reason",
+          isDdl: false,
+        },
+        {
+          index: 1,
+          sql: "DROP TABLE archive_orders;",
+          riskLevel: "high",
+          category: "dropOrTruncate",
+          reasonCode: "dropOrTruncate",
+          reason: "English drop fallback",
+          isDdl: true,
+        },
+      ],
+    };
+
+    function ZhHarness() {
+      const i18n = useI18n("zhCn");
+      return (
+        <I18nProvider value={i18n}>
+          <WriteSqlConfirmDialog
+            report={localizedReport}
+            databaseName="flow_prod"
+            databaseType="postgreSql"
+            environment="production"
+            onCancel={vi.fn()}
+            onConfirm={vi.fn()}
+          />
+        </I18nProvider>
+      );
+    }
+
+    render(<ZhHarness />);
+    const dialog = screen.getByRole("dialog", { name: "确认执行高危 SQL" });
+    expect(within(dialog).getByText("不带 WHERE 条件的 UPDATE 或 DELETE 将影响整张表的所有行。")).toBeVisible();
+    expect(within(dialog).getByText("破坏性 DROP 或 TRUNCATE 语句将永久删除对象或清空表数据。")).toBeVisible();
+    expect(within(dialog).queryByText("English fallback reason")).toBeNull();
+    expect(dialog.querySelector("ol.write-sql-statement-list")).toHaveAttribute("tabindex", "0");
+    expect(dialog.querySelector("pre.write-sql-statement-sql")).toHaveAttribute("tabindex", "0");
   });
 });

@@ -38,6 +38,7 @@ export function ConnectionEnvironmentBadge({
     >
       {environment ? (
         <span
+          role="img"
           className="connection-env-badge"
           data-environment={environment}
           title={t(environmentTitleKey[environment])}
@@ -48,6 +49,7 @@ export function ConnectionEnvironmentBadge({
       ) : null}
       {readOnlyLock ? (
         <span
+          role="img"
           className="connection-env-badge connection-env-badge-lock"
           data-readonly-lock="true"
           title={t("connectionSafety.badgeTitle.readOnly")}

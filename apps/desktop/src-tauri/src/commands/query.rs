@@ -235,6 +235,7 @@ async fn classify_sql_for_state(
             );
         }
     };
+    crate::write_guard::ensure_database_scoped_profile(&profile)?;
     let is_production = profile.environment == Some(ConnectionEnvironment::Production);
     query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
         .map_err(|error| error.public_message())
@@ -310,6 +311,7 @@ async fn run_write_sql(
             );
         }
     };
+    crate::write_guard::ensure_database_scoped_profile(&profile)?;
     let is_production = profile.environment == Some(ConnectionEnvironment::Production);
     let report =
         query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
@@ -322,7 +324,10 @@ async fn run_write_sql(
         ));
     }
     if report.requires_target_confirmation {
-        let expected = profile.database.as_str();
+        let expected = profile.database.trim();
+        if expected.is_empty() {
+            return Err(crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE.to_owned());
+        }
         let provided = input.confirmation_input.as_deref().map(str::trim);
         if provided != Some(expected) {
             return Err(format!(
@@ -377,6 +382,7 @@ async fn execute_write_sql_batch(
         DatabasePool::Postgres(pool) => {
             execute_write_sql_postgres(
                 pool,
+                database,
                 report,
                 input.row_limit,
                 input.timeout_ms,
@@ -455,7 +461,7 @@ async fn execute_write_sql_owned(
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             crate::write_guard::record_write_audit(
                 state,
-                audit.entry(WriteAuditStatus::Cancelled, None, elapsed, Some("Execution was cancelled.".to_owned())),
+                audit.entry(WriteAuditStatus::Cancelled, None, elapsed, Some("Cancelled".to_owned())),
             ).await;
             return Err("Execution was cancelled.".to_owned());
         }
@@ -463,10 +469,16 @@ async fn execute_write_sql_owned(
             Ok(session) => session,
             Err(error) => {
                 let message = error.public_message();
+                let audit_msg = match &error {
+                    QueryError::Timeout => "Timed out",
+                    QueryError::Cancelled => "Cancelled",
+                    QueryError::Validation(_) => "Validation error",
+                    _ => "Connection error",
+                };
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 crate::write_guard::record_write_audit(
                     state,
-                    audit.entry(WriteAuditStatus::Failed, None, elapsed, Some(message.clone())),
+                    audit.entry(WriteAuditStatus::Failed, None, elapsed, Some(audit_msg.to_owned())),
                 ).await;
                 return Err(message);
             }
@@ -527,11 +539,12 @@ async fn execute_write_sql_owned(
             } else {
                 WriteAuditStatus::Failed
             };
+            let audit_msg = error.audit_message().to_owned();
             let message = error.to_string();
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             crate::write_guard::record_write_audit(
                 state,
-                audit.entry(status, None, elapsed, Some(message.clone())),
+                audit.entry(status, None, elapsed, Some(audit_msg)),
             )
             .await;
             Err(message)
@@ -1124,5 +1137,95 @@ mod tests {
         .await
         .unwrap_err();
         assert!(busy_err.contains("Another write operation is already running"));
+    }
+
+    #[tokio::test]
+    async fn classify_and_execute_write_sql_reject_server_scoped_profiles() {
+        for database_type in [DatabaseType::MySql, DatabaseType::PostgreSql] {
+            let mut server = sample_profile(
+                database_type,
+                Some(ConnectionEnvironment::Production),
+                false,
+            );
+            server.database.clear();
+            let state = test_state(&[&server]).await;
+
+            let classify_err = classify_sql_for_state(
+                &state,
+                ClassifySqlInput {
+                    source_id: server.id,
+                    sql: "DELETE FROM users".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                classify_err,
+                crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+            );
+
+            let exec_err = run_write_sql(
+                &state,
+                write_input(&server, "DELETE FROM users", SqlRiskLevel::High, Some("")),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                exec_err,
+                crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_sql_audit_entry_uses_sanitized_error_category() {
+        let prod = sample_profile(
+            DatabaseType::PostgreSql,
+            Some(ConnectionEnvironment::Production),
+            false,
+        );
+        let state = test_state(&[&prod]).await;
+        let report = query_engine::sql_risk::classify_sql(
+            SqlDialectKind::PostgreSql,
+            &prod.database,
+            true,
+            "INSERT INTO users (ssn) VALUES ('999-88-7777')",
+        )
+        .unwrap();
+        let audit = WriteSqlAuditTemplate::new(
+            &prod,
+            &report,
+            "INSERT INTO users (ssn) VALUES ('999-88-7777')",
+        );
+        let raw_secret = "SSN_999_88_7777";
+        let err = WriteSqlError::Database {
+            message: format!("duplicate key value ({raw_secret})"),
+            statement_index: Some(0),
+            rolled_back: true,
+        };
+        crate::write_guard::record_write_audit(
+            &state,
+            audit.entry(
+                WriteAuditStatus::RolledBack,
+                None,
+                15,
+                Some(err.audit_message().to_owned()),
+            ),
+        )
+        .await;
+        let persisted = state.store.list_write_audit_log(prod.id, 10).await.unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(
+            persisted[0].error_message.as_deref(),
+            Some("Database error")
+        );
+        assert!(
+            !persisted[0]
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains(raw_secret)
+        );
     }
 }

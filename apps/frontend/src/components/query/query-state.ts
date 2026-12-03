@@ -132,6 +132,37 @@ export function recoverQueryDraft(fromWorkspace: string, workspace: string, curr
   return recovered;
 }
 
+/** Clears all in-memory and persisted SQL drafts/results associated with a removed data source. */
+export function clearQuerySessionsForSource(sourceId: string): void {
+  const base = queryWorkspaceKey(sourceId);
+  const matchesSource = (workspace: string) => workspace === base || workspace.startsWith(`${base}:`);
+
+  const storageKeys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
+  for (const key of storageKeys) {
+    if (!key?.startsWith(draftPrefix)) continue;
+    let workspace: string;
+    try {
+      workspace = decodeURIComponent(key.slice(draftPrefix.length));
+    } catch {
+      continue;
+    }
+    if (matchesSource(workspace)) {
+      localStorage.removeItem(key);
+      deleteWorkspaceRecordInBackground("query_draft", workspace, "draft");
+    }
+  }
+
+  for (const workspace of Array.from(sessions.keys())) {
+    if (matchesSource(workspace)) {
+      setUpdateBlocker(`query-draft:${workspace}`, undefined);
+      sessions.delete(workspace);
+    }
+  }
+
+  queryAgentStore.clearSource(sourceId);
+  queryResultStore.clearSource(sourceId);
+}
+
 /** Called after an explicitly requested factory reset. Other preferences are untouched. */
 export function clearQuerySessions(): void {
   const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));

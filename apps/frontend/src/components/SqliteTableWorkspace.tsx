@@ -7,6 +7,7 @@ import { TableFilterEditor } from "./TableFilterEditor";
 import { TableDataPagination } from "./TableDataPagination";
 import { TableDataFooter } from "./TableDataFooter";
 import { IconButton } from "./IconButton";
+import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
 import { useTableColumnWidths } from "./use-table-column-widths";
 import { useTableFilter } from "./use-table-filter";
 import { useTableSort } from "./use-table-sort";
@@ -15,7 +16,7 @@ import { isDataRowMenuShortcut, useDataRowCopy, type DataRowMenuEvent } from "./
 import { sqliteRowStatements } from "./query/row-statements";
 import { quoteIdentifier } from "./query/query-format";
 import type { NodalStudioPlatform } from "../platform";
-import type { ColumnDefinition } from "../platform/types";
+import type { ColumnDefinition, ConnectionEnvironment } from "../platform/types";
 import { sqliteTableSourceKey } from "../platform/sqlite-table";
 import type { TableFilterSettings } from "../platform/table-data-filter";
 import type { TableSort } from "../platform/table-data-preferences";
@@ -84,12 +85,13 @@ function changesForSave(drafts: Map<string, Draft>): SqliteRowChange[] {
   });
 }
 
-export function SqliteTableWorkspace({ platform, target, binding, activeTable, pageVisible = true, readOnlyLock = false, modelColumns, onShowDdl, onRetainChange, panelWidth, onPanelWidthChange }: {
+export function SqliteTableWorkspace({ platform, target, binding, activeTable, pageVisible = true, environment, readOnlyLock = false, modelColumns, onShowDdl, onRetainChange, panelWidth, onPanelWidthChange }: {
   platform: NodalStudioPlatform;
   target: SqliteTableTarget;
   binding: string;
   activeTable: boolean;
   pageVisible?: boolean;
+  environment?: ConnectionEnvironment;
   readOnlyLock?: boolean;
   modelColumns?: readonly Pick<ColumnDefinition, "name" | "comment">[];
   onShowDdl?: () => void;
@@ -382,6 +384,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
           >
             {t(readOnlyLock ? "connectionSafety.readOnlyLocked" : editing ? "tableData.writeMode" : "tableData.readMode")}
           </span>
+          {environment ? <ConnectionEnvironmentBadge environment={environment} compact /> : null}
         </div>
         <div className="table-data-actions table-data-controls">
           <button type="button" aria-expanded={!pendingView && filterOpen} aria-controls={filterId} disabled={pendingView || saving}

@@ -168,6 +168,42 @@ describe("assessNetworkTableEditability", () => {
       table: makeTable({ includesInheritedRows: true }),
     })).toEqual({ editable: true, keyColumns: ["id"] });
   });
+
+  it("excludes binary and generated primary keys, falling back to a usable unique key or returning noUniqueKey", () => {
+    const binaryPkWithFallback = makeTable({
+      columns: [
+        makeColumn({ name: "bin_id", ordinalPosition: 1, formattedType: "bytea", typeName: "bytea", nullable: false }),
+        makeColumn({ name: "gen_id", ordinalPosition: 2, formattedType: "bigint", typeName: "int8", nullable: false, generated: true }),
+        makeColumn({ name: "code", ordinalPosition: 3, formattedType: "varchar(64)", typeName: "varchar", nullable: false }),
+      ],
+      primaryKey: { name: "pk_bin", columns: ["bin_id"] },
+      indexes: [
+        { name: "idx_gen_unique", method: "btree", columns: ["gen_id"], unique: true, primary: false, predicate: null },
+        { name: "idx_code_unique", method: "btree", columns: ["code"], unique: true, primary: false, predicate: null },
+      ],
+    });
+
+    expect(assessNetworkTableEditability({
+      runtimeKind: "desktop",
+      databaseType: "postgreSql",
+      table: binaryPkWithFallback,
+    })).toEqual({ editable: true, keyColumns: ["code"] });
+
+    const binaryPkOnly = makeTable({
+      columns: [
+        makeColumn({ name: "bin_id", ordinalPosition: 1, formattedType: "varbinary(16)", typeName: "varbinary", nullable: false }),
+        makeColumn({ name: "note", ordinalPosition: 2, formattedType: "text", typeName: "text", nullable: true }),
+      ],
+      primaryKey: { name: "PRIMARY", columns: ["bin_id"] },
+      indexes: [],
+    });
+
+    expect(assessNetworkTableEditability({
+      runtimeKind: "desktop",
+      databaseType: "mySql",
+      table: binaryPkOnly,
+    })).toEqual({ editable: false, reason: "noUniqueKey" });
+  });
 });
 
 describe("cell editability, type detection, and QueryCell conversion", () => {

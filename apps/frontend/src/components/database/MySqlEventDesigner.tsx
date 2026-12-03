@@ -193,6 +193,8 @@ export function MySqlEventConfirmDialog({
 }: MySqlEventConfirmDialogProps) {
   const { t } = useI18n();
   const [typedName, setTypedName] = useState("");
+  const titleId = useId();
+  const sqlPreviewLabelId = useId();
   const confirmInputId = useId();
   const sqlPreview = useMemo(() => buildMySqlEventDdl(action), [action]);
   const isDrop = action.kind === "drop";
@@ -210,66 +212,79 @@ export function MySqlEventConfirmDialog({
         : t("mysqlEvent.confirm.dropTitle");
 
   return (
-    <ModalSurface label={title} onDismiss={busy ? () => {} : onCancel}>
+    <ModalSurface labelledBy={titleId} onDismiss={busy ? () => {} : onCancel}>
       <div className="db-workbench-dialog-backdrop" role="presentation">
-        <section className="mysql-event-confirm-dialog ds-surface" aria-label={title}>
-          <header className="mysql-event-confirm-header">
-            <h3>{title}</h3>
-            <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} />
-          </header>
-          <div className="mysql-event-confirm-meta">
-            <span>{t("mysqlEvent.confirm.connection")}:</span>
-            <strong>{connectionLabel}</strong>
-          </div>
-          {isProd ? (
-            <div className="mysql-event-banner" data-tone="danger" role="alert">
-              <ActionIcon name="warning" />
-              <span>{t("mysqlEvent.confirm.prodWarning")}</span>
+        <section
+          className="mysql-event-confirm-dialog ds-surface"
+          aria-labelledby={titleId}
+          data-danger={isDrop ? "true" : undefined}
+          data-environment={environment || undefined}
+        >
+          <form
+            className="mysql-event-confirm-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (canConfirm) onConfirm();
+            }}
+          >
+            <header className="mysql-event-confirm-header">
+              <h3 id={titleId}>{title}</h3>
+              <ConnectionEnvironmentBadge environment={environment} readOnlyLock={readOnlyLock} />
+            </header>
+            <div className="mysql-event-confirm-meta">
+              <span>{t("mysqlEvent.confirm.connection")}:</span>
+              <strong>{connectionLabel}</strong>
             </div>
-          ) : null}
-          <div className="mysql-event-field">
-            <label>{t("mysqlEvent.confirm.sqlPreview")}</label>
-            <pre className="mysql-event-confirm-sql" tabIndex={0}>{sqlPreview}</pre>
-          </div>
-          {requiresTypedName ? (
-            <div className="mysql-event-prod-confirm">
-              <label htmlFor={confirmInputId}>
-                {t("mysqlEvent.confirm.dropProdPrompt", { value0: targetEventName })}
-              </label>
-              <input
-                id={confirmInputId}
-                type="text"
-                value={typedName}
-                placeholder={t("mysqlEvent.confirm.dropProdPlaceholder", { value0: targetEventName })}
-                onChange={(event) => setTypedName(event.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-              />
+            {isProd ? (
+              <div className="mysql-event-banner" data-tone="danger" role="alert">
+                <ActionIcon name="warning" />
+                <span>{t("mysqlEvent.confirm.prodWarning")}</span>
+              </div>
+            ) : null}
+            <div className="mysql-event-field">
+              <span id={sqlPreviewLabelId} className="mysql-event-field-label">{t("mysqlEvent.confirm.sqlPreview")}</span>
+              <pre className="mysql-event-confirm-sql" aria-labelledby={sqlPreviewLabelId} tabIndex={0}>{sqlPreview}</pre>
             </div>
-          ) : null}
-          {error ? (
-            <div className="mysql-event-banner" data-tone="danger" role="alert">
-              <ActionIcon name="error" />
-              <span>{error}</span>
+            {requiresTypedName ? (
+              <div className="mysql-event-prod-confirm">
+                <label htmlFor={confirmInputId}>
+                  {t("mysqlEvent.confirm.dropProdPrompt", { value0: targetEventName })}
+                </label>
+                <input
+                  id={confirmInputId}
+                  type="text"
+                  value={typedName}
+                  disabled={busy}
+                  placeholder={t("mysqlEvent.confirm.dropProdPlaceholder", { value0: targetEventName })}
+                  onChange={(event) => setTypedName(event.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+            ) : null}
+            {error ? (
+              <div className="mysql-event-banner" data-tone="danger" role="alert">
+                <ActionIcon name="error" />
+                <span>{error}</span>
+              </div>
+            ) : null}
+            <div className="db-workbench-dialog-actions">
+              <button type="button" data-modal-focus disabled={busy} onClick={onCancel}>
+                {t("business.cancel")}
+              </button>
+              <button
+                type="submit"
+                className={isDrop ? "ds-danger" : "ds-primary"}
+                disabled={!canConfirm}
+              >
+                {busy
+                  ? t("mysqlEvent.confirm.running")
+                  : isDrop
+                    ? t("mysqlEvent.confirm.dropApply")
+                    : t("mysqlEvent.confirm.apply")}
+              </button>
             </div>
-          ) : null}
-          <div className="db-workbench-dialog-actions">
-            <button type="button" data-modal-focus disabled={busy} onClick={onCancel}>
-              {t("business.cancel")}
-            </button>
-            <button
-              type="button"
-              className={isDrop ? "ds-danger" : "ds-primary"}
-              disabled={!canConfirm}
-              onClick={onConfirm}
-            >
-              {busy
-                ? t("mysqlEvent.confirm.running")
-                : isDrop
-                  ? t("mysqlEvent.confirm.dropApply")
-                  : t("mysqlEvent.confirm.apply")}
-            </button>
-          </div>
+          </form>
         </section>
       </div>
     </ModalSurface>
@@ -412,7 +427,7 @@ export interface MySqlEventDesignerProps {
   onClose?: () => void;
   onOpenSqlTab?: (sql: string, title?: string) => void;
   onDdlCommitted?: (target: SchemaDdlTarget, capture?: CaptureSnapshotResult) => void;
-  onEventCreated?: (key: ObjectKey) => void;
+  onEventCreated?: (key: ObjectKey, createdEvent?: ProgramDefinition) => void;
   onEventDropped?: (key: ObjectKey) => void;
   onSelectObject?: (key: ObjectKey) => void;
   onSelectTable?: (table: TableDefinition) => void;
@@ -456,10 +471,16 @@ export function MySqlEventDesigner({
   const statusSelectId = useId();
   const onCompletionSelectId = useId();
   const atTimestampId = useId();
+  const atIntervalValueId = useId();
+  const atIntervalUnitId = useId();
   const everyValueId = useId();
   const everyUnitId = useId();
   const startsId = useId();
+  const startsIntervalValueId = useId();
+  const startsIntervalUnitId = useId();
   const endsId = useId();
+  const endsIntervalValueId = useId();
+  const endsIntervalUnitId = useId();
   const timeZoneId = useId();
   const commentId = useId();
 
@@ -485,6 +506,7 @@ export function MySqlEventDesigner({
   const prevTargetIdentityRef = useRef(targetIdentity);
   const prevSnapshotIdRef = useRef(snapshot.id);
   const syncNextSnapshotRef = useRef(false);
+  const preserveFeedbackOnNextTransitionRef = useRef(false);
   useEffect(() => {
     if (prevTargetIdentityRef.current !== targetIdentity) {
       prevTargetIdentityRef.current = targetIdentity;
@@ -492,7 +514,11 @@ export function MySqlEventDesigner({
       syncNextSnapshotRef.current = false;
       setBaseline(initialDraft);
       setDraft(initialDraft);
-      setFeedback(undefined);
+      if (preserveFeedbackOnNextTransitionRef.current) {
+        preserveFeedbackOnNextTransitionRef.current = false;
+      } else {
+        setFeedback(undefined);
+      }
       return;
     }
     if (prevSnapshotIdRef.current !== snapshot.id) {
@@ -507,7 +533,7 @@ export function MySqlEventDesigner({
 
   const schedulerQueryKey = `${snapshot.sourceId}:${snapshot.id}`;
   useEffect(() => {
-    if (isWeb) return;
+    if (isWeb || historyPreview) return;
     let cancelled = false;
     void platform.getMySqlEventSchedulerStatus(snapshot.sourceId).then(
       (result) => {
@@ -520,9 +546,9 @@ export function MySqlEventDesigner({
     return () => {
       cancelled = true;
     };
-  }, [isWeb, platform, schedulerQueryKey, snapshot.sourceId]);
+  }, [historyPreview, isWeb, platform, schedulerQueryKey, snapshot.sourceId]);
 
-  const schedulerStatus = !isWeb && schedulerState?.key === schedulerQueryKey ? schedulerState.status : undefined;
+  const schedulerStatus = !isWeb && !historyPreview && schedulerState?.key === schedulerQueryKey ? schedulerState.status : undefined;
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -577,10 +603,20 @@ export function MySqlEventDesigner({
         syncNextSnapshotRef.current = true;
         onDdlCommitted?.(mysqlTarget, receipt.capture);
         if (pendingAction.kind === "create") {
+          preserveFeedbackOnNextTransitionRef.current = true;
+          const createdKey: ObjectKey = {
+            kind: "event",
+            schema: pendingAction.spec.schema,
+            name: pendingAction.spec.name,
+          };
+          const createdEvent = receipt.capture?.snapshot.schemas
+            .find((item) => item.name === createdKey.schema)
+            ?.programs?.find((program) => program.key.kind === "event" && program.key.name === createdKey.name);
           setBaseline(draft);
           onDirtyChange?.(false);
           setFeedback({ tone: "positive", message: t("mysqlEvent.feedback.created", { value0: pendingAction.spec.name }) });
-          onEventCreated?.({ kind: "event", schema: pendingAction.spec.schema, name: pendingAction.spec.name });
+          if (createdEvent) onEventCreated?.(createdKey, createdEvent);
+          else onEventCreated?.(createdKey);
         } else if (pendingAction.kind === "alter") {
           setBaseline(draft);
           onDirtyChange?.(false);
@@ -599,6 +635,10 @@ export function MySqlEventDesigner({
       } else if (receipt.kind === "refreshFailed") {
         setFeedback({ tone: "warning", message: t("mysqlEvent.feedback.refreshFailed", { value0: receipt.message }) });
         setPendingAction(undefined);
+        if (pendingAction.kind === "drop") {
+          onDirtyChange?.(false);
+          onEventDropped?.({ kind: "event", schema: pendingAction.schema, name: pendingAction.name });
+        }
       } else {
         setFeedback({ tone: "warning", message: t("mysqlEvent.feedback.outcomeUnknown") });
         setPendingAction(undefined);
@@ -621,7 +661,7 @@ export function MySqlEventDesigner({
   const canSave = canEdit && !validationError && (mode === "create" || dirty);
 
   return (
-    <section className="mysql-event-designer" aria-label={t("mysqlEvent.designerLabel")}>
+    <section className="mysql-event-designer ds-surface" aria-label={t("mysqlEvent.designerLabel")}>
       <header className="mysql-event-header">
         <div className="mysql-event-title-block">
           <div className="mysql-event-title-row">
@@ -750,6 +790,12 @@ export function MySqlEventDesigner({
             <span>{feedback.message}</span>
           </div>
         ) : null}
+        {canEdit && validationError ? (
+          <div className="mysql-event-banner" data-tone="warning" role="status">
+            <ActionIcon name="warning" />
+            <span>{validationError}</span>
+          </div>
+        ) : null}
       </div>
 
       <div className="mysql-event-tabs-bar">
@@ -871,9 +917,6 @@ export function MySqlEventDesigner({
                   </select>
                 </div>
               </div>
-              {canEdit && validationError ? (
-                <p className="mysql-event-validation-note" role="status">{validationError}</p>
-              ) : null}
             </div>
           </div>
         ) : null}
@@ -938,10 +981,10 @@ export function MySqlEventDesigner({
                 {draft.atIntervalEnabled ? (
                   <div className="mysql-event-schedule-row">
                     <div className="mysql-event-field">
-                      <label>{t("mysqlEvent.intervalValue")}</label>
+                      <label htmlFor={atIntervalValueId}>{t("mysqlEvent.intervalValue")}</label>
                       <input
+                        id={atIntervalValueId}
                         type="text"
-                        aria-label={t("mysqlEvent.intervalValue")}
                         value={draft.atIntervalValue}
                         disabled={!canEdit}
                         onChange={(e) => patchDraft({ atIntervalValue: e.target.value })}
@@ -949,9 +992,9 @@ export function MySqlEventDesigner({
                       />
                     </div>
                     <div className="mysql-event-field">
-                      <label>{t("mysqlEvent.intervalUnit")}</label>
+                      <label htmlFor={atIntervalUnitId}>{t("mysqlEvent.intervalUnit")}</label>
                       <select
-                        aria-label={t("mysqlEvent.intervalUnit")}
+                        id={atIntervalUnitId}
                         value={draft.atIntervalUnit}
                         disabled={!canEdit}
                         onChange={(e) => patchDraft({ atIntervalUnit: e.target.value })}
@@ -1028,8 +1071,9 @@ export function MySqlEventDesigner({
                     {draft.startsIntervalEnabled ? (
                       <div className="mysql-event-schedule-row">
                         <div className="mysql-event-field">
-                          <label>{t("mysqlEvent.intervalValue")}</label>
+                          <label htmlFor={startsIntervalValueId}>{t("mysqlEvent.intervalValue")}</label>
                           <input
+                            id={startsIntervalValueId}
                             type="text"
                             value={draft.startsIntervalValue}
                             disabled={!canEdit}
@@ -1038,8 +1082,9 @@ export function MySqlEventDesigner({
                           />
                         </div>
                         <div className="mysql-event-field">
-                          <label>{t("mysqlEvent.intervalUnit")}</label>
+                          <label htmlFor={startsIntervalUnitId}>{t("mysqlEvent.intervalUnit")}</label>
                           <select
+                            id={startsIntervalUnitId}
                             value={draft.startsIntervalUnit}
                             disabled={!canEdit}
                             onChange={(e) => patchDraft({ startsIntervalUnit: e.target.value })}
@@ -1089,8 +1134,9 @@ export function MySqlEventDesigner({
                     {draft.endsIntervalEnabled ? (
                       <div className="mysql-event-schedule-row">
                         <div className="mysql-event-field">
-                          <label>{t("mysqlEvent.intervalValue")}</label>
+                          <label htmlFor={endsIntervalValueId}>{t("mysqlEvent.intervalValue")}</label>
                           <input
+                            id={endsIntervalValueId}
                             type="text"
                             value={draft.endsIntervalValue}
                             disabled={!canEdit}
@@ -1099,8 +1145,9 @@ export function MySqlEventDesigner({
                           />
                         </div>
                         <div className="mysql-event-field">
-                          <label>{t("mysqlEvent.intervalUnit")}</label>
+                          <label htmlFor={endsIntervalUnitId}>{t("mysqlEvent.intervalUnit")}</label>
                           <select
+                            id={endsIntervalUnitId}
                             value={draft.endsIntervalUnit}
                             disabled={!canEdit}
                             onChange={(e) => patchDraft({ endsIntervalUnit: e.target.value })}

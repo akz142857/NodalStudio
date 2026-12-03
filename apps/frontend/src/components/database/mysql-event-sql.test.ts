@@ -23,6 +23,7 @@ describe("mysql-event-sql", () => {
       "MINUTE",
       "WEEK",
       "SECOND",
+      "MICROSECOND",
       "YEAR_MONTH",
       "DAY_HOUR",
       "DAY_MINUTE",

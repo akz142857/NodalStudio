@@ -26,8 +26,8 @@ use crate::{
     AppState, DatabasePool, connection_credentials, prepare_read_session, safe_store_error,
     source_write_gate,
     write_guard::{
-        WriteTargetFingerprint, format_table_save_summary, record_write_audit,
-        verify_network_write_allowed,
+        WriteTargetFingerprint, ensure_database_scoped_profile, format_table_save_summary,
+        record_write_audit, verify_network_write_allowed,
     },
 };
 
@@ -176,6 +176,7 @@ async fn fetch_row(
         .map_err(safe_store_error)?
         .ok_or_else(|| "The selected data source no longer exists.".to_owned())?;
     let dialect = dialect_for_database_type(profile.database_type)?;
+    ensure_database_scoped_profile(&profile)?;
     let target_db = (dialect == SqlDialectKind::MySql).then_some(profile.database.as_str());
     validate_row_key_lookup(dialect, target_db, &input.schema, &input.table, &input.key)
         .map_err(|error| error.to_string())?;
@@ -193,11 +194,15 @@ async fn fetch_row(
         )
         .await
         .map_err(|error| error.to_string()),
-        DatabasePool::Postgres(pool) => {
-            fetch_network_row_postgres(&pool, &input.schema, &input.table, &input.key)
-                .await
-                .map_err(|error| error.to_string())
-        }
+        DatabasePool::Postgres(pool) => fetch_network_row_postgres(
+            &pool,
+            &profile.database,
+            &input.schema,
+            &input.table,
+            &input.key,
+        )
+        .await
+        .map_err(|error| error.to_string()),
     }
 }
 
@@ -297,6 +302,7 @@ async fn save_changes(
         DatabasePool::Postgres(pool) => {
             save_network_table_changes_postgres(
                 &pool,
+                &profile.database,
                 &input.schema,
                 &input.table,
                 &input.key_columns,
@@ -633,6 +639,45 @@ mod tests {
                     "Database operation failed; transaction rolled back."
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_scoped_profiles_are_rejected_for_fetch_preview_and_save() {
+        for database_type in [DatabaseType::MySql, DatabaseType::PostgreSql] {
+            let mut server = sample_profile(database_type, false);
+            server.database.clear();
+            let state = test_state(Some(&server)).await;
+
+            let fetch_err = fetch_row(
+                &state,
+                FetchNetworkTableRowInput {
+                    source_id: server.id,
+                    schema: "public".into(),
+                    table: "customers".into(),
+                    key: vec![NetworkKeyPredicate {
+                        column: "id".into(),
+                        database_type: "int8".into(),
+                        value: NetworkCellValue::Number { value: "1".into() },
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                fetch_err,
+                crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+            );
+
+            let input = input_for(&server, "public", sample_changes("x@y.com"));
+            assert_eq!(
+                preview_changes(&state, input.clone()).await.unwrap_err(),
+                crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+            );
+            assert_eq!(
+                save_changes(&state, input).await.unwrap_err(),
+                crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+            );
         }
     }
 }

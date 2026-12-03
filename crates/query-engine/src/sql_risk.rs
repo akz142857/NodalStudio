@@ -5,8 +5,9 @@ use std::ops::ControlFlow;
 use serde::{Deserialize, Serialize};
 use sqlparser::{
     ast::{
-        AlterTableOperation, FromTable, ObjectName, ObjectType, Query, RenameTableNameKind,
-        SchemaName, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Visit, Visitor,
+        AlterTableOperation, FromTable, MergeAction, ObjectName, ObjectType, Query,
+        RenameTableNameKind, SchemaName, SetExpr, Statement, TableFactor, TableObject,
+        TableWithJoins, Visit, Visitor,
     },
     dialect::{MySqlDialect, PostgreSqlDialect},
     parser::Parser,
@@ -53,6 +54,26 @@ pub enum SqlStatementCategory {
     UnparsedHighRisk,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlRiskReasonCode {
+    ReadOnly,
+    DmlWithWhere,
+    DmlWithoutWhere,
+    InsertOrReplace,
+    MergeWithDelete,
+    Ddl,
+    DropOrTruncate,
+    ProcedureCall,
+    CrossDatabaseWrite,
+    ExplainAnalyze,
+    MutatingCteOrQuery,
+    ExecutableComment,
+    UnparsedHighRisk,
+    MultiStatementFragment,
+    PrivilegedOrUnknownStatement,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassifiedSqlStatement {
@@ -62,6 +83,7 @@ pub struct ClassifiedSqlStatement {
     pub risk_level: SqlRiskLevel,
     pub is_ddl: bool,
     pub is_implicit_commit_ddl: bool,
+    pub reason_code: SqlRiskReasonCode,
     pub reason: String,
 }
 
@@ -108,6 +130,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
     let mut compound_begin_depth: usize = 0;
     let mut compound_case_depth: usize = 0;
     let mut seen_code_token_in_stmt = false;
+    let mut prev_mysql_token_allows_compound_begin = false;
 
     while i < len {
         let ch = bytes[i];
@@ -172,6 +195,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
             && (i == 0 || !is_ident_continue(bytes[i - 1]))
         {
             seen_code_token_in_stmt = true;
+            prev_mysql_token_allows_compound_begin = false;
             i = skip_quoted(bytes, i + 1, b'\'', true);
             continue;
         }
@@ -179,6 +203,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
         // Single-quoted string literal `'...'`.
         if ch == b'\'' {
             seen_code_token_in_stmt = true;
+            prev_mysql_token_allows_compound_begin = false;
             i = skip_quoted(bytes, i, b'\'', dialect == SqlDialectKind::MySql);
             continue;
         }
@@ -186,6 +211,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
         // Double-quoted identifier / string literal `"..."`.
         if ch == b'"' {
             seen_code_token_in_stmt = true;
+            prev_mysql_token_allows_compound_begin = false;
             i = skip_quoted(bytes, i, b'"', dialect == SqlDialectKind::MySql);
             continue;
         }
@@ -193,6 +219,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
         // MySQL backtick identifier `` `...` ``.
         if dialect == SqlDialectKind::MySql && ch == b'`' {
             seen_code_token_in_stmt = true;
+            prev_mysql_token_allows_compound_begin = false;
             i = skip_quoted(bytes, i, b'`', false);
             continue;
         }
@@ -203,6 +230,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
             && let Some(tag_end) = match_dollar_quote_tag(bytes, i)
         {
             seen_code_token_in_stmt = true;
+            prev_mysql_token_allows_compound_begin = false;
             let tag = &bytes[i..=tag_end];
             i = tag_end + 1;
             let mut closed = false;
@@ -231,8 +259,10 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
                 start = i;
                 seen_code_token_in_stmt = false;
                 compound_case_depth = 0;
+                prev_mysql_token_allows_compound_begin = false;
                 continue;
             }
+            prev_mysql_token_allows_compound_begin = false;
             i += 1;
             continue;
         }
@@ -250,12 +280,16 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
                     let is_tx_start = !seen_code_token_in_stmt
                         && compound_begin_depth == 0
                         && next_mysql_token_is_tx_terminator(sql, i);
-                    if !is_tx_start {
+                    let can_open_compound =
+                        compound_begin_depth > 0 || prev_mysql_token_allows_compound_begin;
+                    if !is_tx_start && can_open_compound {
                         compound_begin_depth += 1;
                     }
+                    prev_mysql_token_allows_compound_begin = false;
                 } else if compound_begin_depth > 0 {
                     if word.eq_ignore_ascii_case("CASE") {
                         compound_case_depth += 1;
+                        prev_mysql_token_allows_compound_begin = false;
                     } else if word.eq_ignore_ascii_case("END") {
                         if let Some((next_word, next_end)) = peek_next_mysql_word(sql, i) {
                             if next_word.eq_ignore_ascii_case("IF")
@@ -277,7 +311,16 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
                         } else {
                             compound_begin_depth -= 1;
                         }
+                        prev_mysql_token_allows_compound_begin = false;
+                    } else {
+                        prev_mysql_token_allows_compound_begin = word.eq_ignore_ascii_case("DO")
+                            || word.eq_ignore_ascii_case("THEN")
+                            || word.eq_ignore_ascii_case("ELSE");
                     }
+                } else {
+                    prev_mysql_token_allows_compound_begin = word.eq_ignore_ascii_case("DO")
+                        || word.eq_ignore_ascii_case("THEN")
+                        || word.eq_ignore_ascii_case("ELSE");
                 }
             }
             seen_code_token_in_stmt = true;
@@ -286,6 +329,7 @@ pub fn split_sql_statements(dialect: SqlDialectKind, sql: &str) -> Vec<String> {
 
         if !ch.is_ascii_whitespace() {
             seen_code_token_in_stmt = true;
+            prev_mysql_token_allows_compound_begin = ch == b':' || ch == b')';
         }
         i += 1;
     }
@@ -336,6 +380,7 @@ pub fn classify_sql(
     let mut contains_mysql_implicit_commit_ddl = false;
     let mut has_explicit_tx = false;
     let mut has_unparsed_high_risk = false;
+    let mut has_pg_non_transactional = false;
 
     for (index, stmt_sql) in split.into_iter().enumerate() {
         let classified = classify_single_statement(dialect, target_database, index, stmt_sql);
@@ -346,12 +391,16 @@ pub fn classify_sql(
         contains_mysql_implicit_commit_ddl |= classified.is_implicit_commit_ddl;
         has_explicit_tx |= is_explicit_transaction_control(dialect, &classified.sql);
         has_unparsed_high_risk |= classified.category == SqlStatementCategory::UnparsedHighRisk;
+        has_pg_non_transactional |= dialect == SqlDialectKind::PostgreSql
+            && is_pg_non_transactional_statement(&classified.sql);
         statements.push(classified);
     }
 
     let mysql_unparsed_risk = dialect == SqlDialectKind::MySql && has_unparsed_high_risk;
-    let can_rollback_batch =
-        !(contains_mysql_implicit_commit_ddl || has_explicit_tx || mysql_unparsed_risk);
+    let can_rollback_batch = !(contains_mysql_implicit_commit_ddl
+        || has_explicit_tx
+        || mysql_unparsed_risk
+        || has_pg_non_transactional);
     let requires_target_confirmation = highest_risk == SqlRiskLevel::High && is_production;
     let confirmation_target = requires_target_confirmation.then(|| target_database.to_owned());
 
@@ -382,6 +431,7 @@ fn classify_single_statement(
             risk_level: SqlRiskLevel::High,
             is_ddl,
             is_implicit_commit_ddl: is_ddl,
+            reason_code: SqlRiskReasonCode::ExecutableComment,
             reason: "MySQL executable comments or optimizer hints are classified as high risk (fail-closed)."
                 .into(),
         };
@@ -401,13 +451,20 @@ fn classify_single_statement(
             risk_level: SqlRiskLevel::High,
             is_ddl,
             is_implicit_commit_ddl: dialect == SqlDialectKind::MySql && is_ddl,
+            reason_code: SqlRiskReasonCode::UnparsedHighRisk,
             reason: "Statement could not be fully parsed by the SQL analyzer and is classified as high risk (fail-closed)."
                 .into(),
         };
     };
 
     let [statement] = ast_statements.as_slice() else {
-        let is_ddl = looks_like_ddl(dialect, &sql);
+        let is_ddl = looks_like_ddl(dialect, &sql)
+            || ast_statements.iter().any(|stmt| {
+                let stmt_str = stmt.to_string();
+                let (_, _, stmt_ddl, _, _) =
+                    classify_ast_statement(dialect, target_database, stmt, &stmt_str);
+                stmt_ddl
+            });
         return ClassifiedSqlStatement {
             index,
             sql,
@@ -415,12 +472,13 @@ fn classify_single_statement(
             risk_level: SqlRiskLevel::High,
             is_ddl,
             is_implicit_commit_ddl: dialect == SqlDialectKind::MySql && is_ddl,
+            reason_code: SqlRiskReasonCode::MultiStatementFragment,
             reason: "Statement did not parse into a single unambiguous AST node and is classified as high risk (fail-closed)."
                 .into(),
         };
     };
 
-    let (category, risk_level, is_ddl, reason) =
+    let (category, risk_level, is_ddl, reason_code, reason) =
         classify_ast_statement(dialect, target_database, statement, &sql);
     let is_implicit_commit_ddl = dialect == SqlDialectKind::MySql && is_ddl;
 
@@ -431,6 +489,7 @@ fn classify_single_statement(
         risk_level,
         is_ddl,
         is_implicit_commit_ddl,
+        reason_code,
         reason,
     }
 }
@@ -441,7 +500,13 @@ fn classify_ast_statement(
     target_database: &str,
     statement: &Statement,
     raw_sql: &str,
-) -> (SqlStatementCategory, SqlRiskLevel, bool, String) {
+) -> (
+    SqlStatementCategory,
+    SqlRiskLevel,
+    bool,
+    SqlRiskReasonCode,
+    String,
+) {
     match statement {
         Statement::Query(query) => classify_query(dialect, target_database, query, statement),
 
@@ -449,6 +514,7 @@ fn classify_ast_statement(
             SqlStatementCategory::ReadOnly,
             SqlRiskLevel::Safe,
             false,
+            SqlRiskReasonCode::ReadOnly,
             "Read-only DESCRIBE/EXPLAIN table metadata statement.".into(),
         ),
 
@@ -459,31 +525,40 @@ fn classify_ast_statement(
             ..
         } => {
             let is_analyze = has_explain_analyze(*analyze, options.as_deref());
-            if let Statement::Query(query) = inner.as_ref()
+            if !is_analyze
+                && let Statement::Query(query) = inner.as_ref()
                 && is_pure_read_only_query(dialect, query, inner)
             {
                 return (
                     SqlStatementCategory::ReadOnly,
                     SqlRiskLevel::Safe,
                     false,
+                    SqlRiskReasonCode::ReadOnly,
                     "Read-only EXPLAIN of a SELECT/WITH query.".into(),
                 );
             }
-            let (inner_cat, inner_risk, inner_ddl, _) =
+            let (inner_cat, inner_risk, inner_ddl, _, _) =
                 classify_ast_statement(dialect, target_database, inner, raw_sql);
             if is_analyze {
                 let effective_risk = inner_risk.max(SqlRiskLevel::Medium);
+                let reason = if inner_cat == SqlStatementCategory::ReadOnly {
+                    "EXPLAIN ANALYZE executes the query and may invoke volatile functions or incur heavy server load."
+                } else {
+                    "EXPLAIN ANALYZE executes the inner non-read-only statement."
+                };
                 (
                     inner_cat,
                     effective_risk,
                     inner_ddl,
-                    "EXPLAIN ANALYZE executes the inner non-read-only statement.".into(),
+                    SqlRiskReasonCode::ExplainAnalyze,
+                    reason.into(),
                 )
             } else {
                 (
                     inner_cat,
                     inner_risk.max(SqlRiskLevel::Medium),
                     false,
+                    SqlRiskReasonCode::ExplainAnalyze,
                     "EXPLAIN wraps a non-read-only statement and requires confirmation.".into(),
                 )
             }
@@ -495,6 +570,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::UnparsedHighRisk,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::PrivilegedOrUnknownStatement,
                     "SHOW statement contains disallowed locking or server-file expressions.".into(),
                 );
             }
@@ -502,6 +578,7 @@ fn classify_ast_statement(
                 SqlStatementCategory::ReadOnly,
                 SqlRiskLevel::Safe,
                 false,
+                SqlRiskReasonCode::ReadOnly,
                 "Read-only SHOW diagnostic statement.".into(),
             )
         }
@@ -525,6 +602,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     true,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "Destructive DROP/TRUNCATE targets another database.".into(),
                 )
             } else {
@@ -532,6 +610,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::DropOrTruncate,
                     SqlRiskLevel::High,
                     true,
+                    SqlRiskReasonCode::DropOrTruncate,
                     "Destructive DROP or TRUNCATE statement permanently removes objects or rows."
                         .into(),
                 )
@@ -545,6 +624,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "UPDATE references a database outside the active connection target.".into(),
                 )
             } else if update.selection.is_none() {
@@ -552,6 +632,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::DmlWithoutWhere,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::DmlWithoutWhere,
                     "UPDATE statement has no WHERE clause and may modify every row.".into(),
                 )
             } else {
@@ -559,6 +640,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::DmlWithWhere,
                     SqlRiskLevel::Medium,
                     false,
+                    SqlRiskReasonCode::DmlWithWhere,
                     "UPDATE statement scoped with a WHERE clause.".into(),
                 )
             }
@@ -571,6 +653,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "DELETE references a database outside the active connection target.".into(),
                 )
             } else if delete.selection.is_none() {
@@ -578,6 +661,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::DmlWithoutWhere,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::DmlWithoutWhere,
                     "DELETE statement has no WHERE clause and will delete every row.".into(),
                 )
             } else {
@@ -585,6 +669,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::DmlWithWhere,
                     SqlRiskLevel::Medium,
                     false,
+                    SqlRiskReasonCode::DmlWithWhere,
                     "DELETE statement scoped with a WHERE clause.".into(),
                 )
             }
@@ -597,6 +682,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "INSERT/REPLACE references a database outside the active connection target."
                         .into(),
                 )
@@ -609,6 +695,7 @@ fn classify_ast_statement(
                     src_category,
                     src_risk,
                     false,
+                    SqlRiskReasonCode::MutatingCteOrQuery,
                     format!("INSERT source query contains high-risk mutation: {src_reason}"),
                 )
             } else {
@@ -616,23 +703,39 @@ fn classify_ast_statement(
                     SqlStatementCategory::InsertOrReplace,
                     SqlRiskLevel::Medium,
                     false,
+                    SqlRiskReasonCode::InsertOrReplace,
                     "INSERT or REPLACE data modification statement.".into(),
                 )
             }
         }
-        Statement::Merge(_) => {
+        Statement::Merge(merge) => {
             if has_cross_database_target(dialect, target_database, statement) {
                 (
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "MERGE references a database outside the active connection target.".into(),
+                )
+            } else if merge
+                .clauses
+                .iter()
+                .any(|clause| matches!(clause.action, MergeAction::Delete { .. }))
+            {
+                (
+                    SqlStatementCategory::DmlWithoutWhere,
+                    SqlRiskLevel::High,
+                    false,
+                    SqlRiskReasonCode::MergeWithDelete,
+                    "MERGE statement contains a DELETE action and requires high-risk confirmation."
+                        .into(),
                 )
             } else {
                 (
                     SqlStatementCategory::InsertOrReplace,
                     SqlRiskLevel::Medium,
                     false,
+                    SqlRiskReasonCode::InsertOrReplace,
                     "MERGE data modification statement.".into(),
                 )
             }
@@ -645,6 +748,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     true,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "DDL statement targets a database outside the active connection target.".into(),
                 )
             } else if let Some(source) = &table.query
@@ -656,6 +760,7 @@ fn classify_ast_statement(
                     src_category,
                     src_risk,
                     true,
+                    SqlRiskReasonCode::MutatingCteOrQuery,
                     format!("CREATE TABLE AS query contains high-risk mutation: {src_reason}"),
                 )
             } else {
@@ -663,6 +768,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::Ddl,
                     SqlRiskLevel::Medium,
                     true,
+                    SqlRiskReasonCode::Ddl,
                     "Schema DDL statement (CREATE/ALTER/RENAME).".into(),
                 )
             }
@@ -693,6 +799,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     true,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "DDL statement targets a database outside the active connection target.".into(),
                 )
             } else {
@@ -700,6 +807,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::Ddl,
                     SqlRiskLevel::Medium,
                     true,
+                    SqlRiskReasonCode::Ddl,
                     "Schema DDL statement (CREATE/ALTER/RENAME).".into(),
                 )
             }
@@ -709,6 +817,7 @@ fn classify_ast_statement(
             SqlStatementCategory::CrossDatabaseWrite,
             SqlRiskLevel::High,
             true,
+            SqlRiskReasonCode::CrossDatabaseWrite,
             "CREATE DATABASE operates at the server level outside the active database.".into(),
         ),
 
@@ -719,6 +828,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::CrossDatabaseWrite,
                     SqlRiskLevel::High,
                     false,
+                    SqlRiskReasonCode::CrossDatabaseWrite,
                     "Procedure CALL targets a database outside the active connection target."
                         .into(),
                 )
@@ -727,6 +837,7 @@ fn classify_ast_statement(
                     SqlStatementCategory::ProcedureCall,
                     SqlRiskLevel::Medium,
                     false,
+                    SqlRiskReasonCode::ProcedureCall,
                     "Stored procedure CALL may perform server-side writes.".into(),
                 )
             }
@@ -739,6 +850,7 @@ fn classify_ast_statement(
                 SqlStatementCategory::UnparsedHighRisk,
                 SqlRiskLevel::High,
                 is_ddl,
+                SqlRiskReasonCode::PrivilegedOrUnknownStatement,
                 "Administrative, session, transaction, or unrecognized SQL statement requires high-risk confirmation (fail-closed)."
                     .into(),
             )
@@ -751,12 +863,19 @@ fn classify_query(
     target_database: &str,
     query: &Query,
     statement: &Statement,
-) -> (SqlStatementCategory, SqlRiskLevel, bool, String) {
+) -> (
+    SqlStatementCategory,
+    SqlRiskLevel,
+    bool,
+    SqlRiskReasonCode,
+    String,
+) {
     if is_pure_read_only_query(dialect, query, statement) {
         return (
             SqlStatementCategory::ReadOnly,
             SqlRiskLevel::Safe,
             false,
+            SqlRiskReasonCode::ReadOnly,
             "Read-only SELECT/WITH query.".into(),
         );
     }
@@ -767,6 +886,7 @@ fn classify_query(
             SqlStatementCategory::CrossDatabaseWrite,
             SqlRiskLevel::High,
             query_has_select_into(query) && dialect == SqlDialectKind::PostgreSql,
+            SqlRiskReasonCode::CrossDatabaseWrite,
             "Mutating query references a database outside the active connection target.".into(),
         );
     }
@@ -774,7 +894,13 @@ fn classify_query(
     // Evaluate all CTEs (recursively) AND `query.body`, taking the maximum risk.
     if let Some((category, risk, reason)) = classify_mutating_query(dialect, target_database, query)
     {
-        return (category, risk, false, reason);
+        return (
+            category,
+            risk,
+            false,
+            SqlRiskReasonCode::MutatingCteOrQuery,
+            reason,
+        );
     }
 
     // SELECT ... INTO creates a table or writes to a file/variable.
@@ -783,6 +909,7 @@ fn classify_query(
             SqlStatementCategory::UnparsedHighRisk,
             SqlRiskLevel::High,
             dialect == SqlDialectKind::PostgreSql,
+            SqlRiskReasonCode::MutatingCteOrQuery,
             "SELECT INTO writes a new table or file and requires high-risk confirmation.".into(),
         );
     }
@@ -792,6 +919,7 @@ fn classify_query(
         SqlStatementCategory::UnparsedHighRisk,
         SqlRiskLevel::High,
         false,
+        SqlRiskReasonCode::MutatingCteOrQuery,
         "Query uses locking clauses, variable assignments, or server functions and requires high-risk confirmation."
             .into(),
     )
@@ -844,7 +972,7 @@ fn classify_mutating_set_expr(
         | SetExpr::Delete(stmt)
         | SetExpr::Insert(stmt)
         | SetExpr::Merge(stmt) => {
-            let (category, risk, _, reason) =
+            let (category, risk, _, _, reason) =
                 classify_ast_statement(dialect, target_database, stmt, "");
             Some((category, risk, format!("Mutating CTE/body: {reason}")))
         }
@@ -1177,6 +1305,65 @@ pub(crate) fn is_explicit_transaction_control(dialect: SqlDialectKind, sql: &str
         || first.eq_ignore_ascii_case("SAVEPOINT")
         || first.eq_ignore_ascii_case("RELEASE")
         || first.eq_ignore_ascii_case("END")
+        || (dialect == SqlDialectKind::PostgreSql && first.eq_ignore_ascii_case("ABORT"))
+}
+
+/// Detects `PostgreSQL` statements that cannot run inside a transaction block
+/// (`CREATE/DROP DATABASE`, `VACUUM`, `CREATE/DROP INDEX CONCURRENTLY`).
+fn is_pg_non_transactional_statement(sql: &str) -> bool {
+    if let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        && stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Statement::CreateDatabase { .. }
+                    | Statement::Drop {
+                        object_type: ObjectType::Database,
+                        ..
+                    }
+            ) || matches!(stmt, Statement::CreateIndex(idx) if idx.concurrently)
+        })
+    {
+        return true;
+    }
+
+    let bytes = sql.as_bytes();
+    let mut words = Vec::with_capacity(4);
+    let mut pos = 0usize;
+    while words.len() < 4 {
+        let start = skip_ws_and_comments(SqlDialectKind::PostgreSql, bytes, pos);
+        if start >= bytes.len() || !is_ident_start(bytes[start]) {
+            break;
+        }
+        let mut end = start + 1;
+        while end < bytes.len() && is_ident_continue(bytes[end]) {
+            end += 1;
+        }
+        words.push(&sql[start..end]);
+        pos = end;
+    }
+
+    matches!(
+        words.as_slice(),
+        [w0, ..] if w0.eq_ignore_ascii_case("VACUUM")
+    ) || matches!(
+        words.as_slice(),
+        [w0, w1, ..]
+            if (w0.eq_ignore_ascii_case("CREATE") || w0.eq_ignore_ascii_case("DROP"))
+                && w1.eq_ignore_ascii_case("DATABASE")
+    ) || matches!(
+        words.as_slice(),
+        [w0, w1, w2, ..]
+            if (w0.eq_ignore_ascii_case("CREATE") || w0.eq_ignore_ascii_case("DROP"))
+                && w1.eq_ignore_ascii_case("INDEX")
+                && w2.eq_ignore_ascii_case("CONCURRENTLY")
+    ) || matches!(
+        words.as_slice(),
+        [w0, w1, w2, w3]
+            if w0.eq_ignore_ascii_case("CREATE")
+                && w1.eq_ignore_ascii_case("UNIQUE")
+                && w2.eq_ignore_ascii_case("INDEX")
+                && w3.eq_ignore_ascii_case("CONCURRENTLY")
+    )
 }
 
 fn first_sql_keyword(dialect: SqlDialectKind, sql: &str) -> Option<&str> {
@@ -1882,6 +2069,164 @@ mod tests {
                 !report.can_rollback_batch,
                 "MySQL batch with admin/unparsed SQL must not promise rollback: {mysql_non_rollback}"
             );
+        }
+    }
+
+    #[test]
+    fn explain_analyze_and_analyse_select_escalate_to_medium() {
+        for (dialect, sql) in [
+            (SqlDialectKind::PostgreSql, "EXPLAIN ANALYZE SELECT 1"),
+            (SqlDialectKind::PostgreSql, "EXPLAIN (ANALYZE) SELECT 1"),
+            (SqlDialectKind::PostgreSql, "EXPLAIN (ANALYSE) SELECT 1"),
+            (
+                SqlDialectKind::PostgreSql,
+                "EXPLAIN (ANALYSE TRUE, BUFFERS) SELECT * FROM public.users",
+            ),
+            (SqlDialectKind::MySql, "EXPLAIN ANALYZE SELECT 1"),
+        ] {
+            let report = classify_sql(dialect, "app", true, sql).unwrap();
+            assert_eq!(report.highest_risk, SqlRiskLevel::Medium, "sql: {sql}");
+            assert_eq!(
+                report.statements[0].reason_code,
+                SqlRiskReasonCode::ExplainAnalyze,
+                "reason_code for {sql}"
+            );
+        }
+
+        // Unparenthesized British spelling `EXPLAIN ANALYSE SELECT 1` is not parsed by sqlparser
+        // and therefore fails closed to High (UnparsedHighRisk), never Safe.
+        let unparenthesized = classify_sql(
+            SqlDialectKind::PostgreSql,
+            "app",
+            true,
+            "EXPLAIN ANALYSE SELECT 1",
+        )
+        .unwrap();
+        assert_eq!(unparenthesized.highest_risk, SqlRiskLevel::High);
+        assert_eq!(
+            unparenthesized.statements[0].reason_code,
+            SqlRiskReasonCode::UnparsedHighRisk
+        );
+    }
+
+    #[test]
+    fn merge_with_delete_escalates_to_high_with_merge_with_delete_reason_code() {
+        let merge_delete = r"
+            MERGE INTO public.target t
+            USING public.source s ON t.id = s.id
+            WHEN MATCHED AND s.deleted THEN DELETE
+            WHEN MATCHED THEN UPDATE SET name = s.name
+        ";
+        let report = classify_sql(SqlDialectKind::PostgreSql, "app", true, merge_delete).unwrap();
+        assert_eq!(report.highest_risk, SqlRiskLevel::High);
+        assert_eq!(
+            report.statements[0].reason_code,
+            SqlRiskReasonCode::MergeWithDelete
+        );
+        assert!(report.requires_target_confirmation);
+        assert_eq!(report.confirmation_target.as_deref(), Some("app"));
+
+        let merge_upsert = r"
+            MERGE INTO public.target t
+            USING public.source s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET name = s.name
+            WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)
+        ";
+        let upsert_report =
+            classify_sql(SqlDialectKind::PostgreSql, "app", true, merge_upsert).unwrap();
+        assert_eq!(upsert_report.highest_risk, SqlRiskLevel::Medium);
+        assert_eq!(
+            upsert_report.statements[0].reason_code,
+            SqlRiskReasonCode::InsertOrReplace
+        );
+    }
+
+    #[test]
+    fn unquoted_mysql_begin_identifier_does_not_swallow_following_statement() {
+        let sql = "SELECT begin FROM schedules; DROP TABLE users;";
+        let parts = split_sql_statements(SqlDialectKind::MySql, sql);
+        assert_eq!(
+            parts,
+            vec!["SELECT begin FROM schedules", "DROP TABLE users"]
+        );
+
+        let report = classify_sql(SqlDialectKind::MySql, "app", true, sql).unwrap();
+        assert_eq!(report.statement_count, 2);
+        assert_eq!(report.statements[0].risk_level, SqlRiskLevel::Safe);
+        assert_eq!(report.statements[1].risk_level, SqlRiskLevel::High);
+        assert_eq!(
+            report.statements[1].category,
+            SqlStatementCategory::DropOrTruncate
+        );
+        assert_eq!(
+            report.statements[1].reason_code,
+            SqlRiskReasonCode::DropOrTruncate
+        );
+        assert!(report.contains_ddl);
+        assert!(report.contains_mysql_implicit_commit_ddl);
+        assert!(!report.can_rollback_batch);
+    }
+
+    #[test]
+    fn postgres_abort_and_non_transactional_statements_disable_batch_rollback() {
+        let abort_report = classify_sql(
+            SqlDialectKind::PostgreSql,
+            "app",
+            false,
+            "INSERT INTO t VALUES (1); ABORT;",
+        )
+        .unwrap();
+        assert!(abort_report.contains_explicit_transaction_control(SqlDialectKind::PostgreSql));
+        assert!(!abort_report.can_rollback_batch);
+
+        for non_tx_sql in [
+            "CREATE DATABASE analytics_copy",
+            "DROP DATABASE analytics_copy",
+            "VACUUM",
+            "VACUUM FULL ANALYZE public.users",
+            "CREATE INDEX CONCURRENTLY idx_users_email ON public.users (email)",
+            "CREATE UNIQUE INDEX CONCURRENTLY idx_users_slug ON public.users (slug)",
+            "DROP INDEX CONCURRENTLY public.idx_users_email",
+        ] {
+            let report =
+                classify_sql(SqlDialectKind::PostgreSql, "app", false, non_tx_sql).unwrap();
+            assert!(
+                !report.can_rollback_batch,
+                "PG non-transactional SQL must set can_rollback_batch = false: {non_tx_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn reason_code_serializes_as_camel_case() {
+        let pairs = [
+            (SqlRiskReasonCode::ReadOnly, "readOnly"),
+            (SqlRiskReasonCode::DmlWithWhere, "dmlWithWhere"),
+            (SqlRiskReasonCode::DmlWithoutWhere, "dmlWithoutWhere"),
+            (SqlRiskReasonCode::InsertOrReplace, "insertOrReplace"),
+            (SqlRiskReasonCode::MergeWithDelete, "mergeWithDelete"),
+            (SqlRiskReasonCode::Ddl, "ddl"),
+            (SqlRiskReasonCode::DropOrTruncate, "dropOrTruncate"),
+            (SqlRiskReasonCode::ProcedureCall, "procedureCall"),
+            (SqlRiskReasonCode::CrossDatabaseWrite, "crossDatabaseWrite"),
+            (SqlRiskReasonCode::ExplainAnalyze, "explainAnalyze"),
+            (SqlRiskReasonCode::MutatingCteOrQuery, "mutatingCteOrQuery"),
+            (SqlRiskReasonCode::ExecutableComment, "executableComment"),
+            (SqlRiskReasonCode::UnparsedHighRisk, "unparsedHighRisk"),
+            (
+                SqlRiskReasonCode::MultiStatementFragment,
+                "multiStatementFragment",
+            ),
+            (
+                SqlRiskReasonCode::PrivilegedOrUnknownStatement,
+                "privilegedOrUnknownStatement",
+            ),
+        ];
+        for (variant, expected) in pairs {
+            let serialized = serde_json::to_value(variant).unwrap();
+            assert_eq!(serialized, serde_json::Value::String(expected.to_owned()));
+            let round_tripped: SqlRiskReasonCode = serde_json::from_value(serialized).unwrap();
+            assert_eq!(round_tripped, variant);
         }
     }
 }

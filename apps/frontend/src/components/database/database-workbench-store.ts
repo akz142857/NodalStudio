@@ -89,7 +89,7 @@ export interface DatabaseWorkbenchState {
     tabId: string,
     patch: Partial<Pick<DatabaseObjectTab, "key" | "showDefinition" | "createEvent" | "preview" | "dirty">>,
   ) => void;
-  closeTab: (sourceId: string, tabId: string) => void;
+  closeTab: (sourceId: string, tabId: string, options?: { recordHistory?: boolean }) => void;
   closeOtherTabs: (sourceId: string, keepTabId: string) => void;
   closeTabsToRight: (sourceId: string, tabId: string) => void;
   reopenLastClosedTab: (sourceId: string) => DatabaseWorkbenchTab | undefined;
@@ -114,16 +114,20 @@ export function tabIsDirty(tab: DatabaseWorkbenchTab): boolean {
   return tab.kind !== "ai-canvas" && Boolean(tab.dirty);
 }
 
-export function formatDatabaseTabTitle(tab: DatabaseWorkbenchTab, aiCanvasLabel: string): string {
+export function formatDatabaseTabTitle(
+  tab: DatabaseWorkbenchTab,
+  aiCanvasLabel: string,
+  newEventLabel?: string,
+): string {
   switch (tab.kind) {
     case "table":
       return tab.name;
     case "object":
-      return tab.key.name;
+      return tab.createEvent ? (newEventLabel || tab.key.name) : tab.key.name;
     case "sql":
       return tab.savedQuery?.name ?? tab.title;
     case "ai-canvas":
-      return tab.title || aiCanvasLabel;
+      return aiCanvasLabel;
   }
 }
 
@@ -188,7 +192,8 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
         sessionId: entry.sessionId,
         origin: session.origin,
         savedQuery: savedQuery ?? session.savedQuery,
-        writeMode: Boolean(entry.writeMode),
+        // Safe-Write default: always restore SQL tabs in Read-Only mode on startup.
+        writeMode: false,
         preview: false,
         dirty: false,
       };
@@ -253,7 +258,6 @@ function serializeTabForStorage(tab: DatabaseWorkbenchTab) {
         title: tab.title,
         sessionId: tab.sessionId,
         savedQuery: tab.savedQuery,
-        writeMode: tab.writeMode,
       };
     case "ai-canvas":
       return { id: tab.id, kind: tab.kind, title: tab.title };
@@ -616,7 +620,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         commitStack(sourceId, { ...stack, tabs: nextTabs });
       },
 
-      closeTab(sourceId, tabId) {
+      closeTab(sourceId, tabId, options) {
         const stack = get().stacksBySource[sourceId];
         if (!stack) return;
         const index = stack.tabs.findIndex((tab) => tab.id === tabId);
@@ -627,11 +631,12 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         if (stack.activeTabId === tabId) {
           nextActive = nextTabs[index]?.id ?? nextTabs[index - 1]?.id;
         }
+        const recordHistory = options?.recordHistory ?? true;
         commitStack(sourceId, {
           ...stack,
           tabs: nextTabs,
           activeTabId: nextActive,
-          recentlyClosed: pushRecentlyClosed(stack.recentlyClosed, [closed]),
+          recentlyClosed: recordHistory ? pushRecentlyClosed(stack.recentlyClosed, [closed]) : stack.recentlyClosed,
         });
       },
 
@@ -699,7 +704,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const restored: DatabaseWorkbenchTab = reopened.kind === "table" || reopened.kind === "object"
           ? { ...reopened, preview: false, dirty: false }
           : reopened.kind === "sql"
-            ? { ...reopened, dirty: false }
+            ? { ...reopened, dirty: false, writeMode: false }
             : reopened;
         commitStack(sourceId, {
           ...stack,
@@ -714,7 +719,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const stack = get().stacksBySource[sourceId];
         if (!stack) return;
         let changed = false;
-        const nextTabs = stack.tabs.map((tab) => {
+        const stripSavedQuery = (tab: DatabaseWorkbenchTab): DatabaseWorkbenchTab => {
           if (tab.kind === "sql" && tab.savedQuery?.id === savedQueryId) {
             changed = true;
             const session = loadQuerySession(tab.sessionId);
@@ -724,9 +729,11 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
             return { ...tab, savedQuery: undefined };
           }
           return tab;
-        });
+        };
+        const nextTabs = stack.tabs.map(stripSavedQuery);
+        const nextRecentlyClosed = stack.recentlyClosed.map(stripSavedQuery);
         if (changed) {
-          commitStack(sourceId, { ...stack, tabs: nextTabs });
+          commitStack(sourceId, { ...stack, tabs: nextTabs, recentlyClosed: nextRecentlyClosed });
         }
       },
 

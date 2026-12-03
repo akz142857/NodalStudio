@@ -133,7 +133,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, sele
     const countLabel = table && rowCounts ? t("tableData.countTableRows", { value0: name }) : undefined;
     return <div className="tree-object-row" key={name}>
       <button type="button" className="tree-row tree-row-object" title={name}
-        aria-current={selected ? "true" : undefined} aria-keyshortcuts={supportsContextMenu ? "Shift+F10" : undefined}
+        aria-current={selected ? "true" : undefined} aria-description={eventStatusLabel ?? undefined} aria-keyshortcuts={supportsContextMenu ? "Shift+F10" : undefined}
         onClick={() => table ? onSelectTable(table) : onOpenView && "materialized" in object ? onOpenView(object) : onOpenObject(object.key)}
         onDoubleClick={() => table ? onPinTable?.(table) : onPinView && "materialized" in object ? onPinView(object) : onPinObject?.(object.key)}
         onDragStart={"arguments" in object ? undefined : (event) => event.preventDefault()}

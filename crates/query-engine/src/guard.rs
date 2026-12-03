@@ -32,8 +32,10 @@ pub(crate) const fn is_safe_mysql_show(statement: &Statement) -> bool {
 pub(crate) fn has_explain_analyze(analyze: bool, options: Option<&[UtilityOption]>) -> bool {
     analyze
         || options.is_some_and(|opts| {
-            opts.iter()
-                .any(|opt| opt.name.value.eq_ignore_ascii_case("ANALYZE"))
+            opts.iter().any(|opt| {
+                opt.name.value.eq_ignore_ascii_case("ANALYZE")
+                    || opt.name.value.eq_ignore_ascii_case("ANALYSE")
+            })
         })
 }
 
@@ -456,9 +458,13 @@ mod tests {
     fn rejects_unsafe_explain_and_nested_mutations_in_postgres() {
         for sql in [
             "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN ANALYSE SELECT 1",
             "EXPLAIN (ANALYZE) SELECT 1",
+            "EXPLAIN (ANALYSE) SELECT 1",
             "EXPLAIN (ANALYZE TRUE, BUFFERS) SELECT 1",
+            "EXPLAIN (ANALYSE TRUE, BUFFERS) SELECT 1",
             "EXPLAIN ANALYZE DELETE FROM users",
+            "EXPLAIN (ANALYSE) DELETE FROM users",
             "EXPLAIN DELETE FROM users",
             "EXPLAIN UPDATE users SET name = 'x'",
             "EXPLAIN INSERT INTO users VALUES (1)",

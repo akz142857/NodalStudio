@@ -550,4 +550,29 @@ describe("QueryPage controlled write SQL mode", () => {
     ));
     expect(await screen.findByRole("cell", { name: "orders" })).toBeVisible();
   });
+
+  it("displays plain-string write SQL errors cleanly without prepending 'Internal error:'", async () => {
+    const sql = "UPDATE public.orders SET status = 'paid' WHERE id = 1;";
+    const workspace = queryWorkspaceKey(pgSnapshot.sourceId);
+    saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: sql });
+
+    const classifySqlStatement = vi.fn().mockRejectedValue("Connection target was modified; reload and try again.");
+    const platform = makePlatform({ classifySqlStatement });
+
+    render(
+      <QueryPage
+        platform={platform}
+        snapshot={pgSnapshot}
+        runtimeKind="desktop"
+        ddlTarget={pgTarget}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Write" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Run SQL/ }));
+
+    const msg = await screen.findByText("Connection target was modified; reload and try again.");
+    expect(msg).toBeVisible();
+    expect(msg.textContent).not.toContain("Internal error:");
+  });
 });

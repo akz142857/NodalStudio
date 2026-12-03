@@ -509,4 +509,39 @@ describe("MySqlEventDesigner", () => {
     expect(screen.getByLabelText("Comment")).toHaveValue("Unsaved local edit");
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
   });
+
+  it("skips live getMySqlEventSchedulerStatus in historyPreview and shows persistent validation banner across tabs", () => {
+    const { platform, getMySqlEventSchedulerStatus } = makePlatform();
+    render(
+      <Harness
+        mode="create"
+        platform={platform}
+        snapshot={mysqlSnapshot}
+        schema="flow_prod"
+        ddlTarget={mysqlTarget}
+        readOnlyLock={false}
+        historyPreview
+        runtimeKind="desktop"
+      />,
+    );
+    expect(getMySqlEventSchedulerStatus).not.toHaveBeenCalled();
+
+    // Non-history create mode shows validation error banner even after switching to Schedule tab
+    const { platform: livePlatform } = makePlatform();
+    render(
+      <Harness
+        mode="create"
+        platform={livePlatform}
+        snapshot={mysqlSnapshot}
+        schema="flow_prod"
+        ddlTarget={mysqlTarget}
+        readOnlyLock={false}
+        historyPreview={false}
+        runtimeKind="desktop"
+      />,
+    );
+    const scheduleButtons = screen.getAllByRole("button", { name: "Schedule" });
+    fireEvent.click(scheduleButtons[1]);
+    expect(screen.getByText("Enter an event name.")).toBeVisible();
+  });
 });

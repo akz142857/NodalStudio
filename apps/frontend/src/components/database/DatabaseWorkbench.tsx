@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useMemo, useState } from "react";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -12,6 +12,7 @@ import type {
   SemanticBundle,
   TableDefinition,
 } from "../../platform";
+import type { ObjectKey, ProgramDefinition } from "../../platform/types";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { SchemaDdlTarget } from "../../platform/schema-ddl";
 import type { TableRowCountTarget } from "../../platform/table-row-counts";
@@ -29,6 +30,7 @@ import {
   formatDatabaseTabTitle,
   tabIsDirty,
   useDatabaseWorkbenchStore,
+  type DatabaseObjectTab,
   type DatabaseTableTab,
   type DatabaseWorkbenchStore,
   type DatabaseWorkbenchTab,
@@ -125,9 +127,14 @@ export function DatabaseWorkbench({
   onSendToAgent,
 }: DatabaseWorkbenchProps) {
   const { t } = useI18n();
+  const tabIdPrefix = useId();
+  const panelId = useId();
+  const dirtyCloseTitleId = useId();
+  const dirtyCloseDescId = useId();
   const sourceId = snapshot?.sourceId;
   const stack = useDatabaseWorkbenchStore(store, (state) => (sourceId ? state.stacksBySource[sourceId] : undefined));
   const [pendingClose, setPendingClose] = useState<PendingCloseAction>();
+  const [pendingCreatedEvents, setPendingCreatedEvents] = useState<Record<string, { key: ObjectKey; event?: ProgramDefinition }>>({});
 
   useEffect(() => {
     if (sourceId) store.getState().ensureSource(sourceId);
@@ -140,6 +147,7 @@ export function DatabaseWorkbench({
   const canRunSql = Boolean(isDesktop && snapshot && querySupported && !historyPreview);
   const canOpenAiCanvas = Boolean(isDesktop && snapshot && !historyPreview);
   const aiCanvasLabel = t("databaseWorkbench.aiCanvas");
+  const newEventLabel = t("mysqlEvent.newEventTab");
 
   const activePendingClose = pendingClose && pendingClose.sourceId === sourceId ? pendingClose : undefined;
 
@@ -153,12 +161,12 @@ export function DatabaseWorkbench({
         kind: "single",
         sourceId,
         tabId,
-        dirtyTitles: [formatDatabaseTabTitle(target, aiCanvasLabel)],
+        dirtyTitles: [formatDatabaseTabTitle(target, aiCanvasLabel, newEventLabel)],
       });
       return;
     }
     store.getState().closeTab(sourceId, tabId);
-  }, [aiCanvasLabel, sourceId, store]);
+  }, [aiCanvasLabel, newEventLabel, sourceId, store]);
 
   const requestCloseOtherTabs = useCallback((keepTabId: string) => {
     if (!sourceId) return;
@@ -170,12 +178,12 @@ export function DatabaseWorkbench({
         kind: "others",
         sourceId,
         keepTabId,
-        dirtyTitles: dirtyTargets.map((tab) => formatDatabaseTabTitle(tab, aiCanvasLabel)),
+        dirtyTitles: dirtyTargets.map((tab) => formatDatabaseTabTitle(tab, aiCanvasLabel, newEventLabel)),
       });
       return;
     }
     store.getState().closeOtherTabs(sourceId, keepTabId);
-  }, [aiCanvasLabel, sourceId, store]);
+  }, [aiCanvasLabel, newEventLabel, sourceId, store]);
 
   const requestCloseTabsToRight = useCallback((tabId: string) => {
     if (!sourceId) return;
@@ -189,12 +197,12 @@ export function DatabaseWorkbench({
         kind: "right",
         sourceId,
         tabId,
-        dirtyTitles: dirtyTargets.map((tab) => formatDatabaseTabTitle(tab, aiCanvasLabel)),
+        dirtyTitles: dirtyTargets.map((tab) => formatDatabaseTabTitle(tab, aiCanvasLabel, newEventLabel)),
       });
       return;
     }
     store.getState().closeTabsToRight(sourceId, tabId);
-  }, [aiCanvasLabel, sourceId, store]);
+  }, [aiCanvasLabel, newEventLabel, sourceId, store]);
 
   function confirmPendingClose() {
     if (!activePendingClose) return;
@@ -296,6 +304,45 @@ export function DatabaseWorkbench({
       .filter((entry): entry is { tab: DatabaseTableTab; table: TableDefinition } => Boolean(entry.table));
   }, [activeTab?.id, historyPreview, isDesktop, querySupported, snapshot, sourceId, tabs, visible]);
 
+  // Keep visible active and dirty MySQL Event designer tabs mounted (keyed by stable tab.id)
+  // so unsaved event edits survive tab/mode switches and create->edit preserves post-create feedback.
+  const retainedEventTabs = useMemo<Array<{
+    tab: DatabaseObjectTab;
+    mode: "create" | "edit";
+    schema: string;
+    event?: ProgramDefinition;
+  }>>(() => {
+    if (!sourceId || !snapshot || snapshot.database.databaseType !== "mySql") return [];
+    const entries: Array<{
+      tab: DatabaseObjectTab;
+      mode: "create" | "edit";
+      schema: string;
+      event?: ProgramDefinition;
+    }> = [];
+    for (const tab of tabs) {
+      if (tab.kind !== "object" || !((visible && tab.id === activeTab?.id) || Boolean(tab.dirty))) continue;
+      if (tab.createEvent) {
+        entries.push({ tab, mode: "create", schema: tab.key.schema });
+        continue;
+      }
+      const docObject = findDocumentObject(snapshot, tab.key);
+      if (docObject && docObject.key.kind === "event" && "arguments" in docObject) {
+        entries.push({ tab, mode: "edit", schema: docObject.key.schema, event: docObject });
+        continue;
+      }
+      const pending = pendingCreatedEvents[`${sourceId}:${tab.id}`];
+      if (
+        pending
+        && tab.key.kind === "event"
+        && pending.key.schema === tab.key.schema
+        && pending.key.name === tab.key.name
+      ) {
+        entries.push({ tab, mode: "edit", schema: tab.key.schema, event: pending.event });
+      }
+    }
+    return entries;
+  }, [activeTab?.id, pendingCreatedEvents, snapshot, sourceId, tabs, visible]);
+
   const activeHandledBySqlite = Boolean(
     activeTab?.kind === "table"
     && retainedSqliteTabs.some((entry) => entry.tab.id === activeTab.id),
@@ -304,6 +351,11 @@ export function DatabaseWorkbench({
   const activeHandledByNetwork = Boolean(
     activeTab?.kind === "table"
     && retainedNetworkTabs.some((entry) => entry.tab.id === activeTab.id),
+  );
+
+  const activeHandledByEvent = Boolean(
+    activeTab?.kind === "object"
+    && retainedEventTabs.some((entry) => entry.tab.id === activeTab.id),
   );
 
   function renderActiveTabBody() {
@@ -320,7 +372,7 @@ export function DatabaseWorkbench({
     if (!activeTab) {
       return (
         <EmptyState
-          className="table-data-empty"
+          className="table-data-empty ds-surface"
           icon={<ActionIcon name="database" />}
           title={t(
             runtimeKind === "web"
@@ -377,7 +429,7 @@ export function DatabaseWorkbench({
       }
       return (
         <TableDataPreview
-          key={JSON.stringify([snapshot.sourceId, activeProfile?.updatedAt, table.key])}
+          key={`${sourceId}:${table.key.schema}:${table.key.name}`}
           platform={platform}
           snapshot={snapshot}
           table={table}
@@ -395,75 +447,16 @@ export function DatabaseWorkbench({
     }
 
     if (activeTab.kind === "object") {
-      if (snapshot.database.databaseType === "mySql" && activeTab.createEvent) {
-        return (
-          <MySqlEventDesigner
-            key={`create-event:${snapshot.sourceId}:${activeTab.id}`}
-            mode="create"
-            platform={platform}
-            snapshot={snapshot}
-            schema={activeTab.key.schema}
-            ddlTarget={ddlTarget}
-            connectionName={activeProfile?.displayName}
-            connectionEnvironment={connectionEnvironment}
-            readOnlyLock={readOnlyLock}
-            historyPreview={historyPreview}
-            runtimeKind={runtimeKind}
-            onDirtyChange={(dirty) => store.getState().setTabDirty(sourceId, activeTab.id, dirty)}
-            onClose={() => requestCloseTab(activeTab.id)}
-            onOpenSqlTab={(sql, title) => store.getState().openSqlTab(sourceId, { sql, title })}
-            onDdlCommitted={onSchemaDdlCommitted}
-            onEventCreated={(key) => {
-              store.getState().updateObjectTab(sourceId, activeTab.id, {
-                key,
-                createEvent: false,
-                dirty: false,
-                preview: false,
-              });
-            }}
-          />
-        );
-      }
+      if (activeHandledByEvent) return null;
 
       const docObject = findDocumentObject(snapshot, activeTab.key);
       if (!docObject) {
         return (
           <EmptyState
-            className="table-data-empty"
+            className="table-data-empty ds-surface"
             icon={<ActionIcon name="warning" />}
             title={t("databaseWorkbench.objectUnavailableTitle")}
             description={t("databaseWorkbench.objectUnavailableHint", { value0: `${activeTab.key.schema}.${activeTab.key.name}` })}
-          />
-        );
-      }
-      if (snapshot.database.databaseType === "mySql" && docObject.key.kind === "event" && "arguments" in docObject) {
-        return (
-          <MySqlEventDesigner
-            key={JSON.stringify([snapshot.sourceId, docObject.key])}
-            mode="edit"
-            platform={platform}
-            snapshot={snapshot}
-            schema={docObject.key.schema}
-            event={docObject}
-            ddlTarget={ddlTarget}
-            connectionName={activeProfile?.displayName}
-            connectionEnvironment={connectionEnvironment}
-            readOnlyLock={readOnlyLock}
-            historyPreview={historyPreview}
-            runtimeKind={runtimeKind}
-            onDirtyChange={(dirty) => store.getState().setTabDirty(sourceId, activeTab.id, dirty)}
-            onClose={() => requestCloseTab(activeTab.id)}
-            onOpenSqlTab={(sql, title) => store.getState().openSqlTab(sourceId, { sql, title })}
-            onDdlCommitted={onSchemaDdlCommitted}
-            onEventDropped={() => store.getState().closeTab(sourceId, activeTab.id)}
-            onSelectObject={(key) => store.getState().openObjectTab(sourceId, key)}
-            onSelectTable={(table) => {
-              if (isDesktop && querySupported && !historyPreview) {
-                store.getState().openTableTab(sourceId, table.key.schema, table.key.name);
-              } else {
-                onLocateTable(table);
-              }
-            }}
           />
         );
       }
@@ -471,7 +464,7 @@ export function DatabaseWorkbench({
       if (canBrowseView) {
         return (
           <TableDataPreview
-            key={JSON.stringify([snapshot.sourceId, activeProfile?.updatedAt, docObject.key])}
+            key={`${sourceId}:view:${docObject.key.schema}:${docObject.key.name}`}
             platform={platform}
             snapshot={snapshot}
             table={docObject}
@@ -615,6 +608,8 @@ export function DatabaseWorkbench({
         <DatabaseTabBar
           tabs={tabs}
           activeTabId={activeTab?.id}
+          tabIdPrefix={tabIdPrefix}
+          panelId={panelId}
           canReopenClosed={canReopenClosed}
           canRunSql={canRunSql}
           canOpenAiCanvas={canOpenAiCanvas}
@@ -630,7 +625,12 @@ export function DatabaseWorkbench({
           onOpenAiCanvas={() => { store.getState().openAiCanvasTab(sourceId, { title: aiCanvasLabel }); }}
         />
       ) : null}
-      <div className="db-workbench-body">
+      <div
+        id={panelId}
+        className="db-workbench-body"
+        role={activeTab ? "tabpanel" : undefined}
+        aria-labelledby={activeTab ? `${tabIdPrefix}-${activeTab.id}` : undefined}
+      >
         {retainedSqliteTabs.map(({ tab, table }) => {
           const isTabActive = visible && activeTab?.id === tab.id;
           return (
@@ -645,6 +645,7 @@ export function DatabaseWorkbench({
                 binding={sqliteBinding!}
                 activeTable={isTabActive}
                 pageVisible={isTabActive}
+                environment={connectionEnvironment}
                 readOnlyLock={readOnlyLock}
                 modelColumns={table.columns}
                 onShowDdl={isTabActive && countProfile && onOpenTableDdl ? () => onOpenTableDdl(table) : undefined}
@@ -661,7 +662,7 @@ export function DatabaseWorkbench({
           const isTabActive = visible && activeTab?.id === tab.id;
           return (
             <div
-              key={JSON.stringify([snapshot!.sourceId, activeProfile?.updatedAt, table.key])}
+              key={`${sourceId}:${table.key.schema}:${table.key.name}`}
               className="table-data-host"
               hidden={!isTabActive}
             >
@@ -684,17 +685,76 @@ export function DatabaseWorkbench({
             </div>
           );
         })}
+        {retainedEventTabs.map(({ tab, mode, schema, event }) => {
+          const isTabActive = visible && activeTab?.id === tab.id;
+          return (
+            <div
+              key={`${sourceId}:${tab.id}`}
+              className="table-data-host"
+              hidden={!isTabActive}
+            >
+              <MySqlEventDesigner
+                mode={mode}
+                platform={platform}
+                snapshot={snapshot!}
+                schema={schema}
+                event={event}
+                ddlTarget={ddlTarget}
+                connectionName={activeProfile?.displayName}
+                connectionEnvironment={connectionEnvironment}
+                readOnlyLock={readOnlyLock}
+                historyPreview={historyPreview}
+                runtimeKind={runtimeKind}
+                onDirtyChange={(dirty) => {
+                  if (sourceId) store.getState().setTabDirty(sourceId, tab.id, dirty);
+                }}
+                onClose={() => requestCloseTab(tab.id)}
+                onOpenSqlTab={(sql, title) => {
+                  if (sourceId) store.getState().openSqlTab(sourceId, { sql, title });
+                }}
+                onDdlCommitted={onSchemaDdlCommitted}
+                onEventCreated={mode === "create" ? (key, createdEvent) => {
+                  if (!sourceId) return;
+                  setPendingCreatedEvents((current) => ({
+                    ...current,
+                    [`${sourceId}:${tab.id}`]: { key, event: createdEvent },
+                  }));
+                  store.getState().updateObjectTab(sourceId, tab.id, {
+                    key,
+                    createEvent: false,
+                    dirty: false,
+                    preview: false,
+                  });
+                } : undefined}
+                onEventDropped={mode === "edit" ? () => {
+                  if (sourceId) store.getState().closeTab(sourceId, tab.id, { recordHistory: false });
+                } : undefined}
+                onSelectObject={mode === "edit" ? (key) => {
+                  if (sourceId) store.getState().openObjectTab(sourceId, key);
+                } : undefined}
+                onSelectTable={mode === "edit" ? (table) => {
+                  if (sourceId && isDesktop && querySupported && !historyPreview) {
+                    store.getState().openTableTab(sourceId, table.key.schema, table.key.name);
+                  } else {
+                    onLocateTable(table);
+                  }
+                } : undefined}
+              />
+            </div>
+          );
+        })}
         {renderActiveTabBody()}
       </div>
       {activePendingClose ? (
         <ModalSurface
-          label={t("databaseWorkbench.dirtyCloseTitle")}
+          labelledBy={dirtyCloseTitleId}
+          describedBy={dirtyCloseDescId}
           onDismiss={() => setPendingClose(undefined)}
         >
           <div className="db-workbench-dialog-backdrop" role="presentation">
             <section className="db-workbench-dialog ds-surface">
-              <h3>{t("databaseWorkbench.dirtyCloseTitle")}</h3>
-              <p>
+              <h3 id={dirtyCloseTitleId}>{t("databaseWorkbench.dirtyCloseTitle")}</h3>
+              <p id={dirtyCloseDescId}>
                 {activePendingClose.dirtyTitles.length === 1
                   ? t("databaseWorkbench.dirtyCloseSingle", { value0: activePendingClose.dirtyTitles[0] })
                   : t("databaseWorkbench.dirtyCloseMultiple", {

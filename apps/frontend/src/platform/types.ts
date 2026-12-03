@@ -160,7 +160,7 @@ export type MySqlEventAction =
 
 export interface ExecuteMySqlEventDdlInput {
   sourceId: string;
-  databaseType?: "mySql";
+  databaseType: "mySql";
   host: string;
   port: number;
   database: string;
@@ -821,11 +821,29 @@ export type SqlStatementCategory =
   | "crossDatabaseWrite"
   | "unparsedHighRisk";
 
+export type SqlRiskReasonCode =
+  | "readOnly"
+  | "dmlWithWhere"
+  | "dmlWithoutWhere"
+  | "insertOrReplace"
+  | "mergeWithDelete"
+  | "ddl"
+  | "dropOrTruncate"
+  | "procedureCall"
+  | "crossDatabaseWrite"
+  | "explainAnalyze"
+  | "mutatingCteOrQuery"
+  | "executableComment"
+  | "unparsedHighRisk"
+  | "multiStatementFragment"
+  | "privilegedOrUnknownStatement";
+
 export interface ClassifiedSqlStatement {
   index: number;
   sql: string;
   riskLevel: SqlRiskLevel;
   category: SqlStatementCategory;
+  reasonCode?: SqlRiskReasonCode;
   reason: string;
   isDdl: boolean;
   isImplicitCommitDdl?: boolean;
@@ -952,11 +970,9 @@ export type NetworkTableRowChange =
 
 export interface FetchNetworkTableRowInput {
   sourceId: string;
-  databaseType: "postgreSql" | "mySql";
   schema: string;
   table: string;
   key: NetworkKeyPredicate[];
-  columns: string[];
 }
 
 export interface NetworkRowData {

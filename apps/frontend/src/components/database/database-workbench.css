@@ -242,9 +242,14 @@
 }
 
 .db-workbench-dialog {
-  width: min(440px, calc(100vw - var(--ds-space-6)));
+  width: min(440px, calc(var(--ds-viewport-width) - var(--ds-space-6)));
+  max-height: calc(var(--ds-viewport-height) - var(--ds-space-6));
+  overflow: auto;
   padding: var(--ds-dialog-padding);
+  border: 1px solid var(--ds-border);
   border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  color: var(--ds-text);
   box-shadow: var(--ds-shadow-dialog);
   display: flex;
   flex-direction: column;

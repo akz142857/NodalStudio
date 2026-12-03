@@ -12,7 +12,10 @@ use chrono::{NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Connection as _, MySqlPool};
 
-use crate::schema_ddl::{DdlError, WIRE_TIMEOUT, after_dispatch, database_error};
+use crate::{
+    schema_ddl::{DdlError, WIRE_TIMEOUT, after_dispatch, database_error},
+    sql_risk::{SqlDialectKind, split_sql_statements},
+};
 
 const MAX_IDENTIFIER_CHARS: usize = 64;
 const MAX_DEFINER_USER_CHARS: usize = 80;
@@ -20,6 +23,7 @@ const MAX_DEFINER_HOST_CHARS: usize = 255;
 const MAX_TIME_ZONE_CHARS: usize = 64;
 const MAX_COMMENT_BYTES: usize = 4 * 1024;
 const MAX_EVENT_BODY_BYTES: usize = 256 * 1024;
+const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEDULER_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -331,21 +335,42 @@ pub async fn execute_mysql_event_ddl(
     action: &MySqlEventAction,
 ) -> Result<BuiltMySqlEventDdl, DdlError> {
     let built = build_mysql_event_ddl(database, action)?;
-    // Immediately detach so session-scoped lock timeouts and time_zone never leak into the pool.
-    let mut conn = pool
-        .acquire()
+    // Immediately detach so session-scoped sql_mode, lock timeouts, and time_zone never leak.
+    let mut conn = tokio::time::timeout(SETUP_TIMEOUT, pool.acquire())
         .await
+        .map_err(|_| DdlError::Timeout)?
         .map_err(|error| database_error(&error))?
         .detach();
-    sqlx::raw_sql("SET SESSION lock_wait_timeout = 5, innodb_lock_wait_timeout = 5")
-        .execute(&mut conn)
-        .await
-        .map_err(|error| database_error(&error))?;
+    let actual_database: Option<String> = tokio::time::timeout(
+        SETUP_TIMEOUT,
+        sqlx::query_scalar("SELECT DATABASE()").fetch_one(&mut conn),
+    )
+    .await
+    .map_err(|_| DdlError::Timeout)?
+    .map_err(|error| database_error(&error))?;
+    if actual_database.as_deref() != Some(database) {
+        return Err(DdlError::Validation(
+            "The MySQL session is connected to a different database.".into(),
+        ));
+    }
+    tokio::time::timeout(
+        SETUP_TIMEOUT,
+        sqlx::raw_sql(
+            "SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',ANSI_QUOTES,', ','), ',NO_BACKSLASH_ESCAPES,', ',')), lock_wait_timeout = 5, innodb_lock_wait_timeout = 5",
+        )
+        .execute(&mut conn),
+    )
+    .await
+    .map_err(|_| DdlError::Timeout)?
+    .map_err(|error| database_error(&error))?;
     if let Some(tz_sql) = &built.set_time_zone_sql {
-        sqlx::raw_sql(AssertSqlSafe(tz_sql.clone()))
-            .execute(&mut conn)
-            .await
-            .map_err(|error| database_error(&error))?;
+        tokio::time::timeout(
+            SETUP_TIMEOUT,
+            sqlx::raw_sql(AssertSqlSafe(tz_sql.clone())).execute(&mut conn),
+        )
+        .await
+        .map_err(|_| DdlError::Timeout)?
+        .map_err(|error| database_error(&error))?;
     }
     // Use raw_sql (TEXT protocol), never prepared statements, to avoid MySQL Error 1295.
     let result = tokio::time::timeout(
@@ -407,6 +432,14 @@ fn build_create_or_alter(
         let _ = writeln!(ddl, "{comment}");
     }
     let _ = write!(ddl, "DO\n{body}");
+
+    let statements = split_sql_statements(SqlDialectKind::MySql, &ddl);
+    if statements.len() != 1 {
+        return Err(DdlError::Validation(
+            "Event body must form exactly one MySQL statement; multiple statements are not allowed."
+                .into(),
+        ));
+    }
 
     let summary = if is_create {
         format!("Create MySQL event {}.{}", spec.schema, spec.name)
@@ -675,7 +708,229 @@ fn validate_event_body(body: &str) -> Result<&str, DdlError> {
     if trimmed.is_empty() {
         return Err(DdlError::Validation("Event body cannot be empty.".into()));
     }
+    validate_compound_begin_end_body(trimmed)?;
     Ok(trimmed)
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_compound_begin_end_body(body: &str) -> Result<(), DdlError> {
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = skip_mysql_ws_and_comments(bytes, 0)?;
+    if i >= len || !is_mysql_ident_start(bytes[i]) {
+        return Ok(());
+    }
+    let first_start = i;
+    i += 1;
+    while i < len && is_mysql_ident_continue(bytes[i]) {
+        i += 1;
+    }
+    let first_word = &body[first_start..i];
+    let outer_label = if first_word.eq_ignore_ascii_case("BEGIN") {
+        None
+    } else {
+        let after_first = skip_mysql_ws_and_comments(bytes, i)?;
+        if after_first >= len || bytes[after_first] != b':' {
+            return Ok(());
+        }
+        let after_colon = skip_mysql_ws_and_comments(bytes, after_first + 1)?;
+        if after_colon >= len || !is_mysql_ident_start(bytes[after_colon]) {
+            return Ok(());
+        }
+        let mut kw_end = after_colon + 1;
+        while kw_end < len && is_mysql_ident_continue(bytes[kw_end]) {
+            kw_end += 1;
+        }
+        if !body[after_colon..kw_end].eq_ignore_ascii_case("BEGIN") {
+            return Ok(());
+        }
+        i = kw_end;
+        Some(first_word)
+    };
+
+    let mut begin_depth: usize = 1;
+    let mut case_depth: usize = 0;
+
+    while i < len && begin_depth > 0 {
+        i = skip_mysql_ws_and_comments(bytes, i)?;
+        if i >= len {
+            break;
+        }
+        let ch = bytes[i];
+        if ch == b'\'' || ch == b'"' {
+            i = skip_mysql_quoted_checked(bytes, i, ch, true)?;
+            continue;
+        }
+        if ch == b'`' {
+            i = skip_mysql_quoted_checked(bytes, i, b'`', false)?;
+            continue;
+        }
+        if is_mysql_ident_start(ch) {
+            let word_start = i;
+            i += 1;
+            while i < len && is_mysql_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let word = &body[word_start..i];
+            if word.eq_ignore_ascii_case("BEGIN") {
+                begin_depth += 1;
+            } else if word.eq_ignore_ascii_case("CASE") {
+                case_depth += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                if let Some((next_word, next_end)) = peek_mysql_word(body, i)? {
+                    if next_word.eq_ignore_ascii_case("IF")
+                        || next_word.eq_ignore_ascii_case("WHILE")
+                        || next_word.eq_ignore_ascii_case("LOOP")
+                        || next_word.eq_ignore_ascii_case("REPEAT")
+                    {
+                        i = next_end;
+                    } else if next_word.eq_ignore_ascii_case("CASE") {
+                        case_depth = case_depth.checked_sub(1).ok_or_else(|| {
+                            DdlError::Validation(
+                                "Event body contains an unmatched END CASE.".into(),
+                            )
+                        })?;
+                        i = next_end;
+                    } else if case_depth > 0 {
+                        case_depth -= 1;
+                    } else {
+                        begin_depth -= 1;
+                    }
+                } else if case_depth > 0 {
+                    case_depth -= 1;
+                } else {
+                    begin_depth -= 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if begin_depth != 0 || case_depth != 0 {
+        return Err(DdlError::Validation(
+            "Event compound BEGIN ... END body has unbalanced blocks.".into(),
+        ));
+    }
+
+    // After the matching outer END, allow only optional matching label, whitespace/comments,
+    // and at most one optional trailing semicolon.
+    i = skip_mysql_ws_and_comments(bytes, i)?;
+    if let Some(label) = outer_label
+        && let Some((next_word, next_end)) = peek_mysql_word(body, i)?
+        && next_word.eq_ignore_ascii_case(label)
+    {
+        i = skip_mysql_ws_and_comments(bytes, next_end)?;
+    }
+    if i < len && bytes[i] == b';' {
+        i = skip_mysql_ws_and_comments(bytes, i + 1)?;
+    }
+    if i < len {
+        return Err(DdlError::Validation(
+            "Event body contains unexpected trailing tokens after the closing END.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn skip_mysql_ws_and_comments(bytes: &[u8], mut i: usize) -> Result<usize, DdlError> {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-'
+            && i + 1 < len
+            && bytes[i + 1] == b'-'
+            && (i + 2 >= len
+                || bytes[i + 2].is_ascii_whitespace()
+                || bytes[i + 2].is_ascii_control()
+                || bytes[i + 2] == b'-')
+        {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(DdlError::Validation(
+                    "Event body contains an unclosed block comment.".into(),
+                ));
+            }
+            continue;
+        }
+        break;
+    }
+    Ok(i)
+}
+
+fn skip_mysql_quoted_checked(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    backslash_escape: bool,
+) -> Result<usize, DdlError> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        let ch = bytes[i];
+        if backslash_escape && ch == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if ch == quote {
+            if i + 1 < len && bytes[i + 1] == quote {
+                i += 2;
+                continue;
+            }
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err(DdlError::Validation(
+        "Event body contains an unclosed quoted literal or identifier.".into(),
+    ))
+}
+
+fn peek_mysql_word(body: &str, pos: usize) -> Result<Option<(&str, usize)>, DdlError> {
+    let bytes = body.as_bytes();
+    let start = skip_mysql_ws_and_comments(bytes, pos)?;
+    if start >= bytes.len() || !is_mysql_ident_start(bytes[start]) {
+        return Ok(None);
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && is_mysql_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    Ok(Some((&body[start..end], end)))
+}
+
+const fn is_mysql_ident_start(ch: u8) -> bool {
+    ch.is_ascii_alphabetic() || ch == b'_'
+}
+
+const fn is_mysql_ident_continue(ch: u8) -> bool {
+    ch.is_ascii_alphanumeric() || ch == b'_'
 }
 
 fn format_schedule(schedule: &MySqlEventScheduleSpec) -> Result<String, DdlError> {
@@ -1308,5 +1563,44 @@ mod tests {
         assert!(every_built.ddl_sql.contains(
             "ON SCHEDULE EVERY 2 HOUR STARTS '2026-06-01 00:00:00' + INTERVAL 30 MINUTE ENDS '2026-12-31 23:59:59' + INTERVAL 1 DAY"
         ));
+    }
+
+    #[test]
+    fn rejects_multi_statement_and_unbalanced_event_body_injections() {
+        for malicious_body in [
+            "SELECT 1; DROP DATABASE other_prod_db; --",
+            "BEGIN SELECT 1; END; DELETE FROM other_prod_db.users",
+            "BEGIN SELECT 1; END DELETE FROM other_prod_db.users",
+            "BEGIN SELECT 1; END; ;",
+            "BEGIN SELECT 1; END; END",
+            "BEGIN SELECT 1;",
+            "BEGIN BEGIN SELECT 1; END",
+            "my_ev: BEGIN SELECT 1; END my_ev; DROP TABLE other_prod_db.users",
+            "BEGIN SELECT 'unclosed; END",
+            "BEGIN /* unclosed comment END",
+        ] {
+            let mut spec = recurring_spec();
+            spec.body = malicious_body.into();
+            let err = build_mysql_event_ddl("app", &MySqlEventAction::Create { spec });
+            assert!(
+                matches!(err, Err(DdlError::Validation(_))),
+                "expected malicious event body `{malicious_body}` to be rejected, got {err:?}"
+            );
+        }
+
+        // Valid compound bodies with optional trailing semicolon/comment or label still pass.
+        for valid_body in [
+            "BEGIN SELECT 1; END;",
+            "BEGIN SELECT 1; END; -- trailing comment",
+            "my_ev: BEGIN SELECT 1; END my_ev;",
+            "BEGIN SELECT CASE WHEN 1 = 1 THEN 'END' ELSE 'x' END; END",
+        ] {
+            let mut spec = recurring_spec();
+            spec.body = valid_body.into();
+            assert!(
+                build_mysql_event_ddl("app", &MySqlEventAction::Create { spec }).is_ok(),
+                "expected valid event body `{valid_body}` to be accepted"
+            );
+        }
     }
 }

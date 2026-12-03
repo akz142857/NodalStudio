@@ -9,8 +9,8 @@
 }
 
 .write-sql-dialog {
-  width: min(640px, calc(100vw - var(--ds-space-6)));
-  max-height: calc(100vh - var(--ds-space-6));
+  width: min(640px, calc(var(--ds-viewport-width) - var(--ds-space-6)));
+  max-height: calc(var(--ds-viewport-height) - var(--ds-space-6));
   overflow: auto;
   display: flex;
   flex-direction: column;

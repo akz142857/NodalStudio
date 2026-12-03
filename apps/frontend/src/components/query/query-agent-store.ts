@@ -564,6 +564,12 @@ export class QueryAgentStore {
     }));
   }
 
+  clearSource(sourceId: string) {
+    if (!this.sessions.has(sourceId)) return;
+    this.sessions.delete(sourceId);
+    this.notify();
+  }
+
   clearAll() {
     this.sessions.clear();
     this.notify();

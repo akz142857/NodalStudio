@@ -1,7 +1,7 @@
 //! Binds a confirmed manual DDL statement to the selected desktop connection.
 use crate::write_guard::{
-    DEFAULT_STATEMENT_PREVIEW_MAX_CHARS, WriteTargetFingerprint, record_write_audit,
-    truncate_statement_preview, verify_network_write_allowed,
+    DEFAULT_STATEMENT_PREVIEW_MAX_CHARS, WRITE_IN_PROGRESS_MESSAGE, WriteTargetFingerprint,
+    record_write_audit, truncate_statement_preview, verify_network_write_allowed,
 };
 use crate::{AppState, CaptureSnapshotResult, connection_credentials, safe_store_error};
 use chrono::Utc;
@@ -61,6 +61,11 @@ async fn execute(state: &AppState, input: NetworkDdlInput) -> Result<DdlReceipt,
     if input.database_type == DatabaseType::Sqlite {
         return Err("Use the local SQLite DDL entry point.".into());
     }
+    // Strict lock order: source_write_gate -> snapshot_capture_gate.
+    let write_gate = crate::source_write_gate(state, input.source_id).await;
+    let _write_permit = write_gate
+        .try_acquire_owned()
+        .map_err(|_| WRITE_IN_PROGRESS_MESSAGE.to_owned())?;
     let gate = crate::snapshot_capture_gate(state, input.source_id).await;
     let _permit = tokio::time::timeout(Duration::from_secs(15), gate.acquire_owned())
         .await
@@ -146,7 +151,10 @@ async fn run_ddl_and_inspect(
                 pool.close().await;
                 record_write_audit(
                     state,
-                    record(WriteAuditStatus::Failed, Some(error.to_string())),
+                    record(
+                        WriteAuditStatus::Failed,
+                        Some(error.audit_message().to_owned()),
+                    ),
                 )
                 .await;
                 return ddl_run_failure(&error);
@@ -171,7 +179,10 @@ async fn run_ddl_and_inspect(
                 pool.close().await;
                 record_write_audit(
                     state,
-                    record(WriteAuditStatus::Failed, Some(error.to_string())),
+                    record(
+                        WriteAuditStatus::Failed,
+                        Some(error.audit_message().to_owned()),
+                    ),
                 )
                 .await;
                 return ddl_run_failure(&error);
@@ -284,5 +295,23 @@ mod tests {
             sql: "CREATE TABLE t (id INT)".into(),
         };
         assert!(execute(&state, mismatched_input).await.is_err());
+
+        // Holding the exclusive write gate must serialize concurrent DDL attempts.
+        let write_gate = crate::source_write_gate(&state, locked.id).await;
+        let _held = write_gate.acquire_owned().await.unwrap();
+        let concurrent_input = NetworkDdlInput {
+            source_id: locked.id,
+            database_type: locked.database_type,
+            host: locked.host.clone(),
+            port: locked.port,
+            database: locked.database.clone(),
+            username: locked.username.clone(),
+            profile_updated_at: locked.updated_at,
+            sql: "CREATE TABLE t (id INT)".into(),
+        };
+        assert_eq!(
+            execute(&state, concurrent_input).await.err().as_deref(),
+            Some(WRITE_IN_PROGRESS_MESSAGE)
+        );
     }
 }

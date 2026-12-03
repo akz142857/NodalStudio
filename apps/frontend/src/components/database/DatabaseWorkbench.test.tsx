@@ -422,4 +422,157 @@ describe("DatabaseWorkbench", () => {
     expect(projectTab.parentElement).not.toHaveAttribute("data-write-mode");
     expect(within(projectTab.parentElement!).queryByLabelText("Write mode enabled")).not.toBeInTheDocument();
   });
+
+  it("retains dirty MySQL Event designer drafts across tab switches and preserves positive feedback across create -> edit", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "getMySqlEventSchedulerStatus").mockResolvedValue({ status: "ON" });
+    const mysqlSnapshot: DatabaseSnapshot = {
+      id: "snap-mysql-retain-1",
+      sourceId: "src-mysql-retain",
+      capturedAt: "2026-12-03T00:00:00Z",
+      fingerprint: "fp-mysql-retain-1",
+      database: { name: "app", databaseType: "mySql", version: "8.0.36" },
+      schemas: [
+        {
+          name: "app",
+          tables: [],
+          views: [],
+          enums: [],
+          programs: [],
+          dependencies: [],
+        },
+      ],
+    };
+    const createdEventSnapshot: DatabaseSnapshot = {
+      ...mysqlSnapshot,
+      id: "snap-mysql-retain-2",
+      schemas: [
+        {
+          ...mysqlSnapshot.schemas[0],
+          programs: [
+            {
+              key: { kind: "event", schema: "app", name: "hourly_rollup" },
+              definition: "BEGIN\n  \nEND",
+              arguments: "",
+              language: "SQL",
+              resultType: null,
+              owner: "root@%",
+              table: null,
+              enabled: "ENABLED",
+              eventMeta: {
+                definer: "root@%",
+                status: "ENABLED",
+                onCompletion: "NOT PRESERVE",
+                scheduleType: "RECURRING",
+                intervalValue: "1",
+                intervalField: "DAY",
+                timeZone: "SYSTEM",
+                comment: "",
+                body: "BEGIN\n  \nEND",
+              },
+            },
+          ],
+        },
+      ],
+    };
+    vi.spyOn(platform, "executeMySqlEventDdl").mockResolvedValue({
+      kind: "refreshed",
+      capture: { snapshot: createdEventSnapshot, stored: true, changeSet: null },
+    });
+
+    const ddlTarget = {
+      databaseType: "mySql" as const,
+      sourceId: "src-mysql-retain",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "app",
+      username: "root",
+      profileUpdatedAt: "2026-12-03T00:00:00Z",
+    };
+
+    let currentSnapshot = mysqlSnapshot;
+    const { store, rerenderWith } = renderWorkbench({
+      snapshot: currentSnapshot,
+      ddlTarget,
+      onSchemaDdlCommitted: (_target, capture) => {
+        if (capture) {
+          currentSnapshot = capture.snapshot;
+        }
+      },
+    });
+
+    act(() => {
+      store.getState().openNewMySqlEventTab("src-mysql-retain", "app");
+    });
+
+    fireEvent.change(screen.getByLabelText("Event name"), { target: { value: "hourly_rollup" } });
+
+    // Switch to a SQL tab and back: dirty event draft must be preserved!
+    act(() => {
+      store.getState().openSqlTab("src-mysql-retain", { title: "Scratch SQL" });
+    });
+    const tablist = screen.getByRole("tablist", { name: "Open database tabs" });
+    fireEvent.click(within(tablist).getByRole("tab", { name: "New Event" }));
+    expect(screen.getByLabelText("Event name")).toHaveValue("hourly_rollup");
+
+    // Submit Create Event -> transitions create -> edit without wiping the creation banner!
+    fireEvent.click(screen.getByRole("button", { name: "Create Event" }));
+    const confirmRegion = screen.getByRole("region", { name: "Create MySQL Event" });
+    fireEvent.click(within(confirmRegion).getByRole("button", { name: "Confirm & Execute" }));
+
+    await screen.findByText(/Event “hourly_rollup” created and snapshot refreshed\./i);
+    rerenderWith({ snapshot: currentSnapshot, ddlTarget });
+    expect(screen.getByText(/Event “hourly_rollup” created and snapshot refreshed\./i)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "hourly_rollup" })).toBeVisible();
+  });
+
+  it("supports DatabaseTabBar keyboard navigation, Shift+F10 context menu Escape focus restore, and close focus restoration", async () => {
+    const { store } = renderWorkbench();
+    act(() => {
+      store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Tab A" });
+      store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Tab B" });
+    });
+
+    const tablist = screen.getByRole("tablist", { name: "Open database tabs" });
+    const tabA = within(tablist).getByRole("tab", { name: "Tab A" });
+    const tabB = within(tablist).getByRole("tab", { name: "Tab B" });
+
+    // Wire aria-controls <-> tabpanel aria-labelledby
+    const panel = screen.getByRole("tabpanel", { name: "Tab B" });
+    expect(tabB).toHaveAttribute("aria-controls", panel.id);
+    expect(panel).toHaveAttribute("aria-labelledby", tabB.id);
+
+    // Inactive tab close button has tabIndex=-1; active tab close button has tabIndex=0
+    expect(within(tabA.parentElement!).getByRole("button", { name: "Close Tab A" })).toHaveAttribute("tabindex", "-1");
+    expect(within(tabB.parentElement!).getByRole("button", { name: "Close Tab B" })).toHaveAttribute("tabindex", "0");
+
+    // Modifier-key ArrowLeft is ignored
+    tabB.focus();
+    fireEvent.keyDown(tablist, { key: "ArrowLeft", metaKey: true });
+    expect(tabB).toHaveAttribute("aria-selected", "true");
+
+    // Plain ArrowLeft switches to Tab A and focuses it
+    fireEvent.keyDown(tablist, { key: "ArrowLeft" });
+    expect(tabA).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(tabA);
+
+    // Shift+F10 opens context menu; Escape closes it and restores focus to the <button role="tab">
+    fireEvent.keyDown(tabA, { key: "F10", shiftKey: true });
+    const menuItem = await screen.findByRole("menuitem", { name: "Close" });
+    expect(menuItem).toBeVisible();
+    fireEvent.keyDown(menuItem, { key: "Escape" });
+    expect(document.activeElement).toBe(tabA);
+
+    // Closing Tab A via its close button restores focus to remaining Tab B
+    const closeTabA = within(tabA.parentElement!).getByRole("button", { name: "Close Tab A" });
+    closeTabA.focus();
+    fireEvent.click(closeTabA);
+    expect(document.activeElement).toBe(tabB);
+
+    // Closing last remaining Tab B restores focus to New SQL button in the tab bar
+    const closeTabB = within(tabB.parentElement!).getByRole("button", { name: "Close Tab B" });
+    closeTabB.focus();
+    fireEvent.click(closeTabB);
+    expect(document.activeElement).toBe(within(tablist.parentElement!).getByRole("button", { name: "New SQL" }));
+  });
 });

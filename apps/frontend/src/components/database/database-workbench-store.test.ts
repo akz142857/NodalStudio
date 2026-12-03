@@ -233,4 +233,43 @@ describe("database-workbench-store", () => {
       dirty: false,
     });
   });
+
+  it("never persists writeMode=true across store reload and resets writeMode=false on reopenLastClosedTab", () => {
+    const store1 = createDatabaseWorkbenchStore();
+    const sqlTab = store1.getState().openSqlTab("src-safe", { title: "Write Tab", writeMode: true });
+    expect(sqlTab.writeMode).toBe(true);
+
+    // Persisted JSON must not carry writeMode: true
+    const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY);
+    expect(raw).toBeTruthy();
+    expect(raw).not.toContain('"writeMode":true');
+
+    // Restoring from storage resets writeMode to false
+    const store2 = createDatabaseWorkbenchStore();
+    const restoredTab = store2.getState().stacksBySource["src-safe"]?.tabs[0];
+    expect(restoredTab?.kind === "sql" && restoredTab.writeMode).toBe(false);
+
+    // Closing a write-armed tab and reopening via Cmd+Shift+T also resets writeMode to false
+    store1.getState().closeTab("src-safe", sqlTab.id);
+    const reopened = store1.getState().reopenLastClosedTab("src-safe");
+    expect(reopened?.kind === "sql" && reopened.writeMode).toBe(false);
+  });
+
+  it("supports closeTab({ recordHistory: false }) and strips deleted savedQuery from recentlyClosed", () => {
+    const store = createDatabaseWorkbenchStore();
+    const saved = { id: "q-del", name: "To Delete" };
+    const sqlTab = store.getState().openSqlTab("src-hist", { savedQuery: saved, sql: "SELECT 1;" });
+    const eventTab = store.getState().openObjectTab("src-hist", { kind: "event", schema: "app", name: "dropped_ev" });
+
+    // Dropping an event closes its tab without recording history
+    store.getState().closeTab("src-hist", eventTab.id, { recordHistory: false });
+    expect(store.getState().stacksBySource["src-hist"].recentlyClosed).toHaveLength(0);
+
+    // Closing a saved-query tab records history, and deleting the saved query strips savedQuery from recentlyClosed too
+    store.getState().closeTab("src-hist", sqlTab.id);
+    expect(store.getState().stacksBySource["src-hist"].recentlyClosed).toHaveLength(1);
+    store.getState().detachSavedQuery("src-hist", "q-del");
+    const closedEntry = store.getState().stacksBySource["src-hist"].recentlyClosed[0];
+    expect(closedEntry?.kind === "sql" && closedEntry.savedQuery).toBeUndefined();
+  });
 });

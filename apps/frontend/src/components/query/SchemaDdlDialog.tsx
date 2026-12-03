@@ -18,6 +18,7 @@ export function SchemaDdlDialog({ request, environment, onConfirm, onCancel }: {
   const statement = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const isProd = environment === "production";
   const target = request.databaseType === "sqlite" ? request.filePath
     : `${request.username}@${request.host.includes(":") ? `[${request.host}]` : request.host}:${request.port} / ${request.database}`;
   useEffect(() => {
@@ -32,9 +33,15 @@ export function SchemaDdlDialog({ request, environment, onConfirm, onCancel }: {
   }, []);
 
   return (
-    <dialog ref={dialog} className="query-ddl-dialog ds-surface" aria-labelledby={title} aria-describedby={description}
-      onCancel={(event) => { event.preventDefault(); onCancel(); }}>
-      <header className="query-ddl-header">
+    <dialog
+      ref={dialog}
+      className="query-ddl-dialog ds-surface"
+      data-environment={environment || undefined}
+      aria-labelledby={title}
+      aria-describedby={description}
+      onCancel={(event) => { event.preventDefault(); onCancel(); }}
+    >
+      <header className="query-ddl-header" data-prod={isProd || undefined}>
         <span><ActionIcon name="warning" /></span>
         <div>
           <div className="query-ddl-title-row">
@@ -44,6 +51,12 @@ export function SchemaDdlDialog({ request, environment, onConfirm, onCancel }: {
           <p id={description}>{t("schemaDdl.confirmDescription")}{request.databaseType === "mySql" && <> {t("schemaDdl.mySqlCommit")}</>}</p>
         </div>
       </header>
+      {isProd ? (
+        <div className="query-ddl-prod-warning" role="alert">
+          <ActionIcon name="warning" />
+          <span>{t("schemaDdl.prodWarning")}</span>
+        </div>
+      ) : null}
       <dl className="query-ddl-target"><dt>{t(request.databaseType === "sqlite" ? "schemaDdl.file" : "schemaDdl.database")}</dt><dd><code>{target}</code></dd></dl>
       <figure className="query-ddl-statement">
         <figcaption id={statement}>{t("schemaDdl.statement")}</figcaption>
@@ -51,7 +64,13 @@ export function SchemaDdlDialog({ request, environment, onConfirm, onCancel }: {
       </figure>
       <footer>
         <Button ref={cancel} onClick={onCancel}>{t("business.cancel")}</Button>
-        <Button variant="primary" onClick={onConfirm}>{t("schemaDdl.apply")}</Button>
+        <Button
+          variant={isProd ? undefined : "primary"}
+          className={isProd ? "ds-danger" : undefined}
+          onClick={onConfirm}
+        >
+          {t("schemaDdl.apply")}
+        </Button>
       </footer>
     </dialog>
   );

@@ -116,6 +116,7 @@
   --ds-accent-soft: #1c2b42;
   --ds-positive-fill: #24713c;
   --ds-danger-fill: #b32632;
+  --ds-danger-hover: #961e28;
   --ds-logical-fill: #7141c6;
   --ds-syntax-keyword: #8abbff;
   --ds-syntax-string: #9ece6a;
@@ -204,6 +205,7 @@
   --ds-accent-soft: #eaf1ff;
   --ds-positive-fill: #24713c;
   --ds-danger-fill: #b32632;
+  --ds-danger-hover: #961e28;
   --ds-logical-fill: #7141c6;
   --ds-syntax-keyword: #005fcc;
   --ds-syntax-string: #24713c;
@@ -296,6 +298,7 @@
     --ds-accent-soft: #eaf1ff;
     --ds-positive-fill: #24713c;
     --ds-danger-fill: #b32632;
+    --ds-danger-hover: #961e28;
     --ds-logical-fill: #7141c6;
     --ds-syntax-keyword: #005fcc;
     --ds-syntax-string: #24713c;

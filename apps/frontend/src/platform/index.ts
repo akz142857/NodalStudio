@@ -49,6 +49,7 @@ export type {
   SaveNetworkTableChangesResult,
   SqlClassificationReport,
   SqlRiskLevel,
+  SqlRiskReasonCode,
   SqlStatementCategory,
   WriteSqlExecutionResult,
   WriteSqlStatementResult,

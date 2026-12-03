@@ -1,6 +1,6 @@
 # PostgreSQL / MySQL / Desktop / Web 能力矩阵
 
-核对日期：2026-10-24。应用入口为 **Settings → Capabilities**，也可通过命令面板 **Open capability matrix** 或 `#/settings/capabilities` 打开。支持按能力名称、限制文字和状态筛选，点击功能查看四种组合的具体范围。当前运行端与已加载快照方言对应的列会高亮；未加载数据库、未知方言或运行端未识别时，不默认当作 PostgreSQL/Desktop。
+核对日期：2026-12-03。应用入口为 **Settings → Capabilities**，也可通过命令面板 **Open capability matrix** 或 `#/settings/capabilities` 打开。支持按能力名称、限制文字和状态筛选，点击功能查看四种组合的具体范围。当前运行端与已加载快照方言对应的列会高亮；未加载数据库、未知方言或运行端未识别时，不默认当作 PostgreSQL/Desktop。
 
 这里描述当前代码实现的范围，不是实时服务器、权限或配置探测。支持表示在限定范围内可用；部分表示数据或功能覆盖有限；不可用表示该组合未实现或不适用。凭据、元数据权限、分享内容、网络及组织策略仍可能使受支持功能不可用。现有数据库集成验证使用 PostgreSQL 17 和 MySQL 8.4 fixture，不代表其他版本已逐一验证。
 
@@ -46,7 +46,7 @@
 ## 运行端及工作流边界
 
 - **单表 AI 理解（阶段一）**：Desktop 当前来源最新快照支持表/字段解释，先查看后端准备的实际请求 JSON 再发送；CurrentTable、OneHop 与显式单域限制外发集合，保存的注解不参与本阶段请求。解释区分结构证据、未确认推测与未知问题，证据可定位具体对象或逻辑关系的源字段；切换任务、取消和过期隔离旧响应。Web、临时 DDL 和历史快照不接入新流程，后续已完成业务找表、路径解释、说明草稿及确认复用，见 [AI 交付记录](AI_DATABASE_UNDERSTANDING_DELIVERY.md) 与 [v0.2.0 验收](releases/v0.2.0-validation.md)。详见 [阶段一交付记录](AI_DATABASE_UNDERSTANDING_STAGE_ONE.md)。
-- **查询与 Safe-Write 受控写入**：Desktop PostgreSQL 和 MySQL 默认在只读事务中执行受约束的只读查询（`SELECT` / `WITH` 及无副作用诊断语句 `SHOW` / `DESCRIBE` / 非写 `EXPLAIN`），默认 100 行、最大 5,000 行，支持多只读有界并发、取消、结果导出与本地查询历史。用户可在 SQL 标签页显式切换到受控读写模式（受连接只读锁 `readOnlyLock` 与后端写守卫双重拦截），由 Rust 后端按 Fail-Closed AST 风险分级（高危无 `WHERE` 变更及不可解析语句触发强确认与生产库目标名核对），支持纯 DML 批量回滚、MySQL 隐式提交 DDL 诚实提示及 DDL 后自动刷新快照；MySQL 事件（Event）提供 4-Tab 设计器、非 prepared 文本协议与会话时区对齐执行。Web Viewer 始终不连接数据库，也不暴露读写 SQL、Event DDL 或表行写入入口。
+- **查询与 Safe-Write 受控写入**：Desktop PostgreSQL 和 MySQL 默认在只读事务中执行受约束的只读查询（`SELECT` / `WITH` 及无副作用诊断语句 `SHOW` / `DESCRIBE` / 非写 `EXPLAIN`），默认 100 行、最大 5,000 行，支持多只读有界并发、取消、结果导出与本地查询历史。用户可在 SQL 标签页显式切换到受控读写模式（受连接只读锁 `readOnlyLock` 与后端写守卫双重拦截），由 Rust 后端按 Fail-Closed AST 风险分级（高危无 `WHERE` 变更及不可解析语句触发强确认与生产库目标名核对），支持纯 DML 批量回滚、MySQL 隐式提交 DDL 诚实提示及 DDL 后自动刷新快照；MySQL 事件（Event）提供编辑模式 5-Tab / 新建模式 4-Tab 设计器、非 prepared 文本协议与会话时区对齐执行。Web Viewer 始终不连接数据库，也不暴露读写 SQL、Event DDL 或表行写入入口。
 - **表数据行级编辑**：Desktop 支持对存在主键或全部列均为 `NOT NULL` 的唯一键的 PostgreSQL / MySQL 普通表（以及本机 SQLite 普通表）进行行级新增、修改与删除；视图、外部表、PostgreSQL 继承表、无非空唯一键表及开启 `readOnlyLock` 的连接保持只读并清晰提示原因。`generated` 生成列、`Binary/BLOB/BYTEA` 列及超过 64 KiB 被截断的单元格禁止原地覆盖，截断文本/JSON 需按主键单独加载未截断完整行后方可编辑。保存前展示确定性 SQL 预览与变更统计（`+N / ~M / -K`），确认后在单事务内通过空安全乐观锁（MySQL `<=>` / PostgreSQL `IS NOT DISTINCT FROM` / PG `json::text`）执行并逐条校验 `rows_affected == 1`，冲突即整批回滚。本地写入审计仅记录脱敏结构化摘要（表名与增改删计数），严禁将明文业务行值写入审计、AI 上下文、云发布或 Git 导出。
 - **Changes 空状态**：没有当前比较时也可点击；展示未选择来源、首份快照、可选择两份快照、加载/错误或 Web 未携带比较的说明。Desktop 提供历史入口及刷新结构按钮；比较的是结构，不是行数据变动。
 - **Web 比较**：当前分享包包含一个快照及可选 changeSet，没有完整 Before 历史。可以看已提供的摘要及当前对象，不能生成未分享的旧属性、删除节点或任意新比较；缺失详情明确显示覆盖限制。
@@ -59,7 +59,7 @@
 
 ## 实现证据与维护
 
-小型声明集中在 [capabilities.ts](../apps/frontend/src/platform/capabilities.ts)，包含 23 项能力、四种组合的状态及范围。界面与 Query 可用性判断共用声明，不增加插件注册框架、IPC、云接口或数据库探测请求。未知上下文返回 unknown，不能当作支持。
+小型声明集中在 [capabilities.ts](../apps/frontend/src/platform/capabilities.ts)，包含 26 项能力、六种组合（Desktop/Web × SQLite/PostgreSQL/MySQL）的状态及范围。界面与 Query 可用性判断共用声明，不增加插件注册框架、IPC、云接口或数据库探测请求。未知上下文返回 unknown，不能当作支持。
 
 核对来源：
 

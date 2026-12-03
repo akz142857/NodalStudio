@@ -23,8 +23,9 @@ use crate::{
     prepare_read_session, safe_store_error,
     schema_ddl::DdlReceipt,
     write_guard::{
-        DEFAULT_STATEMENT_PREVIEW_MAX_CHARS, WriteTargetFingerprint, record_write_audit,
-        truncate_statement_preview, verify_network_write_allowed,
+        DEFAULT_STATEMENT_PREVIEW_MAX_CHARS, WRITE_IN_PROGRESS_MESSAGE, WriteTargetFingerprint,
+        ensure_database_scoped_profile, record_write_audit, truncate_statement_preview,
+        verify_network_write_allowed,
     },
 };
 
@@ -98,6 +99,7 @@ async fn read_scheduler_status(
     if profile.database_type != DatabaseType::MySql {
         return Err("MySQL event scheduler status is only available for MySQL connections.".into());
     }
+    ensure_database_scoped_profile(&profile)?;
     connection_credentials::require_binding(&profile)?;
     let session = prepare_read_session(state, &profile, Some(Duration::from_secs(9)))
         .await
@@ -115,6 +117,11 @@ async fn execute(state: &AppState, input: ExecuteMySqlEventDdlInput) -> Result<D
     if input.database_type != DatabaseType::MySql {
         return Err("MySQL event management is only available for MySQL connections.".into());
     }
+    // Strict lock order: source_write_gate -> snapshot_capture_gate.
+    let write_gate = crate::source_write_gate(state, input.source_id).await;
+    let _write_permit = write_gate
+        .try_acquire_owned()
+        .map_err(|_| WRITE_IN_PROGRESS_MESSAGE.to_owned())?;
     let gate = crate::snapshot_capture_gate(state, input.source_id).await;
     let _permit = tokio::time::timeout(Duration::from_secs(15), gate.acquire_owned())
         .await
@@ -204,7 +211,10 @@ async fn run_event_ddl_and_inspect(
         pool.close().await;
         record_write_audit(
             state,
-            record(WriteAuditStatus::Failed, Some(error.to_string())),
+            record(
+                WriteAuditStatus::Failed,
+                Some(error.audit_message().to_owned()),
+            ),
         )
         .await;
         return match error {
@@ -402,5 +412,37 @@ mod tests {
             map_audit_risk(MySqlEventRiskLevel::High),
             WriteAuditRiskLevel::High
         );
+    }
+
+    #[tokio::test]
+    async fn server_scoped_profile_and_concurrent_write_are_rejected() {
+        let mut server = sample_mysql_profile(false);
+        server.database.clear();
+        let state = test_state(Some(&server)).await;
+
+        let sched_err = read_scheduler_status(&state, server.id).await.unwrap_err();
+        assert_eq!(
+            sched_err,
+            crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+        );
+
+        let exec_err = execute(&state, input_for(&server, sample_action("orders")))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            exec_err,
+            crate::write_guard::SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE
+        );
+
+        let unlocked = sample_mysql_profile(false);
+        state.store.save_data_source(&unlocked).await.unwrap();
+        let write_gate = crate::source_write_gate(&state, unlocked.id).await;
+        let _held = write_gate.acquire_owned().await.unwrap();
+        let busy_err = execute(&state, input_for(&unlocked, sample_action("orders")))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(busy_err, WRITE_IN_PROGRESS_MESSAGE);
     }
 }

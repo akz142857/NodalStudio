@@ -752,7 +752,7 @@ pub fn validate_table_changes(
                 "Key column \"{key_col}\" cannot be a generated column."
             )));
         }
-        if is_binary_type(&meta.database_type) {
+        if is_binary_type(dialect, &meta.database_type) {
             return Err(TableMutationError::Validation(format!(
                 "Binary column \"{key_col}\" cannot be used as an editing key."
             )));
@@ -783,7 +783,7 @@ pub fn validate_table_changes(
                             field.column
                         )));
                     }
-                    if is_binary_type(&meta.database_type)
+                    if is_binary_type(dialect, &meta.database_type)
                         && !matches!(
                             field.value,
                             NetworkCellValue::Null | NetworkCellValue::Default
@@ -825,7 +825,7 @@ pub fn validate_table_changes(
                             field.column
                         )));
                     }
-                    if is_binary_type(&meta.database_type)
+                    if is_binary_type(dialect, &meta.database_type)
                         && !matches!(
                             field.value,
                             NetworkCellValue::Null | NetworkCellValue::Default
@@ -1012,6 +1012,11 @@ pub async fn fetch_network_row_mysql(
     table: &str,
     key: &[NetworkKeyPredicate],
 ) -> Result<NetworkRowData, TableMutationError> {
+    if target_database.trim().is_empty() {
+        return Err(TableMutationError::Validation(
+            "Target database name cannot be empty.".into(),
+        ));
+    }
     validate_row_key_lookup(
         SqlDialectKind::MySql,
         Some(target_database),
@@ -1053,7 +1058,7 @@ pub async fn fetch_network_row_mysql(
             if idx > 0 {
                 b.push_str(", ");
             }
-            if is_binary_type(&col.data_type) {
+            if is_binary_type(SqlDialectKind::MySql, &col.data_type) {
                 b.push_str("CAST(OCTET_LENGTH(");
                 b.push_ident(&col.name);
                 b.push_str(") AS SIGNED)");
@@ -1114,7 +1119,7 @@ pub async fn fetch_network_row_mysql(
                 name: col.name.clone(),
                 database_type: type_name.clone(),
             });
-            if is_binary_type(&col.data_type) {
+            if is_binary_type(SqlDialectKind::MySql, &col.data_type) {
                 let len: Option<i64> = row
                     .try_get(idx)
                     .map_err(|_| TableMutationError::UnsupportedType)?;
@@ -1131,12 +1136,12 @@ pub async fn fetch_network_row_mysql(
                 match raw {
                     None => cells.push(QueryCell::Null),
                     Some(bytes) => {
-                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        let cell = mysql_cell_from_bytes(&type_name, &bytes, MAX_CELL_BYTES)
+                            .map_err(map_query_error)?;
+                        total_bytes = total_bytes.saturating_add(query_cell_byte_len(&cell));
                         if total_bytes > DEFAULT_RESULT_BYTES {
                             return Err(TableMutationError::ResultLimit);
                         }
-                        let cell = mysql_cell_from_bytes(&type_name, &bytes, MAX_CELL_BYTES)
-                            .map_err(map_query_error)?;
                         cells.push(cell);
                     }
                 }
@@ -1162,10 +1167,16 @@ pub async fn fetch_network_row_mysql(
 #[allow(clippy::too_many_lines)]
 pub async fn fetch_network_row_postgres(
     pool: &PgPool,
+    expected_database: &str,
     schema: &str,
     table: &str,
     key: &[NetworkKeyPredicate],
 ) -> Result<NetworkRowData, TableMutationError> {
+    if expected_database.trim().is_empty() {
+        return Err(TableMutationError::Validation(
+            "Target database name cannot be empty.".into(),
+        ));
+    }
     validate_row_key_lookup(SqlDialectKind::PostgreSql, None, schema, table, key)?;
 
     let mut connection = tokio::time::timeout(MUTATION_TIMEOUT, pool.acquire())
@@ -1175,6 +1186,7 @@ pub async fn fetch_network_row_postgres(
         .detach();
 
     let operation = async {
+        verify_pg_session_database(&mut connection, expected_database).await?;
         sqlx::raw_sql("BEGIN READ ONLY; SET LOCAL statement_timeout = '30s'")
             .execute(&mut connection)
             .await
@@ -1200,7 +1212,7 @@ pub async fn fetch_network_row_postgres(
             if idx > 0 {
                 b.push_str(", ");
             }
-            if col.type_name.eq_ignore_ascii_case("bytea") {
+            if is_binary_type(SqlDialectKind::PostgreSql, &col.type_name) {
                 b.push_str("octet_length(");
                 b.push_ident(&col.name);
                 b.push_str(")::bigint");
@@ -1260,7 +1272,7 @@ pub async fn fetch_network_row_postgres(
                 name: col.name.clone(),
                 database_type: col.type_name.clone(),
             });
-            if col.type_name.eq_ignore_ascii_case("bytea") {
+            if is_binary_type(SqlDialectKind::PostgreSql, &col.type_name) {
                 let len: Option<i64> = row
                     .try_get(idx)
                     .map_err(|_| TableMutationError::UnsupportedType)?;
@@ -1277,11 +1289,12 @@ pub async fn fetch_network_row_postgres(
                 match text {
                     None => cells.push(QueryCell::Null),
                     Some(value) => {
-                        total_bytes = total_bytes.saturating_add(value.len());
+                        let cell = pg_cell_from_text(&col.type_name, &value, MAX_CELL_BYTES);
+                        total_bytes = total_bytes.saturating_add(query_cell_byte_len(&cell));
                         if total_bytes > DEFAULT_RESULT_BYTES {
                             return Err(TableMutationError::ResultLimit);
                         }
-                        cells.push(pg_cell_from_text(&col.type_name, &value, MAX_CELL_BYTES));
+                        cells.push(cell);
                     }
                 }
             }
@@ -1314,6 +1327,11 @@ pub async fn save_network_table_changes_mysql(
     columns: &[NetworkColumnMeta],
     changes: &[NetworkTableRowChange],
 ) -> Result<SaveNetworkTableChangesResult, TableMutationError> {
+    if target_database.trim().is_empty() {
+        return Err(TableMutationError::Validation(
+            "Target database name cannot be empty.".into(),
+        ));
+    }
     validate_table_changes(
         SqlDialectKind::MySql,
         Some(target_database),
@@ -1469,12 +1487,18 @@ pub async fn save_network_table_changes_mysql(
 #[allow(clippy::too_many_lines)]
 pub async fn save_network_table_changes_postgres(
     pool: &PgPool,
+    expected_database: &str,
     schema: &str,
     table: &str,
     key_columns: &[String],
     columns: &[NetworkColumnMeta],
     changes: &[NetworkTableRowChange],
 ) -> Result<SaveNetworkTableChangesResult, TableMutationError> {
+    if expected_database.trim().is_empty() {
+        return Err(TableMutationError::Validation(
+            "Target database name cannot be empty.".into(),
+        ));
+    }
     validate_table_changes(
         SqlDialectKind::PostgreSql,
         None,
@@ -1494,6 +1518,7 @@ pub async fn save_network_table_changes_postgres(
 
     let mut tx_open = false;
     let body = async {
+        verify_pg_session_database(&mut connection, expected_database).await?;
         sqlx::raw_sql("BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'")
             .execute(&mut connection)
             .await
@@ -1634,6 +1659,77 @@ async fn verify_mysql_session_database(
     Ok(())
 }
 
+async fn verify_pg_session_database(
+    connection: &mut sqlx::PgConnection,
+    expected: &str,
+) -> Result<(), TableMutationError> {
+    let actual: Option<String> = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(connection)
+        .await
+        .map_err(|err| map_pg_db_error(&err))?;
+    if actual.as_deref() != Some(expected) {
+        return Err(TableMutationError::Validation(
+            "The PostgreSQL session is connected to a different database.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_live_binary_restrictions<'a>(
+    dialect: SqlDialectKind,
+    key_columns: &[String],
+    changes: &[NetworkTableRowChange],
+    live_type_for: impl Fn(&str) -> Option<&'a str>,
+) -> Result<(), TableMutationError> {
+    for key_col in key_columns {
+        if let Some(live_type) = live_type_for(key_col)
+            && is_binary_type(dialect, live_type)
+        {
+            return Err(TableMutationError::StaleSchema(format!(
+                "Binary column \"{key_col}\" cannot be used as an editing key on the live table."
+            )));
+        }
+    }
+    for change in changes {
+        match change {
+            NetworkTableRowChange::Insert { fields } => {
+                for field in fields {
+                    if let Some(live_type) = live_type_for(&field.column)
+                        && is_binary_type(dialect, live_type)
+                        && !matches!(
+                            field.value,
+                            NetworkCellValue::Null | NetworkCellValue::Default
+                        )
+                    {
+                        return Err(TableMutationError::StaleSchema(format!(
+                            "Binary column \"{}\" cannot be edited inline on the live table.",
+                            field.column
+                        )));
+                    }
+                }
+            }
+            NetworkTableRowChange::Update { fields, .. } => {
+                for field in fields {
+                    if let Some(live_type) = live_type_for(&field.column)
+                        && is_binary_type(dialect, live_type)
+                        && !matches!(
+                            field.value,
+                            NetworkCellValue::Null | NetworkCellValue::Default
+                        )
+                    {
+                        return Err(TableMutationError::StaleSchema(format!(
+                            "Binary column \"{}\" cannot be edited inline on the live table.",
+                            field.column
+                        )));
+                    }
+                }
+            }
+            NetworkTableRowChange::Delete { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 async fn verify_mysql_base_table(
     connection: &mut sqlx::MySqlConnection,
     schema: &str,
@@ -1744,6 +1840,9 @@ async fn verify_live_mysql_schema(
             )));
         }
     }
+    verify_live_binary_restrictions(SqlDialectKind::MySql, key_columns, changes, |col| {
+        live_map.get(col).map(|live| live.data_type.as_str())
+    })?;
 
     let stat_rows = sqlx::query(
         "SELECT INDEX_NAME, COLUMN_NAME \
@@ -1867,15 +1966,9 @@ async fn load_live_pg_columns(
              t.typname::text, \
              pg_catalog.format_type(a.atttypid, -1)::text, \
              (NOT a.attnotnull), \
-             COALESCE(isc.is_generated, 'NEVER')::text \
+             (a.attgenerated <> '') \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
-         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         LEFT JOIN information_schema.columns isc \
-           ON isc.table_schema = n.nspname \
-          AND isc.table_name = c.relname \
-          AND isc.column_name = a.attname \
          WHERE a.attrelid = $1::oid \
            AND a.attnum > 0 \
            AND NOT a.attisdropped \
@@ -1900,7 +1993,7 @@ async fn load_live_pg_columns(
         let nullable: bool = row
             .try_get(3)
             .map_err(|_| TableMutationError::UnsupportedType)?;
-        let is_generated: String = row
+        let generated: bool = row
             .try_get(4)
             .map_err(|_| TableMutationError::UnsupportedType)?;
         cols.push(LivePgColumn {
@@ -1908,7 +2001,7 @@ async fn load_live_pg_columns(
             type_name,
             formatted_type,
             nullable,
-            generated: !is_generated.eq_ignore_ascii_case("NEVER"),
+            generated,
         });
     }
     Ok(cols)
@@ -1954,6 +2047,9 @@ async fn verify_live_pg_schema(
             )));
         }
     }
+    verify_live_binary_restrictions(SqlDialectKind::PostgreSql, key_columns, changes, |col| {
+        live_map.get(col).map(|live| live.type_name.as_str())
+    })?;
 
     let index_rows = sqlx::query(
         "SELECT i.indexrelid::bigint, i.indnkeyatts::int4, a.attname::text \
@@ -2135,7 +2231,7 @@ fn validate_cell_value(
     match value {
         NetworkCellValue::Null | NetworkCellValue::Default => Ok(()),
         NetworkCellValue::Boolean { .. } => {
-            if !is_boolean_compatible_type(&normalized_type) {
+            if !is_boolean_compatible_type(dialect, &normalized_type) {
                 return Err(TableMutationError::Validation(format!(
                     "Boolean value is not valid for column \"{column}\" ({database_type})."
                 )));
@@ -2260,18 +2356,27 @@ fn is_strict_boolean_type(normalized: &str) -> bool {
     matches!(normalized, "bool" | "boolean")
 }
 
-fn is_boolean_compatible_type(normalized: &str) -> bool {
-    matches!(
-        normalized,
-        "bool"
-            | "boolean"
-            | "tinyint"
-            | "tinyint unsigned"
-            | "smallint"
-            | "int"
-            | "integer"
-            | "bit"
-    )
+fn is_boolean_compatible_type(dialect: SqlDialectKind, normalized: &str) -> bool {
+    match dialect {
+        SqlDialectKind::PostgreSql => matches!(normalized, "bool" | "boolean"),
+        SqlDialectKind::MySql => matches!(
+            normalized,
+            "bool" | "boolean" | "tinyint" | "tinyint unsigned" | "smallint" | "int" | "integer"
+        ),
+    }
+}
+
+fn query_cell_byte_len(cell: &QueryCell) -> usize {
+    match cell {
+        QueryCell::Null
+        | QueryCell::Boolean { .. }
+        | QueryCell::Number { .. }
+        | QueryCell::Binary { .. } => 0,
+        QueryCell::Text { value, .. } => value.len(),
+        QueryCell::Json { raw, value, .. } => raw
+            .as_ref()
+            .map_or_else(|| value.to_string().len(), String::len),
+    }
 }
 
 fn is_numeric_type(normalized: &str) -> bool {
@@ -2306,31 +2411,41 @@ fn is_numeric_type(normalized: &str) -> bool {
     )
 }
 
-fn is_binary_type(raw: &str) -> bool {
+fn is_binary_type(dialect: SqlDialectKind, raw: &str) -> bool {
     let normalized = normalize_type_name(raw);
-    matches!(
-        normalized.as_str(),
-        "bytea"
-            | "binary"
-            | "varbinary"
-            | "tinyblob"
-            | "blob"
-            | "mediumblob"
-            | "longblob"
-            | "bit"
-            | "geometry"
-            | "point"
-            | "linestring"
-            | "polygon"
-            | "multipoint"
-            | "multilinestring"
-            | "multipolygon"
-            | "geometrycollection"
-    )
+    match dialect {
+        SqlDialectKind::PostgreSql => {
+            matches!(
+                normalized.as_str(),
+                "bytea" | "bit" | "varbit" | "bit varying"
+            )
+        }
+        SqlDialectKind::MySql => matches!(
+            normalized.as_str(),
+            "binary"
+                | "varbinary"
+                | "tinyblob"
+                | "blob"
+                | "mediumblob"
+                | "longblob"
+                | "bit"
+                | "geometry"
+                | "point"
+                | "linestring"
+                | "polygon"
+                | "multipoint"
+                | "multilinestring"
+                | "multipolygon"
+                | "geometrycollection"
+        ),
+    }
 }
 
 fn is_pg_text_compare_type(normalized: &str) -> bool {
-    matches!(normalized, "json" | "xml")
+    matches!(
+        normalized,
+        "json" | "xml" | "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" | "xid"
+    )
 }
 
 fn preview_pg_cast_type(normalized: &str) -> Option<String> {
@@ -2358,6 +2473,14 @@ fn preview_pg_cast_type(normalized: &str) -> Option<String> {
         "macaddr" => "macaddr",
         "xml" => "xml",
         "money" => "money",
+        "point" => "point",
+        "line" => "line",
+        "lseg" => "lseg",
+        "box" => "box",
+        "path" => "path",
+        "polygon" => "polygon",
+        "circle" => "circle",
+        "xid" => "xid",
         _ => return None,
     };
     if is_array {
@@ -3150,6 +3273,253 @@ mod tests {
             built_pg
                 .sql
                 .contains("\"raw_json\"::text IS NOT DISTINCT FROM $5::text")
+        );
+    }
+
+    #[test]
+    fn postgres_rejects_boolean_on_smallint_while_mysql_accepts_tinyint_boolean() {
+        let pg_cols = vec![
+            NetworkColumnMeta {
+                name: "id".into(),
+                database_type: "int8".into(),
+                nullable: false,
+                generated: false,
+            },
+            NetworkColumnMeta {
+                name: "flags".into(),
+                database_type: "smallint".into(),
+                nullable: false,
+                generated: false,
+            },
+        ];
+        let pg_insert = NetworkTableRowChange::Insert {
+            fields: vec![NetworkInsertField {
+                column: "flags".into(),
+                database_type: "smallint".into(),
+                value: NetworkCellValue::Boolean { value: true },
+            }],
+        };
+        assert!(matches!(
+            validate_table_changes(
+                SqlDialectKind::PostgreSql,
+                None,
+                "public",
+                "items",
+                &["id".into()],
+                &pg_cols,
+                &[pg_insert],
+            ),
+            Err(TableMutationError::Validation(_))
+        ));
+
+        let mysql_cols = vec![
+            NetworkColumnMeta {
+                name: "id".into(),
+                database_type: "bigint".into(),
+                nullable: false,
+                generated: false,
+            },
+            NetworkColumnMeta {
+                name: "active".into(),
+                database_type: "tinyint(1)".into(),
+                nullable: false,
+                generated: false,
+            },
+        ];
+        let mysql_insert = NetworkTableRowChange::Insert {
+            fields: vec![NetworkInsertField {
+                column: "active".into(),
+                database_type: "tinyint(1)".into(),
+                value: NetworkCellValue::Boolean { value: true },
+            }],
+        };
+        assert!(
+            validate_table_changes(
+                SqlDialectKind::MySql,
+                Some("app"),
+                "app",
+                "items",
+                &["id".into()],
+                &mysql_cols,
+                &[mysql_insert],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn live_binary_restriction_helper_blocks_binary_keys_and_inline_writes() {
+        let mut live_pg = HashMap::new();
+        live_pg.insert("id", "int8");
+        live_pg.insert("bin_key", "bytea");
+        live_pg.insert("flags_bits", "varbit");
+
+        // Binary key column must be rejected even if client metadata lied.
+        let key_err = verify_live_binary_restrictions(
+            SqlDialectKind::PostgreSql,
+            &["bin_key".into()],
+            &[],
+            |col| live_pg.get(col).copied(),
+        );
+        assert!(matches!(key_err, Err(TableMutationError::StaleSchema(_))));
+
+        // Non-null / non-default write to live binary column must be rejected.
+        let write_binary = NetworkTableRowChange::Update {
+            key: vec![NetworkKeyPredicate {
+                column: "id".into(),
+                database_type: "int8".into(),
+                value: NetworkCellValue::Number { value: "1".into() },
+            }],
+            fields: vec![NetworkFieldUpdate {
+                column: "flags_bits".into(),
+                database_type: "text".into(),
+                value: NetworkCellValue::Text {
+                    value: "1010".into(),
+                },
+                original_value: None,
+                skip_optimistic_check: true,
+            }],
+        };
+        let write_err = verify_live_binary_restrictions(
+            SqlDialectKind::PostgreSql,
+            &["id".into()],
+            &[write_binary],
+            |col| live_pg.get(col).copied(),
+        );
+        assert!(matches!(write_err, Err(TableMutationError::StaleSchema(_))));
+
+        // Setting a live binary column to NULL or DEFAULT is allowed.
+        let clear_binary = NetworkTableRowChange::Insert {
+            fields: vec![
+                NetworkInsertField {
+                    column: "flags_bits".into(),
+                    database_type: "varbit".into(),
+                    value: NetworkCellValue::Null,
+                },
+                NetworkInsertField {
+                    column: "bin_key".into(),
+                    database_type: "bytea".into(),
+                    value: NetworkCellValue::Default,
+                },
+            ],
+        };
+        assert!(
+            verify_live_binary_restrictions(
+                SqlDialectKind::PostgreSql,
+                &["id".into()],
+                &[clear_binary],
+                |col| live_pg.get(col).copied(),
+            )
+            .is_ok()
+        );
+
+        // PG bit/varbit/bit varying are aligned as binary types.
+        for ty in ["bytea", "bit(4)", "varbit(8)", "bit varying(16)"] {
+            assert!(
+                is_binary_type(SqlDialectKind::PostgreSql, ty),
+                "expected PG binary type {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_geometric_and_xid_columns_use_text_is_not_distinct_from() {
+        let cols = vec![
+            NetworkColumnMeta {
+                name: "id".into(),
+                database_type: "int8".into(),
+                nullable: false,
+                generated: false,
+            },
+            NetworkColumnMeta {
+                name: "location".into(),
+                database_type: "point".into(),
+                nullable: true,
+                generated: false,
+            },
+            NetworkColumnMeta {
+                name: "bounds".into(),
+                database_type: "polygon".into(),
+                nullable: true,
+                generated: false,
+            },
+            NetworkColumnMeta {
+                name: "area".into(),
+                database_type: "circle".into(),
+                nullable: true,
+                generated: false,
+            },
+        ];
+        let update = NetworkTableRowChange::Update {
+            key: vec![NetworkKeyPredicate {
+                column: "id".into(),
+                database_type: "int8".into(),
+                value: NetworkCellValue::Number { value: "10".into() },
+            }],
+            fields: vec![
+                NetworkFieldUpdate {
+                    column: "location".into(),
+                    database_type: "point".into(),
+                    value: NetworkCellValue::Text {
+                        value: "(1,2)".into(),
+                    },
+                    original_value: Some(NetworkCellValue::Text {
+                        value: "(0,0)".into(),
+                    }),
+                    skip_optimistic_check: false,
+                },
+                NetworkFieldUpdate {
+                    column: "bounds".into(),
+                    database_type: "polygon".into(),
+                    value: NetworkCellValue::Text {
+                        value: "((0,0),(1,1),(1,0))".into(),
+                    },
+                    original_value: Some(NetworkCellValue::Null),
+                    skip_optimistic_check: false,
+                },
+                NetworkFieldUpdate {
+                    column: "area".into(),
+                    database_type: "circle".into(),
+                    value: NetworkCellValue::Text {
+                        value: "<(0,0),5>".into(),
+                    },
+                    original_value: Some(NetworkCellValue::Text {
+                        value: "<(0,0),1>".into(),
+                    }),
+                    skip_optimistic_check: false,
+                },
+            ],
+        };
+        let preview = preview_network_table_changes(
+            SqlDialectKind::PostgreSql,
+            "public",
+            "shapes",
+            &["id".into()],
+            &cols,
+            &[update],
+        )
+        .unwrap();
+        assert_eq!(
+            preview.statements[0],
+            "UPDATE \"public\".\"shapes\" SET \"location\" = '(1,2)'::point, \"bounds\" = '((0,0),(1,1),(1,0))'::polygon, \"area\" = '<(0,0),5>'::circle WHERE \"id\" = 10 AND \"location\"::text IS NOT DISTINCT FROM '(0,0)'::text AND \"bounds\"::text IS NOT DISTINCT FROM NULL AND \"area\"::text IS NOT DISTINCT FROM '<(0,0),1>'::text;"
+        );
+
+        for pg_type in [
+            "point", "line", "lseg", "box", "path", "polygon", "circle", "xid",
+        ] {
+            assert!(is_pg_text_compare_type(pg_type), "expected {pg_type}");
+            assert!(!is_binary_type(SqlDialectKind::PostgreSql, pg_type));
+        }
+    }
+
+    #[test]
+    fn query_cell_byte_len_uses_post_truncation_size() {
+        let truncated = pg_cell_from_text("text", &"é".repeat(1_000), 64);
+        assert!(query_cell_byte_len(&truncated) <= 64);
+        assert_eq!(query_cell_byte_len(&QueryCell::Null), 0);
+        assert_eq!(
+            query_cell_byte_len(&QueryCell::Binary { byte_length: 999 }),
+            0
         );
     }
 }

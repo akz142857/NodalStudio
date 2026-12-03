@@ -33,6 +33,24 @@ pub enum DdlError {
     OutcomeUnknown,
 }
 
+impl DdlError {
+    /// Returns a strictly sanitized static error category suitable for local audit logs,
+    /// guaranteed never to contain raw database error messages or application row values.
+    #[must_use]
+    pub const fn audit_message(&self) -> &'static str {
+        match self {
+            Self::SingleStatement
+            | Self::Parse(_)
+            | Self::Unsupported
+            | Self::MySqlComment
+            | Self::Validation(_) => "Validation error",
+            Self::Database(_) => "Database error",
+            Self::Timeout => "Timed out",
+            Self::OutcomeUnknown => "Outcome unknown",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Target<'a> {
     Postgres,
@@ -272,5 +290,21 @@ mod tests {
             ),
             Err(DdlError::MySqlComment)
         ));
+    }
+
+    #[test]
+    fn audit_message_never_exposes_raw_database_error_details() {
+        let secret = "SSN-999-88-7777";
+        let db_err = DdlError::Database(format!("Duplicate entry '{secret}' for key 'ssn_idx'"));
+        assert_eq!(db_err.audit_message(), "Database error");
+        assert!(!db_err.audit_message().contains(secret));
+        assert!(db_err.to_string().contains(secret));
+
+        assert_eq!(
+            DdlError::Validation(format!("bad {secret}")).audit_message(),
+            "Validation error"
+        );
+        assert_eq!(DdlError::Timeout.audit_message(), "Timed out");
+        assert_eq!(DdlError::OutcomeUnknown.audit_message(), "Outcome unknown");
     }
 }

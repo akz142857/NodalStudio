@@ -18,6 +18,7 @@ export const MYSQL_EVENT_INTERVAL_UNITS = [
   "MINUTE",
   "WEEK",
   "SECOND",
+  "MICROSECOND",
   "YEAR_MONTH",
   "DAY_HOUR",
   "DAY_MINUTE",

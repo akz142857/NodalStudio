@@ -94,7 +94,7 @@ export function NetworkTableEditDialog({
             <span className="network-table-edit-stat" data-change="delete">
               {t("networkTableEdit.dialog.deleted", { count: preview.deleteCount })}
             </span>
-            <span className="network-table-edit-stat-compact">
+            <span className="network-table-edit-stat-compact" aria-hidden="true">
               {t("networkTableEdit.toolbar.pendingCounts", {
                 inserted: preview.insertCount,
                 updated: preview.updateCount,
@@ -107,13 +107,13 @@ export function NetworkTableEditDialog({
             <header className="network-table-edit-section-header">
               <span>{t("networkTableEdit.dialog.statementsHeading", { count: preview.statements.length })}</span>
             </header>
-            <ol className="network-table-edit-statement-list">
+            <ol className="network-table-edit-statement-list" tabIndex={0}>
               {preview.statements.map((sql, index) => (
                 <li key={index} className="network-table-edit-statement-item">
                   <span className="network-table-edit-statement-index">
                     {t("networkTableEdit.dialog.statementIndex", { value0: index + 1 })}
                   </span>
-                  <pre className="network-table-edit-statement-sql">
+                  <pre className="network-table-edit-statement-sql" tabIndex={0}>
                     <code>{sql}</code>
                   </pre>
                 </li>

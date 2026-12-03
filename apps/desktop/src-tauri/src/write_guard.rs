@@ -11,6 +11,10 @@ use crate::{AppState, SourceInput, safe_store_error};
 
 pub const READ_ONLY_LOCK_MESSAGE: &str = "This connection is locked in read-only mode. Disable the read-only lock in connection settings to run write operations.";
 
+pub const SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE: &str = "Select a specific database before running this operation; server-level connections without a target database are not allowed.";
+
+pub const WRITE_IN_PROGRESS_MESSAGE: &str = "Another write operation is already running for this data source. Wait for it to finish before retrying.";
+
 pub const DEFAULT_STATEMENT_PREVIEW_MAX_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -45,6 +49,13 @@ pub fn ensure_profile_writable(profile: &DataSourceProfile) -> Result<(), String
     Ok(())
 }
 
+pub fn ensure_database_scoped_profile(profile: &DataSourceProfile) -> Result<(), String> {
+    if profile.is_server_connection() || profile.database.trim().is_empty() {
+        return Err(SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE.to_owned());
+    }
+    Ok(())
+}
+
 pub async fn verify_network_write_allowed(
     state: &AppState,
     target: &WriteTargetFingerprint,
@@ -59,6 +70,7 @@ pub async fn verify_network_write_allowed(
             "The selected database connection changed. Review the statement again.".to_owned()
         })?;
     ensure_profile_writable(&profile)?;
+    ensure_database_scoped_profile(&profile)?;
     Ok(profile)
 }
 
@@ -332,5 +344,21 @@ mod tests {
             format_table_save_summary("orders", 2, 3, 1),
             "Table orders: +2 / ~3 / -1"
         );
+    }
+
+    #[tokio::test]
+    async fn network_write_guard_rejects_server_scoped_profiles() {
+        for database_type in [DatabaseType::MySql, DatabaseType::PostgreSql] {
+            for db_name in ["", "   "] {
+                let mut profile = sample_profile(false);
+                profile.database_type = database_type;
+                profile.database = db_name.into();
+                let state = test_state(Some(&profile)).await;
+                let err = verify_network_write_allowed(&state, &fingerprint_for(&profile))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE);
+            }
+        }
     }
 }

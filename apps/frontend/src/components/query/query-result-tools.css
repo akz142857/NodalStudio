@@ -18,8 +18,10 @@
 .query-result-content > .query-result-scroll { flex: 1; min-width: 0; }
 /* The checkbox and line number share a fixed grid in every header and row. */
 .query-page .query-result-table .query-row-heading { padding: 0 12px; vertical-align: middle; }
-.query-result-table .query-row-selector { display: grid; grid-template-columns: 16px minmax(0,1fr); align-items: center; column-gap: 10px; min-height: 32px; }
-.query-result-table .query-row-selector > span { text-align: right; line-height: 16px; font: var(--ds-text-caption)/16px var(--ds-font-sans); font-variant-numeric: tabular-nums; font-weight: 400; }
+.query-result-table .query-row-selector { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: center; column-gap: 10px; min-height: 32px; }
+.query-result-table .query-row-selector[data-has-status="true"] { grid-template-columns: 16px minmax(20px, auto) minmax(0, 1fr); column-gap: 6px; }
+.query-result-table .query-row-selector > span:not(.query-row-change-badge) { text-align: right; line-height: 16px; font: var(--ds-text-caption)/16px var(--ds-font-sans); font-variant-numeric: tabular-nums; font-weight: 400; }
+.query-result-table .query-row-selector > .query-row-change-badge { justify-self: end; white-space: nowrap; }
 .query-result-table .query-row-selector input[type="checkbox"] { appearance: none; -webkit-appearance: none; display: grid; place-content: center; width: 14px; height: 14px; min-height: 0; padding: 0; margin: 0; box-sizing: border-box; border: 1px solid var(--ds-tertiary); border-radius: var(--ds-radius-control); background: var(--ds-field); cursor: pointer; }
 .query-row-selector input:checked, .query-row-selector input:indeterminate { background: var(--ds-accent-fill) !important; border-color: var(--ds-accent-fill) !important; }
 .query-row-selector input:checked::after { content: ""; width: 6px; height: 3px; border-left: 1.6px solid var(--ds-on-accent); border-bottom: 1.6px solid var(--ds-on-accent); transform: translateY(-1px) rotate(-45deg); }

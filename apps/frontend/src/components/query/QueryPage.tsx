@@ -1,7 +1,7 @@
 import type { CodeQueryHandoff } from "../../platform/code-view";
 import { ProjectSqlSave } from "../code-view/ProjectSqlSave";
 import { normalizeQueryError, queryErrorMessages } from "../../i18n/query-errors";
-import { useI18n } from "../../i18n";
+import { useI18n, type Translate } from "../../i18n";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { CaptureSnapshotResult, ConnectionEnvironment, DatabaseSnapshot, QueryExecutionResult, QueryHistoryEntry, NodalStudioPlatform, SqlClassificationReport, WriteSqlExecutionResult } from "../../platform";
 import { matchingOntologyDefinitions, type ConfirmedDefinition, type DefinitionRevision, type OntologyQueryDraft } from "../../platform/ontology-types";
@@ -40,6 +40,30 @@ export interface OpenQueryRequest {
 
 function resetQueryOutput(session: QuerySession, sourceId: string, message: string): QuerySession {
   return { ...session, outputSourceId: sourceId, output: undefined, writeExecution: undefined, outcome: undefined, message, activeTab: "message" };
+}
+
+function formatWriteSqlError(bt: Translate, error: unknown): string {
+  if (typeof error === "string") {
+    try {
+      const parsed: unknown = JSON.parse(error);
+      if (typeof parsed === "object" && parsed && "kind" in parsed && "message" in parsed) {
+        const normalized = normalizeQueryError(bt, parsed);
+        return `${bt(queryErrorMessages[normalized.kind])}: ${normalized.message}`;
+      }
+    } catch {
+      return error;
+    }
+    return error;
+  }
+  if (typeof error === "object" && error && "kind" in error && "message" in error) {
+    const normalized = normalizeQueryError(bt, error);
+    return `${bt(queryErrorMessages[normalized.kind])}: ${normalized.message}`;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  const normalized = normalizeQueryError(bt, error);
+  return `${bt(queryErrorMessages[normalized.kind])}: ${normalized.message}`;
 }
 
 type NetworkWriteTarget = Extract<SchemaDdlTarget, { databaseType: "postgreSql" | "mySql" }>;
@@ -323,6 +347,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     activeQuery.current = execution;
     setPendingWriteConfirm(undefined);
     setDraftExecution(undefined);
+    setLastExecutionRefs(undefined);
     setExecuting(true);
     setElapsedMs(0);
     setSession((current) => ({
@@ -401,8 +426,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       }
     } catch (error) {
       if (sourceRevision.current !== revision) return;
-      const normalized = normalizeQueryError(bt, error);
-      const message = `${bt(queryErrorMessages[normalized.kind])}: ${normalized.message}`;
+      const message = formatWriteSqlError(bt, error);
       setSession((current) => ({
         ...current,
         output: undefined,
@@ -463,8 +487,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     } catch (error) {
       if (sourceRevision.current !== revision) return;
       setClassifyingWrite(false);
-      const normalized = normalizeQueryError(bt, error);
-      const message = `${bt(queryErrorMessages[normalized.kind])}: ${normalized.message}`;
+      const message = formatWriteSqlError(bt, error);
       setSession((current) => ({
         ...current,
         output: undefined,
@@ -513,6 +536,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       : session.origin?.kind === "ontology" ? "ontologyRecipe" as const : "manual" as const;
     if (!isUneditedDraft) setAppliedDraft(undefined);
     setDraftExecution(undefined);
+    setLastExecutionRefs(undefined);
     const execution: ActiveQueryRun = { stopped: false };
     const revision = sourceRevision.current;
     activeQuery.current = execution;

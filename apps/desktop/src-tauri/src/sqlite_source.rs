@@ -102,6 +102,11 @@ pub async fn execute_sqlite_ddl(
 }
 
 async fn execute_ddl(state: &AppState, input: DdlInput) -> Result<DdlReceipt, String> {
+    // Strict lock order: source_write_gate -> snapshot_capture_gate.
+    let write_gate = crate::source_write_gate(state, input.source_id).await;
+    let _write_permit = write_gate
+        .try_acquire_owned()
+        .map_err(|_| crate::write_guard::WRITE_IN_PROGRESS_MESSAGE.to_owned())?;
     let gate = crate::snapshot_capture_gate(state, input.source_id).await;
     let _permit = tokio::time::timeout(Duration::from_secs(15), gate.acquire_owned())
         .await
@@ -280,6 +285,10 @@ pub async fn save_sqlite_table(
 }
 
 async fn save_table(state: &AppState, input: SaveTableInput) -> Result<(), String> {
+    let write_gate = crate::source_write_gate(state, input.target.source_id).await;
+    let _write_permit = write_gate
+        .try_acquire_owned()
+        .map_err(|_| crate::write_guard::WRITE_IN_PROGRESS_MESSAGE.to_owned())?;
     let profile =
         crate::write_guard::verify_source_write_allowed(state, input.target.source_id).await?;
     if profile.database_type != schema_model::DatabaseType::Sqlite {
@@ -1108,5 +1117,45 @@ mod tests {
         assert!(audit.error_message.is_none());
         let serialized = serde_json::to_string(audit).unwrap();
         assert!(!serialized.contains(secret_sentinel));
+    }
+
+    #[tokio::test]
+    async fn sqlite_ddl_and_table_save_serialize_via_source_write_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serialized.sqlite");
+        std::fs::write(&path, []).unwrap();
+        let profile = profile(&path);
+        let state = app_state(&profile).await;
+
+        let write_gate = crate::source_write_gate(&state, profile.id).await;
+        let _held = write_gate.acquire_owned().await.unwrap();
+
+        let ddl_err = execute_ddl(
+            &state,
+            DdlInput {
+                source_id: profile.id,
+                file_path: path.to_string_lossy().into_owned(),
+                sql: "CREATE TABLE t (id INTEGER PRIMARY KEY)".into(),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(ddl_err, crate::write_guard::WRITE_IN_PROGRESS_MESSAGE);
+
+        let save_err = save_table(
+            &state,
+            SaveTableInput {
+                target: TableInput {
+                    source_id: profile.id,
+                    table: "t".into(),
+                },
+                version: "v1".into(),
+                changes: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(save_err, crate::write_guard::WRITE_IN_PROGRESS_MESSAGE);
     }
 }

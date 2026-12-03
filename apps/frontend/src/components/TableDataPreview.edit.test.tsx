@@ -307,13 +307,12 @@ describe("TableDataPreview network row editing", () => {
     // Load full value unlocks the field with untruncated text
     fireEvent.click(within(drawer).getByRole("button", { name: "Load full value" }));
     await waitFor(() => expect(fetchRowSpy).toHaveBeenCalledTimes(1));
-    expect(fetchRowSpy).toHaveBeenCalledWith(expect.objectContaining({
+    expect(fetchRowSpy).toHaveBeenCalledWith({
       sourceId: "src-pg-1",
-      databaseType: "postgreSql",
       schema: "public",
       table: "orders",
       key: [{ column: "id", databaseType: "int8", value: { kind: "number", value: "501" } }],
-    }));
+    });
 
     const unlockedNote = await within(drawer).findByLabelText("note");
     expect(unlockedNote).toHaveValue("complete-untruncated-note-content");
@@ -405,5 +404,129 @@ describe("TableDataPreview network row editing", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     // Draft remains staged after cancelling failed save
     expect(screen.getByText("+0 / ~1 / -0")).toBeVisible();
+  });
+
+  it("preserves pre-reload original cell values for optimistic locking across reload + second edit, and supports Escape focus restore", async () => {
+    const multiColTable: TableDefinition = {
+      ...ordersTable,
+      columns: [
+        ...ordersTable.columns,
+        {
+          name: "status",
+          ordinalPosition: 5,
+          formattedType: "text",
+          typeSchema: "pg_catalog",
+          typeName: "text",
+          nullable: true,
+          defaultValue: null,
+          identity: null,
+          generated: false,
+          comment: null,
+        },
+      ],
+    };
+    const makeFiveColResult = (noteVal: string, statusVal: string, queryId: string): QueryExecutionResult => ({
+      queryId,
+      columns: [
+        { name: "id", databaseType: "int8" },
+        { name: "note", databaseType: "text" },
+        { name: "payload", databaseType: "bytea" },
+        { name: "summary_gen", databaseType: "text" },
+        { name: "status", databaseType: "text" },
+      ],
+      rows: [
+        [
+          { kind: "text", value: "801", truncated: false },
+          { kind: "text", value: noteVal, truncated: false },
+          { kind: "null" },
+          { kind: "text", value: "gen", truncated: false },
+          { kind: "text", value: statusVal, truncated: false },
+        ],
+      ],
+      rowCount: 1,
+      durationMs: 3,
+      truncated: false,
+      notices: [],
+    });
+
+    const platform = getPlatform();
+    let dataReadCount = 0;
+    const querySpy = vi.spyOn(platform, "executeReadonlyQuery").mockImplementation(({ sql, queryId }) => {
+      if (sql.includes("pg_catalog.pg_index")) {
+        return Promise.resolve({ queryId, columns: [], rows: [], rowCount: 0, durationMs: 1, truncated: false, notices: [] });
+      }
+      dataReadCount += 1;
+      if (dataReadCount === 1) {
+        return Promise.resolve(makeFiveColResult("v1-note", "v1-status", "q-initial"));
+      }
+      return Promise.resolve(makeFiveColResult("server-v2-note", "server-v2-status", "q-reloaded"));
+    });
+
+    const previewSpy = vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ['UPDATE "public"."orders" SET "note" = \'local-note\', "status" = \'local-status\' WHERE "id" = 801;'],
+      insertCount: 0,
+      updateCount: 1,
+      deleteCount: 0,
+    });
+
+    renderPreview({ table: multiColTable });
+    const noteCell = await screen.findByRole("cell", { name: "v1-note" });
+    fireEvent.doubleClick(noteCell);
+
+    const drawer = await screen.findByRole("region", { name: "Row Editor" });
+    fireEvent.change(within(drawer).getByLabelText("note"), { target: { value: "local-note" } });
+
+    // Trigger reload -> server returns concurrent v2 values
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(dataReadCount).toBe(2));
+    expect(querySpy).toHaveBeenCalled();
+
+    // Edit a second column on the same row after reload
+    fireEvent.change(within(drawer).getByLabelText("status"), { target: { value: "local-status" } });
+
+    // Preview SQL & Save must still carry pre-reload v1 originals for BOTH columns so optimistic locking catches the concurrent write!
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    await waitFor(() => expect(previewSpy).toHaveBeenCalledTimes(1));
+    expect(previewSpy.mock.calls[0][0].changes).toEqual([
+      {
+        kind: "update",
+        key: [{ column: "id", databaseType: "int8", value: { kind: "number", value: "801" } }],
+        fields: [
+          {
+            column: "note",
+            databaseType: "text",
+            value: { kind: "text", value: "local-note" },
+            originalValue: { kind: "text", value: "v1-note" },
+          },
+          {
+            column: "status",
+            databaseType: "text",
+            value: { kind: "text", value: "local-status" },
+            originalValue: { kind: "text", value: "v1-status" },
+          },
+        ],
+      },
+    ]);
+
+    // Dismiss preview modal, then press Escape inside the Row Editor drawer -> closes drawer and restores focus to Edit Row toggle button
+    const dialog = await screen.findByRole("dialog", { name: "Preview SQL & Save Table Changes" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(drawer, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Row Editor" })).toBeNull();
+    const editRowButton = screen.getByRole("button", { name: "Edit Row" });
+    expect(editRowButton).not.toHaveAttribute("aria-controls");
+  });
+
+  it("renders environment badge in TableDataPreview header even when read-only on PROD/locked connections", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(makePageResult([], "q-ro-prod"));
+
+    renderPreview({
+      table: ordersTable,
+      editTarget: { ...defaultEditTarget, environment: "production", readOnlyLock: true },
+    });
+
+    await waitFor(() => expect(screen.getByText("PROD")).toBeVisible());
+    expect(screen.getByText("RO")).toBeVisible();
   });
 });

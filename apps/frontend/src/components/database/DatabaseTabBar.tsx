@@ -1,4 +1,4 @@
-import { useCallback, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { useI18n } from "../../i18n";
 import type { ConnectionEnvironment } from "../../platform";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
@@ -9,6 +9,8 @@ import { formatDatabaseTabTitle, tabIsDirty, type DatabaseWorkbenchTab } from ".
 export interface DatabaseTabBarProps {
   tabs: readonly DatabaseWorkbenchTab[];
   activeTabId: string | undefined;
+  tabIdPrefix?: string;
+  panelId?: string;
   canReopenClosed: boolean;
   canRunSql: boolean;
   canOpenAiCanvas: boolean;
@@ -53,22 +55,24 @@ function iconForTab(tab: DatabaseWorkbenchTab): ActionIconName {
   }
 }
 
-function tooltipForTab(tab: DatabaseWorkbenchTab, aiCanvasLabel: string): string {
+function tooltipForTab(tab: DatabaseWorkbenchTab, aiCanvasLabel: string, newEventLabel: string): string {
   switch (tab.kind) {
     case "table":
       return `${tab.schema}.${tab.name}`;
     case "object":
-      return `${tab.key.schema}.${tab.key.name}`;
+      return tab.createEvent ? `${tab.key.schema}.${newEventLabel}` : `${tab.key.schema}.${tab.key.name}`;
     case "sql":
       return tab.savedQuery?.name ?? tab.title;
     case "ai-canvas":
-      return tab.title || aiCanvasLabel;
+      return aiCanvasLabel;
   }
 }
 
 export function DatabaseTabBar({
   tabs,
   activeTabId,
+  tabIdPrefix,
+  panelId,
   canReopenClosed,
   canRunSql,
   canOpenAiCanvas,
@@ -84,8 +88,32 @@ export function DatabaseTabBar({
   onOpenAiCanvas,
 }: DatabaseTabBarProps) {
   const { t } = useI18n();
+  const fallbackPrefix = useId();
+  const resolvedTabIdPrefix = tabIdPrefix ?? fallbackPrefix;
+  const tabListRef = useRef<HTMLDivElement>(null);
+  const newSqlButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const prevTabIdsRef = useRef<string[]>(tabs.map((tab) => tab.id));
   const [menu, setMenu] = useState<TabContextMenuState>();
   const aiCanvasLabel = t("databaseWorkbench.aiCanvas");
+  const newEventLabel = t("mysqlEvent.newEventTab");
+
+  useEffect(() => {
+    const currentIds = tabs.map((tab) => tab.id);
+    const prevIds = prevTabIdsRef.current;
+    prevTabIdsRef.current = currentIds;
+    const removed = prevIds.some((id) => !currentIds.includes(id));
+    if (!removed || !restoreFocusOnCloseRef.current) return;
+    restoreFocusOnCloseRef.current = false;
+    if (activeTabId) {
+      const nextButton = tabListRef.current?.querySelector<HTMLButtonElement>(
+        `[data-db-tab-id="${CSS.escape(activeTabId)}"]`,
+      );
+      nextButton?.focus({ preventScroll: true });
+    } else {
+      newSqlButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [activeTabId, tabs]);
 
   const closeMenu = useCallback((restoreFocus: boolean) => {
     setMenu((current) => {
@@ -96,19 +124,31 @@ export function DatabaseTabBar({
     });
   }, []);
 
+  function requestCloseFromBar(run: () => void) {
+    const activeEl = document.activeElement;
+    const focusInBar = Boolean(
+      activeEl instanceof HTMLElement
+      && (tabListRef.current?.contains(activeEl) || Boolean(menu)),
+    );
+    if (focusInBar) restoreFocusOnCloseRef.current = true;
+    run();
+  }
+
   function openContextMenu(event: MouseEvent<HTMLElement>, tab: DatabaseWorkbenchTab) {
     event.preventDefault();
     event.stopPropagation();
+    const tabButton = event.currentTarget.querySelector<HTMLElement>('[role="tab"]') ?? event.currentTarget;
     setMenu({
       tab,
       x: event.clientX,
       y: event.clientY,
-      origin: event.currentTarget,
+      origin: tabButton,
     });
   }
 
   function handleTabListKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (tabs.length === 0) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return;
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const currentIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTabId));
@@ -134,17 +174,21 @@ export function DatabaseTabBar({
         ...(menuTab.preview
           ? [{ label: t("databaseWorkbench.menu.pin"), leading: <ActionIcon name="pin" />, run: () => onPinTab(menuTab.id) }]
           : []),
-        { label: t("databaseWorkbench.menu.close"), leading: <ActionIcon name="close" />, run: () => onRequestCloseTab(menuTab.id) },
+        {
+          label: t("databaseWorkbench.menu.close"),
+          leading: <ActionIcon name="close" />,
+          run: () => requestCloseFromBar(() => onRequestCloseTab(menuTab.id)),
+        },
         {
           label: t("databaseWorkbench.menu.closeOthers"),
           leading: <ActionIcon name="closeOthers" />,
           disabled: tabs.length <= 1,
-          run: () => onRequestCloseOtherTabs(menuTab.id),
+          run: () => requestCloseFromBar(() => onRequestCloseOtherTabs(menuTab.id)),
         },
         {
           label: t("databaseWorkbench.menu.closeRight"),
           disabled: menuTabIndex < 0 || menuTabIndex >= tabs.length - 1,
-          run: () => onRequestCloseTabsToRight(menuTab.id),
+          run: () => requestCloseFromBar(() => onRequestCloseTabsToRight(menuTab.id)),
         },
         {
           label: t("databaseWorkbench.menu.reopenClosed"),
@@ -161,6 +205,7 @@ export function DatabaseTabBar({
       data-connection-environment={environment || undefined}
     >
       <div
+        ref={tabListRef}
         className="db-workbench-tablist"
         role="tablist"
         aria-label={t("databaseWorkbench.tabsLabel")}
@@ -174,8 +219,8 @@ export function DatabaseTabBar({
             && !readOnlyLock
             && tab.origin?.kind !== "project"
             && tab.origin?.kind !== "unavailable";
-          const title = formatDatabaseTabTitle(tab, aiCanvasLabel);
-          const tooltip = tooltipForTab(tab, aiCanvasLabel);
+          const title = formatDatabaseTabTitle(tab, aiCanvasLabel, newEventLabel);
+          const tooltip = tooltipForTab(tab, aiCanvasLabel, newEventLabel);
           return (
             <div
               key={tab.id}
@@ -189,13 +234,16 @@ export function DatabaseTabBar({
               onAuxClick={(event) => {
                 if (event.button === 1) {
                   event.preventDefault();
-                  onRequestCloseTab(tab.id);
+                  requestCloseFromBar(() => onRequestCloseTab(tab.id));
                 }
               }}
             >
               <button
                 type="button"
                 role="tab"
+                id={`${resolvedTabIdPrefix}-${tab.id}`}
+                aria-controls={panelId}
+                aria-keyshortcuts="Shift+F10"
                 className="db-workbench-tab-trigger"
                 data-db-tab-id={tab.id}
                 aria-selected={active}
@@ -205,6 +253,19 @@ export function DatabaseTabBar({
                 onDoubleClick={() => {
                   if (tab.preview) onPinTab(tab.id);
                 }}
+                onKeyDown={(event) => {
+                  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    setMenu({
+                      tab,
+                      x: rect.left + 16,
+                      y: rect.bottom,
+                      origin: event.currentTarget,
+                    });
+                  }
+                }}
               >
                 <span className="db-workbench-tab-icon">
                   <ActionIcon name={iconForTab(tab)} />
@@ -213,6 +274,7 @@ export function DatabaseTabBar({
               </button>
               {writeArmed ? (
                 <span
+                  role="img"
                   className="db-tab-write-badge"
                   title={t("writeSql.tabWriteModeTooltip")}
                   aria-label={t("writeSql.tabWriteModeBadge")}
@@ -222,6 +284,7 @@ export function DatabaseTabBar({
               ) : null}
               {dirty ? (
                 <span
+                  role="img"
                   className="db-tab-dirty-dot"
                   title={t("databaseWorkbench.unsavedChanges")}
                   aria-label={t("databaseWorkbench.unsavedChanges")}
@@ -230,11 +293,12 @@ export function DatabaseTabBar({
               <button
                 type="button"
                 className="db-tab-close"
+                tabIndex={active ? 0 : -1}
                 aria-label={t("databaseWorkbench.closeTab", { value0: title })}
                 title={t("databaseWorkbench.closeTab", { value0: title })}
                 onClick={(event) => {
                   event.stopPropagation();
-                  onRequestCloseTab(tab.id);
+                  requestCloseFromBar(() => onRequestCloseTab(tab.id));
                 }}
               >
                 <ActionIcon name="close" />
@@ -249,6 +313,7 @@ export function DatabaseTabBar({
         ) : null}
         {canRunSql ? (
           <button
+            ref={newSqlButtonRef}
             type="button"
             className="db-workbench-action-btn"
             title={t("databaseWorkbench.newSqlHint")}
@@ -275,7 +340,7 @@ export function DatabaseTabBar({
           x={menu.x}
           y={menu.y}
           origin={menu.origin}
-          name={formatDatabaseTabTitle(menuTab, aiCanvasLabel)}
+          name={formatDatabaseTabTitle(menuTab, aiCanvasLabel, newEventLabel)}
           showName={false}
           actions={menuActions}
           onClose={closeMenu}

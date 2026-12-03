@@ -22,7 +22,7 @@ pub use mysql::{execute_mysql_query, execute_mysql_query_for_database};
 pub use postgres::execute_postgres_query;
 pub use sql_risk::{
     ClassifiedSqlStatement, MAX_WRITE_SQL_BYTES, SqlClassificationReport, SqlDialectKind,
-    SqlRiskLevel, SqlStatementCategory, classify_sql, split_sql_statements,
+    SqlRiskLevel, SqlRiskReasonCode, SqlStatementCategory, classify_sql, split_sql_statements,
 };
 pub use sqlite::execute_sqlite_query;
 pub use table_mutations::{

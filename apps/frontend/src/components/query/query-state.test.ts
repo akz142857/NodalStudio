@@ -66,4 +66,19 @@ describe("SQL draft restart preservation", () => {
     expect(localStorage.getItem("nodalstudio.query-draft.v1:workspace")).toBeNull();
     expect(localStorage.getItem("unrelated")).toBe("keep");
   });
+
+  it("clears only query sessions belonging to the removed source without touching other sources", async () => {
+    const state = await import("./query-state");
+    const removedBase = state.queryWorkspaceKey("src-a");
+    const removedTab = `${removedBase}:tab:sql_1`;
+    const otherTab = `${state.queryWorkspaceKey("src-b")}:tab:sql_2`;
+    state.saveQuerySession(removedBase, { ...state.loadQuerySession(removedBase), draft: "SELECT 'a';" });
+    state.saveQuerySession(removedTab, { ...state.loadQuerySession(removedTab), draft: "SELECT 'a-tab';" });
+    state.saveQuerySession(otherTab, { ...state.loadQuerySession(otherTab), draft: "SELECT 'b-tab';" });
+
+    state.clearQuerySessionsForSource("src-a");
+    expect(state.loadQuerySession(removedBase).draft).toBe("");
+    expect(state.loadQuerySession(removedTab).draft).toBe("");
+    expect(state.loadQuerySession(otherTab).draft).toBe("SELECT 'b-tab';");
+  });
 });

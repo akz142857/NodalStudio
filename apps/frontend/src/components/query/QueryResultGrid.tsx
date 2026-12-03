@@ -25,6 +25,7 @@ function defaultColumnWidth(name: string, databaseType: string): number {
 type ColumnSort = {
   applied?: TableSort;
   requested?: TableSort;
+  disabled?: boolean;
   onChange: (sort?: TableSort) => void;
 };
 
@@ -135,7 +136,9 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
   const pageCount = Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE));
   const visibleRows = result.rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const widths = result.columns.map((column, index) => columnWidths[index] ?? Math.max(profiling ? 220 : 0, defaultColumnWidth(column.name, column.databaseType)));
-  const tableWidth = 88 + widths.reduce((total, width) => total + width, 0);
+  const hasRowStatus = Boolean(rowStatusLabels);
+  const rowHeadingWidth = hasRowStatus ? 128 : 88;
+  const tableWidth = rowHeadingWidth + widths.reduce((total, width) => total + width, 0);
   function navigateRows(event: KeyboardEvent<HTMLTableRowElement>, index: number) {
     const { key } = event;
     if (key === "Enter" || key === " ") {
@@ -173,8 +176,8 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
     <div className="query-result-content">
     <div ref={scrollRef} className="query-result-scroll" role="region" aria-label={bt("business.queryResults")} tabIndex={0}>
       <table className="query-result-table" style={{ width: tableWidth, minWidth: tableWidth }}>
-        <colgroup><col style={{ width: 88 }} />{widths.map((width, index) => <col key={index} style={{ width }} />)}</colgroup>
-        <thead><tr><th className="query-row-heading" scope="col"><div className="query-row-selector"><input type="checkbox" aria-label={bt(tableRowOffset === undefined ? "business.selectAllReturnedRows" : "tableData.selectCurrentPage")} title={bt(tableRowOffset === undefined ? "business.selectAllReturnedRowsAcrossAllPages" : "tableData.selectCurrentPage")} disabled={!result.rows.length} checked={selected.length === result.rows.length && result.rows.length > 0} ref={(el) => { if (el) el.indeterminate = selected.length > 0 && selected.length < result.rows.length; }} onChange={() => setSelected(selected.length === result.rows.length ? [] : result.rows.map((_,i) => i))} /><span aria-label={bt("business.rowNumber")}>#</span></div></th>
+        <colgroup><col style={{ width: rowHeadingWidth }} />{widths.map((width, index) => <col key={index} style={{ width }} />)}</colgroup>
+        <thead><tr><th className="query-row-heading" scope="col"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" aria-label={bt(tableRowOffset === undefined ? "business.selectAllReturnedRows" : "tableData.selectCurrentPage")} title={bt(tableRowOffset === undefined ? "business.selectAllReturnedRowsAcrossAllPages" : "tableData.selectCurrentPage")} disabled={!result.rows.length} checked={selected.length === result.rows.length && result.rows.length > 0} ref={(el) => { if (el) el.indeterminate = selected.length > 0 && selected.length < result.rows.length; }} onChange={() => setSelected(selected.length === result.rows.length ? [] : result.rows.map((_,i) => i))} /><span aria-label={bt("business.rowNumber")}>#</span></div></th>
           {result.columns.map((column, index) => <DataColumnHeader key={`${column.name}:${index}`} name={column.name} databaseType={column.databaseType}
             comment={columnComments?.get(column.name)}
             width={widths[index]} onResize={(width) => resizeColumn(index, width)}
@@ -183,6 +186,7 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
             onSelect={columnSort && (() => setHighlightedColumn((current) => current === column.name ? undefined : column.name))}
             direction={columnSort?.applied?.column === column.name ? columnSort.applied.direction : undefined}
             canClearSort={columnSort?.requested?.column === column.name}
+            sortDisabled={columnSort?.disabled}
             onSort={columnSort && ((direction) => columnSort.onChange(direction ? { column: column.name, direction } : undefined))} />)}
         </tr>
         {profiling && profiles ? <tr className="query-profile-row"><th aria-label={bt("business.columnProfiles")} />{profiles.map((p,i) => <th key={i}><button type="button" aria-label={bt("business.profileDetail", { value0: result.columns[i].name })} aria-expanded={column === i} onClick={(event) => {
@@ -204,7 +208,7 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
               if (isDataRowMenuShortcut(event)) openCopyMenu(event, absoluteRowIndex);
               else navigateRows(event, rowIndex);
             }}>
-            <th scope="row" className="query-row-heading"><div className="query-row-selector"><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
+            <th scope="row" className="query-row-heading"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
               data-column-selected={highlightedColumn !== undefined && result.columns[columnIndex]?.name === highlightedColumn || undefined}
               onDoubleClick={(event) => {
                 if (!onRowDoubleClick) return;

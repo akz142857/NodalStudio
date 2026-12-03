@@ -1,6 +1,6 @@
 import { codeColumnKey } from "../platform/code-view";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { normalizeQueryError } from "../i18n/query-errors";
 import type {
@@ -186,9 +186,10 @@ export function TableDataPreview({
   const [discardedDrafts, setDiscardedDrafts] = useState<Map<string, NetworkRowDraft>>();
   const [fullRowCache, setFullRowCache] = useState<Map<string, Record<string, QueryCell>>>(() => new Map());
   const [loadingFullRowId, setLoadingFullRowId] = useState<string>();
-  const [fullRowError, setFullRowError] = useState<string>();
+  const [fullRowError, setFullRowError] = useState<{ rowId: string; message: string }>();
   const [selectedRowId, setSelectedRowId] = useState<string>();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const editRowButtonRef = useRef<HTMLButtonElement>(null);
   const [expandedFields, setExpandedFields] = useState<Set<string>>(() => new Set());
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState<string>();
@@ -290,6 +291,16 @@ export function TableDataPreview({
   useEffect(() => {
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
+
+  const activePreviewDialog = canEdit
+    && previewDialog
+    && editTarget?.profileUpdatedAt === previewDialog.input.profileUpdatedAt
+    ? previewDialog
+    : undefined;
+  if (previewDialog && !activePreviewDialog) {
+    setPreviewDialog(undefined);
+    setSaveError(undefined);
+  }
 
   useLayoutEffect(() => {
     if (showPager && preview.isSuccess && !preview.isFetching) {
@@ -433,8 +444,17 @@ export function TableDataPreview({
   );
 
   function reload() {
+    setFullRowCache(new Map());
+    setFullRowError(undefined);
     pagination.reset({ keepScroll: true });
     if (pageNumber === 1) void preview.refetch();
+  }
+
+  function closeRowDrawer(restoreFocus = false) {
+    setDrawerOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => editRowButtonRef.current?.focus({ preventScroll: true }));
+    }
   }
 
   function changeSort(next?: TableSort) {
@@ -497,13 +517,16 @@ export function TableDataPreview({
           next.delete(row.id);
         }
       } else {
-        next.set(row.id, {
-          kind: "delete",
-          original: {
+        const preservedOriginal = existingDraft && existingDraft.kind !== "insert"
+          ? existingDraft.original
+          : {
             key: rowKey,
             cells: row.originalCells,
             fullCells: fullRowCache.get(row.id),
-          },
+          };
+        next.set(row.id, {
+          kind: "delete",
+          original: preservedOriginal,
           previousFields: existingDraft?.kind === "update" ? new Map(existingDraft.fields) : undefined,
         });
       }
@@ -538,14 +561,21 @@ export function TableDataPreview({
 
     if (!row.key) return;
     const rowKey = row.key;
-    const fullCells = fullRowCache.get(row.id);
-    const originalCell = fullCells?.[columnMeta.name] ?? row.originalCells[columnIndex];
-    const originalValue = queryCellToNetworkValue(originalCell, columnMeta.databaseType);
+    const cachedFullCells = fullRowCache.get(row.id);
 
     setDrafts((current) => {
       const existingDraft = current.get(row.id);
       if (existingDraft?.kind === "delete") return current;
       if (!existingDraft && current.size >= CHANGE_LIMIT) return current;
+      const baseOriginal = existingDraft?.kind === "update"
+        ? existingDraft.original
+        : {
+          key: rowKey,
+          cells: row.originalCells,
+          fullCells: cachedFullCells,
+        };
+      const originalCell = baseOriginal.fullCells?.[columnMeta.name] ?? baseOriginal.cells[columnIndex];
+      const originalValue = queryCellToNetworkValue(originalCell, columnMeta.databaseType);
       const fields = new Map(existingDraft?.kind === "update" ? existingDraft.fields : undefined);
       if (nextValue === undefined || networkValuesEqual(nextValue, originalValue)) {
         fields.delete(columnMeta.name);
@@ -558,11 +588,7 @@ export function TableDataPreview({
       } else {
         next.set(row.id, {
           kind: "update",
-          original: {
-            key: rowKey,
-            cells: row.originalCells,
-            fullCells,
-          },
+          original: baseOriginal,
           fields,
         });
       }
@@ -595,15 +621,13 @@ export function TableDataPreview({
   async function handleLoadFullRow(row: Extract<GridRowItem, { kind: "existing" }>) {
     if (!row.key || (databaseType !== "postgreSql" && databaseType !== "mySql")) return;
     setLoadingFullRowId(row.id);
-    setFullRowError(undefined);
+    setFullRowError((current) => (current?.rowId === row.id ? undefined : current));
     try {
       const fullRow = await platform.fetchNetworkTableRow({
         sourceId,
-        databaseType,
         schema,
         table: name,
         key: row.key,
-        columns: columnMetas.map((column) => column.name),
       });
       const mapped: Record<string, QueryCell> = {};
       fullRow.columns.forEach((column, index) => {
@@ -628,7 +652,7 @@ export function TableDataPreview({
         return next;
       });
     } catch (error) {
-      setFullRowError(errorMessage(error));
+      setFullRowError({ rowId: row.id, message: errorMessage(error) });
     } finally {
       setLoadingFullRowId((current) => (current === row.id ? undefined : current));
     }
@@ -666,11 +690,11 @@ export function TableDataPreview({
   }
 
   async function handleConfirmSave() {
-    if (!previewDialog || saving) return;
+    if (!activePreviewDialog || saving) return;
     setSaving(true);
     setSaveError(undefined);
     try {
-      const result = await platform.saveNetworkTableChanges(previewDialog.input);
+      const result = await platform.saveNetworkTableChanges(activePreviewDialog.input);
       setPreviewDialog(undefined);
       setDrafts(new Map());
       setDiscardedDrafts(undefined);
@@ -699,15 +723,37 @@ export function TableDataPreview({
   }
 
   const showRowDrawer = Boolean(canEdit && drawerOpen && activeRow && columnMetas.length > 0 && !preview.isError);
-  const activeFullCells = activeRow?.kind === "existing" ? fullRowCache.get(activeRow.id) : undefined;
+  const activeFullCells = activeRow?.kind === "existing"
+    ? (activeRow.draft && activeRow.draft.kind !== "insert"
+      ? (activeRow.draft.original.fullCells ?? fullRowCache.get(activeRow.id))
+      : fullRowCache.get(activeRow.id))
+    : undefined;
+  const activeBaseCells = activeRow?.kind === "existing"
+    ? (activeRow.draft && activeRow.draft.kind !== "insert"
+      ? activeRow.draft.original.cells
+      : activeRow.originalCells)
+    : undefined;
   const activeHasTruncated = Boolean(
     activeRow?.kind === "existing"
-    && rowHasTruncatedCells(activeRow.originalCells, columnMetas, activeFullCells),
+    && activeBaseCells
+    && rowHasTruncatedCells(activeBaseCells, columnMetas, activeFullCells),
   );
-  const activeAlreadyFetched = Boolean(activeRow?.kind === "existing" && fullRowCache.has(activeRow.id));
+  const activeAlreadyFetched = Boolean(activeRow?.kind === "existing" && Boolean(activeFullCells));
+  const activeFullRowError = activeRow && fullRowError?.rowId === activeRow.id ? fullRowError.message : undefined;
 
   const rowInspector = showRowDrawer && activeRow ? (
-    <section id={rowPanelId} className="table-data-fields inspector-surface" aria-label={t("networkTableEdit.drawer.title")}>
+    <section
+      id={rowPanelId}
+      className="table-data-fields inspector-surface"
+      aria-label={t("networkTableEdit.drawer.title")}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeRowDrawer(true);
+        }
+      }}
+    >
       <header>
         <h3>
           {activeRow.kind === "insert"
@@ -720,7 +766,7 @@ export function TableDataPreview({
               {t("networkTableEdit.drawer.discardRow")}
             </button>
           ) : null}
-          <button type="button" onClick={() => setDrawerOpen(false)}>
+          <button type="button" onClick={() => closeRowDrawer(true)}>
             {t("networkTableEdit.toolbar.closeDrawer")}
           </button>
         </div>
@@ -768,9 +814,9 @@ export function TableDataPreview({
           </div>
         ) : null}
 
-        {fullRowError ? (
+        {activeFullRowError ? (
           <div className="network-drawer-banner" data-tone="danger" role="alert">
-            <span>{t("networkTableEdit.drawer.loadFullRowFailed")} {fullRowError}</span>
+            <span>{t("networkTableEdit.drawer.loadFullRowFailed")} {activeFullRowError}</span>
           </div>
         ) : null}
 
@@ -778,7 +824,7 @@ export function TableDataPreview({
           const fieldId = `${rowPanelId}-field-${colIndex}`;
           const isKey = keyColumnSet.has(columnMeta.name);
           const originalCell = activeRow.kind === "existing"
-            ? (activeFullCells?.[columnMeta.name] ?? activeRow.originalCells[colIndex])
+            ? (activeFullCells?.[columnMeta.name] ?? activeBaseCells?.[colIndex])
             : undefined;
           const stagedValue = activeRow.kind === "insert"
             ? activeRow.draft.fields.get(columnMeta.name)
@@ -991,26 +1037,26 @@ export function TableDataPreview({
         <div className="table-data-heading">
           <h2 title={qualifiedName}>{qualifiedName}</h2>
           {canEdit ? (
-            <>
-              <span className="table-data-mode" data-mode={drawerOpen || pendingCount > 0 ? "write" : "editable"}>
-                {t(drawerOpen || pendingCount > 0 ? "networkTableEdit.badge.editing" : "networkTableEdit.badge.editable")}
-              </span>
-              {editTarget?.environment ? (
-                <ConnectionEnvironmentBadge environment={editTarget.environment} compact />
-              ) : null}
-            </>
+            <span className="table-data-mode" data-mode={drawerOpen || pendingCount > 0 ? "write" : "editable"}>
+              {t(drawerOpen || pendingCount > 0 ? "networkTableEdit.badge.editing" : "networkTableEdit.badge.editable")}
+            </span>
           ) : (
-            <>
-              <span className="table-data-mode" data-mode={editTarget?.readOnlyLock ? "locked" : "read"}>
-                {t(editTarget?.readOnlyLock ? "connectionSafety.readOnlyLocked" : "networkTableEdit.badge.readOnly")}
-              </span>
-              {showExplicitReadOnlyReason && !editability.editable ? (
-                <span className="table-data-readonly-reason" data-readonly-reason={editability.reason}>
-                  {t(readOnlyReasonKey[editability.reason])}
-                </span>
-              ) : null}
-            </>
+            <span className="table-data-mode" data-mode={editTarget?.readOnlyLock ? "locked" : "read"}>
+              {t(editTarget?.readOnlyLock ? "connectionSafety.readOnlyLocked" : "networkTableEdit.badge.readOnly")}
+            </span>
           )}
+          {editTarget?.environment || editTarget?.readOnlyLock ? (
+            <ConnectionEnvironmentBadge
+              environment={editTarget?.environment}
+              readOnlyLock={editTarget?.readOnlyLock}
+              compact
+            />
+          ) : null}
+          {!canEdit && showExplicitReadOnlyReason && !editability.editable ? (
+            <span className="table-data-readonly-reason" data-readonly-reason={editability.reason}>
+              {t(readOnlyReasonKey[editability.reason])}
+            </span>
+          ) : null}
         </div>
 
         <div className="table-data-actions">
@@ -1035,9 +1081,10 @@ export function TableDataPreview({
                     : t("networkTableEdit.toolbar.deleteRow")}
               </button>
               <button
+                ref={editRowButtonRef}
                 type="button"
                 aria-expanded={showRowDrawer}
-                aria-controls={rowPanelId}
+                aria-controls={showRowDrawer ? rowPanelId : undefined}
                 disabled={gridRows.length === 0 || preview.isError}
                 onClick={() => {
                   if (!drawerOpen && !selectedRowId && gridRows[0]) setSelectedRowId(gridRows[0].id);
@@ -1123,13 +1170,13 @@ export function TableDataPreview({
       ) : null}
 
       <TableFilterEditor id={filterId} columns={(filterColumns ?? []).map(({ name: colName }) => colName)} hidden={!filterOpen}
-        applied={filterSettings} busy={preview.isFetching} failed={preview.isError} onChange={(next) => {
-          if (changeFilter(next)) pagination.reset();
+        applied={filterSettings} busy={preview.isFetching} failed={preview.isError} disabled={busy} onChange={(next) => {
+          if (!busy && changeFilter(next)) pagination.reset();
         }} />
       {preview.isFetching && displayedResult && <p role="status">{t("tableData.updating")}</p>}
       {preview.isError && <div className="table-data-feedback">
         <p role="alert">{t(displayedResult ? "tableData.updateFailed" : "tableData.loadFailed")} {normalizeQueryError(t, preview.error).message}</p>
-        {sort && <button type="button" onClick={() => changeSort()}>{t("tableData.clearSort")}</button>}
+        {sort && <button type="button" disabled={busy} onClick={() => changeSort()}>{t("tableData.clearSort")}</button>}
       </div>}
       {displayedResult && !preview.isFetching && !preview.isError && displayedResult.rowCount === 0 &&
         <p>{t(shownPageNumber > 1 ? "tableData.emptyPage" : filter ? "tableData.noMatches" : "tableData.empty")}</p>}
@@ -1150,7 +1197,7 @@ export function TableDataPreview({
             statementTable={pagedTable && pagedTable.table.tableKind !== "foreign"
               ? { table: shownPage?.primaryKeyApplies ? pagedTable.table : { ...pagedTable.table, primaryKey: null }, dialect: pagedTable.dialect } : undefined}
             tablePage={showPager && shownPage ? { rowOffset: (shownPage.page - 1) * shownPage.pageSize } : undefined}
-            columnSort={{ applied: shownPage?.sort, requested: sort, onChange: changeSort }}
+            columnSort={{ applied: shownPage?.sort, requested: sort, disabled: busy, onChange: (next) => { if (!busy) changeSort(next); } }}
             focusRowIndex={activeRowIndex >= 0 ? activeRowIndex : undefined}
             rowStates={rowStates}
             rowStatusLabels={rowStatusLabels}
@@ -1184,14 +1231,14 @@ export function TableDataPreview({
           onPrevious={() => pagination.goTo(shownPageNumber - 1)} onNext={() => pagination.next(shownPage?.nextCursor)} />}
       </TableDataFooter>
 
-      {previewDialog && editTarget && (databaseType === "postgreSql" || databaseType === "mySql") ? (
+      {activePreviewDialog && editTarget && (databaseType === "postgreSql" || databaseType === "mySql") ? (
         <NetworkTableEditDialog
           connectionName={editTarget.connectionName}
           schema={schema}
           table={name}
           databaseType={databaseType}
           environment={editTarget.environment}
-          preview={previewDialog.preview}
+          preview={activePreviewDialog.preview}
           busy={saving}
           error={saveError}
           onCancel={() => {
