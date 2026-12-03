@@ -116,6 +116,8 @@ export function CodeReviewAgentsPanel({
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const initializedRoleRef = useRef<string>("");
+  const lastRoleScopeRef = useRef<string>("");
+  const userPickedInRoleRef = useRef<string>("");
 
   useEffect(() => {
     let active = true;
@@ -171,9 +173,20 @@ export function CodeReviewAgentsPanel({
 
   // Sync per-run dropdowns when switching agent or loading defaults for the first time.
   useEffect(() => {
-    const syncKey = `${repoKey}:${selectedRoleKey}:${currentRole.connectionId ?? ""}:${currentRole.model ?? ""}:${connections.length}`;
+    const roleScope = `${repoKey}:${selectedRoleKey}`;
+    const savedDefaultKey = `${currentRole.connectionId ?? ""}:${currentRole.model ?? ""}`;
+    const syncKey = `${roleScope}:${savedDefaultKey}:${connections.length}`;
     if (initializedRoleRef.current === syncKey) return;
+    const prevSyncKey = initializedRoleRef.current;
+    const prevRoleScope = lastRoleScopeRef.current;
     initializedRoleRef.current = syncKey;
+    lastRoleScopeRef.current = roleScope;
+
+    const preserveUserChoice = prevRoleScope === roleScope
+      && prevSyncKey.startsWith(`${roleScope}:${savedDefaultKey}:`)
+      && userPickedInRoleRef.current === roleScope;
+    if (preserveUserChoice) return;
+
     const defaultConn = currentRole.connectionId && connections.some((c) => c.id === currentRole.connectionId)
       ? currentRole.connectionId
       : (connections[0]?.id ?? "");
@@ -201,11 +214,22 @@ export function CodeReviewAgentsPanel({
 
   async function handleSaveRoleDefault() {
     if (!selectedConnectionId || !selectedModel.trim()) return;
-    await saveAgentRole({
+    const trimmedModel = selectedModel.trim();
+    const updated: AgentRoleRecord = {
       ...currentRole,
       mode: "model_api",
       connectionId: selectedConnectionId,
-      model: selectedModel.trim(),
+      model: trimmedModel,
+    };
+    const roleScope = `${repoKey}:${selectedRoleKey}`;
+    initializedRoleRef.current = `${roleScope}:${selectedConnectionId}:${trimmedModel}:${connections.length}`;
+    lastRoleScopeRef.current = roleScope;
+    await saveAgentRole(updated);
+    setSavedRoles((prev) => {
+      const exists = prev.some((r) => r.id === updated.id || (updated.isLead && r.isLead));
+      return exists
+        ? prev.map((r) => (r.id === updated.id || (updated.isLead && r.isLead) ? updated : r))
+        : [...prev, updated];
     });
     setStatusNotice({
       kind: "ok",
@@ -608,6 +632,7 @@ export function CodeReviewAgentsPanel({
                         value={selectedConnectionId}
                         onChange={(e) => {
                           const nextId = e.currentTarget.value;
+                          userPickedInRoleRef.current = `${repoKey}:${selectedRoleKey}`;
                           setSelectedConnectionId(nextId);
                           const conn = connections.find((c) => c.id === nextId);
                           if (conn) setSelectedModel(conn.defaultModel || conn.availableModels[0] || "");
@@ -626,7 +651,10 @@ export function CodeReviewAgentsPanel({
                         list="agent-panel-model-options"
                         value={selectedModel}
                         placeholder="gpt-5.4 / claude-sonnet-4-6"
-                        onChange={(e) => setSelectedModel(e.currentTarget.value)}
+                        onChange={(e) => {
+                          userPickedInRoleRef.current = `${repoKey}:${selectedRoleKey}`;
+                          setSelectedModel(e.currentTarget.value);
+                        }}
                       />
                       <datalist id="agent-panel-model-options">
                         {(selectedConnection?.availableModels ?? []).map((m) => (
@@ -758,6 +786,7 @@ export function CodeReviewAgentsPanel({
                   value={selectedConnectionId}
                   onChange={(e) => {
                     const nextId = e.currentTarget.value;
+                    userPickedInRoleRef.current = `${repoKey}:${selectedRoleKey}`;
                     setSelectedConnectionId(nextId);
                     const conn = connections.find((c) => c.id === nextId);
                     if (conn) setSelectedModel(conn.defaultModel || conn.availableModels[0] || "");
@@ -777,7 +806,10 @@ export function CodeReviewAgentsPanel({
                   list="agent-panel-model-options"
                   value={selectedModel}
                   placeholder="gpt-5.4 / claude-sonnet-4-6 / gemini-3.1-pro"
-                  onChange={(e) => setSelectedModel(e.currentTarget.value)}
+                  onChange={(e) => {
+                    userPickedInRoleRef.current = `${repoKey}:${selectedRoleKey}`;
+                    setSelectedModel(e.currentTarget.value);
+                  }}
                 />
                 <datalist id="agent-panel-model-options">
                   {(selectedConnection?.availableModels ?? []).map((m) => (
