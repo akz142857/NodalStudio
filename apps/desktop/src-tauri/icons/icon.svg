@@ -1,8 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <rect width="512" height="512" rx="112" fill="#171a20"/>
-  <ellipse cx="256" cy="150" rx="148" ry="66" fill="#77e08a"/>
-  <path d="M108 150v106c0 36 66 66 148 66s148-30 148-66V150c0 36-66 66-148 66s-148-30-148-66Z" fill="#4fbf70"/>
-  <path d="M108 256v106c0 36 66 66 148 66s148-30 148-66V256c0 36-66 66-148 66s-148-30-148-66Z" fill="#2d8f54"/>
+  <defs>
+    <clipPath id="twisted-cylinder">
+      <path d="M108.3 158.2L399.7 141.8C411 185 425 222 407 260C392 292 411 322 407 359C404 393 337 425 256 427C175 429 103 398 108 363C111 322 132 291 129 255C127 223 113 202 108.3 158.2Z"/>
+    </clipPath>
+  </defs>
+  <path d="M108.3 158.2L399.7 141.8C411 185 425 222 407 260C392 292 411 322 407 359C404 393 337 425 256 427C175 429 103 398 108 363C111 322 132 291 129 255C127 223 113 202 108.3 158.2Z" fill="#2d8f54"/>
+  <path d="M75 105H437V195C405 235 348 276 274 299C201 322 129 324 75 298Z"
+        fill="#4fbf70" clip-path="url(#twisted-cylinder)"/>
+  <ellipse cx="254" cy="150" rx="146" ry="65" transform="rotate(-4 254 150)" fill="#77e08a"/>
   <path d="M371 291 264 398" stroke="#f7f8fa" stroke-width="32" stroke-linecap="round"/>
   <circle cx="390" cy="272" r="29" fill="#f7f8fa"/>
 </svg>
