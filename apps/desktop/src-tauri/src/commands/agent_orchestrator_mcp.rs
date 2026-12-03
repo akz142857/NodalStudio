@@ -9,6 +9,11 @@
 //! Strictly bound to `127.0.0.1:<ephemeral-port>` with per-process random Bearer token and
 //! Host header validation against DNS rebinding.
 
+#![cfg_attr(
+    feature = "mac-app-store",
+    allow(dead_code, unused_variables, clippy::unused_async)
+)]
+
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use axum::{
     Json, Router,
@@ -1336,6 +1341,7 @@ async fn handle_tool_plan_upsert(
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "mac-app-store", allow(dead_code))]
 fn build_specialist_prompt(
     member: &OrchestratorRosterMember,
     lead_label: &str,
@@ -1661,20 +1667,19 @@ async fn handle_tool_step_dispatch(
     start_ev.before_fingerprint = Some(before_fp.fingerprint.clone());
     emit_orchestrator_event(state, start_ev).await;
 
-    let specialist_prompt = build_specialist_prompt(
-        member,
-        &ctx.config.lead_label,
-        mode,
-        &title,
-        &goal,
-        &acceptance_criteria,
-        &constraints,
-        &focus_paths,
-        &before_fp,
-    );
-
     #[cfg(not(feature = "mac-app-store"))]
     let turn_result = {
+        let specialist_prompt = build_specialist_prompt(
+            member,
+            &ctx.config.lead_label,
+            mode,
+            &title,
+            &goal,
+            &acceptance_criteria,
+            &constraints,
+            &focus_paths,
+            &before_fp,
+        );
         let app = state.app_handle.read().await.clone().ok_or_else(|| {
             "internal::Tauri AppHandle unavailable for specialist dispatch.".to_string()
         })?;
@@ -2274,7 +2279,7 @@ fn compute_workspace_fingerprint_sync(worktree_path: &str) -> WorkspaceFingerpri
 }
 
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
 pub(crate) fn respond_agent_orchestrator_decision(
     state: State<'_, AgentOrchestratorState>,
     input: OrchestratorDecisionInput,
@@ -2847,6 +2852,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
     #[tokio::test]
     #[ignore = "Live integration smoke test invoking real local codex and agy binaries"]
     async fn live_codex_and_agy_mcp_handshake_smoke() {

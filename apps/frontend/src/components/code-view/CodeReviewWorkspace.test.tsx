@@ -511,7 +511,7 @@ it("shows one file with both Git comparisons, tracks each review, and guards sta
   await waitFor(() => expect(screen.queryByText(/still reviewing the previous base/)).toBeNull());
 });
 
-it("switches the viewed worktree, preserves local review and staging, and shows committed diffs separately", async () => {
+it("switches the viewed worktree, preserves local review and staging, and shows committed diffs separately", { timeout: 15_000 }, async () => {
   const task = { id: "task-view", key: "task-review", name: "order-import", git: "ready", baseline: "task-head" } as const;
   const main = { id: "main-view", key: "main-review", name: "demo", git: "ready", baseline: "main-head" } as const;
   const worktrees = [

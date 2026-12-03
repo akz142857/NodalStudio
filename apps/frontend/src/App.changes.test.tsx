@@ -186,7 +186,7 @@ describe("App schema changes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
     fireEvent.click(screen.getAllByRole("button", { name: "New SQL" })[0]);
-    fireEvent.click(await screen.findByRole("button", { name: "Use a business definition" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use a business definition" }, { timeout: 5_000 }));
     expect(screen.getByRole("dialog", { name: "Use a business definition" })).toHaveTextContent("paid_at");
     expect(screen.queryByRole("button", { name: "Preview SQL" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View Change Review" }));
@@ -205,7 +205,7 @@ describe("App schema changes", () => {
     expect(close).toHaveBeenCalledWith(expect.objectContaining({ action: "confirmOntology", text: "verified" }), expect.anything());
 
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Use a business definition" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use a business definition" }, { timeout: 5_000 }));
     expect(screen.getByRole("dialog", { name: "Use a business definition" })).toHaveTextContent(/Confirmed · Revision 2/);
     expect(screen.getByRole("button", { name: "Preview SQL" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));

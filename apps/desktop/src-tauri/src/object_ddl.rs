@@ -652,6 +652,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
     fn simple_view_replace(schema: &str, name: &str, select_sql: &str) -> ViewDdlAction {
         ViewDdlAction::Replace {
             spec: simple_view_spec(schema, name, select_sql),
