@@ -13,7 +13,7 @@ import { isSavedConnection, isServerConnection } from "../platform/database-serv
 import { useUpdateBlocker } from "../platform/update-guard";
 import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
-import { CODE_SHORTCUTS, formatCommandShortcut, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS } from "./command-shortcuts";
+import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, formatCommandShortcut, shortcutBindingId, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
 import "./settings/settings.css";
 import { CapabilitiesMatrix } from "./CapabilitiesMatrix";
@@ -166,7 +166,7 @@ function SettingsContent({
   const showTeamCloudSync = !isMas && import.meta.env.VITE_ENABLE_TEAM_CLOUD_SYNC === "true";
   const commandLabels: Record<string, string> = { openSettings: t("settings.command.openSettings"), focusSearch: t("settings.command.focusSearch"), refreshSchema: t("settings.command.refreshSchema"), toggleLeftSidebar: t("settings.command.toggleLeftSidebar"), toggleRightInspector: t("settings.command.toggleRightInspector"), fitCanvas: t("settings.command.fitCanvas"), focusSelectedTable: t("settings.command.focusSelectedTable"), relayoutCanvas: t("settings.command.relayoutCanvas"), largeModelVirtualization: t("settings.command.largeModelVirtualization"), relationshipInferenceV2: t("settings.command.relationshipInferenceV2"), environmentDrift: t("settings.command.environmentDrift"), migrationProvenance: t("settings.command.migrationProvenance"), codeLineage: t("settings.command.codeLineage") };
   const commandLabel = (key: string) => {
-    const workspace = WORKSPACE_SHORTCUTS.find(([label]) => label === key);
+    const workspace = DESKTOP_SHORTCUTS.find(([label]) => label === key);
     return workspace ? t(workspace[0]) : commandLabels[key] ?? humanize(key);
   };
   const contentRef = useRef<HTMLElement>(null);
@@ -226,10 +226,10 @@ function SettingsContent({
   const shortcutConflicts = useMemo(() => {
     const byBinding = new Map<string, string[]>();
     if (runtime?.kind === "desktop") {
-      for (const [label, binding] of WORKSPACE_SHORTCUTS) byBinding.set(binding.toLowerCase(), [label]);
+      for (const [label, binding] of DESKTOP_SHORTCUTS) byBinding.set(shortcutBindingId(binding), [label]);
     }
     for (const [command, binding] of Object.entries(settings.app.shortcuts.bindings)) {
-      const normalized = binding.trim().toLowerCase();
+      const normalized = shortcutBindingId(binding);
       if (!normalized) continue;
       byBinding.set(normalized, [...(byBinding.get(normalized) ?? []), command]);
     }
@@ -390,15 +390,15 @@ function SettingsContent({
 
 
   function updateShortcut(command: string, binding: string) {
-    const normalized = binding.trim().toLowerCase();
-    const workspace = runtime?.kind === "desktop" && WORKSPACE_SHORTCUTS.find(([, key]) => key.toLowerCase() === normalized);
+    const normalized = shortcutBindingId(binding);
+    const workspace = runtime?.kind === "desktop" && DESKTOP_SHORTCUTS.find(([, key]) => shortcutBindingId(key) === normalized);
     if (workspace) {
       setOperationError(t("settings.isAlreadyAssignedTo", { value0: binding, value1: t(workspace[0]) }));
       return;
     }
     const duplicate = Object.entries(app.shortcuts.bindings).find(
       ([otherCommand, otherBinding]) =>
-        otherCommand !== command && normalized && otherBinding.trim().toLowerCase() === normalized,
+        otherCommand !== command && normalized && shortcutBindingId(otherBinding) === normalized,
     );
     if (duplicate) {
       setOperationError(t("settings.isAlreadyAssignedTo", { value0: binding, value1: commandLabel(duplicate[0]) }));
@@ -943,7 +943,7 @@ function SettingsContent({
           {visibleCategory === "shortcuts" ? (
             <SettingsSection title={t("settings.keyboardShortcuts")} description={t("settings.searchableCommandsWithConflictSafeBindings")}>
               {runtime?.kind === "desktop" ? <SettingsGroup title={t("settings.workspaceShortcuts")}>
-                {WORKSPACE_SHORTCUTS.map(([label, binding]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
+                {DESKTOP_SHORTCUTS.map(([label, binding]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
                   <span>{t(label)}</span><kbd>{formatCommandShortcut(binding)}</kbd>
                 </div>)}
               </SettingsGroup> : null}
@@ -952,7 +952,7 @@ function SettingsContent({
               <div className="shortcut-list">{Object.entries(app.shortcuts.bindings)
                 .filter(([command]) => `${commandLabel(command)} ${humanize(command)}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
                 .map(([command, binding]) => {
-                  const conflict = shortcutConflicts.get(binding.trim().toLowerCase());
+                  const conflict = shortcutConflicts.get(shortcutBindingId(binding));
                   return <label className="setting-row" key={command}><span>{commandLabel(command)}{conflict ? <small>{t("settings.shortcut.conflict", { commands: conflict.filter((item) => item !== command).map(commandLabel).join(", ") })}</small> : null}</span>
                     <input type="text" aria-label={commandLabel(command)} aria-invalid={Boolean(conflict)} value={binding} onChange={(event) => updateShortcut(command, event.target.value)} />
                   </label>;

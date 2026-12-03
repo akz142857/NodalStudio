@@ -140,7 +140,7 @@ function TableSession({ platform, snapshot, table, settings, domains, desktop, a
   return <section className="ai-assistant table-understanding ai-task-panel" aria-label={t("Single-table understanding", "单表 AI 助手")}>
     <div className="annotation-heading"><h3>{t("Ask about this table", "理解这张表")}</h3><span>{remote ? t("AI", "AI") : t("Local", "本地")}</span></div>
     {blocked ? <div className="inspector-empty-state"><p>{blocked}</p>{desktop ? <button type="button" onClick={onOpenSettings}>{t("Configure AI", "配置 AI")}</button> : null}</div> : <>
-      {completed && answer ? <div ref={resultPanel} className="ai-answer" aria-label={t("Answer", "回答")}>
+      {completed && answer ? <div ref={resultPanel} className="ai-answer" aria-label={t("Answer", "回答")} data-note-source>
         <p className="ai-asked-question">{completed.question}</p>
         {answer.summary ? <p className="ai-answer-summary">{answer.summary.text}</p> : <p>{t("Local mode shows captured structure. It does not infer business meaning.", "本地模式展示已采集结构，不推断业务含义。")}</p>}
         {answer.interpretations.length ? <ul className="ai-supporting-points">{answer.interpretations.map((claim, index) => <li key={index}>{claim.text}</li>)}</ul> : null}

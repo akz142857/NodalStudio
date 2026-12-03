@@ -379,6 +379,7 @@ export interface ConnectionSyncScope {
   modelViews: boolean;
   modelRelationships: boolean;
   workspaceRecords?: boolean;
+  globalNote?: boolean;
 }
 
 export interface ConnectionSyncLocalCounts {

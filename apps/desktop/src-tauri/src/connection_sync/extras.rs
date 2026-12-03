@@ -50,6 +50,8 @@ pub struct SyncScope {
     pub model_relationships: bool,
     #[serde(default)]
     pub workspace_records: bool,
+    #[serde(default)]
+    pub global_note: bool,
 }
 
 impl Default for SyncScope {
@@ -60,6 +62,7 @@ impl Default for SyncScope {
             model_views: true,
             model_relationships: true,
             workspace_records: false,
+            global_note: false,
         }
     }
 }

@@ -155,8 +155,10 @@ describe("SettingsPage", () => {
     });
 
     expect(screen.getByText(/already assigned to Open Settings/)).toBeVisible();
-    expect(screen.getByRole("group", { name: "Workspace navigation" })).toHaveTextContent("Open Database");
-    expect(screen.getByRole("group", { name: "Workspace navigation" })).not.toHaveTextContent("Open Query");
+    const desktopShortcuts = screen.getByRole("group", { name: "Workspaces and tools" });
+    expect(desktopShortcuts).toHaveTextContent("Open Database");
+    expect(desktopShortcuts).not.toHaveTextContent("Open Query");
+    expect(desktopShortcuts).toHaveTextContent("Note");
     fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+1" } });
     expect(screen.getByText(/already assigned to Open Code/)).toBeVisible();
     fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+2" } });
@@ -167,6 +169,8 @@ describe("SettingsPage", () => {
     expect(screen.getByText(/already assigned to Open Model/)).toBeVisible();
     fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Mod+5" } });
     expect(screen.getByText(/already assigned to Open Database/)).toBeVisible();
+    fireEvent.change(screen.getByRole("textbox", { name: "Refresh Schema" }), { target: { value: "Alt+Mod+N" } });
+    expect(screen.getByText(/already assigned to Note/)).toBeVisible();
     expect(onUpdateApp).not.toHaveBeenCalled();
   });
 

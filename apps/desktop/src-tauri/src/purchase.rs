@@ -231,6 +231,8 @@ fn allowed_without_purchase(command: &str) -> bool {
             | "list_ignored_relationship_inferences"
             | "get_settings"
             | "get_global_database_read_only"
+            | "get_global_note"
+            | "save_global_note"
             | "update_app_settings"
             | "reset_app_settings"
             | "get_storage_usage"

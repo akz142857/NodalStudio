@@ -107,7 +107,7 @@ function AiAssistantSession({ ai, platform, input, onConfirmCandidate, enabled, 
       ) : <button type="button" className="panel-settings-link" onClick={onOpenSettings}>{bt("businessSupport.configureInSettingsAI")}</button>}
       {status === "error" ? <p className="error-message">{error ?? bt("businessSupport.explanationFailed")}</p> : null}
       {result ? (
-        <div className="ai-result">
+        <div className="ai-result" data-note-source>
           <strong>{result.title}</strong>
           <p>{result.explanation}</p>
           <ul>

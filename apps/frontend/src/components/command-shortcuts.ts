@@ -5,6 +5,20 @@ export const WORKSPACE_SHORTCUTS = [
   ["navigation.openModel", "Mod+4"],
   ["navigation.openDatabase", "Mod+5"],
 ] as const;
+export const GLOBAL_NOTE_SHORTCUT = "Mod+Alt+N";
+export const DESKTOP_SHORTCUTS = [...WORKSPACE_SHORTCUTS, ["globalNote.title", GLOBAL_NOTE_SHORTCUT]] as const;
+
+export function shortcutBindingId(binding: string) {
+  return binding.trim().toLowerCase().split("+").sort().join("+");
+}
+
+export function matchesGlobalNoteShortcut(event: KeyboardEvent, apple: boolean) {
+  if (event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph")) return false;
+  // Option-N is a dead key on several Mac layouts.
+  const optionKeyCode = apple && (event.key === "Dead" || event.key === "Unidentified") ? "KeyN" : undefined;
+  return matchesCodeShortcut(event, GLOBAL_NOTE_SHORTCUT, apple, optionKeyCode);
+}
+
 export const QUERY_SAVE_SHORTCUT = "Mod+S";
 export const terminalNewTabShortcut = (apple: boolean) => apple ? "Mod+T" : "Ctrl+Shift+T";
 export const databaseNewTabShortcut = () => "Mod+T";
@@ -40,11 +54,12 @@ export const CODE_SHORTCUTS = {
 export type CodeShortcut = keyof typeof CODE_SHORTCUTS;
 export const codeShortcutEvent = (shortcut: CodeShortcut) => `nodalstudio:code-${shortcut}`;
 
-export function matchesCodeShortcut(event: KeyboardEvent, binding: string, mac: boolean) {
+export function matchesCodeShortcut(event: KeyboardEvent, binding: string, mac: boolean, fallbackCode?: string) {
   const parts = binding.trim().toLowerCase().split("+");
   const key = parts.pop();
   const mod = parts.includes("mod");
   const matchesKey = event.key.toLowerCase() === key
+    || (fallbackCode !== undefined && event.code === fallbackCode)
     || (mac && event.altKey && key === "z" && event.code === "KeyZ");
   return matchesKey
     && event.metaKey === (mac && mod)

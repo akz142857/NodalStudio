@@ -13,6 +13,8 @@ import { ModelViewNavigation } from "./components/ModelViewNavigation";
 import { ConnectionPanel } from "./components/ConnectionPanel";
 import { ConnectionEnvironmentBadge } from "./components/ConnectionEnvironmentBadge";
 import { GlobalReadOnlyControl, GlobalReadOnlyUnlockDialog } from "./components/GlobalReadOnlyControl";
+import { GlobalNote } from "./components/GlobalNote";
+import { useGlobalNote } from "./components/use-global-note";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
 import { Segmented } from "./components/Segmented";
@@ -48,7 +50,7 @@ import { useSystemAccent } from "./design-system/system-accent";
 import { useResolvedTheme } from "./design-system/theme";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, formatCommandShortcut, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, DESKTOP_SHORTCUTS, formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, clearQuerySessionsForSource, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
@@ -318,6 +320,7 @@ export function App() {
   })();
   const mode: ViewMode = explicitMode ?? initialWorkspaceMode;
   const viewMode = mode === "changes" ? "explore" : mode;
+  const globalNote = useGlobalNote(runtime.data?.kind === "desktop");
   const connectionFolder = useQuery({
     queryKey: ["connection-folder-status"],
     queryFn: () => platform.getConnectionFolderStatus(),
@@ -1420,7 +1423,7 @@ export function App() {
     ["open-code", codeWorkspaceShortcut], ["open-agents", agentsShortcut], ["open-terminal", terminalWorkspaceShortcut],
     ["open-model", modelShortcut], ["open-database", databaseShortcut],
   ] as const;
-  const workspaceShortcuts = desktopShortcuts ? WORKSPACE_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
+  const workspaceShortcuts = desktopShortcuts ? DESKTOP_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
   const appShortcut = (binding?: string) => activeAppShortcut(binding, inSqlEditor, workspaceShortcuts);
   const settingsShortcut = appShortcut(bindings.openSettings);
   const refreshAvailable = Boolean(snapshot && runtime.data?.kind === "desktop" && refreshState !== "refreshing");
@@ -1562,6 +1565,8 @@ export function App() {
     { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
       available: Boolean(ontologySnapshot) },
     { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows SQL query editor 浏览数据 查询 编辑器", shortcut: databaseShortcut },
+    { id: "open-note", group: "view", icon: "stickyNote", label: t("globalNote.title"), keywords: "sticky scratchpad markdown notes 便签 临时 笔记",
+      available: desktopShortcuts, shortcut: GLOBAL_NOTE_SHORTCUT },
     { id: "new-sql-tab", group: "structure", icon: "codeDocument", label: t("databaseWorkbench.newSqlCommand"), keywords: "SQL query new tab editor 新建 查询 标签页",
       available: Boolean(mode === "database" && desktopShortcuts && querySupported && !historyPreview && snapshot),
       shortcut: formatCommandShortcut(databaseNewSqlShortcut(), appleKeyboard) },
@@ -1619,6 +1624,7 @@ export function App() {
         setModelSubView("ontology");
         return switchWorkspace("explore");
       case "open-database": return switchWorkspace("database");
+      case "open-note": return globalNote.setOpen(true);
       case "new-sql-tab":
         if (mode === "database" && desktopShortcuts && querySupported && !historyPreview && snapshot) {
           window.dispatchEvent(new Event("nodalstudio:database-new-sql-tab"));
@@ -1686,6 +1692,10 @@ export function App() {
   }
   const nativeNewTab = useEffectEvent(createWorkspaceTab);
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
+    if (document.activeElement?.closest(".global-note-panel")) {
+      globalNote.dismiss();
+      return;
+    }
     if (mode === "terminal") {
       if (!ddlPreviewOpen && !commandPaletteOpen && !document.querySelector("dialog[open], [aria-modal='true']")) {
         window.dispatchEvent(new Event("nodalstudio:terminal-close"));
@@ -1775,6 +1785,13 @@ export function App() {
     function handleShortcut(event: KeyboardEvent) {
       if (ddlPreviewOpen || commandPaletteOpen || event.defaultPrevented || event.isComposing) return;
       const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".global-note-panel")) {
+        if (!appleKeyboard && event.keyCode !== 229 && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], false)) {
+          event.preventDefault();
+          if (!event.repeat) globalNote.dismiss();
+        }
+        return;
+      }
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const inTerminal = (mode === "terminal" || mode === "agents") && Boolean(target?.closest(".xterm"));
       if (inTerminal && event.keyCode === 229) return;
@@ -1941,7 +1958,7 @@ export function App() {
 
   return (
     <I18nProvider value={i18n}>
-    <main inert={ddlPreviewOpen || undefined} aria-hidden={ddlPreviewOpen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`}>
+    <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`} onContextMenu={globalNote.contextMenu}>
       <header
         className="topbar"
         data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
@@ -2071,13 +2088,21 @@ export function App() {
               }}
             />
             {runtime.data?.kind === "desktop" ? (
-              <ConnectionFolderToolbarButton
-                status={connectionFolder.data}
-                statusFailed={connectionFolder.isError}
-                mergeFailed={Boolean(connectionFolderMergeError)}
-                offline={settings.app.privacy.offlineMode}
-                onOpen={() => openSettings("cloud")}
-              />
+              <>
+                <GlobalNote
+                  note={globalNote}
+                  syncStatus={connectionFolder.data}
+                  offline={settings.app.privacy.offlineMode}
+                  onOpenSync={() => openSettings("cloud")}
+                />
+                <ConnectionFolderToolbarButton
+                  status={connectionFolder.data}
+                  statusFailed={connectionFolder.isError}
+                  mergeFailed={Boolean(connectionFolderMergeError)}
+                  offline={settings.app.privacy.offlineMode}
+                  onOpen={() => openSettings("cloud")}
+                />
+              </>
             ) : null}
             <IconButton icon="bell" label={t("navigation.openNotifications")} description={notices.length ? t("navigation.notifications", { value0: notices.length }) : t("navigation.noNotifications")} className="notification-button" aria-expanded={noticesOpen} onClick={() => setNoticesOpen((value) => !value)}>{notices.length ? <b aria-hidden="true">{notices.length > 99 ? "99+" : notices.length}</b> : null}</IconButton>
           </div>
@@ -2919,7 +2944,7 @@ export function App() {
   );
 }
 
-type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "new-sql-tab" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
+type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-note" | "new-sql-tab" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
   | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities";
 
 const COMMAND_PALETTE_SHORTCUT = "Mod+Shift+P";
@@ -2936,10 +2961,10 @@ function workspaceShortcutHint(label: string, shortcut?: string) {
   } : undefined;
 }
 
-function activeAppShortcut(binding: string | undefined, inQuery: boolean, workspaceShortcuts: (string | undefined)[]) {
+function activeAppShortcut(binding: string | undefined, inQuery: boolean, workspaceShortcuts: string[]) {
   if (!binding) return undefined;
   const normalized = binding.trim().toLowerCase();
-  if (workspaceShortcuts.some((shortcut) => shortcut?.toLowerCase() === normalized)) return undefined;
+  if (workspaceShortcuts.some((shortcut) => shortcutBindingId(shortcut) === shortcutBindingId(binding))) return undefined;
   if (inQuery && normalized === QUERY_SAVE_SHORTCUT.toLowerCase()) return undefined;
   const parts = normalized.split("+");
   const key = parts.pop();

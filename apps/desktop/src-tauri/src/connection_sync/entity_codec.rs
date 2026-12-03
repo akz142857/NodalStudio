@@ -43,6 +43,16 @@ const ALLOWED_USER_PREF_KEYS: &[&str] = &[
     "nodalstudio:table-data:row-panel-width",
 ];
 
+// Use the existing Markdown note wire type so older folder clients retain this record when compacting.
+pub(crate) const GLOBAL_NOTE_ENTITY_TYPE: &str = "code_review_note";
+pub(crate) const GLOBAL_NOTE_SCOPE_KEY: &str = "nodalstudio:personal-note";
+pub(crate) const GLOBAL_NOTE_RECORD_KEY: &str = "markdown";
+const GLOBAL_NOTE_ENTITY_ID: &str = "code_review_note|personal|nodalstudio:personal-note|markdown";
+
+pub(super) fn is_global_note_entity(kind: EntityKind, entity_id: &str) -> bool {
+    kind == EntityKind::WorkspaceRecord && entity_id == GLOBAL_NOTE_ENTITY_ID
+}
+
 fn is_allowed_user_pref_key(entity_type: &str, record_key: &str) -> bool {
     entity_type != "user_preference" || ALLOWED_USER_PREF_KEYS.contains(&record_key)
 }
@@ -165,6 +175,7 @@ impl LocalSnapshot {
             .filter(|r| {
                 r.deleted_at.is_none()
                     && ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&r.entity_type.as_str())
+                    && !is_global_note_entity(EntityKind::WorkspaceRecord, &workspace_entity_id(r))
             })
             .count();
         SyncLocalCounts {
@@ -323,7 +334,7 @@ impl LocalSnapshot {
             }
         }
 
-        if scope.workspace_records {
+        if scope.workspace_records || scope.global_note {
             let (kept_run_keys, _) = self.partition_live_agent_runs();
 
             for rec in &self.workspace_records {
@@ -334,6 +345,9 @@ impl LocalSnapshot {
                     continue;
                 }
                 let entity_id = workspace_entity_id(rec);
+                if !entity_enabled(EntityKind::WorkspaceRecord, &entity_id, scope) {
+                    continue;
+                }
                 if rec.entity_type == "agent_run" && !kept_run_keys.contains(&entity_id) {
                     continue;
                 }
@@ -992,6 +1006,9 @@ pub(super) fn summarize_entity(
     local: Option<&Value>,
     remote: Option<&Value>,
 ) -> (String, String) {
+    if is_global_note_entity(kind, entity_id) {
+        return ("Markdown note".to_owned(), String::new());
+    }
     let sample = remote.or(local);
     match kind {
         EntityKind::Connection => {
@@ -1088,19 +1105,31 @@ pub(super) fn summarize_entity(
     }
 }
 
-pub(super) fn entity_kind_enabled(kind: EntityKind, scope: SyncScope) -> bool {
+pub(super) fn entity_enabled(kind: EntityKind, entity_id: &str, scope: SyncScope) -> bool {
     match kind {
         EntityKind::Connection => scope.connections,
         EntityKind::SshTag | EntityKind::SshHost => scope.ssh_hosts,
         EntityKind::ModelView => scope.model_views,
         EntityKind::ModelRelationship => scope.model_relationships,
-        EntityKind::WorkspaceRecord => scope.workspace_records,
+        EntityKind::WorkspaceRecord => {
+            if is_global_note_entity(kind, entity_id) {
+                scope.global_note
+            } else {
+                scope.workspace_records
+            }
+        }
     }
 }
 
 pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload: &Value) -> bool {
     if !entity_id_matches_payload(kind, entity_id, payload) {
         return false;
+    }
+    if is_global_note_entity(kind, entity_id) {
+        return payload.get("visibility").and_then(Value::as_str) == Some("personal")
+            && payload
+                .pointer("/payload/markdown")
+                .is_some_and(Value::is_string);
     }
     match kind {
         EntityKind::Connection => serde_json::from_value::<PortableConnection>(payload.clone())

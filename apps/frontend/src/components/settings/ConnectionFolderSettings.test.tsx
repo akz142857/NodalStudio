@@ -57,6 +57,19 @@ const sampleReviews: PendingSyncReviewItem[] = [
 ];
 
 describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
+  it("can enable note sync independently of other workspace records", async () => {
+    const scope = { connections: true, sshHosts: true, modelViews: true, modelRelationships: true, workspaceRecords: false };
+    const setConnectionFolderScope = vi.fn().mockResolvedValue({ ...baseStatus, scope: { ...scope, globalNote: true } });
+    render(<ConnectionFolderSettings platform={{ setConnectionFolderScope } as unknown as NodalStudioPlatform}
+      status={{ ...baseStatus, scope }} offline={false} onStatus={vi.fn()}
+      onDataSourcesChanged={vi.fn().mockResolvedValue(undefined)} />);
+
+    const toggle = screen.getByRole("checkbox", { name: "Sync Markdown note" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(setConnectionFolderScope).toHaveBeenCalledExactlyOnceWith({ ...scope, globalNote: true }));
+  });
+
   it("loads pending reviews, lets user choose per-item decisions, and resolves atomically", async () => {
     const resolvedStatus: ConnectionFolderStatus = {
       ...baseStatus,

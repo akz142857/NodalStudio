@@ -4,8 +4,11 @@ import {
   databaseNewSqlShortcut,
   databaseNewTabShortcut,
   formatCommandShortcut,
+  GLOBAL_NOTE_SHORTCUT,
   matchesCodeShortcut,
   matchesDatabaseNewSqlShortcut,
+  matchesGlobalNoteShortcut,
+  shortcutBindingId,
   tabCycleBracketDirection,
   tabIndexShortcutDigit,
   terminalNewTabShortcut,
@@ -63,5 +66,18 @@ describe("command-shortcuts", () => {
     expect(tabCycleBracketDirection(prevBracket, true)).toBe(-1);
     expect(tabCycleBracketDirection(nextBracket, true)).toBe(1);
     expect(matchesCodeShortcut(new KeyboardEvent("keydown", { key: "t", metaKey: true, shiftKey: true }), "Mod+Shift+T", true)).toBe(true);
+  });
+
+  it("recognizes the note shortcut across platforms without consuming IME or AltGr", () => {
+    expect(formatCommandShortcut(GLOBAL_NOTE_SHORTCUT, true)).toBe("⌥⌘N");
+    expect(formatCommandShortcut(GLOBAL_NOTE_SHORTCUT, false)).toBe("Ctrl+Alt+N");
+    expect(shortcutBindingId("Alt+Mod+N")).toBe(shortcutBindingId(GLOBAL_NOTE_SHORTCUT));
+    const mac = { code: "KeyN", key: "Dead", metaKey: true, altKey: true };
+    expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", mac), true)).toBe(true);
+    expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { ...mac, isComposing: true }), true)).toBe(false);
+    expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { key: "n", metaKey: true }), true)).toBe(false);
+    const windows = { code: "KeyN", key: "n", ctrlKey: true, altKey: true };
+    expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", windows), false)).toBe(true);
+    expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { ...windows, modifierAltGraph: true }), false)).toBe(false);
   });
 });

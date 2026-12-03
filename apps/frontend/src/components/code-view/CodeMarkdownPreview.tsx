@@ -1,8 +1,17 @@
 import { Fragment, useMemo, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import { IconButton } from "../IconButton";
+import "./markdown-content.css";
 
 const MAX_INLINE_DEPTH = 6;
+const MAX_QUOTE_DEPTH = 16;
+
+interface MarkdownRenderOptions {
+  allowRemoteImages: boolean;
+  headingPrefix?: string;
+}
+
+const defaultRenderOptions: MarkdownRenderOptions = { allowRemoteImages: true };
 
 function safeHref(raw: string): string | undefined {
   const trimmed = raw.trim();
@@ -39,7 +48,7 @@ function slugifyHeading(text: string): string {
     .replace(/\s+/g, "-");
 }
 
-function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
+function renderInline(text: string, keyPrefix: string, options: MarkdownRenderOptions, depth = 0): ReactNode[] {
   if (depth >= MAX_INLINE_DEPTH || !text) return [text];
   const nodes: ReactNode[] = [];
   let cursor = 0;
@@ -75,7 +84,7 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
         if (closeParen !== -1) {
           const alt = text.slice(cursor + 2, closeBracket);
           const rawUrl = text.slice(closeBracket + 2, closeParen).split(/\s+/)[0] ?? "";
-          const src = safeImageSrc(rawUrl);
+          const src = options.allowRemoteImages ? safeImageSrc(rawUrl) : undefined;
           if (src) {
             nodes.push(
               <img key={`${keyPrefix}-img-${tokenIndex++}`} src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />,
@@ -97,8 +106,10 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
           const rawUrl = text.slice(closeBracket + 2, closeParen).split(/\s+/)[0] ?? "";
-          const href = safeHref(rawUrl);
-          const children = renderInline(label, `${keyPrefix}-l-${tokenIndex}`, depth + 1);
+          const safeLink = safeHref(rawUrl);
+          const href = safeLink?.startsWith("#") && options.headingPrefix
+            ? `#${options.headingPrefix}${safeLink.slice(1)}` : safeLink;
+          const children = renderInline(label, `${keyPrefix}-l-${tokenIndex}`, options, depth + 1);
           if (href) {
             const external = !href.startsWith("#");
             nodes.push(
@@ -126,7 +137,7 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
       const close = text.indexOf(marker, cursor + 2);
       if (close !== -1) {
         const inner = text.slice(cursor + 2, close);
-        nodes.push(<strong key={`${keyPrefix}-b-${tokenIndex++}`}>{renderInline(inner, `${keyPrefix}-bi-${tokenIndex}`, depth + 1)}</strong>);
+        nodes.push(<strong key={`${keyPrefix}-b-${tokenIndex++}`}>{renderInline(inner, `${keyPrefix}-bi-${tokenIndex}`, options, depth + 1)}</strong>);
         cursor = close + 2;
         continue;
       }
@@ -137,7 +148,7 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
       const close = text.indexOf("~~", cursor + 2);
       if (close !== -1) {
         const inner = text.slice(cursor + 2, close);
-        nodes.push(<del key={`${keyPrefix}-d-${tokenIndex++}`}>{renderInline(inner, `${keyPrefix}-di-${tokenIndex}`, depth + 1)}</del>);
+        nodes.push(<del key={`${keyPrefix}-d-${tokenIndex++}`}>{renderInline(inner, `${keyPrefix}-di-${tokenIndex}`, options, depth + 1)}</del>);
         cursor = close + 2;
         continue;
       }
@@ -149,7 +160,7 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
       const close = text.indexOf(marker, cursor + 1);
       if (close !== -1 && text[close - 1] !== " ") {
         const inner = text.slice(cursor + 1, close);
-        nodes.push(<em key={`${keyPrefix}-i-${tokenIndex++}`}>{renderInline(inner, `${keyPrefix}-ii-${tokenIndex}`, depth + 1)}</em>);
+        nodes.push(<em key={`${keyPrefix}-i-${tokenIndex++}`}>{renderInline(inner, `${keyPrefix}-ii-${tokenIndex}`, options, depth + 1)}</em>);
         cursor = close + 1;
         continue;
       }
@@ -235,7 +246,7 @@ function isBlockStart(lines: string[], index: number): boolean {
   return false;
 }
 
-function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: string) => void, copyLabel: string): ReactNode[] {
+function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: string) => void, copyLabel: string, options = defaultRenderOptions, quoteDepth = 0): ReactNode[] {
   const blocks: ReactNode[] = [];
   let i = 0;
 
@@ -284,8 +295,9 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
     if (headingMatch) {
       const level = headingMatch[1].length;
       const content = headingMatch[2] ?? "";
-      const id = slugifyHeading(content) || undefined;
-      const children = renderInline(content, `${keyPrefix}-h-${i}`);
+      const slug = slugifyHeading(content);
+      const id = slug ? `${options.headingPrefix ?? ""}${slug}` : undefined;
+      const children = renderInline(content, `${keyPrefix}-h-${i}`, options);
       const key = `${keyPrefix}-heading-${i}`;
       if (level === 1) blocks.push(<h1 key={key} id={id}>{children}</h1>);
       else if (level === 2) blocks.push(<h2 key={key} id={id}>{children}</h2>);
@@ -305,7 +317,7 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
     }
 
     // Blockquote
-    if (/^\s{0,3}>\s?/.test(line)) {
+    if (quoteDepth < MAX_QUOTE_DEPTH && /^\s{0,3}>\s?/.test(line)) {
       const quoteLines: string[] = [];
       const start = i;
       while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
@@ -314,7 +326,7 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
       }
       blocks.push(
         <blockquote key={`${keyPrefix}-bq-${start}`}>
-          {renderBlocks(quoteLines, `${keyPrefix}-bq-${start}`, onCopyCode, copyLabel)}
+          {renderBlocks(quoteLines, `${keyPrefix}-bq-${start}`, onCopyCode, copyLabel, options, quoteDepth + 1)}
         </blockquote>,
       );
       continue;
@@ -339,7 +351,7 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
                 <tr>
                   {headers.map((cell, col) => (
                     <th key={col} style={alignments[col] ? { textAlign: alignments[col] } : undefined}>
-                      {renderInline(cell, `${keyPrefix}-th-${start}-${col}`)}
+                      {renderInline(cell, `${keyPrefix}-th-${start}-${col}`, options)}
                     </th>
                   ))}
                 </tr>
@@ -350,7 +362,7 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
                     <tr key={rowIndex}>
                       {headers.map((_, col) => (
                         <td key={col} style={alignments[col] ? { textAlign: alignments[col] } : undefined}>
-                          {renderInline(row[col] ?? "", `${keyPrefix}-td-${start}-${rowIndex}-${col}`)}
+                          {renderInline(row[col] ?? "", `${keyPrefix}-td-${start}-${rowIndex}-${col}`, options)}
                         </td>
                       ))}
                     </tr>
@@ -397,7 +409,7 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
           {item.checked !== undefined && (
             <input type="checkbox" checked={item.checked} readOnly tabIndex={-1} aria-hidden="true" />
           )}
-          <span>{renderInline(item.text, `${keyPrefix}-li-${start}-${idx}`)}</span>
+          <span>{renderInline(item.text, `${keyPrefix}-li-${start}-${idx}`, options)}</span>
         </li>
       ));
       blocks.push(
@@ -422,12 +434,12 @@ function renderBlocks(lines: string[], keyPrefix: string, onCopyCode: (text: str
     blocks.push(
       <p key={`${keyPrefix}-p-${start}`}>
         {paraLines.map((paraLine, idx) => {
-          const hardBreak = / {2}$|\\$/.test(paraLine);
-          const clean = hardBreak ? paraLine.replace(/(?: {2}|\\)$/, "") : paraLine;
+          const newline = idx < paraLines.length - 1;
+          const clean = newline ? paraLine.replace(/(?: {2}|\\)$/, "") : paraLine;
           return (
             <Fragment key={idx}>
-              {idx > 0 && (hardBreak ? <br /> : " ")}
-              {renderInline(clean, `${keyPrefix}-p-${start}-${idx}`)}
+              {renderInline(clean, `${keyPrefix}-p-${start}-${idx}`, options)}
+              {newline && (clean.length < paraLine.length ? <br /> : " ")}
             </Fragment>
           );
         })}
@@ -442,17 +454,21 @@ export function MarkdownContent({
   text,
   onCopy,
   className = "",
+  allowRemoteImages = true,
+  headingPrefix,
 }: {
   text: string;
   onCopy: (text: string) => void;
   className?: string;
+  allowRemoteImages?: boolean;
+  headingPrefix?: string;
 }) {
   const { t } = useI18n();
   const copyLabel = t("codeReview.copy");
   const normalized = text.replace(/\r\n?/g, "\n");
   const rendered = useMemo(
-    () => renderBlocks(normalized.split("\n"), "md", onCopy, copyLabel),
-    [normalized, onCopy, copyLabel],
+    () => renderBlocks(normalized.split("\n"), "md", onCopy, copyLabel, { allowRemoteImages, headingPrefix }),
+    [normalized, onCopy, copyLabel, allowRemoteImages, headingPrefix],
   );
   return (
     <div className={`code-review-markdown-content ${className}`.trim()}>

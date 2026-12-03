@@ -33,8 +33,8 @@ use super::{
     MergeAction, PortableConnection, PreviewRow, SyncError,
     entity_codec::{
         LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
-        entity_kind_enabled, is_valid_remote_entity, stage_entity_delete, stage_entity_upsert,
-        summarize_entity, target_database_type_is_sqlite,
+        entity_enabled, is_global_note_entity, is_valid_remote_entity, stage_entity_delete,
+        stage_entity_upsert, summarize_entity, target_database_type_is_sqlite,
     },
     envelope::{
         COMPACT_DELTA_BYTES_THRESHOLD, COMPACT_DELTA_COUNT_THRESHOLD, ConflictCopyPayload,
@@ -213,6 +213,12 @@ pub struct FolderRuntime {
     status: RwLock<FolderStatus>,
     default_scope: RwLock<SyncScope>,
     default_conflict_strategy: RwLock<SyncConflictStrategy>,
+}
+
+impl FolderRuntime {
+    pub(crate) async fn lock_note_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
 }
 
 async fn load_binding(store: &LocalSnapshotStore) -> Result<Option<FolderBinding>, SyncError> {
@@ -772,7 +778,7 @@ fn build_outbound_changes(
     // Never tombstone out-of-scope or deferred entities (`local_ref_id.is_none()`) or live `agent_run`
     // records omitted only because of the per-repo cap.
     for ((kind, entity_id), state) in entity_states {
-        if !entity_kind_enabled(*kind, binding.scope)
+        if !entity_enabled(*kind, entity_id, binding.scope)
             || state.base_deleted
             || state.local_ref_id.is_none()
             || pending_keys.contains(&(*kind, entity_id.clone()))
@@ -829,7 +835,7 @@ fn build_outbound_changes(
         let Some(kind) = EntityKind::parse(kind_str) else {
             continue;
         };
-        if !entity_kind_enabled(kind, binding.scope)
+        if !entity_enabled(kind, entity_id, binding.scope)
             || pending_keys.contains(&(kind, entity_id.to_owned()))
         {
             continue;
@@ -1048,7 +1054,7 @@ async fn sync_cycle(
             {
                 continue;
             }
-            if !entity_kind_enabled(change.kind, binding.scope) {
+            if !entity_enabled(change.kind, &change.entity_id, binding.scope) {
                 out_of_scope_grouped
                     .entry((change.kind, change.entity_id.clone()))
                     .or_default()
@@ -1081,7 +1087,7 @@ async fn sync_cycle(
             .collect();
         for ((kind, entity_id), state) in &entity_states {
             let group_key = (entity_kind_priority(*kind), *kind, entity_id.clone());
-            if !entity_kind_enabled(*kind, binding.scope)
+            if !entity_enabled(*kind, entity_id, binding.scope)
                 || state.base_deleted
                 || state.local_ref_id.is_some()
                 || open_review_keys.contains(&(*kind, entity_id.clone()))
@@ -1838,7 +1844,7 @@ fn build_setup_preview_rows(
     let mut extra_rows = Vec::new();
     let mut grouped: BTreeMap<(u8, EntityKind, String), Vec<EntityChange>> = BTreeMap::new();
     for change in changes {
-        if !entity_kind_enabled(change.kind, scope) {
+        if !entity_enabled(change.kind, &change.entity_id, scope) {
             continue;
         }
         grouped
@@ -2464,13 +2470,22 @@ async fn resolve_sync_pending_reviews_locked(
                 {
                     return Err(SyncError::InvalidSelection);
                 }
-                // Keep original local entity AND create a cleanly renamed independent copy of remote.
                 if let Some(remote_payload) = &review.remote_payload
-                    && let Some((copy_id, copy_payload)) = build_keep_both_copy(
-                        review.entity_kind,
-                        remote_payload,
-                        &review.remote_device_name,
-                    )
+                    && let Some((copy_id, copy_payload)) =
+                        if is_global_note_entity(review.entity_kind, &review.entity_id) {
+                            let local = current_local
+                                .get(&(review.entity_kind, review.entity_id.clone()))
+                                .map(|(_, payload)| payload)
+                                .or(review.local_payload.as_ref());
+                            merge_global_note_versions(local, remote_payload)
+                                .map(|payload| (review.entity_id.clone(), payload))
+                        } else {
+                            build_keep_both_copy(
+                                review.entity_kind,
+                                remote_payload,
+                                &review.remote_device_name,
+                            )
+                        }
                 {
                     let strict_new_assessment = SecurityAssessment {
                         action: SecurityAction::AutoApplySafe,
@@ -2527,6 +2542,27 @@ async fn resolve_sync_pending_reviews_locked(
         .map_err(|_| SyncError::Unavailable)?;
 
     sync_cycle(runtime, store, app_handle).await
+}
+
+fn merge_global_note_versions(
+    local: Option<&serde_json::Value>,
+    remote: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let remote_text = remote.pointer("/payload/markdown")?.as_str()?;
+    let local_text = local
+        .and_then(|value| value.pointer("/payload/markdown"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let markdown = if local_text.trim().is_empty() {
+        remote_text.to_owned()
+    } else if remote_text.trim().is_empty() || local_text == remote_text {
+        local_text.to_owned()
+    } else {
+        format!("{local_text}\n\n---\n\n{remote_text}")
+    };
+    let mut merged = remote.clone();
+    *merged.pointer_mut("/payload/markdown")? = serde_json::Value::String(markdown);
+    Some(merged)
 }
 
 /// Compatibility preview command summarizing current pending review items.
@@ -3010,6 +3046,9 @@ fn _keep_sqlite_helper_used(val: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection_sync::entity_codec::{
+        GLOBAL_NOTE_ENTITY_TYPE, GLOBAL_NOTE_RECORD_KEY, GLOBAL_NOTE_SCOPE_KEY,
+    };
     use schema_model::{ConnectionSecurity, DatabaseType, SslMode};
     use semantic_model::SavedView;
     use snapshot_store::UpsertWorkspaceRecord;
@@ -3078,6 +3117,123 @@ mod tests {
         );
         write_immutable_file(&catalog.root, &name, sealed.as_deref().unwrap()).unwrap();
         manifest
+    }
+
+    async fn write_note(store: &LocalSnapshotStore, markdown: &str) {
+        store
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: GLOBAL_NOTE_ENTITY_TYPE.into(),
+                scope_key: GLOBAL_NOTE_SCOPE_KEY.into(),
+                record_key: GLOBAL_NOTE_RECORD_KEY.into(),
+                workspace_id: None,
+                owner_id: None,
+                visibility: None,
+                status: None,
+                payload_json: serde_json::json!({ "markdown": markdown }).to_string(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn note_documents(store: &LocalSnapshotStore) -> Vec<String> {
+        store
+            .list_workspace_records(
+                Some(GLOBAL_NOTE_ENTITY_TYPE),
+                Some(GLOBAL_NOTE_SCOPE_KEY),
+                false,
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| {
+                let payload: Value = serde_json::from_str(&record.payload_json).unwrap();
+                payload["markdown"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn global_note_sync_is_independent_and_keep_both_preserves_one_document() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(directory.path());
+        let note_scope = SyncScope {
+            global_note: true,
+            ..SyncScope::default()
+        };
+        let records_scope = SyncScope {
+            workspace_records: true,
+            ..SyncScope::default()
+        };
+        let (store_a, runtime_a, _) =
+            init_device(directory.path(), "A", &manifest, note_scope).await;
+        let (store_b, runtime_b, _) =
+            init_device(directory.path(), "B", &manifest, records_scope).await;
+
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "saved_query".into(),
+                scope_key: "fixture".into(),
+                record_key: "query".into(),
+                workspace_id: None,
+                owner_id: None,
+                visibility: None,
+                status: None,
+                payload_json: r#"{"sql":"SELECT 1"}"#.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        write_note(&store_a, "# Shared seed").await;
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        assert!(note_documents(&store_b).await.is_empty());
+        assert!(
+            store_b
+                .list_workspace_records(Some("saved_query"), None, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut binding = load_binding(&store_b).await.unwrap().unwrap();
+        binding.scope = note_scope;
+        store_b
+            .save_sync_folder_binding(&serde_json::to_string(&binding).unwrap())
+            .await
+            .unwrap();
+        sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        assert_eq!(note_documents(&store_b).await, ["# Shared seed"]);
+
+        write_note(&store_a, "# Edit on A").await;
+        write_note(&store_b, "# Edit on B").await;
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        let status = sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        assert_eq!(status.pending, 1);
+        let reviews =
+            load_pending_reviews_parsed(&store_b.list_sync_pending_reviews().await.unwrap());
+        resolve_sync_pending_reviews_locked(
+            vec![SyncReviewResolution {
+                review_id: reviews[0].review_id.clone(),
+                decision: ReviewDecision::KeepBoth,
+            }],
+            None,
+            &store_b,
+            &runtime_b,
+        )
+        .await
+        .unwrap();
+        let merged = "# Edit on B\n\n---\n\n# Edit on A";
+        assert_eq!(note_documents(&store_b).await, [merged]);
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        assert_eq!(note_documents(&store_a).await, [merged]);
+
+        write_note(&store_a, "").await;
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        assert_eq!(note_documents(&store_b).await, [""]);
     }
 
     #[tokio::test]

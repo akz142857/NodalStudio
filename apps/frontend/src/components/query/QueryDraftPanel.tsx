@@ -774,7 +774,7 @@ export function QueryDraftPanel({
                       <span>{bt("business.you")}</span>
                       <p>{turn.userText}</p>
                     </div>
-                    <div className="query-assistant-message">
+                    <div className="query-assistant-message" data-note-source>
                       <div className="query-assistant-label">
                         <ActionIcon name="ai" />
                         <span>Nodal Studio</span>

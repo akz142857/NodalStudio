@@ -2252,7 +2252,7 @@ export function AgentsWorkspace({
                                 <div className="agents-chat-bubble-user">
                                   <p>{run.prompt}</p>
                                 </div>
-                                <div className="agents-chat-bubble-assistant" data-status={run.status}>
+                                <div className="agents-chat-bubble-assistant" data-status={run.status} data-note-source>
                                   {showInlineStatus && (
                                     <div className="agents-chat-assistant-meta">
                                       <span className="agents-chat-status-dot" data-status={run.status} aria-hidden="true" />

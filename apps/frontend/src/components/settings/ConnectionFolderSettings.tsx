@@ -28,6 +28,7 @@ const defaultScope: ConnectionSyncScope = {
   modelViews: true,
   modelRelationships: true,
   workspaceRecords: false,
+  globalNote: false,
 };
 
 export function ConnectionFolderSettings({
@@ -433,6 +434,13 @@ export function ConnectionFolderSettings({
         checked={scope.workspaceRecords ?? false}
         disabled={busy}
         onChange={(checked) => updateScope("workspaceRecords", checked)}
+      />
+      <ToggleRow
+        label={t("globalNote.syncSetting")}
+        description={t("globalNote.syncSettingDescription")}
+        checked={scope.globalNote ?? false}
+        disabled={busy}
+        onChange={(checked) => updateScope("globalNote", checked)}
       />
       <SelectRow
         label={t("connectionFolder.conflictStrategy")}
