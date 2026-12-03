@@ -1,3 +1,5 @@
+import { PersonalAliasSettings } from "./settings/PersonalAliasSettings";
+import { resetLocalAdaptation } from "../platform/local-adaptation";
 import { AiReplyPreferences } from "./settings/AiReplyPreferences";
 import { AgentModelConnectionsSettings } from "./settings/AgentModelConnectionsSettings";
 import { Button } from "../design-system/Button";
@@ -108,6 +110,7 @@ type SettingsPageProps = {
   activeConnectionId?: string;
   activeSourceId?: string;
   activeDatabase?: DatabaseInfo;
+  personalAliasesAvailable?: boolean;
   connectionFolderStatus?: ConnectionFolderStatus;
   onConnectionFolderStatus?: (status: ConnectionFolderStatus) => void;
   connectionFolderMergeError?: ConnectionSyncErrorMessage;
@@ -139,6 +142,7 @@ function SettingsContent({
   activeConnectionId,
   activeSourceId,
   activeDatabase,
+  personalAliasesAvailable,
   connectionFolderStatus,
   onConnectionFolderStatus,
   connectionFolderMergeError,
@@ -775,7 +779,7 @@ function SettingsContent({
               </SettingsGroup>
               <SettingsGroup title={t("settings.diskUsage")}>
               <NumberRow label={t("settings.storageWarning")} value={app.history.storageWarningMegabytes} min={128} max={102400} unit="MB" onChange={(storageWarningMegabytes) => void saveApp({ ...app, history: { ...app.history, storageWarningMegabytes } })} />
-              <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => setStorageUsage(await platform.getStorageUsage()))}>{t("settings.viewStorageUsage")}</Button><Button type="button" onClick={() => void runOperation(async () => { const cleared = await platform.clearRegenerableCache(); setOperationMessage(cleared ? t("settings.clearedCacheRecords", { value0: cleared }) : t("settings.noRegenerableCacheIsCurrentlyStored")); })}>{t("settings.clearCache")}</Button><Button type="button" onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.clearSavedCanvasLayoutsSnapshotsAndSemanticsWill"))) return; await platform.clearLayouts(activeSourceId); setStorageUsage(await platform.getStorageUsage()); })}>{t("settings.clearLayouts")}</Button><Button type="button" onClick={() => void runOperation(async () => { const info = await platform.getDiagnosticInfo(); setDiagnosticInfo(info); setOperationMessage(t("settings.localDatabaseDirectory", { value0: info.dataDirectory })); })}>{t("settings.showLocalDatabaseLocation")}</Button></div>
+              <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => setStorageUsage(await platform.getStorageUsage()))}>{t("settings.viewStorageUsage")}</Button><Button type="button" onClick={() => void runOperation(async () => { const cleared = await resetLocalAdaptation(); setOperationMessage(cleared ? t("settings.clearedCacheRecords", { value0: cleared }) : t("settings.noRegenerableCacheIsCurrentlyStored")); })}>{t("settings.clearCache")}</Button><Button type="button" onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.clearSavedCanvasLayoutsSnapshotsAndSemanticsWill"))) return; await platform.clearLayouts(activeSourceId); setStorageUsage(await platform.getStorageUsage()); })}>{t("settings.clearLayouts")}</Button><Button type="button" onClick={() => void runOperation(async () => { const info = await platform.getDiagnosticInfo(); setDiagnosticInfo(info); setOperationMessage(t("settings.localDatabaseDirectory", { value0: info.dataDirectory })); })}>{t("settings.showLocalDatabaseLocation")}</Button></div>
               {storageUsage ? <StorageUsageCard usage={storageUsage} /> : null}
               </SettingsGroup>
               <SettingsGroup title={t("settings.portableBackups")}>
@@ -916,6 +920,17 @@ function SettingsContent({
               <SelectRow label={t("settings.logLevel")} value={app.privacy.logLevel} onChange={(logLevel) => void saveApp({ ...app, privacy: { ...app.privacy, logLevel: logLevel as AppSettings["privacy"]["logLevel"] } })} options={[['error',t("settings.error")],['warn',t("settings.warning")],['info',t("settings.info")],['debug',t("settings.debug")]]} />
               <NumberRow label={t("settings.logRetention")} value={app.privacy.logRetentionDays} min={1} max={365} unit={t("settings.days")} onChange={(logRetentionDays) => void saveApp({ ...app, privacy: { ...app.privacy, logRetentionDays } })} />
               </SettingsGroup>
+              {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.localAdaptation")}>
+                <ToggleRow label={t("settings.localAdaptationEnabled")} description={t("settings.localAdaptationDescription")}
+                  checked={app.privacy.localAdaptation} onChange={(localAdaptation) => void saveApp((current) => ({ ...current, privacy: { ...current.privacy, localAdaptation } }))} />
+                <Button type="button" onClick={() => void runOperation(async () => {
+                  await resetLocalAdaptation();
+                  setOperationMessage(t("settings.localAdaptationCleared"));
+                })}>{t("settings.resetLocalAdaptation")}</Button>
+              </SettingsGroup>}
+              {personalAliasesAvailable && <SettingsGroup title={t("settings.personalSearchAliases")}>
+                <PersonalAliasSettings profiles={dataSources} platform={platform} activeSourceId={activeSourceId} />
+              </SettingsGroup>}
               <ExternalCapabilities isMas={isMas} showTeamCloudSync={showTeamCloudSync} app={app} source={source} access={externalAccess} dateTimeFormat={app.general.dateTimeFormat} />
               <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => { setSecurityStatus(await platform.getSecurityStatus(activeSourceId)); setExternalAccess(await platform.listExternalAccess()); })}>{t("settings.runLocalSecurityAudit")}</Button></div>
               {securityStatus ? <SecurityStatusCard status={securityStatus} /> : null}

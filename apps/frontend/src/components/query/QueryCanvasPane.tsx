@@ -71,7 +71,7 @@ function CanvasBody({
 
   const [visibleLimit, setVisibleLimit] = useState(5);
   const [selectedTableIds, setSelectedTableIds] = useState<string[]>([]);
-  const [editableBrief, setEditableBrief] = useState(turn?.draftGoalBrief ?? turn?.userText ?? "");
+  const [briefEdit, setBriefEdit] = useState<{ requestId?: string; text: string }>();
   const [rememberSession, setRememberSession] = useState(true);
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [fullTable, setFullTable] = useState<{ resultId: string; focusRowIndex?: number }>();
@@ -121,7 +121,9 @@ function CanvasBody({
   const draftDisabled = !canDraftSql || !configured || !latest || isStaleSnapshot || turn.semanticBinding !== semanticBinding
     || !turn.draftContext || Boolean(validateDraftContext(snapshot, semantics, settings, turn.draftContext, domainId, bt));
 
-  const briefDirty = editableBrief.trim() !== (turn.draftGoalBrief ?? turn.userText).trim();
+  const requestText = turn.remote.requestText ?? turn.draftGoalBrief ?? turn.userText;
+  const editableBrief = briefEdit && briefEdit.requestId === turn.remote.requestId ? briefEdit.text : requestText;
+  const briefDirty = editableBrief.trim() !== requestText.trim();
 
   return (
     <section className="query-canvas-pane" aria-label={bt("agent.canvasRegion")}>
@@ -470,14 +472,14 @@ function CanvasBody({
                 />
                 <span>{bt("agent.autoSendSession")}</span>
               </label>
-              <p className="query-canvas-hint" role="status">{bt("agent.previewPendingNotice")}</p>
+              <p className="query-canvas-hint" role="status">{bt(turn.personalAliasUsed ? "searchAlias.notSent" : "agent.previewPendingNotice")}</p>
               <label className="query-goal-brief-editor">
                 <span>{bt("agent.goalBriefLabel")}</span>
                 <textarea
                   rows={3}
                   maxLength={2000}
                   value={editableBrief}
-                  onChange={(e) => setEditableBrief(e.target.value)}
+                  onChange={(e) => setBriefEdit({ requestId: turn.remote.requestId, text: e.target.value })}
                 />
               </label>
               {briefDirty ? (

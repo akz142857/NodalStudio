@@ -2,6 +2,9 @@ import type { DatabaseSnapshot, ObjectKey, SemanticBundle, TableDefinition } fro
 import { matchingOntologyDefinitions, type ConfirmedDefinition } from "../../platform/ontology-types";
 import { discoverTables, extractChineseTerms, extractQueryTerms, objectId, objectLabel } from "../../graph/business-discovery";
 
+import { localDiscoveryOrder } from "../../graph/personalized-discovery";
+import type { PersonalAlias } from "../../platform/search-aliases";
+
 export type AgentTaskKind =
   | "find_tables"
   | "inspect_schema"
@@ -22,6 +25,8 @@ export interface RouteOptions {
   pinnedTables?: ObjectKey[];
   explicitAction?: AgentTaskKind;
   ontologyEntries?: readonly ConfirmedDefinition[];
+  personalAliases?: readonly PersonalAlias[];
+  tableScores?: ReadonlyMap<string, number>;
   /** True when the active turn is awaiting clarification answers on a SQL draft. */
   answeringSqlClarification?: boolean;
 }
@@ -85,7 +90,7 @@ export function routeAgentQuestion(options: RouteOptions): RouteDecision {
   const {
     snapshot, semantics, includeComments, includeConfirmedSemantics, domainId = "",
     question, activeTopic, boundTables = [], pinnedTables = [], explicitAction,
-    ontologyEntries = [], answeringSqlClarification = false,
+    ontologyEntries = [], personalAliases = [], tableScores, answeringSqlClarification = false,
   } = options;
   const trimmed = question.trim();
   const allTables = snapshot.schemas.flatMap((s) => s.tables);
@@ -106,6 +111,12 @@ export function routeAgentQuestion(options: RouteOptions): RouteDecision {
   }
 
   const explicitTables = findExplicitTables(snapshot, trimmed);
+  function localCandidates(search: string) {
+    const base = discoverTables(snapshot, search, semantics.domainGroups, includeComments, domainId, [], includeConfirmedSemantics ? semantics.knowledge : []);
+    const domain = domainId ? semantics.domainGroups.find((item) => item.id === domainId && item.sourceId === snapshot.sourceId) : undefined;
+    return localDiscoveryOrder(snapshot, search, base, personalAliases, tableScores ?? new Map(),
+      domainId ? new Set(domain?.tableKeys.map(objectId)) : undefined);
+  }
   const hasSchemaCue = SCHEMA_INTENT.test(trimmed);
   const hasRelationCue = RELATION_INTENT.test(trimmed);
   const hasFindCue = FIND_TABLES_INTENT.test(trimmed);
@@ -167,8 +178,12 @@ export function routeAgentQuestion(options: RouteOptions): RouteDecision {
       resolved = resolveKeys(boundTables);
     }
     if (!resolved.length) {
-      const candidates = discoverTables(snapshot, searchQuery, semantics.domainGroups, includeComments, domainId, [], includeConfirmedSemantics ? semantics.knowledge : []);
-      if (candidates.length === 1 || (candidates.length > 1 && candidates[0].tableNameScore > 0 && candidates[0].score > candidates[1].score * 1.4)) {
+      const candidates = localCandidates(searchQuery);
+      const aliases = candidates.filter((candidate) => candidate.personalAlias);
+      if (aliases.length === 1) {
+        resolved = [aliases[0].table];
+      } else if (aliases.length === 0 && (candidates.length === 1
+        || (candidates.length > 1 && candidates[0].tableNameScore > 0 && candidates[0].score > candidates[1].score * 1.4))) {
         resolved = [candidates[0].table];
       }
     }
@@ -186,7 +201,7 @@ export function routeAgentQuestion(options: RouteOptions): RouteDecision {
     let resolved = explicitTables;
     if (resolved.length < 2) {
       // Try finding tables from the query text (e.g. "订单和明细怎么关联")
-      const candidates = discoverTables(snapshot, searchQuery, semantics.domainGroups, includeComments, domainId, [], includeConfirmedSemantics ? semantics.knowledge : []);
+      const candidates = localCandidates(searchQuery);
       const merged = [...resolved];
       for (const c of candidates) {
         if (!merged.some((t) => objectId(t.key) === objectId(c.table.key))) merged.push(c.table);

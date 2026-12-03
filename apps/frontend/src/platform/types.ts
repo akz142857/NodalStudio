@@ -829,6 +829,7 @@ export type QueryErrorKind =
   | "internal";
 
 export interface ExecuteReadonlyQueryInput {
+  adaptationSnapshotId?: string;
   queryId: string;
   sourceId: string;
   sql: string;

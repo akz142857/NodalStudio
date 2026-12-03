@@ -888,3 +888,75 @@ async fn changing_reply_preferences_invalidates_the_reviewed_request() {
             .contains("Be concise")
     );
 }
+
+#[tokio::test]
+async fn personal_aliases_are_rejected_at_the_remote_preparation_boundary() {
+    let (app, mut input, settings) = fixture("https://provider.example/v1").await;
+    let source_id = settings.source_id;
+    let now = chrono::Utc::now();
+    let profile = schema_model::DataSourceProfile {
+        id: source_id,
+        display_name: "scope fixture".into(),
+        host: "fixture.example".into(),
+        port: 5432,
+        database: "fixture".into(),
+        username: "reader".into(),
+        database_type: DatabaseType::PostgreSql,
+        ssl_mode: schema_model::SslMode::Require,
+        security: schema_model::ConnectionSecurity::default(),
+        sqlite: None,
+        connection_sync: None,
+        server_source_id: None,
+        environment: None,
+        read_only_lock: true,
+        created_at: now,
+        updated_at: now,
+    };
+    app.store.save_data_source(&profile).await.unwrap();
+    let scope = crate::local_adaptation::alias_scope(&profile).unwrap();
+    let word = "达人商品";
+    let table = r#"["public","orders"]"#;
+    let key = format!(
+        "{}:{}",
+        &crate::local_adaptation::sha256(word)[..32],
+        &crate::local_adaptation::sha256(table)[..32]
+    );
+    let row = snapshot_store::UpsertWorkspaceRecord {
+        id: None,
+        entity_type: "search_alias".into(),
+        scope_key: scope,
+        record_key: key,
+        workspace_id: Some("personal".into()),
+        owner_id: None,
+        visibility: Some("personal".into()),
+        status: None,
+        external_ref_json: None,
+        payload_json: serde_json::json!({"alias":word, "normalizedAlias":word, "tableKey":table,
+            "enabled":true, "sourceDisplayName":"fixture"})
+        .to_string(),
+    };
+    app.store.write_search_aliases(&[row], None).await.unwrap();
+
+    input.task.question = "统计达人商品".into();
+    assert!(
+        prepare(&app, input.clone())
+            .await
+            .err()
+            .unwrap()
+            .contains("personal alias")
+    );
+    input.task.question = "Count the selected table".into();
+    input.reply_language = Some(ReplyLanguage {
+        current_question: "统计达人商品".into(),
+        ui_locale: ReplyLocale::Chinese,
+    });
+    assert!(
+        prepare(&app, input.clone())
+            .await
+            .err()
+            .unwrap()
+            .contains("personal alias")
+    );
+    input.reply_language.as_mut().unwrap().current_question = "统计所选表".into();
+    assert!(prepare(&app, input).await.is_ok());
+}

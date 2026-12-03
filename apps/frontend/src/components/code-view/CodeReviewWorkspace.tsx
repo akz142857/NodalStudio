@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import { LocalAdaptationEnabled, recordAdaptation } from "../../platform/local-adaptation";
+import { useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -928,6 +929,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   setShowProjects: (open: boolean) => void;
 }) {
   const { t, formatNumber } = useI18n();
+  const adaptFiles = useContext(LocalAdaptationEnabled);
+  function learnFileAccess(path: string) {
+    if (adaptFiles && !path.startsWith("\0")) recordAdaptation({ type: "repository", repoKey: project.key }, "file", path);
+  }
   const client = useQueryClient();
   const canCompare = project.git === "ready" || project.git === "noBaseline";
   const [remembered] = useState(() => reviewContexts.get(api)?.get(project.key));
@@ -1811,6 +1816,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       }
       client.setQueryData(codeReviewKeys.file(project.id, path, false), source);
       setArrival({ key: path, destination: { position: match, match: match.matched } });
+      learnFileAccess(path);
       open(path, "source");
     } catch {
       if (version === definitionVersion.current) setNotice(t("codeReview.fileFailed"));
@@ -2769,7 +2775,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
               <DirectoryTree api={api} project={project} path="" active={active}
                 focusedKey={focusedTreeKey} onFocusRow={setFocusedTreeKey}
-                onOpen={(path, mode, options) => open(path, mode, undefined, options)} onFileMenu={fileMenu}
+                onOpen={(path, mode, options) => { learnFileAccess(path); open(path, mode, undefined, options); }} onFileMenu={fileMenu}
                 onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
                 compact={compactFolders ? showHidden ? "all" : "visible" : undefined}
                 changedPaths={changedPaths} expanded={expanded} onToggle={(paths) => setExpanded((current) => {
@@ -2979,12 +2985,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </div>
       </div>
     </ModalSurface>}
-    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} visible={Boolean(quickOpen)} anchor={searchAnchor}
+    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} repoKey={project.key} visible={Boolean(quickOpen)} anchor={searchAnchor}
       searchVersion={searchVersion}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
       onRevealInFinder={revealEntry}
       recent={quickOpenRecent} untracked={quickOpenUntracked} unavailable={quickOpenUnavailable}
       onOpen={(path, position) => {
+        learnFileAccess(path);
         if (position) setArrival({ key: path, destination: { position } });
         else pendingFocus.current = "tab";
         open(path, "source");

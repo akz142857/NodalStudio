@@ -92,6 +92,7 @@ mod export_file;
 mod git_readiness;
 mod github_releases;
 mod knowledge;
+mod local_adaptation;
 mod ontology;
 mod postgres_export;
 mod purchase;
@@ -2493,8 +2494,16 @@ pub fn run() {
             .map_err(std::io::Error::other)?;
             let store =
                 tauri::async_runtime::block_on(LocalSnapshotStore::open_path(database_path))?;
-            let initial_offline = tauri::async_runtime::block_on(effective_settings(&store, None))
+            let initial_settings = tauri::async_runtime::block_on(effective_settings(&store, None));
+            let initial_offline = initial_settings
+                .as_ref()
                 .is_ok_and(|settings| settings.app.privacy.offline_mode);
+            let adaptation_enabled =
+                initial_settings.is_ok_and(|settings| settings.app.privacy.local_adaptation);
+            app.manage(local_adaptation::LocalAdaptation::new(
+                &cache_dir,
+                adaptation_enabled,
+            ));
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
             sessions.start_reaper();
@@ -2764,6 +2773,13 @@ pub fn run() {
                 get_storage_usage,
                 clear_layouts,
                 clear_regenerable_cache,
+                local_adaptation::adaptation_record,
+                local_adaptation::adaptation_signals,
+                local_adaptation::adaptation_forget,
+                commands::search_aliases::list_search_aliases,
+                commands::search_aliases::save_search_alias,
+                commands::search_aliases::delete_search_alias,
+                commands::search_aliases::copy_search_aliases,
                 rename_data_source,
                 duplicate_data_source,
                 preview_source_data_deletion,

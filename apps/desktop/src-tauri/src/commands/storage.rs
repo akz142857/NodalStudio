@@ -21,21 +21,27 @@ pub(crate) async fn clear_layouts(
 }
 
 #[tauri::command]
-pub(crate) const fn clear_regenerable_cache() -> u64 {
-    // Schema models are persisted as history, not cache. This remains an
-    // explicit boundary for future thumbnails or derived search indexes.
-    0
+pub(crate) async fn clear_regenerable_cache(
+    adaptation: State<'_, local_adaptation::LocalAdaptation>,
+) -> Result<u64, String> {
+    adaptation
+        .clear()
+        .await
+        .map_err(|_| "Unable to clear local usage.".into())
 }
 
 #[tauri::command]
 pub(crate) async fn delete_source_data(
     input: DeleteSourceDataInput,
     state: State<'_, AppState>,
+    adaptation: State<'_, local_adaptation::LocalAdaptation>,
 ) -> Result<u64, String> {
     if !input.selection.connection && !input.selection.history && !input.selection.semantics {
         return Err("Select at least one local data category to delete.".into());
     }
     let _operation = acquire_cloud_operation(&state, input.source_id).await?;
+    let _aliases = super::search_aliases::ALIAS_WRITES.lock().await;
+    let _adaptation = adaptation.lock().await;
     let profile = state
         .store
         .get_data_source(input.source_id)
@@ -44,13 +50,36 @@ pub(crate) async fn delete_source_data(
     let sqlite_source = profile
         .as_ref()
         .is_some_and(|p| p.database_type == DatabaseType::Sqlite);
+    let mut cleared = 0;
+    if input.selection.connection
+        && let Some(profile) = &profile
+    {
+        let parent = if let Some(id) = profile.server_source_id {
+            state
+                .store
+                .get_data_source(id)
+                .await
+                .map_err(safe_store_error)?
+        } else {
+            None
+        };
+        cleared = adaptation
+            .clear_source(profile, parent.as_ref())
+            .await
+            .unwrap_or_default();
+    }
+    let scopes = profile
+        .as_ref()
+        .map(super::search_aliases::deletion_scopes)
+        .unwrap_or_default();
     let affected = state
         .store
-        .delete_source_data(
+        .delete_source_data_with_aliases(
             input.source_id,
             input.selection.connection,
             input.selection.history,
             input.selection.semantics,
+            &scopes,
         )
         .await
         .map_err(safe_store_error)?;
@@ -63,7 +92,7 @@ pub(crate) async fn delete_source_data(
         delete_secret(KEYRING_SERVICE, input.source_id)?;
         delete_secret(connection_credentials::SSH_SERVICE, input.source_id)?;
     }
-    Ok(affected)
+    Ok(affected + cleared)
 }
 
 #[tauri::command]
@@ -193,6 +222,7 @@ pub(crate) async fn factory_reset(
     state: State<'_, AppState>,
     connection_folder: State<'_, connection_sync::folder::FolderRuntime>,
     review: State<'_, code_view::review::ReviewState>,
+    adaptation: State<'_, local_adaptation::LocalAdaptation>,
 ) -> Result<u64, String> {
     if input.confirmation != "DELETE LOCAL DATA" {
         return Err("Factory reset requires the exact confirmation phrase.".into());
@@ -219,6 +249,10 @@ pub(crate) async fn factory_reset(
         .factory_reset()
         .await
         .map_err(safe_store_error)?;
+    let cleared = adaptation.clear().await.unwrap_or_default();
+    adaptation
+        .set_enabled(AppSettings::default().privacy.local_adaptation)
+        .await;
     state.notify_offline(false);
-    Ok(affected)
+    Ok(affected + cleared)
 }

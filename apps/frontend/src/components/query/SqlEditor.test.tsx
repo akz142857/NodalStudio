@@ -5,6 +5,7 @@ import { undo } from "@codemirror/commands";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqlEditor } from "./SqlEditor";
 import type { DatabaseSnapshot } from "../../platform";
+import { reportSnapshot } from "../../test/schema-report-fixture";
 
 const writeText = vi.fn<(text: string) => Promise<void>>();
 const readText = vi.fn<() => Promise<string>>();
@@ -115,4 +116,21 @@ describe("SQL editor editing menu", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to format");
     expect(view.state.doc.toString()).toBe("select 'unterminated");
   });
+});
+
+it("keeps the CodeMirror view, cursor and undo stack when the completion catalog refreshes", () => {
+  const props = { value: "SELECT id", onChange: vi.fn(), onRun: vi.fn(), onStop: vi.fn(), executing: false, disabled: false };
+  const panel = render(<SqlEditor {...props} snapshot={reportSnapshot} />);
+  const host = panel.container.querySelector<HTMLElement>(".cm-editor")!;
+  const editor = EditorView.findFromDOM(host)!;
+  act(() => {
+    editor.dispatch({ changes: { from: 9, insert: " FROM public.orders" }, selection: { anchor: 12 }, userEvent: "input.type" });
+  });
+  const before = editor.state.doc.toString();
+  panel.rerender(<SqlEditor {...props} snapshot={{ ...reportSnapshot, id: "refreshed-catalog" }} />);
+  expect(EditorView.findFromDOM(panel.container.querySelector<HTMLElement>(".cm-editor")!)).toBe(editor);
+  expect(editor.state.selection.main.anchor).toBe(12);
+  expect(editor.state.doc.toString()).toBe(before);
+  act(() => { expect(undo(editor)).toBe(true); });
+  expect(editor.state.doc.toString()).toBe("SELECT id");
 });

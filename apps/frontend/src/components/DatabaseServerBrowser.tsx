@@ -1,4 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { serverAdaptation, textMatchTier, useAdaptation } from "../platform/local-adaptation";
 import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { useI18n } from "../i18n";
@@ -12,6 +13,7 @@ export type DatabaseCatalogResult =
   | { state: "ready"; databases: string[] }
   | { state: "error"; failure: ReturnType<typeof connectionFailure> };
 
+const emptyDatabases: readonly string[] = [];
 const mysqlSystemDatabases = new Set(["information_schema", "mysql", "performance_schema", "sys"]);
 
 export function DatabaseServerBrowser({ server, platform, loadCatalog, startCreating = false, firstSelection = false, globalReadOnly = false, onOpenStart, onOpen, onClose }: {
@@ -49,9 +51,12 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
   const busy = activity !== undefined;
   const loading = catalog.state === "loading";
   const postgres = server.databaseType === "postgreSql";
-  const databases = catalog.state === "ready" ? catalog.databases : [];
+  const databases = catalog.state === "ready" ? catalog.databases : emptyDatabases;
   const search = query.trim().toLowerCase();
-  const visible = search ? databases.filter((name) => name.toLowerCase().includes(search)) : databases;
+  const { scores } = useAdaptation(serverAdaptation(server.id), "database");
+  const visible = useMemo(() => databases.filter((name) => !search || name.toLowerCase().includes(search)).sort((a, b) =>
+    textMatchTier(search, [a.toLowerCase()]) - textMatchTier(search, [b.toLowerCase()])
+    || (scores.get(b) ?? 0) - (scores.get(a) ?? 0)), [databases, scores, search]);
   const selected = selection !== undefined && visible.includes(selection) ? selection : undefined;
   const emptyMessage = search ? t("serverConnection.noSearchResults") : t("serverConnection.noDatabases");
   const onlySystemDatabases = databases.every((name) => postgres ? name === "postgres" : mysqlSystemDatabases.has(name));

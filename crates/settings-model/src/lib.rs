@@ -312,6 +312,8 @@ impl Default for HistorySettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacySettings {
+    #[serde(default = "local_adaptation_default")]
+    pub local_adaptation: bool,
     pub offline_mode: bool,
     pub diagnostics_enabled: bool,
     pub crash_reports_enabled: bool,
@@ -319,9 +321,14 @@ pub struct PrivacySettings {
     pub log_retention_days: u16,
 }
 
+const fn local_adaptation_default() -> bool {
+    true
+}
+
 impl Default for PrivacySettings {
     fn default() -> Self {
         Self {
+            local_adaptation: local_adaptation_default(),
             offline_mode: false,
             diagnostics_enabled: false,
             crash_reports_enabled: false,

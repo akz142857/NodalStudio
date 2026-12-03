@@ -36,7 +36,7 @@ pub(crate) async fn list_workspace_records(
     input: ListWorkspaceRecordsInput,
     state: State<'_, AppState>,
 ) -> Result<Vec<WorkspaceRecord>, String> {
-    state
+    let rows = state
         .store
         .list_workspace_records(
             input.entity_type.as_deref(),
@@ -44,7 +44,11 @@ pub(crate) async fn list_workspace_records(
             input.include_deleted,
         )
         .await
-        .map_err(safe_store_error)
+        .map_err(safe_store_error)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.entity_type != super::search_aliases::ENTITY)
+        .collect())
 }
 
 #[tauri::command]
@@ -52,6 +56,9 @@ pub(crate) async fn upsert_workspace_record(
     input: UpsertWorkspaceRecord,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceRecord, String> {
+    if input.entity_type == super::search_aliases::ENTITY {
+        return Err("Use the dedicated personal search alias commands.".into());
+    }
     state
         .store
         .upsert_workspace_record(&input)
@@ -64,6 +71,12 @@ pub(crate) async fn batch_upsert_workspace_records(
     records: Vec<UpsertWorkspaceRecord>,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    if records
+        .iter()
+        .any(|record| record.entity_type == super::search_aliases::ENTITY)
+    {
+        return Err("Use the dedicated personal search alias commands.".into());
+    }
     state
         .store
         .batch_upsert_workspace_records(&records)
@@ -76,6 +89,9 @@ pub(crate) async fn delete_workspace_record(
     input: DeleteWorkspaceRecordInput,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    if input.entity_type == super::search_aliases::ENTITY {
+        return Err("Use the dedicated personal search alias commands.".into());
+    }
     state
         .store
         .delete_workspace_record(

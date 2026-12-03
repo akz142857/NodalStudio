@@ -1,3 +1,6 @@
+import { databaseAdaptation, useAdaptation } from "../../platform/local-adaptation";
+import { matchingPersonalAliases, redactPersonalAliasText, useAliasesFor, type PersonalAlias } from "../../platform/search-aliases";
+import { localDiscoveryOrder } from "../../graph/personalized-discovery";
 import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n, useEventTranslator } from "../../i18n";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -47,6 +50,7 @@ export interface QueryDraftSeed {
   root: ObjectKey | null;
   tables: ObjectKey[];
   domainId: string | null;
+  privateAliases?: readonly PersonalAlias[];
 }
 
 interface Props {
@@ -123,7 +127,11 @@ export function QueryDraftPanel({
   const [question, setQuestion] = useState("");
   const [contextOpen, setContextOpen] = useState(false);
   const [contextSearch, setContextSearch] = useState("");
-  const [latest, setLatest] = useState(true);
+  const [verified, setVerified] = useState<{ sourceId: string; snapshotId: string; latest: boolean; exact: boolean }>();
+  const check = verified?.sourceId === sourceId && verified.snapshotId === snapshot.id ? verified : undefined;
+  const latest = check?.latest ?? true;
+  const aliases = useAliasesFor(sourceId, latest);
+  const { scores: discoveryScores } = useAdaptation(databaseAdaptation(sourceId), "table", undefined, Boolean(check?.exact));
   const [snapshotError, setSnapshotError] = useState("");
   const [composerError, setComposerError] = useState("");
   const [narrowView, setNarrowView] = useState<"conversation" | "canvas">("conversation");
@@ -147,7 +155,7 @@ export function QueryDraftPanel({
   useEffect(() => {
     let active = true;
     void platform.listRecentSnapshotIds(sourceId)
-      .then(([latestId]) => { if (active) setLatest(!latestId || latestId === snapshot.id); })
+      .then(([latestId]) => { if (active) setVerified({ sourceId, snapshotId: snapshot.id, latest: !latestId || latestId === snapshot.id, exact: latestId === snapshot.id }); })
       .catch(() => { if (active) setSnapshotError(eventBt("business.unableToVerifyTheLatestSnapshotReopenDraftingTo")); });
     return () => { active = false; };
   }, [platform, sourceId, snapshot.id, eventBt]);
@@ -236,19 +244,26 @@ export function QueryDraftPanel({
     goalBrief: string,
     context: DraftContext,
     domainIdValue: string,
-  ): DiscoveryInput => ({
-    replyLanguage: { currentQuestion, uiLocale: locale },
+    privateAliases: readonly PersonalAlias[] = [],
+  ): { input: DiscoveryInput; aliasRedacted: boolean } => {
+    const terms = [...privateAliases, ...aliases];
+    const replacement = bt("searchAlias.promptReference");
+    const safeQuestion = redactPersonalAliasText(currentQuestion, terms, replacement);
+    const safeBrief = redactPersonalAliasText(goalBrief, terms, replacement);
+    return { aliasRedacted: safeQuestion !== currentQuestion || safeBrief !== goalBrief || privateAliases.length > 0, input: {
+    replyLanguage: { currentQuestion: safeQuestion, uiLocale: locale },
     snapshotId: snapshot.id,
     domainId: domainIdValue || null,
     task: {
       operation: "draftSql",
-      question: goalBrief,
+      question: safeBrief,
       root: context.root,
       candidates: context.tables,
       pathTables: [],
       pathRelationships: [],
     },
-  });
+    } };
+  };
 
   const buildRelationshipPayload = (resolvedTables: TableDefinition[]): RelationshipTurnPayload => {
     const { relationships, gaps } = knownRelationships(snapshot, semantics.logicalRelationships);
@@ -290,6 +305,7 @@ export function QueryDraftPanel({
       explicitTables?: ObjectKey[];
       domainOverride?: string;
       autoPrepare?: boolean;
+      privateAliases?: readonly PersonalAlias[];
     },
   ): { error?: string } {
     const trimmed = text.trim();
@@ -317,6 +333,8 @@ export function QueryDraftPanel({
       pinnedTables,
       explicitAction: options?.explicitAction,
       ontologyEntries,
+      personalAliases: aliases,
+      tableScores: discoveryScores,
       answeringSqlClarification: answeringClarification,
     });
     const trace: TurnDiagnosticStep[] = [{
@@ -344,7 +362,8 @@ export function QueryDraftPanel({
         durationMs: Math.round(performance.now() - s0),
         reasonCode: route.inheritedTopic ? "inherited_topic" : "direct_search",
       });
-      return found;
+      const domainKeys = domainFilter ? new Set(semantics.domainGroups.find((domain) => domain.sourceId === sourceId && domain.id === domainFilter)?.tableKeys.map(objectId)) : undefined;
+      return localDiscoveryOrder(snapshot, queryText, found, aliases, discoveryScores, domainKeys);
     };
 
     const blocks: CanvasBlock[] = [];
@@ -360,6 +379,7 @@ export function QueryDraftPanel({
         isHistoricalSnapshot: !latest,
         taskKind: "find_tables",
         userText: trimmed,
+        privateAliases: matchingPersonalAliases(route.searchQuery, aliases),
         inheritedTopic: route.inheritedTopic,
         boundTables: candidates.slice(0, 5).map((c) => c.table.key),
         status: "answered",
@@ -389,6 +409,7 @@ export function QueryDraftPanel({
         isHistoricalSnapshot: !latest,
         taskKind: "inspect_schema",
         userText: trimmed,
+        privateAliases: matchingPersonalAliases(route.searchQuery, aliases),
         inheritedTopic: route.inheritedTopic,
         boundTables: target ? [target.key] : [],
         status: "answered",
@@ -427,6 +448,7 @@ export function QueryDraftPanel({
         isHistoricalSnapshot: !latest,
         taskKind: route.taskKind,
         userText: trimmed,
+        privateAliases: matchingPersonalAliases(route.searchQuery, aliases),
         inheritedTopic: route.inheritedTopic,
         boundTables: pairTables.map((t) => t.key),
         status: "answered",
@@ -530,6 +552,9 @@ export function QueryDraftPanel({
         || (lastTurn.status === "answered" && !hasDifferentTopic && isSqlDraftRefinement(trimmed))
       ),
     );
+    const privateAliases = [...(options?.privateAliases ?? []), ...(currentSession.pinnedPrivateAliases ?? []),
+      ...(canContinueLastDraft ? lastTurn?.privateAliases ?? [] : []),
+      ...matchingPersonalAliases(trimmed, aliases)];
     const baseGoal = canContinueLastDraft && lastTurn?.draftGoalBrief
       ? buildDraftGoalBrief(lastTurn.draftGoalBrief ?? lastTurn.userText, [trimmed])
       : buildDraftGoalBrief(trimmed, []);
@@ -575,7 +600,7 @@ export function QueryDraftPanel({
         blockedCode = problem === bt("queryContext.outOfScope") ? "outOfScope" : "invalidTables";
       }
     } else {
-      const resolved = resolveDraftContext(snapshot, semantics, settings, trimmed, activeDomain, initialTable?.key, bt);
+      const resolved = resolveDraftContext(snapshot, semantics, settings, trimmed, activeDomain, initialTable?.key, bt, aliases);
       if (resolved.kind === "ready") {
         draftContext = resolved.context;
       } else if (resolved.kind === "clarify") {
@@ -605,6 +630,8 @@ export function QueryDraftPanel({
       status: blockedReason ? "failed" : (clarificationMessage || clarificationChoices) ? "needs_clarification" : "awaiting_action",
       draftContext,
       draftGoalBrief: baseGoal.brief,
+      privateAliases,
+      personalAliasUsed: privateAliases.length > 0,
       clarificationMessage,
       clarificationChoices,
       blockedReason,
@@ -623,7 +650,7 @@ export function QueryDraftPanel({
         settings,
         sourceId,
         turnId: created.turnId,
-        input: buildDiscoveryInput(trimmed, baseGoal.brief, draftContext, activeDomain),
+        ...buildDiscoveryInput(trimmed, baseGoal.brief, draftContext, activeDomain, privateAliases),
         autoSend: Boolean(currentSession.autoSendApproved),
       });
     }
@@ -633,13 +660,14 @@ export function QueryDraftPanel({
   const applySeedToStore = useEffectEvent((incoming: QueryDraftSeed) => {
     if (incoming.domainId) queryAgentStore.setDomainId(sourceId, incoming.domainId, platform);
     if (incoming.root && incoming.tables.length) {
-      queryAgentStore.setPinnedContext(sourceId, { root: incoming.root, tables: incoming.tables });
+      queryAgentStore.setPinnedContext(sourceId, { root: incoming.root, tables: incoming.tables }, incoming.privateAliases ?? []);
       if (incoming.question.trim()) {
         executeTurn(incoming.question, {
           explicitAction: "draft_sql",
           explicitTables: incoming.tables,
           domainOverride: incoming.domainId ?? undefined,
           autoPrepare: true,
+          privateAliases: incoming.privateAliases,
         });
       }
     }
@@ -1024,11 +1052,11 @@ export function QueryDraftPanel({
             onDraftWithTables={(keys, customQuestion) => {
               const prompt = customQuestion?.trim();
               if (prompt) {
-                executeTurn(prompt, { explicitAction: "draft_sql", explicitTables: keys, autoPrepare: true });
+                executeTurn(prompt, { explicitAction: "draft_sql", explicitTables: keys, autoPrepare: true, privateAliases: activeTurn?.privateAliases });
                 return;
               }
               if (keys.length) {
-                queryAgentStore.setPinnedContext(sourceId, { root: keys[0], tables: keys });
+                queryAgentStore.setPinnedContext(sourceId, { root: keys[0], tables: keys }, activeTurn?.privateAliases ?? []);
                 setNarrowView("conversation");
                 composer.current?.focus();
               }
@@ -1058,7 +1086,7 @@ export function QueryDraftPanel({
                   settings,
                   sourceId,
                   turnId,
-                  input: buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, nextContext, domainId),
+                  ...buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, nextContext, domainId, targetTurn.privateAliases),
                   autoSend: Boolean(session.autoSendApproved),
                 });
               }
@@ -1073,7 +1101,7 @@ export function QueryDraftPanel({
                 settings,
                 sourceId,
                 turnId,
-                input: buildDiscoveryInput(targetTurn.userText, nextBrief, targetTurn.draftContext, domainId),
+                ...buildDiscoveryInput(targetTurn.userText, nextBrief, targetTurn.draftContext, domainId, targetTurn.privateAliases),
               });
             }}
             onConfirmSend={(turnId, rememberSession) => {
@@ -1090,7 +1118,7 @@ export function QueryDraftPanel({
                 settings,
                 sourceId,
                 turnId,
-                input: buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, targetTurn.draftContext, domainId),
+                ...buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, targetTurn.draftContext, domainId, targetTurn.privateAliases),
               });
             }}
             onUseSql={(sql, turnId) => onUseSql(sql, turnId)}

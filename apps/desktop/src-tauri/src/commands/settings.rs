@@ -46,6 +46,7 @@ pub(crate) async fn effective_settings(
 pub(crate) async fn update_app_settings(
     settings: AppSettings,
     state: State<'_, AppState>,
+    adaptation: State<'_, local_adaptation::LocalAdaptation>,
 ) -> Result<EffectiveSettings, String> {
     settings
         .validate()
@@ -57,6 +58,9 @@ pub(crate) async fn update_app_settings(
         .map_err(safe_store_error)?;
     let policy = crate::write_guard::active_organization_policy(&state.store).await?;
     let effective = apply_policy(settings, None, &policy);
+    adaptation
+        .set_enabled(effective.app.privacy.local_adaptation)
+        .await;
     state.notify_offline(effective.app.privacy.offline_mode);
     Ok(effective)
 }
@@ -86,8 +90,9 @@ pub(crate) async fn update_data_source_settings(
 #[tauri::command]
 pub(crate) async fn reset_app_settings(
     state: State<'_, AppState>,
+    adaptation: State<'_, local_adaptation::LocalAdaptation>,
 ) -> Result<EffectiveSettings, String> {
-    update_app_settings(AppSettings::default(), state).await
+    update_app_settings(AppSettings::default(), state, adaptation).await
 }
 
 #[tauri::command]

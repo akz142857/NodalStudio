@@ -9,6 +9,9 @@ import { discoveryPreview, discoveryResult, discoverySettings } from "../../test
 import { diagramColumn, diagramForeignKey, diagramTable } from "../../test/diagram-comparison-fixture";
 import { QueryPage } from "./QueryPage";
 import { clearQuerySessions, saveQuerySession, loadQuerySession, queryWorkspaceKey } from "./query-state";
+import { SearchAliasesContext, type PersonalAlias } from "../../platform/search-aliases";
+import { objectId } from "../../graph/snapshot-search-index";
+import { queryAgentStore } from "./query-agent-store";
 import { QueryDraftPanel, type QueryDraftSeed } from "./QueryDraftPanel";
 
 const sql = "SELECT o.id, o.total FROM public.orders AS o LIMIT 100;";
@@ -334,6 +337,34 @@ describe("Query Agent and AI Canvas", () => {
     expect(secondInput.task.question).not.toContain("Follow-up request:");
     expect(JSON.stringify(secondInput)).not.toContain("LOCAL_RESULT_ONLY");
     expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
+  });
+
+  it("redacts a personal alias and stops at preview even when automatic sending is approved", async () => {
+    const p = setup();
+    const order = p.snapshot.schemas[0].tables[1];
+    const alias: PersonalAlias = { recordKey: "personal", alias: "达人商品", normalizedAlias: "达人商品",
+      tableKey: objectId(order.key), enabled: true, sourceDisplayName: "fixture" };
+    render(<SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [alias] }}>
+      <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+    </SearchAliasesContext.Provider>);
+    await act(async () => { await Promise.resolve(); queryAgentStore.setAutoSendApproved(p.snapshot.sourceId, true); });
+    expect(queryAgentStore.getOrCreateSession(p.snapshot.sourceId).autoSendApproved).toBe(true);
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Count 达人商品 by month" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    const confirm = await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+    expect(screen.getByText(/personal alias won’t be sent/i)).toBeVisible();
+    expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
+    const request = p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput;
+    expect(request.task.candidates).toEqual([order.key]);
+    expect(request.task.question).toBe("Count the selected table by month");
+    expect(screen.getByRole("textbox", { name: /request text to send/i })).toHaveValue(request.task.question);
+    expect(request.replyLanguage?.currentQuestion).toBe("Count the selected table by month");
+    fireEvent.click(confirm);
+    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1));
   });
 
   it("cancels in-flight remote request when submitting a new turn and discards late responses", async () => {

@@ -85,6 +85,18 @@ describe("local agent intent router and topic carryover", () => {
     expect(composite.taskKind).toBe("find_tables_and_relationships");
   });
 
+  it("resolves a field question through an unambiguous local alias", () => {
+    const target = snapshot.schemas[0].tables[1];
+    const alias = { alias: "达人商品", normalizedAlias: "达人商品", recordKey: "local",
+      tableKey: JSON.stringify([target.key.schema, target.key.name]), enabled: true, sourceDisplayName: "fixture" };
+    const turn = routeAgentQuestion({ ...base, question: "达人商品有哪些字段？", personalAliases: [alias] });
+    expect(turn.taskKind).toBe("inspect_schema");
+    expect(turn.resolvedTables).toEqual([target]);
+    const competing = { ...alias, recordKey: "second-edge", tableKey: '["flow","coupon"]' };
+    const ambiguous = routeAgentQuestion({ ...base, question: "达人商品有哪些字段？", personalAliases: [alias, competing] });
+    expect(ambiguous.taskKind).toBe("find_tables");
+  });
+
   it("matches deterministic ontology recipe for previous business month without hijacking monthly trends", () => {
     const exact = routeAgentQuestion({ ...base, question: "列出上一个业务月已支付的订单" });
     expect(exact.taskKind).toBe("ontology_recipe");

@@ -13,6 +13,7 @@ import type {
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { ColumnNameClue, DiscoveryCandidate, LocalPath } from "../../graph/business-discovery";
 import { objectId } from "../../graph/business-discovery";
+import type { PersonalAlias } from "../../platform/search-aliases";
 import type { DraftContext } from "./query-context";
 import type { AgentTaskKind } from "./query-agent-router";
 import type { ExecutionResultRef } from "./query-result-store";
@@ -78,6 +79,8 @@ export interface AgentTurn {
   /** SQL drafting context & preview/send state (managed in store so unmount does not lose preview). */
   draftContext?: DraftContext;
   draftGoalBrief?: string;
+  privateAliases?: readonly PersonalAlias[];
+  personalAliasUsed?: boolean;
   clarificationMessage?: string;
   clarificationChoices?: { key: ObjectKey; reason: string }[];
   blockedReason?: string;
@@ -87,6 +90,7 @@ export interface AgentTurn {
     phase: RemotePhase;
     requestId?: string;
     preview?: DiscoveryPreview;
+    requestText?: string;
     errorMessage?: string;
     errorCode?: string;
     metrics?: DiscoveryResult["metrics"];
@@ -105,6 +109,7 @@ export interface AgentSession {
   bindingKey: string;
   activeTopic?: string;
   pinnedContext?: DraftContext;
+  pinnedPrivateAliases?: readonly PersonalAlias[];
   domainId: string;
   autoSendApproved?: boolean;
   activeTurnId?: string;
@@ -308,9 +313,11 @@ export class QueryAgentStore {
     this.notify();
   }
 
-  setPinnedContext(sourceId: string, pinnedContext: DraftContext | undefined) {
+  setPinnedContext(sourceId: string, pinnedContext: DraftContext | undefined, aliases?: readonly PersonalAlias[]) {
     const session = this.getOrCreateSession(sourceId);
-    this.sessions.set(sourceId, { ...session, pinnedContext });
+    const keys = new Set(pinnedContext?.tables.map(objectId));
+    const pinnedPrivateAliases = (aliases ?? session.pinnedPrivateAliases)?.filter((alias) => keys.has(alias.tableKey));
+    this.sessions.set(sourceId, { ...session, pinnedContext, pinnedPrivateAliases });
     this.notify();
   }
 
@@ -366,8 +373,9 @@ export class QueryAgentStore {
     turnId: string;
     input: DiscoveryInput;
     autoSend?: boolean;
+    aliasRedacted?: boolean;
   }): Promise<DiscoveryPreview | undefined> {
-    const { platform, snapshot, settings, sourceId, turnId, input, autoSend = false } = params;
+    const { platform, snapshot, settings, sourceId, turnId, input, autoSend = false, aliasRedacted } = params;
     const session = this.sessions.get(sourceId);
     const turn = session?.turns.find((t) => t.turnId === turnId);
     if (!session || !turn) return undefined;
@@ -382,6 +390,7 @@ export class QueryAgentStore {
     this.updateTurn(sourceId, turnId, (current) => ({
       ...current,
       attemptId,
+      personalAliasUsed: current.personalAliasUsed || aliasRedacted,
       remote: { phase: "preparing" },
     }));
 
@@ -425,10 +434,10 @@ export class QueryAgentStore {
       this.updateTurn(sourceId, turnId, (current) => ({
         ...current,
         status: "awaiting_action",
-        remote: { phase: "preview_ready", requestId: preview.requestId, preview },
+        remote: { phase: "preview_ready", requestId: preview.requestId, preview, requestText: input.task.question },
         trace: [...current.trace, { stage: "prepare_remote", count: preview.context.tables.length, durationMs, reasonCode: "preview_ready" }],
       }));
-      if (autoSend) {
+      if (autoSend && !turn.personalAliasUsed && !aliasRedacted) {
         void this.confirmAndSendPreview({ platform, snapshot, sourceId, turnId });
       }
       return preview;

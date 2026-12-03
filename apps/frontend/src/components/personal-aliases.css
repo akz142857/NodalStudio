@@ -1,0 +1,47 @@
+.personal-alias-backdrop {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--ds-overlay);
+}
+
+.personal-alias-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+  margin: auto;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-popover);
+}
+
+.personal-alias-dialog h2,
+.personal-alias-dialog p { margin: 0; }
+
+.personal-alias-dialog label { display: grid; gap: 5px; }
+
+.personal-alias-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+.personal-alias-settings { display: grid; gap: 10px; }
+
+.personal-alias-settings label { display: grid; gap: 5px; }
+
+.personal-alias-settings ul { margin: 0; padding: 0; list-style: none; }
+
+.personal-alias-settings li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--ds-separator);
+}
+
+.personal-alias-settings li span { overflow-wrap: anywhere; }
+
+.personal-alias-settings li small { display: block; color: var(--ds-secondary); }
+
+.personal-alias-settings .personal-alias-copy-list label { display: flex; align-items: flex-start; flex-direction: row; }

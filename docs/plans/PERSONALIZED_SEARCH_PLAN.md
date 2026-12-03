@@ -1,6 +1,6 @@
 # NodalStudio 零打扰本地适应与个性化检索方案
 
-**状态**　定稿草案（已完成桌面交互、Rust 存储、前端性能与安全隐私四角色联合评审），待实施\
+**状态**　P0、P1、P1.5 已通过本地自动化验收和 macOS ARM64 隔离实机复测。P2 等待批量冷启动需求复盘\
 **覆盖范围**　数据库与模型顶栏搜索（`database` / `explore`）、服务端多库切换、代码快开、命令面板、表数据筛选、关联表选择、业务发现与问数、SQL 自动补全（独立专项）
 
 ---
@@ -51,8 +51,8 @@
 
 直接复用 `semantic_model::knowledge::source_identity` 会引入三重缺陷（SQLite 哈希本机绝对路径违背 L2 同步红线；网络库遗漏 SSH 跳板机导致 dev/prod 同走 `127.0.0.1:3306` 串库碰撞；包含 `username` 导致切只读/读写账号别名丢失）。因此定义带命名空间前缀的专用归一化函数：
 
-- **网络库（MySQL / PostgreSQL）**：`db:v1:{sha256(database_type, lower(host), port, lower(database), ssh_host_port_if_any)}`
-  - **剔除 `username`**，**纳入 SSH 隧道 `(ssh.host, ssh.port)`**；
+- **网络库（MySQL / PostgreSQL）**：`db:v1:{sha256(database_type, lower(host), port, database, ssh_host_port_if_any)}`
+  - **剔除 `username`**，**纳入 SSH 隧道 `(ssh.host, ssh.port)`**，保留服务端返回的库名大小写，隔离名称仅大小写不同的数据库；
   - 必须基于具体数据库子 profile（`!profile.database.is_empty()`），父 server profile 不作为表级 `scope_key`（多库列表自身按 `server:v1:{sha256(database_type, lower(host), port, ssh_host_port_if_any)}` 隔离）。
 - **SQLite**：
   - **L1（本机统计）**：按规范化路径哈希 `db:sqlite-local:{sha256(canonical_path)}` 隔离本机同名文件；
@@ -124,7 +124,7 @@
 
 - **Rust 端解析**：在 [commands/query.rs](../../apps/desktop/src-tauri/src/commands/query.rs) 成功执行用户 SQL 后异步触发（排除 `tableBrowse: true`），复用 `sqlparser`（按 `DatabaseType` 选用对应方言）并泛化 [code_view/analysis.rs](../../apps/desktop/src-tauri/src/code_view/analysis.rs) 的 `Resolver`。提取规则从简保准：解析失败静默丢弃；跳过 CTE、派生表与歧义未限定列；仅对能唯一映射到当前快照真实表的关系记录权重；`JOIN` 共现仅在同一 `Select.from` 作用域内成对记录。
 - **前端 `SqlEditor` 分两步**：
-  1. 按 `snapshot` 预构建缓存补全候选数组（消除每次触发全量 `flatMap`），通过 CodeMirror `Compartment` 动态注入偏好（避免重建 `EditorView` 丢光标/Undo 栈），并用 **`compareCompletions` 仅在 `b.score === a.score` 同分时按 Frecency 决胜**，100% 守住前缀匹配红线；
+  1. 按 `snapshot` 预构建缓存补全候选数组（消除每次触发全量 `flatMap`），通过 CodeMirror `Compartment` 动态注入偏好（避免重建 `EditorView` 丢光标/Undo 栈），并用 **CodeMirror 只在匹配分数相同时调用的 `compareCompletions` 按 Frecency 决胜**，100% 守住前缀匹配红线；
   2. 独立补齐轻量 SQL 光标上下文分析器（`FROM` / `JOIN` / `WHERE` / `ORDER BY` / `alias.`），再启用表共现与列偏好排序。
 
 ### 3.4 按需纯手动 AI 批量别名草稿（P2）
@@ -153,6 +153,42 @@
 | 阶段 | 交付范围 | 验收标准 |
 | --- | --- | --- |
 | **P0 · 零打扰静默适应底座** | 独立 L1 SQLite 引擎 + 内存缓存 + 设置页独立开关与清 L1 入口；`SnapshotSearchIndex` 与五档排序；接入 `GlobalSearch`（含空输入 Top 5 常用表与单条移除）、服务端多库切换器、`CodeQuickOpen` 离散分档、`TableFilterEditor` `<optgroup>` 常用列、`CommandPalette` 顶部 3 条最近使用 | 千表万列快照下 p95 额外开销 ≤ 5 ms；精确匹配与前缀匹配名次 100% 保留；`DataSourcePicker`、目录树与画布零重排；`TableFilterEditor` 默认列与筛选值零污染；关闭或重置 L1 后立即恢复原序；**全流程零主动弹窗、零 Toast、零红点**。 |
-| **P1 · 被动式个人别名与问数护栏** | 可移植 `scope_key` + `workspace_records` 边表建模 + 专用 Rust 命令；`GlobalSearch` 行内按需「记住」与原位撤销、空结果选表弹层、表右键/设置页管理、跨连接/跨库预览复制（默认跳过冲突）；`DiscoveryAssistant` / `QueryDraftPanel` 纯本地加权与预览回退护栏；`historyPreview` / `readOnlyLock` / Web 模式 / `delete_source_data` 全闭环 | 输入「达人商品」或「达人」在 `database` 与 `explore` 一致命中且无指针误绑；SSH 同本地端口 dev/prod 不串库；SQLite 别名不依赖绝对路径；双设备绑定一对多别名零冲突合并；`readOnlyLock` 下可编辑个人别名；问数命中个人别名时绝不外发别名且强制人工预览；删源无孤儿残留。 |
+| **P1 · 被动式个人别名与问数护栏** | 可移植 `scope_key` + `workspace_records` 边表建模 + 专用 Rust 命令；`GlobalSearch` 行内按需「记住」与原位撤销、空结果选表弹层、表右键/设置页管理、跨连接/跨库预览复制（默认跳过冲突）；`DiscoveryAssistant` / `QueryDraftPanel` 纯本地加权与预览回退护栏；`historyPreview` / `readOnlyLock` / Web 模式 / `delete_source_data` 全闭环 | 输入「达人商品」或「达人」在 `database` 与 `explore` 一致命中且无指针误绑；SSH 同本地端口 dev/prod 不串库；SQLite 别名不依赖绝对路径；相同词绑定不同表时产生可并存的边键，实际跨设备传输随同步阶段验收；`readOnlyLock` 下可编辑个人别名；问数命中个人别名时绝不外发别名且强制人工预览；删源无孤儿残留。 |
 | **P1.5 · SQL 补全与结构亲和专项** | Rust `sqlparser` 异步提取（排除 `tableBrowse: true`）；`SqlEditor` 补全数组缓存 + `Compartment` + `compareCompletions` 同分微调；上下文感知补全与 `JOIN` / 列偏好排序；`RelationshipTargetPicker` 共现加权 | 复杂 CTE/别名/多语句 SQL 无误提取污染；CodeMirror 前缀排序红线 100% 守住；偏好刷新不重建 `EditorView`、不丢光标与 Undo 栈。 |
 | **P2 · 按需手动 AI 批量别名草稿** | 仅在 P0/P1 复盘确认存在批量冷启动诉求后再启动：走 `table_understanding` 同款安全 Prepared Preview 管道，草稿默认不勾选、当场采纳写入 | 验证离线模式、数据源级 `OrganizationPolicy`、`ai.include_comments=false`、重定向阻断、指纹失配、恶意表注释 Prompt Injection 拦截与中途取消；无定时任务与待审角标。 |
+
+## 6. 2026-12-04 实施验收
+
+| 阶段 | 本地验收结果 |
+| --- | --- |
+| P0 | 1,200 表、14,400 列、500 条个人别名，预热后对照同一索引的普通搜索。300 组配对采样的个性化额外开销 p95 为 **0.680 ms**，总耗时 p95 为 **4.249 ms**。覆盖精确表名、别名、前缀、包含、字段、注释和无匹配。SQLite 测试覆盖 WAL、批次去重、持久化、容量淘汰、关闭与重置后的写入保护。 |
+| P1 | 交互测试覆盖行内保存和撤销、切库时隔离上一库别名。存储测试覆盖 SSH 跳板机、库名大小写、SQLite 便携身份、一对多边并存、工作区隔离与删源清理。问数测试覆盖已启用自动发送时仍停在人工预览，并在发送前检查请求正文和当前问题字段。 |
+| P1.5 | SQL 提取测试覆盖真实表及列、同语句 JOIN、CTE 遮蔽、派生表、歧义列、字面值和跨语句隔离。补全测试覆盖 FROM、JOIN、ORDER BY、限定别名、注释和 CodeMirror 光标及撤销栈的保留。 |
+
+- 前端回归通过 1,543 项，Rust 相关包回归通过 374 项。TypeScript、ESLint、Stylelint、Clippy 和前端构建、桌面编译均通过。桌面回归将模拟服务的回环地址设为直连。
+- 本节基准使用 macOS 上的 Node/Vitest 和合成模型。签名测试包的桌面验收见 §7。
+- 个人别名目前保存在本机个人工作区。已验证同一词绑定不同表时两条边可并存，以及 SQLite 便携身份变化后的本机迁移。跨设备传输按 §2.3 留到开放同步时验收。
+- P2 的启动条件仍是 P0/P1 复盘确认批量冷启动需求。
+
+复跑性能验收使用 `NODAL_SEARCH_BENCH=1 pnpm --filter @nodalstudio/frontend test src/graph/schema-search.test.ts --reporter=verbose`。
+
+
+## 7. 2026-12-04 macOS 隔离实机验收
+
+测试包为 1.7.10 Debug ARM64，Bundle ID 为 `com.claycosmos.nodalstudio.search-acceptance`。在 macOS 27.3 的原生 Tauri 窗口和 WebKit 中操作。样本包括两份 SQLite 文件、一个仅监听回环的 MySQL 实例及其两个库、一个本机模型模拟器和一个合成代码目录。正式应用的数据不参与测试。
+
+| 阶段 | 实机结果 |
+| --- | --- |
+| P0 | 顶栏键盘顺序实测为精确表名、前缀、包含。空查询显示常用表，键盘菜单移除单条后高亮更新。代码快开打开精确文件，重启后命令面板仍显示最近命令和原分组。分别打开 MySQL 的 `search_dev`、`search_prod`，缓存记录两库访问。SQLite 初始筛选列为 `id`，应用 `status` 筛选后，常用列在完整列列表上方。关闭 L1 后最近命令消失，重置后四个统计表共 0 行，个人别名仍有 4 条。 |
+| P1 | 全局与连接只读锁开启时可保存、撤销别名。空结果独立选表可保存，中文前缀可召回。切换 SQLite 或 MySQL 数据源时，目标库不会显示来源库别名。旧快照绕过别名，回到最新模型后恢复。MySQL 跨库复制显示目标限定表名和生产环境提示，默认未勾选，复制 1 条后再次预览会跳过冲突。 |
+| P1.5 | SQLite JOIN 从 SQL 编辑器真实执行并返回合成记录。L1 缓存只出现命中的表对、表和列，筛选字面值没有进入缓存。输入 `g.t` 时，WebKit 中补全列表提供 `total`，接受后得到 `g."total"`。 |
+
+### 实机发现并修复
+
+- **别名保存后高亮漂移。** 结果重排后按表身份保留选中项。复测从非首行保存后，高亮跟随该表，回车定位同一张表。
+- **人工预览的可编辑文本与请求正文不一致。** 预览编辑框改为显示已脱敏的准备文本。最终包开启 Auto-send，提交含个人别名的问题后仍停在人工预览，回环服务的请求数保持不变。人工确认后服务收到脱敏正文，界面收到 SQL 草稿。重新绑定最终包的合成钥匙串条目后复测通过。
+- **MySQL 跨库复制按来源库名匹配。** 预览与写入现在都将来源 MySQL 库名映射为目标库名，保留具体表名并以目标表身份生成别名键。实测从 `search_dev.kol_goods` 复制至 `search_prod.kol_goods`，重复复制被禁用。
+
+改动相关前端测试 98 项通过、可选性能用例 1 项跳过。新增和相关 Rust 别名测试 2 项通过，TypeScript、改动文件 ESLint、Clippy 及签名校验通过。实机结果覆盖上述样本，未复测真实 SSH 跳板、跨设备同步或其他架构。§6 的 p95 数据来自 Node 基准。
+
+本地压缩包为 `target/personalized-search-macos/Nodal Studio Search Test-arm64.zip`。应用使用 ad-hoc 签名，ZIP 完整性校验通过。SHA-256 为 `3edb359c718d4399ad328e7728db7a80eea5879790233e4bc8015c8c64a10051`。

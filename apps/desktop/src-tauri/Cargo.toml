@@ -58,6 +58,7 @@ tauri.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 tempfile = "3.27.0"
 tokio-util.workspace = true
+unicode-normalization = "0.1"
 uuid.workspace = true
 tauri-plugin-updater = "2"
 flate2 = "1.1.9"

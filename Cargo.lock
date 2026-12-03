@@ -2800,6 +2800,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
  "uuid",
  "zeroize",
  "zip",

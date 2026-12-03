@@ -1033,6 +1033,28 @@ impl LocalSnapshotStore {
         delete_history: bool,
         delete_semantics: bool,
     ) -> Result<u64, SnapshotStoreError> {
+        self.delete_source_data_with_aliases(
+            source_id,
+            delete_connection,
+            delete_history,
+            delete_semantics,
+            &[],
+        )
+        .await
+    }
+
+    /// Removes data source records and personal search aliases in one transaction.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` write error.
+    pub async fn delete_source_data_with_aliases(
+        &self,
+        source_id: Uuid,
+        delete_connection: bool,
+        delete_history: bool,
+        delete_semantics: bool,
+        alias_scopes: &[String],
+    ) -> Result<u64, SnapshotStoreError> {
         let source = source_id.to_string();
         let mut transaction = self.pool.begin().await?;
         let mut affected = 0_u64;
@@ -1099,6 +1121,12 @@ impl LocalSnapshotStore {
                 .rows_affected();
         }
         if delete_connection {
+            for scope in alias_scopes {
+                affected += sqlx::query(
+                    "DELETE FROM workspace_records
+                     WHERE entity_type = 'search_alias' AND scope_key = ? AND workspace_id = 'personal' AND visibility = 'personal'",
+                ).bind(scope).execute(&mut *transaction).await?.rows_affected();
+            }
             for statement in [
                 "DELETE FROM code_view_bindings WHERE source_id = ?",
                 "DELETE FROM code_view_links WHERE source_id = ?",
@@ -2653,9 +2681,11 @@ impl LocalSnapshotStore {
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
-        sqlx::query("PRAGMA user_version = 10")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {LOCAL_SCHEMA_VERSION}"
+        )))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

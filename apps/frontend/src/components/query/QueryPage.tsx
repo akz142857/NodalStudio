@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { CodeQueryHandoff } from "../../platform/code-view";
 import { ProjectSqlSave } from "../code-view/ProjectSqlSave";
 import { normalizeQueryError, queryErrorMessages } from "../../i18n/query-errors";
@@ -166,6 +168,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const [focusOutput, setFocusOutput] = useState(false);
   const sourceId = snapshot?.sourceId ?? "no-source";
   const capability = resolveCapability("read-only-query", runtimeKind, snapshot?.database.databaseType);
+  const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
   const desktopReady = Boolean(snapshot) && capability.status === "supported";
   const canExploreLocally = Boolean(snapshot && runtimeKind === "desktop" && settings && semantics);
   const canDraftSql = snapshot?.database.databaseType !== "sqlite" && desktopReady && Boolean(settings && semantics);
@@ -551,7 +554,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         }
         const queryId = crypto.randomUUID();
         execution.queryId = queryId;
-        const input = { queryId, sourceId, sql, rowLimit, timeoutMs: 30_000, ...(projectHandoff && { projectHandoff }) };
+        const input = { queryId, sourceId, sql, rowLimit, timeoutMs: 30_000, adaptationSnapshotId: localAdaptationEnabled ? snapshot.id : undefined, ...(projectHandoff && { projectHandoff }) };
         const result = await platform.executeReadonlyQuery(input, () => {
           // Stop may be pressed while the native command is still registering.
           if (execution.stopped && execution.queryId === queryId) void platform.cancelQuery(queryId).catch(() => {});
@@ -640,7 +643,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         }
         const queryId = crypto.randomUUID();
         execution.queryId = queryId;
-        const input = { queryId, sourceId, sql, rowLimit, timeoutMs: 30_000 };
+        const input = { queryId, sourceId, sql, rowLimit, timeoutMs: 30_000, adaptationSnapshotId: localAdaptationEnabled ? snapshot.id : undefined };
         const result = await platform.executeReadonlyQuery(input, () => {
           if (execution.stopped && execution.queryId === queryId) void platform.cancelQuery(queryId).catch(() => {});
         });

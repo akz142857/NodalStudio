@@ -467,7 +467,7 @@ export class TauriPlatform implements NodalStudioPlatform {
   }
 
   executeReadonlyQuery(input: ExecuteReadonlyQueryInput, receiveRegistration?: () => void): Promise<QueryExecutionResult> {
-    const { projectHandoff, ...request } = input;
+    const { projectHandoff, adaptationSnapshotId, ...request } = input;
     let onRegistered: Channel<null> | undefined;
     if (receiveRegistration) {
       onRegistered = new Channel<null>();
@@ -476,7 +476,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     if (onRegistered && input.tableBrowse && !projectHandoff) {
       return invoke<QueryExecutionResult>("execute_table_preview_query", { input: request, onRegistered });
     }
-    return invoke<QueryExecutionResult>("execute_readonly_query", { input: request, projectHandoff, onRegistered });
+    return invoke<QueryExecutionResult>("execute_readonly_query", { input: request, projectHandoff, adaptationSnapshotId, onRegistered });
   }
 
   classifySqlStatement(sourceId: string, sql: string): Promise<SqlClassificationReport> {

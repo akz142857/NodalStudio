@@ -1,8 +1,11 @@
 import type { Translate } from "../i18n";
-import type { DatabaseSnapshot, DomainGroup, KnownRelationship, LogicalRelationship, ObjectKey, TableDefinition } from "../platform";
+import type { DatabaseSnapshot, DomainGroup, KnownRelationship, LogicalRelationship, ObjectKey, TableDefinition, KnowledgeState } from "../platform";
 
-export const objectId = (key: ObjectKey) => JSON.stringify([key.schema, key.name]);
-export const objectLabel = (key: ObjectKey) => `${key.schema}.${key.name}`;
+import { indexedText, normalizeSearchText, objectId, objectLabel, snapshotSearchIndex,
+  splitIdentifierTokens, stemEnglish, type IndexedText } from "./snapshot-search-index";
+
+export { objectId, objectLabel, splitIdentifierTokens, stemEnglish } from "./snapshot-search-index";
+
 const tableKey = (schema: string, name: string): ObjectKey => ({ kind: "table", schema, name });
 
 const dictionary: [string, string[]][] = [
@@ -47,63 +50,40 @@ const asciiStopWords = new Set([
 
 const chineseStopRegex = /(?:当前|目前|现在|请问|帮我|帮忙|查看|查询|列出|找出|查找|找到|看看|显示|统计|汇总|计算|起草|生成|制作|可视化|画一张|画一个|画个|画|做一张|做一个|做个|一张|一个|图表|图形|视图|折线图|柱状图|饼图|一下|哪些|什么|怎么|如何|是否|有没有|之间|能否|能不能|可以|相关|有关|关联|连接|关系|再问|再查|换个|还有|另外|以及|数据表|字段|结构|定义|记录|数据|最近|上个月|上一个|业务月|上月|只看|只用|只使用|哪里|哪张|哪几张|这个|这些|那个|那些|和|与|跟|及|或|的|了|吗|呢|啊|呀|吧|那|这|里|中|内|表|列|按|每|个|在)/gu;
 
-export function splitIdentifierTokens(value: string): string[] {
-  return value
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLocaleLowerCase()
-    .split(/[^a-z0-9\u4e00-\u9fff]+/u)
-    .filter(Boolean);
-}
-
-export function stemEnglish(word: string): string {
-  const lower = word.toLocaleLowerCase();
-  if (lower.length > 4 && lower.endsWith("ies")) return `${lower.slice(0, -3)}y`;
-  if (lower.length > 4 && /(?:ses|xes|zes|ches|shes)$/.test(lower)) return lower.slice(0, -2);
-  if (lower.length > 3 && lower.endsWith("s") && !lower.endsWith("ss") && !lower.endsWith("us")) return lower.slice(0, -1);
-  return lower;
-}
-
 const isAsciiTerm = (term: string) => /^[a-z0-9_.-]+$/i.test(term);
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function matchesSingleAsciiToken(tokens: string[], term: string): boolean {
-  if (term.length <= 2) return tokens.includes(term);
-  const termStem = stemEnglish(term);
-  for (const token of tokens) {
-    if (token === term) return true;
-    if (stemEnglish(token) === termStem) return true;
-    if (term.length >= 4 && token.startsWith(term)) return true;
-  }
-  return false;
+function discoveryTerm(term: string) {
+  const ascii = isAsciiTerm(term);
+  const tokens = splitIdentifierTokens(term).map((value) => ({ value, stem: stemEnglish(value) }));
+  const boundary = ascii && term.length <= 2
+    ? new RegExp(`(^|[^a-z0-9_])${escapeRegex(term)}($|[^a-z0-9_])`, "i")
+    : undefined;
+  return { term, ascii, tokens, boundary, stem: stemEnglish(term) };
 }
 
-function matchesIdentifier(identifierValue: string, term: string): boolean {
-  const lowerValue = identifierValue.toLocaleLowerCase();
-  const lowerTerm = term.toLocaleLowerCase();
-  if (!lowerTerm) return false;
-  if (lowerValue === lowerTerm) return true;
-  if (!isAsciiTerm(lowerTerm)) return lowerValue.includes(lowerTerm);
-  const tokens = splitIdentifierTokens(lowerValue);
-  const termTokens = splitIdentifierTokens(lowerTerm);
-  if (!termTokens.length) return false;
-  if (termTokens.length === 1) return matchesSingleAsciiToken(tokens, termTokens[0]);
-  return termTokens.every((part) => matchesSingleAsciiToken(tokens, part));
+type DiscoveryTerm = ReturnType<typeof discoveryTerm>;
+
+function matchesSingleAsciiToken(text: IndexedText, value: string, stem: string): boolean {
+  if (value.length <= 2) return text.tokens.includes(value);
+  if (text.stems.includes(stem)) return true;
+  return value.length >= 4 && text.tokens.some((token) => token.startsWith(value));
 }
 
-function matchesProse(proseValue: string, term: string): boolean {
-  if (!proseValue.trim() || !term) return false;
-  const lowerProse = proseValue.toLocaleLowerCase();
-  const lowerTerm = term.toLocaleLowerCase();
-  if (!isAsciiTerm(lowerTerm)) return lowerProse.includes(lowerTerm);
-  if (lowerTerm.length <= 2) {
-    return new RegExp(`(^|[^a-z0-9_])${escapeRegex(lowerTerm)}($|[^a-z0-9_])`, "i").test(lowerProse);
-  }
-  if (lowerProse.includes(lowerTerm)) return true;
-  const proseTokens = splitIdentifierTokens(lowerProse);
-  return matchesSingleAsciiToken(proseTokens, lowerTerm);
+function matchesIdentifier(text: IndexedText, { term, ascii, tokens }: DiscoveryTerm): boolean {
+  if (text.lower === term) return true;
+  if (!ascii) return text.lower.includes(term);
+  return tokens.length > 0 && tokens.every(({ value, stem }) => matchesSingleAsciiToken(text, value, stem));
+}
+
+function matchesProse(text: IndexedText, { term, ascii, boundary, stem }: DiscoveryTerm): boolean {
+  if (!text.lower) return false;
+  if (!ascii) return text.lower.includes(term);
+  if (boundary) return boundary.test(text.lower);
+  return text.lower.includes(term) || matchesSingleAsciiToken(text, term, stem);
 }
 
 export function extractChineseTerms(question: string): { dictKeys: string[]; phrases: string[] } {
@@ -154,6 +134,7 @@ export interface DiscoveryCandidate {
   table: TableDefinition;
   score: number;
   tableNameScore: number;
+  personalAlias?: string;
   matchingColumns: string[];
   reasons: string[];
   evidences: DiscoveryEvidence[];
@@ -182,13 +163,57 @@ export function formatDiscoveryEvidence(evidence: DiscoveryEvidence, t: Translat
   }
 }
 
-// Resolve against the whole snapshot before applying a local domain filter. A
-// dotted schema/table label is not unique, and cannot prove column ownership.
-function knowledgeOwner(tables: TableDefinition[], key: ObjectKey): TableDefinition | undefined {
-  const matches = tables.filter((table) => key.kind === "table"
-    ? objectId(key) === objectId(table.key)
-    : key.kind === "column" && key.schema === objectLabel(table.key) && table.columns.some((column) => column.name === key.name));
-  return matches.length === 1 ? matches[0] : undefined;
+interface IndexedSemantics {
+  memberships: Map<string, { group: DomainGroup; name: IndexedText }[]>;
+  notes: Map<TableDefinition, { name: IndexedText; column: string }[]>;
+  domains: Map<string, DomainGroup>;
+}
+
+const domainIndexes = new WeakMap<DomainGroup[], WeakMap<DatabaseSnapshot, Pick<IndexedSemantics, "domains" | "memberships">>>();
+const noteIndexes = new WeakMap<KnowledgeState[], WeakMap<DatabaseSnapshot, IndexedSemantics["notes"]>>();
+
+function discoverySemantics(snapshot: DatabaseSnapshot, domains: DomainGroup[], knowledge: KnowledgeState[]): IndexedSemantics {
+  let byDomain = domainIndexes.get(domains);
+  if (!byDomain) {
+    byDomain = new WeakMap();
+    domainIndexes.set(domains, byDomain);
+  }
+  let domainIndex = byDomain.get(snapshot);
+  if (!domainIndex) {
+    domainIndex = { domains: new Map(), memberships: new Map() };
+    for (const group of domains) {
+      if (group.sourceId !== snapshot.sourceId) continue;
+      domainIndex.domains.set(group.id, group);
+      const name = indexedText(group.name);
+      for (const id of new Set(group.tableKeys.map(objectId))) {
+        const entries = domainIndex.memberships.get(id) ?? [];
+        entries.push({ group, name });
+        domainIndex.memberships.set(id, entries);
+      }
+    }
+    byDomain.set(snapshot, domainIndex);
+  }
+
+  let byKnowledge = noteIndexes.get(knowledge);
+  if (!byKnowledge) {
+    byKnowledge = new WeakMap();
+    noteIndexes.set(knowledge, byKnowledge);
+  }
+  let notes = byKnowledge.get(snapshot);
+  if (!notes) {
+    notes = new Map();
+    const index = snapshotSearchIndex(snapshot);
+    for (const state of knowledge) {
+      if (state.sourceId !== snapshot.sourceId || state.status !== "confirmed" || !state.confirmation) continue;
+      const owner = index.knowledgeOwner(state);
+      if (!owner) continue;
+      const entries = notes.get(owner) ?? [];
+      entries.push({ name: indexedText(state.confirmation.finalText), column: state.objectKey.kind === "column" ? state.objectKey.name : "" });
+      notes.set(owner, entries);
+    }
+    byKnowledge.set(snapshot, notes);
+  }
+  return { ...domainIndex, notes };
 }
 
 /** Entire snapshot search, independent of canvas filters. Saved annotations are intentionally absent. */
@@ -199,23 +224,25 @@ export function discoverTables(
   includeComments: boolean,
   domainId = "",
   modelTerms: string[] = [],
-  knowledge: import("../platform").KnowledgeState[] = [],
+  knowledge: KnowledgeState[] = [],
 ): DiscoveryCandidate[] {
-  if (!question.trim()) return [];
-  const requestedName = question.trim().toLocaleLowerCase();
-  const exactTier = (table: TableDefinition) => requestedName === objectLabel(table.key).toLocaleLowerCase()
-    ? 2
-    : requestedName === table.key.name.toLocaleLowerCase() ? 1 : 0;
-  const { directTerms, expandedTerms } = extractQueryTerms(question, modelTerms);
+  const requestedName = normalizeSearchText(question);
+  if (!requestedName) return [];
+  const index = snapshotSearchIndex(snapshot);
+  const exactTier = (table: TableDefinition) => {
+    const entry = index.byTable.get(table);
+    return requestedName === entry?.qualified.lower ? 2 : requestedName === entry?.name.lower ? 1 : 0;
+  };
+  const { directTerms, expandedTerms } = extractQueryTerms(requestedName, modelTerms);
   if (!directTerms.length && !expandedTerms.length) return [];
-  const domain = domains.find((item) => item.sourceId === snapshot.sourceId && item.id === domainId);
+  const termsByOrigin = [[directTerms.map(discoveryTerm), false], [expandedTerms.map(discoveryTerm), true]] as const;
+  const semantics = discoverySemantics(snapshot, domains, knowledge);
+  const domain = semantics.domains.get(domainId);
   if (domainId && !domain) return [];
-  const tables = snapshot.schemas.flatMap((schema) => schema.tables);
-  const notes = knowledge.filter((state) => state.sourceId === snapshot.sourceId && state.status === "confirmed" && state.confirmation)
-    .map((state) => ({ state, owner: knowledgeOwner(tables, state.objectKey) }));
 
-  return snapshot.schemas.flatMap((schema) => schema.tables.flatMap((table) => {
-    if (domain && !domain.tableKeys.some((key) => objectId(key) === objectId(table.key))) return [];
+  return index.tables.flatMap(({ table, id, name, qualified, comment, columns: indexedColumns }) => {
+    const memberships = semantics.memberships.get(id) ?? [];
+    if (domain && !memberships.some(({ group }) => group === domain)) return [];
     const reasons = new Set<string>();
     const evidences: DiscoveryEvidence[] = [];
     const columns = new Set<string>();
@@ -225,7 +252,6 @@ export function discoverTables(
     let direct = false;
     let match: DiscoveryEvidence | undefined;
 
-    const memberships = domains.filter((group) => group.sourceId === snapshot.sourceId && group.tableKeys.some((key) => objectId(key) === objectId(table.key)));
     const tableNameMatchedStems = new Set<string>();
     const recordEvidence = (ev: DiscoveryEvidence, label: string) => {
       if (!match || (match.expanded && !ev.expanded)) match = ev;
@@ -235,10 +261,8 @@ export function discoverTables(
       reasons.add(`${ev.expanded ? "Term hypothesis" : "Direct match"} · ${label}${ev.column ? ` ${ev.column}` : ""}: ${ev.terms.join(", ")}`);
     };
 
-    const tableQualified = objectLabel(table.key);
-    const tableBare = table.key.name;
-    for (const [terms, expandedTerm] of [[directTerms, false], [expandedTerms, true]] as const) {
-      const tableHits = terms.filter((term) => matchesIdentifier(tableBare, term) || (term.includes(".") && matchesIdentifier(tableQualified, term)));
+    for (const [terms, expandedTerm] of termsByOrigin) {
+      const tableHits = terms.filter((term) => matchesIdentifier(name, term) || (term.term.includes(".") && matchesIdentifier(qualified, term))).map(({ term }) => term);
       if (tableHits.length) {
         const distinctStems = new Set(tableHits.map((t) => isAsciiTerm(t) ? stemEnglish(t) : t));
         for (const s of distinctStems) tableNameMatchedStems.add(s);
@@ -254,22 +278,22 @@ export function discoverTables(
       score += bonus;
     }
 
-    const proseFields: { value: string; weightDirect: number; weightExpanded: number; label: string; basis: "tableComment" | "confirmedNote" | "domain"; column: string }[] = [
-      ...(includeComments ? [{ value: table.comment ?? "", weightDirect: 18, weightExpanded: 9, label: "Database comment", basis: "tableComment" as const, column: "" }] : []),
-      ...notes.filter(({ owner }) => owner === table).map(({ state }) => ({
-        value: state.confirmation!.finalText,
+    const proseFields: { value: IndexedText; weightDirect: number; weightExpanded: number; label: string; basis: "tableComment" | "confirmedNote" | "domain"; column: string }[] = [
+      ...(includeComments ? [{ value: comment, weightDirect: 18, weightExpanded: 9, label: "Database comment", basis: "tableComment" as const, column: "" }] : []),
+      ...(semantics.notes.get(table) ?? []).map(({ name, column }) => ({
+        value: name,
         weightDirect: 26,
         weightExpanded: 13,
         label: "Confirmed team statement",
         basis: "confirmedNote" as const,
-        column: state.objectKey.kind === "column" ? state.objectKey.name : "",
+        column,
       })),
-      ...memberships.map((group) => ({ value: group.name, weightDirect: 12, weightExpanded: 6, label: "Domain name", basis: "domain" as const, column: "" })),
+      ...memberships.map(({ name }) => ({ value: name, weightDirect: 12, weightExpanded: 6, label: "Domain name", basis: "domain" as const, column: "" })),
     ];
 
     for (const field of proseFields) {
-      for (const [terms, expandedTerm] of [[directTerms, false], [expandedTerms, true]] as const) {
-        const hits = terms.filter((term) => matchesProse(field.value, term));
+      for (const [terms, expandedTerm] of termsByOrigin) {
+        const hits = terms.filter((term) => matchesProse(field.value, term)).map(({ term }) => term);
         if (!hits.length) continue;
         score += (expandedTerm ? field.weightExpanded : field.weightDirect) * hits.length;
         recordEvidence({ basis: field.basis, terms: hits, column: field.column || undefined, expanded: expandedTerm }, field.label);
@@ -278,9 +302,9 @@ export function discoverTables(
 
     // Column hits use diminishing returns capped at 20 points so wide tables do not drown out table-name matches.
     const MAX_FIELD_POINTS = 20;
-    for (const column of table.columns) {
-      for (const [terms, expandedTerm] of [[directTerms, false], [expandedTerms, true]] as const) {
-        const nameHits = terms.filter((term) => matchesIdentifier(column.name, term));
+    for (const { column, name, comment } of indexedColumns) {
+      for (const [terms, expandedTerm] of termsByOrigin) {
+        const nameHits = terms.filter((term) => matchesIdentifier(name, term)).map(({ term }) => term);
         if (nameHits.length) {
           const base = fieldPoints === 0 ? (expandedTerm ? 6 : 12) : (expandedTerm ? 1 : 2);
           const added = Math.max(0, Math.min(base, MAX_FIELD_POINTS - fieldPoints));
@@ -288,9 +312,8 @@ export function discoverTables(
           score += added;
           recordEvidence({ basis: "field", terms: nameHits, column: column.name, expanded: expandedTerm }, "Field");
         }
-        const colComment = column.comment;
-        if (includeComments && colComment) {
-          const commentHits = terms.filter((term) => matchesProse(colComment, term));
+        if (includeComments && comment.lower) {
+          const commentHits = terms.filter((term) => matchesProse(comment, term)).map(({ term }) => term);
           if (commentHits.length) {
             const base = fieldPoints === 0 ? (expandedTerm ? 4 : 8) : (expandedTerm ? 1 : 2);
             const added = Math.max(0, Math.min(base, MAX_FIELD_POINTS - fieldPoints));
@@ -307,7 +330,7 @@ export function discoverTables(
     if (tier === 2) { score += 10000; tableNameScore += 10000; }
     else if (tier === 1) { score += 5000; tableNameScore += 5000; }
     return [{ table, score, tableNameScore, matchingColumns: [...columns], reasons: [...reasons], evidences, direct, match }];
-  })).sort((a, b) => exactTier(b.table) - exactTier(a.table) || b.score - a.score || objectId(a.table.key).localeCompare(objectId(b.table.key)));
+  }).sort((a, b) => exactTier(b.table) - exactTier(a.table) || b.score - a.score || objectId(a.table.key).localeCompare(objectId(b.table.key)));
 }
 
 export function knownRelationships(snapshot: DatabaseSnapshot, logical: LogicalRelationship[]) {

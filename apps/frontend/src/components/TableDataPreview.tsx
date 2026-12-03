@@ -1173,7 +1173,7 @@ export function TableDataPreview({
         <p role="alert">{t("networkTableEdit.status.previewFailed")} {previewError}</p>
       ) : null}
 
-      <TableFilterEditor id={filterId} columns={(filterColumns ?? []).map(({ name: colName }) => colName)} hidden={!filterOpen}
+      <TableFilterEditor id={filterId} sourceId={sourceId} tableKey={JSON.stringify([schema, name])} columns={(filterColumns ?? []).map(({ name: colName }) => colName)} hidden={!filterOpen}
         applied={filterSettings} busy={preview.isFetching} failed={preview.isError} disabled={busy} onChange={(next) => {
           if (!busy && changeFilter(next)) pagination.reset();
         }} />

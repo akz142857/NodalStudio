@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { databaseAdaptation, recordAdaptation, useAdaptation } from "../platform/local-adaptation";
 import { Button } from "../design-system/Button";
 import { useI18n } from "../i18n";
 import {
@@ -13,7 +14,7 @@ interface Condition extends Omit<TableFilterCondition, "column"> {
 
 const initialCondition: Condition = { id: 0, enabled: true, kind: "contains", value: "", end: "" };
 
-export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, disabled, onChange }: {
+export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, disabled, sourceId, tableKey, onChange }: {
   id: string;
   hidden: boolean;
   columns: readonly string[];
@@ -21,9 +22,16 @@ export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, 
   busy?: boolean;
   failed?: boolean;
   disabled?: boolean;
+  sourceId?: string;
+  tableKey?: string;
   onChange: (settings?: TableFilterSettings) => void;
 }) {
   const { t } = useI18n();
+  const scope = tableKey ? databaseAdaptation(sourceId) : undefined;
+  const { enabled, scores } = useAdaptation(scope, "filterColumn", tableKey, !hidden);
+  const frequent = columns.filter((column) => scores.has(column))
+    .sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0)).slice(0, 5);
+  const columnOptions = columns.map((name) => <option key={name} value={name}>{name}</option>);
   const [conditions, setConditions] = useState<Condition[]>(() =>
     applied?.conditions.map((condition, id) => ({ ...condition, id })) ?? [initialCondition]);
   const [match, setMatch] = useState<TableFilterSettings["match"]>(() => applied?.match ?? "all");
@@ -52,7 +60,13 @@ export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, 
   return (
     <form ref={form} id={id} className="table-data-filters" hidden={hidden} aria-label={t("tableData.filter")} onSubmit={(event) => {
       event.preventDefault();
-      if (canApply) onChange(nextSettings);
+      if (canApply) {
+        if (enabled) {
+          const selected = new Set(nextSettings.conditions.filter((entry) => entry.enabled).map((entry) => entry.column));
+          for (const column of selected) recordAdaptation(scope, "filterColumn", column, tableKey);
+        }
+        onChange(nextSettings);
+      }
     }}>
       <fieldset disabled={disabled || !columns.length}>
         <div className="table-filter-heading">
@@ -82,7 +96,10 @@ export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, 
               <select className="ds-select table-filter-column" aria-label={t("tableData.filterColumn")} value={selectedColumn}
                 onChange={(event) => updateCondition(id, { column: event.target.value })}>
                 {!columns.includes(selectedColumn) && <option value={selectedColumn} disabled>{selectedColumn || t("tableData.filterColumn")}</option>}
-                {columns.map((name) => <option key={name} value={name}>{name}</option>)}
+                {frequent.length ? <>
+                  <optgroup label={t("tableData.frequentColumns")}>{frequent.map((name) => <option key={name} value={name}>{name}</option>)}</optgroup>
+                  <optgroup label={t("tableData.allColumns")}>{columnOptions}</optgroup>
+                </> : columnOptions}
               </select>
               <select className="ds-select table-filter-operator" aria-label={t("tableData.filterOperator")} value={kind}
                 onChange={(event) => updateCondition(id, { kind: event.target.value as TableFilterOperator })}>
