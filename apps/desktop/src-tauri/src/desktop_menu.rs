@@ -10,11 +10,13 @@ const CLOSE_WINDOW: &str = "workspace-close-window";
 const NEW_TAB: &str = "workspace-new-tab";
 const NEW_TAB_EVENT: &str = "nodalstudio-native-new-tab";
 const NEW_TAB_LABEL: &str = "New Tab";
+const QUIT: &str = "application-quit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     EmitToMain(&'static str),
     CloseWindow,
+    Quit,
 }
 
 fn menu_action_for_id(id: &str) -> Option<MenuAction> {
@@ -22,6 +24,7 @@ fn menu_action_for_id(id: &str) -> Option<MenuAction> {
         NEW_TAB => Some(MenuAction::EmitToMain(NEW_TAB_EVENT)),
         CLOSE => Some(MenuAction::EmitToMain(CLOSE_EVENT)),
         CLOSE_WINDOW => Some(MenuAction::CloseWindow),
+        QUIT => Some(MenuAction::Quit),
         _ => None,
     }
 }
@@ -46,6 +49,18 @@ fn remove_close_window_item(submenu: &Submenu<Wry>) -> tauri::Result<()> {
 
 pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
+    // Tauri builds the application submenu first and puts the native, immediate
+    // Cmd+Q action last. Keep the menu action and let the main window handle the chord.
+    if let Some(submenu) = menu.items()?.first().and_then(|item| item.as_submenu())
+        && let Some(quit) = submenu.items()?.last()
+    {
+        let title = quit
+            .as_predefined_menuitem()
+            .and_then(|item| item.text().ok())
+            .unwrap_or_else(|| format!("Quit {}", app.package_info().name));
+        submenu.remove(quit)?;
+        submenu.append(&MenuItem::with_id(app, QUIT, title, true, None::<&str>)?)?;
+    }
     for item in menu.items()? {
         let Some(submenu) = item.as_submenu() else {
             continue;
@@ -83,24 +98,32 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 }
 
 pub(super) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
     match menu_action_for_id(event.id().as_ref()) {
         Some(MenuAction::EmitToMain(event_name)) => {
-            let _ = window.emit_to("main", event_name, ());
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.emit_to("main", event_name, ());
+            }
         }
         Some(MenuAction::CloseWindow) => {
-            let _ = window.close();
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.close();
+            }
         }
+        Some(MenuAction::Quit) => app.exit(0),
         None => {}
     }
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri supplies the command argument by value.
+pub(crate) fn quit_from_keyboard(app: AppHandle) {
+    app.exit(0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL,
+        CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL, QUIT,
         menu_action_for_id,
     };
 
@@ -127,5 +150,6 @@ mod tests {
         );
         assert_eq!(menu_action_for_id("workspace-new-terminal-tab"), None);
         assert_eq!(menu_action_for_id("unknown"), None);
+        assert_eq!(menu_action_for_id(QUIT), Some(MenuAction::Quit));
     }
 }

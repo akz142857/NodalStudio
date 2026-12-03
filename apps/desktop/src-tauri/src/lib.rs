@@ -2541,6 +2541,8 @@ pub fn run() {
                 database_export::cancel_database_export,
                 get_runtime_info,
                 #[cfg(target_os = "macos")]
+                desktop_menu::quit_from_keyboard,
+                #[cfg(target_os = "macos")]
                 get_system_accent,
                 startup_window::set_window_theme_background,
                 purchase::get_purchase_status,

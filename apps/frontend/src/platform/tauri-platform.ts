@@ -106,6 +106,9 @@ export class TauriPlatform implements NodalStudioPlatform {
       void getCurrentWindow().close().catch(() => {});
     }));
   }
+  quitFromKeyboard(): Promise<void> {
+    return invoke("quit_from_keyboard");
+  }
   onSyncAutoMerged(callback: (count: number) => void): Promise<() => void> {
     return listen<number>("nodalstudio:sync-auto-merged", (event) => callback(event.payload));
   }

@@ -15,6 +15,7 @@ import { ConnectionEnvironmentBadge } from "./components/ConnectionEnvironmentBa
 import { GlobalReadOnlyControl, GlobalReadOnlyUnlockDialog } from "./components/GlobalReadOnlyControl";
 import { GlobalNote } from "./components/GlobalNote";
 import { useGlobalNote } from "./components/use-global-note";
+import { HoldToQuit } from "./components/HoldToQuit";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
 import { Segmented } from "./components/Segmented";
@@ -1409,6 +1410,7 @@ export function App() {
   const bindings = settings.app.shortcuts.bindings;
   const appleKeyboard = usesAppleKeyboard();
   const desktopShortcuts = runtime.data?.kind === "desktop";
+  const quitFromKeyboard = useCallback(() => platform.quitFromKeyboard?.() ?? Promise.resolve(), []);
   const queryUnavailable = runtime.data?.kind === "web" || Boolean(snapshot && !querySupported);
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
@@ -2938,6 +2940,8 @@ export function App() {
         /></Suspense>
       ) : null}
       {commandPaletteOpen ? <CommandPalette commands={commands} onRun={runWorkspaceCommand} onClose={() => setCommandPaletteOpen(false)} /> : null}
+      {desktopShortcuts && appleKeyboard && platform.quitFromKeyboard &&
+        <HoldToQuit confirm={settings.app.general.confirmBeforeQuit} onQuit={quitFromKeyboard} />}
     </main>
     {ddlMounted ? <div ref={ddlHost} className="ddl-session-host" hidden={!ddlPreviewOpen}><Suspense fallback={<div role="status">{t("navigation.loadingWorkspace")}</div>}><DdlImportPanel active={ddlPreviewOpen} canvasSettings={settings.app.canvas} runtimeKind={runtime.data?.kind} onReturn={() => setDdlPreviewOpen(false)} onClose={() => { setDdlPreviewOpen(false); setDdlMounted(false); }} /></Suspense></div> : null}
     </I18nProvider>

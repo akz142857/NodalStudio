@@ -210,6 +210,7 @@ fn allowed_without_purchase(command: &str) -> bool {
     matches!(
         command,
         "get_runtime_info"
+            | "quit_from_keyboard"
             | "get_diagnostic_info"
             | "reveal_app_directory"
             | "get_purchase_status"
