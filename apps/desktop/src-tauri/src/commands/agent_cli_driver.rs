@@ -1299,6 +1299,7 @@ fn parse_preview_image_path(image_path: &str) -> Result<PathBuf, String> {
 
 fn normalize_slashes_for_prefix(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s);
     let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty() && s.starts_with('/') {
         "/".to_owned()
@@ -1796,11 +1797,24 @@ mod tests {
         let uri = read_preview_image_data_uri_in_root(dir.path(), "shot.png?v=1#dark").unwrap();
         assert!(uri.starts_with("data:image/png;base64,"));
 
-        // Percent-encoded UTF-8 CJK + space file:// URI with uppercase scheme
+        // Percent-encoded UTF-8 CJK + space file:// URI with uppercase scheme (RFC 8089 `file:///...`)
         let root_str = dir.path().to_string_lossy().replace('\\', "/");
-        let encoded_cjk = format!("FILE://{root_str}/%E6%88%AA%E5%9B%BE%201.png");
+        let root_uri = if root_str.starts_with('/') {
+            root_str
+        } else {
+            format!("/{root_str}")
+        };
+        let encoded_cjk = format!("FILE://{root_uri}/%E6%88%AA%E5%9B%BE%201.png");
         let cjk_uri = read_preview_image_data_uri_in_root(dir.path(), &encoded_cjk).unwrap();
         assert!(cjk_uri.starts_with("data:image/png;base64,"));
+
+        // Windows verbatim canonicalized root matches decoded `file:///C:/...` URI lexically
+        let win_parsed =
+            parse_preview_image_path("FILE:///C:/Users/demo/%E6%88%AA%E5%9B%BE%201.png").unwrap();
+        assert_eq!(
+            strip_root_prefix_lexically(&win_parsed, Path::new(r"\\?\C:\Users\demo")),
+            Some(PathBuf::from("截图 1.png"))
+        );
 
         // Spoofed extension fails magic-byte verification
         assert!(read_preview_image_data_uri_in_root(dir.path(), "fake.png").is_err());
