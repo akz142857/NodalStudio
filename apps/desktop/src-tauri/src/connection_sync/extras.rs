@@ -61,8 +61,8 @@ impl Default for SyncScope {
             ssh_hosts: true,
             model_views: true,
             model_relationships: true,
-            workspace_records: false,
-            global_note: false,
+            workspace_records: true,
+            global_note: true,
         }
     }
 }
