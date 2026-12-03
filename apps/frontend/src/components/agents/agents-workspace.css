@@ -2209,6 +2209,7 @@
 }
 
 .agents-workspace-roster-list {
+  --agent-roster-selection: var(--ds-agent-roster-selection);
   list-style: none;
   margin: 0;
   padding: 0;
@@ -2235,7 +2236,7 @@
 }
 
 .agents-workspace-roster-row[data-selected="true"] {
-  background: var(--ds-selection);
+  background: var(--agent-roster-selection);
 }
 
 .agents-workspace-roster-row[data-selected="true"][data-menu-open="true"] {
@@ -2254,7 +2255,7 @@
 }
 
 .agents-workspace-roster-row[data-selected="true"] .agent-avatar-badge {
-  box-shadow: 0 0 0 2px var(--ds-selection);
+  box-shadow: 0 0 0 2px var(--agent-roster-selection);
 }
 
 .ds-surface .agents-workspace-roster-btn {

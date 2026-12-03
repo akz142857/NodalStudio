@@ -93,6 +93,7 @@
   --ds-accent-fill-strong: #0053b3;
   --ds-accent-hover-strong: #004797;
   --ds-selection: #263c58;
+  --ds-agent-roster-selection: #303030;
   --ds-selection-text: #dceaff;
   --ds-selection-strong: #23446e;
   --ds-selection-strong-text: #f0f6ff;
@@ -183,6 +184,7 @@
   --ds-list-focus: #c9e1ff;
   --ds-list-focus-text: #102e52;
   --ds-selection: #dce9fa;
+  --ds-agent-roster-selection: #eeefef;
   --ds-selection-text: #124e96;
   --ds-selection-strong: #c9e1ff;
   --ds-selection-strong-text: #102e52;
@@ -276,6 +278,7 @@
     --ds-list-focus: #c9e1ff;
     --ds-list-focus-text: #102e52;
     --ds-selection: #dce9fa;
+    --ds-agent-roster-selection: #eeefef;
     --ds-selection-text: #124e96;
     --ds-selection-strong: #c9e1ff;
     --ds-selection-strong-text: #102e52;
@@ -381,6 +384,7 @@
     --ds-border: var(--ds-secondary);
     --ds-separator: var(--ds-tertiary);
     --ds-selection: var(--ds-selection-strong);
+    --ds-agent-roster-selection: var(--ds-selection);
     --ds-selection-text: var(--ds-selection-strong-text);
     --ds-accent-fill: var(--ds-accent-fill-strong);
     --ds-accent-hover: var(--ds-accent-hover-strong);
