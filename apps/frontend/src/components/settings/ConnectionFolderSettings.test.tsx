@@ -67,7 +67,7 @@ describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
     expect(screen.getByRole("checkbox", { name: "Model views" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Model table relationships" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Workspace preferences, queries, reviews & agents" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Sync Markdown note" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Sync Markdown notes" })).toBeChecked();
     expect(setConnectionFolderScope).not.toHaveBeenCalled();
   });
 
@@ -78,7 +78,7 @@ describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
       status={{ ...baseStatus, scope }} offline={false} onStatus={vi.fn()}
       onDataSourcesChanged={vi.fn().mockResolvedValue(undefined)} />);
 
-    const toggle = screen.getByRole("checkbox", { name: "Sync Markdown note" });
+    const toggle = screen.getByRole("checkbox", { name: "Sync Markdown notes" });
     expect(screen.getByRole("checkbox", { name: "Workspace preferences, queries, reviews & agents" })).not.toBeChecked();
     expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);

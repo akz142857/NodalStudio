@@ -33,9 +33,10 @@ use super::{
     MergeAction, PortableConnection, PreviewRow, SyncEntry, SyncError,
     entity_codec::{
         LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
-        encode_workspace_record_outbound, entity_enabled, is_global_note_entity,
-        is_valid_remote_entity, resolve_navigation_order_conflict, stage_entity_delete,
-        stage_entity_upsert, summarize_entity, target_database_type_is_sqlite, workspace_entity_id,
+        encode_workspace_record_outbound, entity_enabled, is_global_note_alias_entity,
+        is_global_note_entity, is_valid_remote_entity, resolve_navigation_order_conflict,
+        stage_entity_delete, stage_entity_upsert, summarize_entity, target_database_type_is_sqlite,
+        workspace_entity_id,
     },
     envelope::{
         COMPACT_DELTA_BYTES_THRESHOLD, COMPACT_DELTA_COUNT_THRESHOLD, ConflictCopyPayload,
@@ -2830,6 +2831,7 @@ async fn resolve_sync_pending_reviews_locked(
                 if review.local_deleted
                     || review.remote_deleted
                     || review.entity_kind == EntityKind::ModelRelationship
+                    || is_global_note_alias_entity(review.entity_kind, &review.entity_id)
                 {
                     return Err(SyncError::InvalidSelection);
                 }
@@ -2925,6 +2927,12 @@ fn merge_global_note_versions(
     };
     let mut merged = remote.clone();
     *merged.pointer_mut("/payload/markdown")? = serde_json::Value::String(markdown);
+    if let Some(number) = local.and_then(|value| value.pointer("/payload/number")) {
+        merged
+            .pointer_mut("/payload")?
+            .as_object_mut()?
+            .insert("number".into(), number.clone());
+    }
     Some(merged)
 }
 
@@ -4142,7 +4150,7 @@ fn _keep_sqlite_helper_used(val: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::connection_sync::entity_codec::{
-        GLOBAL_NOTE_ENTITY_TYPE, GLOBAL_NOTE_RECORD_KEY, GLOBAL_NOTE_SCOPE_KEY,
+        GLOBAL_NOTE_ENTITY_TYPE, GLOBAL_NOTE_SCOPE_KEY, global_note_record_key,
     };
     use schema_model::{ConnectionSecurity, DatabaseType, SslMode};
     use semantic_model::SavedView;
@@ -4215,12 +4223,16 @@ mod tests {
     }
 
     async fn write_note(store: &LocalSnapshotStore, markdown: &str) {
+        write_note_slot(store, "first", markdown).await;
+    }
+
+    async fn write_note_slot(store: &LocalSnapshotStore, slot: &str, markdown: &str) {
         store
             .upsert_workspace_record(&UpsertWorkspaceRecord {
                 id: None,
                 entity_type: GLOBAL_NOTE_ENTITY_TYPE.into(),
                 scope_key: GLOBAL_NOTE_SCOPE_KEY.into(),
-                record_key: GLOBAL_NOTE_RECORD_KEY.into(),
+                record_key: global_note_record_key(slot).unwrap().into(),
                 workspace_id: None,
                 owner_id: None,
                 visibility: None,
@@ -4230,6 +4242,152 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_note_removal_and_undo_sync_to_a_new_device() {
+        use crate::commands::workspace_records::{remove_note, restore_note};
+
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(directory.path());
+        let scope = SyncScope {
+            workspace_records: false,
+            ..SyncScope::default()
+        };
+        let (store_a, runtime_a, _) = init_device(directory.path(), "A", &manifest, scope).await;
+        write_note(&store_a, "Saved Draft").await;
+        remove_note(&store_a, "first").await.unwrap();
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+
+        let (store_b, runtime_b, _) = init_device(directory.path(), "B", &manifest, scope).await;
+        assert_eq!(
+            sync_cycle(&runtime_b, &store_b, None)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let records = store_b
+            .list_workspace_records(
+                Some(GLOBAL_NOTE_ENTITY_TYPE),
+                Some(GLOBAL_NOTE_SCOPE_KEY),
+                false,
+            )
+            .await
+            .unwrap();
+        let token = &records[0].status;
+        assert!(token.starts_with("note-removed/"));
+
+        restore_note(&store_a, "first", token).await.unwrap();
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        assert_eq!(
+            sync_cycle(&runtime_b, &store_b, None)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let restored = store_b
+            .list_workspace_records(
+                Some(GLOBAL_NOTE_ENTITY_TYPE),
+                Some(GLOBAL_NOTE_SCOPE_KEY),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored[0].status, "open");
+        assert_eq!(note_documents(&store_b).await, ["Saved Draft"]);
+    }
+
+    #[tokio::test]
+    async fn global_note_slots_sync_independent_edits_and_respect_the_note_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(directory.path());
+        let note_scope = SyncScope {
+            workspace_records: false,
+            ..SyncScope::default()
+        };
+        let records_scope = SyncScope {
+            global_note: false,
+            ..SyncScope::default()
+        };
+        let (store_a, runtime_a, _) =
+            init_device(directory.path(), "A", &manifest, note_scope).await;
+        let (store_b, runtime_b, mut binding_b) =
+            init_device(directory.path(), "B", &manifest, records_scope).await;
+
+        write_note(&store_a, "First").await;
+        crate::commands::workspace_records::create_note(&store_a)
+            .await
+            .unwrap();
+        write_note_slot(&store_a, "second", "Second").await;
+        write_note_slot(&store_a, "third", "Third").await;
+        crate::commands::workspace_records::save_note_alias(&store_a, "second", "Plan")
+            .await
+            .unwrap();
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        assert!(note_documents(&store_b).await.is_empty());
+
+        // Device B can create a note before it receives A's new blank note.
+        crate::commands::workspace_records::create_note(&store_b)
+            .await
+            .unwrap();
+
+        binding_b.scope = note_scope;
+        store_b
+            .save_sync_folder_binding(&serde_json::to_string(&binding_b).unwrap())
+            .await
+            .unwrap();
+        sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        let mut notes_b = note_documents(&store_b).await;
+        notes_b.sort_unstable();
+        assert_eq!(notes_b, ["", "", "First", "Second", "Third"]);
+
+        write_note_slot(&store_a, "second", "A edited the second note").await;
+        crate::commands::workspace_records::save_note_alias(&store_b, "second", "Research")
+            .await
+            .unwrap();
+        write_note_slot(&store_b, "third", "B edited the third note").await;
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        assert_eq!(
+            sync_cycle(&runtime_b, &store_b, None)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        for store in [&store_a, &store_b] {
+            let records = store
+                .list_workspace_records(
+                    Some(GLOBAL_NOTE_ENTITY_TYPE),
+                    Some(GLOBAL_NOTE_SCOPE_KEY),
+                    false,
+                )
+                .await
+                .unwrap();
+            let alias = records
+                .iter()
+                .find(|record| record.record_key == "alias-markdown-2")
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&alias.payload_json).unwrap()["alias"],
+                "Research"
+            );
+            let mut notes = note_documents(store).await;
+            notes.sort_unstable();
+            assert_eq!(
+                notes,
+                [
+                    "",
+                    "",
+                    "A edited the second note",
+                    "B edited the third note",
+                    "First"
+                ]
+            );
+        }
     }
 
     async fn note_documents(store: &LocalSnapshotStore) -> Vec<String> {
@@ -4242,9 +4400,9 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .map(|record| {
+            .filter_map(|record| {
                 let payload: Value = serde_json::from_str(&record.payload_json).unwrap();
-                payload["markdown"].as_str().unwrap().to_owned()
+                payload["markdown"].as_str().map(str::to_owned)
             })
             .collect()
     }

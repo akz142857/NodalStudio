@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import { globalNoteSyncEntityId } from "../../platform/global-note";
+import { idForGlobalNoteEntity, isGlobalNoteAliasEntity } from "../../platform/global-note";
 import type {
   ConnectionSyncConflictStrategy,
   PendingSyncReviewItem,
@@ -51,6 +51,7 @@ function canKeepBoth(item: PendingSyncReviewItem): boolean {
     && !item.localDeleted
     && !item.remoteDeleted
     && item.entityKind !== "modelRelationship"
+    && !(item.entityKind === "workspaceRecord" && isGlobalNoteAliasEntity(item.entityId))
   );
 }
 
@@ -148,7 +149,10 @@ export function SyncPendingReviewsPanel({
       <ul className="connection-sync-preview">
         {items.map((item) => {
           const decision = resolvedMap[item.reviewId];
-          const isNote = item.entityKind === "workspaceRecord" && item.entityId === globalNoteSyncEntityId;
+          const noteId = item.entityKind === "workspaceRecord" ? idForGlobalNoteEntity(item.entityId) : undefined;
+          const isNote = noteId !== undefined;
+          const isNoteAlias = item.entityKind === "workspaceRecord" && isGlobalNoteAliasEntity(item.entityId);
+          const title = isNoteAlias ? t("globalNote.name") : isNote ? t("globalNote.editor") : item.title;
           const isSecurity = item.reason === "securityBoundary";
           const allowKeepBoth = canKeepBoth(item);
           const showAllDiffs = Boolean(expandedDiffs[item.reviewId]);
@@ -181,7 +185,7 @@ export function SyncPendingReviewsPanel({
                 </span>
               </div>
               <div className="connection-sync-details">
-                <strong>{isNote ? t("globalNote.title") : item.title}</strong>
+                <strong>{title}</strong>
                 {item.detail ? <span>{item.detail}</span> : null}
                 {item.localDeleted ? <span>{t("connectionFolder.localDeleted")}</span> : null}
                 {item.remoteDeleted ? (
@@ -212,7 +216,7 @@ export function SyncPendingReviewsPanel({
                   </Button>
                 ) : null}
               </div>
-              <div className="setting-action-row connection-folder-actions" role="group" aria-label={isNote ? t("globalNote.title") : item.title}>
+              <div className="setting-action-row connection-folder-actions" role="group" aria-label={title}>
                 <Button
                   variant={decision === "keepLocal" ? "primary" : "secondary"}
                   aria-pressed={decision === "keepLocal"}

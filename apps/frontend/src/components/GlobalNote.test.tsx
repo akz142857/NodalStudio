@@ -1,12 +1,25 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { loadGlobalNote, saveGlobalNote, type GlobalNoteDocument } from "../platform/global-note";
+import {
+  createGlobalNote, legacyGlobalNoteIds, listGlobalNotes, listRemovedGlobalNotes, loadGlobalNote, removeGlobalNote, saveGlobalNote,
+  setGlobalNoteAlias, undoGlobalNoteRemoval, type GlobalNoteDocument, type GlobalNoteEntry, type GlobalNoteId, type RemovedGlobalNote,
+} from "../platform/global-note";
 import { GlobalNote } from "./GlobalNote";
 import { usesAppleKeyboard } from "./command-shortcuts";
 import { useGlobalNote } from "./use-global-note";
 
-vi.mock("../platform/global-note", () => ({ loadGlobalNote: vi.fn(), saveGlobalNote: vi.fn() }));
+vi.mock("../platform/global-note", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../platform/global-note")>(),
+  listGlobalNotes: vi.fn(),
+  listRemovedGlobalNotes: vi.fn(),
+  createGlobalNote: vi.fn(),
+  loadGlobalNote: vi.fn(),
+  saveGlobalNote: vi.fn(),
+  setGlobalNoteAlias: vi.fn(),
+  removeGlobalNote: vi.fn(),
+  undoGlobalNoteRemoval: vi.fn(),
+}));
 
 function Harness() {
   const note = useGlobalNote(true);
@@ -28,13 +41,190 @@ describe("global Markdown note", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    localStorage.clear();
     saved = { markdown: "# Draft\n\n- [ ] Review the result", version: 1 };
-    vi.mocked(loadGlobalNote).mockImplementation(() => Promise.resolve(saved));
-    vi.mocked(saveGlobalNote).mockImplementation((markdown, version) => {
-      if (version !== saved.version) return Promise.resolve({ note: saved, conflict: true });
-      saved = { markdown, version: version + 1 };
-      return Promise.resolve({ note: saved, conflict: false });
+    const otherNotes = new Map<GlobalNoteId, GlobalNoteDocument>();
+    const notes: GlobalNoteEntry[] = [{ id: "first", alias: null, number: 1 }];
+    const removed = new Map<string, RemovedGlobalNote>();
+    let nextNumber = 2;
+    vi.mocked(listGlobalNotes).mockImplementation(() => Promise.resolve([...notes]));
+    vi.mocked(listRemovedGlobalNotes).mockImplementation(() => Promise.resolve([...removed.values()]));
+    vi.mocked(createGlobalNote).mockImplementation((markdown = "") => {
+      const number = nextNumber++;
+      const createdId = `note-123456789000${number - 1}-${"a".repeat(32)}` as const;
+      otherNotes.set(createdId, { markdown, version: 1 });
+      notes.push({ id: createdId, alias: null, number });
+      return Promise.resolve({ notes: [...notes], createdId });
     });
+    vi.mocked(setGlobalNoteAlias).mockImplementation((id, alias) => {
+      const note = notes.find((entry) => entry.id === id)!;
+      note.alias = alias.trim() || null;
+      return Promise.resolve(note.alias);
+    });
+    vi.mocked(removeGlobalNote).mockImplementation((id) => {
+      const index = notes.findIndex((note) => note.id === id);
+      const undoToken = `undo-${id}`;
+      removed.set(undoToken, { ...notes.splice(index, 1)[0], undoToken, removedAt: "2026-12-05T00:00:00Z" });
+      return Promise.resolve({ notes: [...notes], undoToken });
+    });
+    vi.mocked(undoGlobalNoteRemoval).mockImplementation((_id, token) => {
+      notes.unshift(removed.get(token)!);
+      removed.delete(token);
+      return Promise.resolve([...notes]);
+    });
+    const readNote = (slot: GlobalNoteId) => slot === "first" ? saved : otherNotes.get(slot) ?? { markdown: "", version: 0 };
+    vi.mocked(loadGlobalNote).mockImplementation((slot) => Promise.resolve(readNote(slot)));
+    vi.mocked(saveGlobalNote).mockImplementation((markdown, version, slot) => {
+      const current = readNote(slot);
+      if (version !== current.version) return Promise.resolve({ note: current, conflict: true });
+      const note = { markdown, version: version + 1 };
+      if (slot === "first") saved = note;
+      else otherNotes.set(slot, note);
+      return Promise.resolve({ note, conflict: false });
+    });
+  });
+
+  it("deletes the last tab from its menu and can undo after reopening the panel", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add note" })).toBeEnabled());
+    const tab = screen.getByRole("tab", { name: "Note 1" });
+    fireEvent.contextMenu(tab);
+    const remove = screen.getByRole("menuitem", { name: "Delete Note" });
+    fireEvent.pointerDown(remove);
+    expect(remove).toBeVisible();
+    fireEvent.click(remove);
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    expect(undo).toHaveFocus();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(screen.getByText("No notes yet. Click + to add one.")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(await screen.findByRole("tab", { name: "Note 1", selected: true })).toBeVisible();
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue(saved.markdown);
+    expect(undoGlobalNoteRemoval).toHaveBeenCalledExactlyOnceWith("first", "undo-first");
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+  });
+
+  it("creates a blank note in edit mode and stops offering creation at three notes", async () => {
+    const view = renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const add = screen.getByRole("button", { name: "Add note" });
+    await waitFor(() => expect(add).toBeEnabled());
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(add);
+    expect(await screen.findByRole("tab", { name: "Note 2", selected: true })).toBeVisible();
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    expect(editor).toHaveFocus();
+    expect(editor).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    view.unmount();
+
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    expect(await screen.findByRole("tab", { name: "Note 2", selected: true })).toBeVisible();
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("");
+    const button = screen.getByRole("button", { name: "Add note" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(await screen.findByRole("tab", { name: "Note 3", selected: true })).toBeVisible();
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(screen.queryByRole("button", { name: "Add note" })).not.toBeInTheDocument();
+    expect(createGlobalNote).toHaveBeenCalledTimes(2);
+    expect(saveGlobalNote).not.toHaveBeenCalled();
+  });
+
+  it("keeps existing extra notes directly accessible when creation is capped", async () => {
+    const fourth = "note-1234567890004-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const fifth = "note-1234567890005-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    vi.mocked(listGlobalNotes).mockResolvedValue(([...legacyGlobalNoteIds, fourth, fifth] as const).map((id) => ({ id, alias: null })));
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const last = await screen.findByRole("tab", { name: "Note 5" });
+    expect(screen.getAllByRole("tab")).toHaveLength(5);
+    expect(screen.queryByRole("button", { name: "Add note" })).not.toBeInTheDocument();
+    fireEvent.click(last);
+    await waitFor(() => expect(loadGlobalNote).toHaveBeenCalledWith(fifth));
+    fireEvent.contextMenu(last);
+    expect(screen.getByRole("menuitem", { name: "Delete Note" })).toBeVisible();
+  });
+
+  it("renames a tab independently of its Markdown and restores the default name when cleared", async () => {
+    const view = renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add note" })).toBeEnabled());
+    const tab = screen.getByRole("tab", { name: "Note 1" });
+    fireEvent.doubleClick(tab);
+    const input = screen.getByRole("textbox", { name: "Note name" });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "Planning" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("tab", { name: "Planning" })).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: "Markdown note" })).toHaveValue(saved.markdown);
+    expect(saveGlobalNote).not.toHaveBeenCalled();
+    view.unmount();
+
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const renamed = await screen.findByRole("tab", { name: "Planning" });
+    renamed.focus();
+    fireEvent.keyDown(renamed, { key: "F2" });
+    const currentName = screen.getByRole("textbox", { name: "Note name" });
+    expect(currentName).toHaveValue("Planning");
+    fireEvent.keyDown(currentName, { key: "Escape" });
+    expect(renamed).toHaveFocus();
+    fireEvent.doubleClick(renamed);
+    const clear = screen.getByRole("textbox", { name: "Note name" });
+    fireEvent.change(clear, { target: { value: "" } });
+    fireEvent.keyDown(clear, { key: "Enter" });
+    expect(await screen.findByRole("tab", { name: "Note 1" })).toBeVisible();
+  });
+
+  it("commits a renamed tab on blur and preserves a failed name for retry", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add note" })).toBeEnabled());
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Note 1" }));
+    const input = screen.getByRole("textbox", { name: "Note name" });
+    fireEvent.change(input, { target: { value: "Checklist" } });
+    vi.mocked(setGlobalNoteAlias).mockRejectedValueOnce(new Error("Write failed"));
+    act(() => editor.focus());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not rename");
+    expect(input).toHaveValue("Checklist");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("tab", { name: "Checklist" })).toHaveFocus();
+  });
+
+  it("keeps numbers and accents after deletion and restores from Recently Deleted after a restart", async () => {
+    const firstSession = renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const add = screen.getByRole("button", { name: "Add note" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    await screen.findByRole("tab", { name: "Note 2" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    const third = await screen.findByRole("tab", { name: "Note 3" });
+    expect(third.parentElement).toHaveAttribute("data-accent", "2");
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "Note 2" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete Note" }));
+    expect(await screen.findByRole("button", { name: "Undo" })).toBeVisible();
+    expect(screen.queryByRole("tab", { name: "Note 2" })).not.toBeInTheDocument();
+    expect(third.parentElement).toHaveAttribute("data-accent", "2");
+    firstSession.unmount();
+
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    fireEvent.click(screen.getByRole("button", { name: "Note actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Recently Deleted" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore Note 2" }));
+    expect(await screen.findByRole("tab", { name: "Note 2", selected: true })).toBeVisible();
   });
 
   it("shows the entire Markdown document and saves it when collapsed", async () => {
@@ -46,13 +236,55 @@ describe("global Markdown note", () => {
     const markdown = `${saved.markdown}\n\n## Later\nKeep both sections.`;
     fireEvent.change(editor, { target: { value: markdown } });
     fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
-    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith(markdown, 1));
+    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith(markdown, 1, "first"));
     expect(screen.queryByRole("textbox", { name: "Markdown note" })).not.toBeInTheDocument();
 
     view.unmount();
     renderNote();
     fireEvent.click(screen.getByRole("button", { name: "Note" }));
     expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue(markdown);
+  });
+
+  it("keeps drafts separate across tab changes and restores the last tab when reopened", async () => {
+    vi.mocked(listGlobalNotes).mockResolvedValue(legacyGlobalNoteIds.map((id) => ({ id, alias: null })));
+    let finishFirstSave!: (result: Awaited<ReturnType<typeof saveGlobalNote>>) => void;
+    const firstSave = new Promise<Awaited<ReturnType<typeof saveGlobalNote>>>((resolve) => { finishFirstSave = resolve; });
+    vi.mocked(saveGlobalNote).mockReturnValueOnce(firstSave);
+    const view = renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const firstEditor = await screen.findByRole("textbox", { name: "Markdown note" });
+    expect(firstEditor).toHaveValue(saved.markdown);
+    fireEvent.change(firstEditor, { target: { value: "First draft" } });
+    const firstTab = screen.getByRole("tab", { name: "Note 1" });
+    const secondTab = await screen.findByRole("tab", { name: "Note 2" });
+    const thirdTab = screen.getByRole("tab", { name: "Note 3" });
+    firstTab.focus();
+    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
+    expect(secondTab).toHaveFocus();
+    expect(secondTab).toHaveAttribute("aria-selected", "true");
+    const secondEditor = await screen.findByRole("textbox", { name: "Markdown note" });
+    expect(secondEditor).toHaveValue("");
+    fireEvent.change(secondEditor, { target: { value: "Second draft" } });
+    fireEvent.click(thirdTab);
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("");
+    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledWith("Second draft", 0, "second"));
+    expect(saveGlobalNote).toHaveBeenCalledWith("First draft", 1, "first");
+    await act(async () => {
+      saved = { markdown: "First draft", version: 2 };
+      finishFirstSave({ note: saved, conflict: false });
+      await firstSave;
+    });
+    expect(thirdTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("textbox", { name: "Markdown note" })).toHaveValue("");
+    fireEvent.click(firstTab);
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("First draft");
+    fireEvent.click(secondTab);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    view.unmount();
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    expect(await screen.findByRole("tab", { name: "Note 2" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("Second draft");
   });
 
   it("saves and collapses on outside interaction without consuming the pointer event", async () => {
@@ -69,7 +301,7 @@ describe("global Markdown note", () => {
     expect(fireEvent.pointerDown(workspace)).toBe(true);
     expect(editor).not.toBeVisible();
     expect(trigger).not.toHaveFocus();
-    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith("Save on outside click", 1));
+    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith("Save on outside click", 1, "first"));
   });
 
   it("keeps a pinned note open on outside clicks and still allows explicit collapse", async () => {
@@ -77,7 +309,7 @@ describe("global Markdown note", () => {
     const trigger = screen.getByRole("button", { name: "Note" });
     fireEvent.click(trigger);
     const editor = await screen.findByRole("textbox", { name: "Markdown note" });
-    const pin = screen.getByRole("button", { name: "Float on Top" });
+    const pin = screen.getByRole("button", { name: "Keep Note Open" });
     const workspace = screen.getByRole("button", { name: "Workspace control" });
     expect(pin).toHaveAttribute("aria-pressed", "false");
     fireEvent.pointerDown(pin);
@@ -99,6 +331,43 @@ describe("global Markdown note", () => {
     expect(editor).toBeVisible();
     fireEvent.click(trigger);
     expect(editor).not.toBeVisible();
+  });
+
+  it("keeps the pin preference independent of docking and exposes it in the actions menu", async () => {
+    renderNote();
+    const trigger = screen.getByRole("button", { name: "Note" });
+    fireEvent.click(trigger);
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    const panel = screen.getByRole("region", { name: "Note" });
+    const handle = within(panel).getByLabelText("Move note with arrow keys");
+    const pin = screen.getByRole("button", { name: "Keep Note Open" });
+    const workspace = screen.getByRole("button", { name: "Workspace control" });
+    const bounds = vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(500, 8, 440, 500));
+
+    fireEvent.click(pin);
+    expect(pin).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(handle, { key: "ArrowDown" });
+    expect(panel).not.toHaveAttribute("data-docked");
+    expect(pin).toBeEnabled();
+    expect(pin).toHaveAttribute("aria-pressed", "true");
+    fireEvent.pointerDown(workspace);
+    expect(editor).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Note actions" }));
+    const keepOpen = screen.getByRole("menuitemcheckbox", { name: "Keep Note Open" });
+    expect(keepOpen).toBeChecked();
+    fireEvent.click(keepOpen);
+    fireEvent.pointerDown(workspace);
+    expect(editor).not.toBeVisible();
+
+    fireEvent.click(trigger);
+    bounds.mockReturnValue(new DOMRect(500, 20, 440, 500));
+    fireEvent.keyDown(handle, { key: "ArrowUp" });
+    expect(panel).toHaveAttribute("data-docked");
+    expect(pin).toBeEnabled();
+    expect(pin).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(pin);
+    fireEvent.pointerDown(workspace);
+    expect(editor).toBeVisible();
   });
 
   it("previews Markdown in place and returns to the same source and selection", async () => {
@@ -125,60 +394,42 @@ describe("global Markdown note", () => {
     expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 9]);
   });
 
-  it("moves preview into the title bar when the note is narrow or short", async () => {
-    let resizeSurface = () => {};
-    vi.stubGlobal("ResizeObserver", class {
-      constructor(private readonly update: () => void) {}
-      observe(target: Element) {
-        if (target.matches(".global-note-panel")) resizeSurface = this.update;
-      }
-      disconnect() {}
-    });
-    try {
-      renderNote();
-      fireEvent.click(screen.getByRole("button", { name: "Note" }));
-      await screen.findByRole("textbox", { name: "Markdown note" });
-      const panel = screen.getByRole("region", { name: "Note" });
-      const width = vi.spyOn(panel, "clientWidth", "get");
-      const height = vi.spyOn(panel, "clientHeight", "get");
-      const resizeTo = (nextWidth: number, nextHeight: number) => {
-        width.mockReturnValue(nextWidth);
-        height.mockReturnValue(nextHeight);
-        act(resizeSurface);
-      };
-
-      const footer = panel.querySelector("footer")!;
-      expect(within(footer).getAllByRole("button")).toEqual([within(footer).getByRole("button", { name: "Preview" })]);
-      resizeTo(320, 400);
-      expect(panel.querySelector("footer")).not.toBeInTheDocument();
-      const preview = screen.getByRole("button", { name: "Preview" });
-      expect(preview.closest("header")).toBeInTheDocument();
-      fireEvent.click(preview);
-
-      resizeTo(420, 240);
-      expect(screen.getByRole("region", { name: "Markdown preview" })).toBeVisible();
-      expect(screen.getByRole("button", { name: "Edit" }).closest("header")).toBeInTheDocument();
-      resizeTo(420, 400);
-      const edit = screen.getByRole("button", { name: "Edit" });
-      expect(edit.closest("footer")).toBeInTheDocument();
-      fireEvent.click(edit);
-      expect(screen.getByRole("textbox", { name: "Markdown note" })).toHaveFocus();
-    } finally {
-      vi.unstubAllGlobals();
-    }
+  it("shows the preview control beside the tab list and omits the idle footer", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    const panel = screen.getByRole("region", { name: "Note" });
+    expect(panel.querySelector("footer")).not.toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: "Preview" });
+    expect(toggle.closest(".global-note-page-bar")).toContainElement(screen.getByRole("tablist"));
+    expect(within(panel).queryByRole("heading", { name: "Note" })).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("region", { name: "Markdown preview" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Edit" })).toBe(toggle);
+    fireEvent.click(toggle);
+    expect(editor).toHaveFocus();
   });
 
-  it("reopens in the editor after the workspace dismisses a preview", async () => {
+  it("remembers preview and caret state across notes and panel dismissal", async () => {
     renderNote();
     const trigger = screen.getByRole("button", { name: "Note" });
     fireEvent.click(trigger);
-    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Markdown note" });
+    editor.setSelectionRange(1, 4);
+    editor.scrollTop = 38;
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     expect(screen.getByRole("region", { name: "Markdown preview" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Dismiss from workspace" }));
     fireEvent.click(trigger);
-    expect(editor).toBeVisible();
-    expect(editor).toHaveFocus();
+    expect(screen.getByRole("region", { name: "Markdown preview" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Add note" }));
+    expect(await screen.findByRole("tab", { name: "Note 2", selected: true })).toBeVisible();
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("");
+    fireEvent.click(screen.getByRole("tab", { name: "Note 1" }));
+    expect(screen.getByRole("region", { name: "Markdown preview" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const returned = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Markdown note" });
+    expect([returned.selectionStart, returned.selectionEnd, returned.scrollTop]).toEqual([1, 4, 38]);
   });
 
   it("flushes unsaved text before quitting and refuses to exit if a newer edit is pending", async () => {
@@ -193,7 +444,7 @@ describe("global Markdown note", () => {
     act(() => result.current.change("First draft"));
     let quitting: Promise<boolean>;
     act(() => { quitting = result.current.prepareToQuit(); });
-    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith("First draft", 1));
+    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith("First draft", 1, "first"));
     act(() => result.current.change("Newer draft"));
     await act(async () => {
       saved = { markdown: "First draft", version: 2 };
@@ -201,7 +452,7 @@ describe("global Markdown note", () => {
       expect(await quitting!).toBe(false);
     });
     await act(async () => { expect(await result.current.prepareToQuit()).toBe(true); });
-    expect(saveGlobalNote).toHaveBeenLastCalledWith("Newer draft", 2);
+    expect(saveGlobalNote).toHaveBeenLastCalledWith("Newer draft", 2, "first");
   });
 
   it("flushes the current draft after an earlier autosave before allowing quit", async () => {
@@ -222,8 +473,48 @@ describe("global Markdown note", () => {
       finishWrite({ note: saved, conflict: false });
       expect(await quitting).toBe(true);
     });
-    expect(saveGlobalNote).toHaveBeenNthCalledWith(1, "Autosaving", 1);
-    expect(saveGlobalNote).toHaveBeenNthCalledWith(2, "Latest at quit", 2);
+    expect(saveGlobalNote).toHaveBeenNthCalledWith(1, "Autosaving", 1, "first");
+    expect(saveGlobalNote).toHaveBeenNthCalledWith(2, "Latest at quit", 2, "first");
+  });
+
+  it("surfaces a save conflict from a background note and can recover the local draft as a separate note", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    await screen.findByRole("textbox", { name: "Markdown note" });
+    const first = screen.getByRole("tab", { name: "Note 1" });
+    fireEvent.click(screen.getByRole("button", { name: "Add note" }));
+    const second = await screen.findByRole("tab", { name: "Note 2" });
+    fireEvent.click(first);
+    fireEvent.change(await screen.findByRole("textbox", { name: "Markdown note" }), { target: { value: "Local text" } });
+    saved = { markdown: "Synced text", version: 2 };
+    fireEvent.click(second);
+    const review = await screen.findByRole("button", { name: "Review Note 1" });
+    expect(first).toHaveAttribute("aria-description", "Unsaved changes need attention");
+    fireEvent.click(review);
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("Local text");
+    fireEvent.click(screen.getByRole("button", { name: "Save Draft as New Note" }));
+    expect(await screen.findByRole("tab", { name: "Note 3", selected: true })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Markdown note" })).toHaveValue("Local text"));
+    fireEvent.click(first);
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("Synced text");
+  });
+
+  it("keeps a remotely deleted draft across a restart and clears the backup after recovery", async () => {
+    const firstSession = renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    fireEvent.change(editor, { target: { value: "Draft before removal" } });
+    const key = "nodalstudio-global-note-draft:first";
+    expect(localStorage.getItem(key)).toContain("Draft before removal");
+    firstSession.unmount();
+    await removeGlobalNote("first");
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("was removed. Your draft is available");
+    fireEvent.click(screen.getByRole("button", { name: "Save Draft as New Note" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Markdown note" })).toHaveValue("Draft before removal"));
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(saveGlobalNote).not.toHaveBeenCalled();
   });
 
   it("opens and closes from the note shortcut while returning focus to the workspace", async () => {
@@ -330,7 +621,7 @@ describe("global Markdown note", () => {
       expect(panel).toHaveAttribute("data-docked");
       expect(strap()).toBeInTheDocument();
 
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Float on Top" }), { pointerId: 1, button: 0, isPrimary: true });
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Keep Note Open" }), { pointerId: 1, button: 0, isPrimary: true });
       expect(capture).not.toHaveBeenCalled();
       fireEvent.pointerDown(header, { pointerId: 1, button: 0, isPrimary: true, clientX: 525, clientY: 32 });
       expect(capture).toHaveBeenCalledWith(1);
@@ -392,7 +683,7 @@ describe("global Markdown note", () => {
     const editor = await screen.findByRole("textbox", { name: "Markdown note" });
     const expected = `${saved.markdown}\n\nCheck the timezone`;
     await waitFor(() => expect(editor).toHaveValue(expected));
-    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith(expected, 1));
+    await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith(expected, 1, "first"));
     selection.removeAllRanges();
   });
 
