@@ -34,6 +34,18 @@
 .schema-canvas-flow .react-flow__attribution a { color: var(--ds-secondary); }
 .schema-canvas-flow .react-flow__minimap-node.selected { fill: var(--ds-accent); }
 
+/* Draw the finished group outline beyond table outlines and resize handles while keeping React Flow's drag bounds. */
+.schema-canvas-flow.multiple-tables-selected .react-flow__nodesselection-rect { border-color: transparent; }
+
+.schema-canvas-flow.multiple-tables-selected .react-flow__nodesselection-rect::after {
+  position: absolute;
+  inset: -9px;
+  border: var(--xy-selection-border);
+  border-radius: var(--ds-radius-control);
+  pointer-events: none;
+  content: "";
+}
+
 .schema-canvas-flow .react-flow__pane,
 .schema-canvas-flow .react-flow__pane.draggable,
 .schema-canvas-flow .react-flow__pane.selection {

@@ -102,7 +102,8 @@ const emptyDomainGroups: DomainGroup[] = [];
 
 function SelectionSaveToolbar({ nodeIds, children }: { nodeIds: string[]; children: ReactNode }) {
   const drawingSelection = useStore((state) => state.userSelectionActive);
-  return <NodeToolbar nodeId={nodeIds} position={Position.Top} align="end" offset={8}
+  // Keep the action above the group outline even at maximum canvas zoom.
+  return <NodeToolbar nodeId={nodeIds} position={Position.Top} align="end" offset={nodeIds.length > 1 ? 22 : 8}
     isVisible={!drawingSelection} className="nopan nodrag">{children}</NodeToolbar>;
 }
 
@@ -1040,6 +1041,7 @@ function SchemaCanvasInner({
           nodes.length >= Math.min(100, canvasSettings.largeModelThreshold, renderDegradeThreshold) ? "large-model-mode" : "",
           spacePanMode ? "space-pan-mode" : "",
           boxSelecting ? "box-select-mode" : "",
+          selectedNodes.length > 1 ? "multiple-tables-selected" : "",
           activeRelationshipSource || relationshipRebindSourceSelection ? "relationship-picking-mode" : "",
         ].filter(Boolean).join(" ")}
         nodes={displayedNodes}

@@ -222,6 +222,7 @@ describe("SchemaCanvas table selection", () => {
     expect(boxSelect).toHaveAttribute("aria-pressed", "true");
     expect(flow).toHaveClass("box-select-mode");
     fireEvent.click(container.querySelector('.react-flow__node[data-id="public.orders"]')!);
+    expect(flow).not.toHaveClass("multiple-tables-selected");
     expect(screen.queryByRole("button", { name: "Align left" })).not.toBeInTheDocument();
     fireEvent.click(canvasToolButton("Fix table positions"));
     expect(await screen.findByRole("status")).toHaveTextContent("Fixed states adjusted");
@@ -235,11 +236,13 @@ describe("SchemaCanvas table selection", () => {
 
   it("keeps Box select and Save as view available with the bottom toolbar collapsed", async () => {
     const { container } = render(<CanvasHarness semantics={positionedSemantics} onApplyView={vi.fn()} onSaveView={vi.fn()} onDeleteView={vi.fn()} />);
+    const flow = container.querySelector(".schema-canvas-flow")!;
     const toolbar = within(screen.getByRole("toolbar", { name: "Diagram tools" }));
     const select = within(screen.getByRole("toolbar", { name: "Canvas tools" })).getByRole("button", { name: "Box select" });
     expect(toolbar.queryByRole("button", { name: "Save selection as view" })).not.toBeInTheDocument();
 
     await selectNodes(container, ["public.orders", "archive.orders"]);
+    expect(flow).toHaveClass("multiple-tables-selected");
     const saveView = toolbar.getByRole("button", { name: "Save selection as view" });
     expect(toolbar.queryByRole("button", { name: "Box select" })).not.toBeInTheDocument();
     expect(saveView).toBeEnabled();
@@ -261,6 +264,7 @@ describe("SchemaCanvas table selection", () => {
     await waitFor(() => expect(selectionToolbar.style.transform).not.toBe(initialPosition));
 
     fireEvent.click(container.querySelector(".react-flow__pane")!);
+    expect(flow).not.toHaveClass("multiple-tables-selected");
     expect(saveView).not.toBeInTheDocument();
     expect(shortcut).not.toBeInTheDocument();
   });
