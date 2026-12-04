@@ -2234,13 +2234,14 @@ mod tests {
         assert!(index.unload_neural_if_idle(Duration::ZERO));
         assert!(!index.is_neural_model_loaded());
 
-        // Restarting LocalSemanticIndex picks up the installed neural pack automatically.
-        let restarted = LocalSemanticIndex::new(dir.path(), true);
-        assert!(restarted.is_neural_active());
-        assert_eq!(
-            restarted.status().await.model_id,
-            "synthetic-bge-small-zh-v1.5"
-        );
+        // Release the original process's SQLite handles before simulating a restart.
+        index.close_pool_for_restart().await;
+        drop(index);
+        let index = LocalSemanticIndex::new(dir.path(), true);
+        assert!(index.is_neural_active());
+        let restarted = index.status().await;
+        assert_eq!(restarted.model_id, "synthetic-bge-small-zh-v1.5");
+        assert_eq!(restarted.indexed_tables, 3);
 
         // Uninstall releases neural memory and reverts cleanly to builtin fallback.
         let uninstalled = index.uninstall_pack().await.unwrap();

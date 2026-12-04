@@ -96,6 +96,7 @@ mod local_adaptation;
 mod local_semantic_index;
 mod local_semantic_neural;
 mod local_semantic_pack;
+mod local_sqlite_cache;
 mod ontology;
 mod postgres_export;
 mod purchase;

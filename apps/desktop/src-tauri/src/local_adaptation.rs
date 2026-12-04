@@ -3,25 +3,25 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 
 use schema_model::{DataSourceProfile, DatabaseType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snapshot_store::LocalSnapshotStore;
-use sqlx::{
-    AssertSqlSafe, Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-};
+use sqlx::{AssertSqlSafe, Sqlite, SqlitePool, Transaction};
 use tauri::State;
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
 use uuid::Uuid;
 
 pub(crate) mod sql_usage;
 
-use crate::AppState;
+use crate::{AppState, local_sqlite_cache};
 
+#[cfg(test)]
+use crate::local_sqlite_cache::sidecar_path;
+
+const CACHE_SCHEMA: &str = include_str!("local_adaptation.sql");
 const DAY_MS: i64 = 86_400_000;
 const MAX_AGE: i64 = 180 * DAY_MS;
 const HALF_LIFE: f64 = 30.0 * 86_400_000.0;
@@ -40,12 +40,6 @@ fn pack_state(enabled: bool, generation: u64) -> u64 {
 
 fn unpack_generation(raw: u64) -> Option<u64> {
     ((raw & ENABLED_BIT) != 0).then_some(raw >> 1)
-}
-
-fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
-    let mut path = base.as_os_str().to_os_string();
-    path.push(suffix);
-    PathBuf::from(path)
 }
 
 pub(crate) fn sha256(value: impl AsRef<[u8]>) -> String {
@@ -287,63 +281,12 @@ impl LocalAdaptation {
         self.pool.lock().await.is_some()
     }
 
-    async fn open_pool(&self) -> Result<SqlitePool, sqlx::Error> {
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(sqlx::Error::Io)?;
-        }
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&self.path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Normal)
-                    .busy_timeout(Duration::from_secs(3)),
-            )
-            .await?;
-        if let Err(error) = sqlx::raw_sql(include_str!("local_adaptation.sql"))
-            .execute(&pool)
-            .await
-        {
-            pool.close().await;
-            return Err(error);
-        }
-        Ok(pool)
-    }
-
-    async fn remove_database_files(&self) -> Result<(), std::io::Error> {
-        for path in [
-            self.path.clone(),
-            sidecar_path(&self.path, "-wal"),
-            sidecar_path(&self.path, "-shm"),
-        ] {
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
     async fn pool(&self) -> Result<SqlitePool, sqlx::Error> {
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.as_ref() {
             return Ok(pool.clone());
         }
-        let pool = if let Ok(pool) = self.open_pool().await {
-            pool
-        } else {
-            if let Some(old) = guard.take() {
-                old.close().await;
-            }
-            let _ = self.remove_database_files().await;
-            self.open_pool().await?
-        };
+        let pool = local_sqlite_cache::open_or_rebuild_pool(&self.path, CACHE_SCHEMA).await?;
         *guard = Some(pool.clone());
         Ok(pool)
     }
@@ -353,7 +296,7 @@ impl LocalAdaptation {
         if let Some(pool) = guard.as_ref() {
             return Ok(pool.clone());
         }
-        let pool = self.open_pool().await?;
+        let pool = local_sqlite_cache::open_pool(&self.path, CACHE_SCHEMA).await?;
         *guard = Some(pool.clone());
         Ok(pool)
     }
@@ -377,7 +320,9 @@ impl LocalAdaptation {
         if let Some(pool) = guard.take() {
             pool.close().await;
         }
-        self.remove_database_files().await.map_err(sqlx::Error::Io)
+        local_sqlite_cache::remove_files(&self.path)
+            .await
+            .map_err(sqlx::Error::Io)
     }
 
     fn bump_generation(&self) {

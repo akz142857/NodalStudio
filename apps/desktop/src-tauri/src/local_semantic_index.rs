@@ -16,10 +16,7 @@ use schema_model::{DatabaseSnapshot, ObjectKey, TableDefinition};
 use semantic_model::knowledge::{KnowledgeStatus, owning_table};
 use serde::{Deserialize, Serialize};
 use snapshot_store::LocalSnapshotStore;
-use sqlx::{
-    SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-};
+use sqlx::SqlitePool;
 use tauri::{Emitter, State};
 use tokio::sync::{Mutex, MutexGuard, RwLock};
 use unicode_normalization::UnicodeNormalization;
@@ -35,12 +32,14 @@ use crate::{
         packs_storage_bytes, remove_active_pack_files, remove_all_pack_storage,
         remove_uninstalled_marker, write_uninstalled_marker,
     },
+    local_sqlite_cache::{self, sidecar_path},
 };
 
 pub(crate) const BUILTIN_MODEL_ID: &str = "bilingual-hybrid-v1";
 pub(crate) const BUILTIN_DIMENSIONS: usize = 128;
 
 const DB_FILENAME: &str = "local-semantic-index.sqlite3";
+const CACHE_SCHEMA: &str = include_str!("local_semantic_index.sql");
 const MAX_INDEXED_COLUMNS: usize = 24;
 const MAX_STORED_TERMS: usize = 128;
 const MAX_QUERY_CHARS: usize = 256;
@@ -67,12 +66,6 @@ const fn unpack_generation(raw: u64) -> Option<u64> {
     } else {
         None
     }
-}
-
-fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
-    let mut path = base.as_os_str().to_os_string();
-    path.push(suffix);
-    PathBuf::from(path)
 }
 
 fn table_key_json(key: &ObjectKey) -> Option<String> {
@@ -2413,63 +2406,12 @@ impl LocalSemanticIndex {
         self.pool.lock().await.is_some()
     }
 
-    async fn open_pool(&self) -> Result<SqlitePool, sqlx::Error> {
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(sqlx::Error::Io)?;
-        }
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&self.path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Normal)
-                    .busy_timeout(Duration::from_secs(3)),
-            )
-            .await?;
-        if let Err(error) = sqlx::raw_sql(include_str!("local_semantic_index.sql"))
-            .execute(&pool)
-            .await
-        {
-            pool.close().await;
-            return Err(error);
-        }
-        Ok(pool)
-    }
-
-    async fn remove_database_files(&self) -> Result<(), std::io::Error> {
-        for path in [
-            self.path.clone(),
-            sidecar_path(&self.path, "-wal"),
-            sidecar_path(&self.path, "-shm"),
-        ] {
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
     async fn pool(&self) -> Result<SqlitePool, sqlx::Error> {
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.as_ref() {
             return Ok(pool.clone());
         }
-        let pool = if let Ok(pool) = self.open_pool().await {
-            pool
-        } else {
-            if let Some(old) = guard.take() {
-                old.close().await;
-            }
-            let _ = self.remove_database_files().await;
-            self.open_pool().await?
-        };
+        let pool = local_sqlite_cache::open_or_rebuild_pool(&self.path, CACHE_SCHEMA).await?;
         *guard = Some(pool.clone());
         Ok(pool)
     }
@@ -2479,7 +2421,7 @@ impl LocalSemanticIndex {
         if let Some(pool) = guard.as_ref() {
             return Ok(pool.clone());
         }
-        let pool = self.open_pool().await?;
+        let pool = local_sqlite_cache::open_pool(&self.path, CACHE_SCHEMA).await?;
         *guard = Some(pool.clone());
         Ok(pool)
     }
@@ -2489,7 +2431,16 @@ impl LocalSemanticIndex {
         if let Some(pool) = guard.take() {
             pool.close().await;
         }
-        self.remove_database_files().await.map_err(sqlx::Error::Io)
+        local_sqlite_cache::remove_files(&self.path)
+            .await
+            .map_err(sqlx::Error::Io)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn close_pool_for_restart(&self) {
+        if let Some(pool) = self.pool.lock().await.take() {
+            pool.close().await;
+        }
     }
 
     async fn delete_all_rows(&self) -> Result<u64, sqlx::Error> {
