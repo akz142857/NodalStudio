@@ -44,6 +44,10 @@
   cursor: grabbing !important;
 }
 
+.schema-canvas-flow.box-select-mode .react-flow__pane:not(.dragging) {
+  cursor: crosshair !important;
+}
+
 .schema-canvas-flow .react-flow__node,
 .schema-canvas-flow .react-flow__node.selectable,
 .schema-canvas-flow .react-flow__node.draggable,

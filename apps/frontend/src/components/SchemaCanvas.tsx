@@ -48,7 +48,6 @@ import { guardExportInput } from "./export-input-guard";
 import { DiagramExportActions } from "./DiagramExportActions";
 import { DiagramSelectionActions } from "./DiagramSelectionActions";
 import { DatabaseSnapshotHeader } from "./DatabaseSnapshotHeader";
-import { ActionIcon } from "./ActionIcon";
 import { usesAppleKeyboard } from "./command-shortcuts";
 import { SavedViewsToolbar, type SavedViewControls } from "./SavedViewsToolbar";
 import { DiagramLayoutActions } from "./DiagramLayoutActions";
@@ -947,9 +946,11 @@ function SchemaCanvasInner({
             else if (layoutFeedback.retry === "auto" || layoutFeedback.retry === "selected") autoLayoutTables(layoutFeedback.retry === "selected");
             else if (layoutFeedback.retry) arrangeSelectedTables(layoutFeedback.retry);
           } : undefined} />;
+  const boxSelecting = boxSelectMode && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection;
   const renderCanvasToolbar = () => <CanvasToolbar key={selectionScope}
         minimapVisible={showMiniMap} onToggleMinimap={() => setShowMiniMap((value) => !value)}
         selectedCount={selectedNodes.length}
+        boxSelection={{ active: boxSelectMode, disabled: !layoutReady, onToggle: () => setBoxSelectMode((value) => !value) }}
         selectionActions={selectedNodes.length ? <>
       <DiagramSelectionActions inline key={selectionScope} snapshot={snapshot} selectedCount={selectedNodes.length} selectedTableKeys={selectedTableKeys}
         domainGroups={semantics?.domainGroups ?? emptyDomainGroups} disabled={!layoutReady || exportRendering}
@@ -987,10 +988,7 @@ function SchemaCanvasInner({
       tableCount={graph.nodes.length} viewActions={controls?.menu}
       tools={<>
         {layoutActions("history")}
-        <div className="workspace-selection-tools">
-          <button type="button" aria-label={bt("business.boxSelect")} title={boxSelectMode ? bt("business.dragEmptyCanvasToSelectTablesHoldSpaceTo") : bt("business.boxSelectShiftDragOrShiftCtrlClickTo")} aria-pressed={boxSelectMode} disabled={!layoutReady || exportRendering} onClick={() => setBoxSelectMode((value) => !value)}><ActionIcon name="select" /><span>{bt("business.select")}</span></button>
-          {controls?.createAction}
-        </div>
+        {controls?.createAction && <div className="workspace-selection-tools">{controls.createAction}</div>}
       </>} />
     {controls?.notice}
     {controls?.selectionCreateAction && !geometryGestureActive && !exportRendering && !interactionPaused ?
@@ -1041,6 +1039,7 @@ function SchemaCanvasInner({
           "schema-canvas-flow",
           nodes.length >= Math.min(100, canvasSettings.largeModelThreshold, renderDegradeThreshold) ? "large-model-mode" : "",
           spacePanMode ? "space-pan-mode" : "",
+          boxSelecting ? "box-select-mode" : "",
           activeRelationshipSource || relationshipRebindSourceSelection ? "relationship-picking-mode" : "",
         ].filter(Boolean).join(" ")}
         nodes={displayedNodes}
@@ -1079,7 +1078,7 @@ function SchemaCanvasInner({
         selectionKeyCode="Shift"
         multiSelectionKeyCode={multiSelectionKeys}
         selectionMode={SelectionMode.Partial}
-        selectionOnDrag={boxSelectMode && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection}
+        selectionOnDrag={boxSelecting}
         deleteKeyCode={null}
         selectNodesOnDrag={false}
         nodeDragThreshold={6}

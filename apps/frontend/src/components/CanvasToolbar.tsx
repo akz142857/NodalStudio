@@ -94,11 +94,12 @@ interface CanvasToolbarProps {
   context?: ReactNode;
   selectedCount?: number;
   selectionActions?: ReactNode;
+  boxSelection?: { active: boolean; disabled: boolean; onToggle: () => void };
   navigationControls?: ReactNode;
 }
 
 /** The dock position is local to the canvas, separate from diagram layout. */
-export function CanvasToolbar({ tableCount, comparisonLabel, filters, disabled, layoutDisabled, onViewAll, onAutoLayout, onManageRelationships, onReviewInferences, status, context, selectedCount = 0, selectionActions, navigationControls, minimapVisible, onToggleMinimap }: CanvasToolbarProps) {
+export function CanvasToolbar({ tableCount, comparisonLabel, filters, disabled, layoutDisabled, onViewAll, onAutoLayout, onManageRelationships, onReviewInferences, status, context, selectedCount = 0, selectionActions, boxSelection, navigationControls, minimapVisible, onToggleMinimap }: CanvasToolbarProps) {
   const { t: bt, locale } = useI18n();
   const [open, setOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -242,6 +243,13 @@ export function CanvasToolbar({ tableCount, comparisonLabel, filters, disabled, 
         event.currentTarget.focus({ preventScroll: true });
         setOpen((value) => !value);
       }}><ActionIcon name="sliders" />{bt("business.tools")}</button>
+      </>}
+      {boxSelection && <button type="button" className="canvas-command-box-select"
+        title={bt(boxSelection.active ? "business.dragEmptyCanvasToSelectTablesHoldSpaceTo" : "business.enableBoxSelectHelp")}
+        aria-pressed={boxSelection.active} disabled={disabled || boxSelection.disabled} onClick={boxSelection.onToggle}>
+        <ActionIcon name="boxSelect" />{bt("business.boxSelect")}
+      </button>}
+      {!collapsed && <>
       {navigationControls ? <div className="canvas-command-navigation">{navigationControls}</div> : null}
       <button type="button" disabled={disabled} aria-label={bt("business.collapseCanvasToolbar")} title={bt("business.collapseToolbarKeepSelection")} onClick={() => { setOpen(false); setCollapsed(true); requestAnimationFrame(() => restore.current?.focus()); }}><ActionIcon name="chevronDown" /></button>
       </>}
