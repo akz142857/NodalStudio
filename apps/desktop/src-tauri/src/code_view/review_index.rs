@@ -1,4 +1,4 @@
-//! Explicit single-file changes to a Git worktree's index.
+//! Atomic updates to a Git worktree's index.
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -11,12 +11,15 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions, Permissions},
 };
-use git2::{AttrCheckFlags, Index, IndexEntry, IndexTime, Oid, Repository};
+use git2::{
+    AttrCheckFlags, Delta, DiffDelta, DiffOptions, FileMode, Index, IndexEntry, IndexTime, Oid,
+    Repository,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::files;
-use super::review::STALE;
+use super::review::{Comparison, STALE};
 
 const LOCK_NAME: &str = "index.lock";
 const ASSUME_UNCHANGED: u16 = 0x8000;
@@ -29,7 +32,11 @@ const RESTORE_FAILED: &str = "codeReviewRestoreFailed";
 
 pub(super) fn revision(index: &Index) -> String {
     let mut hash = Sha256::new();
-    for entry in index.iter() {
+    // Repository-backed indexes may iterate case-insensitively on macOS, while
+    // the detached scratch copy uses byte order. Both represent the same index.
+    let mut entries: Vec<_> = index.iter().collect();
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.flags.cmp(&b.flags)));
+    for entry in entries {
         hash.update((entry.path.len() as u64).to_le_bytes());
         hash.update(&entry.path);
         hash.update(entry.id.as_bytes());
@@ -202,12 +209,12 @@ pub(super) fn update(
 
 pub(super) fn set_entry(
     index: &mut Index,
-    path: &str,
+    path: &Path,
     target: Option<(Oid, u32)>,
 ) -> Result<(), String> {
     if let Some((id, mode)) = target {
         let (flags, flags_extended) = index
-            .get_path(Path::new(path), 0)
+            .get_path(path, 0)
             .map(|entry| {
                 (
                     entry.flags & ASSUME_UNCHANGED,
@@ -229,13 +236,138 @@ pub(super) fn set_entry(
             id,
             flags,
             flags_extended,
-            path: path.as_bytes().to_vec(),
+            path: path.as_os_str().as_encoded_bytes().to_vec(),
         };
         index.add(&entry).map_err(|_| UNAVAILABLE)?;
-    } else if index.get_path(Path::new(path), 0).is_some() {
+    } else if index.get_path(path, 0).is_some() {
+        index.remove_path(path).map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+pub(super) fn change_all(
+    repo: &Repository,
+    draft: &mut Index,
+    comparison: Comparison,
+    head: Option<Oid>,
+) -> Result<(), String> {
+    let stage = matches!(comparison, Comparison::Unstaged);
+    // A file/directory collision can remove another entry as a side effect of adding a path.
+    let protected = |index: &Index| {
         index
-            .remove_path(Path::new(path))
-            .map_err(|_| UNAVAILABLE)?;
+            .iter()
+            .filter(|entry| is_gitlink(entry) || (stage && skips_worktree(entry)))
+            .map(|entry| {
+                (
+                    entry.path,
+                    entry.id,
+                    entry.mode,
+                    entry.flags,
+                    entry.flags_extended,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = protected(draft);
+    match comparison {
+        Comparison::Unstaged => stage_all(repo, draft)?,
+        Comparison::Staged => unstage_all(repo, draft, head)?,
+    }
+    if protected(draft) != before {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(())
+}
+
+fn is_gitlink(entry: &IndexEntry) -> bool {
+    entry.mode == u32::from(FileMode::Commit)
+}
+
+fn skips_worktree(entry: &IndexEntry) -> bool {
+    entry.flags_extended & SKIP_WORKTREE != 0 || entry.flags & ASSUME_UNCHANGED != 0
+}
+
+fn bulk_diff_options() -> DiffOptions {
+    let mut options = DiffOptions::new();
+    options
+        .ignore_submodules(true)
+        .include_typechange(true)
+        .skip_binary_check(true);
+    options
+}
+
+fn regular_delta(delta: &DiffDelta<'_>) -> bool {
+    // Code Review hides submodules, including when a path changes between a file and a gitlink.
+    delta.old_file().mode() != FileMode::Commit && delta.new_file().mode() != FileMode::Commit
+}
+
+fn stage_all(repo: &Repository, draft: &mut Index) -> Result<(), String> {
+    // Let the repository-backed index apply Git's file mode, symlink and case settings.
+    // Change it only in memory and copy the resulting entries into the locked draft.
+    let mut index = repo.index().map_err(|_| UNAVAILABLE)?;
+    index.read(true).map_err(|_| UNAVAILABLE)?;
+    let diff = repo
+        .diff_index_to_workdir(
+            Some(&index),
+            Some(
+                bulk_diff_options()
+                    .include_untracked(true)
+                    .recurse_untracked_dirs(true),
+            ),
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    let (removed, updated): (Vec<_>, Vec<_>) = diff
+        .deltas()
+        .filter(regular_delta)
+        .partition(|delta| delta.status() == Delta::Deleted);
+
+    // Process removals before insertions, including file-to-directory replacements.
+    for delta in removed.into_iter().chain(updated) {
+        let old = delta.old_file();
+        let new = delta.new_file();
+        let old_path = old.path().ok_or(UNAVAILABLE)?;
+        if index
+            .get_path(old_path, 0)
+            .is_some_and(|entry| skips_worktree(&entry))
+        {
+            continue;
+        }
+        if delta.status() == Delta::Deleted {
+            require_supported_filters(repo, old_path)?;
+            index.remove_path(old_path).map_err(|_| UNAVAILABLE)?;
+            set_entry(draft, old_path, None)?;
+        } else {
+            let path = new.path().ok_or(UNAVAILABLE)?;
+            require_supported_filters(repo, path)?;
+            index.add_path(path).map_err(|_| UNAVAILABLE)?;
+            let entry = index.get_path(path, 0).ok_or(UNAVAILABLE)?;
+            draft.add(&entry).map_err(|_| UNAVAILABLE)?;
+        }
+    }
+    Ok(())
+}
+
+fn unstage_all(repo: &Repository, draft: &mut Index, head: Option<Oid>) -> Result<(), String> {
+    let tree = head
+        .map(|id| repo.find_commit(id).and_then(|commit| commit.tree()))
+        .transpose()
+        .map_err(|_| STALE)?;
+    let diff = repo
+        .diff_tree_to_index(tree.as_ref(), Some(draft), Some(&mut bulk_diff_options()))
+        .map_err(|_| UNAVAILABLE)?;
+    let (added, changed): (Vec<_>, Vec<_>) = diff
+        .deltas()
+        .filter(regular_delta)
+        .partition(|delta| delta.status() == Delta::Added);
+    // Restore only changed entries. Replacing the index with a tree would clear skip-worktree.
+    for delta in added.into_iter().chain(changed) {
+        let old = delta.old_file();
+        let (path, target) = if old.exists() {
+            (old.path(), Some((old.id(), u32::from(old.mode()))))
+        } else {
+            (delta.new_file().path(), None)
+        };
+        set_entry(draft, path.ok_or(UNAVAILABLE)?, target)?;
     }
     Ok(())
 }

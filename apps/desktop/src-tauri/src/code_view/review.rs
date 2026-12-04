@@ -984,17 +984,17 @@ impl Project {
                             FileVersion::Missing => None,
                             _ => return Err(review_index::UNSUPPORTED.into()),
                         };
-                        review_index::set_entry(index, &input.path, target)
+                        review_index::set_entry(index, &relative, target)
                     }
                     Comparison::Staged => {
                         let target = change
                             .before
                             .map(|version| (version.id, u32::from(version.mode)));
                         if let Some(previous) = &change.previous_path {
-                            review_index::set_entry(index, &input.path, None)?;
-                            review_index::set_entry(index, previous, target)
+                            review_index::set_entry(index, &relative, None)?;
+                            review_index::set_entry(index, Path::new(previous), target)
                         } else {
-                            review_index::set_entry(index, &input.path, target)
+                            review_index::set_entry(index, &relative, target)
                         }
                     }
                 }
@@ -1007,6 +1007,29 @@ impl Project {
                     return Err(STALE.into());
                 }
                 Ok(())
+            },
+        )
+    }
+
+    fn change_all_index(&self, comparison: Comparison, index_revision: &str) -> Result<(), String> {
+        let directory = self.directory()?;
+        let repo = open_git(&directory, &self.root)?;
+        let head = GitHead::load(&repo).map_err(|_| STALE)?;
+        let revision = review_index::revision(&repo.index().map_err(|_| UNAVAILABLE)?);
+        if review_index_revision(&revision, &head) != index_revision {
+            return Err(STALE.into());
+        }
+        review_index::update(
+            &repo,
+            &directory,
+            &revision,
+            |index| review_index::change_all(&repo, index, comparison, head.commit),
+            || {
+                if GitHead::load(&repo).as_ref().ok() == Some(&head) {
+                    Ok(())
+                } else {
+                    Err(STALE.into())
+                }
             },
         )
     }
@@ -2115,6 +2138,19 @@ pub(crate) async fn change_code_review_index(
 
 fn entry_parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+#[tauri::command]
+pub(crate) async fn change_all_code_review_index(
+    project_id: Uuid,
+    comparison: Comparison,
+    index_revision: String,
+    state: State<'_, ReviewState>,
+) -> Result<(), String> {
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || project.change_all_index(comparison, &index_revision))
+        .await
+        .map_err(|_| UNAVAILABLE)?
 }
 
 #[tauri::command]
@@ -3242,6 +3278,244 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn bulk_index_preserves_worktree_changes_and_honors_ignores() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", true)
+            .unwrap();
+        let dir = root.path();
+        fs::write(dir.join(".gitignore"), "*.tmp\n").unwrap();
+        fs::write(dir.join("tracked"), "base").unwrap();
+        fs::write(dir.join("Z-deleted"), "base").unwrap();
+        commit(&repo, &[".gitignore", "tracked", "Z-deleted"]);
+        fs::write(dir.join("tracked"), "work").unwrap();
+        fs::remove_file(dir.join("Z-deleted")).unwrap();
+        fs::write(dir.join("ignored.tmp"), "ignored").unwrap();
+        fs::write(dir.join(".new"), [0, 255]).unwrap();
+        let project = Project::open(dir.into()).unwrap();
+        let original = project.refresh().unwrap().git.unwrap().index_revision;
+        assert_eq!(original, project.git_revision().unwrap());
+        project
+            .change_all_index(Comparison::Unstaged, &original)
+            .unwrap();
+        assert_eq!(index_text(&repo, "tracked").as_deref(), Some("work"));
+        let index = repo.index().unwrap();
+        assert!(index.get_path(Path::new("Z-deleted"), 0).is_none());
+        assert!(index.get_path(Path::new("ignored.tmp"), 0).is_none());
+        let blob = index.get_path(Path::new(".new"), 0).unwrap().id;
+        assert_eq!(repo.find_blob(blob).unwrap().content(), &[0, 255]);
+        assert_eq!(
+            project
+                .change_all_index(Comparison::Staged, &original)
+                .unwrap_err(),
+            STALE
+        );
+        fs::write(dir.join("tracked"), "newer working edit").unwrap();
+        project
+            .change_all_index(Comparison::Staged, &project.git_revision().unwrap())
+            .unwrap();
+        assert_eq!(index_text(&repo, "tracked").as_deref(), Some("base"));
+        assert_eq!(index_text(&repo, "Z-deleted").as_deref(), Some("base"));
+        assert!(
+            repo.index()
+                .unwrap()
+                .get_path(Path::new(".new"), 0)
+                .is_none()
+        );
+        assert_eq!(fs::read(dir.join(".new")).unwrap(), [0, 255]);
+        assert_eq!(
+            fs::read_to_string(dir.join("tracked")).unwrap(),
+            "newer working edit"
+        );
+        assert!(!dir.join("Z-deleted").exists());
+    }
+
+    #[test]
+    fn bulk_index_preserves_sparse_checkout_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let sparse = Path::new("outside.txt");
+        let dir = root.path();
+        fs::write(dir.join(sparse), "outside cone").unwrap();
+        fs::write(dir.join("tracked.txt"), "base").unwrap();
+        commit(&repo, &["outside.txt", "tracked.txt"]);
+        let mut index = repo.index().unwrap();
+        let mut original = index.get_path(sparse, 0).unwrap();
+        original.flags_extended |= 1 << 14; // CE_SKIP_WORKTREE
+        index.add(&original).unwrap();
+        index.write().unwrap();
+        fs::remove_file(dir.join(sparse)).unwrap();
+        fs::write(dir.join("tracked.txt"), "changed").unwrap();
+
+        let project = Project::open(dir.into()).unwrap();
+        for (comparison, content) in [
+            (Comparison::Unstaged, "changed"),
+            (Comparison::Staged, "base"),
+        ] {
+            project
+                .change_all_index(comparison, &project.git_revision().unwrap())
+                .unwrap();
+            index.read(true).unwrap();
+            let entry = index.get_path(sparse, 0).unwrap();
+            assert_eq!(entry.id, original.id);
+            assert_ne!(entry.flags_extended & (1 << 14), 0);
+            assert!(!dir.join(sparse).exists());
+            assert_eq!(index_text(&repo, "tracked.txt").as_deref(), Some(content));
+        }
+    }
+
+    #[test]
+    fn bulk_index_leaves_submodule_pointers_outside_code_review() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let dir = root.path();
+        let pointer = Path::new("vendor");
+        let mut submodule = repo
+            .submodule("https://example.invalid/vendor.git", pointer, true)
+            .unwrap();
+        let nested = submodule.open().unwrap();
+        fs::write(dir.join(pointer).join("source.txt"), "first").unwrap();
+        let original = commit(&nested, &["source.txt"]);
+        submodule.add_finalize().unwrap();
+        fs::write(dir.join("tracked.txt"), "base").unwrap();
+        commit(&repo, &["tracked.txt"]);
+
+        fs::write(dir.join(pointer).join("source.txt"), "second").unwrap();
+        let next = commit(&nested, &["source.txt"]);
+        fs::write(dir.join("tracked.txt"), "changed").unwrap();
+        let project = Project::open(dir.into()).unwrap();
+        let before = project.refresh().unwrap();
+        assert_eq!(before.unstaged.len(), 1);
+        assert_eq!(before.unstaged[0].path, "tracked.txt");
+        project
+            .change_all_index(Comparison::Unstaged, &before.git.unwrap().index_revision)
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.read(true).unwrap();
+        assert_eq!(index.get_path(pointer, 0).unwrap().id, original);
+        assert_eq!(index_text(&repo, "tracked.txt").as_deref(), Some("changed"));
+
+        repo.find_submodule("vendor")
+            .unwrap()
+            .add_to_index(true)
+            .unwrap();
+        index.read(true).unwrap();
+        assert_eq!(index.get_path(pointer, 0).unwrap().id, next);
+        let before = project.refresh().unwrap();
+        assert_eq!(before.staged.len(), 1);
+        assert_eq!(before.staged[0].path, "tracked.txt");
+        project
+            .change_all_index(Comparison::Staged, &before.git.unwrap().index_revision)
+            .unwrap();
+        index.read(true).unwrap();
+        assert_eq!(index.get_path(pointer, 0).unwrap().id, next);
+        assert_eq!(index_text(&repo, "tracked.txt").as_deref(), Some("base"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_all_honors_core_filemode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", false)
+            .unwrap();
+        let path = Path::new("script.sh");
+        let file = root.path().join(path);
+        fs::write(&file, "base").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        commit(&repo, &["script.sh"]);
+        fs::write(&file, "changed").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let project = Project::open(root.path().into()).unwrap();
+        project
+            .change_all_index(Comparison::Unstaged, &project.git_revision().unwrap())
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.read(true).unwrap();
+        assert_eq!(
+            index.get_path(path, 0).unwrap().mode,
+            u32::from(FileMode::Blob)
+        );
+        assert_eq!(index_text(&repo, "script.sh").as_deref(), Some("changed"));
+    }
+
+    #[test]
+    fn bulk_index_handles_replacing_a_file_with_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let path = root.path().join("entry");
+        fs::write(&path, "base").unwrap();
+        commit(&repo, &["entry"]);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("nested"), "new").unwrap();
+
+        let project = Project::open(root.path().into()).unwrap();
+        project
+            .change_all_index(Comparison::Unstaged, &project.git_revision().unwrap())
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.read(true).unwrap();
+        assert!(index.get_path(Path::new("entry"), 0).is_none());
+        assert_eq!(index_text(&repo, "entry/nested").as_deref(), Some("new"));
+
+        project
+            .change_all_index(Comparison::Staged, &project.git_revision().unwrap())
+            .unwrap();
+        index.read(true).unwrap();
+        assert!(index.get_path(Path::new("entry/nested"), 0).is_none());
+        assert_eq!(index_text(&repo, "entry").as_deref(), Some("base"));
+        assert_eq!(fs::read_to_string(path.join("nested")).unwrap(), "new");
+    }
+
+    #[test]
+    fn bulk_index_works_before_first_commit_and_aborts_unsupported_filters_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        fs::write(dir.path().join("first"), "one").unwrap();
+        let project = Project::open(dir.path().into()).unwrap();
+        project
+            .change_all_index(Comparison::Unstaged, &project.git_revision().unwrap())
+            .unwrap();
+        assert_eq!(index_text(&repo, "first").as_deref(), Some("one"));
+        project
+            .change_all_index(Comparison::Staged, &project.git_revision().unwrap())
+            .unwrap();
+        assert!(
+            git2::Repository::open(dir.path())
+                .unwrap()
+                .index()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("first")).unwrap(), "one");
+        fs::write(dir.path().join(".gitattributes"), "z filter=custom\n").unwrap();
+        fs::write(dir.path().join("z"), "filtered").unwrap();
+        let revision = project.git_revision().unwrap();
+        assert_eq!(
+            project
+                .change_all_index(Comparison::Unstaged, &revision)
+                .unwrap_err(),
+            review_index::UNSUPPORTED
+        );
+        assert!(
+            git2::Repository::open(dir.path())
+                .unwrap()
+                .index()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(project.git_revision().unwrap(), revision);
     }
 
     #[test]

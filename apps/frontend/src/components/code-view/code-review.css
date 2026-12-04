@@ -581,12 +581,13 @@
 
 .code-review-file-list button:focus-visible { outline-offset: var(--ds-focus-inset); }
 
+.code-review-file-list { --code-change-action-size: 22px; }
+
 .code-review-change-row {
   --code-change-inset: 6px;
   --code-change-gap: 5px;
   --code-change-mark-size: 16px;
   --code-change-marks-width: var(--code-change-mark-size);
-  --code-change-action-size: 22px;
   --code-change-action-gap: 2px;
   --code-change-actions-width: var(--code-change-action-size);
 
