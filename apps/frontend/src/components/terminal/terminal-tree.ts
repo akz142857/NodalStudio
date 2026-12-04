@@ -295,6 +295,7 @@ export function formatTabTitle(
 ): string {
   const custom = tab.customTitle?.trim();
   if (custom) return custom;
+  if (tab.kind === "markdown") return tab.document.path.split("/").at(-1) ?? tab.document.path;
   const active = panes[tab.activePaneId];
   if (!active) return "~";
   const osc = active.oscTitle?.trim();

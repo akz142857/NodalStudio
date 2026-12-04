@@ -4,6 +4,7 @@ import type {
   TerminalInterruptMode,
   TerminalSessionKind,
 } from "../../platform/terminal";
+import type { CodeFileOpenRequest } from "../../platform/code-review";
 import type { TerminalProgress } from "./terminal-osc";
 
 export const TERMINAL_TAB_COLORS = [
@@ -70,17 +71,29 @@ export type SplitNode =
       second: SplitNode;
     };
 
-export interface TerminalTabModel {
+interface TerminalTabBase {
   id: string;
   customTitle?: string;
   pinned: boolean;
   color: TerminalTabColor;
   attention?: boolean;
+  createdAt: number;
+}
+
+export interface TerminalSessionTab extends TerminalTabBase {
+  kind: "terminal";
   root: SplitNode;
   activePaneId: string;
   zoomedPaneId?: string;
-  createdAt: number;
 }
+
+export interface TerminalMarkdownTab extends TerminalTabBase {
+  kind: "markdown";
+  document: CodeFileOpenRequest;
+  returnTabId: string;
+}
+
+export type TerminalTabModel = TerminalSessionTab | TerminalMarkdownTab;
 
 export interface TerminalPaneController {
   focus(): void;

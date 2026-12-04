@@ -1,6 +1,15 @@
 import { SearchAddon } from "@xterm/addon-search";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal as WorkspaceTerminal } from "@xterm/xterm";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen as ui, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
+import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider, useI18n } from "../../i18n";
+import type { CodeReviewPlatform } from "../../platform/code-review";
+import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
+import { TerminalWorkspace, type TerminalWorkspaceProps } from "./TerminalWorkspace";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode } from "./terminal-copy-mode";
 import { listenForTerminalInput } from "./terminal-input";
@@ -28,7 +37,7 @@ function composition(target: HTMLTextAreaElement, type: string, data = "") {
   target.dispatchEvent(new CompositionEvent(type, { data, bubbles: true, composed: true }));
 }
 
-async function openTerminal(apple = false) {
+function configureTerminalTestEnvironment(apple: boolean) {
   if (apple) {
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
     // The default WKWebView user agent has no Safari token.
@@ -49,6 +58,10 @@ async function openTerminal(apple = false) {
     addEventListener() {},
     removeEventListener() {},
   }));
+}
+
+async function openTerminal(apple = false) {
+  configureTerminalTestEnvironment(apple);
   // Exercise the ESM bundle Vite embeds in the desktop app.
   // @ts-expect-error xterm publishes its types at the package root only.
   const { Terminal } = await import("@xterm/xterm/lib/xterm.mjs") as typeof import("@xterm/xterm");
@@ -62,6 +75,7 @@ async function openTerminal(apple = false) {
 }
 
 afterEach(() => {
+  cleanup();
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -157,6 +171,8 @@ it.each([
   ["/Users/tester/project:", "/Users/tester/project", true, undefined, undefined],
   ["'源 代码/main.ts'", "源 代码/main.ts", false, undefined, undefined],
   ["main.ts:42", "main.ts", false, 42, undefined],
+  ["README.md", "README.md", false, undefined, undefined],
+  ["docs/计划.md。", "docs/计划.md", false, undefined, undefined],
   [String.raw`C:\Project\src\main.ts:42:7`, String.raw`C:\Project\src\main.ts`, true, 42, 7],
   [String.raw`src\main.rs:42:7`, String.raw`src\main.rs`, false, 42, 7],
   [String.raw`C:\src\(third-party)\main.ts:42:7`, String.raw`C:\src\(third-party)\main.ts`, true, 42, 7],
@@ -275,6 +291,114 @@ it("programmatic ranges do not inherit rectangular mouse selection", async () =>
 
 const osc133 = (marker: string) => `\x1b]133;${marker}\x07`;
 const osc7 = (uri: string) => `\x1b]7;file://${uri}\x07`;
+
+function TerminalWorkspaceHarness(props: TerminalWorkspaceProps) {
+  return createElement(I18nProvider, { value: useI18n("en"), children: createElement(TerminalWorkspace, props) });
+}
+
+it.each(["normal", "alternate"])("opens Markdown from a live CLI in the %s buffer and returns to the same session", async (buffer) => {
+  configureTerminalTestEnvironment(true);
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.spyOn(FitAddon.prototype, "fit").mockImplementation(() => {});
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 320 : Number.parseFloat(this.style.width) || 640;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 16 : Number.parseFloat(this.style.height) || 240;
+  });
+  const terminalOpen = vi.spyOn(WorkspaceTerminal.prototype, "open");
+  let stream: ((event: TerminalStreamEvent) => void) | undefined;
+  const spawn = vi.fn<TerminalPlatform["spawn"]>((_, onEvent) => {
+    stream = onEvent;
+    return Promise.resolve({ sessionId: "running-cli", shellName: "zsh", initialCwd: "/project", pid: 1000, sessionKind: "local" });
+  });
+  const writeToPty = vi.fn<TerminalPlatform["write"]>().mockResolvedValue(undefined);
+  const kill = vi.fn<TerminalPlatform["kill"]>().mockResolvedValue(undefined);
+  const api: TerminalPlatform = {
+    listProfiles: vi.fn<TerminalPlatform["listProfiles"]>().mockResolvedValue([]),
+    spawn,
+    write: writeToPty,
+    resize: vi.fn<TerminalPlatform["resize"]>().mockResolvedValue(undefined),
+    kill,
+    ack: vi.fn<TerminalPlatform["ack"]>().mockResolvedValue(undefined),
+    openUrl: vi.fn<TerminalPlatform["openUrl"]>().mockResolvedValue(undefined),
+    getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
+  };
+  const target = { projectId: "project", path: "analysis/docs/development/plan.md" };
+  const openInCode = vi.fn();
+  const resolve = vi.fn().mockResolvedValue(target);
+  const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({
+    before: null, after: { state: "text", text: "# Draft design\n\n| Stage | Status |\n| --- | --- |\n| Review | Ready |" },
+    evidence: null, indexOnly: false,
+  });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync("src/styles/terminal.css", "utf8");
+  document.head.append(styles);
+  const { unmount } = render(createElement(QueryClientProvider, { client: queryClient, children: createElement(TerminalWorkspaceHarness, {
+    api, visible: true, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
+  }) }));
+  try {
+    await waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    const term = terminalOpen.mock.contexts[0] as WorkspaceTerminal;
+    act(() => term.resize(28, 10));
+    const write = (text: string) => act(async () => {
+      stream?.({ kind: "data", bytes: Array.from(new TextEncoder().encode(text)) });
+      await new Promise<void>((done) => term.write("", done));
+    });
+    const isAlternate = buffer === "alternate";
+    await write(`${osc133("A")}project> cli\r\n${osc7("localhost/project/analysis")}${osc133("C")}${isAlternate ? "\x1b[?1049h" : "history\r\n".repeat(20)}\x1b[?1000h\x1b[?1006h中文 docs/development/plan.md\r\n`);
+    expect(term.buffer.active.type).toBe(buffer);
+    const viewport = term.buffer.active.viewportY;
+    const element = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
+    const row = Array.from({ length: term.rows }, (_, index) => index)
+      .find((index) => term.buffer.active.getLine(viewport + index)?.translateToString().includes("docs/"));
+    expect(row).toBeDefined();
+    vi.spyOn(element, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 30, 280, 160));
+    const point = { clientX: 20 + 80, clientY: 30 + (row! + 0.5) * 16 };
+    const click = (metaKey: boolean) => {
+      fireEvent.mouseDown(element, { ...point, button: 0, buttons: 1, metaKey });
+      fireEvent.mouseUp(element, { ...point, button: 0, metaKey });
+    };
+    click(false);
+    expect(ui.getAllByRole("tab")).toHaveLength(1);
+    fireEvent.mouseMove(element, point);
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    await waitFor(() => expect(element).toHaveAttribute("data-terminal-markdown-link"));
+    expect(getComputedStyle(element).cursor).toBe("pointer");
+    expect(element.querySelectorAll(".terminal-markdown-link-decoration > span")).toHaveLength(2);
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ path: "docs/development/plan.md" }), "/project/analysis");
+    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+    expect(element).not.toHaveAttribute("data-terminal-markdown-link");
+    expect(getComputedStyle(element).cursor).not.toBe("pointer");
+
+    const writesBeforeOpen = writeToPty.mock.calls.length;
+    click(true);
+    expect(await ui.findByRole("heading", { name: "Draft design" })).toBeInTheDocument();
+    expect(ui.getByRole("table")).toHaveTextContent("Review");
+    expect(ui.getAllByRole("tab")).toHaveLength(2);
+    expect(ui.getByRole("tab", { name: "plan.md" })).toHaveAttribute("aria-selected", "true");
+    expect(file).toHaveBeenCalledWith("project", target.path, false);
+    expect(writeToPty).toHaveBeenCalledTimes(writesBeforeOpen);
+    fireEvent.click(ui.getByRole("button", { name: "Open in Code" }));
+    expect(openInCode).toHaveBeenCalledWith(target);
+
+    if (!isAlternate) {
+      await write("more output\r\n".repeat(12));
+      expect(term.buffer.active.viewportY).toBeGreaterThan(viewport);
+    }
+    fireEvent.click(ui.getByRole("button", { name: "Close plan.md" }));
+    await waitFor(() => expect(term.buffer.active.viewportY).toBe(viewport));
+    expect(ui.getByRole("tab")).toHaveAttribute("aria-selected", "true");
+    expect(term.element).toBe(element.closest(".xterm"));
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(kill).not.toHaveBeenCalled();
+  } finally {
+    styles.remove();
+    unmount();
+    queryClient.clear();
+  }
+});
 
 async function openHistory() {
   const { term } = await openTerminal(true);

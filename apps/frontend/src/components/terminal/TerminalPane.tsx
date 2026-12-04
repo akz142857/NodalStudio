@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
-import type { Terminal } from "@xterm/xterm";
+import type { IMarker, Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
 import { Button } from "../../design-system/Button";
@@ -15,6 +15,7 @@ import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
+import { attachTerminalMarkdownLinks, type TerminalPathHit } from "./terminal-markdown-links";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
@@ -37,6 +38,7 @@ export interface TerminalHostActions {
 }
 
 export interface TerminalCodeNavigation {
+  projectId: string;
   resolve: (path: TerminalPath, cwd?: string) => Promise<CodeFileOpenRequest | undefined>;
   open: (target: CodeFileOpenRequest) => void;
 }
@@ -52,6 +54,7 @@ export interface TerminalPaneProps {
   isZoomed: boolean;
   searchOpen: boolean;
   codeNavigation?: TerminalCodeNavigation;
+  onOpenMarkdown?: (target: CodeFileOpenRequest) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
   hostActions: TerminalHostActions;
   registerController: (paneId: string, controller: TerminalPaneController | null) => void;
@@ -75,6 +78,7 @@ export function TerminalPane({
   isZoomed,
   searchOpen,
   codeNavigation,
+  onOpenMarkdown,
   onSendToAgent,
   hostActions,
   registerController,
@@ -93,6 +97,8 @@ export function TerminalPane({
   const searchRef = useRef<SearchAddon | null>(null);
   const webglAddonRef = useRef<{ dispose: () => void } | null>(null);
   const commandHistoryRef = useRef<ReturnType<typeof createTerminalCommandHistory> | null>(null);
+  const markdownLinksRef = useRef<ReturnType<typeof attachTerminalMarkdownLinks>>(undefined);
+  const returnViewportRef = useRef<IMarker>(undefined);
   const copyModeRef = useRef<ReturnType<typeof createTerminalCopyMode>>(undefined);
   const copyBarRef = useRef<HTMLDivElement>(null);
   const sessionIdRef = useRef<string | undefined>(undefined);
@@ -101,6 +107,25 @@ export function TerminalPane({
   const fontSizeDeltaRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const selectingFindMatchRef = useRef(false);
+
+  const markdownLinkContext = useEffectEvent(({ path, row, column, length }: TerminalPathHit) => {
+    const kind = sessionKindRef.current;
+    if (!visible || !onOpenMarkdown || !codeNavigation || pane.sshHostId || (kind !== "local" && kind !== "sandboxLocal")) return;
+    const history = commandHistoryRef.current;
+    const cwd = path.absolute ? undefined : history?.cwdAt(row, column, length) ?? history?.liveCwdAt(row, column);
+    if (!path.absolute && !cwd) return;
+    return { projectId: codeNavigation.projectId, cwd, resolve: () => codeNavigation.resolve(path, cwd) };
+  });
+
+  const openMarkdown = useEffectEvent((target: CodeFileOpenRequest) => {
+    if (!visible || !onOpenMarkdown || target.projectId !== codeNavigation?.projectId) return;
+    const term = terminalRef.current;
+    if (!term) return;
+    const buffer = term.buffer.active;
+    returnViewportRef.current?.dispose();
+    returnViewportRef.current = buffer.type === "normal" ? term.registerMarker(buffer.viewportY - buffer.baseY - buffer.cursorY) : undefined;
+    onOpenMarkdown(target);
+  });
 
   const pasteFromClipboard = useCallback(() => {
     const term = terminalRef.current;
@@ -213,6 +238,9 @@ export function TerminalPane({
       onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode });
     });
     commandHistoryRef.current = history;
+    const markdownLinks = attachTerminalMarkdownLinks(container, term, apple, markdownLinkContext, openMarkdown);
+    markdownLinksRef.current = markdownLinks;
+    if (markdownLinks) disposables.push(markdownLinks);
     function validateCopyMode() {
       if (copyModeRef.current && !copyModeRef.current.isValid()) stopCopyMode(true);
     }
@@ -754,6 +782,9 @@ export function TerminalPane({
       for (const disposable of disposables) {
         disposable.dispose();
       }
+      markdownLinksRef.current = undefined;
+      returnViewportRef.current?.dispose();
+      returnViewportRef.current = undefined;
       stopCopyMode(false);
       setPaneMenu(null);
       history.clear();
@@ -766,6 +797,10 @@ export function TerminalPane({
       searchRef.current = null;
     };
   }, [api, clearTerminal, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
+
+  useEffect(() => {
+    if (!visible) markdownLinksRef.current?.reset();
+  }, [visible]);
 
   // Only reapply default colors when the theme changes. TUIs can set their own
   // terminal colors via OSC, and font changes and refits must preserve them.
@@ -837,6 +872,13 @@ export function TerminalPane({
       }
       if (isActive && !searchOpen && !copyModeRef.current) {
         terminalRef.current?.focus();
+      }
+      const marker = returnViewportRef.current;
+      if (marker) {
+        const term = terminalRef.current;
+        if (!marker.isDisposed && term?.buffer.active.type === "normal") term.scrollToLine(marker.line);
+        marker.dispose();
+        returnViewportRef.current = undefined;
       }
     });
     return () => cancelAnimationFrame(frame);

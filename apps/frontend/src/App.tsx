@@ -1771,6 +1771,7 @@ export function App() {
   const resolveCodeFile = platform.codeReview?.resolveFilePath;
   const terminalCodeNavigation: TerminalCodeNavigation | undefined = (mode === "terminal" || mode === "agents") && hasCodeWorkspace && codeProjectId && resolveCodeFile
     ? {
+        projectId: codeProjectId,
         resolve: async (target, cwd) => {
           const path = await resolveCodeFile(codeProjectId, target.path, cwd);
           if (!path) return;
@@ -2752,6 +2753,7 @@ export function App() {
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
                 activeProjectName={activeCodeProject.data?.name}
+                codeReview={platform.codeReview}
                 codeNavigation={terminalCodeNavigation}
                 onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "terminal-output", prompt, notice }) : undefined}
                 openRequest={terminalOpenRequest}

@@ -126,9 +126,9 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
   }
 
   function reportDirectory(path: string | undefined) {
-    if (term.buffer.active.type !== "normal") return;
     // A compound command can cd before emitting paths. Its start directory is no longer sufficient.
     if (running && running.cwd !== path) running.cwd = undefined;
+    if (term.buffer.active.type !== "normal") return;
     candidate = path ? { path, point: cursor() } : undefined;
   }
 
@@ -228,6 +228,11 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
         const bounds = range(command);
         if (bounds && start >= at(bounds.start) && start + length <= at(bounds.end)) return command.cwd;
       }
+    },
+    liveCwdAt(row: number, column: number) {
+      if (term.buffer.active.type === "alternate") return running?.cwd;
+      const start = running?.start && locate(running.start);
+      if (start && at({ row, column }) >= at(start)) return running?.cwd;
     },
   };
 }

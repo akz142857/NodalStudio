@@ -14,6 +14,10 @@ const pathToken = /(?:[a-z][a-z\d+.-]*:\/\/|mailto:)\S+|(?:[a-z]:[\\/]|\\\\)(?:\
 const shellFragment = /"((?:\\.|[^"\\])*)"|'([^']*)'|\\([ \t"'()[\]{},;<>])/gu;
 const maxLogicalLineCells = 4096;
 
+export function isTerminalMarkdownPath(path: string) {
+  return /\.md$/iu.test(path);
+}
+
 function parsePath(token: string): TerminalPath | undefined {
   if (/^(?:[a-z][a-z\d+.-]*:\/\/|mailto:)/iu.test(token)) return;
   const suffix = filePosition.exec(token);
@@ -25,6 +29,7 @@ function parsePath(token: string): TerminalPath | undefined {
   });
   const absolute = absolutePath.test(path);
   if (!absolute && !/^[^/:\\]+[\\/].+/u.test(path)
+    && !isTerminalMarkdownPath(path)
     && !(suffix && /^[^\s:/\\]+\.[\p{L}\p{N}_-]+$/u.test(path))) return;
   if (path === "/") return;
   const line = suffix ? Number(suffix[1]) : undefined;
@@ -39,9 +44,10 @@ export function terminalPathAtText(text: string, offset: number) {
     if (start > offset) return;
     let raw = match[0];
     let end = start + raw.length;
-    if (raw.endsWith(":") && !/^(?:[a-z]:$|[a-z][a-z\d+.-]*:\/\/|mailto:)/iu.test(raw)) {
-      raw = raw.slice(0, -1);
-      end -= 1;
+    if (!/^(?:[a-z]:$|[a-z][a-z\d+.-]*:\/\/|mailto:)/iu.test(raw)) {
+      const cleaned = raw.replace(/:$/u, "").replace(/(\.md["']?(?::\d+(?::\d+)?)?)[.，。；：！？、》】]+$/iu, "$1");
+      end -= raw.length - cleaned.length;
+      raw = cleaned;
     }
     if (offset < end) {
       const path = parsePath(raw);
@@ -60,9 +66,14 @@ export function terminalWrappedRowWidth(buffer: Terminal["buffer"]["active"], ro
   return cols;
 }
 
-export function terminalPathAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }) {
+export function terminalPathAtPoint(
+  term: Terminal,
+  screen: HTMLElement,
+  point: { clientX: number; clientY: number },
+  allowTui = false,
+) {
   const buffer = term.buffer.active;
-  if (buffer.type !== "normal" || term.modes.mouseTrackingMode !== "none") return;
+  if (!allowTui && (buffer.type !== "normal" || term.modes.mouseTrackingMode !== "none")) return;
   const bounds = screen.getBoundingClientRect();
   if (!bounds.width || !bounds.height || point.clientX < bounds.left || point.clientX >= bounds.right
     || point.clientY < bounds.top || point.clientY >= bounds.bottom) return;

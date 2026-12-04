@@ -100,8 +100,26 @@ describe("terminal-store", () => {
     const splitPaneId = store.getState().splitPane(second.tabId, second.paneId, "right", { cwd: "/tmp" });
     expect(splitPaneId).toBeDefined();
     store.getState().toggleZoomPane(second.tabId, splitPaneId!);
-    expect(store.getState().tabs.find((t) => t.id === second.tabId)?.zoomedPaneId).toBe(splitPaneId);
+    expect(store.getState().tabs.find((t) => t.id === second.tabId)).toMatchObject({ zoomedPaneId: splitPaneId });
     store.getState().toggleZoomPane(second.tabId, splitPaneId!);
-    expect(store.getState().tabs.find((t) => t.id === second.tabId)?.zoomedPaneId).toBeUndefined();
+    expect(store.getState().tabs.find((t) => t.id === second.tabId)).toMatchObject({ zoomedPaneId: undefined });
+  });
+
+  it("reuses a Markdown tab and closes it back to the terminal that opened it", () => {
+    const store = createTerminalStore();
+    const first = store.getState().createTab();
+    const second = store.getState().createTab();
+    const document = { projectId: "project", path: "docs/plan.md" };
+    store.getState().updatePane(first.paneId, { sessionId: "live" });
+    store.getState().openMarkdownTab(second.tabId, second.paneId, document);
+    const previewId = store.getState().activeTabId!;
+    store.getState().selectTab(first.tabId);
+    store.getState().openMarkdownTab(first.tabId, first.paneId, document);
+    expect(store.getState().activeTabId).toBe(previewId);
+    expect(store.getState().tabs).toHaveLength(3);
+    expect(Object.keys(store.getState().panes)).toHaveLength(2);
+    expect(store.getState().closeTab(previewId)).toEqual([]);
+    expect(store.getState().activeTabId).toBe(first.tabId);
+    expect(store.getState().panes[first.paneId].sessionId).toBe("live");
   });
 });
