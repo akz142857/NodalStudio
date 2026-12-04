@@ -1,9 +1,10 @@
-import { databaseAdaptation, useAdaptation } from "../../platform/local-adaptation";
+import { databaseAdaptation, LocalAdaptationEnabled, useAdaptation } from "../../platform/local-adaptation";
+import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { matchingPersonalAliases, redactPersonalAliasText, useAliasesStateFor, type PersonalAlias } from "../../platform/search-aliases";
 import { localDiscoveryOrder } from "../../graph/personalized-discovery";
 import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n, useEventTranslator } from "../../i18n";
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
   DatabaseSnapshot,
   DiscoveryInput,
@@ -144,7 +145,11 @@ export function QueryDraftPanel({
   const latest = Boolean(check?.exact);
   const { records: aliases, ready: aliasesReady } = useAliasesStateFor(sourceId, latest);
   const bindingKey = computeSessionBindingKey(snapshot, settings, semantics, aliases);
-  const { scores: discoveryScores } = useAdaptation(databaseAdaptation(sourceId), "table", undefined, latest);
+  const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
+  const localContext = useLocalContextSummary(snapshot, Boolean(latest && localAdaptationEnabled));
+  const useLocalContext = session.useLocalContext !== false;
+  const activeLocalContext = useLocalContext && localContext.hasAny ? localContext : undefined;
+  const { scores: discoveryScores } = useAdaptation(databaseAdaptation(sourceId), "table", undefined, latest && useLocalContext);
   const [snapshotError, setSnapshotError] = useState("");
   const [composerError, setComposerError] = useState("");
   const [narrowView, setNarrowView] = useState<"conversation" | "canvas">("conversation");
@@ -594,6 +599,8 @@ export function QueryDraftPanel({
     let blockedCode: AgentTurn["blockedCode"];
     let clarificationMessage: string | undefined;
     let clarificationChoices: { key: ObjectKey; reason: string }[] | undefined;
+    let localContextUsed: boolean | undefined;
+    let localContextTables: string[] | undefined;
 
     if (options?.explicitTables?.length) {
       const candidateContext: DraftContext = { root: options.explicitTables[0], tables: options.explicitTables };
@@ -626,9 +633,21 @@ export function QueryDraftPanel({
         blockedCode = problem === bt("queryContext.outOfScope") ? "outOfScope" : "invalidTables";
       }
     } else {
-      const resolved = resolveDraftContext(snapshot, semantics, settings, trimmed, activeDomain, initialTable?.key, bt, aliases);
+      const resolved = resolveDraftContext(
+        snapshot,
+        semantics,
+        settings,
+        trimmed,
+        activeDomain,
+        initialTable?.key,
+        bt,
+        aliases,
+        activeLocalContext,
+      );
       if (resolved.kind === "ready") {
         draftContext = resolved.context;
+        localContextUsed = resolved.localContextUsed;
+        localContextTables = resolved.localContextTables;
       } else if (resolved.kind === "clarify") {
         clarificationMessage = resolved.message;
         clarificationChoices = resolved.choices.map((c) => ({ key: c.key, reason: c.reason }));
@@ -660,6 +679,8 @@ export function QueryDraftPanel({
       draftGoalBrief: prepared ? prepared.input.task.question : baseGoal.brief,
       privateAliases,
       personalAliasUsed,
+      localContextUsed,
+      localContextTables,
       clarificationMessage,
       clarificationChoices,
       blockedReason,
@@ -1066,6 +1087,56 @@ export function QueryDraftPanel({
                   </section>
                 ) : null}
               </div>
+
+              {localContext.hasAny ? (
+                <div className="query-local-context">
+                  <label className="query-autosend-toggle">
+                    <input
+                      type="checkbox"
+                      checked={useLocalContext}
+                      onChange={(e) => queryAgentStore.setUseLocalContext(sourceId, e.target.checked)}
+                    />
+                    <span>{bt("agent.useLocalContext")}</span>
+                  </label>
+                  <details className="query-local-context-details">
+                    <summary>
+                      {bt("agent.localContextTablesSummary", {
+                        count: new Set([
+                          ...localContext.workingTables,
+                          ...localContext.frequentTables,
+                          ...localContext.savedQueryTables,
+                        ]).size,
+                      })}
+                    </summary>
+                    <div className="query-local-context-body">
+                      {localContext.workingTables.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.workingTables")}</strong>
+                          <span>{localContext.workingTables.join(", ")}</span>
+                        </div>
+                      ) : null}
+                      {localContext.frequentTables.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.frequentTables")}</strong>
+                          <span>{localContext.frequentTables.join(", ")}</span>
+                        </div>
+                      ) : null}
+                      {localContext.frequentJoins.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.frequentJoins")}</strong>
+                          <span>{localContext.frequentJoins.map((j) => `${j.tableA} ↔ ${j.tableB}`).join(", ")}</span>
+                        </div>
+                      ) : null}
+                      {localContext.savedQueryTables.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.savedQueryTables")}</strong>
+                          <span>{localContext.savedQueryTables.join(", ")}</span>
+                        </div>
+                      ) : null}
+                    </div>
+                  </details>
+                </div>
+              ) : null}
 
               {composerError ? <p role="alert">{composerError}</p> : null}
               <form className="query-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>

@@ -81,6 +81,8 @@ export interface AgentTurn {
   draftGoalBrief?: string;
   privateAliases?: readonly PersonalAlias[];
   personalAliasUsed?: boolean;
+  localContextUsed?: boolean;
+  localContextTables?: string[];
   clarificationMessage?: string;
   clarificationChoices?: { key: ObjectKey; reason: string }[];
   blockedReason?: string;
@@ -112,6 +114,7 @@ export interface AgentSession {
   pinnedPrivateAliases?: readonly PersonalAlias[];
   domainId: string;
   autoSendApproved?: boolean;
+  useLocalContext?: boolean;
   activeTurnId?: string;
   turns: AgentTurn[];
 }
@@ -339,6 +342,13 @@ export class QueryAgentStore {
     const session = this.getOrCreateSession(sourceId);
     if (Boolean(session.autoSendApproved) === autoSendApproved) return;
     this.sessions.set(sourceId, { ...session, autoSendApproved });
+    this.notify();
+  }
+
+  setUseLocalContext(sourceId: string, useLocalContext: boolean) {
+    const session = this.getOrCreateSession(sourceId);
+    if ((session.useLocalContext !== false) === useLocalContext) return;
+    this.sessions.set(sourceId, { ...session, useLocalContext });
     this.notify();
   }
 

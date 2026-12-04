@@ -9,6 +9,8 @@ import { discoveryPreview, discoveryResult, discoverySettings } from "../../test
 import { diagramColumn, diagramForeignKey, diagramTable } from "../../test/diagram-comparison-fixture";
 import { QueryPage } from "./QueryPage";
 import { clearQuerySessions, saveQuerySession, loadQuerySession, queryWorkspaceKey } from "./query-state";
+import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
+import { clearWorkingSet, recordWorkingTable } from "../../platform/working-set";
 import { SearchAliasesContext, matchingPersonalAliases, redactPersonalAliasText, type PersonalAlias } from "../../platform/search-aliases";
 import { objectId } from "../../graph/snapshot-search-index";
 import { computeSessionBindingKey, queryAgentStore } from "./query-agent-store";
@@ -120,6 +122,7 @@ async function confirmPreparedSend() {
 describe("Query Agent and AI Canvas", () => {
   beforeEach(() => {
     clearQuerySessions();
+    clearWorkingSet();
   });
 
   it("handles 3-turn order discovery locally with zero remote calls, no 'up'->coupon bug, and topic carryover", () => {
@@ -843,5 +846,76 @@ describe("Query Agent and AI Canvas", () => {
     const redacted2 = redactPersonalAliasText("Count foo bar", [mid, joined, repCollision], "the selected table");
     expect(redacted2.toLowerCase()).not.toContain("foo");
     expect(redacted2.toLowerCase().replace(/\s+/g, " ")).not.toContain("count bar");
+  });
+
+  it("shows collapsible auditable local context toggle, uses it for close tie-breaking, allows one-click opt-out, and keeps personal aliases isolated", async () => {
+    const base = setup("postgreSql");
+    const ledgerTables = [
+      { ...diagramTable("ledger_legacy", [diagramColumn("id"), diagramColumn("amount")]), comment: "Settlement payout ledger" },
+      { ...diagramTable("ledger_active", [diagramColumn("id"), diagramColumn("amount")]), comment: "Settlement payout ledger" },
+    ];
+    const snapshot = {
+      ...base.snapshot,
+      schemas: [{ name: "public", views: [], enums: [], tables: ledgerTables }],
+    };
+    const settings = {
+      ...base.settings,
+      source: {
+        ...base.settings.source!,
+        ai: { ...base.settings.source!.ai, includeComments: true },
+      },
+    };
+    const semantics = { ...base.semantics, logicalRelationships: [], domainGroups: [], knowledge: [] };
+    const privateAlias: PersonalAlias = {
+      recordKey: "secret-alias-1",
+      alias: "机密黑话表",
+      normalizedAlias: "机密黑话表",
+      tableKey: objectId(ledgerTables[1].key),
+      enabled: true,
+      sourceDisplayName: "fixture",
+    };
+
+    recordWorkingTable(snapshot.sourceId, objectId(ledgerTables[1].key));
+
+    render(
+      <LocalAdaptationEnabled.Provider value={true}>
+        <SearchAliasesContext.Provider value={{ sourceId: snapshot.sourceId, records: [privateAlias], ready: true }}>
+          <QueryDraftPanel
+            platform={base.platform}
+            snapshot={snapshot}
+            settings={settings}
+            semantics={semantics}
+            onUseSql={vi.fn()}
+            onOpenSettings={vi.fn()}
+          />
+        </SearchAliasesContext.Provider>
+      </LocalAdaptationEnabled.Provider>,
+    );
+
+    const toggle = await screen.findByLabelText("Reference local frequent tables & working set");
+    expect(toggle).toBeChecked();
+    expect(screen.getByText("Local tables (1)")).toBeTruthy();
+    // Local context preview only contains verified physical table names, never personal aliases.
+    const localDetails = screen.getByText("Local tables (1)").closest("details")!;
+    expect(localDetails.textContent).toContain("public.ledger_active");
+    expect(localDetails.textContent).not.toContain("机密黑话表");
+
+    // With local context enabled, close-score ambiguity resolves to working table and shows transparent audit disclosure.
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Summarize settlement payout" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(screen.getByText("Referenced local working set / frequent tables")).toBeTruthy();
+    expect(base.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
+    const preparedArg = base.mocks.prepareDiscovery.mock.calls[0]?.[0] as DiscoveryInput;
+    expect(preparedArg.task.candidates).toEqual([ledgerTables[1].key]);
+
+    // Toggling local context off for the session reverts to clarification on a new conversation.
+    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
+    fireEvent.click(screen.getByLabelText("Reference local frequent tables & working set"));
+    expect(screen.getByLabelText("Reference local frequent tables & working set")).not.toBeChecked();
+    fireEvent.change(input, { target: { value: "Summarize settlement payout" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("A little more context")).toBeTruthy();
   });
 });

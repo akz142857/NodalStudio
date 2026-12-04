@@ -2760,6 +2760,7 @@ export function App() {
             </Suspense>
           ) : null}
           {agentsMounted || mode === "agents" ? (
+            <LocalAdaptationEnabled.Provider value={liveAdaptation}>
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <AgentsWorkspace
                 codeReview={platform.codeReview}
@@ -2771,6 +2772,8 @@ export function App() {
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 visible={mode === "agents"}
                 snapshot={snapshot}
+                isLatestSnapshot={Boolean(snapshot && recentSnapshots.data?.[0] === snapshot.id)}
+                historyPreview={historyPreview}
                 semantics={semantics}
                 ontologyDefinitions={queryOntology.data ?? []}
                 sidebarId={agentsSidebarId}
@@ -2793,6 +2796,7 @@ export function App() {
                 }
               />
             </Suspense>
+            </LocalAdaptationEnabled.Provider>
           ) : null}
           <LocalAdaptationEnabled.Provider value={liveAdaptation}>
           <DatabaseWorkbench

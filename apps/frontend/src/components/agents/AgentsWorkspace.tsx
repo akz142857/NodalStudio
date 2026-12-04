@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
 import { useI18n } from "../../i18n";
@@ -23,6 +23,8 @@ import type {
   CodeReviewPlatform,
   CodeReviewProject,
 } from "../../platform/code-review";
+import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
+import { useLocalContextSummary } from "../../platform/local-context-summary";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform } from "../../platform/terminal";
@@ -231,6 +233,8 @@ export function AgentsWorkspace({
   allowFinderReveal = allowFinder,
   visible = true,
   snapshot,
+  isLatestSnapshot = true,
+  historyPreview = false,
   semantics,
   ontologyDefinitions = [],
   sidebarId,
@@ -258,6 +262,8 @@ export function AgentsWorkspace({
   allowFinderReveal?: boolean;
   visible?: boolean;
   snapshot?: DatabaseSnapshot;
+  isLatestSnapshot?: boolean;
+  historyPreview?: boolean;
   semantics?: SemanticBundle;
   ontologyDefinitions?: readonly ConfirmedDefinition[];
   sidebarId?: string;
@@ -1061,14 +1067,19 @@ export function AgentsWorkspace({
     }
   }, [showToast, t]);
 
+  const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
+  const localContextEnabled = Boolean(localAdaptationEnabled && isLatestSnapshot && !historyPreview);
+  const localContext = useLocalContextSummary(snapshot, localContextEnabled);
+
   const compiledDbContext = useMemo(
     () => compileAgentDatabaseContext({
       snapshot,
       semantics,
       ontologyDefinitions,
       selection: dbSelection,
+      localContext,
     }),
-    [dbSelection, ontologyDefinitions, semantics, snapshot],
+    [dbSelection, localContext, ontologyDefinitions, semantics, snapshot],
   );
 
   const handleCopy = useCallback((text: string, notice?: string) => {
@@ -2536,6 +2547,7 @@ export function AgentsWorkspace({
             onToggleTableId={toggleTableId}
             onToggleOntologyId={toggleOntologyId}
             ontologyDefinitions={ontologyDefinitions}
+            localContext={localContext}
             compiledDbCharCount={compiledDbContext.charCount}
             compiledDbTruncated={compiledDbContext.truncated}
             projectName={projectName}

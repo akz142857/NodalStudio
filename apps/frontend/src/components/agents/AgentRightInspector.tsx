@@ -3,6 +3,7 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import type { CodeReviewChange } from "../../platform/code-review";
+import type { LocalContextSummary } from "../../platform/local-context-summary";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { DatabaseSnapshot, SavedView, TableDefinition } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
@@ -154,6 +155,7 @@ export interface AgentRightInspectorProps {
   onToggleTableId: (id: string) => void;
   onToggleOntologyId: (id: string) => void;
   ontologyDefinitions: readonly ConfirmedDefinition[];
+  localContext?: LocalContextSummary;
   compiledDbCharCount: number;
   compiledDbTruncated: boolean;
   projectName: string;
@@ -208,6 +210,7 @@ export function AgentRightInspector({
   onToggleTableId,
   onToggleOntologyId,
   ontologyDefinitions,
+  localContext,
   compiledDbCharCount,
   compiledDbTruncated,
   projectName,
@@ -1011,7 +1014,10 @@ export function AgentRightInspector({
                   data-hidden={hasDbSelection ? "false" : "true"}
                   disabled={!hasDbSelection}
                   tabIndex={hasDbSelection ? 0 : -1}
-                  onClick={() => onDbSelectionChange(EMPTY_DB_CONTEXT_SELECTION)}
+                  onClick={() => onDbSelectionChange((prev) => ({
+                    ...EMPTY_DB_CONTEXT_SELECTION,
+                    includeLocalContext: prev.includeLocalContext,
+                  }))}
                 >
                   {t("agentsWorkspace.dbContextClear")}
                 </button>
@@ -1134,6 +1140,82 @@ export function AgentRightInspector({
                     />
                     <span>{t("agentsWorkspace.dbContextVirtualRels")}</span>
                   </label>
+
+                  {localContext?.hasAny && (
+                    <div className="agents-workspace-local-context">
+                      <label className="agents-workspace-check-item">
+                        <input
+                          type="checkbox"
+                          checked={dbSelection.includeLocalContext !== false}
+                          onChange={(e) => {
+                            const checked = e.currentTarget.checked;
+                            onDbSelectionChange((prev) => ({
+                              ...prev,
+                              includeLocalContext: checked,
+                            }));
+                          }}
+                        />
+                        <span>{t("agentsWorkspace.dbContextLocalHabits")}</span>
+                      </label>
+                      <details className="agents-workspace-local-context-details">
+                        <summary>
+                          {t("agentsWorkspace.dbContextLocalHabitsPreview", {
+                            count: new Set([
+                              ...localContext.workingTables,
+                              ...localContext.frequentTables,
+                              ...localContext.savedQueryTables,
+                            ]).size + localContext.frequentJoins.length,
+                          })}
+                        </summary>
+                        <div className="agents-workspace-local-context-body">
+                          {localContext.workingTables.length > 0 && (
+                            <div className="agents-workspace-local-context-group">
+                              <strong>{t("localContext.workingTables")}</strong>
+                              <ul>
+                                {localContext.workingTables.map((table) => (
+                                  <li key={table}><code>{table}</code></li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {localContext.frequentTables.length > 0 && (
+                            <div className="agents-workspace-local-context-group">
+                              <strong>{t("localContext.frequentTables")}</strong>
+                              <ul>
+                                {localContext.frequentTables.map((table) => (
+                                  <li key={table}><code>{table}</code></li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {localContext.frequentJoins.length > 0 && (
+                            <div className="agents-workspace-local-context-group">
+                              <strong>{t("localContext.frequentJoins")}</strong>
+                              <ul>
+                                {localContext.frequentJoins.map((join) => (
+                                  <li key={`${join.tableA}\0${join.tableB}`}>
+                                    <code>{join.tableA}</code>
+                                    {" ↔ "}
+                                    <code>{join.tableB}</code>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {localContext.savedQueryTables.length > 0 && (
+                            <div className="agents-workspace-local-context-group">
+                              <strong>{t("localContext.savedQueryTables")}</strong>
+                              <ul>
+                                {localContext.savedQueryTables.map((table) => (
+                                  <li key={table}><code>{table}</code></li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  )}
 
                   {ontologyDefinitions.length > 0 && (
                     <div className="agents-workspace-dock-sub">

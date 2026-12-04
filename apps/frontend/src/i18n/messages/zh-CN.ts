@@ -3698,6 +3698,8 @@ export const zhCN = {
   "agentsWorkspace.dbContextTables": "数据表结构",
   "agentsWorkspace.dbContextTableFilter": "筛选数据表…",
   "agentsWorkspace.dbContextVirtualRels": "包含相关虚拟外键",
+  "agentsWorkspace.dbContextLocalHabits": "附带本地常用表与关联习惯",
+  "agentsWorkspace.dbContextLocalHabitsPreview": "查看本地上下文（{count}）",
   "agentsWorkspace.dbContextOntology": "已确认本体定义",
   "agentsWorkspace.dbContextClear": "清空勾选",
   "agentsWorkspace.dbContextPrivacy": "仅包含表结构、虚拟外键与已确认本体定义，绝不含表行数据或连接凭据。",
@@ -4551,6 +4553,14 @@ export const zhCN = {
   "agent.autoSendOn": "自动发送",
   "agent.clearPinnedTables": "清除已选表",
   "agent.pinnedTablePromptHint": "已选定 {tables}，请输入想查询或统计的内容…",
+  "agent.useLocalContext": "参考本地常用表与工作集",
+  "agent.localContextTablesSummary": "本地参考表（{count}）",
+  "agent.localContextReferenced": "已参考本地常用表/工作集",
+
+  "localContext.workingTables": "当前工作集",
+  "localContext.frequentTables": "高频常用表",
+  "localContext.frequentJoins": "常用 JOIN 关联",
+  "localContext.savedQueryTables": "已保存查询涉及表",
 
   "codeReview.tabs.scrollLeft": "向左滚动标签",
   "codeReview.tabs.scrollRight": "向右滚动标签",

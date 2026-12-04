@@ -3696,6 +3696,8 @@ export const en = {
   "agentsWorkspace.dbContextTables": "Tables (Schema Only)",
   "agentsWorkspace.dbContextTableFilter": "Filter tables…",
   "agentsWorkspace.dbContextVirtualRels": "Include related virtual relationships",
+  "agentsWorkspace.dbContextLocalHabits": "Include local frequent tables & join habits",
+  "agentsWorkspace.dbContextLocalHabitsPreview": "Inspect local context ({count})",
   "agentsWorkspace.dbContextOntology": "Confirmed Ontology Definitions",
   "agentsWorkspace.dbContextClear": "Clear selection",
   "agentsWorkspace.dbContextPrivacy": "Includes schema metadata, virtual relationships, and confirmed ontology only — never row data or credentials.",
@@ -4549,6 +4551,14 @@ export const en = {
   "agent.autoSendOn": "Auto-send",
   "agent.clearPinnedTables": "Clear selected tables",
   "agent.pinnedTablePromptHint": "Selected {tables} — describe what to query or chart…",
+  "agent.useLocalContext": "Reference local frequent tables & working set",
+  "agent.localContextTablesSummary": "Local tables ({count})",
+  "agent.localContextReferenced": "Referenced local working set / frequent tables",
+
+  "localContext.workingTables": "Active working set",
+  "localContext.frequentTables": "Frequent tables",
+  "localContext.frequentJoins": "Frequent JOIN pairs",
+  "localContext.savedQueryTables": "Saved query tables",
 
   "codeReview.tabs.scrollLeft": "Scroll tabs left",
   "codeReview.tabs.scrollRight": "Scroll tabs right",
