@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NodalStudioPlatform } from "../platform";
+import { I18nProvider, useI18n } from "../i18n";
 import { DiagramExportActions } from "./DiagramExportActions";
 import * as exportGraph from "../graph/diagram-export";
 
@@ -38,6 +39,17 @@ describe("DiagramExportActions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export SVG" }));
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Download started: model.svg"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each([["/Downloads/model.svg", "已保存至 /Downloads/model.svg"], [null, "已开始下载：model.svg"]])("localizes export feedback for a Chinese workspace (%s)", async (path, message) => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { callback(0); return 1; });
+    const platform = { saveDiagramExport: vi.fn().mockResolvedValue({ path }) } as unknown as NodalStudioPlatform;
+    function LocalizedExport() {
+      return <I18nProvider value={useI18n("zhCn")}><DiagramExportActions capture={() => diagram} platform={platform} fileName={() => "model.svg"} /></I18nProvider>;
+    }
+    render(<LocalizedExport />);
+    fireEvent.click(screen.getByRole("button", { name: "导出 SVG" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(`${message} · 1000 × 800`));
   });
 
   it("disables export while the diagram is empty or still being laid out", () => {

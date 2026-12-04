@@ -35,9 +35,11 @@ export function DiagramExportActions({ platform, disabled, capture, fileName, sc
       performance.measure("diagram-export:bytes", { start: bytesStarted, end: performance.now() });
       if (!data || !isCurrent()) return "";
       const saveStarted = performance.now();
-      const receipt = await platform.saveDiagramExport({ fileName: fileName(format), format, data });
+      const exportName = fileName(format);
+      const receipt = await platform.saveDiagramExport({ fileName: exportName, format, data });
       performance.measure("diagram-export:save", { start: saveStarted, end: performance.now() });
-      return `${receipt.path ? `Saved to ${receipt.path}` : `Download started: ${fileName(format)}`} · ${artifact.width} × ${artifact.height}`;
+      const destination = receipt.path ? bt("business.exportSavedTo", { destination: receipt.path }) : bt("business.exportDownloadStarted", { fileName: exportName });
+      return `${destination} · ${artifact.width} × ${artifact.height}`;
     }, { running: bt("business.exportingDiagram", { value0: format.toUpperCase() }), success: (message) => message, failure: bt("business.unableToExportDiagram", { value0: format.toUpperCase() }) });
   };
   return <div className="diagram-export-actions" role="group" aria-label={bt("business.exportCurrentDiagram")}>

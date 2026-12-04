@@ -237,6 +237,7 @@ function SchemaCanvasInner({
   const [previousLocate, setPreviousLocate] = useState<string>();
   if (locateKey && previousLocate !== locateKey) { setPreviousLocate(locateKey); setFocusNodeId(undefined); }
   const [boxSelectMode, setBoxSelectMode] = useState(false);
+  const [canvasLocked, setCanvasLocked] = useState(false);
   const spacePanMode = useKeyPress("Space");
   const appleKeyboard = usesAppleKeyboard();
   const controlPressed = useKeyPress(appleKeyboard ? null : "Control", { preventDefault: false });
@@ -277,7 +278,7 @@ function SchemaCanvasInner({
   const [columnContextMenu, setColumnContextMenu] = useState<{ x: number; y: number; origin: HTMLElement; source: RelationshipEndpoint }>();
   const relationshipsEditable = !readOnlyPreview && !changeSet && Boolean(onValidateLogicalRelationship && onCreateLogicalRelationship);
   const fieldConnection = useFieldRowConnection({
-    enabled: relationshipsEditable && !spacePanMode && !boxSelectMode && !exportRendering && !interactionPaused && !relationshipDraft && !relationshipPickSource && !relationshipRebindSourceSelection,
+    enabled: relationshipsEditable && !canvasLocked && !spacePanMode && !boxSelectMode && !exportRendering && !interactionPaused && !relationshipDraft && !relationshipPickSource && !relationshipRebindSourceSelection,
     scope: `${layoutFingerprint}:${query}:${savedView?.id ?? ""}:${focusNodeId ?? ""}`,
     onStart: setConnectionDragSource,
     onComplete: (source, target) => setRelationshipDraft({ source, target, origin: "manual" }),
@@ -366,7 +367,10 @@ function SchemaCanvasInner({
   const shareEdgeRendering = graph.edges.length >= SHARED_EDGE_THRESHOLD;
   const batchedExport = nodes.length >= 100 || shareEdgeRendering;
   const inPlaceExport = exportRendering && !batchedExport;
-  const canvasInteraction = useMemo(() => ({ spacePanMode, rowConnectionActive: fieldConnection.active, overviewEnabled: nodes.length >= 100, exportRendering: inPlaceExport, layoutEditingDisabled: inPlaceExport || !layoutReady || (!temporaryMode && !layoutLoaded) }), [spacePanMode, fieldConnection.active, layoutReady, temporaryMode, layoutLoaded, nodes.length, inPlaceExport]);
+  const canvasInteraction = useMemo(() => ({
+    spacePanMode, canvasLocked, rowConnectionActive: fieldConnection.active, overviewEnabled: nodes.length >= 100,
+    exportRendering: inPlaceExport, layoutEditingDisabled: canvasLocked || inPlaceExport || !layoutReady || (!temporaryMode && !layoutLoaded),
+  }), [spacePanMode, canvasLocked, fieldConnection.active, layoutReady, temporaryMode, layoutLoaded, nodes.length, inPlaceExport]);
   const layoutScope = JSON.stringify([selectionScope, query, focusNodeId, savedView?.id, runtimeKind, layoutLoaded, readOnlyPreview, temporaryMode]);
   const historyScope = useMemo(() => JSON.stringify([layoutScope, graph.nodes.map((node) => node.id).sort()]), [layoutScope, graph.nodes]);
   const layoutHistory = useRef(new DiagramLayoutHistory());
@@ -705,7 +709,7 @@ function SchemaCanvasInner({
   useEffect(() => {
     if (interactionPaused) return;
     const clearRelationship = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
         setSelectedEdgeId(undefined);
         setRelationshipDraft(undefined);
         setRelationshipPickSource(undefined);
@@ -947,11 +951,11 @@ function SchemaCanvasInner({
             else if (layoutFeedback.retry === "auto" || layoutFeedback.retry === "selected") autoLayoutTables(layoutFeedback.retry === "selected");
             else if (layoutFeedback.retry) arrangeSelectedTables(layoutFeedback.retry);
           } : undefined} />;
-  const boxSelecting = boxSelectMode && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection;
+  const boxSelecting = boxSelectMode && !canvasLocked && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection;
   const renderCanvasToolbar = () => <CanvasToolbar key={selectionScope}
         minimapVisible={showMiniMap} onToggleMinimap={() => setShowMiniMap((value) => !value)}
         selectedCount={selectedNodes.length}
-        boxSelection={{ active: boxSelectMode, disabled: !layoutReady, onToggle: () => setBoxSelectMode((value) => !value) }}
+        boxSelection={{ active: boxSelectMode && !canvasLocked, disabled: !layoutReady || canvasLocked, onToggle: () => setBoxSelectMode((value) => !value) }}
         selectionActions={selectedNodes.length ? <>
       <DiagramSelectionActions inline key={selectionScope} snapshot={snapshot} selectedCount={selectedNodes.length} selectedTableKeys={selectedTableKeys}
         domainGroups={semantics?.domainGroups ?? emptyDomainGroups} disabled={!layoutReady || exportRendering}
@@ -961,7 +965,7 @@ function SchemaCanvasInner({
         onAskAgent={onAskAgent && selectedTableKeys.length > 0 ? () => onAskAgent(selectedTableKeys) : undefined}
         onClear={() => setNodes((current) => current.map((node) => node.selected ? { ...node, selected: false } : node))} />
     </> : undefined}
-        navigationControls={<div inert={exportRendering}><CanvasNavigationControls /></div>}
+        navigationControls={<div inert={exportRendering}><CanvasNavigationControls locked={canvasLocked} onToggleLock={() => setCanvasLocked((value) => !value)} /></div>}
         tableCount={nodes.length}
         comparisonLabel={changeSet ? beforeSnapshot ? bt("business.beforeAfter") : bt("business.after") : undefined}
         disabled={exportRendering}
@@ -1076,7 +1080,8 @@ function SchemaCanvasInner({
           if (source && target) setRelationshipDraft({ source, target, origin: "manual" });
         }}
         nodesDraggable={!spacePanMode && !canvasInteraction.layoutEditingDisabled}
-        elementsSelectable={!spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection}
+        nodesConnectable={!canvasLocked}
+        elementsSelectable={!canvasLocked && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection}
         selectionKeyCode="Shift"
         multiSelectionKeyCode={multiSelectionKeys}
         selectionMode={SelectionMode.Partial}
@@ -1086,7 +1091,7 @@ function SchemaCanvasInner({
         nodeDragThreshold={6}
         nodeClickDistance={6}
         paneClickDistance={6}
-        panOnDrag={boxSelectMode ? [1, 2] : true}
+        panOnDrag={boxSelectMode && !canvasLocked ? [1, 2] : true}
         panActivationKeyCode="Space"
         panOnScroll
         panOnScrollMode={PanOnScrollMode.Free}
@@ -1145,17 +1150,18 @@ function SchemaCanvasInner({
               return;
             }
             setSelectedEdgeId(undefined);
+            onSelectTable(node.data.inspectionTable ?? node.data.table, element?.dataset.columnName);
+            if (canvasLocked) return;
             const additive = event.shiftKey || event.metaKey || event.ctrlKey;
             const nextSelection = additive ? new Set(selectedNodeIds.current) : new Set<string>();
             if (additive && nextSelection.has(node.id)) nextSelection.delete(node.id);
             else nextSelection.add(node.id);
             selectedNodeIds.current = nextSelection;
             setNodes((current) => current.map((candidate) => Boolean(candidate.selected) === nextSelection.has(candidate.id) ? candidate : { ...candidate, selected: nextSelection.has(candidate.id) }));
-            onSelectTable(node.data.inspectionTable ?? node.data.table, element?.dataset.columnName);
           }
         }}
         onNodeContextMenu={(event, node) => {
-          if (!relationshipsEditable || spacePanMode) return;
+          if (!relationshipsEditable || spacePanMode || canvasLocked) return;
           const element = event.target instanceof Element
             ? event.target.closest<HTMLElement>("[data-column-name]")
             : null;

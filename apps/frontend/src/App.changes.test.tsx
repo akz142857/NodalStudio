@@ -269,6 +269,7 @@ describe("App schema changes", () => {
     expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("region", { name: "Schema comparison" })).toBeVisible();
     expect(await screen.findByText("Order data")).toBeVisible();
+    expect(await screen.findByText("Before before-f → After after-fi")).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Diagram" }));
     expect(screen.getByText("Diagram: after · forward")).toBeVisible();
@@ -286,6 +287,7 @@ describe("App schema changes", () => {
     expect(await screen.findByText("After: Not present.")).toBeVisible();
     const context = screen.getByLabelText("Comparison direction");
     await waitFor(() => expect(within(context).getAllByText(/Fingerprint:/)[0]).toHaveTextContent("after-finger"));
+    expect(await screen.findByText("Before after-fi → After before-f")).toBeVisible();
     expect(within(screen.getByRole("article", { name: "Change details" })).getByRole("heading", { name: "Drop table" })).toBeVisible();
   });
 });

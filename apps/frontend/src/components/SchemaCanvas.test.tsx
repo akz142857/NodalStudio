@@ -76,6 +76,34 @@ describe("SchemaCanvas table selection", () => {
     expect(inspect).toHaveBeenLastCalledWith(reportSnapshot.schemas[0].tables[1], undefined);
   });
 
+  it("holds the canvas lock through temporary pan and restores editing only on unlock", async () => {
+    const { container } = render(<CanvasHarness />);
+    await waitFor(() => expect(canvasToolButton("Auto layout")).toBeEnabled());
+    const node = container.querySelector('.react-flow__node[data-id="public.orders"]')!;
+    fireEvent.click(node);
+    expect(node.querySelector(".table-resize-handle")).toBeInTheDocument();
+    const boxSelect = within(screen.getByRole("toolbar", { name: "Canvas tools" })).getByRole("button", { name: "Box select" });
+    fireEvent.click(boxSelect);
+    const lock = screen.getByRole("button", { name: /^(Lock canvas|Toggle interactivity)$/ });
+    fireEvent.click(lock);
+    expect(node).toHaveClass("selected");
+    expect(node.querySelector(".table-resize-handle")).not.toBeInTheDocument();
+    expect(boxSelect).toBeDisabled();
+    expect(container.querySelector(".box-select-mode")).not.toBeInTheDocument();
+    const pane = container.querySelector(".react-flow__pane")!;
+    fireEvent.keyDown(pane, { key: " ", code: "Space" });
+    fireEvent.keyUp(pane, { key: " ", code: "Space" });
+    expect(lock).toHaveAttribute("aria-pressed", "true");
+    expect(node).not.toHaveClass("draggable");
+    const other = container.querySelector('.react-flow__node[data-id="public.customers"]')!;
+    fireEvent.click(other);
+    expect(other).not.toHaveClass("selected");
+    fireEvent.click(lock);
+    expect(lock).toHaveAttribute("aria-pressed", "false");
+    expect(boxSelect).toBeEnabled();
+    expect(node.querySelector(".table-resize-handle")).toBeInTheDocument();
+  });
+
   it("marks changed tables on the live model without adding removed nodes or disabling layout", async () => {
     const inspect = vi.fn();
     const changes = collectModelTableChanges(diagramAfter, diagramChangeSet);

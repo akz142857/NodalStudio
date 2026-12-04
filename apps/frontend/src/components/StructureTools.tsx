@@ -64,7 +64,8 @@ export function StructureTools({ snapshot, semantics, platform, open, onOpenChan
       const fileName = viewer ? viewer.offlineViewerFileName(snapshot) : schemaReportFileName(snapshot);
       if (!isCurrent()) return "";
       const receipt = await platform.saveSchemaReport({ fileName, html: report.html });
-      return bt("business.tablesColumns", { value0: receipt.path ? `Saved to ${receipt.path}` : `Download started: ${fileName}`, value1: report.tableCount, value2: report.columnCount });
+      const destination = receipt.path ? bt("business.exportSavedTo", { destination: receipt.path }) : bt("business.exportDownloadStarted", { fileName });
+      return bt("business.tablesColumns", { value0: destination, value1: report.tableCount, value2: report.columnCount });
     }, { running: kind === "viewer" ? bt("business.exportingOfflineViewer") : bt("business.exportingReport"), success: (message) => message, failure: kind === "viewer" ? bt("business.unableToExportOfflineViewer") : bt("business.unableToExportHTMLReport") });
   };
 

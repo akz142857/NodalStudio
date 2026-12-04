@@ -29,7 +29,7 @@ import { useOperation } from "./components/use-operation";
 import { resolveCapability } from "./platform/capabilities";
 import { SchemaCanvas, type CanvasLocateRequest } from "./components/SchemaCanvas";
 import { ChangesEmptyState } from "./components/ChangesEmptyState";
-import { SchemaChangesPanel } from "./components/SchemaChangesPanel";
+import { ComparisonSnapshotSummary, SchemaChangesPanel } from "./components/SchemaChangesPanel";
 import { SchemaChangesDiagram } from "./components/SchemaChangesDiagram";
 import { SchemaTree } from "./components/SchemaTree";
 import { useTableRowCounts } from "./components/use-table-row-counts";
@@ -2719,9 +2719,7 @@ export function App() {
                 options={[{ value: "list", label: t("navigation.changeList") }, { value: "diagram", label: t("navigation.diagram") }]}
                 onChange={setChangesView}
               />
-              <span title={`Before: ${changeSet.beforeSnapshotId}\nAfter: ${changeSet.afterSnapshotId}`}>
-                {t("navigation.before")}{" "}{changeSet.beforeSnapshotId.slice(0, 8)} {t("navigation.after")}{" "}{changeSet.afterSnapshotId.slice(0, 8)}
-              </span>
+              {snapshot ? <ComparisonSnapshotSummary changeSet={changeSet} currentSnapshot={snapshot} platform={platform} runtimeKind={runtime.data?.kind} /> : null}
             </div>
           ) : null}
           {preflightMounted && snapshot ? <SchemaPreflightPanel key={JSON.stringify([snapshot.sourceId, snapshot.id, snapshot.fingerprint])} snapshot={snapshot} active={preflightOpen} detailHost={preflightDetailHost}
