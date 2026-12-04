@@ -200,7 +200,11 @@ async fn note_inventory(
             .and_then(|record| serde_json::from_str::<GlobalNotePayload>(&record.payload_json).ok())
             .and_then(|payload| payload.number)
             .filter(|number| (1..=GLOBAL_NOTE_MAX_NUMBER).contains(number))
-            .unwrap_or(index as u32 + 1);
+            .unwrap_or_else(|| {
+                u32::try_from(index.saturating_add(1))
+                    .unwrap_or(GLOBAL_NOTE_MAX_NUMBER)
+                    .min(GLOBAL_NOTE_MAX_NUMBER)
+            });
         let note = GlobalNoteEntry {
             id: id.to_owned(),
             alias: aliases.remove(id),
