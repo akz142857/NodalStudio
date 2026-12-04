@@ -2595,6 +2595,7 @@ pub fn run() {
                 code_view::review::code_review_entry_absolute_path,
                 code_view::review::read_code_review_media,
                 code_view::review::list_code_review_paths,
+                code_view::table_links::index_code_table_links,
                 commands::workspace_records::list_workspace_records,
                 commands::workspace_records::upsert_workspace_record,
                 commands::workspace_records::batch_upsert_workspace_records,

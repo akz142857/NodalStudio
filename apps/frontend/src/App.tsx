@@ -57,11 +57,14 @@ import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, clearQuerySessionsForSource, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
 import { isSavedConnection, isServerConnection, propagateServerSafetyToChildren } from "./platform/database-server";
-import { clearSavedQueries, deleteNamedQuery, listSavedQueries, saveNamedQuery, type SavedQuery } from "./components/query/saved-queries";
-import type { SchemaSearchResult } from "./graph/schema-search";
+import { clearSavedQueries, deleteNamedQuery, listSavedQueries, saveNamedQuery, useSavedQueries, type SavedQuery } from "./components/query/saved-queries";
+import { extractSavedQueryAssetLinks, mergeAssetLinks } from "./graph/asset-links";
+import type { SchemaSearchResult, SearchContext } from "./graph/schema-search";
 import { GlobalSearch } from "./components/GlobalSearch";
+import { useCodeTableLinks } from "./platform/code-table-links";
 import { databaseAdaptation, discardPendingAdaptation, listenForSqlAdaptation, LocalAdaptationEnabled, recordAdaptation } from "./platform/local-adaptation";
-import { normalizeSearchText, objectId as searchTableId } from "./graph/snapshot-search-index";
+import { clearWorkingSet, recordWorkingTable, useWorkingSetTables, WorkingSetBridgeContext } from "./platform/working-set";
+import { normalizeSearchText, objectId as searchTableId, snapshotSearchIndex } from "./graph/snapshot-search-index";
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
 import { aliasQueryKey, deletePersonalAlias, savePersonalAlias, SearchAliasesContext, matchingPersonalAliases, usePersonalAliases, type PersonalAlias, type SavePersonalAlias } from "./platform/search-aliases";
 import { createSchemaSearchStore, DeferredSearchQuery } from "./components/schema-search-store";
@@ -589,12 +592,44 @@ export function App() {
   const adaptationEnabled = runtime.data?.kind === "desktop" && settings.app.privacy.localAdaptation;
   const liveAdaptation = Boolean(adaptationEnabled && !historyPreview && snapshot && recentSnapshots.data?.[0] === snapshot.id);
   useEffect(() => {
-    if (!adaptationEnabled) discardPendingAdaptation();
-    else return listenForSqlAdaptation();
+    if (!adaptationEnabled) {
+      discardPendingAdaptation();
+      clearWorkingSet();
+    } else return listenForSqlAdaptation();
   }, [adaptationEnabled]);
   useEffect(() => {
     previousTableAccess.current = undefined;
   }, [snapshot?.sourceId, historyPreview, liveAdaptation]);
+
+  const rememberWorkingTable = useCallback((table: TableDefinition) => {
+    if (!snapshot || !liveAdaptation) return;
+    const key = searchTableId(table.key);
+    const index = snapshotSearchIndex(snapshot);
+    const valid = new Set(index.tables.map((entry) => entry.id));
+    const neighbors = new Set<string>();
+    const addNeighbor = (schema: string, name: string) => {
+      const id = JSON.stringify([schema, name]);
+      if (id !== key && valid.has(id) && neighbors.size < 24) neighbors.add(id);
+    };
+    for (const fk of table.foreignKeys) addNeighbor(fk.referencedSchema, fk.referencedTable);
+    for (const entry of index.tables) {
+      if (entry.id === key) continue;
+      if (entry.table.foreignKeys.some((fk) => fk.referencedSchema === table.key.schema && fk.referencedTable === table.key.name)) {
+        addNeighbor(entry.table.key.schema, entry.table.key.name);
+      }
+    }
+    if (semanticsSettledSnapshot === snapshot) {
+      for (const rel of semantics.logicalRelationships) {
+        if (rel.status === "disabled") continue;
+        if (rel.source.schema === table.key.schema && rel.source.table === table.key.name) {
+          addNeighbor(rel.target.schema, rel.target.table);
+        } else if (rel.target.schema === table.key.schema && rel.target.table === table.key.name) {
+          addNeighbor(rel.source.schema, rel.source.table);
+        }
+      }
+    }
+    recordWorkingTable(snapshot.sourceId, key, neighbors.size ? [...neighbors] : undefined);
+  }, [liveAdaptation, semantics.logicalRelationships, semanticsSettledSnapshot, snapshot]);
 
   const learnTableAccess = useCallback((table: TableDefinition) => {
     if (!snapshot || !liveAdaptation) return;
@@ -602,20 +637,15 @@ export function App() {
     const key = searchTableId(table.key);
     const scope = databaseAdaptation(sourceId);
     recordAdaptation(scope, "table", key);
+    rememberWorkingTable(table);
     const now = Date.now();
     const previous = previousTableAccess.current;
     if (previous?.sourceId === sourceId && previous.key !== key && now - previous.time < 90_000) {
       recordAdaptation(scope, "cooccurrence", key, previous.key);
     }
     previousTableAccess.current = { sourceId, key, time: now };
-  }, [liveAdaptation, snapshot]);
+  }, [liveAdaptation, rememberWorkingTable, snapshot]);
 
-  const searchContext = useMemo(() => ({
-    includeComments: Boolean(settings.source?.ai.includeComments),
-    semantics: semanticsSettledSnapshot === snapshot
-      ? { domainGroups: semantics.domainGroups, knowledge: settings.source?.ai.includeConfirmedSemantics ? semantics.knowledge : undefined }
-      : undefined,
-  }), [snapshot, semantics, semanticsSettledSnapshot, settings.source]);
   const WorkspaceCanvas = mode === "changes" && changeSet ? SchemaChangesDiagram : SchemaCanvas;
   const historicalSelection = Boolean(snapshot && selectedTable && !currentTable);
 
@@ -866,6 +896,7 @@ export function App() {
     for (const removedId of removedIds) {
       queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId: removedId }) });
       clearSavedQueries(removedId);
+      clearWorkingSet({ type: "database", sourceId: removedId });
       clearQuerySessionsForSource(removedId);
       workbenchStore.getState().removeSource(removedId);
     }
@@ -1413,6 +1444,7 @@ export function App() {
 
   const openTableInQuery = useCallback((table: TableDefinition) => {
     if (!snapshot || !querySupported) return;
+    rememberWorkingTable(table);
     setPreflightOpen(false);
     setLocateRequest(undefined);
     setSearchOpen(false);
@@ -1423,7 +1455,7 @@ export function App() {
       sql: tablePreviewSql(table, 100, snapshot.database.databaseType),
     });
     setMode("database");
-  }, [querySupported, snapshot, setPreflightOpen, setSearchOpen, workbenchStore]);
+  }, [querySupported, rememberWorkingTable, snapshot, setPreflightOpen, setSearchOpen, workbenchStore]);
 
   function draftFromContext(seed: Omit<QueryDraftSeed, "id">) {
     if (seed.sourceId !== snapshot?.sourceId || seed.snapshotId !== snapshot.id) return;
@@ -1481,6 +1513,7 @@ export function App() {
 
   function showRelatedTables(table: TableDefinition) {
     if (!snapshot) return;
+    rememberWorkingTable(table);
     const query = searchStore.getState().query.trim();
     const privateAliases = searchResultPrivateAliases(query, table);
     setSearchOpen(false);
@@ -1496,6 +1529,7 @@ export function App() {
   function openSearchResultInQuery(result: SchemaSearchResult) {
     const { table } = result;
     if (!snapshot || !querySupported || historyPreview || recentSnapshots.data?.[0] !== snapshot.id) return;
+    rememberWorkingTable(table);
     if (snapshot.database.databaseType === "sqlite" || settings.app.privacy.offlineMode
       || !settings.source?.ai.enabled || settings.source.ai.provider !== "openAiCompatible") {
       openTableInQuery(table);
@@ -1605,7 +1639,7 @@ export function App() {
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
-    enabled: hasCodeWorkspace && (mode === "terminal" || mode === "agents"),
+    enabled: hasCodeWorkspace && (mode === "terminal" || mode === "agents" || liveAdaptation),
     staleTime: 5_000,
   });
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
@@ -1691,6 +1725,29 @@ export function App() {
     });
   }
   const codeProjectId = activeCodeProject.data?.id;
+  const liveSavedQueries = useSavedQueries(snapshot?.sourceId, liveAdaptation);
+  const codeTableLinks = useCodeTableLinks(codeProjectId, snapshot?.sourceId, snapshot?.id, liveAdaptation);
+  const searchAssetLinks = useMemo(
+    () => liveAdaptation
+      ? mergeAssetLinks(extractSavedQueryAssetLinks(snapshot, liveSavedQueries), codeTableLinks, snapshot)
+      : [],
+    [codeTableLinks, liveAdaptation, liveSavedQueries, snapshot],
+  );
+  const workingSetTables = useWorkingSetTables(snapshot?.sourceId, codeTableLinks, codeProjectId, liveAdaptation);
+  const workingSetBridge = useMemo(
+    () => liveAdaptation && codeProjectId && codeTableLinks.length
+      ? { projectId: codeProjectId, codeLinks: codeTableLinks }
+      : undefined,
+    [codeProjectId, codeTableLinks, liveAdaptation],
+  );
+  const searchContext = useMemo<SearchContext>(() => ({
+    includeComments: Boolean(settings.source?.ai.includeComments),
+    semantics: semanticsSettledSnapshot === snapshot
+      ? { domainGroups: semantics.domainGroups, knowledge: settings.source?.ai.includeConfirmedSemantics ? semantics.knowledge : undefined }
+      : undefined,
+    assetLinks: liveAdaptation && searchAssetLinks.length ? searchAssetLinks : undefined,
+    workingSetScores: liveAdaptation && workingSetTables.size ? workingSetTables : undefined,
+  }), [liveAdaptation, searchAssetLinks, semantics, semanticsSettledSnapshot, settings.source, snapshot, workingSetTables]);
   const resolveCodeFile = platform.codeReview?.resolveFilePath;
   const terminalCodeNavigation: TerminalCodeNavigation | undefined = (mode === "terminal" || mode === "agents") && hasCodeWorkspace && codeProjectId && resolveCodeFile
     ? {
@@ -2111,13 +2168,19 @@ export function App() {
   const closeObjectDocument = useCallback(() => setObjectDocument(undefined), []);
   const openDatabaseObject = useCallback((key: ObjectKey, definition = false, pin = false) => {
     if (!snapshot) return;
+    if (key.kind === "table") {
+      const target = snapshot.schemas.find((schema) => schema.name === key.schema)
+        ?.tables.find((table) => table.key.name === key.name);
+      if (target) rememberWorkingTable(target);
+    }
     workbenchStore.getState().openObjectTab(snapshot.sourceId, key, { showDefinition: definition, pin });
     setMode("database");
-  }, [snapshot, workbenchStore]);
+  }, [rememberWorkingTable, snapshot, workbenchStore]);
 
   return (
     <I18nProvider value={i18n}>
     <LocalAdaptationEnabled.Provider value={adaptationEnabled}>
+    <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`} onContextMenu={globalNote.contextMenu}>
       <header
@@ -2322,6 +2385,7 @@ export function App() {
             onSourceDeleted={(sourceId) => {
               queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId }) });
               clearSavedQueries(sourceId);
+              clearWorkingSet({ type: "database", sourceId });
               clearQuerySessionsForSource(sourceId);
               workbenchStore.getState().removeSource(sourceId);
               setSavedQueryCatalog((catalog) => catalog?.sourceId === sourceId ? undefined : catalog);
@@ -2825,6 +2889,8 @@ export function App() {
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 extensionsOffline={settings.app.privacy.offlineMode}
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
+                activeDatabaseSourceId={liveAdaptation ? snapshot?.sourceId : undefined}
+                codeTableLinks={liveAdaptation ? codeTableLinks : undefined}
                 fileOpenRequest={codeFileOpenRequest}
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
@@ -3098,6 +3164,7 @@ export function App() {
           onDataSourcesChanged={refreshDataSources}
           onFactoryReset={() => {
             discardPendingAdaptation();
+            clearWorkingSet();
             queryClient.removeQueries({ queryKey: ["personal-search-aliases"] });
             clearQuerySessions();
             clearSavedQueries();
@@ -3128,6 +3195,7 @@ export function App() {
       snapshot={aliasDialog.snapshot} term={aliasDialog.term} table={aliasDialog.table}
       includeComments={Boolean(settings.source?.ai.includeComments)} onSave={saveAlias} onClose={() => setAliasDialog(undefined)} />}
     </SearchAliasesContext.Provider>
+    </WorkingSetBridgeContext.Provider>
     </LocalAdaptationEnabled.Provider>
     </I18nProvider>
   );

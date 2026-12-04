@@ -1290,6 +1290,8 @@ export const en = {
   "navigation.searchFieldMatch": "Matched a field name",
   "navigation.searchMetadataMatch": "Matched {value0} · {value1}",
   "navigation.searchExpansionMatch": "Related term · {value0} · {value1}",
+  "navigation.searchAssetMatch.savedQuery": "From saved query · {value0}",
+  "navigation.searchAssetMatch.code": "From code reference · {value0}",
   "navigation.searchEvidence.table": "Table name",
   "navigation.searchEvidence.field": "Field",
   "navigation.searchEvidence.tableComment": "Table comment",

@@ -2,13 +2,19 @@ import { createRef, useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createTranslator } from "../i18n";
+import type { SearchAssetLink } from "../graph/asset-links";
 import { objectId } from "../graph/snapshot-search-index";
+import { LocalAdaptationEnabled } from "../platform/local-adaptation";
 import { SearchAliasesContext, type PersonalAlias } from "../platform/search-aliases";
+import { clearWorkingSet, recordWorkingTable } from "../platform/working-set";
 import { reportSnapshot } from "../test/schema-report-fixture";
 import { GlobalSearch, type GlobalSearchProps } from "./GlobalSearch";
 import { createSchemaSearchStore } from "./schema-search-store";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  clearWorkingSet();
+});
 
 const [customers, orders] = reportSnapshot.schemas[0].tables;
 const label = (name: string) => new RegExp(name, "i");
@@ -145,4 +151,107 @@ it("allows aliases for disabled duplicates and dotless schema prefixes, clears s
   expect(screen.queryByRole("alert")).toBeNull();
   // With a dot, "public.cust" is a qualified name prefix -> saving alias is suppressed.
   expect(screen.queryByRole("button", { name: /Save alias/ })).toBeNull();
+});
+
+it("displays soft asset-link explanations for saved queries and code references in English and Chinese", () => {
+  const assetLinks: SearchAssetLink[] = [
+    {
+      kind: "savedQuery",
+      tableKey: objectId(orders.key),
+      label: "达人商品退货日报",
+      normalizedTerms: ["达人商品退货日报"],
+    },
+    {
+      kind: "code",
+      tableKey: objectId(customers.key),
+      label: "src/services/customerRepo.ts",
+      symbol: "CustomerRepo",
+      normalizedTerms: ["customerrepo", "客诉服务"],
+    },
+  ];
+
+  const zhRender = render(
+    <GlobalSearch
+      store={createSchemaSearchStore()}
+      inputRef={createRef<HTMLInputElement>()}
+      snapshot={reportSnapshot}
+      context={{ includeComments: false, assetLinks }}
+      showActions={false}
+      canOpenInQuery={false}
+      t={createTranslator("zh-CN")}
+      onLocate={vi.fn()}
+      onShowRelated={vi.fn()}
+      onOpenInQuery={vi.fn()}
+    />,
+  );
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "达人商品" } });
+  expect(screen.getByRole("option", { name: /orders.*来自常用查询 · 达人商品退货日报/i })).toBeVisible();
+  expect(screen.getAllByText("来自常用查询 · 达人商品退货日报")).toHaveLength(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  fireEvent.change(input, { target: { value: "客诉服务" } });
+  expect(screen.getByRole("option", { name: /customers.*来自代码引用 · src\/services\/customerRepo\.ts · CustomerRepo/i })).toBeVisible();
+  zhRender.unmount();
+
+  render(
+    <GlobalSearch
+      store={createSchemaSearchStore()}
+      inputRef={createRef<HTMLInputElement>()}
+      snapshot={reportSnapshot}
+      context={{ includeComments: false, assetLinks }}
+      showActions={false}
+      canOpenInQuery={false}
+      t={createTranslator("en")}
+      onLocate={vi.fn()}
+      onShowRelated={vi.fn()}
+      onOpenInQuery={vi.fn()}
+    />,
+  );
+  const enInput = screen.getByRole("combobox");
+  fireEvent.change(enInput, { target: { value: "达人商品" } });
+  expect(screen.getAllByText("From saved query · 达人商品退货日报")).toHaveLength(2);
+  fireEvent.change(enInput, { target: { value: "customerrepo" } });
+  expect(screen.getAllByText("From code reference · src/services/customerRepo.ts · CustomerRepo")).toHaveLength(2);
+});
+
+it("short-circuits working set tables when LocalAdaptationEnabled is false", () => {
+  recordWorkingTable(reportSnapshot.sourceId, objectId(orders.key));
+  const store = createSchemaSearchStore();
+  const rendered = render(
+    <LocalAdaptationEnabled.Provider value={false}>
+      <GlobalSearch
+        store={store}
+        inputRef={createRef<HTMLInputElement>()}
+        snapshot={reportSnapshot}
+        context={{ includeComments: false }}
+        showActions={false}
+        canOpenInQuery={false}
+        t={createTranslator("en")}
+        onLocate={vi.fn()}
+        onShowRelated={vi.fn()}
+        onOpenInQuery={vi.fn()}
+      />
+    </LocalAdaptationEnabled.Provider>,
+  );
+  fireEvent.focus(screen.getByRole("combobox"));
+  expect(screen.queryByRole("option", { name: label("orders") })).toBeNull();
+
+  rendered.rerender(
+    <LocalAdaptationEnabled.Provider value={true}>
+      <GlobalSearch
+        store={store}
+        inputRef={createRef<HTMLInputElement>()}
+        snapshot={reportSnapshot}
+        context={{ includeComments: false }}
+        showActions={false}
+        canOpenInQuery={false}
+        t={createTranslator("en")}
+        onLocate={vi.fn()}
+        onShowRelated={vi.fn()}
+        onOpenInQuery={vi.fn()}
+      />
+    </LocalAdaptationEnabled.Provider>,
+  );
+  expect(screen.getByRole("option", { name: label("orders") })).toBeVisible();
 });

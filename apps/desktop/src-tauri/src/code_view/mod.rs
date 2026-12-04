@@ -29,6 +29,7 @@ pub(crate) mod python_debug;
 pub(crate) mod review;
 mod review_index;
 pub(crate) mod search;
+pub(crate) mod table_links;
 mod watcher;
 
 pub(crate) use legacy_sql::{QueryHandoff, validate_query_handoff};

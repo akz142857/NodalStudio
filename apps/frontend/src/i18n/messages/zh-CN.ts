@@ -1292,6 +1292,8 @@ export const zhCN = {
   "navigation.searchFieldMatch": "匹配了字段名",
   "navigation.searchMetadataMatch": "匹配 {value0} · {value1}",
   "navigation.searchExpansionMatch": "相关词匹配 · {value0} · {value1}",
+  "navigation.searchAssetMatch.savedQuery": "来自常用查询 · {value0}",
+  "navigation.searchAssetMatch.code": "来自代码引用 · {value0}",
   "navigation.searchEvidence.table": "表名",
   "navigation.searchEvidence.field": "字段",
   "navigation.searchEvidence.tableComment": "表注释",

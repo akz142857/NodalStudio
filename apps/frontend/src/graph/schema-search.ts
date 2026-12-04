@@ -1,4 +1,5 @@
 import type { DatabaseSnapshot, SemanticBundle, TableDefinition } from "../platform";
+import { matchAssetLinks, type SearchAssetLink, type SearchAssetMatch } from "./asset-links";
 import { discoverTables, type DiscoveryEvidence } from "./business-discovery";
 import { normalizeSearchText, snapshotSearchIndex } from "./snapshot-search-index";
 
@@ -9,6 +10,7 @@ export interface SchemaSearchResult {
   match?: DiscoveryEvidence;
   nameMatch?: boolean;
   alias?: string;
+  assetMatch?: SearchAssetMatch;
 }
 
 export interface SearchAliasMatch {
@@ -22,7 +24,9 @@ export interface SearchContext {
   includeComments: boolean;
   semantics?: Pick<SemanticBundle, "domainGroups" | "knowledge">;
   aliases?: readonly SearchAliasMatch[];
+  assetLinks?: readonly SearchAssetLink[];
   tableScores?: ReadonlyMap<string, number>;
+  workingSetScores?: ReadonlyMap<string, number>;
   aliasScores?: ReadonlyMap<string, number>;
   scoredAlias?: string;
 }
@@ -43,11 +47,13 @@ export function searchSchema(
   const normalized = normalizeSearchText(query);
   const index = snapshotSearchIndex(snapshot);
   const scores = context?.tableScores;
+  const workingSet = context?.workingSetScores;
   const readScore = (id: string) => scores?.get(id) ?? 0;
+  const readWorkingSet = (id: string) => workingSet?.get(id) ?? 0;
   if (!normalized) {
-    if (!scores?.size) return [];
-    return index.tables.filter(({ id }) => readScore(id) > 0)
-      .sort((a, b) => readScore(b.id) - readScore(a.id))
+    if (!scores?.size && !workingSet?.size) return [];
+    return index.tables.filter(({ id }) => readWorkingSet(id) > 0 || readScore(id) > 0)
+      .sort((a, b) => readWorkingSet(b.id) - readWorkingSet(a.id) || readScore(b.id) - readScore(a.id))
       .slice(0, Math.min(limit, 5))
       .map(({ table }) => ({ schema: table.key.schema, table, matchingColumns: [] }));
   }
@@ -79,6 +85,21 @@ export function searchSchema(
   }
 
   if (selected.size < limit) {
+    const assetMatches = matchAssetLinks(context?.assetLinks, normalized);
+    if (assetMatches.size) {
+      const matchedAssets: { entry: typeof index.tables[number]; match: SearchAssetMatch; quality: number }[] = [];
+      for (const entry of index.tables) {
+        if (selected.has(entry.id)) continue;
+        const hit = assetMatches.get(entry.id);
+        if (!hit) continue;
+        matchedAssets.push({ entry, match: hit.match, quality: hit.quality });
+      }
+      matchedAssets.sort((a, b) => a.quality - b.quality);
+      for (const { entry, match } of matchedAssets) {
+        selected.add(entry.id);
+        tiers[4].push({ schema: entry.table.key.schema, table: entry.table, matchingColumns: [], assetMatch: match });
+      }
+    }
     for (const { id, table, columns } of index.tables) {
       if (selected.has(id)) continue;
       const matchingColumns = columns.filter((column) => column.name.lower.includes(normalized)).map((column) => column.column.name);
@@ -106,6 +127,8 @@ export function searchSchema(
 
   const aliasRank = (result: SchemaSearchResult) =>
     context?.aliasScores?.get(index.byTable.get(result.table)?.id ?? "") ?? 0;
+  const workingSetRank = (result: SchemaSearchResult) =>
+    readWorkingSet(index.byTable.get(result.table)?.id ?? "");
   const rank = (result: SchemaSearchResult) => readScore(index.byTable.get(result.table)?.id ?? "");
   const compare = (a: SchemaSearchResult, b: SchemaSearchResult) => {
     if (context?.scoredAlias && a.alias && b.alias) {
@@ -115,12 +138,15 @@ export function searchSchema(
         if (aliasDiff !== 0) return aliasDiff;
       }
     }
+    const workingDiff = workingSetRank(b) - workingSetRank(a);
+    if (workingDiff !== 0) return workingDiff;
     return rank(b) - rank(a);
   };
-  return tiers.flatMap((tier) => scores?.size || context?.aliasScores?.size
+  const hasRankingSignals = Boolean(scores?.size || workingSet?.size || context?.aliasScores?.size);
+  return tiers.flatMap((tier) => hasRankingSignals
     ? tier.sort(compare) : tier)
     .slice(0, limit)
-    .map((result) => result.matchingColumns.length || result.match ? result : {
+    .map((result) => result.matchingColumns.length || result.match || result.assetMatch ? result : {
       ...result,
       matchingColumns: index.byTable.get(result.table)?.columns
         .filter((column) => column.name.lower.includes(normalized)).map(({ column }) => column.name) ?? emptyColumns,

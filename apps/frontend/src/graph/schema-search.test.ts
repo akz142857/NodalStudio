@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DatabaseSnapshot, TableDefinition } from "../platform";
 import type { PersonalAlias } from "../platform/search-aliases";
 import { discoverTables } from "./business-discovery";
+import type { SearchAssetLink } from "./asset-links";
 import { localDiscoveryOrder } from "./personalized-discovery";
 import { searchSchema } from "./schema-search";
 import { indexedText, objectId } from "./snapshot-search-index";
@@ -135,6 +136,96 @@ it("ranks full personal aliases in tier 1 and prefix-only aliases in tier 2 in l
   const base = discoverTables(fixture, "sales", [], false);
   const ordered = localDiscoveryOrder(fixture, "sales", base, aliases, new Map());
   expect(ordered.map(({ table }) => table.key.name)).toEqual(["purchases", "sales_summary", "invoices"]);
+});
+
+it("places asset-link matches in tier 4 without ever overtaking tiers 0-3 and ranks ahead of column-only hits", () => {
+  const exact = table("sales", []);
+  const aliasTarget = table("purchases", []);
+  const prefix = table("sales_summary", []);
+  const contains = table("all_sales", []);
+  const assetTarget = table("influencer_sale_goods", []);
+  const columnOnly = table("metrics", ["sales"]);
+  const fixture = {
+    ...snapshot,
+    schemas: [{ ...snapshot.schemas[0], tables: [columnOnly, assetTarget, contains, prefix, aliasTarget, exact] }],
+  };
+  const aliases = [{ alias: "sales", normalizedAlias: "sales", tableKey: objectId(aliasTarget.key), enabled: true }];
+  const assetLinks: SearchAssetLink[] = [
+    {
+      kind: "savedQuery",
+      tableKey: objectId(assetTarget.key),
+      label: "sales daily report",
+      normalizedTerms: ["sales daily report", "sales", "daily", "report"],
+    },
+  ];
+  const result = searchSchema(fixture, "sales", 10, {
+    includeComments: false,
+    aliases,
+    assetLinks,
+  });
+  expect(result.map(({ table }) => table.key.name)).toEqual([
+    "sales",
+    "purchases",
+    "sales_summary",
+    "all_sales",
+    "influencer_sale_goods",
+    "metrics",
+  ]);
+  expect(result[4].assetMatch).toEqual({ kind: "savedQuery", label: "sales daily report" });
+});
+
+it("orders same-tier ties as aliasScores > workingSetScores > tableScores and fuses workingSetScores on empty query", () => {
+  const highFrecency = table("sales_a", []);
+  const activeWorking = table("sales_b", []);
+  const aliasFirst = table("alias_target_a", []);
+  const aliasSecond = table("alias_target_b", []);
+  const fixture = {
+    ...snapshot,
+    schemas: [{ ...snapshot.schemas[0], tables: [highFrecency, activeWorking, aliasFirst, aliasSecond] }],
+  };
+  const aliases = [
+    { alias: "sales_group", normalizedAlias: "sales_group", tableKey: objectId(aliasFirst.key), enabled: true },
+    { alias: "sales_group", normalizedAlias: "sales_group", tableKey: objectId(aliasSecond.key), enabled: true },
+  ];
+  const tableScores = new Map([
+    [objectId(highFrecency.key), 100],
+    [objectId(activeWorking.key), 1],
+    [objectId(aliasFirst.key), 50],
+  ]);
+  const workingSetScores = new Map([
+    [objectId(activeWorking.key), 0.7],
+    [objectId(aliasFirst.key), 2],
+    [objectId(aliasSecond.key), 0.5],
+    [JSON.stringify(["public", "ghost"]), 99],
+  ]);
+  const aliasScores = new Map([
+    [objectId(aliasSecond.key), 10],
+    [objectId(aliasFirst.key), 2],
+  ]);
+
+  // Same prefix tier 2: workingSetScores beats historical tableScores; never crosses tiers.
+  expect(searchSchema(fixture, "sales_", 5, {
+    includeComments: false,
+    tableScores,
+    workingSetScores,
+  }).map(({ table }) => table.key.name)).toEqual(["sales_b", "sales_a"]);
+
+  // Same exact alias tier 1: aliasScores beats workingSetScores, and tier 1 stays ahead of tier-4 discovery.
+  expect(searchSchema(fixture, "sales_group", 5, {
+    includeComments: false,
+    aliases,
+    tableScores,
+    workingSetScores,
+    aliasScores,
+    scoredAlias: "sales_group",
+  }).map(({ table }) => table.key.name)).toEqual(["alias_target_b", "alias_target_a", "sales_b", "sales_a"]);
+
+  // Empty query fuses workingSetScores ahead of historical tableScores and drops ghost keys.
+  expect(searchSchema(fixture, "", 5, {
+    includeComments: false,
+    tableScores,
+    workingSetScores,
+  }).map(({ table }) => table.key.name)).toEqual(["alias_target_a", "sales_b", "alias_target_b", "sales_a"]);
 });
 
 it.skipIf(process.env.NODAL_SEARCH_BENCH !== "1")("measures warm personalization overhead on 1,200 tables and 14,400 columns", () => {

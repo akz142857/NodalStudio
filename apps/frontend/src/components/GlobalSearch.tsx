@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { databaseAdaptation, forgetAdaptation, recordAdaptation, useAdaptation } from "../platform/local-adaptation";
+import { useWorkingSetTables } from "../platform/working-set";
 import { normalizeSearchText, objectId, objectLabel } from "../graph/snapshot-search-index";
 import { useAliasesFor, type PersonalAlias, type SavePersonalAlias } from "../platform/search-aliases";
 import type { DatabaseSnapshot, TableDefinition } from "../platform";
@@ -37,6 +38,18 @@ function preferredAlias(aliases: readonly PersonalAlias[], needle: string) {
   )?.normalizedAlias;
 }
 
+function formatAssetMatch(assetMatch: NonNullable<SchemaSearchResult["assetMatch"]>, t: Translate) {
+  const value0 = assetMatch.kind === "code" && assetMatch.symbol
+    ? `${assetMatch.label} · ${assetMatch.symbol}`
+    : assetMatch.label;
+  return t(
+    assetMatch.kind === "savedQuery"
+      ? "navigation.searchAssetMatch.savedQuery"
+      : "navigation.searchAssetMatch.code",
+    { value0 },
+  );
+}
+
 /** Toolbar schema search; owns its keystroke state so typing does not re-render the workspace. */
 export function GlobalSearch({ store, inputRef, snapshot, context, showActions, canOpenInQuery, t, onLocate, onShowRelated, onOpenInQuery, onSaveAlias, onUndoAlias, onChooseAliasTable }: GlobalSearchProps) {
   const query = useSchemaSearch(store, (state) => state.query);
@@ -66,11 +79,23 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   }
   const scope = databaseAdaptation(snapshot?.sourceId);
   const { enabled, scores } = useAdaptation(scope, "table");
+  const contextWorkingSet = useWorkingSetTables(
+    snapshot?.sourceId,
+    undefined,
+    undefined,
+    context.workingSetScores !== undefined ? false : undefined,
+  );
+  const workingSetScores = context.workingSetScores ?? contextWorkingSet;
   const scoredAlias = preferredAlias(aliases, needle);
   const { scores: aliasScores } = useAdaptation(scope, "aliasChoice", scoredAlias, Boolean(scoredAlias));
   const schemaSearchResults = useMemo(() => searchSchema(snapshot, query, 10, {
-    ...context, aliases, tableScores: scores, aliasScores, scoredAlias: preferredAlias(aliases, normalizeSearchText(query)),
-  }), [aliasScores, aliases, context, query, scores, snapshot]);
+    ...context,
+    aliases,
+    tableScores: scores,
+    workingSetScores,
+    aliasScores,
+    scoredAlias: preferredAlias(aliases, normalizeSearchText(query)),
+  }), [aliasScores, aliases, context, query, scores, snapshot, workingSetScores]);
   const hasSchemaQualifier = needle.includes(".");
   const hasNamePrefix = schemaSearchResults.some((result) => result.nameMatch
     && (normalizeSearchText(result.table.key.name).startsWith(needle)
@@ -238,6 +263,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
               onClick={() => choose(result, () => onLocate(result))}>
               <strong>{result.table.key.name}</strong>
               <span>{result.alias ? t("searchAlias.match", { value0: result.alias })
+                : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
                 : <>{result.schema}{result.matchingColumns.length ? ` · ${result.matchingColumns.slice(0, 3).join(", ")}` : ""}</>}</span>
             </button>
             {canRemember && !remembered && <button type="button" className="global-search-alias-action" disabled={busy}
@@ -260,12 +286,14 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         </div>
         {error?.snapshot === snapshot && error && <div className="global-search-context" role="alert"><p>{error.message}</p></div>}
         {selectedSearchResult ? <div className="global-search-context">
-          {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias }) : searchMatch
-            ? t(searchMatch.expanded ? "navigation.searchExpansionMatch" : "navigation.searchMetadataMatch", {
-              value0: [t(`navigation.searchEvidence.${searchMatch.basis}`), searchMatch.column].filter(Boolean).join(" "),
-              value1: searchMatch.terms.join(", "),
-            })
-            : t(selectedSearchResult.nameMatch ? "navigation.searchNameMatch" : "navigation.searchFieldMatch")}</p>}
+          {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias })
+            : selectedSearchResult.assetMatch ? formatAssetMatch(selectedSearchResult.assetMatch, t)
+            : searchMatch
+              ? t(searchMatch.expanded ? "navigation.searchExpansionMatch" : "navigation.searchMetadataMatch", {
+                value0: [t(`navigation.searchEvidence.${searchMatch.basis}`), searchMatch.column].filter(Boolean).join(" "),
+                value1: searchMatch.terms.join(", "),
+              })
+              : t(selectedSearchResult.nameMatch ? "navigation.searchNameMatch" : "navigation.searchFieldMatch")}</p>}
           {showActions && !frequent && <div className="global-search-actions">
             <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => choose(selectedSearchResult, () => onShowRelated(selectedSearchResult.table))}>{t("navigation.showRelatedTables")}</button>
             {canOpenInQuery

@@ -112,11 +112,35 @@ function scoreCandidate(candidate: IndexedCandidate, query: string): RankedFileM
   return null;
 }
 
-function topFileMatches(candidates: readonly IndexedCandidate[], needle: string, limit: number, scores: ReadonlyMap<string, number>): RankedFileMatch[] {
-  if (!needle) return candidates.slice(0, limit).map((item) => ({ path: item.path, tier: 0, tieBreaker: 0, positions: [] }));
+function topFileMatches(
+  candidates: readonly IndexedCandidate[],
+  needle: string,
+  limit: number,
+  scores: ReadonlyMap<string, number>,
+  workingSetScores?: ReadonlyMap<string, number>,
+): RankedFileMatch[] {
+  if (!needle) {
+    if (!workingSetScores?.size) {
+      return candidates.slice(0, limit).map((item) => ({ path: item.path, tier: 0, tieBreaker: 0, positions: [] }));
+    }
+    return candidates
+      .map((item, index) => ({
+        path: item.path,
+        tier: 0,
+        tieBreaker: index,
+        positions: [] as number[],
+        workingScore: workingSetScores.get(item.path) ?? 0,
+      }))
+      .sort((a, b) => b.workingScore - a.workingScore || a.tieBreaker - b.tieBreaker)
+      .slice(0, limit)
+      .map(({ path, tier, tieBreaker, positions }) => ({ path, tier, tieBreaker, positions }));
+  }
   const top: RankedFileMatch[] = [];
   const compare = (a: RankedFileMatch, b: RankedFileMatch) =>
-    a.tier - b.tier || a.tieBreaker - b.tieBreaker || (scores.get(b.path) ?? 0) - (scores.get(a.path) ?? 0)
+    a.tier - b.tier
+    || a.tieBreaker - b.tieBreaker
+    || (workingSetScores?.get(b.path) ?? 0) - (workingSetScores?.get(a.path) ?? 0)
+    || (scores.get(b.path) ?? 0) - (scores.get(a.path) ?? 0)
     || a.path.localeCompare(b.path);
   let worstIndex = -1;
   for (const candidate of candidates) {
@@ -589,7 +613,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   return inPopup ? body : <div className="code-content-pane">{body}</div>;
 }
 
-export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, onOpen, onHit, onFind, onDismiss, onRevealInFinder, searchVersion = 0 }: {
+export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, workingSetScores, onOpen, onHit, onFind, onDismiss, onRevealInFinder, searchVersion = 0 }: {
   api: CodeReviewPlatform;
   projectId: string;
   repoKey?: string;
@@ -600,6 +624,7 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
   recent: readonly string[];
   untracked: readonly string[];
   unavailable: ReadonlySet<string>;
+  workingSetScores?: ReadonlyMap<string, number>;
   onOpen: (path: string, position?: CodeDefinitionPosition) => void;
   onHit: (path: string, match: CodeSearchMatch) => void;
   onFind?: () => void;
@@ -689,7 +714,10 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
 
   const scope: AdaptationScope | undefined = repoKey ? { type: "repository", repoKey } : undefined;
   const { scores } = useAdaptation(scope, "file", undefined, visible && !searchingContent);
-  const matches = useMemo(() => topFileMatches(candidates, needle, 40, scores), [candidates, needle, scores]);
+  const matches = useMemo(
+    () => topFileMatches(candidates, needle, 40, scores, workingSetScores),
+    [candidates, needle, scores, workingSetScores],
+  );
   const activeFile = Math.min(selectedFile, matches.length - 1);
   const fileListId = `${listId}-files`;
 
