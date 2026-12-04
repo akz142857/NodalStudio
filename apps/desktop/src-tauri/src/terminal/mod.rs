@@ -1075,7 +1075,11 @@ mod tests {
         read_through("\x1b]133;D;23\x07");
         outcome.session.write(b"exit\n").unwrap();
         read_through("NODAL_LOGOUT");
+        assert_managed_zsh_output(&output);
+    }
 
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+    fn assert_managed_zsh_output(output: &str) {
         let mut position = 0;
         for entry in [
             "NODAL_ENV",
@@ -1089,6 +1093,8 @@ mod tests {
             "\x1b]133;D;1\x07",
             "quiet-preserved",
             "/B-fixture\x07\x1b]133;D;7\x07",
+            "artifact: report.html",
+            "\x1b]133;D;23\x07",
             "NODAL_LOGOUT",
         ] {
             position += output[position..]

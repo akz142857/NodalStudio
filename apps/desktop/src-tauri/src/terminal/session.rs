@@ -122,7 +122,7 @@ pub(crate) struct PtySession {
     flow: Arc<FlowControl>,
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
-    _ssh_resources: Option<super::SshTerminalResources>,
+    ssh_resources: Option<super::SshTerminalResources>,
     #[cfg(all(unix, not(feature = "mac-app-store")))]
     _zsh_startup: Option<tempfile::TempDir>,
 }
@@ -261,7 +261,7 @@ impl PtySession {
             flow,
             closed: AtomicBool::new(false),
             reaped,
-            _ssh_resources: ssh_resources,
+            ssh_resources,
             #[cfg(all(unix, not(feature = "mac-app-store")))]
             _zsh_startup: zsh_startup,
         });
@@ -483,8 +483,7 @@ impl PtySession {
     }
 
     pub(super) fn resolve_link_path(&self, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-        if self._ssh_resources.is_some() || self.closed.load(Ordering::Acquire) || self.is_reaped()
-        {
+        if self.ssh_resources.is_some() || self.closed.load(Ordering::Acquire) || self.is_reaped() {
             return None;
         }
         #[cfg(feature = "mac-app-store")]
