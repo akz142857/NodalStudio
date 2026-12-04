@@ -482,6 +482,31 @@ impl PtySession {
         })
     }
 
+    pub(super) fn resolve_link_path(&self, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+        if self._ssh_resources.is_some() || self.closed.load(Ordering::Acquire) || self.is_reaped()
+        {
+            return None;
+        }
+        #[cfg(feature = "mac-app-store")]
+        let home = self.terminal_home.as_deref()?;
+        #[cfg(not(feature = "mac-app-store"))]
+        let home = &self
+            .terminal_home
+            .clone()
+            .unwrap_or_else(super::shell::resolve_home_dir);
+        let path = super::links::resolve_path(raw, cwd, home)?;
+        #[cfg(feature = "mac-app-store")]
+        if !crate::file_access::is_same_or_descendant(&path, home)
+            && !self
+                .authorized_roots
+                .iter()
+                .any(|root| crate::file_access::is_same_or_descendant(&path, root))
+        {
+            return None;
+        }
+        Some(path)
+    }
+
     fn release_access_guards(&self) {
         if let Ok(mut guards) = self.access_guards.lock() {
             guards.clear();

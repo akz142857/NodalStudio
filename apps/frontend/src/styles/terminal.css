@@ -862,18 +862,35 @@
   height: 100%;
 }
 
-.terminal-xterm-host .xterm-screen[data-terminal-markdown-link] {
+.terminal-unified-links .xterm.xterm-cursor-pointer {
+  cursor: text;
+}
+
+.terminal-unified-links .xterm.enable-mouse-events.xterm-cursor-pointer {
+  cursor: default;
+}
+
+.terminal-unified-links .xterm-link-layer {
+  visibility: hidden;
+}
+
+/* OSC 8 still supplies its buffer range through xterm. Draw its hover together with inferred links. */
+.terminal-unified-links .xterm-rows span[style*="text-decoration: underline"]:not([class*="xterm-underline-"]) {
+  text-decoration-line: none !important;
+}
+
+.terminal-xterm-host .xterm-screen[data-terminal-link] {
   cursor: pointer;
 }
 
-.terminal-markdown-link-decoration {
+.terminal-link-decoration {
   position: absolute;
   z-index: 8;
   inset: 0;
   pointer-events: none;
 }
 
-.terminal-markdown-link-decoration > span {
+.terminal-link-decoration > span {
   position: absolute;
   height: 1px;
   background: var(--ds-terminal-fg);

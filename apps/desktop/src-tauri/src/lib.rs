@@ -2892,6 +2892,8 @@ pub fn run() {
                 terminal::terminal_check_folder_access,
                 terminal::terminal_revoke_folder_access,
                 terminal::terminal_open_url,
+                terminal::terminal_resolve_local_path,
+                terminal::terminal_open_local_path,
                 ops::ops_get_catalog,
                 ops::ops_save_host,
                 ops::ops_delete_host,

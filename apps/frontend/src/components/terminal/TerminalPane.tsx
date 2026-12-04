@@ -8,6 +8,7 @@ import type { CodeFileOpenRequest } from "../../platform/code-review";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view/code-review-file-types";
 import { stripTerminalControlChars } from "../agents/renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
@@ -15,9 +16,9 @@ import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
-import { attachTerminalMarkdownLinks, type TerminalPathHit } from "./terminal-markdown-links";
+import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
-import { terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
+import { terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
 import type {
@@ -41,6 +42,15 @@ export interface TerminalCodeNavigation {
   projectId: string;
   resolve: (path: TerminalPath, cwd?: string) => Promise<CodeFileOpenRequest | undefined>;
   open: (target: CodeFileOpenRequest) => void;
+}
+
+const additionalCodeExtensions = new Set([
+  "bash", "css", "fish", "kt", "kts", "lua", "ps1", "rb", "scala", "scss", "sh", "toml", "vue", "xml", "zsh",
+]);
+
+function isCodeFile(path: string) {
+  return Boolean(codeFileType(path) || additionalCodeExtensions.has(fileExtension(path))
+    || /(?:^|[/\\])(?:Dockerfile|Makefile)(?:\.[^/\\]+)?$/iu.test(path));
 }
 
 export interface TerminalPaneProps {
@@ -97,7 +107,7 @@ export function TerminalPane({
   const searchRef = useRef<SearchAddon | null>(null);
   const webglAddonRef = useRef<{ dispose: () => void } | null>(null);
   const commandHistoryRef = useRef<ReturnType<typeof createTerminalCommandHistory> | null>(null);
-  const markdownLinksRef = useRef<ReturnType<typeof attachTerminalMarkdownLinks>>(undefined);
+  const linksRef = useRef<ReturnType<typeof attachTerminalLinks>>(undefined);
   const returnViewportRef = useRef<IMarker>(undefined);
   const copyModeRef = useRef<ReturnType<typeof createTerminalCopyMode>>(undefined);
   const copyBarRef = useRef<HTMLDivElement>(null);
@@ -108,13 +118,25 @@ export function TerminalPane({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const selectingFindMatchRef = useRef(false);
 
-  const markdownLinkContext = useEffectEvent(({ path, row, column, length }: TerminalPathHit) => {
+  function localLinkContext(hit: TerminalLinkHit) {
+    if (hit.reference.kind !== "path") return;
     const kind = sessionKindRef.current;
-    if (!visible || !onOpenMarkdown || !codeNavigation || pane.sshHostId || (kind !== "local" && kind !== "sandboxLocal")) return;
+    const sessionId = sessionIdRef.current;
+    if (!visible || !sessionId || pane.sshHostId || (kind !== "local" && kind !== "sandboxLocal")) return;
+    const { row, column, length, reference: { path } } = hit;
+    const homeOrAbsolute = path.absolute || /^~(?:[/\\]|$)/u.test(path.path);
     const history = commandHistoryRef.current;
-    const cwd = path.absolute ? undefined : history?.cwdAt(row, column, length) ?? history?.liveCwdAt(row, column);
-    if (!path.absolute && !cwd) return;
-    return { projectId: codeNavigation.projectId, cwd, resolve: () => codeNavigation.resolve(path, cwd) };
+    const cwd = homeOrAbsolute ? undefined : history?.cwdAt(row, column, length) ?? history?.liveCwdAt(row, column);
+    if (!homeOrAbsolute && !cwd) return;
+    return { sessionId, cwd, path };
+  }
+
+  const performLinkAction = useEffectEvent((sessionId: string | undefined, open: () => void) => {
+    if (visible && sessionIdRef.current === sessionId) open();
+  });
+
+  const openCodeFile = useEffectEvent((target: CodeFileOpenRequest) => {
+    if (codeNavigation?.projectId === target.projectId) codeNavigation.open(target);
   });
 
   const openMarkdown = useEffectEvent((target: CodeFileOpenRequest) => {
@@ -125,6 +147,38 @@ export function TerminalPane({
     returnViewportRef.current?.dispose();
     returnViewportRef.current = buffer.type === "normal" ? term.registerMarker(buffer.viewportY - buffer.baseY - buffer.cursorY) : undefined;
     onOpenMarkdown(target);
+  });
+
+  const linkContext = useEffectEvent((hit: TerminalLinkHit): TerminalLinkContext | undefined => {
+    if (!visible) return;
+    const sessionId = sessionIdRef.current;
+    if (hit.reference.kind === "url") {
+      const { url } = hit.reference;
+      const open = () => performLinkAction(sessionId, () => { void api.openUrl(url).catch(() => {}); });
+      return { key: url, resolve: () => Promise.resolve(open) };
+    }
+    const local = localLinkContext(hit);
+    if (!local) return;
+    const { path, cwd } = local;
+    return {
+      key: JSON.stringify([sessionId, codeNavigation?.projectId, cwd, path.path, path.line, path.column]),
+      resolve: async () => {
+        const native = await api.resolveLocalPath?.(local.sessionId, path.path, cwd).catch(() => null);
+        const filename = native?.path ?? path.path;
+        const markdown = isMarkdownPreviewable(filename);
+        if (codeNavigation && (!native || native.kind === "file") && (markdown || isCodeFile(filename))) {
+          const target = await codeNavigation.resolve(native ? { ...path, path: filename, absolute: true } : path, native ? undefined : cwd)
+            .catch(() => undefined);
+          if (target) return () => performLinkAction(local.sessionId, () => {
+            if (markdown && onOpenMarkdown) openMarkdown(target);
+            else openCodeFile(target);
+          });
+        }
+        if (native) return () => performLinkAction(local.sessionId, () => {
+          void api.openLocalPath?.(local.sessionId, native.path).catch(() => {});
+        });
+      },
+    };
   });
 
   const pasteFromClipboard = useCallback(() => {
@@ -205,17 +259,12 @@ export function TerminalPane({
 
     const apple = usesAppleKeyboard();
     const initialSettings = settingsRef.current;
-    const openLinkWithModifier = (event: globalThis.MouseEvent, uri: string) => {
-      const modifierPressed = apple ? event.metaKey : event.ctrlKey;
-      if (!modifierPressed) return;
-      void api.openUrl(uri).catch(() => {});
-    };
-
     const { term, fitAddon, searchAddon } = createTerminalInstance(
       container,
       initialSettings,
       fontSizeDeltaRef.current,
-      openLinkWithModifier,
+      undefined,
+      false,
     );
 
     terminalRef.current = term;
@@ -238,9 +287,12 @@ export function TerminalPane({
       onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode });
     });
     commandHistoryRef.current = history;
-    const markdownLinks = attachTerminalMarkdownLinks(container, term, apple, markdownLinkContext, openMarkdown);
-    markdownLinksRef.current = markdownLinks;
-    if (markdownLinks) disposables.push(markdownLinks);
+    const links = attachTerminalLinks(container, term, apple, linkContext);
+    linksRef.current = links;
+    if (links) {
+      term.options.linkHandler = links.oscLinkHandler;
+      disposables.push(links);
+    }
     function validateCopyMode() {
       if (copyModeRef.current && !copyModeRef.current.isValid()) stopCopyMode(true);
     }
@@ -782,7 +834,7 @@ export function TerminalPane({
       for (const disposable of disposables) {
         disposable.dispose();
       }
-      markdownLinksRef.current = undefined;
+      linksRef.current = undefined;
       returnViewportRef.current?.dispose();
       returnViewportRef.current = undefined;
       stopCopyMode(false);
@@ -799,7 +851,7 @@ export function TerminalPane({
   }, [api, clearTerminal, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
 
   useEffect(() => {
-    if (!visible) markdownLinksRef.current?.reset();
+    if (!visible) linksRef.current?.reset();
   }, [visible]);
 
   // Only reapply default colors when the theme changes. TUIs can set their own
@@ -1020,13 +1072,14 @@ export function TerminalPane({
     event.preventDefault();
     event.stopPropagation();
     onFocusPane(pane.paneId);
-    const hit = pathAtEvent(event);
-    const path = hit?.path;
+    const terminal = terminalRef.current;
+    const screen = hostRef.current?.querySelector<HTMLElement>(".xterm-screen");
+    const link = terminal && screen ? terminalLinkAtPoint(terminal, screen, event) : undefined;
+    const hit = link?.reference.kind === "path" && /[./\\~]/u.test(link.reference.path.path) ? link : undefined;
+    const local = hit && localLinkContext(hit);
+    const path = hit?.reference.kind === "path" ? hit.reference.path : undefined;
     const history = commandHistoryRef.current;
-    const cwd = hit && !hit.path.absolute && !hit.path.path.startsWith("~")
-      ? history?.cwdAt(hit.row, hit.column, hit.length) : undefined;
-    const kind = sessionKindRef.current;
-    const canResolveCodeFile = Boolean((path?.absolute || cwd) && codeNavigation && !pane.sshHostId && (kind === "local" || kind === "sandboxLocal"));
+    const canResolveCodeFile = Boolean(local && codeNavigation);
     const commandActions = history ? { previous: history.canNavigate(-1), next: history.canNavigate(1), copy: history.canCopy() } : undefined;
     const menu = {
       x: event.clientX,
@@ -1038,9 +1091,13 @@ export function TerminalPane({
       commandActions,
     };
     setPaneMenu(menu);
-    if (path && codeNavigation && canResolveCodeFile) {
-      const terminal = terminalRef.current;
-      void codeNavigation.resolve(path, cwd).then((codeFile) => {
+    if (local && codeNavigation) {
+      const resolved = local.path.path.startsWith("file:") || local.path.path.startsWith("~")
+        ? api.resolveLocalPath?.(local.sessionId, local.path.path, local.cwd)
+        : undefined;
+      void Promise.resolve(resolved).then((native) => native
+        ? codeNavigation.resolve({ ...local.path, path: native.path, absolute: true })
+        : codeNavigation.resolve(local.path, local.cwd)).then((codeFile) => {
         if (codeFile && terminalRef.current === terminal) setPaneMenu((current) => current === menu ? { ...menu, codeFile } : current);
       }).catch(() => {});
     }

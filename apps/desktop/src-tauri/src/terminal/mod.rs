@@ -1,4 +1,5 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
+mod links;
 mod process;
 mod session;
 pub(crate) mod shell;
@@ -617,6 +618,49 @@ pub(crate) async fn terminal_open_url(url: String) -> Result<(), String> {
         .map_err(|error| format!("Could not open URL: {error}"))?
 }
 
+#[derive(Serialize)]
+pub(crate) struct TerminalLocalPath {
+    path: String,
+    kind: links::LocalPathKind,
+}
+
+#[tauri::command]
+pub(crate) async fn terminal_resolve_local_path(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+    path: String,
+    cwd: Option<String>,
+) -> Result<Option<TerminalLocalPath>, String> {
+    let session = state.get(session_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = session.resolve_link_path(&path, cwd.as_deref().map(std::path::Path::new))?;
+        Some(TerminalLocalPath {
+            kind: links::path_kind(&path)?,
+            path: path.to_str()?.to_owned(),
+        })
+    })
+    .await
+    .map_err(|error| format!("Could not resolve terminal path: {error}"))
+}
+
+#[tauri::command]
+pub(crate) async fn terminal_open_local_path(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+    path: String,
+) -> Result<(), String> {
+    let session = state.get(session_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = session
+            .resolve_link_path(&path, None)
+            .ok_or("Terminal path is no longer accessible.")?;
+        let kind = links::path_kind(&path).ok_or("Terminal path is no longer accessible.")?;
+        links::open_path(&path, kind)
+    })
+    .await
+    .map_err(|error| format!("Could not open terminal path: {error}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::process::parse_external_url;
@@ -943,7 +987,10 @@ mod tests {
         let directory = temp.path().join("A space#中文%");
         std::fs::create_dir(&dotdir).unwrap();
         std::fs::create_dir(&directory).unwrap();
-        std::fs::create_dir(temp.path().join("B-fixture")).unwrap();
+        let output_directory = temp.path().join("B-fixture");
+        std::fs::create_dir(&output_directory).unwrap();
+        let report = output_directory.join("report.html");
+        std::fs::write(&report, "<h1>Terminal fixture</h1>").unwrap();
         for (name, contents) in [
             (
                 ".zshenv",
@@ -1009,6 +1056,23 @@ mod tests {
             .write(b"builtin cd -q ../B-fixture && print -r -- quiet-$NODAL_FIXTURE && (exit 7)\n")
             .unwrap();
         read_through("\x1b]133;D;7\x07");
+        outcome
+            .session
+            .write(b"printf 'artifact: %s\\n' report.html; read -r fixture_ack; (exit 23)\n")
+            .unwrap();
+        read_through("artifact: report.html");
+        assert!(!outcome.session.is_reaped());
+        let linked = outcome
+            .session
+            .resolve_link_path("report.html", Some(&output_directory))
+            .expect("resolve output while the command is waiting for input");
+        assert_eq!(linked, report.canonicalize().unwrap());
+        assert_eq!(
+            super::links::path_kind(&linked),
+            Some(super::links::LocalPathKind::Html)
+        );
+        outcome.session.write(b"done\n").unwrap();
+        read_through("\x1b]133;D;23\x07");
         outcome.session.write(b"exit\n").unwrap();
         read_through("NODAL_LOGOUT");
 

@@ -7,18 +7,16 @@ export interface TerminalPath {
   column?: number;
 }
 
+export type TerminalReference = { kind: "path"; path: TerminalPath } | { kind: "url"; url: string };
+
 const absolutePath = /^(?:\/(?!\/)|[a-z]:[\\/]|\\\\)/iu;
 const filePosition = /:([1-9][0-9]*)(?::([1-9][0-9]*))?:?$/u;
-// Keep URLs whole for xterm. A shell word can mix quoted, escaped and plain fragments.
+// Keep URLs whole. A shell word can mix quoted, escaped and plain fragments.
 const pathToken = /(?:[a-z][a-z\d+.-]*:\/\/|mailto:)\S+|(?:[a-z]:[\\/]|\\\\)(?:\([^()\s]*\)|[^\s"'()[\]{}<>,;])*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\[ \t"'()[\]{},;<>]|[^\s"'()[\]{},;<>])+/giu;
 const shellFragment = /"((?:\\.|[^"\\])*)"|'([^']*)'|\\([ \t"'()[\]{},;<>])/gu;
 const maxLogicalLineCells = 4096;
 
-export function isTerminalMarkdownPath(path: string) {
-  return /\.md$/iu.test(path);
-}
-
-function parsePath(token: string): TerminalPath | undefined {
+function parsePath(token: string, includeBare: boolean): TerminalPath | undefined {
   if (/^(?:[a-z][a-z\d+.-]*:\/\/|mailto:)/iu.test(token)) return;
   const suffix = filePosition.exec(token);
   const rawPath = suffix ? token.slice(0, suffix.index) : token;
@@ -28,33 +26,64 @@ function parsePath(token: string): TerminalPath | undefined {
     return singleQuoted ?? (windowsPath ? fragment : escaped ?? fragment);
   });
   const absolute = absolutePath.test(path);
-  if (!absolute && !/^[^/:\\]+[\\/].+/u.test(path)
-    && !isTerminalMarkdownPath(path)
-    && !(suffix && /^[^\s:/\\]+\.[\p{L}\p{N}_-]+$/u.test(path))) return;
-  if (path === "/") return;
+  const looksLikePath = absolute || /^[^/:\\]+[\\/]/u.test(path) || /^(?:\.{1,2}|~)$/u.test(path)
+    || /\.md$/iu.test(path) || (suffix && /^[^\s:/\\]+\.[\p{L}\p{N}_-]+$/u.test(path));
+  if (!path || (!looksLikePath && !includeBare)) return;
   const line = suffix ? Number(suffix[1]) : undefined;
   const column = suffix?.[2] ? Number(suffix[2]) : undefined;
   if ((line !== undefined && !Number.isSafeInteger(line)) || (column !== undefined && !Number.isSafeInteger(column))) return;
   return { path, absolute, line, column };
 }
 
-export function terminalPathAtText(text: string, offset: number) {
+export function terminalUrlReference(raw: string): TerminalReference | undefined {
+  if (raw.length > 8192 || !/^(?:https?|file):\/\//iu.test(raw)) return;
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "file:") {
+      if (!url.host && !url.search && !url.hash) return { kind: "path", path: { path: url.href, absolute: true } };
+    } else if (url.hostname) return { kind: "url", url: url.href };
+  } catch {
+    // Invalid URLs remain plain terminal output.
+  }
+}
+
+function referenceAtText(text: string, offset: number, includeBare: boolean) {
   for (const match of text.matchAll(pathToken)) {
     const start = match.index;
     if (start > offset) return;
-    let raw = match[0];
-    let end = start + raw.length;
-    if (!/^(?:[a-z]:$|[a-z][a-z\d+.-]*:\/\/|mailto:)/iu.test(raw)) {
-      const cleaned = raw.replace(/:$/u, "").replace(/(\.md["']?(?::\d+(?::\d+)?)?)[.，。；：！？、》】]+$/iu, "$1");
-      end -= raw.length - cleaned.length;
-      raw = cleaned;
+    const raw = match[0];
+    if (/^(?:[a-z][a-z\d+.-]*:\/\/|mailto:)/iu.test(raw)) {
+      if (!includeBare) continue;
+      let url = raw.replace(/[.,;!?"'<>，。；：！？、》】]+$/u, "");
+      for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
+        let excess = url.split(close).length - url.split(open).length;
+        while (excess > 0 && url.endsWith(close)) {
+          url = url.slice(0, -1);
+          excess -= 1;
+        }
+      }
+      const end = start + url.length;
+      if (offset < end) {
+        const reference = terminalUrlReference(url);
+        if (reference) return { reference, start, end };
+        return;
+      }
+      continue;
     }
+    const pathText = /^[a-z]:$/iu.test(raw) ? raw : raw.replace(/:$/u, "")
+      .replace(/(\.[\p{L}\p{N}_+-]+["']?(?::\d+(?::\d+)?)?)[.，。；：！？、》】]+$/iu, "$1");
+    const end = start + pathText.length;
     if (offset < end) {
-      const path = parsePath(raw);
-      if (path) return { ...path, start, end };
+      const path = parsePath(pathText, includeBare);
+      if (path) return { reference: { kind: "path", path } as const, start, end };
       return;
     }
   }
+}
+
+export function terminalPathAtText(text: string, offset: number) {
+  const match = referenceAtText(text, offset, false);
+  if (match?.reference.kind === "path") return { ...match.reference.path, start: match.start, end: match.end };
 }
 
 export function terminalWrappedRowWidth(buffer: Terminal["buffer"]["active"], row: number, cols: number) {
@@ -66,21 +95,25 @@ export function terminalWrappedRowWidth(buffer: Terminal["buffer"]["active"], ro
   return cols;
 }
 
-export function terminalPathAtPoint(
-  term: Terminal,
-  screen: HTMLElement,
-  point: { clientX: number; clientY: number },
-  allowTui = false,
-) {
-  const buffer = term.buffer.active;
-  if (!allowTui && (buffer.type !== "normal" || term.modes.mouseTrackingMode !== "none")) return;
+export function terminalCellAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }) {
   const bounds = screen.getBoundingClientRect();
   if (!bounds.width || !bounds.height || point.clientX < bounds.left || point.clientX >= bounds.right
     || point.clientY < bounds.top || point.clientY >= bounds.bottom) return;
 
   const { cols, rows } = term;
-  const hitColumn = Math.min(cols - 1, Math.max(0, Math.floor((point.clientX - bounds.left) * cols / bounds.width)));
-  const hitRow = buffer.viewportY + Math.min(rows - 1, Math.max(0, Math.floor((point.clientY - bounds.top) * rows / bounds.height)));
+  return {
+    column: Math.min(cols - 1, Math.floor((point.clientX - bounds.left) * cols / bounds.width)),
+    row: term.buffer.active.viewportY + Math.min(rows - 1, Math.floor((point.clientY - bounds.top) * rows / bounds.height)),
+  };
+}
+
+function rangeAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }, includeLinks: boolean) {
+  const buffer = term.buffer.active;
+  if (!includeLinks && (buffer.type !== "normal" || term.modes.mouseTrackingMode !== "none")) return;
+  const position = terminalCellAtPoint(term, screen, point);
+  if (!position) return;
+  const { column: hitColumn, row: hitRow } = position;
+  const { cols } = term;
   let firstRow = hitRow;
   let lastRow = hitRow;
   if (cols > maxLogicalLineCells) return;
@@ -121,9 +154,18 @@ export function terminalPathAtPoint(
     }
   }
 
-  const match = terminalPathAtText(text, hit);
+  const match = referenceAtText(text, hit, includeLinks);
   if (!match) return;
-  const { start, end, ...path } = match;
+  const { start, end, reference } = match;
   const first = starts[start];
-  return { path, row: Math.floor(first / cols), column: first % cols, length: ends[end - 1] - first };
+  return { reference, row: Math.floor(first / cols), column: first % cols, length: ends[end - 1] - first };
+}
+
+export function terminalPathAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }) {
+  const hit = rangeAtPoint(term, screen, point, false);
+  if (hit?.reference.kind === "path") return { row: hit.row, column: hit.column, length: hit.length, path: hit.reference.path };
+}
+
+export function terminalLinkAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }) {
+  return rangeAtPoint(term, screen, point, true);
 }

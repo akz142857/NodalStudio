@@ -1,36 +1,35 @@
-import type { Terminal } from "@xterm/xterm";
-import type { CodeFileOpenRequest } from "../../platform/code-review";
-import { isTerminalMarkdownPath, terminalPathAtPoint, terminalWrappedRowWidth } from "./terminal-paths";
+import type { IBufferRange, Terminal } from "@xterm/xterm";
+import { terminalCellAtPoint, terminalLinkAtPoint, terminalUrlReference, terminalWrappedRowWidth } from "./terminal-paths";
 
-export type TerminalPathHit = NonNullable<ReturnType<typeof terminalPathAtPoint>>;
+export type TerminalLinkHit = NonNullable<ReturnType<typeof terminalLinkAtPoint>>;
 type PointerPoint = Pick<MouseEvent, "clientX" | "clientY">;
 
-interface LinkContext {
-  projectId: string;
-  cwd?: string;
-  resolve: () => Promise<CodeFileOpenRequest | undefined>;
+export interface TerminalLinkContext {
+  key: string;
+  resolve: () => Promise<(() => void) | undefined>;
 }
 
-export function attachTerminalMarkdownLinks(
+export function attachTerminalLinks(
   host: HTMLElement,
   term: Terminal,
   apple: boolean,
-  contextAt: (hit: TerminalPathHit) => LinkContext | undefined,
-  open: (target: CodeFileOpenRequest) => void,
+  contextAt: (hit: TerminalLinkHit) => TerminalLinkContext | undefined,
 ) {
   const terminalScreen = host.querySelector<HTMLElement>(".xterm-screen");
   if (!terminalScreen) return;
   const screen = terminalScreen;
   const overlay = screen.ownerDocument.createElement("div");
-  overlay.className = "terminal-markdown-link-decoration";
+  overlay.className = "terminal-link-decoration";
   overlay.setAttribute("aria-hidden", "true");
   screen.append(overlay);
+  host.classList.add("terminal-unified-links");
 
   let pointer: PointerPoint | undefined;
   let modifierHeld = false;
   let frame = 0;
   let press: { point: PointerPoint; key: string } | undefined;
-  let lookup: { key: string; time: number; result: Promise<CodeFileOpenRequest | undefined> } | undefined;
+  let lookup: { key: string; time: number; result: Promise<(() => void) | undefined> } | undefined;
+  let explicit: { uri: string; range: IBufferRange } | undefined;
   let paintedRange: string | undefined;
   let disposed = false;
 
@@ -39,28 +38,38 @@ export function attachTerminalMarkdownLinks(
   }
 
   function linkAt(point: PointerPoint) {
-    const hit = terminalPathAtPoint(term, screen, point, true);
-    if (!hit || !isTerminalMarkdownPath(hit.path.path)) return;
-    const context = contextAt(hit);
-    if (!context) return;
-    const key = JSON.stringify([context.projectId, context.cwd, hit.path.path, hit.path.line, hit.path.column]);
-    return { key, hit, context };
+    let hit: TerminalLinkHit | undefined;
+    if (explicit) {
+      const cell = terminalCellAtPoint(term, screen, point);
+      const { start, end } = explicit.range;
+      const first = (start.y - 1) * term.cols + start.x - 1;
+      const last = (end.y - 1) * term.cols + end.x;
+      const position = cell && cell.row * term.cols + cell.column;
+      if (position !== undefined && position >= first && position < last) {
+        const reference = terminalUrlReference(explicit.uri);
+        if (reference) hit = { reference, row: start.y - 1, column: start.x - 1, length: last - first };
+        else return;
+      }
+    }
+    hit ??= terminalLinkAtPoint(term, screen, point);
+    const context = hit && contextAt(hit);
+    return hit && context ? { hit, ...context } : undefined;
   }
 
   function resolve(link: NonNullable<ReturnType<typeof linkAt>>) {
     if (lookup?.key !== link.key || Date.now() - lookup.time > 1000) {
-      lookup = { key: link.key, time: Date.now(), result: link.context.resolve().catch(() => undefined) };
+      lookup = { key: link.key, time: Date.now(), result: link.resolve().catch(() => undefined) };
     }
     return lookup.result;
   }
 
-  function paint(hit?: TerminalPathHit) {
+  function paint(hit?: TerminalLinkHit) {
     const { cols, rows, buffer: { active: buffer } } = term;
     const range = hit && `${hit.row}:${hit.column}:${hit.length}:${buffer.viewportY}:${cols}:${rows}`;
     if (range === paintedRange) return;
     paintedRange = range;
     overlay.replaceChildren();
-    screen.toggleAttribute("data-terminal-markdown-link", Boolean(hit));
+    screen.toggleAttribute("data-terminal-link", Boolean(hit));
     if (!hit) return;
 
     const end = hit.row * cols + hit.column + hit.length;
@@ -83,10 +92,10 @@ export function attachTerminalMarkdownLinks(
     const link = modifierHeld && pointer ? linkAt(pointer) : undefined;
     if (!link) return paint();
     if (lookup?.key !== link.key) paint();
-    void resolve(link).then((target) => {
+    void resolve(link).then((open) => {
       if (disposed || !modifierHeld || !pointer) return;
       const current = linkAt(pointer);
-      if (current?.key === link.key) paint(target ? current.hit : undefined);
+      if (current?.key === link.key) paint(open ? current.hit : undefined);
     });
   }
 
@@ -135,13 +144,13 @@ export function attachTerminalMarkdownLinks(
     if (!isModifier(event) || Math.hypot(event.clientX - started.point.clientX, event.clientY - started.point.clientY) > 5) return;
     const link = linkAt(event);
     if (!link || link.key !== started.key) return;
-    void resolve(link).then((target) => {
-      if (!disposed && target) open(target);
+    void resolve(link).then((open) => {
+      if (!disposed) open?.();
     });
   }
 
   const updates = [term.onScroll(scheduleRefresh), term.onResize(scheduleRefresh), term.onWriteParsed(scheduleRefresh),
-    term.buffer.onBufferChange(() => { paint(); scheduleRefresh(); })];
+    term.buffer.onBufferChange(() => { explicit = undefined; paint(); scheduleRefresh(); })];
   host.addEventListener("mousemove", move, true);
   host.addEventListener("mousedown", down, true);
   host.addEventListener("mouseleave", reset);
@@ -151,10 +160,23 @@ export function attachTerminalMarkdownLinks(
   window.addEventListener("blur", reset);
   return {
     reset,
+    oscLinkHandler: {
+      allowNonHttpProtocols: true,
+      activate() {},
+      hover(_event: MouseEvent, uri: string, range: IBufferRange) {
+        explicit = { uri, range };
+        scheduleRefresh();
+      },
+      leave() {
+        explicit = undefined;
+        scheduleRefresh();
+      },
+    },
     dispose() {
       disposed = true;
       cancelAnimationFrame(frame);
       reset();
+      host.classList.remove("terminal-unified-links");
       overlay.remove();
       for (const update of updates) update.dispose();
       host.removeEventListener("mousemove", move, true);

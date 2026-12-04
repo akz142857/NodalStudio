@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
+import type { TerminalCodeNavigation } from "./TerminalPane";
 import { TerminalWorkspace, type TerminalWorkspaceProps } from "./TerminalWorkspace";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode } from "./terminal-copy-mode";
@@ -296,7 +297,7 @@ function TerminalWorkspaceHarness(props: TerminalWorkspaceProps) {
   return createElement(I18nProvider, { value: useI18n("en"), children: createElement(TerminalWorkspace, props) });
 }
 
-it.each(["normal", "alternate"])("opens Markdown from a live CLI in the %s buffer and returns to the same session", async (buffer) => {
+it.each(["normal", "alternate"])("routes links from a live CLI in the %s buffer and restores the Markdown viewport", async (buffer) => {
   configureTerminalTestEnvironment(true);
   vi.stubGlobal("OffscreenCanvas", undefined);
   vi.spyOn(FitAddon.prototype, "fit").mockImplementation(() => {});
@@ -314,6 +315,14 @@ it.each(["normal", "alternate"])("opens Markdown from a live CLI in the %s buffe
   });
   const writeToPty = vi.fn<TerminalPlatform["write"]>().mockResolvedValue(undefined);
   const kill = vi.fn<TerminalPlatform["kill"]>().mockResolvedValue(undefined);
+  const openUrl = vi.fn<TerminalPlatform["openUrl"]>().mockResolvedValue(undefined);
+  const openLocalPath = vi.fn<NonNullable<TerminalPlatform["openLocalPath"]>>().mockResolvedValue(undefined);
+  const resolveLocalPath = vi.fn<NonNullable<TerminalPlatform["resolveLocalPath"]>>((_, path, cwd) => {
+    if (path === "missing.pdf") return Promise.resolve(null);
+    const absolute = path.startsWith("file://") ? decodeURI(new URL(path).pathname) : `${cwd}/${path}`;
+    const kind = absolute.endsWith(".html") ? "html" : path === "reports/" ? "directory" : "file";
+    return Promise.resolve({ path: absolute.replace(/\/$/u, ""), kind });
+  });
   const api: TerminalPlatform = {
     listProfiles: vi.fn<TerminalPlatform["listProfiles"]>().mockResolvedValue([]),
     spawn,
@@ -321,12 +330,17 @@ it.each(["normal", "alternate"])("opens Markdown from a live CLI in the %s buffe
     resize: vi.fn<TerminalPlatform["resize"]>().mockResolvedValue(undefined),
     kill,
     ack: vi.fn<TerminalPlatform["ack"]>().mockResolvedValue(undefined),
-    openUrl: vi.fn<TerminalPlatform["openUrl"]>().mockResolvedValue(undefined),
+    openUrl,
+    openLocalPath,
+    resolveLocalPath,
     getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
   };
   const target = { projectId: "project", path: "analysis/docs/development/plan.md" };
   const openInCode = vi.fn();
-  const resolve = vi.fn().mockResolvedValue(target);
+  const resolve = vi.fn<TerminalCodeNavigation["resolve"]>(({ path, line, column }) => Promise.resolve({
+    projectId: "project", path: path.replace(/^\/project\//u, ""),
+    position: line === undefined ? undefined : { line: line - 1, character: (column ?? 1) - 1 },
+  }));
   const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({
     before: null, after: { state: "text", text: "# Draft design\n\n| Stage | Status |\n| --- | --- |\n| Review | Ready |" },
     evidence: null, indexOnly: false,
@@ -347,33 +361,99 @@ it.each(["normal", "alternate"])("opens Markdown from a live CLI in the %s buffe
       await new Promise<void>((done) => term.write("", done));
     });
     const isAlternate = buffer === "alternate";
-    await write(`${osc133("A")}project> cli\r\n${osc7("localhost/project/analysis")}${osc133("C")}${isAlternate ? "\x1b[?1049h" : "history\r\n".repeat(20)}\x1b[?1000h\x1b[?1006h中文 docs/development/plan.md\r\n`);
+    await write(`${osc133("A")}project> cli\r\n${osc7("localhost/project/analysis")}${osc133("C")}${isAlternate ? "\x1b[?1049h" : "history\r\n".repeat(20)}\x1b[?1000h\x1b[?1006h`);
     expect(term.buffer.active.type).toBe(buffer);
-    const viewport = term.buffer.active.viewportY;
     const element = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
-    const row = Array.from({ length: term.rows }, (_, index) => index)
-      .find((index) => term.buffer.active.getLine(viewport + index)?.translateToString().includes("docs/"));
-    expect(row).toBeDefined();
-    vi.spyOn(element, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 30, 280, 160));
-    const point = { clientX: 20 + 80, clientY: 30 + (row! + 0.5) * 16 };
-    const click = (metaKey: boolean) => {
+    const bounds = new DOMRect(20, 30, 280, 200);
+    element.style.padding = "0px";
+    vi.spyOn(term.element!, "offsetWidth", "get").mockReturnValue(bounds.width);
+    vi.spyOn(term.element!, "offsetHeight", "get").mockReturnValue(bounds.height);
+    vi.spyOn(term.element!, "getBoundingClientRect").mockReturnValue(bounds);
+    vi.spyOn(element, "getBoundingClientRect").mockReturnValue(bounds);
+    const pointAt = (text: string) => {
+      const row = Array.from({ length: term.rows }, (_, index) => index).find((index) =>
+        term.buffer.active.getLine(term.buffer.active.viewportY + index)?.translateToString().includes(text));
+      expect(row).toBeDefined();
+      return { clientX: 20 + 80, clientY: 30 + (row! + 0.5) * 20 };
+    };
+    const click = (point: ReturnType<typeof pointAt>, metaKey: boolean) => {
       fireEvent.mouseDown(element, { ...point, button: 0, buttons: 1, metaKey });
       fireEvent.mouseUp(element, { ...point, button: 0, metaKey });
     };
-    click(false);
+    const hover = async (point: ReturnType<typeof pointAt>) => {
+      fireEvent.mouseMove(element, point);
+      fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+      await waitFor(() => expect(element).toHaveAttribute("data-terminal-link"));
+      expect(getComputedStyle(element).cursor).toBe("pointer");
+    };
+    const release = () => {
+      fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+      expect(element).not.toHaveAttribute("data-terminal-link");
+      expect(getComputedStyle(element).cursor).not.toBe("pointer");
+    };
+
+    await write("中文 http://localhost:1420/\r\n");
+    const url = pointAt("http://localhost");
+    click(url, false);
+    expect(openUrl).not.toHaveBeenCalled();
+    await hover(url);
+    click(url, true);
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith("http://localhost:1420/"));
+    release();
+
+    await write("中文 \x1b]8;;https://example.test/hidden\x07guide.md\x1b]8;;\x07\r\n");
+    const oscLink = pointAt("guide.md");
+    await hover(oscLink);
+    click(oscLink, true);
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith("https://example.test/hidden"));
+    expect(resolveLocalPath).not.toHaveBeenCalled();
+    release();
+
+    for (const [text, word, normalized] of [
+      ["\"build report.html\"", "build report", "build report.html"],
+      ["reports/", "reports/", "reports"],
+      ["draft.pdf", "draft.pdf", "draft.pdf"],
+      ["file:///project/analysis/docs/report%20full.html", "file:///", "docs/report full.html"],
+    ]) {
+      await write(`中文 ${text}\r\n`);
+      const point = pointAt(word);
+      await hover(point);
+      click(point, true);
+      await waitFor(() => expect(openLocalPath).toHaveBeenCalledWith("running-cli", `/project/analysis/${normalized}`));
+      release();
+    }
+    expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "build report.html", "/project/analysis");
+    expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "reports/", "/project/analysis");
+    expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "file:///project/analysis/docs/report%20full.html", undefined);
+    expect(openLocalPath).toHaveBeenCalledTimes(4);
+
+    await write("中文 src/main.ts:42:7\r\n");
+    const source = pointAt("src/main.ts");
+    await hover(source);
+    click(source, true);
+    await waitFor(() => expect(openInCode).toHaveBeenCalledWith({ projectId: "project", path: "analysis/src/main.ts", position: { line: 41, character: 6 } }));
+    expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "src/main.ts", "/project/analysis");
+    release();
+
+    await write("中文 missing.pdf\r\n");
+    const missing = pointAt("missing.pdf");
+    fireEvent.mouseMove(element, { ...missing, metaKey: true });
+    await waitFor(() => expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "missing.pdf", "/project/analysis"));
+    expect(element).not.toHaveAttribute("data-terminal-link");
+    release();
+
+    await write("中文 docs/development/plan.md\r\n");
+    const viewport = term.buffer.active.viewportY;
+    const point = pointAt("docs/development/");
+    click(point, false);
     expect(ui.getAllByRole("tab")).toHaveLength(1);
-    fireEvent.mouseMove(element, point);
-    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
-    await waitFor(() => expect(element).toHaveAttribute("data-terminal-markdown-link"));
-    expect(getComputedStyle(element).cursor).toBe("pointer");
-    expect(element.querySelectorAll(".terminal-markdown-link-decoration > span")).toHaveLength(2);
-    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ path: "docs/development/plan.md" }), "/project/analysis");
-    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
-    expect(element).not.toHaveAttribute("data-terminal-markdown-link");
-    expect(getComputedStyle(element).cursor).not.toBe("pointer");
+    await hover(point);
+    expect(element.querySelectorAll(".terminal-link-decoration > span")).toHaveLength(2);
+    expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "docs/development/plan.md", "/project/analysis");
+    release();
 
     const writesBeforeOpen = writeToPty.mock.calls.length;
-    click(true);
+    click(point, true);
     expect(await ui.findByRole("heading", { name: "Draft design" })).toBeInTheDocument();
     expect(ui.getByRole("table")).toHaveTextContent("Review");
     expect(ui.getAllByRole("tab")).toHaveLength(2);
@@ -381,7 +461,7 @@ it.each(["normal", "alternate"])("opens Markdown from a live CLI in the %s buffe
     expect(file).toHaveBeenCalledWith("project", target.path, false);
     expect(writeToPty).toHaveBeenCalledTimes(writesBeforeOpen);
     fireEvent.click(ui.getByRole("button", { name: "Open in Code" }));
-    expect(openInCode).toHaveBeenCalledWith(target);
+    expect(openInCode).toHaveBeenCalledWith(expect.objectContaining(target));
 
     if (!isAlternate) {
       await write("more output\r\n".repeat(12));
