@@ -34,6 +34,18 @@
 .schema-canvas-flow .react-flow__attribution a { color: var(--ds-secondary); }
 .schema-canvas-flow .react-flow__minimap-node.selected { fill: var(--ds-accent); }
 
+/* Draw the finished group outline beyond table outlines and resize handles while keeping React Flow's drag bounds. */
+.schema-canvas-flow.multiple-tables-selected .react-flow__nodesselection-rect { border-color: transparent; }
+
+.schema-canvas-flow.multiple-tables-selected .react-flow__nodesselection-rect::after {
+  position: absolute;
+  inset: -9px;
+  border: var(--xy-selection-border);
+  border-radius: var(--ds-radius-control);
+  pointer-events: none;
+  content: "";
+}
+
 .schema-canvas-flow .react-flow__pane,
 .schema-canvas-flow .react-flow__pane.draggable,
 .schema-canvas-flow .react-flow__pane.selection {
@@ -42,6 +54,10 @@
 
 .schema-canvas-flow .react-flow__pane.dragging {
   cursor: grabbing !important;
+}
+
+.schema-canvas-flow.box-select-mode .react-flow__pane:not(.dragging) {
+  cursor: crosshair !important;
 }
 
 .schema-canvas-flow .react-flow__node,
@@ -144,7 +160,7 @@
 .table-column[data-change="modified"] { background: var(--ds-warning-soft); box-shadow: inset 3px 0 var(--ds-warning); }
 .table-column[data-change="deleted"] { background: var(--ds-danger-soft); box-shadow: inset 3px 0 var(--ds-danger); border-bottom-style: dashed; }
 .table-column[data-change="deleted"] .column-type { color: var(--ds-danger); }
-.table-node[data-selected="true"][data-change] { outline: 2px solid var(--ds-accent); outline-offset: 3px; }
+:where(.schema-canvas-flow:not(.multiple-tables-selected)) .table-node[data-selected="true"][data-change] { outline: 2px solid var(--ds-accent); outline-offset: 3px; }
 .table-node[data-relationship-highlighted="true"][data-change] { outline: 2px solid var(--ds-accent); outline-offset: 3px; }
 .react-flow__node.selectable:focus-visible > .table-node {
   outline: var(--ds-focus-ring);

@@ -1,0 +1,58 @@
+.personal-alias-backdrop {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--ds-overlay);
+}
+
+.personal-alias-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+  margin: auto;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-popover);
+}
+
+.personal-alias-dialog h2,
+.personal-alias-dialog p { margin: 0; }
+
+.personal-alias-dialog label { display: grid; gap: 5px; }
+
+.personal-alias-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+.search-setting-action > button { grid-column: 1 / -1; justify-self: end; }
+
+.personal-alias-list { margin: 0; padding: 0; list-style: none; }
+
+.setting-row + .personal-alias-list,
+.personal-alias-list + .setting-row,
+.personal-alias-list > li + li:has(.personal-alias-copy-row),
+.personal-alias-copy-list,
+.personal-alias-copy-list > .setting-row {
+  border-top: 1px solid var(--ds-separator);
+}
+
+.personal-alias-row { grid-template-columns: minmax(0, 1fr) auto; }
+
+.personal-alias-row > span > input { width: 100%; }
+
+.personal-alias-row-actions { justify-content: end; }
+
+.personal-alias-copy-list > .setting-inline-note { padding: var(--ds-space-2) var(--ds-space-4); }
+
+.personal-alias-copy-row {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--ds-space-2);
+}
+
+.personal-alias-copy-row > input { width: auto; margin: 0; }
+
+@container settings-content (max-width: 500px) {
+  .personal-alias-row-actions { justify-content: start; }
+}

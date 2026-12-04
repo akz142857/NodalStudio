@@ -184,7 +184,7 @@ export function TerminalTabMenu({
         aria-label={t("terminal.menu.tabActions")}
         onKeyDown={handleMenuKeyDown}
       >
-        <button
+        {tab.kind === "terminal" && <><button
           ref={splitTriggerRef}
           type="button"
           className="terminal-menu-item"
@@ -204,7 +204,7 @@ export function TerminalTabMenu({
           </span>
         </button>
 
-        <div className="terminal-menu-separator" role="separator" />
+        <div className="terminal-menu-separator" role="separator" /></>}
 
         <button
           type="button"

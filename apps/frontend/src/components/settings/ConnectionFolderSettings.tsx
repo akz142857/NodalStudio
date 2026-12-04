@@ -27,8 +27,8 @@ const defaultScope: ConnectionSyncScope = {
   sshHosts: true,
   modelViews: true,
   modelRelationships: true,
-  workspaceRecords: false,
-  globalNote: false,
+  workspaceRecords: true,
+  globalNote: true,
 };
 
 export function ConnectionFolderSettings({

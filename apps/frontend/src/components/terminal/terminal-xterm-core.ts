@@ -60,17 +60,17 @@ export function createTerminalInstance(
   settings: TerminalSettings,
   fontSizeDelta = 0,
   onOpenLink: (event: MouseEvent, uri: string) => void = openExternalTerminalLink,
+  detectWebLinks = true,
 ) {
   const term = new Terminal(buildTerminalOptions(settings, fontSizeDelta, onOpenLink));
   const fitAddon = new FitAddon();
   const searchAddon = new SearchAddon();
   const unicodeAddon = new Unicode11Addon();
-  const webLinksAddon = new WebLinksAddon(onOpenLink);
 
   term.loadAddon(fitAddon);
   term.loadAddon(searchAddon);
   term.loadAddon(unicodeAddon);
-  term.loadAddon(webLinksAddon);
+  if (detectWebLinks) term.loadAddon(new WebLinksAddon(onOpenLink));
   term.unicode.activeVersion = "11";
 
   try {

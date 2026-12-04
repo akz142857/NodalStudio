@@ -306,17 +306,31 @@ async fn prepare(app: &AppState, input: DiscoveryInput) -> Result<Prepared, Stri
             return Err("Confirmed team statements exceed the context budget.".into());
         }
     }
+    let profile = app
+        .store
+        .get_data_source(snapshot.source_id)
+        .await
+        .map_err(safe_store_error)?;
+    if ai.provider != AiProviderKind::Offline
+        && let Some(profile) = &profile
+    {
+        crate::commands::search_aliases::verify_remote_text(
+            &app.store,
+            profile,
+            &input.task.question,
+            input
+                .reply_language
+                .as_ref()
+                .map(|language| language.current_question.as_str()),
+        )
+        .await?;
+    }
     let (endpoint, body) = request_body(&ai, &input, &context)?;
     let domain_identity = if scope == SendScope::Domain {
         domain
     } else {
         None
     };
-    let profile = app
-        .store
-        .get_data_source(snapshot.source_id)
-        .await
-        .map_err(safe_store_error)?;
     let source_identity = semantic_model::knowledge::source_identity(profile.as_ref());
     let signature_bytes = serde_json::to_vec(&(
         source_identity,

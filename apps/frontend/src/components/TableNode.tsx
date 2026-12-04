@@ -19,7 +19,8 @@ import { SchemaObjectMenu } from "./SchemaObjectMenu";
 function TableNodeComponent({ id, data, selected, width, height, exportIndexesExpanded }: NodeProps<TableNodeType> & { exportIndexesExpanded?: boolean }) {
   const { t: bt } = useI18n();
   const settings = useCanvasSettings();
-  const { spacePanMode, rowConnectionActive, layoutEditingDisabled, overviewEnabled, exportRendering, exportReplica } = useCanvasInteraction();
+  const { spacePanMode, canvasLocked, rowConnectionActive, layoutEditingDisabled, overviewEnabled, exportRendering, exportReplica } = useCanvasInteraction();
+  const canConnect = data.relationshipsEditable && !canvasLocked;
   const exportDetail = useExportTableDetail(id);
   const measurementPaused = exportRendering || exportDetail !== undefined;
   const updateNodeInternals = useBatchedNodeInternals();
@@ -204,9 +205,9 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
               else columnRefs.current.delete(column.name);
             }}
             data-column-name={column.name}
-            data-row-connectable={data.relationshipsEditable && !spacePanMode && !exportRendering || undefined}
+            data-row-connectable={canConnect && !spacePanMode && !exportRendering || undefined}
             data-change={changeStatus}
-            title={data.columnNotes?.[column.name] ?? (data.relationshipsEditable ? bt("business.dragThisFieldToAnotherFieldToCreateA") : undefined)}
+            title={data.columnNotes?.[column.name] ?? (canConnect ? bt("business.dragThisFieldToAnotherFieldToCreateA") : undefined)}
             data-relationship-column={data.relationshipColumn === column.name || undefined}
             data-connect-target={data.relationshipConnectTargets?.[column.name]}
             onMouseEnter={() => showColumnHandles(column.name)}
@@ -283,12 +284,12 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
           && (foreignColumns.has(column.name) || inferredColumns.has(column.name) || logicalColumns.has(column.name) || data.relationshipsEditable);
         return <div className="field-handle-row" data-column-name={column.name} key={column.name} style={{ top }}>
           {targetEnabled ? <>
-            <Port passive={passivePorts} nodeId={id} id={`target:${column.name}:left`} className="field-handle field-handle-left field-handle-target" type="target" position={Position.Left} isConnectable={data.relationshipsEditable} />
-            <Port passive={passivePorts} nodeId={id} id={`target:${column.name}:right`} className="field-handle field-handle-right field-handle-target" type="target" position={Position.Right} isConnectable={data.relationshipsEditable} />
+            <Port passive={passivePorts} nodeId={id} id={`target:${column.name}:left`} className="field-handle field-handle-left field-handle-target" type="target" position={Position.Left} isConnectable={canConnect} />
+            <Port passive={passivePorts} nodeId={id} id={`target:${column.name}:right`} className="field-handle field-handle-right field-handle-target" type="target" position={Position.Right} isConnectable={canConnect} />
           </> : null}
           {sourceEnabled ? <>
-            <Port passive={passivePorts} nodeId={id} id={`source:${column.name}:left`} className={`field-handle field-handle-left field-handle-source${hoveredColumn === column.name ? " field-handle-visible" : ""}`} type="source" position={Position.Left} isConnectable={data.relationshipsEditable} onMouseEnter={() => showColumnHandles(column.name)} onMouseLeave={() => hideColumnHandlesSoon(column.name)} />
-            <Port passive={passivePorts} nodeId={id} id={`source:${column.name}:right`} className={`field-handle field-handle-right field-handle-source${hoveredColumn === column.name ? " field-handle-visible" : ""}`} type="source" position={Position.Right} isConnectable={data.relationshipsEditable} onMouseEnter={() => showColumnHandles(column.name)} onMouseLeave={() => hideColumnHandlesSoon(column.name)} />
+            <Port passive={passivePorts} nodeId={id} id={`source:${column.name}:left`} className={`field-handle field-handle-left field-handle-source${canConnect && hoveredColumn === column.name ? " field-handle-visible" : ""}`} type="source" position={Position.Left} isConnectable={canConnect} onMouseEnter={() => showColumnHandles(column.name)} onMouseLeave={() => hideColumnHandlesSoon(column.name)} />
+            <Port passive={passivePorts} nodeId={id} id={`source:${column.name}:right`} className={`field-handle field-handle-right field-handle-source${canConnect && hoveredColumn === column.name ? " field-handle-visible" : ""}`} type="source" position={Position.Right} isConnectable={canConnect} onMouseEnter={() => showColumnHandles(column.name)} onMouseLeave={() => hideColumnHandlesSoon(column.name)} />
           </> : null}
         </div>;
       })}

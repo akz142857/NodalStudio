@@ -7,9 +7,12 @@ import type { PaidOrdersDefinition } from "../../platform/ontology-types";
 import { OntologyReviewPanel, OntologyReviewResult } from "./OntologyReviewPanel";
 import "./change-review.css";
 
-type Props = { platform: NodalStudioPlatform; sourceId: string; revision: string; onChanged: () => Promise<void>; onLocate: (key: ObjectKey) => boolean | void; onRefresh: () => void; snapshot?: DatabaseSnapshot; initialItemKey?: string; onOpenOntology?: (id: string) => void; onOntologyClosed?: () => void };
-export function ChangeReviewWorkspace(props: Props) { return <ReviewSession key={JSON.stringify([props.sourceId, props.initialItemKey])} {...props} />; }
-function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRefresh, snapshot, initialItemKey, onOpenOntology, onOntologyClosed }: Props) {
+type Props = { platform: NodalStudioPlatform; sourceId: string; revision: string; onChanged: () => Promise<void>; onLocate: (key: ObjectKey) => boolean | void; onRefresh: () => void; snapshot?: DatabaseSnapshot; initialView?: "impact" | "structure"; initialItemKey?: string; onOpenOntology?: (id: string) => void; onOntologyClosed?: () => void };
+export function ChangeReviewWorkspace(props: Props) {
+  const initialView = props.initialItemKey ? "impact" : props.initialView ?? "impact";
+  return <ReviewSession key={JSON.stringify([props.sourceId, props.initialItemKey, initialView])} {...props} initialView={initialView} />;
+}
+function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRefresh, snapshot, initialView, initialItemKey, onOpenOntology, onOntologyClosed }: Props) {
   const { locale, formatDate, t } = useI18n();
   const tr = (en: string, zh: string) => locale === "zh-CN" ? zh : en;
   const [data, setData] = useState<Workspace>();
@@ -17,7 +20,7 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState(initialItemKey ?? ""); const [query, setQuery] = useState("");
   const [focusedItem, setFocusedItem] = useState(initialItemKey);
-  const [tab, setTab] = useState("impact");
+  const [tab, setTab] = useState<string>(initialView ?? "impact");
   const [cursor, setCursor] = useState<string>(); const [trail, setTrail] = useState<(string | undefined)[]>([]);
   const [checked, setChecked] = useState<string[]>([]); const [loadedKey, setLoadedKey] = useState("");
   const [previewNames, setPreviewNames] = useState<string[]>([]);

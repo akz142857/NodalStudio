@@ -407,7 +407,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
 
       {readOnlyLock && <p role="status" className="table-data-readonly-lock-note">{t("connectionSafety.readOnlyLockTableHint")}</p>}
 
-      {activeTable && <TableFilterEditor id={filterId} columns={(data?.columns ?? modelColumns ?? []).map(({ name }) => name)}
+      {activeTable && <TableFilterEditor id={filterId} sourceId={target.sourceId} tableKey={JSON.stringify(["main", target.table])} columns={(data?.columns ?? modelColumns ?? []).map(({ name }) => name)}
         hidden={pendingView || !filterOpen} applied={filterSettings} busy={table.isFetching} failed={table.isError}
         disabled={saving || pendingView} onChange={applyFilter} />}
 

@@ -5,10 +5,8 @@ import { createStore, useStore, type StoreApi } from "zustand";
 export interface SchemaSearchState {
   query: string;
   open: boolean;
-  active: number;
   setQuery: (query: string) => void;
   setOpen: (open: boolean) => void;
-  setActive: (active: number) => void;
 }
 
 export type SchemaSearchStore = StoreApi<SchemaSearchState>;
@@ -17,10 +15,8 @@ export function createSchemaSearchStore(): SchemaSearchStore {
   return createStore<SchemaSearchState>()((set) => ({
     query: "",
     open: false,
-    active: 0,
     setQuery: (query) => set({ query }),
     setOpen: (open) => set({ open }),
-    setActive: (active) => set({ active }),
   }));
 }
 

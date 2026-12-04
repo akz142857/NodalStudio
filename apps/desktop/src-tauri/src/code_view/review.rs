@@ -472,6 +472,51 @@ impl ReviewState {
             .filter(|project| project.info.id == id)
             .ok_or_else(|| STALE.into())
     }
+
+    pub(super) fn project_matching(&self, id: Uuid) -> Result<Option<Arc<Project>>, String> {
+        Ok(self
+            .current()?
+            .filter(|project| project.info.id == id || project.info.saved_project_id == Some(id)))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn activate_for_test(&self, root: PathBuf) -> Result<Uuid, String> {
+        let project = Project::open(root)?;
+        let id = project.info.id;
+        let mut session = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        session.activate(project);
+        Ok(id)
+    }
+}
+
+pub(super) struct ScannableProject {
+    pub(super) directory: Repository,
+    pub(super) paths: Vec<String>,
+}
+
+pub(super) fn open_scannable_project(
+    active: Option<Arc<Project>>,
+    catalog_file: Option<&Path>,
+    project_id: Uuid,
+) -> Result<ScannableProject, String> {
+    if let Some(project) = active {
+        let directory = project.directory()?;
+        let paths = project.file_index.snapshot().paths;
+        return Ok(ScannableProject { directory, paths });
+    }
+    let file = catalog_file.ok_or(PROJECT_UNAVAILABLE)?;
+    let saved = {
+        let _lock = CATALOG_LOCK.lock().map_err(|_| UNAVAILABLE)?;
+        let catalog = ProjectCatalog::load(file)?;
+        catalog.get(project_id)?.clone()
+    };
+    let (directory, _) = Repository::open_directory(&saved.root, Some(&saved.identity))
+        .map_err(|_| PROJECT_UNAVAILABLE)?;
+    let paths = super::file_index::FileIndex::new(saved.root)
+        .snapshot()
+        .paths;
+    Ok(ScannableProject { directory, paths })
 }
 
 impl ReviewSession {

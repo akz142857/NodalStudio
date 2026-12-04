@@ -1,5 +1,16 @@
 import { SearchAddon } from "@xterm/addon-search";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal as WorkspaceTerminal } from "@xterm/xterm";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen as ui, waitFor } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { createElement } from "react";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { I18nProvider, useI18n } from "../../i18n";
+import type { CodeReviewPlatform } from "../../platform/code-review";
+import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
+import type { TerminalCodeNavigation } from "./TerminalPane";
+import { TerminalWorkspace, type TerminalWorkspaceProps } from "./TerminalWorkspace";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode } from "./terminal-copy-mode";
 import { listenForTerminalInput } from "./terminal-input";
@@ -27,7 +38,7 @@ function composition(target: HTMLTextAreaElement, type: string, data = "") {
   target.dispatchEvent(new CompositionEvent(type, { data, bubbles: true, composed: true }));
 }
 
-async function openTerminal(apple = false) {
+function configureTerminalTestEnvironment(apple: boolean) {
   if (apple) {
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
     // The default WKWebView user agent has no Safari token.
@@ -48,6 +59,10 @@ async function openTerminal(apple = false) {
     addEventListener() {},
     removeEventListener() {},
   }));
+}
+
+async function openTerminal(apple = false) {
+  configureTerminalTestEnvironment(apple);
   // Exercise the ESM bundle Vite embeds in the desktop app.
   // @ts-expect-error xterm publishes its types at the package root only.
   const { Terminal } = await import("@xterm/xterm/lib/xterm.mjs") as typeof import("@xterm/xterm");
@@ -61,9 +76,28 @@ async function openTerminal(apple = false) {
 }
 
 afterEach(() => {
+  cleanup();
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it.each(["terminal-xterm-host", "agent-session-xterm"])("keeps xterm's input geometry outside form styles in %s", async (surface) => {
+  const { term, textarea } = await openTerminal();
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync("src/design-system/controls.css", "utf8");
+  document.head.append(styles);
+  try {
+    const host = term.element!.parentElement!;
+    host.classList.add("ds-surface", surface);
+    const search = document.createElement("textarea");
+    host.append(search);
+    expect(getComputedStyle(search).maxWidth).toBe("100%");
+    expect(getComputedStyle(textarea).maxWidth).not.toBe("100%");
+  } finally {
+    styles.remove();
+    term.dispose();
+  }
 });
 
 it.each([0.85, 1, 1.1, 1.25, 1.5])("selects and copies the exact terminal path at %s× zoom", async (scale) => {
@@ -138,6 +172,8 @@ it.each([
   ["/Users/tester/project:", "/Users/tester/project", true, undefined, undefined],
   ["'源 代码/main.ts'", "源 代码/main.ts", false, undefined, undefined],
   ["main.ts:42", "main.ts", false, 42, undefined],
+  ["README.md", "README.md", false, undefined, undefined],
+  ["docs/计划.md。", "docs/计划.md", false, undefined, undefined],
   [String.raw`C:\Project\src\main.ts:42:7`, String.raw`C:\Project\src\main.ts`, true, 42, 7],
   [String.raw`src\main.rs:42:7`, String.raw`src\main.rs`, false, 42, 7],
   [String.raw`C:\src\(third-party)\main.ts:42:7`, String.raw`C:\src\(third-party)\main.ts`, true, 42, 7],
@@ -256,6 +292,220 @@ it("programmatic ranges do not inherit rectangular mouse selection", async () =>
 
 const osc133 = (marker: string) => `\x1b]133;${marker}\x07`;
 const osc7 = (uri: string) => `\x1b]7;file://${uri}\x07`;
+
+function TerminalWorkspaceHarness(props: TerminalWorkspaceProps) {
+  return createElement(I18nProvider, { value: useI18n("en"), children: createElement(TerminalWorkspace, props) });
+}
+
+async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verifyCursor = false) {
+  configureTerminalTestEnvironment(true);
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.spyOn(FitAddon.prototype, "fit").mockImplementation(() => {});
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 320 : Number.parseFloat(this.style.width) || 640;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 16 : Number.parseFloat(this.style.height) || 240;
+  });
+  const terminalOpen = vi.spyOn(WorkspaceTerminal.prototype, "open");
+  let stream: ((event: TerminalStreamEvent) => void) | undefined;
+  const spawn = vi.fn<TerminalPlatform["spawn"]>((_, onEvent) => {
+    stream = onEvent;
+    return Promise.resolve({ sessionId: "running-cli", shellName: "zsh", initialCwd: "/project", pid: 1000, sessionKind: "local" });
+  });
+  const writeToPty = vi.fn<TerminalPlatform["write"]>().mockResolvedValue(undefined);
+  const kill = vi.fn<TerminalPlatform["kill"]>().mockResolvedValue(undefined);
+  const openUrl = vi.fn<TerminalPlatform["openUrl"]>().mockResolvedValue(undefined);
+  const openLocalPath = vi.fn<NonNullable<TerminalPlatform["openLocalPath"]>>().mockResolvedValue(undefined);
+  const resolveLocalPath = vi.fn<NonNullable<TerminalPlatform["resolveLocalPath"]>>((_, path, cwd) => {
+    if (path === "missing.pdf") return Promise.resolve(null);
+    const absolute = path.startsWith("file://") ? decodeURI(new URL(path).pathname) : `${cwd}/${path}`;
+    const kind = absolute.endsWith(".html") ? "html" : path === "reports/" ? "directory" : "file";
+    return Promise.resolve({ path: absolute.replace(/\/$/u, ""), kind });
+  });
+  const api: TerminalPlatform = {
+    listProfiles: vi.fn<TerminalPlatform["listProfiles"]>().mockResolvedValue([]),
+    spawn,
+    write: writeToPty,
+    resize: vi.fn<TerminalPlatform["resize"]>().mockResolvedValue(undefined),
+    kill,
+    ack: vi.fn<TerminalPlatform["ack"]>().mockResolvedValue(undefined),
+    openUrl,
+    openLocalPath,
+    resolveLocalPath,
+    getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
+  };
+  const openInCode = vi.fn();
+  const resolve = vi.fn<TerminalCodeNavigation["resolve"]>(({ path, line, column }) => Promise.resolve({
+    projectId: "project", path: path.replace(/^\/project\//u, ""),
+    position: line === undefined ? undefined : { line: line - 1, character: (column ?? 1) - 1 },
+  }));
+  const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({
+    before: null, after: { state: "text", text: "# Draft design\n\n| Stage | Status |\n| --- | --- |\n| Review | Ready |" },
+    evidence: null, indexOnly: false,
+  });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
+  if (verifyCursor) {
+    const styles = document.createElement("style");
+    styles.textContent = readFileSync("src/styles/terminal.css", "utf8");
+    document.head.append(styles);
+    onTestFinished(() => styles.remove());
+  }
+  const { unmount } = render(createElement(QueryClientProvider, { client: queryClient, children: createElement(TerminalWorkspaceHarness, {
+    api, visible: true, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
+  }) }));
+  onTestFinished(() => {
+    unmount();
+    queryClient.clear();
+  });
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+  const term = terminalOpen.mock.contexts[0] as WorkspaceTerminal;
+  act(() => term.resize(28, 10));
+  const write = (text: string) => act(async () => {
+    stream?.({ kind: "data", bytes: Array.from(new TextEncoder().encode(text)) });
+    await new Promise<void>((done) => term.write("", done));
+  });
+  const isAlternate = buffer === "alternate";
+  await write(`${osc133("A")}project> cli\r\n${osc7("localhost/project/analysis")}${osc133("C")}${isAlternate ? "\x1b[?1049h" : "history\r\n".repeat(20)}\x1b[?1000h\x1b[?1006h`);
+  expect(term.buffer.active.type).toBe(buffer);
+  const element = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
+  const bounds = new DOMRect(20, 30, 280, 200);
+  element.style.padding = "0px";
+  vi.spyOn(term.element!, "offsetWidth", "get").mockReturnValue(bounds.width);
+  vi.spyOn(term.element!, "offsetHeight", "get").mockReturnValue(bounds.height);
+  vi.spyOn(term.element!, "getBoundingClientRect").mockReturnValue(bounds);
+  vi.spyOn(element, "getBoundingClientRect").mockReturnValue(bounds);
+  const pointAt = (text: string) => {
+    const row = Array.from({ length: term.rows }, (_, index) => index).find((index) =>
+      term.buffer.active.getLine(term.buffer.active.viewportY + index)?.translateToString().includes(text));
+    expect(row).toBeDefined();
+    return { clientX: 20 + 80, clientY: 30 + (row! + 0.5) * 20 };
+  };
+  const click = (point: ReturnType<typeof pointAt>, metaKey: boolean) => {
+    fireEvent.mouseDown(element, { ...point, button: 0, buttons: 1, metaKey });
+    fireEvent.mouseUp(element, { ...point, button: 0, metaKey });
+  };
+  const hover = async (point: ReturnType<typeof pointAt>) => {
+    fireEvent.mouseMove(element, point);
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    await waitFor(() => expect(element).toHaveAttribute("data-terminal-link"));
+    if (verifyCursor) expect(getComputedStyle(element).cursor).toBe("pointer");
+  };
+  const release = () => {
+    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+    expect(element).not.toHaveAttribute("data-terminal-link");
+    if (verifyCursor) expect(getComputedStyle(element).cursor).not.toBe("pointer");
+  };
+
+  return { term, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty };
+}
+
+it.each([
+  {
+    name: "a plain HTTP URL",
+    output: "http://localhost:1420/",
+    label: "http://localhost",
+    url: "http://localhost:1420/",
+  },
+  {
+    name: "an OSC 8 link with a filename as its label",
+    output: "\x1b]8;;https://example.test/hidden\x07guide.md\x1b]8;;\x07",
+    label: "guide.md",
+    url: "https://example.test/hidden",
+  },
+])("opens $name as a URL from a live CLI", async ({ output, label, url }) => {
+  const { write, pointAt, click, hover, release, openUrl, resolveLocalPath } = await openLiveTerminal();
+  await write("中文 " + output + "\r\n");
+  const point = pointAt(label);
+  click(point, false);
+  expect(openUrl).not.toHaveBeenCalled();
+  await hover(point);
+  click(point, true);
+  await waitFor(() => expect(openUrl).toHaveBeenCalledExactlyOnceWith(url));
+  expect(resolveLocalPath).not.toHaveBeenCalled();
+  release();
+});
+
+it.each([
+  { output: '"build report.html"', label: "build report", input: "build report.html", path: "build report.html", cwd: "/project/analysis" },
+  { output: "reports/", label: "reports/", input: "reports/", path: "reports", cwd: "/project/analysis" },
+  { output: "draft.pdf", label: "draft.pdf", input: "draft.pdf", path: "draft.pdf", cwd: "/project/analysis" },
+  {
+    output: "file:///project/analysis/docs/report%20full.html",
+    label: "file:///",
+    input: "file:///project/analysis/docs/report%20full.html",
+    path: "docs/report full.html",
+    cwd: undefined,
+  },
+])("opens $output through the system from a live CLI", async ({ output, label, input, path, cwd }) => {
+  const { write, pointAt, click, hover, release, openLocalPath, resolveLocalPath } = await openLiveTerminal();
+  await write("中文 " + output + "\r\n");
+  const point = pointAt(label);
+  await hover(point);
+  click(point, true);
+  await waitFor(() => expect(openLocalPath).toHaveBeenCalledExactlyOnceWith("running-cli", "/project/analysis/" + path));
+  expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", input, cwd);
+  release();
+});
+
+it("opens a relative code path at its reported line and column", async () => {
+  const { write, pointAt, click, hover, release, openInCode, resolveLocalPath } = await openLiveTerminal();
+  await write("中文 src/main.ts:42:7\r\n");
+  const point = pointAt("src/main.ts");
+  await hover(point);
+  click(point, true);
+  await waitFor(() => expect(openInCode).toHaveBeenCalledExactlyOnceWith({
+    projectId: "project", path: "analysis/src/main.ts", position: { line: 41, character: 6 },
+  }));
+  expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "src/main.ts", "/project/analysis");
+  release();
+});
+
+it("leaves a missing file without a link", async () => {
+  const { write, pointAt, element, release, resolveLocalPath, openLocalPath } = await openLiveTerminal();
+  await write("中文 missing.pdf\r\n");
+  fireEvent.mouseMove(element, { ...pointAt("missing.pdf"), metaKey: true });
+  await waitFor(() => expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "missing.pdf", "/project/analysis"));
+  expect(element).not.toHaveAttribute("data-terminal-link");
+  expect(openLocalPath).not.toHaveBeenCalled();
+  release();
+});
+
+it.each(["normal", "alternate"] as const)("opens Markdown from the live %s buffer and restores the terminal viewport", async (buffer) => {
+  const { term, element, write, pointAt, click, hover, release, resolveLocalPath, openInCode, file, spawn, kill, writeToPty } =
+    await openLiveTerminal(buffer, true);
+  await write("中文 docs/development/plan.md\r\n");
+  const viewport = term.buffer.active.viewportY;
+  const point = pointAt("docs/development/");
+  click(point, false);
+  expect(ui.getAllByRole("tab")).toHaveLength(1);
+  await hover(point);
+  expect(element.querySelectorAll(".terminal-link-decoration > span")).toHaveLength(2);
+  expect(resolveLocalPath).toHaveBeenCalledWith("running-cli", "docs/development/plan.md", "/project/analysis");
+  release();
+
+  const writesBeforeOpen = writeToPty.mock.calls.length;
+  click(point, true);
+  expect(await ui.findByRole("heading", { name: "Draft design" })).toBeInTheDocument();
+  expect(ui.getByRole("table")).toHaveTextContent("Review");
+  expect(ui.getAllByRole("tab")).toHaveLength(2);
+  expect(ui.getByRole("tab", { name: "plan.md" })).toHaveAttribute("aria-selected", "true");
+  expect(file).toHaveBeenCalledWith("project", "analysis/docs/development/plan.md", false);
+  expect(writeToPty).toHaveBeenCalledTimes(writesBeforeOpen);
+  fireEvent.click(ui.getByRole("button", { name: "Open in Code" }));
+  expect(openInCode).toHaveBeenCalledWith(expect.objectContaining({ projectId: "project", path: "analysis/docs/development/plan.md" }));
+
+  if (buffer === "normal") {
+    await write("more output\r\n".repeat(12));
+    expect(term.buffer.active.viewportY).toBeGreaterThan(viewport);
+  }
+  fireEvent.click(ui.getByRole("button", { name: "Close plan.md" }));
+  await waitFor(() => expect(term.buffer.active.viewportY).toBe(viewport));
+  expect(ui.getByRole("tab")).toHaveAttribute("aria-selected", "true");
+  expect(term.element).toBe(element.closest(".xterm"));
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(kill).not.toHaveBeenCalled();
+});
 
 async function openHistory() {
   const { term } = await openTerminal(true);

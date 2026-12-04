@@ -314,4 +314,71 @@ describe("agent-db-context", () => {
     expect(prompt).toContain("Paid Orders");
     expect(prompt).not.toContain("SECRET_ORDER_ROW_99999");
   });
+
+  it("attaches auditable Local Working Context when enabled, filters ghost tables, and omits it when disabled", () => {
+    const localContext = {
+      workingTables: ["public.orders", "public.ghost_table"],
+      frequentTables: ["public.payments", "public.orders"],
+      frequentJoins: [
+        { tableA: "public.orders", tableB: "public.payments", score: 4 },
+        { tableA: "public.orders", tableB: "public.ghost_table", score: 9 },
+      ],
+      savedQueryTables: ["public.payments"],
+      hasAny: true,
+    };
+
+    const withLocal = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot,
+      semantics: sampleSemantics,
+      ontologyDefinitions: sampleOntology,
+      selection: {
+        ...EMPTY_DB_CONTEXT_SELECTION,
+        selectedTableIds: ["public.orders"],
+        includeLocalContext: true,
+      },
+      localContext,
+    });
+    expect(withLocal.markdown).toContain("### Local Working Context");
+    expect(withLocal.markdown).toContain("`public.orders`");
+    expect(withLocal.markdown).toContain("`public.payments`");
+    expect(withLocal.markdown).toContain("`public.orders` <-> `public.payments`");
+    expect(withLocal.markdown).not.toContain("ghost_table");
+    expect(withLocal.summary).toHaveLength(2);
+    expect(withLocal.summary[1]?.path).toContain("local working context");
+
+    // Works standalone when local context is active even without explicit table checkboxes.
+    const localOnly = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot,
+      semantics: sampleSemantics,
+      selection: EMPTY_DB_CONTEXT_SELECTION,
+      localContext,
+    });
+    expect(localOnly.markdown).toContain("### Local Working Context");
+    expect(localOnly.summary).toHaveLength(1);
+    expect(localOnly.summary[0]?.path).toContain("local working context");
+
+    // One-click opt-out removes the Local Working Context section completely.
+    const optedOut = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot,
+      semantics: sampleSemantics,
+      selection: {
+        ...EMPTY_DB_CONTEXT_SELECTION,
+        includeLocalContext: false,
+      },
+      localContext,
+    });
+    expect(optedOut.markdown).toBe("");
+    expect(optedOut.summary).toHaveLength(0);
+
+    // Respects maxChars truncation budget even with Local Working Context.
+    const truncated = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot,
+      semantics: sampleSemantics,
+      selection: EMPTY_DB_CONTEXT_SELECTION,
+      localContext,
+      maxChars: 120,
+    });
+    expect(truncated.truncated).toBe(true);
+    expect(truncated.charCount).toBeLessThanOrEqual(120);
+  });
 });

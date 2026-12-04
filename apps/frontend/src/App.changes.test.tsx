@@ -1,3 +1,4 @@
+import { chooseStructureTool, openStructureTools } from "./test/structure-tools";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -86,12 +87,12 @@ describe("App schema changes", () => {
     const save = vi.spyOn(platform, "saveSchemaReport").mockResolvedValue({ path: "/Downloads/report.html" });
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
     await screen.findByText("Desktop runtime");
-    expect(screen.queryByRole("button", { name: "Export structure document" })).not.toBeInTheDocument();
+    expect(openStructureTools().queryByRole("menuitem", { name: "Export structure document…" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
-    expect(screen.getByRole("button", { name: "Export structure document" })).toBeDisabled();
+    expect(openStructureTools().getByRole("menuitem", { name: "Export structure document…" })).toBeDisabled();
     await act(() => Promise.resolve(finish(semantics)));
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "non-matching-filter" } });
-    fireEvent.click(screen.getByRole("button", { name: "Export structure document" }));
+    chooseStructureTool("Export structure document…");
     await waitFor(() => expect(save).toHaveBeenCalledOnce());
     const input = save.mock.calls[0][0];
     expect(input.html).toContain("public.orders");
@@ -268,6 +269,7 @@ describe("App schema changes", () => {
     expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("region", { name: "Schema comparison" })).toBeVisible();
     expect(await screen.findByText("Order data")).toBeVisible();
+    expect(await screen.findByText("Before before-f → After after-fi")).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Diagram" }));
     expect(screen.getByText("Diagram: after · forward")).toBeVisible();
@@ -285,6 +287,7 @@ describe("App schema changes", () => {
     expect(await screen.findByText("After: Not present.")).toBeVisible();
     const context = screen.getByLabelText("Comparison direction");
     await waitFor(() => expect(within(context).getAllByText(/Fingerprint:/)[0]).toHaveTextContent("after-finger"));
+    expect(await screen.findByText("Before after-fi → After before-f")).toBeVisible();
     expect(within(screen.getByRole("article", { name: "Change details" })).getByRole("heading", { name: "Drop table" })).toBeVisible();
   });
 });

@@ -17,6 +17,19 @@ interface SchemaChangesPanelProps {
 const PAGE_SIZE = 50;
 const RISKS: RiskLevel[] = ["high", "medium", "low", "informational"];
 
+export function ComparisonSnapshotSummary({ changeSet, currentSnapshot, platform, runtimeKind }: SchemaChangesPanelProps) {
+  const { t } = useI18n();
+  const before = useComparisonSnapshot(changeSet.beforeSnapshotId, currentSnapshot, platform, runtimeKind);
+  const after = useComparisonSnapshot(changeSet.afterSnapshotId, currentSnapshot, platform, runtimeKind);
+  const beforeLabel = before.snapshot?.fingerprint ?? changeSet.beforeSnapshotId;
+  const afterLabel = after.snapshot?.fingerprint ?? changeSet.afterSnapshotId;
+  const beforeTitle = t("business.beforeDetail");
+  const afterTitle = t("business.after");
+  return <span title={`${beforeTitle} ${beforeLabel}\n${afterTitle} ${afterLabel}`}>
+    {`${beforeTitle} ${beforeLabel.slice(0, 8)} → ${afterTitle} ${afterLabel.slice(0, 8)}`}
+  </span>;
+}
+
 function SnapshotContext({ label, id, state, runtimeKind }: {
   label: string; id: string; state: SnapshotState; runtimeKind?: RuntimeInfo["kind"];
 }) {

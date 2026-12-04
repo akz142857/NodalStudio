@@ -2,7 +2,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeReviewPlatform } from "../../platform/code-review";
+import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
+import { clearWorkingSet, recordWorkingTable } from "../../platform/working-set";
+import { objectId } from "../../graph/snapshot-search-index";
 import {
   createLeadAgent,
   resetInMemoryAgentStoreForTests,
@@ -72,30 +75,36 @@ function renderWorkspace(props?: {
   codeReview?: CodeReviewPlatform;
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
+  localAdaptationEnabled?: boolean;
+  historyPreview?: boolean;
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
-    <QueryClientProvider client={queryClient}>
-      <AgentsWorkspace
-        codeReview={props?.codeReview}
-        snapshot={mockSnapshot}
-        semantics={mockSemantics}
-        ontologyDefinitions={[]}
-        sidebarOpen={props?.sidebarOpen ?? true}
-        contextDockOpen={props?.contextDockOpen ?? true}
-        promptRequest={props?.promptRequest}
-        onConsumePromptRequest={props?.onConsumePromptRequest}
-        onOpenModelSettings={vi.fn()}
-      />
-    </QueryClientProvider>,
+    <LocalAdaptationEnabled.Provider value={props?.localAdaptationEnabled ?? false}>
+      <QueryClientProvider client={queryClient}>
+        <AgentsWorkspace
+          codeReview={props?.codeReview}
+          snapshot={mockSnapshot}
+          historyPreview={props?.historyPreview ?? false}
+          semantics={mockSemantics}
+          ontologyDefinitions={[]}
+          sidebarOpen={props?.sidebarOpen ?? true}
+          contextDockOpen={props?.contextDockOpen ?? true}
+          promptRequest={props?.promptRequest}
+          onConsumePromptRequest={props?.onConsumePromptRequest}
+          onOpenModelSettings={vi.fn()}
+        />
+      </QueryClientProvider>
+    </LocalAdaptationEnabled.Provider>,
   );
 }
 
 describe("AgentsWorkspace Agent Roster", () => {
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
+    clearWorkingSet();
     localStorage.clear();
   });
 
@@ -389,5 +398,29 @@ describe("AgentsWorkspace Agent Roster", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: /Lead Agent operating mode:/ })).toBeNull();
     });
+  });
+
+  it("renders auditable local habits checkbox and collapsible preview in Context tab, and hides it on history preview", async () => {
+    recordWorkingTable(mockSnapshot.sourceId, objectId({ kind: "table", schema: "public", name: "orders" }));
+
+    const view = renderWorkspace({ localAdaptationEnabled: true });
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+
+    const localCheckbox = screen.getByLabelText("Include local frequent tables & join habits");
+    expect(localCheckbox).toBeChecked();
+    expect(screen.getByText(/Inspect local context \(1\)/)).toBeTruthy();
+
+    // Unchecking disables Local Working Context and drops mounted char count back to 0.
+    fireEvent.click(localCheckbox);
+    expect(localCheckbox).not.toBeChecked();
+    await waitFor(() => {
+      expect(screen.getByText(/0 \/ 12,000 chars/)).toBeTruthy();
+    });
+
+    // Historical snapshot preview suppresses local context entirely.
+    view.unmount();
+    renderWorkspace({ localAdaptationEnabled: true, historyPreview: true });
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    expect(screen.queryByLabelText("Include local frequent tables & join habits")).toBeNull();
   });
 });

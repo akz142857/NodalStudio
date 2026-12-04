@@ -229,7 +229,27 @@ impl LocalSnapshotStore {
         &self,
         inputs: &[UpsertWorkspaceRecord],
     ) -> Result<usize, SnapshotStoreError> {
-        if inputs.is_empty() {
+        self.write_workspace_records(inputs, None).await
+    }
+
+    /// Saves personal alias edges and atomically tombstones a replaced edge.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` write error.
+    pub async fn write_search_aliases(
+        &self,
+        inputs: &[UpsertWorkspaceRecord],
+        replaced: Option<(&str, &str)>,
+    ) -> Result<usize, SnapshotStoreError> {
+        self.write_workspace_records(inputs, replaced).await
+    }
+
+    async fn write_workspace_records(
+        &self,
+        inputs: &[UpsertWorkspaceRecord],
+        replaced: Option<(&str, &str)>,
+    ) -> Result<usize, SnapshotStoreError> {
+        if inputs.is_empty() && replaced.is_none() {
             return Ok(0);
         }
         let now = chrono::Utc::now().to_rfc3339();
@@ -292,8 +312,87 @@ impl LocalSnapshotStore {
             .execute(&mut *tx)
             .await?;
         }
+        if let Some((scope, key)) = replaced {
+            sqlx::query(
+                "UPDATE workspace_records SET deleted_at = ?1, updated_at = ?1, version = version + 1
+                 WHERE entity_type = 'search_alias' AND scope_key = ?2 AND record_key = ?3
+                   AND workspace_id = 'personal' AND visibility = 'personal' AND deleted_at IS NULL",
+            )
+            .bind(&now)
+            .bind(scope)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(inputs.len())
+    }
+
+    /// Lists active personal aliases for one data source scope.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` query error.
+    pub async fn list_personal_search_aliases(
+        &self,
+        scope: &str,
+    ) -> Result<Vec<WorkspaceRecord>, SnapshotStoreError> {
+        let rows = sqlx::query_as::<_, WorkspaceRecordRow>(
+            "SELECT id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
+                    status, version, payload_json, external_ref_json, created_at, updated_at, deleted_at
+             FROM workspace_records
+             WHERE entity_type = 'search_alias' AND scope_key = ? AND workspace_id = 'personal'
+               AND visibility = 'personal' AND deleted_at IS NULL
+             ORDER BY created_at ASC, id ASC",
+        ).bind(scope).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(row_to_record).collect())
+    }
+
+    /// Rebinds the local `SQLite` aliases when a portable source identity is assigned.
+    ///
+    /// # Errors
+    /// Returns any `SQLite` write error.
+    pub async fn rebind_personal_search_aliases(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<(), SnapshotStoreError> {
+        if from == to {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM workspace_records
+             WHERE entity_type = 'search_alias' AND scope_key = ?1
+               AND workspace_id = 'personal' AND visibility = 'personal'
+               AND deleted_at IS NOT NULL
+               AND record_key IN (
+                   SELECT record_key FROM workspace_records
+                   WHERE entity_type = 'search_alias' AND scope_key = ?2
+                     AND workspace_id = 'personal' AND visibility = 'personal'
+                     AND deleted_at IS NULL
+               )",
+        )
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE OR IGNORE workspace_records SET scope_key = ?1
+             WHERE entity_type = 'search_alias' AND scope_key = ?2 AND workspace_id = 'personal' AND visibility = 'personal'",
+        )
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM workspace_records
+             WHERE entity_type = 'search_alias' AND scope_key = ? AND workspace_id = 'personal' AND visibility = 'personal'",
+        )
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Upserts a synced workspace record preserving its exact remote `version`, `updated_at`,
@@ -380,6 +479,178 @@ impl LocalSnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn personal_alias_edges_coexist_rebind_and_remain_separate_from_team_records() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let edge = |key: &str, workspace: &str| UpsertWorkspaceRecord {
+            id: None,
+            entity_type: "search_alias".into(),
+            scope_key: "db:sqlite:local".into(),
+            record_key: key.into(),
+            workspace_id: Some(workspace.into()),
+            owner_id: None,
+            visibility: Some(workspace.into()),
+            status: None,
+            payload_json: "{}".into(),
+            external_ref_json: None,
+        };
+        store
+            .write_search_aliases(
+                &[
+                    edge("alias:table-a", "personal"),
+                    edge("alias:table-b", "personal"),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_workspace_record(&edge("alias:table-c", "team"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_personal_search_aliases("db:sqlite:local")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        store
+            .rebind_personal_search_aliases("db:sqlite:local", "db:sqlite:portable")
+            .await
+            .unwrap();
+        let remaining = store
+            .list_personal_search_aliases("db:sqlite:portable")
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(
+            store
+                .list_personal_search_aliases("db:sqlite:local")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .write_search_aliases(&[], Some(("db:sqlite:portable", "alias:table-a")))
+            .await
+            .unwrap();
+        let remaining = store
+            .list_personal_search_aliases("db:sqlite:portable")
+            .await
+            .unwrap();
+        assert_eq!(remaining[0].record_key, "alias:table-b");
+        store
+            .delete_source_data_with_aliases(
+                Uuid::new_v4(),
+                true,
+                false,
+                false,
+                &["db:sqlite:portable".into()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_personal_search_aliases("db:sqlite:portable")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let untouched = store
+            .list_workspace_records(Some("search_alias"), None, true)
+            .await
+            .unwrap();
+        assert_eq!(untouched.len(), 1);
+        assert_eq!(untouched[0].workspace_id, "team");
+    }
+
+    #[tokio::test]
+    async fn rebind_personal_search_aliases_is_noop_for_same_scope_and_overwrites_target_tombstones()
+     {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let make = |scope: &str, key: &str, payload: &str| UpsertWorkspaceRecord {
+            id: None,
+            entity_type: "search_alias".into(),
+            scope_key: scope.into(),
+            record_key: key.into(),
+            workspace_id: Some("personal".into()),
+            owner_id: None,
+            visibility: Some("personal".into()),
+            status: None,
+            payload_json: payload.into(),
+            external_ref_json: None,
+        };
+        store
+            .write_search_aliases(
+                &[
+                    make("db:sqlite:local", "k-tombstoned", r#"{"from":"active"}"#),
+                    make("db:sqlite:local", "k-conflict", r#"{"from":"loses"}"#),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        // Self-rebind must not wipe existing aliases.
+        store
+            .rebind_personal_search_aliases("db:sqlite:local", "db:sqlite:local")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_personal_search_aliases("db:sqlite:local")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Target has a soft-deleted tombstone for `k-tombstoned` and an active row for `k-conflict`.
+        store
+            .write_search_aliases(
+                &[
+                    make("db:sqlite:portable", "k-tombstoned", r#"{"to":"old"}"#),
+                    make("db:sqlite:portable", "k-conflict", r#"{"to":"wins"}"#),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .write_search_aliases(&[], Some(("db:sqlite:portable", "k-tombstoned")))
+            .await
+            .unwrap();
+
+        store
+            .rebind_personal_search_aliases("db:sqlite:local", "db:sqlite:portable")
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .list_personal_search_aliases("db:sqlite:local")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let portable = store
+            .list_personal_search_aliases("db:sqlite:portable")
+            .await
+            .unwrap();
+        assert_eq!(portable.len(), 2);
+        let tombstoned = portable
+            .iter()
+            .find(|r| r.record_key == "k-tombstoned")
+            .expect("active row from source should replace target tombstone");
+        assert_eq!(tombstoned.payload_json, r#"{"from":"active"}"#);
+        let conflict = portable
+            .iter()
+            .find(|r| r.record_key == "k-conflict")
+            .expect("existing active row in target should be preserved");
+        assert_eq!(conflict.payload_json, r#"{"to":"wins"}"#);
+    }
 
     #[tokio::test]
     async fn upserts_lists_and_soft_deletes_workspace_records() {

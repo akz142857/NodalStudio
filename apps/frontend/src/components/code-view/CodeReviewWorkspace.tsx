@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import { LocalAdaptationEnabled, recordAdaptation } from "../../platform/local-adaptation";
+import type { CodeTableLink } from "../../platform/code-table-links";
+import { recordWorkingFile, useWorkingSetFiles } from "../../platform/working-set";
+import { useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -221,7 +224,7 @@ interface CodeFileOpenProps {
 }
 
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -229,6 +232,8 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   allowFinderReveal?: boolean;
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
+  activeDatabaseSourceId?: string;
+  codeTableLinks?: readonly CodeTableLink[];
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps) {
@@ -534,6 +539,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         projectsPanel={panel} showProjects={showProjects} setShowProjects={setShowProjects}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
+        activeDatabaseSourceId={activeDatabaseSourceId} codeTableLinks={codeTableLinks}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         onSendToAgent={onSendToAgent}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
@@ -899,7 +905,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
   </>;
 }
 
-function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, sidebarId, sidebarOpen, setSidebarOpen,
+function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
   changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest, onSendToAgent }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
   choose: React.ReactNode;
@@ -920,6 +926,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   revealInFinder?: RevealInFinder;
   allowDefinitions: boolean;
   eslintAvailability: EslintAvailability;
+  activeDatabaseSourceId?: string;
+  codeTableLinks?: readonly CodeTableLink[];
   extensionsApi?: CodeExtensionPlatform;
   extensionsOffline: boolean;
   syntaxExtensionsOnly: boolean;
@@ -928,6 +936,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   setShowProjects: (open: boolean) => void;
 }) {
   const { t, formatNumber } = useI18n();
+  const adaptFiles = useContext(LocalAdaptationEnabled);
+  function learnFileAccess(path: string) {
+    if (adaptFiles && !path.startsWith("\0")) recordAdaptation({ type: "repository", repoKey: project.key }, "file", path);
+  }
   const client = useQueryClient();
   const canCompare = project.git === "ready" || project.git === "noBaseline";
   const [remembered] = useState(() => reviewContexts.get(api)?.get(project.key));
@@ -1065,6 +1077,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [searchVersion, setSearchVersion] = useState(0);
   const [notice, setNotice] = useState("");
   const [quickOpen, setQuickOpen] = useState<{ findInFile: boolean } | undefined>(quickOpenInitially ? { findInFile: false } : undefined);
+  const workingSetFiles = useWorkingSetFiles(
+    project.id,
+    activeDatabaseSourceId,
+    codeTableLinks,
+    adaptFiles && Boolean(quickOpen),
+  );
   const [recentFiles, setRecentFiles] = useState(remembered?.recent ?? []);
   const [reveal, setReveal] = useState<{ path: string }>();
   const [focusedTreeKey, setFocusedTreeKey] = useState<string>();
@@ -1782,7 +1800,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     closedTabs.current = closedTabs.current.filter((closed) => closed !== path);
     setTabState((prev) => openTabInState(prev ?? currentTabState, path, options));
     setSelected(path);
-    if (!path.startsWith("\0")) setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
+    if (!path.startsWith("\0")) {
+      setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
+      if (adaptFiles) recordWorkingFile(project.id, path);
+    }
     setNotice("");
   };
   const openRequestedFile = useEffectEvent((request: CodeFileOpenRequest) => {
@@ -1819,6 +1840,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       }
       client.setQueryData(codeReviewKeys.file(project.id, path, false), source);
       setArrival({ key: path, destination: { position: match, match: match.matched } });
+      learnFileAccess(path);
       open(path, "source");
     } catch {
       if (version === definitionVersion.current) setNotice(t("codeReview.fileFailed"));
@@ -2777,7 +2799,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
               <DirectoryTree api={api} project={project} path="" active={active}
                 focusedKey={focusedTreeKey} onFocusRow={setFocusedTreeKey}
-                onOpen={(path, mode, options) => open(path, mode, undefined, options)} onFileMenu={fileMenu}
+                onOpen={(path, mode, options) => { learnFileAccess(path); open(path, mode, undefined, options); }} onFileMenu={fileMenu}
                 onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
                 compact={compactFolders ? showHidden ? "all" : "visible" : undefined}
                 changedPaths={changedPaths} expanded={expanded} onToggle={(paths) => setExpanded((current) => {
@@ -2998,12 +3020,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </div>
       </div>
     </ModalSurface>}
-    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} visible={Boolean(quickOpen)} anchor={searchAnchor}
+    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} repoKey={project.key} visible={Boolean(quickOpen)} anchor={searchAnchor}
       searchVersion={searchVersion}
+      workingSetScores={workingSetFiles}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
       onRevealInFinder={revealEntry}
       recent={quickOpenRecent} untracked={quickOpenUntracked} unavailable={quickOpenUnavailable}
       onOpen={(path, position) => {
+        learnFileAccess(path);
         if (position) setArrival({ key: path, destination: { position } });
         else pendingFocus.current = "tab";
         open(path, "source");

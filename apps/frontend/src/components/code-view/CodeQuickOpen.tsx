@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useAdaptation, type AdaptationScope } from "../../platform/local-adaptation";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -27,7 +28,8 @@ interface IndexedCandidate {
 
 interface RankedFileMatch {
   path: string;
-  rank: number;
+  tier: number;
+  tieBreaker: number;
   positions: number[];
 }
 
@@ -48,21 +50,21 @@ function rangeIndices(start: number, length: number) {
 function scoreCandidate(candidate: IndexedCandidate, query: string): RankedFileMatch | null {
   const { path, nameLower, nameStart, lower } = candidate;
   if (nameLower === query) {
-    return { path, rank: 0, positions: rangeIndices(nameStart, query.length) };
+    return { path, tier: 0, tieBreaker: 0, positions: rangeIndices(nameStart, query.length) };
   }
   if (nameLower.startsWith(query)) {
-    return { path, rank: 1 + nameLower.length / 2048, positions: rangeIndices(nameStart, query.length) };
+    return { path, tier: 1, tieBreaker: nameLower.length, positions: rangeIndices(nameStart, query.length) };
   }
   const nameIdx = nameLower.indexOf(query);
   if (nameIdx >= 0) {
     const abs = nameStart + nameIdx;
     const boundaryBonus = isWordBoundary(path, abs) ? 0 : 0.25;
-    return { path, rank: 2 + boundaryBonus + nameIdx / 2048, positions: rangeIndices(abs, query.length) };
+    return { path, tier: 2, tieBreaker: boundaryBonus * 512 + nameIdx, positions: rangeIndices(abs, query.length) };
   }
   const pathIdx = lower.indexOf(query);
   if (pathIdx >= 0) {
     const boundaryBonus = isWordBoundary(path, pathIdx) ? 0 : 0.25;
-    return { path, rank: 3 + boundaryBonus + pathIdx / 4096, positions: rangeIndices(pathIdx, query.length) };
+    return { path, tier: 3, tieBreaker: boundaryBonus * 1024 + pathIdx, positions: rangeIndices(pathIdx, query.length) };
   }
 
   // Fuzzy subsequence matching preferring filename boundaries, camelCase initials, and consecutive runs.
@@ -101,51 +103,63 @@ function scoreCandidate(candidate: IndexedCandidate, query: string): RankedFileM
 
   const inFilename = matchSlice(nameStart);
   if (inFilename) {
-    return { path, rank: 4 + Math.max(0, inFilename.score) / 100, positions: inFilename.positions };
+    return { path, tier: 4, tieBreaker: Math.max(0, inFilename.score), positions: inFilename.positions };
   }
   const inPath = matchSlice(0);
   if (inPath) {
-    return { path, rank: 6 + Math.max(0, inPath.score) / 100, positions: inPath.positions };
+    return { path, tier: 5, tieBreaker: Math.max(0, inPath.score), positions: inPath.positions };
   }
   return null;
 }
 
-function topFileMatches(candidates: readonly IndexedCandidate[], needle: string, limit: number): RankedFileMatch[] {
-  if (!needle) return candidates.slice(0, limit).map((item) => ({ path: item.path, rank: 0, positions: [] }));
+function topFileMatches(
+  candidates: readonly IndexedCandidate[],
+  needle: string,
+  limit: number,
+  scores: ReadonlyMap<string, number>,
+  workingSetScores?: ReadonlyMap<string, number>,
+): RankedFileMatch[] {
+  if (!needle) {
+    if (!workingSetScores?.size) {
+      return candidates.slice(0, limit).map((item) => ({ path: item.path, tier: 0, tieBreaker: 0, positions: [] }));
+    }
+    return candidates
+      .map((item, index) => ({
+        path: item.path,
+        tier: 0,
+        tieBreaker: index,
+        positions: [] as number[],
+        workingScore: workingSetScores.get(item.path) ?? 0,
+      }))
+      .sort((a, b) => b.workingScore - a.workingScore || a.tieBreaker - b.tieBreaker)
+      .slice(0, limit)
+      .map(({ path, tier, tieBreaker, positions }) => ({ path, tier, tieBreaker, positions }));
+  }
   const top: RankedFileMatch[] = [];
-  let worst = Infinity;
+  const compare = (a: RankedFileMatch, b: RankedFileMatch) =>
+    a.tier - b.tier
+    || a.tieBreaker - b.tieBreaker
+    || (workingSetScores?.get(b.path) ?? 0) - (workingSetScores?.get(a.path) ?? 0)
+    || (scores.get(b.path) ?? 0) - (scores.get(a.path) ?? 0)
+    || a.path.localeCompare(b.path);
   let worstIndex = -1;
-  const better = (aRank: number, aPath: string, bRank: number, bPath: string) =>
-    aRank < bRank || (aRank === bRank && aPath < bPath);
   for (const candidate of candidates) {
     const hit = scoreCandidate(candidate, needle);
     if (!hit) continue;
     if (top.length < limit) {
       top.push(hit);
-      if (top.length === limit) {
-        worstIndex = 0;
-        worst = top[0].rank;
-        for (let i = 1; i < top.length; i += 1) {
-          if (better(worst, top[worstIndex].path, top[i].rank, top[i].path)) {
-            worst = top[i].rank;
-            worstIndex = i;
-          }
-        }
-      }
-    } else if (better(hit.rank, hit.path, worst, top[worstIndex].path)) {
+      if (top.length < limit) continue;
+    } else if (compare(hit, top[worstIndex]) < 0) {
       top[worstIndex] = hit;
-      worstIndex = 0;
-      worst = top[0].rank;
-      for (let i = 1; i < top.length; i += 1) {
-        if (better(worst, top[worstIndex].path, top[i].rank, top[i].path)) {
-          worst = top[i].rank;
-          worstIndex = i;
-        }
-      }
+    } else {
+      continue;
+    }
+    worstIndex = 0;
+    for (let i = 1; i < top.length; i += 1) {
+      if (compare(top[worstIndex], top[i]) < 0) worstIndex = i;
     }
   }
-  top.sort((a, b) => a.rank - b.rank || a.path.localeCompare(b.path));
-  return top;
+  return top.sort(compare);
 }
 
 function HighlightedCharacters({ text, offset = 0, positions }: { text: string; offset?: number; positions: readonly number[] }) {
@@ -599,9 +613,10 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   return inPopup ? body : <div className="code-content-pane">{body}</div>;
 }
 
-export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, onOpen, onHit, onFind, onDismiss, onRevealInFinder, searchVersion = 0 }: {
+export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, workingSetScores, onOpen, onHit, onFind, onDismiss, onRevealInFinder, searchVersion = 0 }: {
   api: CodeReviewPlatform;
   projectId: string;
+  repoKey?: string;
   visible: boolean;
   anchor?: RefObject<HTMLButtonElement | null>;
   contentQuery: string;
@@ -609,6 +624,7 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
   recent: readonly string[];
   untracked: readonly string[];
   unavailable: ReadonlySet<string>;
+  workingSetScores?: ReadonlyMap<string, number>;
   onOpen: (path: string, position?: CodeDefinitionPosition) => void;
   onHit: (path: string, match: CodeSearchMatch) => void;
   onFind?: () => void;
@@ -696,7 +712,12 @@ export function CodeQuickOpen({ api, projectId, visible, anchor, contentQuery, o
     return list;
   }, [indexedPaths, recent, searchingContent, unavailable, untracked, visible]);
 
-  const matches = useMemo(() => topFileMatches(candidates, needle, 40), [candidates, needle]);
+  const scope: AdaptationScope | undefined = repoKey ? { type: "repository", repoKey } : undefined;
+  const { scores } = useAdaptation(scope, "file", undefined, visible && !searchingContent);
+  const matches = useMemo(
+    () => topFileMatches(candidates, needle, 40, scores, workingSetScores),
+    [candidates, needle, scores, workingSetScores],
+  );
   const activeFile = Math.min(selectedFile, matches.length - 1);
   const fileListId = `${listId}-files`;
 

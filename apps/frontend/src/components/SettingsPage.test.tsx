@@ -1,9 +1,32 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn(),
+  listen: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: tauriMocks.isTauri,
+  invoke: tauriMocks.invoke,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: tauriMocks.listen,
+}));
+
 import { defaultEffectiveSettings, type AppSettings, type DataSourceProfile, type DataSourceSettings, type NodalStudioPlatform } from "../platform";
+import type { SemanticIndexStatus } from "../platform/local-semantic";
 import { SettingsPage } from "./SettingsPage";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  tauriMocks.isTauri.mockReset();
+  tauriMocks.isTauri.mockReturnValue(false);
+  tauriMocks.invoke.mockReset();
+  tauriMocks.listen.mockReset();
+});
 
 const baseProps = {
   platform: {} as NodalStudioPlatform,
@@ -478,5 +501,130 @@ describe("personal connection sync", () => {
     expect(applyConnectionFolderUpdates).toHaveBeenCalledWith("extra-token");
     expect(onDataSourcesChanged).toHaveBeenCalledOnce();
     expect(onReload).toHaveBeenCalledOnce();
+  });
+});
+
+describe("local offline semantic recall settings", () => {
+  it("enables localSemanticSearch by default and renders live pack status transitions with redownload/uninstall/clear controls", async () => {
+    const defaults = defaultEffectiveSettings("source");
+    expect(defaults.app.privacy.localSemanticSearch).toBe(true);
+
+    tauriMocks.isTauri.mockReturnValue(true);
+    let currentStatus: SemanticIndexStatus = {
+      enabled: true,
+      installed: false,
+      modelId: "builtin-bilingual-v1",
+      indexedTables: 18,
+      storageBytes: 4096,
+      packState: "downloading",
+      packSource: "builtin",
+      downloadProgress: 42,
+    };
+
+    let emitStatusChanged: (() => void) | undefined;
+    const unlistenSpy = vi.fn();
+    tauriMocks.listen.mockImplementation((event: string, callback: () => void) => {
+      if (event === "local-semantic-status-changed") emitStatusChanged = callback;
+      return Promise.resolve(unlistenSpy);
+    });
+    tauriMocks.invoke.mockImplementation((command: string) => {
+      if (command === "semantic_index_status") return Promise.resolve(currentStatus);
+      if (command === "semantic_index_redownload") {
+        currentStatus = {
+          ...currentStatus,
+          packState: "downloading",
+          downloadProgress: null,
+        };
+        return Promise.resolve(currentStatus);
+      }
+      if (command === "semantic_index_uninstall_pack") {
+        currentStatus = {
+          enabled: true,
+          installed: true,
+          modelId: "builtin-bilingual-v1",
+          indexedTables: 0,
+          storageBytes: 0,
+          packState: "builtinFallback",
+          packSource: "builtin",
+          downloadProgress: null,
+        };
+        return Promise.resolve(currentStatus);
+      }
+      if (command === "semantic_index_clear") {
+        currentStatus = { ...currentStatus, indexedTables: 0, storageBytes: 0 };
+        return Promise.resolve(currentStatus);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const view = render(
+      <SettingsPage {...baseProps} settings={defaults} initialCategory="privacy" />,
+    );
+
+    const semanticGroup = within(screen.getByRole("group", { name: "Local offline semantic recall" }));
+    expect(semanticGroup.getByRole("checkbox", { name: /Enable local offline semantic recall/ })).toBeChecked();
+    await semanticGroup.findByText("Downloading (42%)");
+    expect(semanticGroup.getByText("builtin-bilingual-v1")).toBeVisible();
+    expect(semanticGroup.getByRole("button", { name: "Update / redownload semantic pack" })).toBeDisabled();
+    expect(semanticGroup.queryByRole("button", { name: "Remove extended pack" })).not.toBeInTheDocument();
+
+    // Backend notifies download completion -> downloaded extended pack is ready.
+    currentStatus = {
+      enabled: true,
+      installed: true,
+      modelId: "bge-small-zh-int8",
+      indexedTables: 18,
+      storageBytes: 65536,
+      packState: "ready",
+      packSource: "downloaded",
+      downloadProgress: null,
+    };
+    act(() => { emitStatusChanged?.(); });
+
+    await semanticGroup.findByText("Ready (extended offline pack)");
+    expect(semanticGroup.getByText("bge-small-zh-int8")).toBeVisible();
+    expect(semanticGroup.getByRole("button", { name: "Update / redownload semantic pack" })).toBeEnabled();
+    const uninstallBtn = semanticGroup.getByRole("button", { name: "Remove extended pack" });
+    expect(uninstallBtn).toBeEnabled();
+
+    // Uninstall extended pack -> falls back to built-in engine and hides remove button.
+    fireEvent.click(uninstallBtn);
+    await semanticGroup.findByText("Ready (built-in lightweight engine, offline available)");
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("semantic_index_uninstall_pack");
+    expect(semanticGroup.queryByRole("button", { name: "Remove extended pack" })).not.toBeInTheDocument();
+    expect(screen.getByText("Extended semantic pack removed; using the built-in lightweight engine.")).toBeVisible();
+
+    // Redownload pack -> enters downloading state without percentage when progress is null.
+    fireEvent.click(semanticGroup.getByRole("button", { name: "Update / redownload semantic pack" }));
+    await semanticGroup.findByText("Downloading…");
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("semantic_index_redownload");
+    expect(screen.getByText("Started downloading the offline semantic pack in the background.")).toBeVisible();
+
+    // Clear semantic cache invokes semantic_index_clear.
+    fireEvent.click(semanticGroup.getByRole("button", { name: "Clear offline semantic cache" }));
+    await screen.findByText("Offline semantic cache cleared.");
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("semantic_index_clear");
+
+    // Disabled state hides pack action buttons and renders notInstalled cleanly.
+    currentStatus = {
+      enabled: false,
+      installed: false,
+      modelId: "",
+      indexedTables: 0,
+      storageBytes: 0,
+      packState: "notInstalled",
+      packSource: "builtin",
+      downloadProgress: null,
+    };
+    const disabledSettings = defaultEffectiveSettings("source");
+    disabledSettings.app.privacy.localSemanticSearch = false;
+    view.rerender(<SettingsPage {...baseProps} settings={disabledSettings} initialCategory="privacy" />);
+    await semanticGroup.findByText("Not installed");
+    expect(semanticGroup.queryByRole("button", { name: "Update / redownload semantic pack" })).not.toBeInTheDocument();
+    expect(semanticGroup.queryByRole("button", { name: "Clear offline semantic cache" })).not.toBeInTheDocument();
+
+    // Unmounting cleans up the Tauri event listener.
+    view.unmount();
+    await waitFor(() => expect(unlistenSpy).toHaveBeenCalled());
   });
 });

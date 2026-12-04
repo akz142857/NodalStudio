@@ -4,16 +4,24 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FileExportReceipt, NodalStudioPlatform, SchemaReportExportInput } from "../platform";
 import { reportSemantics, reportSnapshot } from "../test/schema-report-fixture";
-import { SchemaReportExportAction } from "./SchemaReportExportAction";
+import { StructureTools } from "./StructureTools";
+import { useState, type ComponentProps } from "react";
+import { chooseStructureTool, openStructureTools } from "../test/structure-tools";
 
-describe("SchemaReportExportAction", () => {
+function ToolbarFixture(props: Pick<ComponentProps<typeof StructureTools>, "snapshot" | "semantics" | "platform">) {
+  const [open, setOpen] = useState(false);
+  return <StructureTools {...props} open={open} onOpenChange={setOpen} onPreviewDdl={() => {}} onPreflight={() => {}} />;
+}
+
+
+describe("StructureTools exports", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
   it("saves the loaded snapshot and semantics and reports the actual destination and counts", async () => {
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { callback(0); return 1; });
     const saveSchemaReport = vi.fn().mockResolvedValue({ path: "/Downloads/report-1.html" });
-    render(<SchemaReportExportAction snapshot={reportSnapshot} semantics={reportSemantics} platform={{ saveSchemaReport } as unknown as NodalStudioPlatform} />);
-    fireEvent.click(screen.getByRole("button", { name: "Export structure document" }));
+    render(<ToolbarFixture snapshot={reportSnapshot} semantics={reportSemantics} platform={{ saveSchemaReport } as unknown as NodalStudioPlatform} />);
+    chooseStructureTool("Export structure document…");
     await waitFor(() => expect(saveSchemaReport).toHaveBeenCalledOnce());
     const input = saveSchemaReport.mock.calls[0][0] as SchemaReportExportInput;
     expect(input.fileName).toBe("Commerce-schema-report-schema-repor.html");
@@ -29,12 +37,12 @@ describe("SchemaReportExportAction", () => {
     let finish!: (receipt: FileExportReceipt) => void;
     const saveSchemaReport = vi.fn().mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     const platform = { saveSchemaReport } as unknown as NodalStudioPlatform;
-    const { rerender } = render(<SchemaReportExportAction snapshot={reportSnapshot} platform={platform} />);
-    expect(screen.getByRole("button", { name: "Export structure document" })).toBeDisabled();
-    rerender(<SchemaReportExportAction snapshot={reportSnapshot} semantics={reportSemantics} platform={platform} />);
-    const button = screen.getByRole("button", { name: "Export structure document" });
+    const { rerender } = render(<ToolbarFixture snapshot={reportSnapshot} platform={platform} />);
+    expect(openStructureTools().getByRole("menuitem", { name: "Export structure document…" })).toBeDisabled();
+    rerender(<ToolbarFixture snapshot={reportSnapshot} semantics={reportSemantics} platform={platform} />);
+    const button = openStructureTools().getByRole("menuitem", { name: "Export structure document…" });
     fireEvent.click(button); fireEvent.click(button);
-    expect(screen.getByRole("button", { name: "Exporting structure document…" })).toBeDisabled();
+    expect(openStructureTools().getByRole("menuitem", { name: "Exporting structure document…" })).toBeDisabled();
     await waitFor(() => expect(saveSchemaReport).toHaveBeenCalledOnce());
     await act(() => Promise.resolve(finish({ path: null })));
     expect(screen.getByRole("status")).toHaveTextContent("Download started: Commerce-schema-report");
@@ -43,8 +51,8 @@ describe("SchemaReportExportAction", () => {
   it("shows save failures without a success message and permits retry", async () => {
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { callback(0); return 1; });
     const saveSchemaReport = vi.fn().mockRejectedValueOnce(new Error("Downloads unavailable")).mockResolvedValue({ path: null });
-    render(<SchemaReportExportAction snapshot={reportSnapshot} semantics={reportSemantics} platform={{ saveSchemaReport } as unknown as NodalStudioPlatform} />);
-    fireEvent.click(screen.getByRole("button", { name: "Export structure document" }));
+    render(<ToolbarFixture snapshot={reportSnapshot} semantics={reportSemantics} platform={{ saveSchemaReport } as unknown as NodalStudioPlatform} />);
+    chooseStructureTool("Export structure document…");
     expect(await screen.findByRole("alert")).toHaveTextContent("Downloads unavailable");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry report export" }));
@@ -57,21 +65,21 @@ describe("SchemaReportExportAction", () => {
     let finish!: (receipt: FileExportReceipt) => void;
     const saveSchemaReport = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
     const platform = { saveSchemaReport } as unknown as NodalStudioPlatform;
-    const { rerender } = render(<SchemaReportExportAction snapshot={reportSnapshot} semantics={reportSemantics} platform={platform} />);
-    fireEvent.click(screen.getByRole("button", { name: "Export structure document" }));
+    const { rerender } = render(<ToolbarFixture snapshot={reportSnapshot} semantics={reportSemantics} platform={platform} />);
+    chooseStructureTool("Export structure document…");
     expect(screen.getByRole("status")).toHaveTextContent("Running");
     await waitFor(() => expect(saveSchemaReport).toHaveBeenCalledOnce());
-    rerender(<SchemaReportExportAction snapshot={{ ...reportSnapshot, id: "new" }} semantics={reportSemantics} platform={platform} />);
+    rerender(<ToolbarFixture snapshot={{ ...reportSnapshot, id: "new" }} semantics={reportSemantics} platform={platform} />);
     await act(() => Promise.resolve(finish({ path: "/Downloads/old.html" })));
-    expect(screen.queryByRole("status")).not.toBeInTheDocument(); expect(screen.getByRole("button", { name: "Export structure document" })).toBeEnabled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument(); expect(openStructureTools().getByRole("menuitem", { name: "Export structure document…" })).toBeEnabled();
   });
 
   it("exports an interactive whole-snapshot file through the existing HTML save path with its own name and retry", async () => {
     vi.stubGlobal("crypto", webcrypto); vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { callback(0); return 1; });
     const saveSchemaReport = vi.fn().mockRejectedValueOnce(new Error("Downloads unavailable")).mockResolvedValue({ path: null });
-    render(<SchemaReportExportAction snapshot={reportSnapshot} semantics={reportSemantics} platform={{ saveSchemaReport } as unknown as NodalStudioPlatform} />);
-    fireEvent.click(screen.getByRole("button", { name: "Export interactive viewer" }));
-    expect(screen.getByRole("button", { name: "Exporting interactive viewer…" })).toBeDisabled(); expect(screen.getByRole("button", { name: "Export structure document" })).toBeDisabled();
+    render(<ToolbarFixture snapshot={reportSnapshot} semantics={reportSemantics} platform={{ saveSchemaReport } as unknown as NodalStudioPlatform} />);
+    chooseStructureTool("Export interactive viewer…");
+    expect(openStructureTools().getByRole("menuitem", { name: "Exporting interactive viewer…" })).toBeDisabled(); expect(openStructureTools().getByRole("menuitem", { name: "Export structure document…" })).toBeDisabled();
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to export interactive viewer");
     fireEvent.click(screen.getByRole("button", { name: "Retry Viewer export" }));
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Download started: Commerce-offline-viewer-schema-repor.html · 3 tables · 6 columns"));
@@ -84,22 +92,22 @@ describe("SchemaReportExportAction", () => {
     let finish!: (receipt: FileExportReceipt) => void;
     const saveSchemaReport = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
     const platform = { saveSchemaReport } as unknown as NodalStudioPlatform;
-    const { rerender } = render(<SchemaReportExportAction snapshot={reportSnapshot} semantics={reportSemantics} platform={platform} />);
-    const button = screen.getByRole("button", { name: "Export interactive viewer" }); fireEvent.click(button); fireEvent.click(button); fireEvent.click(screen.getByRole("button", { name: "Export structure document" }));
+    const { rerender } = render(<ToolbarFixture snapshot={reportSnapshot} semantics={reportSemantics} platform={platform} />);
+    const button = openStructureTools().getByRole("menuitem", { name: "Export interactive viewer…" }); fireEvent.click(button); fireEvent.click(button); chooseStructureTool("Export structure document…");
     await waitFor(() => expect(saveSchemaReport).toHaveBeenCalledOnce());
-    rerender(<SchemaReportExportAction snapshot={{ ...reportSnapshot, id: "new" }} semantics={reportSemantics} platform={platform} />);
+    rerender(<ToolbarFixture snapshot={{ ...reportSnapshot, id: "new" }} semantics={reportSemantics} platform={platform} />);
     await act(() => Promise.resolve(finish({ path: "/Downloads/old-viewer.html" })));
-    expect(screen.queryByRole("status")).not.toBeInTheDocument(); expect(screen.getByRole("button", { name: "Export interactive viewer" })).toBeEnabled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument(); expect(openStructureTools().getByRole("menuitem", { name: "Export interactive viewer…" })).toBeEnabled();
   });
 
   it("rejects temporary DDL and generation errors before saving, and waits for current semantics", async () => {
     vi.stubGlobal("crypto", webcrypto); vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { callback(0); return 1; });
     const saveSchemaReport = vi.fn(); const platform = { saveSchemaReport } as unknown as NodalStudioPlatform;
     const snapshot = { ...reportSnapshot, sourceId: "ddl-preview:test" };
-    const { rerender } = render(<SchemaReportExportAction snapshot={snapshot} platform={platform} />);
-    expect(screen.getByRole("button", { name: "Export interactive viewer" })).toBeDisabled();
-    rerender(<SchemaReportExportAction snapshot={snapshot} semantics={reportSemantics} platform={platform} />);
-    fireEvent.click(screen.getByRole("button", { name: "Export interactive viewer" }));
+    const { rerender } = render(<ToolbarFixture snapshot={snapshot} platform={platform} />);
+    expect(openStructureTools().getByRole("menuitem", { name: "Export interactive viewer…" })).toBeDisabled();
+    rerender(<ToolbarFixture snapshot={snapshot} semantics={reportSemantics} platform={platform} />);
+    chooseStructureTool("Export interactive viewer…");
     expect(await screen.findByRole("alert")).toHaveTextContent("Temporary DDL previews"); expect(saveSchemaReport).not.toHaveBeenCalled();
   });
 });

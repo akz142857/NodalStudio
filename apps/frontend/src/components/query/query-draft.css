@@ -188,6 +188,15 @@
 .query-canvas-trace { font-size: var(--ds-text-caption); color: var(--ds-secondary); }
 .query-canvas-trace summary { cursor: pointer; }
 .query-canvas-trace ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+.query-local-context { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; margin: 0 2px 8px; font-size: var(--ds-text-caption); color: var(--ds-secondary); }
+.query-local-context-details { min-width: 0; }
+.query-local-context-details summary { cursor: pointer; color: var(--ds-secondary); user-select: none; }
+.query-local-context-body { display: grid; gap: 4px; margin-top: 6px; padding: 6px 8px; border-radius: var(--ds-radius-control); background: var(--ds-subtle); }
+.query-local-context-body > div { display: flex; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+.query-local-context-body strong { font-weight: 500; color: var(--ds-text); }
+.query-canvas-local-context { font-size: var(--ds-text-caption); color: var(--ds-secondary); }
+.query-canvas-local-context summary { cursor: pointer; user-select: none; }
+.query-canvas-local-context ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 2px; }
 .query-add-to-canvas { display: inline-flex; align-items: center; gap: 5px; font-size: var(--ds-text-caption); white-space: nowrap; }
 .query-result-table tr[data-focused-row] { outline: var(--ds-field-focus-ring); outline-offset: var(--ds-editor-focus-inset); background: var(--ds-list-focus); }
 @container (max-width: 920px) {

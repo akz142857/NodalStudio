@@ -31,7 +31,6 @@ pub(crate) fn resolve_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-#[cfg(any(not(feature = "mac-app-store"), test))]
 pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     if raw == "~" {
         return home.to_path_buf();

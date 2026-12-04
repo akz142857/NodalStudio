@@ -249,6 +249,42 @@ describe("App capability integration", () => {
       Reflect.deleteProperty(platform, "codeReview");
     }
   });
+
+  it("allows the terminal to finish composing before native Close or application shortcuts", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const platform = getPlatform();
+    const closed = vi.fn();
+    const closeWindow = vi.fn();
+    let nativeClose: ((close: () => void) => void) | undefined;
+    Object.defineProperty(platform, "terminal", { configurable: true, value: {} });
+    Object.defineProperty(platform, "onNativeCloseShortcut", { configurable: true, value: (listener: typeof nativeClose) => {
+      nativeClose = listener;
+      return Promise.resolve(() => { nativeClose = undefined; });
+    } });
+    window.addEventListener("nodalstudio:terminal-close", closed);
+    try {
+      await mount("desktop", "community", { terminalAvailable: true });
+      const terminal = screen.getByRole("button", { name: "Terminal" });
+      fireEvent.click(terminal);
+      const input = await screen.findByRole("textbox", { name: "Terminal input" });
+      const composition = document.createElement("div");
+      composition.className = "composition-view active";
+      input.parentElement!.append(composition);
+      input.focus();
+      act(() => nativeClose?.(closeWindow));
+      expect(closed).not.toHaveBeenCalled();
+      expect(fireEvent.keyDown(input, { key: "4", metaKey: true })).toBe(true);
+      expect(terminal).toHaveAttribute("aria-pressed", "true");
+      composition.classList.remove("active");
+      act(() => nativeClose?.(closeWindow));
+      expect(closed).toHaveBeenCalledOnce();
+      expect(closeWindow).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("nodalstudio:terminal-close", closed);
+      Reflect.deleteProperty(platform, "onNativeCloseShortcut");
+      Reflect.deleteProperty(platform, "terminal");
+    }
+  });
   it("offers bottom Code Checks independently of the Mac App Store outline capability", async () => {
     const platform = getPlatform();
     const documentOutline = vi.fn();

@@ -222,12 +222,13 @@ export function TerminalTabBar({
 
   const pinnedTabs = tabs.filter((tab) => tab.pinned);
   const regularTabs = tabs.filter((tab) => !tab.pinned);
+  const activeSession = tabs.some((tab) => tab.id === activeTabId && tab.kind === "terminal");
 
   function renderTab(tab: TerminalTabModel) {
     const selected = tab.id === activeTabId;
     const title = formatTabTitle(tab, panes);
-    const paneIds = collectPaneIds(tab.root);
-    const activePane = panes[tab.activePaneId];
+    const paneIds = tab.kind === "terminal" ? collectPaneIds(tab.root) : [];
+    const activePane = tab.kind === "terminal" ? panes[tab.activePaneId] : undefined;
     const progress =
       activePane?.progress ?? paneIds.map((id) => panes[id]?.progress).find(Boolean);
     const oscColor = activePane?.oscColor;
@@ -253,7 +254,7 @@ export function TerminalTabBar({
         data-attention={tab.attention || undefined}
         data-dragging={isDragging || undefined}
         style={tabStyle}
-        title={activePane?.cwd ? `${title} — ${activePane.cwd}` : title}
+        title={tab.kind === "markdown" ? tab.document.path : activePane?.cwd ? `${title} — ${activePane.cwd}` : title}
         onPointerDown={(event) => startTabDrag(event, tab, title)}
         onClick={() => {
           if (suppressClickRef.current) return;
@@ -292,7 +293,7 @@ export function TerminalTabBar({
         }}
       >
         <span className="terminal-tab-icon" aria-hidden="true">
-          <ActionIcon name={activePane?.sshHostId ? "server" : "terminal"} />
+          <ActionIcon name={tab.kind === "markdown" ? "document" : activePane?.sshHostId ? "server" : "terminal"} />
         </span>
 
         {(oscColor || tab.color !== "none") && (
@@ -438,7 +439,7 @@ export function TerminalTabBar({
           aria-label={t("terminal.menu.splitRight")}
           title={t("terminal.menu.splitRight")}
           onClick={onSplitRight}
-          disabled={!activeTabId}
+          disabled={!activeSession}
         >
           <ActionIcon name="splitRight" />
         </button>
@@ -449,7 +450,7 @@ export function TerminalTabBar({
           aria-label={t("terminal.menu.splitDown")}
           title={t("terminal.menu.splitDown")}
           onClick={onSplitDown}
-          disabled={!activeTabId}
+          disabled={!activeSession}
         >
           <ActionIcon name="splitDown" />
         </button>
@@ -460,7 +461,7 @@ export function TerminalTabBar({
           aria-label={t("terminal.find")}
           title={t("terminal.find")}
           onClick={onOpenSearch}
-          disabled={!activeTabId}
+          disabled={!activeSession}
         >
           <ActionIcon name="search" />
         </button>

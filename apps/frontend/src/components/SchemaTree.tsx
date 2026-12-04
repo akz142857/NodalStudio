@@ -41,6 +41,7 @@ interface SchemaTreeProps {
   onSelectTable: (table: TableDefinition) => void;
   onPinTable?: (table: TableDefinition) => void;
   onOpenTable?: (table: TableDefinition) => void;
+  onAddPersonalAlias?: (table: TableDefinition) => void;
   onOpenView?: (view: ViewDefinition) => void;
   onPinView?: (view: ViewDefinition) => void;
   onShowDefinition?: (key: ObjectKey) => void;
@@ -185,7 +186,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, sele
 });
 
 /** Filtering expands matches without changing the user's normal disclosure state. */
-export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent, onNewView, onRefreshMaterializedView, onDropView, onNewRoutine, onDropRoutine }: SchemaTreeProps) {
+export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onAddPersonalAlias, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent, onNewView, onRefreshMaterializedView, onDropView, onNewRoutine, onDropRoutine }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
   const TYPE_LABEL = { tables: bt("business.tables"), views: bt("business.views"), materializedViews: bt("objects.materializedViews"), enums: bt("business.enums"), functions: bt("objects.functions"), procedures: bt("objects.procedures"), triggers: bt("objects.triggers"), events: bt("objects.events") } as const;
@@ -321,6 +322,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
     : menuObject ? [
       ...("columns" in menuObject ? [
         ...(onOpenTable ? [{ label: bt("databaseExport.openTable"), run: () => onOpenTable(menuObject) }] : []),
+        ...(onAddPersonalAlias ? [{ label: bt("searchAlias.add"), run: () => onAddPersonalAlias(menuObject) }] : []),
         ...(rowCounts ? [{ label: bt("tableData.countExactRows"), disabled: rowCounts.busy, run: () => rowCounts.request(menuObject.key) }] : []),
         ...(onExportTable && menuObject.tableKind !== "foreign"
           ? [{ label: bt("databaseExport.wizard"), run: () => onExportTable(menuObject) }] : []),

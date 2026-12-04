@@ -100,6 +100,20 @@ pub struct ReviewPage {
     pub total: usize,
     pub next_cursor: Option<String>,
 }
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSummary {
+    pub target: Uuid,
+    pub pending_count: usize,
+}
+
+fn pending_items(items: &[ReviewItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| item.status != "resolved")
+        .count()
+}
 #[derive(Serialize, Deserialize)]
 struct ReviewCursor {
     source: Uuid,
@@ -153,11 +167,7 @@ pub fn page_workspace(mut workspace: ReviewWorkspace, query: &ReviewQuery) -> Re
     } else {
         0
     };
-    let pending_count = workspace
-        .items
-        .iter()
-        .filter(|i| i.status != "resolved")
-        .count();
+    let pending_count = pending_items(&workspace.items);
     let structure_count = workspace
         .items
         .iter()
@@ -272,6 +282,23 @@ impl LocalSnapshotStore {
         let result = workspace(&mut tx, source).await?;
         tx.commit().await?;
         Ok(result)
+    }
+
+    /// Reads the current snapshot's pending count without opening or advancing a review round.
+    /// # Errors
+    /// Returns storage errors or an unavailable current snapshot.
+    pub async fn change_review_summary(&self, source: Uuid) -> Result<ReviewSummary> {
+        let mut tx = self.pool.begin().await?;
+        let current = project_workspace(&mut tx, source, false).await?;
+        tx.commit().await?;
+        Ok(ReviewSummary {
+            target: current.target,
+            pending_count: if current.initialized {
+                pending_items(&current.items)
+            } else {
+                0
+            },
+        })
     }
     /// Applies a guarded local decision and its audit event in one transaction.
     /// # Errors
@@ -713,8 +740,16 @@ fn item(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn workspace(tx: &mut Transaction<'_, Sqlite>, source: Uuid) -> Result<ReviewWorkspace> {
+    project_workspace(tx, source, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn project_workspace(
+    tx: &mut Transaction<'_, Sqlite>,
+    source: Uuid,
+    persist_round: bool,
+) -> Result<ReviewWorkspace> {
     let target = knowledge::snapshot_in(tx, source)
         .await?
         .ok_or_else(|| conflict("Capture a schema first."))?;
@@ -963,11 +998,13 @@ async fn workspace(tx: &mut Transaction<'_, Sqlite>, source: Uuid) -> Result<Rev
     {
         b.round = Uuid::new_v4();
         b.completed = false;
-        sqlx::query("UPDATE change_review_baselines SET payload_json=? WHERE source_id=?")
-            .bind(serde_json::to_string(b)?)
-            .bind(source.to_string())
-            .execute(&mut **tx)
-            .await?;
+        if persist_round {
+            sqlx::query("UPDATE change_review_baselines SET payload_json=? WHERE source_id=?")
+                .bind(serde_json::to_string(b)?)
+                .bind(source.to_string())
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     let rows = sqlx::query(
         "SELECT payload_json FROM change_review_events WHERE source_id=? ORDER BY rowid",
@@ -1008,11 +1045,13 @@ async fn workspace(tx: &mut Transaction<'_, Sqlite>, source: Uuid) -> Result<Rev
         // Accepted limitations remain accepted until their evidence changes, across rounds.
         b.round = Uuid::new_v4();
         b.completed = false;
-        sqlx::query("UPDATE change_review_baselines SET payload_json=? WHERE source_id=?")
-            .bind(serde_json::to_string(b)?)
-            .bind(source.to_string())
-            .execute(&mut **tx)
-            .await?;
+        if persist_round {
+            sqlx::query("UPDATE change_review_baselines SET payload_json=? WHERE source_id=?")
+                .bind(serde_json::to_string(b)?)
+                .bind(source.to_string())
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     // Revisions cover all semantic writers, including imports and other windows, without fragile UI invalidation.
     let revision = digest(&(
@@ -1196,9 +1235,17 @@ mod tests {
         let initial = w.baseline;
         let next = fixture(w.source_id, true);
         store.save_captured_snapshot(&next).await.unwrap();
+        let summary = store.change_review_summary(w.source_id).await.unwrap();
+        assert_eq!(summary.target, next.id);
+        let mut tx = store.pool.begin().await.unwrap();
+        let saved_baseline = baseline_in(&mut tx, w.source_id).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        assert!(saved_baseline.completed);
+        assert_eq!(Some(saved_baseline.round), w.round_id);
         let w = store.change_review(w.source_id).await.unwrap();
         assert_eq!(w.baseline, initial);
         assert!(!w.completed);
+        assert_eq!(summary.pending_count, pending_items(&w.items));
         assert_eq!(w.items.iter().filter(|i| i.kind == "annotation").count(), 1);
         let annotation = w.items.iter().find(|i| i.kind == "annotation").unwrap();
         let w = action(

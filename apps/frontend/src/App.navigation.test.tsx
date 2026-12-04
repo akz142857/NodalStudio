@@ -1,3 +1,4 @@
+import { chooseStructureTool } from "./test/structure-tools";
 import { undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -1786,7 +1787,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     const details = tree.getByRole("region", { name: "Enum details for public.order_status" });
     expect(screen.getByTestId("locate-request")).toHaveTextContent("none");
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "no-matching-tables" } });
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     fireEvent.click(within(details).getByRole("button", { name: "Locate archive.orders in diagram" }));
     expect(screen.getByRole("region", { name: "Navigation canvas" })).toBeVisible();
     expect(screen.getByRole("combobox", { name: "Search schema" })).toHaveValue("");
@@ -1807,7 +1808,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     await waitFor(() => expect(within(navigation).getByRole("button", { name: "Order fulfillment" })).toBeEnabled());
     expect(within(navigation).queryByRole("button", { name: "Other database view" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "orders" } });
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     fireEvent.click(within(navigation).getByRole("button", { name: "Order fulfillment" }));
     expect(screen.getByRole("region", { name: "Navigation canvas" })).toBeVisible();
     expect(screen.getByTestId("canvas-view")).toHaveTextContent("Order fulfillment");
@@ -1885,7 +1886,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
   it("retains the same canvas and preflight filter across round trips", async () => {
     await mount(); fireEvent.click(screen.getByRole("button", { name: "Load navigation fixture" }));
     const canvas = screen.getByRole("region", {name: "Navigation canvas"});
-    fireEvent.click(screen.getByRole("button", {name: "Structure preflight"}));
+    chooseStructureTool("Structure preflight");
     const search = await screen.findByRole("searchbox", {name: "Search findings"});
     fireEvent.change(search,{target:{value:"orders"}});
     expect(canvas).toBeInTheDocument(); expect(canvas).not.toBeVisible();
@@ -1903,7 +1904,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     pickOrders();
     expect(screen.getByRole("region", { name: "Navigation canvas" })).toBeVisible();
     expect(screen.getByTestId("locate-request")).toHaveTextContent("public.orders");
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     expect(screen.queryByRole("region", { name: "Navigation canvas" })).not.toBeInTheDocument();
     pickOrders();
     expect(screen.getByRole("region", { name: "Navigation canvas" })).toBeVisible();

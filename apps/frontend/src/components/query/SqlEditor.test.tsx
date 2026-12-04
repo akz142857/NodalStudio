@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { completionStatus, currentCompletions, startCompletion } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqlEditor } from "./SqlEditor";
 import type { DatabaseSnapshot } from "../../platform";
+import { reportSnapshot } from "../../test/schema-report-fixture";
 
 const writeText = vi.fn<(text: string) => Promise<void>>();
 const readText = vi.fn<() => Promise<string>>();
@@ -115,4 +117,53 @@ describe("SQL editor editing menu", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to format");
     expect(view.state.doc.toString()).toBe("select 'unterminated");
   });
+});
+
+it("keeps the CodeMirror view, cursor and undo stack when the completion catalog refreshes", () => {
+  const props = { value: "SELECT id", onChange: vi.fn(), onRun: vi.fn(), onStop: vi.fn(), executing: false, disabled: false };
+  const panel = render(<SqlEditor {...props} snapshot={reportSnapshot} />);
+  const host = panel.container.querySelector<HTMLElement>(".cm-editor")!;
+  const editor = EditorView.findFromDOM(host)!;
+  act(() => {
+    editor.dispatch({ changes: { from: 9, insert: " FROM public.orders" }, selection: { anchor: 12 }, userEvent: "input.type" });
+  });
+  const before = editor.state.doc.toString();
+  panel.rerender(<SqlEditor {...props} snapshot={{ ...reportSnapshot, id: "refreshed-catalog" }} />);
+  expect(EditorView.findFromDOM(panel.container.querySelector<HTMLElement>(".cm-editor")!)).toBe(editor);
+  expect(editor.state.selection.main.anchor).toBe(12);
+  expect(editor.state.doc.toString()).toBe(before);
+  act(() => { expect(undo(editor)).toBe(true); });
+  expect(editor.state.doc.toString()).toBe("SELECT id");
+});
+
+it("keeps explicit autocompletion active without reconfiguring across clause switches and catalog refreshes", async () => {
+  const props = { value: "SELECT * FROM public.orders WHERE ", onChange: vi.fn(), onRun: vi.fn(), onStop: vi.fn(), executing: false, disabled: false };
+  const panel = render(<SqlEditor {...props} snapshot={reportSnapshot} />);
+  const host = panel.container.querySelector<HTMLElement>(".cm-editor")!;
+  const editor = EditorView.findFromDOM(host)!;
+
+  act(() => {
+    editor.focus();
+    editor.dispatch({ selection: { anchor: editor.state.doc.length } });
+    startCompletion(editor);
+  });
+  await waitFor(() => expect(completionStatus(editor.state)).toBe("active"));
+  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("total");
+
+  const dispatchSpy = vi.spyOn(editor, "dispatch");
+  // Move cursor from WHERE clause to FROM clause and refresh snapshot metadata:
+  // completionConfig must NOT be reconfigured (which would reset CompletionState and disable popup for 100ms).
+  act(() => {
+    editor.dispatch({ selection: { anchor: "SELECT * FROM ".length } });
+    startCompletion(editor);
+  });
+  await waitFor(() => expect(completionStatus(editor.state)).toBe("active"));
+  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("orders");
+
+  const callsBeforeRerender = dispatchSpy.mock.calls.length;
+  panel.rerender(<SqlEditor {...props} snapshot={{ ...reportSnapshot, id: "refreshed-same-dialect" }} />);
+  // Snapshot refresh reconfigures dropConfig only, keeping active completion intact without dropping to pending/null.
+  expect(completionStatus(editor.state)).toBe("active");
+  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("orders");
+  expect(dispatchSpy.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeRerender);
 });

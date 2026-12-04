@@ -13,6 +13,7 @@ import type {
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { ColumnNameClue, DiscoveryCandidate, LocalPath } from "../../graph/business-discovery";
 import { objectId } from "../../graph/business-discovery";
+import type { PersonalAlias } from "../../platform/search-aliases";
 import type { DraftContext } from "./query-context";
 import type { AgentTaskKind } from "./query-agent-router";
 import type { ExecutionResultRef } from "./query-result-store";
@@ -78,6 +79,10 @@ export interface AgentTurn {
   /** SQL drafting context & preview/send state (managed in store so unmount does not lose preview). */
   draftContext?: DraftContext;
   draftGoalBrief?: string;
+  privateAliases?: readonly PersonalAlias[];
+  personalAliasUsed?: boolean;
+  localContextUsed?: boolean;
+  localContextTables?: string[];
   clarificationMessage?: string;
   clarificationChoices?: { key: ObjectKey; reason: string }[];
   blockedReason?: string;
@@ -87,6 +92,7 @@ export interface AgentTurn {
     phase: RemotePhase;
     requestId?: string;
     preview?: DiscoveryPreview;
+    requestText?: string;
     errorMessage?: string;
     errorCode?: string;
     metrics?: DiscoveryResult["metrics"];
@@ -105,8 +111,10 @@ export interface AgentSession {
   bindingKey: string;
   activeTopic?: string;
   pinnedContext?: DraftContext;
+  pinnedPrivateAliases?: readonly PersonalAlias[];
   domainId: string;
   autoSendApproved?: boolean;
+  useLocalContext?: boolean;
   activeTurnId?: string;
   turns: AgentTurn[];
 }
@@ -122,7 +130,13 @@ export function computeSessionBindingKey(
   snapshot: DatabaseSnapshot,
   settings: EffectiveSettings,
   semantics: SemanticBundle,
+  personalAliases?: readonly PersonalAlias[],
 ): string {
+  const aliasFingerprint = personalAliases?.length
+    ? personalAliases
+      .map((alias) => `${alias.recordKey}:${alias.normalizedAlias}:${alias.tableKey}:${alias.enabled ? 1 : 0}`)
+      .sort()
+    : [];
   return JSON.stringify([
     snapshot.id,
     snapshot.sourceId,
@@ -132,6 +146,7 @@ export function computeSessionBindingKey(
     semantics.logicalRelationships,
     semantics.domainGroups,
     semantics.knowledge,
+    aliasFingerprint,
   ]);
 }
 
@@ -308,9 +323,11 @@ export class QueryAgentStore {
     this.notify();
   }
 
-  setPinnedContext(sourceId: string, pinnedContext: DraftContext | undefined) {
+  setPinnedContext(sourceId: string, pinnedContext: DraftContext | undefined, aliases?: readonly PersonalAlias[]) {
     const session = this.getOrCreateSession(sourceId);
-    this.sessions.set(sourceId, { ...session, pinnedContext });
+    const keys = new Set(pinnedContext?.tables.map(objectId));
+    const pinnedPrivateAliases = (aliases ?? session.pinnedPrivateAliases)?.filter((alias) => keys.has(alias.tableKey));
+    this.sessions.set(sourceId, { ...session, pinnedContext, pinnedPrivateAliases });
     this.notify();
   }
 
@@ -325,6 +342,13 @@ export class QueryAgentStore {
     const session = this.getOrCreateSession(sourceId);
     if (Boolean(session.autoSendApproved) === autoSendApproved) return;
     this.sessions.set(sourceId, { ...session, autoSendApproved });
+    this.notify();
+  }
+
+  setUseLocalContext(sourceId: string, useLocalContext: boolean) {
+    const session = this.getOrCreateSession(sourceId);
+    if ((session.useLocalContext !== false) === useLocalContext) return;
+    this.sessions.set(sourceId, { ...session, useLocalContext });
     this.notify();
   }
 
@@ -366,8 +390,9 @@ export class QueryAgentStore {
     turnId: string;
     input: DiscoveryInput;
     autoSend?: boolean;
+    aliasRedacted?: boolean;
   }): Promise<DiscoveryPreview | undefined> {
-    const { platform, snapshot, settings, sourceId, turnId, input, autoSend = false } = params;
+    const { platform, snapshot, settings, sourceId, turnId, input, autoSend = false, aliasRedacted } = params;
     const session = this.sessions.get(sourceId);
     const turn = session?.turns.find((t) => t.turnId === turnId);
     if (!session || !turn) return undefined;
@@ -382,6 +407,7 @@ export class QueryAgentStore {
     this.updateTurn(sourceId, turnId, (current) => ({
       ...current,
       attemptId,
+      personalAliasUsed: current.personalAliasUsed || aliasRedacted,
       remote: { phase: "preparing" },
     }));
 
@@ -425,10 +451,10 @@ export class QueryAgentStore {
       this.updateTurn(sourceId, turnId, (current) => ({
         ...current,
         status: "awaiting_action",
-        remote: { phase: "preview_ready", requestId: preview.requestId, preview },
+        remote: { phase: "preview_ready", requestId: preview.requestId, preview, requestText: input.task.question },
         trace: [...current.trace, { stage: "prepare_remote", count: preview.context.tables.length, durationMs, reasonCode: "preview_ready" }],
       }));
-      if (autoSend) {
+      if (autoSend && !turn.personalAliasUsed && !aliasRedacted) {
         void this.confirmAndSendPreview({ platform, snapshot, sourceId, turnId });
       }
       return preview;
@@ -517,7 +543,7 @@ export class QueryAgentStore {
         ...current,
         sqlDraft,
         status: sqlDraft?.clarification.length ? "needs_clarification" : "answered",
-        remote: { phase: "done", requestId: undefined, preview, metrics: result.metrics },
+        remote: { phase: "done", requestId: undefined, preview, requestText: current.remote.requestText, metrics: result.metrics },
         trace: [...current.trace, { stage: "send_remote", count: result.metrics?.httpAttempts ?? 1, durationMs, reasonCode: sqlDraft?.sql ? "sql_draft_ready" : "clarification_needed" }],
       }));
       return result;
@@ -528,7 +554,7 @@ export class QueryAgentStore {
       this.updateTurn(sourceId, turnId, (current) => ({
         ...current,
         status: "failed",
-        remote: { phase: "failed", preview, errorMessage, errorCode: "send_failed" },
+        remote: { phase: "failed", preview, requestText: current.remote.requestText, errorMessage, errorCode: "send_failed" },
         trace: [...current.trace, { stage: "send_remote", count: 0, durationMs, reasonCode: "send_failed" }],
       }));
       return undefined;

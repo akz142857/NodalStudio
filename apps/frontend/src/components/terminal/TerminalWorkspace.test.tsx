@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
 import { defaultAppSettings } from "../../platform/settings-defaults";
+import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
 import { TerminalWorkspace } from "./TerminalWorkspace";
 import type { TerminalWorkspaceProps } from "./TerminalWorkspace";
 
@@ -145,6 +146,52 @@ afterEach(() => {
 });
 
 describe("TerminalWorkspace", () => {
+  it("keeps tab navigation out of WebKit composition even when isComposing is false", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api } = createMockTerminalApi();
+      const { container } = render(<Harness api={api} />);
+      await screen.findByRole("tab");
+      fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+      const [first, second] = await screen.findAllByRole("tab");
+      const host = container.querySelector(".terminal-xterm-host")!;
+      host.innerHTML = '<div class="xterm"><textarea></textarea><div class="composition-view active"></div></div>';
+      const input = host.querySelector("textarea")!;
+      input.focus();
+      const chord = { key: "1", code: "Digit1", ctrlKey: true };
+      expect(fireEvent.keyDown(input, { ...chord, keyCode: 229 })).toBe(true);
+      expect(fireEvent.keyDown(input, chord)).toBe(true);
+      expect(second).toHaveAttribute("aria-selected", "true");
+      host.querySelector(".composition-view")!.classList.remove("active");
+      expect(fireEvent.keyDown(input, chord)).toBe(false);
+      expect(first).toHaveAttribute("aria-selected", "true");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("lets the agent terminal search input confirm or cancel the IME first", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      render(<AgentSessionTerminal terminalApi={api} tool="codex" cwd="/tmp/agent-test" visible />);
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+      act(() => {
+        keyboardHandlers.at(-1)?.(new KeyboardEvent("keydown", { key: "f", metaKey: true, cancelable: true }));
+      });
+      const find = screen.getByRole("textbox");
+      expect(fireEvent.keyDown(find, { key: "Enter", isComposing: true })).toBe(true);
+      expect(fireEvent.keyDown(find, { key: "Escape", keyCode: 229 })).toBe(true);
+      expect(find).toBeInTheDocument();
+      expect(fireEvent.keyDown(find, { key: "Escape" })).toBe(false);
+      expect(find).not.toBeInTheDocument();
+    } finally {
+      platform.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("spawns exactly one new tab for each routed shortcut in the visible workspace", async () => {
     const { api, mocks } = createMockTerminalApi();
     const { container, rerender } = render(<Harness api={api} />);

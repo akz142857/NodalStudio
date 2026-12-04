@@ -62,6 +62,21 @@ describe("diagram export", () => {
     expect(result.svg).toContain("translate(82 166)");
   });
 
+  it("localizes the title, relationship legend, and incomplete comparison in the exported SVG", () => {
+    const result = captureDiagramSvg({ ...diagramFixture(), snapshot: diagramAfter, changeSet: diagramChangeSet, locale: "zh-CN" });
+    const svg = new DOMParser().parseFromString(result.svg, "image/svg+xml");
+    expect(svg.querySelector("title")?.textContent).toBe(`${diagramAfter.database.name} · 关系图`);
+    expect(svg.querySelector("desc")?.textContent).toContain("比较方向为变更前 → 变更后");
+    const content = svg.documentElement.textContent;
+    expect(content).toContain("1 张表 · 全部表 · 快照 diagram-afte");
+    expect(content).toContain("物理外键");
+    expect(content).toContain("逻辑关系");
+    expect(content).toContain("推断候选 · 非数据库约束");
+    expect(content).toContain("− 删除 · 变更前");
+    expect(content).toContain("变更前 不可用 → 变更后 diagram-afte");
+    expect(content).toContain("变更前快照不可用，无法显示已删除对象");
+  });
+
   it("collects table detail in separate batches without duplicating relationships or accepting incomplete output", () => {
     const fixture = diagramFixture();
     const first = fixture.root.querySelector<HTMLElement>(".table-node")!;

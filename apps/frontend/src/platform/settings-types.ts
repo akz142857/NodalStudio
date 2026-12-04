@@ -108,6 +108,8 @@ export interface AppSettings {
   };
   privacy: {
     offlineMode: boolean;
+    localAdaptation: boolean;
+    localSemanticSearch: boolean;
     diagnosticsEnabled: boolean;
     crashReportsEnabled: boolean;
     logLevel: LogLevel;

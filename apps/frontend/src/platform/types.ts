@@ -829,6 +829,7 @@ export type QueryErrorKind =
   | "internal";
 
 export interface ExecuteReadonlyQueryInput {
+  adaptationSnapshotId?: string;
   queryId: string;
   sourceId: string;
   sql: string;
@@ -1115,6 +1116,7 @@ export interface NodalStudioPlatform {
   runDiscovery(requestId: string): Promise<import("./discovery-types").DiscoveryResult>;
   cancelDiscovery(requestId: string): Promise<void>;
   getChangeReview(sourceId: string, query?: import("./change-review-types").ChangeReviewQuery): Promise<import("./change-review-types").ChangeReviewWorkspace>;
+  getChangeReviewSummary(sourceId: string): Promise<import("./change-review-types").ChangeReviewSummary>;
   applyChangeReview(input: import("./change-review-types").ChangeReviewRequest, query?: import("./change-review-types").ChangeReviewQuery): Promise<import("./change-review-types").ChangeReviewWorkspace>;
   prepareKnowledgeDraft(input: import("./knowledge-types").KnowledgeDraftInput): Promise<import("./knowledge-types").KnowledgeDraft>;
   confirmKnowledgeDraft(id: string, text: string): Promise<ObjectAnnotation>;

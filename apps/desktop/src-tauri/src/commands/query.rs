@@ -120,11 +120,27 @@ pub(crate) async fn execute_readonly_query(
     input: ExecuteReadonlyQueryInput,
     state: State<'_, AppState>,
     project_handoff: Option<crate::code_view::QueryHandoff>,
+    adaptation_snapshot_id: Option<Uuid>,
     on_registered: Option<tauri::ipc::JavaScriptChannelId>,
     webview: tauri::Webview,
 ) -> Result<QueryExecutionResult, QueryCommandError> {
+    let app = webview.app_handle().clone();
+    let adaptation = app.state::<local_adaptation::LocalAdaptation>();
+    let observation = adaptation_snapshot_id
+        .filter(|_| !input.table_browse)
+        .zip(adaptation.generation())
+        .map(|(snapshot_id, generation)| {
+            (input.source_id, snapshot_id, input.sql.clone(), generation)
+        });
     let on_registered = on_registered.map(|channel| channel.channel_on(webview));
-    run_readonly_query_with_handoff(input, &state, on_registered, project_handoff).await
+    let result =
+        run_readonly_query_with_handoff(input, &state, on_registered, project_handoff).await;
+    if result.is_ok()
+        && let Some((source_id, snapshot_id, sql, generation)) = observation
+    {
+        local_adaptation::sql_usage::capture(&app, source_id, snapshot_id, sql, generation);
+    }
+    result
 }
 
 #[tauri::command]

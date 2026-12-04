@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
+import type { CodeFileOpenRequest } from "../../platform/code-review";
 import {
   collectPaneIds,
   findAdjacentPane,
@@ -42,6 +43,7 @@ export interface TerminalWorkspaceState {
   renamingTabId: string | undefined;
   searchPaneId: string | undefined;
   createTab: (options?: CreateTabOptions) => { tabId: string; paneId: string };
+  openMarkdownTab: (fromTabId: string, paneId: string, document: CodeFileOpenRequest) => void;
   selectTab: (tabId: string) => void;
   cycleTab: (delta: 1 | -1) => void;
   splitPane: (
@@ -97,6 +99,7 @@ export function createTerminalStore() {
         restartNonce: 0,
       };
       const tab: TerminalTabModel = {
+        kind: "terminal",
         id: tabId,
         customTitle: options?.customTitle?.trim() || undefined,
         pinned: false,
@@ -112,6 +115,30 @@ export function createTerminalStore() {
         renamingTabId: undefined,
       }));
       return { tabId, paneId };
+    },
+
+    openMarkdownTab(fromTabId, paneId, document) {
+      set((state) => {
+        if (state.activeTabId !== fromTabId || !state.panes[paneId]) return state;
+        const existing = state.tabs.find((tab) => tab.kind === "markdown"
+          && tab.document.projectId === document.projectId && tab.document.path === document.path);
+        const preview: TerminalTabModel = {
+          ...existing,
+          kind: "markdown",
+          id: existing?.id ?? makeId("markdown"),
+          pinned: existing?.pinned ?? false,
+          color: existing?.color ?? "none",
+          createdAt: existing?.createdAt ?? Date.now(),
+          returnTabId: fromTabId,
+          document,
+        };
+        const tabs = state.tabs.map((tab) => {
+          if (tab.id === preview.id) return preview;
+          return tab.id === fromTabId && tab.kind === "terminal" ? { ...tab, activePaneId: paneId } : tab;
+        });
+        if (!existing) tabs.push(preview);
+        return { tabs, activeTabId: preview.id, searchPaneId: undefined };
+      });
     },
 
     selectTab(tabId) {
@@ -145,7 +172,7 @@ export function createTerminalStore() {
     splitPane(tabId, targetPaneId, side, options) {
       const state = get();
       const tab = state.tabs.find((item) => item.id === tabId);
-      if (!tab) return undefined;
+      if (tab?.kind !== "terminal") return undefined;
       const sourcePane = state.panes[targetPaneId];
       const newPaneId = makeId("pane");
       const splitId = makeId("split");
@@ -170,7 +197,7 @@ export function createTerminalStore() {
       set((current) => ({
         panes: { ...current.panes, [newPaneId]: newPane },
         tabs: current.tabs.map((item) =>
-          item.id === tabId
+          item.id === tabId && item.kind === "terminal"
             ? { ...item, root: nextRoot, activePaneId: newPaneId, zoomedPaneId: undefined }
             : item,
         ),
@@ -184,6 +211,7 @@ export function createTerminalStore() {
       const tabIndex = state.tabs.findIndex((item) => item.id === tabId);
       if (tabIndex < 0) return [];
       const tab = state.tabs[tabIndex];
+      if (tab.kind !== "terminal") return [];
       const pane = state.panes[paneId];
       const sessionIds = pane?.sessionId ? [pane.sessionId] : [];
       const removed = removePaneFromTree(tab.root, paneId);
@@ -218,7 +246,7 @@ export function createTerminalStore() {
       set({
         panes: nextPanes,
         tabs: state.tabs.map((item) =>
-          item.id === tabId
+          item.id === tabId && item.kind === "terminal"
             ? {
                 ...item,
                 root: removed.nextRoot!,
@@ -239,7 +267,7 @@ export function createTerminalStore() {
       const tab = state.tabs[tabIndex];
       if (tab.pinned && !options?.includePinned) return [];
 
-      const paneIds = collectPaneIds(tab.root);
+      const paneIds = tab.kind === "terminal" ? collectPaneIds(tab.root) : [];
       const sessionIds: string[] = [];
       const nextPanes = { ...state.panes };
       for (const paneId of paneIds) {
@@ -249,9 +277,10 @@ export function createTerminalStore() {
       }
 
       const nextTabs = state.tabs.filter((item) => item.id !== tabId);
+      const returnTab = tab.kind === "markdown" ? nextTabs.find((item) => item.id === tab.returnTabId) : undefined;
       const nextActiveTabId =
         state.activeTabId === tabId
-          ? nextTabs[Math.min(tabIndex, nextTabs.length - 1)]?.id
+          ? (returnTab ?? nextTabs[Math.min(tabIndex, nextTabs.length - 1)])?.id
           : state.activeTabId;
 
       set({
@@ -282,6 +311,7 @@ export function createTerminalStore() {
           nextTabs.push(tab);
           continue;
         }
+        if (tab.kind !== "terminal") continue;
         for (const paneId of collectPaneIds(tab.root)) {
           removedPaneIds.add(paneId);
           const sessionId = nextPanes[paneId]?.sessionId;
@@ -358,7 +388,7 @@ export function createTerminalStore() {
     setActivePane(tabId, paneId) {
       set((state) => ({
         tabs: state.tabs.map((tab) =>
-          tab.id === tabId && tab.activePaneId !== paneId
+          tab.id === tabId && tab.kind === "terminal" && tab.activePaneId !== paneId
             ? { ...tab, activePaneId: paneId }
             : tab,
         ),
@@ -368,12 +398,12 @@ export function createTerminalStore() {
     focusAdjacentPane(direction) {
       const state = get();
       const tab = state.tabs.find((item) => item.id === state.activeTabId);
-      if (!tab || tab.zoomedPaneId) return undefined;
+      if (tab?.kind !== "terminal" || tab.zoomedPaneId) return undefined;
       const nextPaneId = findAdjacentPane(tab.root, tab.activePaneId, direction);
       if (!nextPaneId) return undefined;
       set({
         tabs: state.tabs.map((item) =>
-          item.id === tab.id ? { ...item, activePaneId: nextPaneId } : item,
+          item.id === tab.id && item.kind === "terminal" ? { ...item, activePaneId: nextPaneId } : item,
         ),
       });
       return nextPaneId;
@@ -382,7 +412,7 @@ export function createTerminalStore() {
     toggleZoomPane(tabId, paneId) {
       set((state) => ({
         tabs: state.tabs.map((tab) => {
-          if (tab.id !== tabId) return tab;
+          if (tab.id !== tabId || tab.kind !== "terminal") return tab;
           if (collectPaneIds(tab.root).length <= 1) return { ...tab, zoomedPaneId: undefined };
           return {
             ...tab,
@@ -396,7 +426,7 @@ export function createTerminalStore() {
     setSplitRatio(tabId, splitId, ratio) {
       set((state) => ({
         tabs: state.tabs.map((tab) =>
-          tab.id === tabId
+          tab.id === tabId && tab.kind === "terminal"
             ? { ...tab, root: updateSplitRatioInTree(tab.root, splitId, ratio) }
             : tab,
         ),

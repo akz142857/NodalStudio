@@ -4,6 +4,7 @@ import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useResolvedTheme } from "../../design-system/theme";
 import { useI18n } from "../../i18n";
+import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { OpsPlatform } from "../../platform/ops";
 import type { TerminalSettings } from "../../platform/settings-types";
@@ -13,11 +14,13 @@ import { stripTerminalControlChars } from "../agents/renderer";
 import { IconButton } from "../IconButton";
 import { tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
+import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
+import { hasActiveTerminalComposition } from "./terminal-input";
 import { terminalPresetTheme } from "./terminal-theme";
 import { collectPaneIds } from "./terminal-tree";
 import type {
@@ -43,6 +46,7 @@ export interface TerminalWorkspaceProps {
   settings?: TerminalSettings;
   activeProjectName?: string;
   codeNavigation?: TerminalCodeNavigation;
+  codeReview?: Pick<CodeReviewPlatform, "file">;
   onSendToAgent?: (prompt: string, notice?: string) => void;
   openRequest?: TerminalOpenRequest;
   onConsumeOpenRequest?: (id: number) => void;
@@ -64,6 +68,7 @@ export function TerminalWorkspace({
   settings = DEFAULT_TERMINAL_SETTINGS,
   activeProjectName,
   codeNavigation,
+  codeReview,
   onSendToAgent,
   openRequest,
   onConsumeOpenRequest,
@@ -77,7 +82,7 @@ export function TerminalWorkspace({
   const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
   const panes = useTerminalStore(store, (state) => state.panes);
   const activeTab = tabs.find((tab) => tab.id === activeTabId);
-  const activePane = activeTab ? panes[activeTab.activePaneId] : undefined;
+  const activePane = activeTab?.kind === "terminal" ? panes[activeTab.activePaneId] : undefined;
   const remotePane = Boolean(activePane?.sshHostId || activePane?.sessionKind === "ssh");
   const palette = terminalPresetTheme(settings.palette);
   const colorMode = useResolvedTheme();
@@ -150,7 +155,7 @@ export function TerminalWorkspace({
 
     if (sanitizedCommand) {
       const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
-      const currentPane = currentTab ? state.panes[currentTab.activePaneId] : undefined;
+      const currentPane = currentTab?.kind === "terminal" ? state.panes[currentTab.activePaneId] : undefined;
       const effectiveCwd = currentPane?.cwd ?? currentPane?.requestedCwd;
       const canReuseActivePane = Boolean(
         currentPane
@@ -182,7 +187,7 @@ export function TerminalWorkspace({
     if (sanitizedCommand) {
       const nextState = store.getState();
       const createdTab = nextState.tabs.find((tab) => tab.id === nextState.activeTabId);
-      if (createdTab) {
+      if (createdTab?.kind === "terminal") {
         queueMicrotask(() => {
           setPendingCommand({
             paneId: createdTab.activePaneId,
@@ -211,7 +216,7 @@ export function TerminalWorkspace({
       const controller = controllersRef.current.get(pendingCommand.paneId);
       const state = store.getState();
       const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
-      const stillActive = currentTab?.activePaneId === pendingCommand.paneId;
+      const stillActive = currentTab?.kind === "terminal" && currentTab.activePaneId === pendingCommand.paneId;
 
       if (controller && stillActive) {
         const delivered = controller.pasteCommand
@@ -314,7 +319,7 @@ export function TerminalWorkspace({
       const state = store.getState();
       if (inSplit && state.activeTabId) {
         const activeTab = state.tabs.find((item) => item.id === state.activeTabId);
-        if (activeTab) {
+        if (activeTab?.kind === "terminal") {
           state.splitPane(activeTab.id, activeTab.activePaneId, "right", {
             sshHostId: hostId,
             sshHostName: hostName,
@@ -357,7 +362,7 @@ export function TerminalWorkspace({
     (tabId: string, paneId: string) => {
       const state = store.getState();
       const tab = state.tabs.find((item) => item.id === tabId);
-      if (!tab) return;
+      if (tab?.kind !== "terminal") return;
       const paneIds = collectPaneIds(tab.root);
       if (paneIds.length === 1 && tab.pinned) {
         showToast(t("terminal.pinnedCloseGuard"));
@@ -386,15 +391,15 @@ export function TerminalWorkspace({
   const handleCloseActive = useCallback(() => {
     const state = store.getState();
     const tab = state.tabs.find((item) => item.id === state.activeTabId);
-    if (!tab) return;
-    handleClosePane(tab.id, tab.activePaneId);
-  }, [handleClosePane, store]);
+    if (tab?.kind === "terminal") handleClosePane(tab.id, tab.activePaneId);
+    if (tab?.kind === "markdown") handleCloseTab(tab.id);
+  }, [handleClosePane, handleCloseTab, store]);
 
   const handlePaneExit = useCallback(
     (tabId: string, paneId: string, exitCode: number | null, livedMs: number) => {
       const state = store.getState();
       const tab = state.tabs.find((item) => item.id === tabId);
-      if (!tab) return;
+      if (tab?.kind !== "terminal") return;
       const isSolePane = collectPaneIds(tab.root).length === 1;
       // Keep the pane open only for pinned single-pane tabs or immediate startup crashes
       // (non-zero exit within 1.5s of spawn). Interactive `exit` / Ctrl+D closes immediately
@@ -450,7 +455,7 @@ export function TerminalWorkspace({
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (!visible || event.defaultPrevented || event.isComposing) return;
+      if (!visible || event.defaultPrevented || event.isComposing || event.keyCode === 229 || hasActiveTerminalComposition(event.target)) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const apple = usesAppleKeyboard();
@@ -488,7 +493,7 @@ export function TerminalWorkspace({
       onCloseActive: () => handleCloseActive(),
       onSplit: (paneId, side) => {
         const state = store.getState();
-        const tab = state.tabs.find((item) => collectPaneIds(item.root).includes(paneId));
+        const tab = state.tabs.find((item) => item.kind === "terminal" && collectPaneIds(item.root).includes(paneId));
         if (!tab) return;
         void handleSplitPane(tab.id, paneId, side);
       },
@@ -506,7 +511,7 @@ export function TerminalWorkspace({
       },
       onToggleZoom: (paneId) => {
         const state = store.getState();
-        const tab = state.tabs.find((item) => collectPaneIds(item.root).includes(paneId));
+        const tab = state.tabs.find((item) => item.kind === "terminal" && collectPaneIds(item.root).includes(paneId));
         if (!tab) return;
         store.getState().toggleZoomPane(tab.id, paneId);
       },
@@ -594,15 +599,15 @@ export function TerminalWorkspace({
         }
         onSplitRight={() => {
           const tab = store.getState().tabs.find((item) => item.id === activeTabId);
-          if (tab) void handleSplitPane(tab.id, tab.activePaneId, "right");
+          if (tab?.kind === "terminal") void handleSplitPane(tab.id, tab.activePaneId, "right");
         }}
         onSplitDown={() => {
           const tab = store.getState().tabs.find((item) => item.id === activeTabId);
-          if (tab) void handleSplitPane(tab.id, tab.activePaneId, "down");
+          if (tab?.kind === "terminal") void handleSplitPane(tab.id, tab.activePaneId, "down");
         }}
         onOpenSearch={() => {
           const tab = store.getState().tabs.find((item) => item.id === activeTabId);
-          if (tab) store.getState().setSearchPaneId(tab.activePaneId);
+          if (tab?.kind === "terminal") store.getState().setSearchPaneId(tab.activePaneId);
         }}
       />
 
@@ -629,6 +634,12 @@ export function TerminalWorkspace({
         ) : (
           tabs.map((tab) => {
             const tabVisible = visible && tab.id === activeTabId;
+            if (tab.kind === "markdown") return (
+              <div key={tab.id} role="tabpanel" className="terminal-tab-panel" hidden={tab.id !== activeTabId}>
+                {codeReview && <TerminalMarkdownPreview api={codeReview} document={tab.document} visible={tabVisible}
+                  onOpenInCode={codeNavigation?.open} />}
+              </div>
+            );
             const paneIds = collectPaneIds(tab.root);
             const isSplit = paneIds.length > 1;
             return (
@@ -660,6 +671,7 @@ export function TerminalWorkspace({
                         isZoomed={tab.zoomedPaneId === pane.paneId}
                         searchOpen={searchPaneId === pane.paneId}
                         codeNavigation={codeNavigation}
+                        onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
                         onSendToAgent={onSendToAgent}
                         hostActions={hostActions}
                         registerController={registerController}
@@ -743,7 +755,7 @@ export function TerminalWorkspace({
           tab={menuTab}
           canCloseOthers={canCloseOthers}
           onSplit={(side) => {
-            void handleSplitPane(menuTab.id, menuTab.activePaneId, side);
+            if (menuTab.kind === "terminal") void handleSplitPane(menuTab.id, menuTab.activePaneId, side);
           }}
           onTogglePin={() => store.getState().togglePinTab(menuTab.id)}
           onCopyTabId={() => {

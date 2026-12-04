@@ -30,6 +30,8 @@
 .canvas-command-dock button:hover:not(:disabled) { background: var(--ds-hover); }
 .canvas-command-dock button:active:not(:disabled) { background: var(--ds-selected-control); }
 .canvas-command-dock button[aria-expanded="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
+.canvas-command-dock .canvas-command-box-select { white-space: nowrap; }
+.canvas-command-dock .canvas-command-box-select[aria-pressed="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
 .canvas-command-dock button:disabled { opacity: .4; cursor: default; }
 .canvas-command-dock svg { flex: none; width: var(--ds-icon-size); height: var(--ds-icon-size); }
 .canvas-command-grip { display: grid; place-items: center; flex: none; width: 28px; min-height: 32px; border-radius: var(--ds-radius-control); color: var(--ds-secondary); cursor: grab; touch-action: none; user-select: none; }

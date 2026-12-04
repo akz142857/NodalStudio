@@ -3,6 +3,11 @@ import type { Terminal } from "@xterm/xterm";
 const MAX_INPUT_BATCH = 32 * 1024;
 const encoder = new TextEncoder();
 
+/** WebKit can report an ordinary key while xterm still displays marked text. */
+export function hasActiveTerminalComposition(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(".xterm")?.querySelector(".composition-view.active"));
+}
+
 export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">, apple: boolean, write: (data: string) => void) {
   let modifiedReturn = false;
   // xterm commits pending IME text before onKey, then emits the key's bytes via onData.

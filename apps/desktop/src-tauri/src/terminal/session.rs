@@ -122,7 +122,7 @@ pub(crate) struct PtySession {
     flow: Arc<FlowControl>,
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
-    _ssh_resources: Option<super::SshTerminalResources>,
+    ssh_resources: Option<super::SshTerminalResources>,
     #[cfg(all(unix, not(feature = "mac-app-store")))]
     _zsh_startup: Option<tempfile::TempDir>,
 }
@@ -261,7 +261,7 @@ impl PtySession {
             flow,
             closed: AtomicBool::new(false),
             reaped,
-            _ssh_resources: ssh_resources,
+            ssh_resources,
             #[cfg(all(unix, not(feature = "mac-app-store")))]
             _zsh_startup: zsh_startup,
         });
@@ -480,6 +480,30 @@ impl PtySession {
             crate::file_access::is_same_or_descendant(root, &normalized_target)
                 || crate::file_access::is_same_or_descendant(&normalized_target, root)
         })
+    }
+
+    pub(super) fn resolve_link_path(&self, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+        if self.ssh_resources.is_some() || self.closed.load(Ordering::Acquire) || self.is_reaped() {
+            return None;
+        }
+        #[cfg(feature = "mac-app-store")]
+        let home = self.terminal_home.as_deref()?;
+        #[cfg(not(feature = "mac-app-store"))]
+        let home = &self
+            .terminal_home
+            .clone()
+            .unwrap_or_else(super::shell::resolve_home_dir);
+        let path = super::links::resolve_path(raw, cwd, home)?;
+        #[cfg(feature = "mac-app-store")]
+        if !crate::file_access::is_same_or_descendant(&path, home)
+            && !self
+                .authorized_roots
+                .iter()
+                .any(|root| crate::file_access::is_same_or_descendant(&path, root))
+        {
+            return None;
+        }
+        Some(path)
     }
 
     fn release_access_guards(&self) {

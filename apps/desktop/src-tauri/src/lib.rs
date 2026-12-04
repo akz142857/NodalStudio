@@ -92,6 +92,11 @@ mod export_file;
 mod git_readiness;
 mod github_releases;
 mod knowledge;
+mod local_adaptation;
+mod local_semantic_index;
+mod local_semantic_neural;
+mod local_semantic_pack;
+mod local_sqlite_cache;
 mod ontology;
 mod postgres_export;
 mod purchase;
@@ -2493,8 +2498,24 @@ pub fn run() {
             .map_err(std::io::Error::other)?;
             let store =
                 tauri::async_runtime::block_on(LocalSnapshotStore::open_path(database_path))?;
-            let initial_offline = tauri::async_runtime::block_on(effective_settings(&store, None))
+            let initial_settings = tauri::async_runtime::block_on(effective_settings(&store, None));
+            let initial_offline = initial_settings
+                .as_ref()
                 .is_ok_and(|settings| settings.app.privacy.offline_mode);
+            let adaptation_enabled = initial_settings
+                .as_ref()
+                .is_ok_and(|settings| settings.app.privacy.local_adaptation);
+            let semantic_enabled = initial_settings
+                .as_ref()
+                .is_ok_and(|settings| settings.app.privacy.local_semantic_search);
+            app.manage(local_adaptation::LocalAdaptation::new(
+                &cache_dir,
+                adaptation_enabled,
+            ));
+            app.manage(local_semantic_index::LocalSemanticIndex::new(
+                &cache_dir,
+                semantic_enabled,
+            ));
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
             sessions.start_reaper();
@@ -2512,6 +2533,23 @@ pub fn run() {
             purchase::start(app.handle().clone());
             connection_sync::folder::start(app.handle().clone());
             ops::start_autoconnect_tunnels(app.handle());
+            local_semantic_pack::start_background_download(app.handle().clone());
+            let idle_reaper_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_mins(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if let Some(semantic_index) =
+                        idle_reaper_app.try_state::<local_semantic_index::LocalSemanticIndex>()
+                    {
+                        semantic_index.unload_neural_if_idle(
+                            local_semantic_neural::DEFAULT_IDLE_UNLOAD_DURATION,
+                        );
+                    }
+                }
+            });
             #[cfg(not(mobile))]
             startup_window::show_main_window(app)?;
             Ok(())
@@ -2587,6 +2625,7 @@ pub fn run() {
                 code_view::review::code_review_entry_absolute_path,
                 code_view::review::read_code_review_media,
                 code_view::review::list_code_review_paths,
+                code_view::table_links::index_code_table_links,
                 commands::workspace_records::list_workspace_records,
                 commands::workspace_records::upsert_workspace_record,
                 commands::workspace_records::batch_upsert_workspace_records,
@@ -2765,6 +2804,19 @@ pub fn run() {
                 get_storage_usage,
                 clear_layouts,
                 clear_regenerable_cache,
+                local_adaptation::adaptation_record,
+                local_adaptation::adaptation_signals,
+                local_adaptation::adaptation_forget,
+                local_semantic_index::semantic_index_status,
+                local_semantic_index::semantic_index_sync,
+                local_semantic_index::semantic_index_search,
+                local_semantic_index::semantic_index_clear,
+                local_semantic_index::semantic_index_redownload,
+                local_semantic_index::semantic_index_uninstall_pack,
+                commands::search_aliases::list_search_aliases,
+                commands::search_aliases::save_search_alias,
+                commands::search_aliases::delete_search_alias,
+                commands::search_aliases::copy_search_aliases,
                 rename_data_source,
                 duplicate_data_source,
                 preview_source_data_deletion,
@@ -2794,6 +2846,7 @@ pub fn run() {
                 updates::install_update,
                 get_semantics,
                 change_review::get_change_review,
+                change_review::get_change_review_summary,
                 ontology::list_ontology,
                 ontology::confirm_ontology,
                 ontology::draft_ontology_last_month,
@@ -2841,6 +2894,8 @@ pub fn run() {
                 terminal::terminal_check_folder_access,
                 terminal::terminal_revoke_folder_access,
                 terminal::terminal_open_url,
+                terminal::terminal_resolve_local_path,
+                terminal::terminal_open_local_path,
                 ops::ops_get_catalog,
                 ops::ops_save_host,
                 ops::ops_delete_host,

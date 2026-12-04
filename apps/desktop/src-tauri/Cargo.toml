@@ -17,6 +17,8 @@ storekit-bridge = { path = "../../../crates/storekit-bridge", optional = true }
 ai-context = { path = "../../../crates/ai-context" }
 axum.workspace = true
 base64 = "0.22"
+candle-core = "0.11"
+candle-nn = "0.11"
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
 glob = "0.3.4"
@@ -41,6 +43,7 @@ query-engine = { path = "../../../crates/query-engine" }
 regex = "1.12"
 reqwest.workspace = true
 ring = "0.17"
+safetensors = "0.8"
 rustls-native-certs = "0.8"
 schema-diff = { path = "../../../crates/schema-diff" }
 schema-model = { path = "../../../crates/schema-model" }
@@ -58,6 +61,7 @@ tauri.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
 tempfile = "3.27.0"
 tokio-util.workspace = true
+unicode-normalization = "0.1"
 uuid.workspace = true
 tauri-plugin-updater = "2"
 flate2 = "1.1.9"

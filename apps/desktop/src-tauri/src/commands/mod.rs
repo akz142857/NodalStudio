@@ -12,6 +12,7 @@ pub(crate) mod git_merge;
 pub(crate) mod git_workspace;
 pub(crate) mod query;
 pub(crate) mod relationships;
+pub(crate) mod search_aliases;
 pub(crate) mod semantics;
 pub(crate) mod settings;
 pub(crate) mod storage;

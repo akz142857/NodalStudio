@@ -19,4 +19,25 @@ describe("RelationshipTargetPicker", () => {
     fireEvent.click(result);
     expect(onSelect).toHaveBeenCalledWith({ schema: "public", table: "users", columns: ["id"] });
   });
+
+  it("moves through matching fields and confirms a target without leaving the search input", () => {
+    const onSelect = vi.fn();
+    const onCancel = vi.fn();
+    const withTwoTargets = { ...snapshot, schemas: [{ ...snapshot.schemas[0], tables: [...snapshot.schemas[0].tables, table("vendors", "id")] }] };
+    render(<RelationshipTargetPicker snapshot={withTwoTargets} source={{ schema: "public", table: "orders", columns: ["user_id"] }} onSelect={onSelect} onCancel={onCancel} />);
+    const search = screen.getByLabelText("Search target field");
+    fireEvent.change(search, { target: { value: "id" } });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ schema: "public", table: "vendors", columns: ["id"] });
+    expect(search).toHaveFocus();
+    expect(search).toHaveRole("combobox");
+    expect(search).toHaveAttribute("aria-controls", screen.getByRole("listbox").id);
+    expect(search).toHaveAttribute("aria-activedescendant", screen.getByRole("option", { selected: true }).id);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledOnce();
+  });
 });

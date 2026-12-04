@@ -700,6 +700,48 @@
   display: none;
 }
 
+.terminal-markdown-preview {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  color: var(--ds-text);
+  background: var(--ds-surface);
+}
+
+.terminal-markdown-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-bottom: 1px solid var(--ds-separator);
+}
+
+.terminal-markdown-toolbar > span {
+  overflow: hidden;
+  color: var(--ds-secondary);
+  font-family: var(--ds-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-markdown-toolbar > button {
+  flex: none;
+}
+
+.terminal-markdown-toolbar svg {
+  width: 14px;
+  height: 14px;
+}
+
+.terminal-markdown-reader {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
 .terminal-split-canvas {
   position: relative;
   width: 100%;
@@ -818,6 +860,40 @@
 .terminal-xterm-host .xterm .xterm-screen {
   width: 100%;
   height: 100%;
+}
+
+.terminal-unified-links .xterm.xterm-cursor-pointer {
+  cursor: text;
+}
+
+.terminal-unified-links .xterm.enable-mouse-events.xterm-cursor-pointer {
+  cursor: default;
+}
+
+.terminal-unified-links .xterm-link-layer {
+  visibility: hidden;
+}
+
+/* OSC 8 still supplies its buffer range through xterm. Draw its hover together with inferred links. */
+.terminal-unified-links .xterm-rows span[style*="text-decoration: underline"]:not([class*="xterm-underline-"]) {
+  text-decoration-line: none !important;
+}
+
+.terminal-xterm-host .xterm-screen[data-terminal-link] {
+  cursor: pointer;
+}
+
+.terminal-link-decoration {
+  position: absolute;
+  z-index: 8;
+  inset: 0;
+  pointer-events: none;
+}
+
+.terminal-link-decoration > span {
+  position: absolute;
+  height: 1px;
+  background: var(--ds-terminal-fg);
 }
 
 /* xterm paints the current palette on its scrollable element, including OSC color changes. */

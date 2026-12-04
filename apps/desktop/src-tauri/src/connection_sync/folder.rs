@@ -76,7 +76,7 @@ struct FolderBinding {
     device_name: String,
     known_libraries: BTreeSet<Uuid>,
     paused: bool,
-    #[serde(default)]
+    #[serde(default = "legacy_folder_scope")]
     scope: SyncScope,
     #[serde(default)]
     conflict_strategy: SyncConflictStrategy,
@@ -94,6 +94,15 @@ struct FolderBinding {
     last_checkpoint_absorbed_batches: BTreeSet<Uuid>,
     #[serde(default)]
     last_checkpoint_absorbed_checkpoints: BTreeSet<Uuid>,
+}
+
+// An older binding without a stored scope already synced with these two categories off.
+fn legacy_folder_scope() -> SyncScope {
+    SyncScope {
+        workspace_records: false,
+        global_note: false,
+        ..SyncScope::default()
+    }
 }
 
 impl FolderBinding {
@@ -3155,15 +3164,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_setup_enables_workspace_records_and_notes_and_preserves_saved_exclusions() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let runtime = FolderRuntime::default();
+        let status = sync_cycle(&runtime, &store, None).await.unwrap();
+        assert!(status.folder.is_none());
+        assert!(status.scope.workspace_records && status.scope.global_note);
+
+        let binding = FolderBinding::new(
+            "fixture".into(),
+            FolderProvider::ICloud,
+            Uuid::new_v4(),
+            1,
+            1,
+            legacy_folder_scope(),
+            SyncConflictStrategy::KeepBoth,
+        );
+        let mut json = serde_json::to_value(binding).unwrap();
+        store
+            .save_sync_folder_binding(&json.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            effective_scope(&store, &runtime).await.unwrap(),
+            legacy_folder_scope()
+        );
+
+        json.as_object_mut().unwrap().remove("scope");
+        store
+            .save_sync_folder_binding(&json.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            effective_scope(&store, &runtime).await.unwrap(),
+            legacy_folder_scope()
+        );
+    }
+
+    #[tokio::test]
     async fn global_note_sync_is_independent_and_keep_both_preserves_one_document() {
         let directory = tempfile::tempdir().unwrap();
         let manifest = create_test_library(directory.path());
         let note_scope = SyncScope {
-            global_note: true,
+            workspace_records: false,
             ..SyncScope::default()
         };
         let records_scope = SyncScope {
-            workspace_records: true,
+            global_note: false,
             ..SyncScope::default()
         };
         let (store_a, runtime_a, _) =

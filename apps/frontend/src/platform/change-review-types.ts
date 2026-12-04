@@ -4,6 +4,7 @@ export interface ChangeReviewItem {
   before: unknown; after: unknown; evidence: string; status: string; note: string; actions: string[];
 }
 export interface ChangeReviewEvent { id: string; at: string; action: string; item: ChangeReviewItem | null; text: string; items?: ChangeReviewItem[]; restorable?: boolean }
+export interface ChangeReviewSummary { target: string; pendingCount: number }
 export interface ChangeReviewWorkspace {
   sourceId: string; roundId: string | null; baseline: string | null; target: string;
   baselineAt: string | null; targetAt: string; revision: string; initialized: boolean;

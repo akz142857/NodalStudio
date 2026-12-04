@@ -10,9 +10,10 @@ export interface OperationFeedbackState {
 }
 
 /** Shared presentation; callers retain ownership of operation scope and retry semantics. */
-export function OperationFeedback({ label, state, onRetry, retryLabel, retryDisabled, onDismiss, dismissLabel, autoDismissMs = 0 }: {
+export function OperationFeedback({ label, state, action, onRetry, retryLabel, retryDisabled, onDismiss, dismissLabel, autoDismissMs = 0 }: {
   label: string;
   state?: OperationFeedbackState;
+  action?: { label: string; onClick: () => void };
   onRetry?: () => void;
   retryLabel?: string;
   retryDisabled?: boolean;
@@ -36,6 +37,7 @@ export function OperationFeedback({ label, state, onRetry, retryLabel, retryDisa
       <p><strong>{state.phase === "running" ? bt("business.running") : state.phase === "success" ? bt("business.completed") : state.phase === "error" ? bt("business.failed") : bt("business.information")}</strong> · <span>{state.summaryKey ? bt(state.summaryKey) : state.summary}</span></p>
       {state.details ? <details open={state.phase === "error"}><summary>{state.phase === "error" ? bt("business.errorDetails") : bt("business.resultDetails")}</summary><p>{state.details}</p></details> : null}
     </div>
+    {action && <button type="button" onClick={action.onClick}>{action.label}</button>}
     {state.phase === "error" && onRetry ? <button type="button" disabled={retryDisabled} onClick={onRetry}>{retryLabel ?? bt("business.retry")}</button> : null}
     {state.phase !== "running" && onDismiss ? <button type="button" aria-label={dismissLabel ?? bt("business.dismissResult")} onClick={onDismiss}>{bt("business.dismiss")}</button> : null}
   </div>;

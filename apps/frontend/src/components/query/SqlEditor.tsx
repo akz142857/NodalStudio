@@ -1,5 +1,5 @@
-import { useI18n, useEventTranslator, type Translate } from "../../i18n";
-import { autocompletion, type Completion } from "@codemirror/autocomplete";
+import { useI18n } from "../../i18n";
+import { autocompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
 import { syntaxHighlighting } from "@codemirror/language";
 import { linter, lintGutter } from "@codemirror/lint";
@@ -9,7 +9,9 @@ import { sqlHighlightStyle } from "../../design-system/sql-highlight";
 import { forwardRef, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import type { DatabaseSnapshot } from "../../platform";
-import { executableSql, quoteIdentifier } from "./query-format";
+import { databaseAdaptation, useAdaptation } from "../../platform/local-adaptation";
+import { buildSqlCompletionCatalog, compareSqlCompletions, sqlCompletionContext, sqlCompletionSource } from "./sql-completion";
+import { executableSql } from "./query-format";
 import { sqlIdentifierDrop } from "./sql-identifier-drag";
 import { currentSqlStatement, sqlLanguage, sqlSyntaxDiagnostics } from "./sql-validation";
 
@@ -34,21 +36,6 @@ interface SqlEditorProps {
 
 const syncDraft = Annotation.define<boolean>();
 
-function completions(snapshot: DatabaseSnapshot | undefined, t: Translate): Completion[] {
-  if (!snapshot) return [];
-  const quote = (value: string) => quoteIdentifier(value, snapshot.database.databaseType);
-  return snapshot.schemas.flatMap((schema) => [
-    { label: schema.name, apply: quote(schema.name), type: "namespace", detail: t("business.schemas") },
-    ...schema.tables.flatMap((table) => [
-      { label: `${schema.name}.${table.key.name}`, apply: `${quote(schema.name)}.${quote(table.key.name)}`, type: "class", detail: t("business.table") },
-      { label: table.key.name, apply: quote(table.key.name), type: "class", detail: schema.name },
-      ...table.columns.map((column) => ({ label: column.name, apply: quote(column.name), type: "property", detail: `${table.key.name} · ${column.formattedType}` })),
-    ]),
-  ]);
-}
-
-
-
 export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor(
   { value, snapshot, onChange, onSelectionChange, onRun, executing, disabled, placeholderText, onStop },
   ref,
@@ -60,17 +47,51 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   const [editing, setEditing] = useState(false);
   const editRevision = useRef(0);
   const editBusy = useRef(false);
-  const eventBt = useEventTranslator(bt);
   const language = useMemo(() => new Compartment(), []);
+  const completionConfig = useMemo(() => new Compartment(), []);
+  const dropConfig = useMemo(() => new Compartment(), []);
+  const catalog = useMemo(() => buildSqlCompletionCatalog(snapshot, bt), [snapshot, bt]);
+  const [completionContext, setCompletionContext] = useState<ReturnType<typeof sqlCompletionContext>>();
+  const dialect = snapshot?.database.databaseType ?? "postgreSql";
+  const completionEnabled = !disabled;
+  const scope = databaseAdaptation(snapshot?.sourceId);
+  const { scores: tableScores } = useAdaptation(scope, "table", undefined, completionEnabled);
+  const { scores: related } = useAdaptation(scope, "cooccurrence", completionContext?.tableKey, completionEnabled && Boolean(completionContext?.join && completionContext.tableKey));
+  const { scores: columnScores } = useAdaptation(scope, "sqlColumn", completionContext?.tableKey, completionEnabled && completionContext?.mode === "columns" && Boolean(completionContext.tableKey));
+  const completionDataRef = useRef({ catalog, tableScores, related, columnScores, completionContext });
+  completionDataRef.current = { catalog, tableScores, related, columnScores, completionContext };
+  const completionExtension = useMemo(() => {
+    if (!completionEnabled) return [];
+    const stableSource = (context: CompletionContext) => {
+      const currentCatalog = completionDataRef.current.catalog;
+      completionDataRef.current.completionContext = sqlCompletionContext(context.state, context.pos, currentCatalog);
+      return sqlCompletionSource(currentCatalog)(context);
+    };
+    const stableCompare = (a: Completion, b: Completion) => {
+      const current = completionDataRef.current;
+      return compareSqlCompletions(a, b, current.tableScores, current.related, current.columnScores, current.completionContext);
+    };
+    return autocompletion({
+      override: [stableSource],
+      // CodeMirror calls this comparator after its fuzzy score comparison ties.
+      compareCompletions: stableCompare,
+    });
+  }, [completionEnabled]);
+  const appliedCompletionRef = useRef<typeof completionExtension>(undefined);
+  const configuredCompletion = useEffectEvent(() => completionExtension);
+  const configuredDrop = useEffectEvent(() => sqlIdentifierDrop(snapshot));
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | undefined>(undefined);
-  const dialect = snapshot?.database.databaseType ?? "postgreSql";
   const currentValueRef = useRef(value);
   const onChangeRef = useRef(onChange);
   currentValueRef.current = value;
   onChangeRef.current = onChange;
   const reportSelection = useEffectEvent((state: EditorState) => {
-    const { from, to } = state.selection.main;
+    const { from, to, head } = state.selection.main;
+    const context = sqlCompletionContext(state, head, catalog);
+    completionDataRef.current.completionContext = context;
+    setCompletionContext((current) => current?.tableKey === context.tableKey && current?.join === context.join && current?.mode === context.mode
+      ? current : context);
     const sql = state.sliceDoc(from, to).trim();
     onSelectionChange?.(sql ? { document: state.doc.toString(), sql } : undefined);
   });
@@ -96,6 +117,8 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
 
   useEffect(() => {
     if (!hostRef.current) return;
+    const initialCompletion = configuredCompletion();
+    appliedCompletionRef.current = initialCompletion;
     const state = EditorState.create({
       doc: currentValueRef.current,
       extensions: [
@@ -107,13 +130,8 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
         lineNumbers(),
         highlightActiveLine(),
         lintGutter(),
-        autocompletion({
-          override: [(context) => ({
-            from: context.matchBefore(/[\w."`]*/)?.from ?? context.pos,
-            options: completions(snapshot, eventBt),
-          })],
-        }),
-        sqlIdentifierDrop(snapshot),
+        completionConfig.of(initialCompletion),
+        dropConfig.of(configuredDrop()),
         keymap.of([
           indentWithTab,
           ...defaultKeymap,
@@ -163,7 +181,20 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       view.destroy();
       viewRef.current = undefined;
     };
-  }, [snapshot, dialect, language, eventBt]);
+  }, [dialect, language, completionConfig, dropConfig]);
+
+  useEffect(() => {
+    if (!viewRef.current || appliedCompletionRef.current === completionExtension) return;
+    appliedCompletionRef.current = completionExtension;
+    viewRef.current.dispatch({ effects: completionConfig.reconfigure(completionExtension) });
+  }, [completionConfig, completionExtension]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: dropConfig.reconfigure(configuredDrop()) });
+    reportSelection(view.state);
+  }, [snapshot, dropConfig]);
 
   useEffect(() => {
     viewRef.current?.dispatch({ effects: language.reconfigure(editorLanguage()) });

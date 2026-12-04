@@ -37,8 +37,24 @@ pub(crate) async fn export_settings_file(
 
 #[tauri::command]
 pub(crate) async fn import_settings_file(
+    app: tauri::AppHandle,
     input: SettingsFileInput,
     state: State<'_, AppState>,
+    adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+) -> Result<SettingsFileReceipt, String> {
+    let receipt = import_settings_file_inner(input, &state, &adaptation, &semantic_index).await?;
+    if semantic_index.generation().is_some() && !*state.subscribe_offline().borrow() {
+        local_semantic_pack::trigger_background_download(app);
+    }
+    Ok(receipt)
+}
+
+async fn import_settings_file_inner(
+    input: SettingsFileInput,
+    state: &AppState,
+    adaptation: &local_adaptation::LocalAdaptation,
+    semantic_index: &local_semantic_index::LocalSemanticIndex,
 ) -> Result<SettingsFileReceipt, String> {
     let path = validate_settings_file_path(&input.path)?;
     let _access = file_access::access(&path)?;
@@ -58,6 +74,15 @@ pub(crate) async fn import_settings_file(
         .save_app_settings(&bundle.app)
         .await
         .map_err(safe_store_error)?;
+    let policy = crate::write_guard::active_organization_policy(&state.store).await?;
+    let effective = apply_policy(bundle.app, None, &policy);
+    adaptation
+        .set_enabled(effective.app.privacy.local_adaptation)
+        .await;
+    semantic_index
+        .set_enabled(effective.app.privacy.local_semantic_search)
+        .await;
+    state.notify_offline(effective.app.privacy.offline_mode);
     for source in &mut bundle.sources {
         let local = state
             .store
@@ -378,4 +403,90 @@ pub(crate) fn validate_portable_backup(bundle: &PortableBackup) -> Result<(), St
         .source_settings
         .validate()
         .map_err(|error| format!("Invalid source settings in backup: {error}"))
+}
+
+#[cfg(all(test, not(feature = "mac-app-store")))]
+mod tests {
+    use super::*;
+
+    async fn test_app_state() -> AppState {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: Arc::new(Semaphore::new(840)),
+            snapshot_captures: Arc::default(),
+            cloud_operations: Arc::default(),
+            active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_settings_file_syncs_local_adaptation_and_offline_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let mut app = AppSettings::default();
+        app.privacy.local_adaptation = false;
+        app.privacy.local_semantic_search = true;
+        app.privacy.offline_mode = true;
+        let bundle = SettingsExportBundle {
+            format_version: settings_model::SETTINGS_SCHEMA_VERSION,
+            exported_at: Utc::now().to_rfc3339(),
+            app,
+            sources: Vec::new(),
+        };
+        std::fs::write(&file, serde_json::to_string(&bundle).unwrap()).unwrap();
+
+        let state = test_app_state().await;
+        let offline_rx = state.subscribe_offline();
+        let adaptation = local_adaptation::LocalAdaptation::new(dir.path(), true);
+        let semantic_index = local_semantic_index::LocalSemanticIndex::new(dir.path(), false);
+        assert!(adaptation.generation().is_some());
+        assert!(semantic_index.generation().is_none());
+
+        import_settings_file_inner(
+            SettingsFileInput {
+                path: file.to_string_lossy().into_owned(),
+            },
+            &state,
+            &adaptation,
+            &semantic_index,
+        )
+        .await
+        .unwrap();
+
+        assert!(adaptation.generation().is_none());
+        assert!(semantic_index.generation().is_some());
+        assert!(*offline_rx.borrow());
+
+        // Re-importing with local_adaptation = true, local_semantic_search = false, and offline_mode = false syncs both flags.
+        let mut app_enabled = AppSettings::default();
+        app_enabled.privacy.local_adaptation = true;
+        app_enabled.privacy.local_semantic_search = false;
+        app_enabled.privacy.offline_mode = false;
+        let bundle_enabled = SettingsExportBundle {
+            format_version: settings_model::SETTINGS_SCHEMA_VERSION,
+            exported_at: Utc::now().to_rfc3339(),
+            app: app_enabled,
+            sources: Vec::new(),
+        };
+        std::fs::write(&file, serde_json::to_string(&bundle_enabled).unwrap()).unwrap();
+
+        import_settings_file_inner(
+            SettingsFileInput {
+                path: file.to_string_lossy().into_owned(),
+            },
+            &state,
+            &adaptation,
+            &semantic_index,
+        )
+        .await
+        .unwrap();
+
+        assert!(adaptation.generation().is_some());
+        assert!(semantic_index.generation().is_none());
+        assert!(!*offline_rx.borrow());
+    }
 }

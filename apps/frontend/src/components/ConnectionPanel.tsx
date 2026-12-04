@@ -1,6 +1,8 @@
+import { QueryClientContext } from "@tanstack/react-query";
+import { discardPendingAdaptation, LocalAdaptationEnabled, recordAdaptation, serverAdaptation, useAdaptation } from "../platform/local-adaptation";
 import { useI18n } from "../i18n";
 import type { Translate } from "../i18n/messages";
-import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConnectionTestStatus } from "./ConnectionTestStatus";
 import { connectionFailure, type ConnectionTestState } from "./connection-test-state";
 import { ConnectionSecurityFields } from "./ConnectionSecurityFields";
@@ -110,6 +112,7 @@ function connectionDetailsDiffer(
 
 export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase, sourcesRevision, children, platform, onSnapshot, onOpenDatabase, onDatabaseCleared, onActiveConnectionChange, onSourceSaved, onSourceOpenStart, onSourceDeleted, onRefresh, refreshDisabled, globalReadOnly = false, defaultDatabaseType, defaultSslMode }: ConnectionPanelProps) {
   const { t: bt } = useI18n();
+  const queryClient = useContext(QueryClientContext);
   const sslModeDescriptions: Record<SslMode, string> = {
     disable: bt("business.tLSIsDisabledForThisConnection"),
     prefer: bt("business.useTLSWhenAvailableThisModeCanFallBack"),
@@ -201,8 +204,11 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
       : bt("serverConnection.openingOn", { database: pendingDatabase.database, connection: pendingDatabase.connection.displayName })
     : initializingDatabase && activeDatabase ? bt("serverConnection.initializing", { database: activeDatabase }) : "";
   const visibleDatabaseError = databaseError?.context === openContext ? databaseError : undefined;
+  const adaptDatabase = useContext(LocalAdaptationEnabled);
+  const { scores: databaseScores } = useAdaptation(serverAdaptation(activeServer?.id), "database");
   const databaseOptions = useMemo(() => catalog?.state === "ready"
-    ? catalog.databases.map((name) => ({ value: name, label: name })) : [], [catalog]);
+    ? [...catalog.databases].sort((a, b) => (databaseScores.get(b) ?? 0) - (databaseScores.get(a) ?? 0))
+      .map((name) => ({ value: name, label: name })) : [], [catalog, databaseScores]);
 
   function validateDraft(input: SaveDataSourceInput) {
     const issue = editingProfile ? undefined : newConnectionIssue(input, namedDatabase, bt);
@@ -439,14 +445,15 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
     return result;
   }, [platform]);
 
-  function acceptServerDatabase(server: DataSourceProfile, profile: DataSourceProfile, capture: CaptureSnapshotResult) {
+  function acceptServerDatabase(server: DataSourceProfile, profile: DataSourceProfile, capture: CaptureSnapshotResult, explicit = true) {
     rememberServerDatabase(server.id, profile.database);
+    if (adaptDatabase && explicit) recordAdaptation(serverAdaptation(server.id), "database", profile.database);
     onSourceSaved?.(profile);
     setProfiles((current) => [profile, ...current.filter((source) => source.id !== profile.id)]);
     (onOpenDatabase ?? onSnapshot)(capture);
   }
 
-  async function chooseDatabase(server: DataSourceProfile, database: string) {
+  async function chooseDatabase(server: DataSourceProfile, database: string, explicit = true) {
     if (openingDatabase.current) return;
     openingDatabase.current = true;
     onSourceOpenStart?.();
@@ -457,7 +464,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
     try {
       // The native open command uses a current local snapshot before accessing the network.
       const { profile, capture } = await platform.openServerDatabase(server.id, database, server.updatedAt);
-      acceptServerDatabase(server, profile, capture);
+      acceptServerDatabase(server, profile, capture, explicit);
     } catch (reason) {
       setDatabaseError({ context: openContext, server, database, message: translateConnectionFailure(connectionFailure(reason), bt) });
     } finally {
@@ -476,7 +483,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
     if (isServerConnection(profile)) {
       if (profile.id === activeServer?.id) return;
       const lastDatabase = lastServerDatabase(profile.id);
-      if (lastDatabase) await chooseDatabase(profile, lastDatabase);
+      if (lastDatabase) await chooseDatabase(profile, lastDatabase, false);
       else selectServer(profile);
       return;
     }
@@ -550,6 +557,8 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
         deleteSemantics: true,
         removeDatabaseCredential: false,
       });
+      discardPendingAdaptation();
+      if (queryClient) await queryClient.invalidateQueries({ queryKey: ["personal-search-aliases"] });
       setProfiles((current) => current.filter((item) => item.id !== profile.id));
       setSelectedServer((current) => current?.id === profile.id ? undefined : current);
       setOpenError((current) => current?.profile.id === profile.id ? undefined : current);

@@ -9,6 +9,11 @@ import { discoveryPreview, discoveryResult, discoverySettings } from "../../test
 import { diagramColumn, diagramForeignKey, diagramTable } from "../../test/diagram-comparison-fixture";
 import { QueryPage } from "./QueryPage";
 import { clearQuerySessions, saveQuerySession, loadQuerySession, queryWorkspaceKey } from "./query-state";
+import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
+import { clearWorkingSet, recordWorkingTable } from "../../platform/working-set";
+import { SearchAliasesContext, matchingPersonalAliases, redactPersonalAliasText, type PersonalAlias } from "../../platform/search-aliases";
+import { objectId } from "../../graph/snapshot-search-index";
+import { computeSessionBindingKey, queryAgentStore } from "./query-agent-store";
 import { QueryDraftPanel, type QueryDraftSeed } from "./QueryDraftPanel";
 
 const sql = "SELECT o.id, o.total FROM public.orders AS o LIMIT 100;";
@@ -117,6 +122,7 @@ async function confirmPreparedSend() {
 describe("Query Agent and AI Canvas", () => {
   beforeEach(() => {
     clearQuerySessions();
+    clearWorkingSet();
   });
 
   it("handles 3-turn order discovery locally with zero remote calls, no 'up'->coupon bug, and topic carryover", () => {
@@ -334,6 +340,34 @@ describe("Query Agent and AI Canvas", () => {
     expect(secondInput.task.question).not.toContain("Follow-up request:");
     expect(JSON.stringify(secondInput)).not.toContain("LOCAL_RESULT_ONLY");
     expect(p.mocks.executeReadonlyQuery).not.toHaveBeenCalled();
+  });
+
+  it("redacts a personal alias and stops at preview even when automatic sending is approved", async () => {
+    const p = setup();
+    const order = p.snapshot.schemas[0].tables[1];
+    const alias: PersonalAlias = { recordKey: "personal", alias: "达人商品", normalizedAlias: "达人商品",
+      tableKey: objectId(order.key), enabled: true, sourceDisplayName: "fixture" };
+    render(<SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [alias] }}>
+      <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+    </SearchAliasesContext.Provider>);
+    await act(async () => { await Promise.resolve(); queryAgentStore.setAutoSendApproved(p.snapshot.sourceId, true); });
+    expect(queryAgentStore.getOrCreateSession(p.snapshot.sourceId).autoSendApproved).toBe(true);
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Count 达人商品 by month" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    const confirm = await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+    expect(screen.getByText(/personal alias won’t be sent/i)).toBeVisible();
+    expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
+    const request = p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput;
+    expect(request.task.candidates).toEqual([order.key]);
+    expect(request.task.question).toBe("Count the selected table by month");
+    expect(screen.getByRole("textbox", { name: /request text to send/i })).toHaveValue(request.task.question);
+    expect(request.replyLanguage?.currentQuestion).toBe("Count the selected table by month");
+    fireEvent.click(confirm);
+    await waitFor(() => expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1));
   });
 
   it("cancels in-flight remote request when submitting a new turn and discards late responses", async () => {
@@ -591,5 +625,297 @@ describe("Query Agent and AI Canvas", () => {
     const canvas = screen.getByRole("region", { name: "AI canvas artifacts" });
     expect(within(canvas).getByText(/No matching tables/i)).toBeVisible();
     expect(p.mocks.prepareDiscovery).not.toHaveBeenCalled();
+  });
+
+  it("redacts edited goal briefs before saving draftGoalBrief and merges matched personal aliases", async () => {
+    const p = setup();
+    const order = p.snapshot.schemas[0].tables[1];
+    const alias: PersonalAlias = {
+      recordKey: "personal-edit",
+      alias: "达人商品",
+      normalizedAlias: "达人商品",
+      tableKey: objectId(order.key),
+      enabled: true,
+      sourceDisplayName: "fixture",
+    };
+    render(
+      <SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [alias], ready: true }}>
+        <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+      </SearchAliasesContext.Provider>,
+    );
+    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Show public.orders IDs" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+
+    const briefInput = screen.getByRole("textbox", { name: /request text to send/i });
+    fireEvent.change(briefInput, { target: { value: "Count 达人商品 by month" } });
+    fireEvent.click(screen.getByRole("button", { name: "Update preview" }));
+
+    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(2));
+    const secondReq = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
+    expect(secondReq.task.question).toBe("Count the selected table by month");
+    expect(secondReq.task.question).not.toContain("达人商品");
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+
+    const turn = queryAgentStore.getSession(p.snapshot.sourceId)?.turns.at(-1);
+    expect(turn?.draftGoalBrief).toBe("Count the selected table by month");
+    expect(turn?.personalAliasUsed).toBe(true);
+    expect(turn?.privateAliases?.some((item) => item.normalizedAlias === "达人商品")).toBe(true);
+  });
+
+  it("inherits redacted requestText and personalAliasUsed on refinement follow-ups without autoSend", async () => {
+    const p = setup();
+    const order = p.snapshot.schemas[0].tables[1];
+    const alias: PersonalAlias = {
+      recordKey: "personal-followup",
+      alias: "达人商品",
+      normalizedAlias: "达人商品",
+      tableKey: objectId(order.key),
+      enabled: true,
+      sourceDisplayName: "fixture",
+    };
+    render(
+      <SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [alias], ready: true }}>
+        <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+      </SearchAliasesContext.Provider>,
+    );
+    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
+    act(() => { queryAgentStore.setAutoSendApproved(p.snapshot.sourceId, true); });
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Count 达人商品 by month" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await confirmPreparedSend();
+    expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
+
+    // Follow-up refinement does not contain the alias itself, yet must build from redacted requestText and stop at preview.
+    fireEvent.change(input, { target: { value: "只看最近30天" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(p.mocks.prepareDiscovery).toHaveBeenCalledTimes(2));
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(p.mocks.runDiscovery).toHaveBeenCalledTimes(1);
+
+    const followUpReq = p.mocks.prepareDiscovery.mock.calls[1][0] as DiscoveryInput;
+    expect(followUpReq.task.question).toContain("Count the selected table by month");
+    expect(followUpReq.task.question).toContain("只看最近30天");
+    expect(followUpReq.task.question).not.toContain("达人商品");
+    expect(queryAgentStore.getSession(p.snapshot.sourceId)?.turns.at(-1)?.personalAliasUsed).toBe(true);
+  });
+
+  it("redacts tier-3 substring seed aliases and forces manual preview even with autoSendApproved", async () => {
+    const p = setup();
+    const order = p.snapshot.schemas[0].tables[1];
+    const tier3Seed: QueryDraftSeed = {
+      ...seed,
+      question: "人商品",
+      root: order.key,
+      tables: [order.key],
+      privateAliases: [
+        { recordKey: "personal-tier3", alias: "达人商品", normalizedAlias: "达人商品", tableKey: objectId(order.key), enabled: true, sourceDisplayName: "fixture" },
+        { recordKey: "personal-tier3", alias: "达人商品", normalizedAlias: "人商品", tableKey: objectId(order.key), enabled: true, sourceDisplayName: "fixture" },
+      ],
+    };
+    queryAgentStore.setAutoSendApproved(p.snapshot.sourceId, true);
+    render(
+      <SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [tier3Seed.privateAliases![0]], ready: true }}>
+        <QueryDraftPanel {...p} seed={tier3Seed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+      </SearchAliasesContext.Provider>,
+    );
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+    const req = p.mocks.prepareDiscovery.mock.calls[0][0] as DiscoveryInput;
+    expect(req.task.question).not.toContain("人商品");
+    expect(req.replyLanguage?.currentQuestion).not.toContain("人商品");
+    expect(queryAgentStore.getSession(p.snapshot.sourceId)?.turns.at(-1)?.personalAliasUsed).toBe(true);
+  });
+
+  it("fails closed when latest snapshot verification rejects or returns empty list", async () => {
+    const failed = setup();
+    failed.mocks.listRecentSnapshotIds.mockRejectedValue(new Error("sqlite busy"));
+    const view1 = render(<QueryDraftPanel {...failed} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    // Submit immediately before rejection settles, then verify zero remote calls and historicalSnapshot failure.
+    const input1 = screen.getByLabelText("Question");
+    fireEvent.change(input1, { target: { value: "Show public.orders IDs" } });
+    fireEvent.keyDown(input1, { key: "Enter" });
+    await waitFor(() => expect(screen.getAllByRole("alert").some((el) => /Unable to verify/i.test(el.textContent ?? ""))).toBe(true));
+    expect(failed.mocks.prepareDiscovery).not.toHaveBeenCalled();
+    expect(failed.mocks.runDiscovery).not.toHaveBeenCalled();
+    expect(queryAgentStore.getSession(failed.snapshot.sourceId)?.turns.at(-1)?.blockedCode).toBe("historicalSnapshot");
+    view1.unmount();
+
+    clearQuerySessions();
+    const empty = setup();
+    empty.mocks.listRecentSnapshotIds.mockResolvedValue([]);
+    render(<QueryDraftPanel {...empty} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
+    await waitFor(() => expect(empty.mocks.listRecentSnapshotIds).toHaveBeenCalled());
+
+    const input2 = screen.getByLabelText("Question");
+    fireEvent.change(input2, { target: { value: "Show public.orders IDs" } });
+    fireEvent.keyDown(input2, { key: "Enter" });
+    expect(empty.mocks.prepareDiscovery).not.toHaveBeenCalled();
+    expect(empty.mocks.runDiscovery).not.toHaveBeenCalled();
+    expect(queryAgentStore.getSession(empty.snapshot.sourceId)?.turns.at(-1)?.blockedCode).toBe("historicalSnapshot");
+  });
+
+  it("blocks autoSend while personal aliases query is not ready and invalidates binding when aliases change", async () => {
+    const p = setup();
+    const order = p.snapshot.schemas[0].tables[1];
+    const alias: PersonalAlias = {
+      recordKey: "alias-bind",
+      alias: "达人商品",
+      normalizedAlias: "达人商品",
+      tableKey: objectId(order.key),
+      enabled: true,
+      sourceDisplayName: "fixture",
+    };
+    const keyEmpty = computeSessionBindingKey(p.snapshot, p.settings, p.semantics, []);
+    const keyWithAlias = computeSessionBindingKey(p.snapshot, p.settings, p.semantics, [alias]);
+    expect(keyWithAlias).not.toBe(keyEmpty);
+
+    const view = render(
+      <SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [], ready: false }}>
+        <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+      </SearchAliasesContext.Provider>,
+    );
+    await waitFor(() => expect(p.mocks.listRecentSnapshotIds).toHaveBeenCalled());
+    act(() => { queryAgentStore.setAutoSendApproved(p.snapshot.sourceId, true); });
+
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Show public.orders IDs" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    // Even though autoSendApproved is true, personal aliases are not ready so it must stop at preview.
+    expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+
+    // Updating personal aliases changes the session binding key, expiring preview and clearing autoSendApproved.
+    view.rerender(
+      <SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [alias], ready: true }}>
+        <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+      </SearchAliasesContext.Provider>,
+    );
+    await waitFor(() => expect(queryAgentStore.getSession(p.snapshot.sourceId)?.autoSendApproved).toBe(false));
+    expect(queryAgentStore.getSession(p.snapshot.sourceId)?.turns.at(-1)?.remote.phase).toBe("expired");
+  });
+
+  it("applies endpoint-aware boundaries and bounded secondary collision redaction in search-aliases", () => {
+    const mkAlias = (alias: string): PersonalAlias => ({
+      recordKey: alias,
+      alias,
+      normalizedAlias: alias.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase(),
+      tableKey: '["public","orders"]',
+      enabled: true,
+      sourceDisplayName: "fixture",
+    });
+
+    // Accented and punctuated aliases use word boundaries only on word-character endpoints.
+    const cafe = mkAlias("café");
+    expect(matchingPersonalAliases("Count CAFÉ orders", [cafe])).toHaveLength(1);
+    expect(matchingPersonalAliases("Count decaféinated orders", [cafe])).toHaveLength(0);
+    expect(redactPersonalAliasText("Count CAFÉ orders", [cafe], "the selected table")).toBe("Count the selected table orders");
+    expect(redactPersonalAliasText("Count decaféinated orders", [cafe], "the selected table")).toBe("Count decaféinated orders");
+
+    const vipUser = mkAlias("vip-user");
+    expect(matchingPersonalAliases("Count vip-user orders", [vipUser])).toHaveLength(1);
+    expect(matchingPersonalAliases("Count vip-users orders", [vipUser])).toHaveLength(0);
+    expect(matchingPersonalAliases("Count myvip-user orders", [vipUser])).toHaveLength(0);
+
+    const cpp = mkAlias("c++");
+    expect(matchingPersonalAliases("use c++ now", [cpp])).toHaveLength(1);
+    expect(matchingPersonalAliases("use abc++ now", [cpp])).toHaveLength(0);
+    expect(matchingPersonalAliases("查c++代码", [cpp])).toHaveLength(1);
+
+    const hashVip = mkAlias("#vip");
+    expect(matchingPersonalAliases("查#vip订单", [hashVip])).toHaveLength(1);
+    expect(matchingPersonalAliases("查#vips订单", [hashVip])).toHaveLength(0);
+
+    // Secondary collision check: replacement + neighbor forms another alias.
+    const a1 = mkAlias("达人");
+    const a2 = mkAlias("count the selected table");
+    const redacted1 = redactPersonalAliasText("Count 达人", [a1, a2], "the selected table");
+    expect(redacted1.toLowerCase()).not.toContain("达人");
+    expect(redacted1.toLowerCase()).not.toContain("count the selected table");
+
+    // Space-join secondary collision: removing middle alias joins left + right into another alias.
+    const mid = mkAlias("foo");
+    const joined = mkAlias("count bar");
+    const repCollision = mkAlias("the selected table");
+    const redacted2 = redactPersonalAliasText("Count foo bar", [mid, joined, repCollision], "the selected table");
+    expect(redacted2.toLowerCase()).not.toContain("foo");
+    expect(redacted2.toLowerCase().replace(/\s+/g, " ")).not.toContain("count bar");
+  });
+
+  it("shows collapsible auditable local context toggle, uses it for close tie-breaking, allows one-click opt-out, and keeps personal aliases isolated", async () => {
+    const base = setup("postgreSql");
+    const ledgerTables = [
+      { ...diagramTable("ledger_legacy", [diagramColumn("id"), diagramColumn("amount")]), comment: "Settlement payout ledger" },
+      { ...diagramTable("ledger_active", [diagramColumn("id"), diagramColumn("amount")]), comment: "Settlement payout ledger" },
+    ];
+    const snapshot = {
+      ...base.snapshot,
+      schemas: [{ name: "public", views: [], enums: [], tables: ledgerTables }],
+    };
+    const settings = {
+      ...base.settings,
+      source: {
+        ...base.settings.source!,
+        ai: { ...base.settings.source!.ai, includeComments: true },
+      },
+    };
+    const semantics = { ...base.semantics, logicalRelationships: [], domainGroups: [], knowledge: [] };
+    const privateAlias: PersonalAlias = {
+      recordKey: "secret-alias-1",
+      alias: "机密黑话表",
+      normalizedAlias: "机密黑话表",
+      tableKey: objectId(ledgerTables[1].key),
+      enabled: true,
+      sourceDisplayName: "fixture",
+    };
+
+    recordWorkingTable(snapshot.sourceId, objectId(ledgerTables[1].key));
+
+    render(
+      <LocalAdaptationEnabled.Provider value={true}>
+        <SearchAliasesContext.Provider value={{ sourceId: snapshot.sourceId, records: [privateAlias], ready: true }}>
+          <QueryDraftPanel
+            platform={base.platform}
+            snapshot={snapshot}
+            settings={settings}
+            semantics={semantics}
+            onUseSql={vi.fn()}
+            onOpenSettings={vi.fn()}
+          />
+        </SearchAliasesContext.Provider>
+      </LocalAdaptationEnabled.Provider>,
+    );
+
+    const toggle = await screen.findByLabelText("Reference local frequent tables & working set");
+    expect(toggle).toBeChecked();
+    expect(screen.getByText("Local tables (1)")).toBeTruthy();
+    // Local context preview only contains verified physical table names, never personal aliases.
+    const localDetails = screen.getByText("Local tables (1)").closest("details")!;
+    expect(localDetails.textContent).toContain("public.ledger_active");
+    expect(localDetails.textContent).not.toContain("机密黑话表");
+
+    // With local context enabled, close-score ambiguity resolves to working table and shows transparent audit disclosure.
+    const input = screen.getByLabelText("Question");
+    fireEvent.change(input, { target: { value: "Summarize settlement payout" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(screen.getByText("Referenced local working set / frequent tables")).toBeTruthy();
+    expect(base.mocks.prepareDiscovery).toHaveBeenCalledTimes(1);
+    const preparedArg = base.mocks.prepareDiscovery.mock.calls[0]?.[0] as DiscoveryInput;
+    expect(preparedArg.task.candidates).toEqual([ledgerTables[1].key]);
+
+    // Toggling local context off for the session reverts to clarification on a new conversation.
+    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
+    fireEvent.click(screen.getByLabelText("Reference local frequent tables & working set"));
+    expect(screen.getByLabelText("Reference local frequent tables & working set")).not.toBeChecked();
+    fireEvent.change(input, { target: { value: "Summarize settlement payout" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("A little more context")).toBeTruthy();
   });
 });
