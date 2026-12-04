@@ -34,8 +34,8 @@ use super::{
     entity_codec::{
         LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
         encode_workspace_record_outbound, entity_enabled, is_global_note_entity,
-        is_valid_remote_entity, stage_entity_delete, stage_entity_upsert, summarize_entity,
-        target_database_type_is_sqlite, workspace_entity_id,
+        is_valid_remote_entity, resolve_navigation_order_conflict, stage_entity_delete,
+        stage_entity_upsert, summarize_entity, target_database_type_is_sqlite, workspace_entity_id,
     },
     envelope::{
         COMPACT_DELTA_BYTES_THRESHOLD, COMPACT_DELTA_COUNT_THRESHOLD, ConflictCopyPayload,
@@ -1493,6 +1493,7 @@ async fn sync_cycle_detailed(
             else {
                 continue;
             };
+            let outcome = resolve_navigation_order_conflict(kind, &entity_id, &changes, outcome);
 
             let existing_review = existing_reviews
                 .iter()
@@ -4246,6 +4247,103 @@ mod tests {
                 payload["markdown"].as_str().unwrap().to_owned()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn navigation_orders_sync_independently_and_concurrent_reorders_converge() {
+        const SCOPE_KEY: &str = "nodalstudio:navigation-order";
+
+        async fn save_order(store: &LocalSnapshotStore, key: &str, items: &[&str], saved_at: u64) {
+            let order = serde_json::json!({ "items": items, "savedAt": saved_at }).to_string();
+            store
+                .upsert_workspace_record(&UpsertWorkspaceRecord {
+                    id: None,
+                    entity_type: "code_review_note".into(),
+                    scope_key: SCOPE_KEY.into(),
+                    record_key: key.into(),
+                    workspace_id: None,
+                    owner_id: None,
+                    visibility: None,
+                    status: None,
+                    payload_json: serde_json::json!({ "value": order }).to_string(),
+                    external_ref_json: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn read_orders(store: &LocalSnapshotStore) -> BTreeMap<String, Value> {
+            store
+                .list_workspace_records(Some("code_review_note"), Some(SCOPE_KEY), false)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| {
+                    let payload: Value = serde_json::from_str(&record.payload_json).unwrap();
+                    let order: Value =
+                        serde_json::from_str(payload["value"].as_str().unwrap()).unwrap();
+                    (record.record_key, order["items"].clone())
+                })
+                .collect()
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(directory.path());
+        let scope = SyncScope {
+            workspace_records: true,
+            global_note: false,
+            ..SyncScope::default()
+        };
+        let (store_a, runtime_a, _) = init_device(directory.path(), "A", &manifest, scope).await;
+        let (store_b, runtime_b, _) = init_device(directory.path(), "B", &manifest, scope).await;
+        save_order(
+            &store_a,
+            "modes",
+            &["code", "agents", "terminal", "explore", "database"],
+            1,
+        )
+        .await;
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        assert_eq!(read_orders(&store_a).await, read_orders(&store_b).await);
+        assert_eq!(read_orders(&store_b).await.len(), 1);
+
+        let latest_modes = ["terminal", "agents", "code", "explore", "database"];
+        save_order(
+            &store_a,
+            "modes",
+            &["agents", "terminal", "code", "explore", "database"],
+            2,
+        )
+        .await;
+        save_order(
+            &store_a,
+            "code",
+            &[
+                "changes",
+                "projects",
+                "files",
+                "search",
+                "comments",
+                "extensions",
+            ],
+            2,
+        )
+        .await;
+        save_order(&store_b, "modes", &latest_modes, 3).await;
+        save_order(&store_b, "agents", &["sessions", "projects"], 3).await;
+        sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+        let status_b = sync_cycle(&runtime_b, &store_b, None).await.unwrap();
+        let status_a = sync_cycle(&runtime_a, &store_a, None).await.unwrap();
+
+        assert_eq!(status_a.pending, 0);
+        assert_eq!(status_b.pending, 0);
+        let orders = read_orders(&store_a).await;
+        assert_eq!(orders, read_orders(&store_b).await);
+        assert_eq!(orders.len(), 3);
+        assert_eq!(orders["modes"], serde_json::json!(latest_modes));
+        assert_eq!(orders["code"][0], "changes");
+        assert_eq!(orders["agents"][0], "sessions");
     }
 
     #[tokio::test]

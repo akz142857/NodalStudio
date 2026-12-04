@@ -581,6 +581,15 @@
 
 .code-review-file-list button:focus-visible { outline-offset: var(--ds-focus-inset); }
 
+.code-review .code-review-file-list button[data-code-paste-folder]:focus {
+  color: var(--ds-selection-text);
+  background: var(--ds-selection);
+}
+
+.code-finder-paste-dialog { overflow-wrap: anywhere; }
+.code-finder-paste-items { max-block-size: 160px; overflow: auto; padding-inline-start: 20px; }
+.code-finder-paste-option { display: flex; gap: 8px; align-items: center; }
+
 .code-review-file-list { --code-change-action-size: 22px; }
 
 .code-review-change-row {

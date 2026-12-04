@@ -11,7 +11,7 @@ vi.mock("../platform/global-note", () => ({ loadGlobalNote: vi.fn(), saveGlobalN
 function Harness() {
   const note = useGlobalNote(true);
   return <main onContextMenu={note.contextMenu}>
-    <GlobalNote note={note} offline={false} onOpenSync={() => {}} />
+    <GlobalNote note={note} />
     <button type="button">Workspace control</button>
     <button type="button" onClick={note.dismiss}>Dismiss from workspace</button>
     <p data-note-source><span>Check the timezone</span> before importing.</p>
@@ -147,7 +147,8 @@ describe("global Markdown note", () => {
         act(resizeSurface);
       };
 
-      expect(screen.getByRole("button", { name: "Preview" }).closest("footer")).toBeInTheDocument();
+      const footer = panel.querySelector("footer")!;
+      expect(within(footer).getAllByRole("button")).toEqual([within(footer).getByRole("button", { name: "Preview" })]);
       resizeTo(320, 400);
       expect(panel.querySelector("footer")).not.toBeInTheDocument();
       const preview = screen.getByRole("button", { name: "Preview" });

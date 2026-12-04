@@ -105,6 +105,8 @@ import {
   type AgentRolePreset,
 } from "./agent-presets";
 import { AgentSessionTerminal, type PendingTerminalInject } from "./AgentSessionTerminal";
+import { useNavigationReorder } from "../use-navigation-reorder";
+import { formatCommandShortcut } from "../command-shortcuts";
 import {
   compileAgentDatabaseContext,
   EMPTY_DB_CONTEXT_SELECTION,
@@ -1814,6 +1816,11 @@ export function AgentsWorkspace({
     t("agentsWorkspace.starter.review"),
     t("agentsWorkspace.starter.schema"),
   ];
+  const activityItems = {
+    projects: { icon: "folder" as const, label: t("codeReview.projects.title"), count: undefined },
+    sessions: { icon: "agent" as const, label: t("agentsWorkspace.rosterTitle"), count: effectiveSessions.length > 1 ? effectiveSessions.length : undefined },
+  };
+  const activityNavigation = useNavigationReorder("agents", "vertical", ["projects", "sessions"] as const);
 
   return (
     <section
@@ -1825,27 +1832,27 @@ export function AgentsWorkspace({
     >
       {/* Left Column: Activity Rail + Active Panel (Projects / Sessions), matching Code mode */}
       <div className="agents-workspace-left code-review ds-surface">
-        <nav className="code-review-activity" aria-label={t("agentsWorkspace.projectsTitle")}>
-          {(
-            [
-              { id: "projects" as const, icon: "folder" as const, label: t("codeReview.projects.title") },
-              { id: "sessions" as const, icon: "agent" as const, label: t("agentsWorkspace.rosterTitle"), count: effectiveSessions.length > 1 ? effectiveSessions.length : undefined },
-            ]
-          ).map((item) => {
-            const isActive = sidebarOpen && sidebarView === item.id;
+        <nav className="code-review-activity" aria-label={t("agentsWorkspace.projectsTitle")} {...activityNavigation.reorderProps}>
+          {activityNavigation.order.map((id) => {
+            const item = activityItems[id];
+            const isActive = sidebarOpen && sidebarView === id;
             return (
               <IconButton
-                key={item.id}
+                key={id}
+                data-navigation-item={id}
                 className="code-review-tool code-review-activity-button"
                 icon={item.icon}
                 label={item.label}
+                description={t("navigation.reorderHelp", {
+                  shortcut: `${formatCommandShortcut("Alt+Shift+ArrowUp")} / ${formatCommandShortcut("Alt+Shift+ArrowDown")}`,
+                })}
                 aria-pressed={isActive}
                 aria-controls={sidebarId}
                 onClick={() => {
                   if (isActive && setSidebarOpen) {
                     setSidebarOpen(false);
                   } else {
-                    setSidebarView(item.id);
+                    setSidebarView(id);
                     setSidebarOpen?.(true);
                   }
                 }}

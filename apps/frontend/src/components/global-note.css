@@ -127,8 +127,9 @@
 .global-note-feedback { flex-wrap: wrap; color: var(--ds-secondary); border-block-start: 1px solid var(--ds-separator); font-size: var(--ds-text-caption); }
 .global-note-feedback p { margin: 0; }
 .global-note-resolve { display: flex; flex-wrap: wrap; gap: var(--ds-space-2); }
-.global-note-footer {
+.global-note-footer.pass-card-footer {
   grid-row: 4;
+  justify-content: flex-end;
   border-end-start-radius: inherit;
   border-end-end-radius: inherit;
   color: var(--ds-secondary);
@@ -136,8 +137,7 @@
 }
 .global-note-panel:not([data-fullscreen]) .global-note-footer { padding-inline-start: 32px; }
 .global-note-footer[data-compact] { padding-block: var(--ds-space-1); }
-.global-note-footer .pass-card-barcode { flex: 0 1 68px; }
-.global-note-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-1) var(--ds-space-2); margin-inline-start: auto; }
+.global-note-footer .pass-card-barcode { flex: 0 1 68px; margin-inline-end: auto; }
 
 .global-note-resize {
   position: absolute;

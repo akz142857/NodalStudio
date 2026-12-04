@@ -2636,6 +2636,8 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 code_view::review::code_review_finder_action,
                 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+                code_view::review::preview_code_review_finder_paste,
+                #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
                 code_view::review::paste_code_review_projects,
                 code_view::review::open_saved_code_review_project,
                 code_view::review::pin_code_review_project,

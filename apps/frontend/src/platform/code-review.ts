@@ -51,6 +51,10 @@ export type CodeFinderTarget =
   | { kind: "entry" | "worktree"; projectId: string; path: string }
   | { kind: "dependency"; projectId: string; sourceId: string };
 export type CodeFinderAction = "reveal" | "copy" | "paste";
+export interface CodeFinderPastePreview {
+  changeCount: number;
+  names: string[];
+}
 export interface CodePasteResult {
   added: number;
   skipped: number;
@@ -272,7 +276,8 @@ export interface CodeReviewPlatform {
   choose(): Promise<CodeReviewProject | null>;
   projects?: CodeProjectLibrary;
   finder?: {
-    act(target: CodeFinderTarget, action: CodeFinderAction): Promise<CodePasteResult>;
+    act(target: CodeFinderTarget, action: CodeFinderAction, clipboardChangeCount?: number): Promise<CodePasteResult>;
+    previewPaste(): Promise<CodeFinderPastePreview>;
     addProjects(): Promise<CodePasteResult>;
   };
   changes(projectId: string): Promise<CodeReviewChanges>;

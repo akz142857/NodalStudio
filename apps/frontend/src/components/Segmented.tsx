@@ -1,4 +1,5 @@
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
+import type { NavigationReorderProps } from "./use-navigation-reorder";
 
 export interface SegmentedOption<T extends string> {
   value: T;
@@ -21,6 +22,7 @@ interface SegmentedProps<T extends string> {
   className?: string;
   /** Shows floating keycap shortcut badges (e.g. when holding Command/Ctrl). */
   showShortcutBadges?: boolean;
+  reorderProps?: NavigationReorderProps;
 }
 
 /**
@@ -36,6 +38,7 @@ export function Segmented<T extends string>({
   onChange,
   className,
   showShortcutBadges = false,
+  reorderProps,
 }: SegmentedProps<T>) {
   const enabled = options.filter((option) => !option.disabled);
   const focusValue = enabled.some((option) => option.value === value) ? value : enabled[0]?.value;
@@ -44,6 +47,7 @@ export function Segmented<T extends string>({
       role="group"
       aria-label={label}
       className={["segmented", className].filter(Boolean).join(" ")}
+      {...reorderProps}
     >
       {options.map((option) => (
         <button
@@ -54,6 +58,7 @@ export function Segmented<T extends string>({
           disabled={option.disabled}
           tabIndex={option.value === focusValue ? 0 : -1}
           title={option.title}
+          data-navigation-item={reorderProps ? option.value : undefined}
           aria-keyshortcuts={option.ariaKeyShortcuts}
           onClick={() => onChange(option.value)}
           onKeyDown={(event) => {

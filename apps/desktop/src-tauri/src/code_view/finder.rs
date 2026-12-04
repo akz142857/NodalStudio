@@ -35,6 +35,8 @@ const UNAVAILABLE: &str = "codeReviewFileActionUnavailable";
 #[cfg(not(feature = "mac-app-store"))]
 pub(super) const CLIPBOARD_EMPTY: &str = "codeReviewClipboardEmpty";
 #[cfg(not(feature = "mac-app-store"))]
+const CLIPBOARD_CHANGED: &str = "codeReviewClipboardChanged";
+#[cfg(not(feature = "mac-app-store"))]
 const MAX_PASTE_ITEMS: usize = 64;
 
 #[derive(Deserialize)]
@@ -64,6 +66,14 @@ pub(crate) enum FinderAction {
 pub(crate) struct PasteResult {
     pub(super) added: usize,
     pub(super) skipped: usize,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PastePreview {
+    change_count: isize,
+    names: Vec<String>,
 }
 
 pub(super) struct LocatedItem {
@@ -115,7 +125,10 @@ impl LocatedItem {
         self,
         app: &AppHandle,
         action: FinderAction,
+        clipboard_change_count: Option<isize>,
     ) -> Result<PasteResult, String> {
+        #[cfg(feature = "mac-app-store")]
+        let _ = clipboard_change_count;
         match action {
             FinderAction::Reveal => {
                 let result = reveal(app, &self.root.join(&self.relative), self.is_directory).await;
@@ -147,7 +160,7 @@ impl LocatedItem {
             }
             #[cfg(not(feature = "mac-app-store"))]
             FinderAction::Paste => {
-                let sources = clipboard_paths(app).await?;
+                let (_, sources) = clipboard_snapshot(app, clipboard_change_count).await?;
                 tokio::task::spawn_blocking(move || self.paste(sources))
                     .await
                     .map_err(|_| UNAVAILABLE)?
@@ -210,8 +223,34 @@ async fn on_main_thread<T: Send + 'static>(
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(super) async fn clipboard_paths(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
-    on_main_thread(app, || {
+    clipboard_snapshot(app, None).await.map(|(_, paths)| paths)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) async fn preview_paste(app: &AppHandle) -> Result<PastePreview, String> {
+    let (change_count, paths) = clipboard_snapshot(app, None).await?;
+    let names = paths
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    Ok(PastePreview {
+        change_count,
+        names,
+    })
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn clipboard_snapshot(
+    app: &AppHandle,
+    expected_change_count: Option<isize>,
+) -> Result<(isize, Vec<PathBuf>), String> {
+    on_main_thread(app, move || {
         let clipboard = NSPasteboard::generalPasteboard();
+        let change_count = clipboard.changeCount();
+        if expected_change_count.is_some_and(|expected| expected != change_count) {
+            return Err(CLIPBOARD_CHANGED.into());
+        }
         let items = clipboard.pasteboardItems().ok_or(CLIPBOARD_EMPTY)?;
         let mut seen = HashSet::new();
         let paths: Vec<_> = items
@@ -220,15 +259,17 @@ pub(super) async fn clipboard_paths(app: &AppHandle) -> Result<Vec<PathBuf>, Str
                 let value = item.stringForType(ns_string!("public.file-url"))?;
                 clipboard_path(&value)
             })
-            .filter(|path| seen.insert(path.clone()))
+            .filter(|path| path.file_name().is_some() && seen.insert(path.clone()))
             .take(MAX_PASTE_ITEMS + 1)
             .collect();
-        if paths.is_empty() {
+        if clipboard.changeCount() != change_count {
+            Err(CLIPBOARD_CHANGED.into())
+        } else if paths.is_empty() {
             Err(CLIPBOARD_EMPTY.into())
         } else if paths.len() > MAX_PASTE_ITEMS {
             Err("codeReviewClipboardLimit".into())
         } else {
-            Ok(paths)
+            Ok((change_count, paths))
         }
     })
     .await

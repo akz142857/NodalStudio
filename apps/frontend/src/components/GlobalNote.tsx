@@ -3,7 +3,6 @@ import { createPortal } from "react-dom";
 import { Button } from "../design-system/Button";
 import "../design-system/pass-card.css";
 import { useI18n } from "../i18n";
-import type { ConnectionFolderStatus } from "../platform/types";
 import { IconButton } from "./IconButton";
 import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { MarkdownContent } from "./code-view/CodeMarkdownPreview";
@@ -38,11 +37,8 @@ function noteShortcutBlocked() {
     || hasActiveTerminalComposition(document.activeElement);
 }
 
-export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
+export function GlobalNote({ note }: {
   note: ReturnType<typeof useGlobalNote>;
-  syncStatus?: ConnectionFolderStatus;
-  offline: boolean;
-  onOpenSync: () => void;
 }) {
   const { t } = useI18n();
   const panelId = useId();
@@ -267,11 +263,6 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
     setMoving(false);
   }
 
-  const syncEnabled = Boolean(syncStatus?.folder && syncStatus.scope?.globalNote);
-  const syncLabel = !syncEnabled ? "globalNote.localOnly"
-    : offline || syncStatus?.paused ? "globalNote.syncPaused"
-    : syncStatus?.problem || syncStatus?.pendingId ? "globalNote.syncNeedsAttention" : "globalNote.syncEnabled";
-
   return <>
     <IconButton id={triggerId} icon="stickyNote" className="global-note-toggle" label={t("globalNote.title")}
       description={apple ? `${shortcut} · ${t("globalNote.rightCommandTwice")}` : shortcut}
@@ -394,10 +385,7 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
       </div>
       {(!compact || note.saving) && <footer className="global-note-footer pass-card-footer ds-surface" data-compact={compact || undefined}>
         {!compact && !fullscreen && <span className="pass-card-barcode" aria-hidden="true" />}
-        <div className="global-note-status">
-          {note.saving && <span role="status">{t("globalNote.saving")}</span>}
-          {!compact && <Button size="small" title={t("globalNote.openSyncSettings")} onClick={onOpenSync}>{t(syncLabel)}</Button>}
-        </div>
+        {note.saving && <span role="status">{t("globalNote.saving")}</span>}
         {!compact && ready && <Button size="small" variant="primary" onClick={togglePreview}>{previewLabel}</Button>}
       </footer>}
       {!fullscreen && <button type="button" className="global-note-resize" aria-label={t("globalNote.resize")} title={t("globalNote.resizeHint")}
