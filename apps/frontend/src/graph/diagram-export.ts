@@ -1,4 +1,5 @@
 import { resolvedTheme } from "../design-system/theme";
+import { createTranslator, type Locale } from "../i18n";
 import { SvgTree } from "./svg-tree";
 import type { Viewport } from "@xyflow/react";
 import type { DatabaseSnapshot, SchemaChangeSet } from "../platform";
@@ -16,6 +17,7 @@ export interface DiagramExportOptions {
   beforeSnapshot?: DatabaseSnapshot;
   colorBlindPalette?: boolean;
   scope?: string;
+  locale?: Locale;
   /** Bounded export surfaces supply expected identities before any DOM mounts. */
   tableIds?: ReadonlySet<string>;
   edgeIds?: ReadonlySet<string>;
@@ -65,7 +67,8 @@ export function captureDiagramSvg(options: DiagramExportOptions): DiagramSvg {
 /** Hold the common legend/relationships once, then collect full table cards in
  * bounded commits. Callers can return each batch to overview before continuing. */
 export function createDiagramSvgCapture(options: DiagramExportOptions) {
-  const { root, viewport, snapshot, changeSet, beforeSnapshot, colorBlindPalette } = options;
+  const { root, viewport, snapshot, changeSet, beforeSnapshot, colorBlindPalette, locale = "en" } = options;
+  const t = createTranslator(locale);
   if (!Number.isFinite(viewport.zoom) || viewport.zoom <= 0) throw new Error("The diagram is not ready to export.");
   const flowBox = root.getBoundingClientRect();
   const toBox = (rect: DOMRect): Box => ({
@@ -88,10 +91,16 @@ export function createDiagramSvgCapture(options: DiagramExportOptions) {
   const foreground = pageStyle.color || (theme === "light" ? "#20242c" : "#e7e9ef");
   const palette = (name: string, fallback: string) => pageStyle.getPropertyValue(`--ds-${name}`).trim() || fallback;
   const muted = palette("secondary", theme === "light" ? "#586274" : "#aab4c3");
-  const svg = element("svg", { xmlns: SVG_NS, "data-theme": theme, "font-family": pageStyle.fontFamily || "system-ui, sans-serif" });
-  const title = element("title"); title.textContent = `${snapshot.database.name} · Diagram`;
+  const scope = options.scope ?? t("business.allTables");
+  const count = t(tableCount === 1 ? "business.diagramExportOneTable" : "business.diagramExportTableCount", { count: tableCount });
+  const fingerprint = snapshot.fingerprint.slice(0, 12);
+  const documentTitle = t("business.diagramExportTitle", { database: snapshot.database.name });
+  const svg = element("svg", { xmlns: SVG_NS, "xml:lang": locale, "data-theme": theme, "font-family": pageStyle.fontFamily || "system-ui, sans-serif" });
+  const title = element("title"); title.textContent = documentTitle;
   const description = element("desc");
-  description.textContent = `Current diagram: ${tableCount} tables. ${options.scope ?? "All tables"}. ${changeSet ? "Comparison direction: Before → After. Deleted objects use Before definitions." : "Current snapshot."} Inferred candidates are not database constraints.`;
+  description.textContent = t("business.diagramExportDescription", {
+    count, scope, context: t(changeSet ? "business.diagramExportComparisonContext" : "business.diagramExportSnapshotContext"),
+  });
   const backgroundRect = element("rect", { fill: background });
   svg.append(title, description, backgroundRect);
   const defs = element("defs"); svg.append(defs);
@@ -103,31 +112,31 @@ export function createDiagramSvgCapture(options: DiagramExportOptions) {
     for (const child of markerDefs.children) appendFragment(defs, cloneSvg(child));
   }
   const heading = element("g"); svg.append(heading);
-  text(heading, `${snapshot.database.name} · Diagram`, 20, 30, foreground, 18);
-  text(heading, `${tableCount} tables · ${options.scope ?? "All tables"} · Snapshot ${snapshot.fingerprint.slice(0, 12)}`, 20, 52, muted);
+  text(heading, documentTitle, 20, 30, foreground, 18);
+  text(heading, t("business.diagramExportSubtitle", { count, scope, fingerprint }), 20, 52, muted);
   const relationships = [
-    { x: 20, label: "Physical FK", color: colorBlindPalette ? palette("relation-accessible-blue", "#0072b2") : palette("relation-physical", "#2563eb"), dash: "" },
-    { x: 215, label: "Logical relationship", color: palette("relation-logical", "#7c3aed"), dash: "8 5" },
-    { x: 470, label: "Inferred candidate · not a constraint", color: colorBlindPalette ? palette("relation-accessible-orange", "#d55e00") : palette("relation-inferred", "#b7791f"), dash: "6 4" },
+    { x: 20, label: t("business.physicalFK"), color: colorBlindPalette ? palette("relation-accessible-blue", "#0072b2") : palette("relation-physical", "#2563eb"), dash: "" },
+    { x: 215, label: t("business.logicalRelationship"), color: palette("relation-logical", "#7c3aed"), dash: "8 5" },
+    { x: 470, label: t("business.diagramExportInferred"), color: colorBlindPalette ? palette("relation-accessible-orange", "#d55e00") : palette("relation-inferred", "#b7791f"), dash: "6 4" },
   ];
   for (const item of relationships) {
     heading.append(element("path", { d: `M${item.x},77 h28 m-5,-3 l5,3 -5,3`, fill: "none", stroke: item.color, "stroke-width": 2, "stroke-dasharray": item.dash }));
     text(heading, item.label, item.x + 36, 81, foreground);
   }
-  text(heading, "Gray dashed: inactive/conflicted logical relationship", 20, 100, muted, 10);
+  text(heading, t("business.diagramExportInactive"), 20, 100, muted, 10);
   if (changeSet) {
     const statuses = [
-      { x: 20, width: 100, label: "+ Added", color: colorBlindPalette ? palette("relation-accessible-blue", "#005a85") : palette("positive", "#166b33"), background: colorBlindPalette ? palette("accent-soft", "#e2f3fc") : palette("positive-soft", "#e3f5e8") },
-      { x: 145, width: 110, label: "~ Modified", color: palette("warning", "#805300"), background: palette("warning-soft", "#fff1d4") },
-      { x: 280, width: 180, label: "− Deleted · Before", color: colorBlindPalette ? palette("relation-accessible-orange", "#994000") : palette("danger", "#a52d36"), background: colorBlindPalette ? palette("warning-soft", "#fff0e4") : palette("danger-soft", "#ffe8eb") },
+      { x: 20, width: 100, label: t("business.added"), color: colorBlindPalette ? palette("relation-accessible-blue", "#005a85") : palette("positive", "#166b33"), background: colorBlindPalette ? palette("accent-soft", "#e2f3fc") : palette("positive-soft", "#e3f5e8") },
+      { x: 145, width: 110, label: t("business.modified"), color: palette("warning", "#805300"), background: palette("warning-soft", "#fff1d4") },
+      { x: 280, width: 180, label: t("business.deletedBefore"), color: colorBlindPalette ? palette("relation-accessible-orange", "#994000") : palette("danger", "#a52d36"), background: colorBlindPalette ? palette("warning-soft", "#fff0e4") : palette("danger-soft", "#ffe8eb") },
     ];
     for (const status of statuses) {
       heading.append(element("rect", { x: status.x, y: 110, width: status.width, height: 19, rx: 3, fill: status.background }));
       text(heading, status.label, status.x + 6, 124, status.color, 12);
     }
-    text(heading, "Unmarked: unchanged", 480, 123, muted);
-    text(heading, `Before ${beforeSnapshot?.fingerprint.slice(0, 12) ?? "unavailable"} → After ${snapshot.fingerprint.slice(0, 12)}`, 20, 145, foreground);
-    if (partial) text(heading, "Partial comparison: Before snapshot unavailable; deleted objects cannot be shown.", 20, 166, muted);
+    text(heading, t("business.unmarkedUnchanged"), 480, 123, muted);
+    text(heading, t("business.diagramExportComparison", { before: beforeSnapshot?.fingerprint.slice(0, 12) ?? t("business.unavailable").toLocaleLowerCase(locale), after: fingerprint }), 20, 145, foreground);
+    if (partial) text(heading, t("business.diagramExportPartial"), 20, 166, muted);
   }
   const content = element("g"); svg.append(content);
   const capturedEdges = new Set<string>();

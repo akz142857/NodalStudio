@@ -218,7 +218,7 @@ function SchemaCanvasInner({
   onAddTablesToDomain,
   onAskAgent,
 }: SchemaCanvasProps) {
-  const { t: bt } = useI18n();
+  const { t: bt, locale } = useI18n();
   const eventBt = useEventTranslator(bt);
   const canvasId = useId();
   const persistentViewId = savedView && !savedView.id.startsWith("domain:") ? savedView.id : null;
@@ -1366,7 +1366,7 @@ function SchemaCanvasInner({
           const assertCurrent = () => {
             if (flowRef.current !== root || !root.isConnected || currentLayoutScope.current !== layoutScope) throw new Error(bt("business.theDiagramIsNoLongerOpen"));
           };
-          const options = { root, viewport: getViewport(), snapshot, changeSet, beforeSnapshot, colorBlindPalette,
+          const options = { root, viewport: getViewport(), snapshot, changeSet, beforeSnapshot, colorBlindPalette, locale,
             scope: [savedView?.name, query ? bt("business.filteredBy", { value0: query }) : "", focusNodeId ? bt("business.focus", { value0: focusNodeId }) : ""].filter(Boolean).join(" · ") || bt("business.allTables") };
           setExportRendering(true);
           const mountStarted = performance.now();
