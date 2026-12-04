@@ -1,6 +1,6 @@
 # NodalStudio 零打扰本地上下文智能方案（AI 时代演进版）
 
-**状态**　产品与架构演进方案，待评审  
+**状态**　Phase 0–3 已在隔离 worktree（`feat/local-context-intelligence`）全部完成并通过自动化验收  
 **演进关系**　继承并升级 [PERSONALIZED_SEARCH_PLAN.md](./PERSONALIZED_SEARCH_PLAN.md) 已落地的 L1/L2 底座（PR #12）；**正式取消原 P2（云端模型批量起别名）**，转向面向「人 + Agent 共用」的零打扰本地上下文引擎。
 
 ---

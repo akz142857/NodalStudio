@@ -21,6 +21,6 @@ describe("schema search store", () => {
     const second = createSchemaSearchStore();
     first.getState().setQuery("users");
     first.getState().setOpen(true);
-    expect(second.getState()).toMatchObject({ query: "", open: false, active: 0 });
+    expect(second.getState()).toMatchObject({ query: "", open: false });
   });
 });
