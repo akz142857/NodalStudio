@@ -41,6 +41,7 @@ const pending = new Map<string, Observation>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let writes = Promise.resolve();
 let requestId = 0;
+let epoch = 0;
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -81,13 +82,23 @@ function flush() {
   if (timer !== undefined) clearTimeout(timer);
   timer = undefined;
   if (!pending.size) return;
+  const flushEpoch = epoch;
   const observations = [...pending.values()];
   pending.clear();
   void serialize(async () => {
+    if (epoch !== flushEpoch) return;
     for (let offset = 0; offset < observations.length; offset += 20) {
+      if (epoch !== flushEpoch) return;
       await invoke("adaptation_record", { observations: observations.slice(offset, offset + 20) });
     }
-    const changed = new Set(observations.map(({ scope, kind, group }) => JSON.stringify({ scope, kind, group })));
+    if (epoch !== flushEpoch) return;
+    const changed = new Set<string>();
+    for (const { scope, kind, group, key } of observations) {
+      changed.add(JSON.stringify({ scope, kind, group }));
+      if (kind === "cooccurrence" && group) {
+        changed.add(JSON.stringify({ scope, kind, group: key }));
+      }
+    }
     for (const key of changed) {
       if (consumers.has(key)) refresh(key, true);
       else states.delete(key);
@@ -111,7 +122,7 @@ export function invalidateAdaptation() {
 export function listenForSqlAdaptation() {
   if (!isTauri()) return () => undefined;
   const listener = listen<string>("local-adaptation-updated", ({ payload: sourceId }) => {
-    for (const key of states.keys()) {
+    for (const key of new Set([...states.keys(), ...consumers.keys()])) {
       const input = JSON.parse(key) as SignalInput;
       if (input.scope.type !== "database" || input.scope.sourceId !== sourceId
         || !["table", "sqlColumn", "cooccurrence"].includes(input.kind)) continue;
@@ -120,10 +131,21 @@ export function listenForSqlAdaptation() {
     }
   });
   void listener.catch(() => undefined);
-  return () => { void listener.then((unlisten) => unlisten()).catch(() => undefined); };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "hidden") flush();
+  };
+  const onPageHide = () => { flush(); };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("pagehide", onPageHide);
+  return () => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("pagehide", onPageHide);
+    void listener.then((unlisten) => unlisten()).catch(() => undefined);
+  };
 }
 
 export function discardPendingAdaptation() {
+  epoch += 1;
   if (timer !== undefined) clearTimeout(timer);
   timer = undefined;
   pending.clear();
@@ -135,14 +157,18 @@ export async function resetLocalAdaptation() {
   let count = 0;
   discardPendingAdaptation();
   await serialize(async () => { count = await invoke<number>("clear_regenerable_cache"); });
+  epoch += 1;
   invalidateAdaptation();
   return count;
 }
 
 export async function forgetAdaptation(scope: AdaptationScope, key: string) {
+  if (!isTauri()) return;
+  const forgetEpoch = epoch;
   const input = { scope, kind: "table" as const };
   pending.delete(JSON.stringify({ ...input, group: undefined, key }));
   await serialize(() => invoke("adaptation_forget", { input, key }));
+  if (epoch !== forgetEpoch) return;
   const id = JSON.stringify(input);
   const current = states.get(id);
   if (current) {

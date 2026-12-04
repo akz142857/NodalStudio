@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { LocalContextSummary } from "../../platform/local-context-summary";
 import { reportSnapshot, reportSemantics } from "../../test/schema-report-fixture";
 import { discoverySettings } from "../../test/discovery-fixture";
 import { resolveDraftContext } from "./query-context";
@@ -59,5 +60,69 @@ describe("question-first query context", () => {
   it("does not invent a relationship between matched subjects", () => {
     const snapshot = { ...unique, schemas: unique.schemas.map((s) => ({ ...s, tables: s.tables.map((t) => ({ ...t, foreignKeys: [] })) })) };
     expect(resolveDraftContext(snapshot, semantics, discoverySettings(), "customers orders").kind).toBe("clarify");
+  });
+
+  it("uses LocalContextSummary only for gentle close-score non-explicit tie-breaking (workingTables > frequentTables)", () => {
+    const ledgerTables = [
+      { ...diagramTable("ledger_legacy", [diagramColumn("id"), diagramColumn("amount")]), comment: "Settlement payout ledger" },
+      { ...diagramTable("ledger_active", [diagramColumn("id"), diagramColumn("amount")]), comment: "Settlement payout ledger" },
+    ];
+    const ledgerSnapshot = { ...unique, schemas: [{ ...unique.schemas[0], tables: ledgerTables }] };
+    const settings = discoverySettings();
+    settings.source!.ai.includeComments = true;
+
+    // Without local context, identical non-explicit comment matches require clarification.
+    expect(resolveDraftContext(ledgerSnapshot, semantics, settings, "Summarize settlement payout").kind).toBe("clarify");
+
+    // With workingTables vs frequentTables, workingTables wins gently and marks localContextUsed.
+    const localCtx: LocalContextSummary = {
+      workingTables: ["public.ledger_active"],
+      frequentTables: ["public.ledger_legacy"],
+      frequentJoins: [],
+      savedQueryTables: [],
+      hasAny: true,
+    };
+    const resolved = resolveDraftContext(ledgerSnapshot, semantics, settings, "Summarize settlement payout", "", undefined, undefined, [], localCtx);
+    expect(resolved.kind).toBe("ready");
+    if (resolved.kind === "ready") {
+      expect(resolved.context.tables).toEqual([ledgerTables[1].key]);
+      expect(resolved.localContextUsed).toBe(true);
+      expect(resolved.localContextTables).toEqual(["public.ledger_active"]);
+    }
+
+    // Equal local tier (both in workingTables) remains ambiguous and asks for clarification.
+    const tiedLocalCtx: LocalContextSummary = {
+      workingTables: ["public.ledger_active", "public.ledger_legacy"],
+      frequentTables: [],
+      frequentJoins: [],
+      savedQueryTables: [],
+      hasAny: true,
+    };
+    expect(resolveDraftContext(ledgerSnapshot, semantics, settings, "Summarize settlement payout", "", undefined, undefined, [], tiedLocalCtx).kind).toBe("clarify");
+
+    // Never overrides explicit table mentions.
+    const explicit = resolveDraftContext(ledgerSnapshot, semantics, settings, "Count ledger_legacy rows", "", undefined, undefined, [], localCtx);
+    expect(explicit.kind).toBe("ready");
+    if (explicit.kind === "ready") {
+      expect(explicit.context.tables).toEqual([ledgerTables[0].key]);
+      expect(explicit.localContextUsed).toBeUndefined();
+    }
+
+    // Never bypasses same-name schema clarification.
+    const ordersLocalCtx: LocalContextSummary = {
+      workingTables: ["public.orders"],
+      frequentTables: [],
+      frequentJoins: [],
+      savedQueryTables: [],
+      hasAny: true,
+    };
+    expect(resolveDraftContext(reportSnapshot, reportSemantics, discoverySettings(), "orders", "", undefined, undefined, [], ordersLocalCtx).kind).toBe("clarify");
+
+    // Never bypasses contextScope or missing-path clarify.
+    const disconnected = { ...unique, schemas: unique.schemas.map((s) => ({ ...s, tables: s.tables.map((t) => ({ ...t, foreignKeys: [] })) })) };
+    expect(resolveDraftContext(disconnected, semantics, discoverySettings(), "customers orders", "", undefined, undefined, [], ordersLocalCtx).kind).toBe("clarify");
+    const singleTableScope = discoverySettings();
+    singleTableScope.source!.ai.contextScope = "currentTable";
+    expect(resolveDraftContext(unique, semantics, singleTableScope, "customers orders", "", undefined, undefined, [], ordersLocalCtx).kind).toBe("blocked");
   });
 });

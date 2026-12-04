@@ -1,4 +1,5 @@
-import { LocalAdaptationEnabled, recordAdaptation, serverAdaptation, useAdaptation } from "../platform/local-adaptation";
+import { QueryClientContext } from "@tanstack/react-query";
+import { discardPendingAdaptation, LocalAdaptationEnabled, recordAdaptation, serverAdaptation, useAdaptation } from "../platform/local-adaptation";
 import { useI18n } from "../i18n";
 import type { Translate } from "../i18n/messages";
 import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -111,6 +112,7 @@ function connectionDetailsDiffer(
 
 export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase, sourcesRevision, children, platform, onSnapshot, onOpenDatabase, onDatabaseCleared, onActiveConnectionChange, onSourceSaved, onSourceOpenStart, onSourceDeleted, onRefresh, refreshDisabled, globalReadOnly = false, defaultDatabaseType, defaultSslMode }: ConnectionPanelProps) {
   const { t: bt } = useI18n();
+  const queryClient = useContext(QueryClientContext);
   const sslModeDescriptions: Record<SslMode, string> = {
     disable: bt("business.tLSIsDisabledForThisConnection"),
     prefer: bt("business.useTLSWhenAvailableThisModeCanFallBack"),
@@ -555,6 +557,8 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
         deleteSemantics: true,
         removeDatabaseCredential: false,
       });
+      discardPendingAdaptation();
+      if (queryClient) await queryClient.invalidateQueries({ queryKey: ["personal-search-aliases"] });
       setProfiles((current) => current.filter((item) => item.id !== profile.id));
       setSelectedServer((current) => current?.id === profile.id ? undefined : current);
       setOpenError((current) => current?.profile.id === profile.id ? undefined : current);

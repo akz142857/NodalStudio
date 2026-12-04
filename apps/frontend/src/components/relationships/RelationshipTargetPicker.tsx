@@ -2,6 +2,7 @@ import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n } from "../../i18n";
 import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { databaseAdaptation, useAdaptation } from "../../platform/local-adaptation";
+import { useWorkingSetTables } from "../../platform/working-set";
 import { normalizeSearchText, snapshotSearchIndex } from "../../graph/snapshot-search-index";
 import type { DatabaseSnapshot, RelationshipEndpoint } from "../../platform";
 import { revealListItem } from "../popup-layout";
@@ -9,11 +10,12 @@ import { revealListItem } from "../popup-layout";
 interface RelationshipTargetPickerProps {
   snapshot: DatabaseSnapshot;
   source: RelationshipEndpoint;
+  workingSetScores?: ReadonlyMap<string, number>;
   onSelect: (target: RelationshipEndpoint) => void;
   onCancel: () => void;
 }
 
-export function RelationshipTargetPicker({ snapshot, source, onSelect, onCancel }: RelationshipTargetPickerProps) {
+export function RelationshipTargetPicker({ snapshot, source, workingSetScores, onSelect, onCancel }: RelationshipTargetPickerProps) {
   const { t: bt } = useI18n();
   const [query, setQuery] = useState("");
   const [activeKey, setActiveKey] = useState<string>();
@@ -24,6 +26,13 @@ export function RelationshipTargetPicker({ snapshot, source, onSelect, onCancel 
     ?.columns.find((column) => column.name === source.columns[0]);
   const origin = JSON.stringify([source.schema, source.table]);
   const { scores } = useAdaptation(databaseAdaptation(snapshot.sourceId), "cooccurrence", origin);
+  const contextWorkingSetScores = useWorkingSetTables(
+    snapshot.sourceId,
+    undefined,
+    undefined,
+    workingSetScores !== undefined ? false : undefined,
+  );
+  const activeWorkingSetScores = workingSetScores ?? contextWorkingSetScores;
   const index = useMemo(() => snapshotSearchIndex(snapshot).tables.flatMap(({ id, table, qualified, columns }) =>
     columns.map(({ column, name }) => ({
       id, key: JSON.stringify([id, column.name]),
@@ -36,6 +45,10 @@ export function RelationshipTargetPicker({ snapshot, source, onSelect, onCancel 
     const normalized = normalizeSearchText(query);
     if (!normalized) return [];
     const best: typeof index[] = [[], [], []];
+    const hasPersonalScores = scores.size > 0 || activeWorkingSetScores.size > 0;
+    const compareCandidate = (a: typeof index[number], b: typeof index[number]) =>
+      (activeWorkingSetScores.get(b.id) ?? 0) - (activeWorkingSetScores.get(a.id) ?? 0)
+      || (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0);
     for (const candidate of index) {
       if (candidate.id === origin && candidate.endpoint.columns[0] === source.columns[0]) continue;
       const keys = [candidate.lower, candidate.name, candidate.tableName, candidate.qualified];
@@ -44,15 +57,14 @@ export function RelationshipTargetPicker({ snapshot, source, onSelect, onCancel 
           : candidate.lower.includes(normalized) ? 2 : -1;
       if (tier < 0) continue;
       const bucket = best[tier];
-      const score = scores.get(candidate.id) ?? 0;
-      if (!scores.size && bucket.length >= 10) continue;
-      const at = bucket.findIndex((other) => (scores.get(other.id) ?? 0) < score);
+      if (!hasPersonalScores && bucket.length >= 10) continue;
+      const at = bucket.findIndex((other) => compareCandidate(candidate, other) < 0);
       if (at >= 0) bucket.splice(at, 0, candidate);
       else bucket.push(candidate);
       if (bucket.length > 10) bucket.pop();
     }
     return best.flat().slice(0, 10);
-  }, [index, origin, query, scores, source.columns]);
+  }, [activeWorkingSetScores, index, origin, query, scores, source.columns]);
   const activeIndex = results.findIndex((result) => result.key === activeKey);
   const activeOptionId = activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined;
   useLayoutEffect(() => {

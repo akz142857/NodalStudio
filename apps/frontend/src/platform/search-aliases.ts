@@ -19,6 +19,12 @@ export interface SavePersonalAlias {
   replaceKey?: string;
 }
 
+export interface SearchAliasesState {
+  sourceId: string;
+  records: readonly PersonalAlias[];
+  ready?: boolean;
+}
+
 export const aliasQueryKey = (sourceId?: string) => ["personal-search-aliases", sourceId] as const;
 const emptyAliases: readonly PersonalAlias[] = [];
 
@@ -33,11 +39,18 @@ export function usePersonalAliases(sourceId: string | undefined, active: boolean
   });
 }
 
-export const SearchAliasesContext = createContext<{ sourceId: string; records: readonly PersonalAlias[] } | undefined>(undefined);
+export const SearchAliasesContext = createContext<SearchAliasesState | undefined>(undefined);
+
+export function useAliasesStateFor(sourceId: string | undefined, active = true): { records: readonly PersonalAlias[]; ready: boolean } {
+  const aliases = useContext(SearchAliasesContext);
+  if (!active || !sourceId) return { records: emptyAliases, ready: false };
+  if (aliases === undefined) return { records: emptyAliases, ready: !isTauri() };
+  if (aliases.sourceId !== sourceId || aliases.ready === false) return { records: emptyAliases, ready: false };
+  return { records: aliases.records, ready: true };
+}
 
 export function useAliasesFor(sourceId: string | undefined, active = true) {
-  const aliases = useContext(SearchAliasesContext);
-  return active && aliases?.sourceId === sourceId ? aliases?.records ?? emptyAliases : emptyAliases;
+  return useAliasesStateFor(sourceId, active).records;
 }
 
 export function savePersonalAlias(input: SavePersonalAlias) {
@@ -55,13 +68,34 @@ export function copyPersonalAliases(fromSourceId: string, toSourceId: string, sn
   return invoke<number>("copy_search_aliases", { input: { fromSourceId, toSourceId, snapshotId, recordKeys } });
 }
 
+const WORD_CHAR_CLASS = "[\\p{Script=Latin}\\p{Script=Cyrillic}\\p{Script=Greek}0-9_]";
+const WORD_CHAR_RE = new RegExp(`^${WORD_CHAR_CLASS}$`, "u");
+const MAX_REDACTION_PASSES = 6;
+
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function aliasRegex(term: string, flags: string, flexibleWhitespace = false): RegExp {
+  const chars = Array.from(term);
+  const first = chars[0] ?? "";
+  const last = chars.at(-1) ?? "";
+  const escaped = escapeRegex(term);
+  const body = flexibleWhitespace ? escaped.replaceAll(" ", "\\s+") : escaped;
+  const left = WORD_CHAR_RE.test(first) ? `(?<!${WORD_CHAR_CLASS})` : "";
+  const right = WORD_CHAR_RE.test(last) ? `(?!${WORD_CHAR_CLASS})` : "";
+  return new RegExp(`${left}${body}${right}`, flags);
+}
+
 function containsAlias(question: string, alias: string) {
   if (!alias) return false;
-  if (/^[a-z0-9_ ]+$/.test(alias)) {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, "u").test(question);
-  }
-  return question.includes(alias);
+  return aliasRegex(alias, "u").test(question);
+}
+
+function collidesWithAlias(normalizedText: string, alias: string) {
+  if (!alias) return false;
+  if (containsAlias(normalizedText, alias)) return true;
+  return !/^[a-z0-9_ ]+$/.test(alias) && normalizedText.includes(alias);
 }
 
 export function matchingPersonalAliases(question: string, aliases: readonly PersonalAlias[]) {
@@ -83,14 +117,33 @@ export function redactPersonalAliasText(question: string, aliases: readonly Pers
   const terms = new Set(matches.map((record) => record.normalizedAlias));
   if (aliases.some((record) => record.enabled && record.normalizedAlias.startsWith(normalized))) terms.add(normalized);
   if (!terms.size) return question;
-  const safeReplacement = aliases.some((record) => containsAlias(normalizeSearchText(replacement), record.normalizedAlias)) ? " " : replacement;
+  const normalizedReplacement = normalizeSearchText(replacement);
+  const safeReplacement = aliases.some((record) => collidesWithAlias(normalizedReplacement, record.normalizedAlias)) ? " " : replacement;
   let result = question.normalize("NFKC");
   for (const term of [...terms].sort((a, b) => b.length - a.length)) {
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll(" ", "\\s+");
-    const pattern = /^[a-z0-9_ ]+$/.test(term) ? `(?<![a-z0-9_])${escaped}(?![a-z0-9_])` : escaped;
-    result = result.replace(new RegExp(pattern, "giu"), () => safeReplacement);
+    result = result.replace(aliasRegex(term, "giu", true), () => safeReplacement);
   }
-  if (result.trim()) return result;
+  for (let pass = 0; pass < MAX_REDACTION_PASSES; pass++) {
+    const normalizedResult = normalizeSearchText(result);
+    if (!normalizedResult) break;
+    const collisions = [...new Set(
+      aliases
+        .map((record) => record.normalizedAlias)
+        .filter((term) => collidesWithAlias(normalizedResult, term)),
+    )];
+    if (!collisions.length) break;
+    const before = result;
+    for (const term of collisions.sort((a, b) => b.length - a.length)) {
+      const pattern = containsAlias(normalizedResult, term)
+        ? aliasRegex(term, "giu", true)
+        : new RegExp(escapeRegex(term).replaceAll(" ", "\\s+"), "giu");
+      result = result.replace(pattern, () => " ");
+    }
+    if (result === before) break;
+  }
+  const finalNormalized = normalizeSearchText(result);
+  const stillCollides = Boolean(finalNormalized && aliases.some((record) => collidesWithAlias(finalNormalized, record.normalizedAlias)));
+  if (result.trim() && !stillCollides) return result;
   return ["[…]", "◌", "…", "◇"].find((placeholder) =>
-    aliases.every((record) => !containsAlias(placeholder, record.normalizedAlias))) ?? "�";
+    aliases.every((record) => !collidesWithAlias(normalizeSearchText(placeholder), record.normalizedAlias))) ?? "\uFFFD";
 }

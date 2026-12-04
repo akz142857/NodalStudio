@@ -10,9 +10,19 @@ import {
 interface Condition extends Omit<TableFilterCondition, "column"> {
   id: number;
   column?: string;
+  columnGroup?: "frequent" | "all";
 }
 
 const initialCondition: Condition = { id: 0, enabled: true, kind: "contains", value: "", end: "" };
+
+const encodeColumnOption = (group: "frequent" | "all", name: string) =>
+  `${group === "frequent" ? "f" : "a"}:${name}`;
+
+function decodeColumnOption(raw: string, grouped: boolean): { column: string; columnGroup: "frequent" | "all" } {
+  if (grouped && raw.startsWith("f:")) return { column: raw.slice(2), columnGroup: "frequent" };
+  if (grouped && raw.startsWith("a:")) return { column: raw.slice(2), columnGroup: "all" };
+  return { column: raw, columnGroup: "all" };
+}
 
 export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, disabled, sourceId, tableKey, onChange }: {
   id: string;
@@ -31,7 +41,10 @@ export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, 
   const { enabled, scores } = useAdaptation(scope, "filterColumn", tableKey, !hidden);
   const frequent = columns.filter((column) => scores.has(column))
     .sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0)).slice(0, 5);
-  const columnOptions = columns.map((name) => <option key={name} value={name}>{name}</option>);
+  const grouped = frequent.length > 0;
+  const columnOptions = columns.map((name) => (
+    <option key={name} value={grouped ? encodeColumnOption("all", name) : name}>{name}</option>
+  ));
   const [conditions, setConditions] = useState<Condition[]>(() =>
     applied?.conditions.map((condition, id) => ({ ...condition, id })) ?? [initialCondition]);
   const [match, setMatch] = useState<TableFilterSettings["match"]>(() => applied?.match ?? "all");
@@ -81,11 +94,14 @@ export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, 
             setConditions((current) => [...current, { ...initialCondition, id }]);
           }}>{t("tableData.filterAddCondition")}</Button>
         </div>
-        {conditions.map(({ id, enabled, column, kind, value, end }, index) => {
+        {conditions.map(({ id, enabled, column, columnGroup, kind, value, end }, index) => {
           const isMissing = kind === "isNull" || kind === "isNotNull" || kind === "isEmpty" || kind === "isNotEmpty";
           const isRange = kind === "between" || kind === "notBetween";
           const isList = kind === "inList" || kind === "notInList";
           const selectedColumn = column ?? columns[0] ?? "";
+          const selectedOption = grouped
+            ? encodeColumnOption(columnGroup === "frequent" && frequent.includes(selectedColumn) ? "frequent" : "all", selectedColumn)
+            : selectedColumn;
           return (
             <div className="table-filter-condition" data-condition-id={id} data-inactive={!enabled || undefined} role="group"
               aria-label={t("tableData.filterCondition", { value0: index + 1 })} key={id}>
@@ -93,11 +109,11 @@ export function TableFilterEditor({ id, hidden, columns, applied, busy, failed, 
                 <input type="checkbox" aria-label={t("tableData.filterUseCondition", { value0: index + 1 })}
                   checked={enabled} onChange={(event) => updateCondition(id, { enabled: event.target.checked })} />
               </label>
-              <select className="ds-select table-filter-column" aria-label={t("tableData.filterColumn")} value={selectedColumn}
-                onChange={(event) => updateCondition(id, { column: event.target.value })}>
-                {!columns.includes(selectedColumn) && <option value={selectedColumn} disabled>{selectedColumn || t("tableData.filterColumn")}</option>}
-                {frequent.length ? <>
-                  <optgroup label={t("tableData.frequentColumns")}>{frequent.map((name) => <option key={name} value={name}>{name}</option>)}</optgroup>
+              <select className="ds-select table-filter-column" aria-label={t("tableData.filterColumn")} value={selectedOption}
+                onChange={(event) => updateCondition(id, decodeColumnOption(event.target.value, grouped))}>
+                {!columns.includes(selectedColumn) && <option value={grouped ? encodeColumnOption("all", selectedColumn) : selectedColumn} disabled>{selectedColumn || t("tableData.filterColumn")}</option>}
+                {grouped ? <>
+                  <optgroup label={t("tableData.frequentColumns")}>{frequent.map((name) => <option key={`f:${name}`} value={encodeColumnOption("frequent", name)}>{name}</option>)}</optgroup>
                   <optgroup label={t("tableData.allColumns")}>{columnOptions}</optgroup>
                 </> : columnOptions}
               </select>

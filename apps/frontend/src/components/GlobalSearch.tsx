@@ -1,5 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { databaseAdaptation, forgetAdaptation, recordAdaptation, useAdaptation } from "../platform/local-adaptation";
+import { useSemanticRecall } from "../platform/local-semantic";
+import { useWorkingSetTables } from "../platform/working-set";
 import { normalizeSearchText, objectId, objectLabel } from "../graph/snapshot-search-index";
 import { useAliasesFor, type PersonalAlias, type SavePersonalAlias } from "../platform/search-aliases";
 import type { DatabaseSnapshot, TableDefinition } from "../platform";
@@ -28,7 +30,25 @@ export interface GlobalSearchProps {
 }
 
 function preferredAlias(aliases: readonly PersonalAlias[], needle: string) {
-  return aliases.find((record) => record.enabled && needle && record.normalizedAlias.startsWith(needle))?.normalizedAlias;
+  if (!needle) return undefined;
+  const enabled = aliases.filter((record) => record.enabled);
+  return (
+    enabled.find((record) => record.normalizedAlias === needle)
+    ?? enabled.find((record) => record.normalizedAlias.startsWith(needle))
+    ?? enabled.find((record) => record.normalizedAlias.includes(needle))
+  )?.normalizedAlias;
+}
+
+function formatAssetMatch(assetMatch: NonNullable<SchemaSearchResult["assetMatch"]>, t: Translate) {
+  const value0 = assetMatch.kind === "code" && assetMatch.symbol
+    ? `${assetMatch.label} · ${assetMatch.symbol}`
+    : assetMatch.label;
+  return t(
+    assetMatch.kind === "savedQuery"
+      ? "navigation.searchAssetMatch.savedQuery"
+      : "navigation.searchAssetMatch.code",
+    { value0 },
+  );
 }
 
 /** Toolbar schema search; owns its keystroke state so typing does not re-render the workspace. */
@@ -37,8 +57,10 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   const open = useSchemaSearch(store, (state) => state.open);
   const { setQuery, setOpen } = store.getState();
   const searchListId = useId();
+  const panel = useRef<HTMLDivElement>(null);
   const results = useRef<HTMLDivElement>(null);
   const pointerSelection = useRef(false);
+  const focusedAction = useRef<Element | null>(null);
   const [activeRow, setActiveRow] = useState<{ snapshot: DatabaseSnapshot; query: string; id: string }>();
   const [rowMenu, setRowMenu] = useState<{ snapshot: DatabaseSnapshot; result: SchemaSearchResult; x: number; y: number; remove: boolean }>();
   const [saved, setSaved] = useState<{ snapshot: DatabaseSnapshot; record: PersonalAlias }>();
@@ -49,6 +71,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   const needle = normalizeSearchText(query);
   function close() {
     opening.current += 1;
+    focusedAction.current = null;
     setSaved(undefined);
     setError(undefined);
     setRowMenu(undefined);
@@ -57,15 +80,54 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   }
   const scope = databaseAdaptation(snapshot?.sourceId);
   const { enabled, scores } = useAdaptation(scope, "table");
+  const contextWorkingSet = useWorkingSetTables(
+    snapshot?.sourceId,
+    undefined,
+    undefined,
+    context.workingSetScores !== undefined ? false : undefined,
+  );
+  const workingSetScores = context.workingSetScores ?? contextWorkingSet;
   const scoredAlias = preferredAlias(aliases, needle);
   const { scores: aliasScores } = useAdaptation(scope, "aliasChoice", scoredAlias, Boolean(scoredAlias));
-  const schemaSearchResults = useMemo(() => searchSchema(snapshot, query, 10, {
-    ...context, aliases, tableScores: scores, aliasScores, scoredAlias: preferredAlias(aliases, needle),
-  }), [aliasScores, aliases, context, needle, query, scores, snapshot]);
+  const baseSearchContext = useMemo<SearchContext>(() => ({
+    ...context,
+    aliases,
+    tableScores: scores,
+    workingSetScores,
+    aliasScores,
+    scoredAlias: preferredAlias(aliases, normalizeSearchText(query)),
+  }), [aliasScores, aliases, context, query, scores, workingSetScores]);
+  const baseSearchResults = useMemo(
+    () => searchSchema(snapshot, query, 10, baseSearchContext),
+    [baseSearchContext, query, snapshot],
+  );
+  const shouldQuerySemantic = Boolean(
+    open
+    && snapshot
+    && query.trim().length >= 2
+    && baseSearchResults.length < 10
+    && context.semanticHits === undefined,
+  );
+  const recalledSemanticHits = useSemanticRecall(
+    snapshot?.sourceId,
+    snapshot?.id,
+    query,
+    shouldQuerySemantic,
+    10,
+  );
+  const semanticHits = context.semanticHits ?? recalledSemanticHits;
+  const schemaSearchResults = useMemo(
+    () => (context.semanticHits === undefined && semanticHits.length
+      ? searchSchema(snapshot, query, 10, { ...baseSearchContext, semanticHits })
+      : baseSearchResults),
+    [baseSearchContext, baseSearchResults, context.semanticHits, query, semanticHits, snapshot],
+  );
+  const hasSchemaQualifier = needle.includes(".");
   const hasNamePrefix = schemaSearchResults.some((result) => result.nameMatch
-    && [result.table.key.name, objectLabel(result.table.key)].some((name) => normalizeSearchText(name).startsWith(needle)));
+    && (normalizeSearchText(result.table.key.name).startsWith(needle)
+      || (hasSchemaQualifier && normalizeSearchText(objectLabel(result.table.key)).startsWith(needle))));
   const aliasAllowed = Boolean(snapshot && onSaveAlias && needle && [...query.trim()].length <= 24 && !hasNamePrefix
-    && !aliases.some((record) => record.normalizedAlias === needle));
+    && !aliases.some((record) => record.enabled && record.normalizedAlias === needle));
   const showSearchResults = open && Boolean(query.trim() || schemaSearchResults.length);
   const frequent = !query.trim() && schemaSearchResults.length > 0;
   function choose(result: SchemaSearchResult, action: () => void) {
@@ -87,9 +149,15 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
     if (snapshot) setActiveRow({ snapshot, query, id: objectId(result.table.key) });
   }
 
+  function captureFocusedAction() {
+    const active = document.activeElement;
+    focusedAction.current = active && active !== inputRef.current && panel.current?.contains(active) ? active : null;
+  }
+
   async function remember(result: SchemaSearchResult) {
     if (!snapshot || !onSaveAlias || busy) return;
     select(result);
+    captureFocusedAction();
     const openGeneration = opening.current;
     setError(undefined);
     setBusy(true);
@@ -105,18 +173,31 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
 
   async function undo() {
     if (!activeSaved || !onUndoAlias || busy) return;
+    captureFocusedAction();
+    const openGeneration = opening.current;
+    setError(undefined);
     setBusy(true);
     try {
       await onUndoAlias(activeSaved.snapshot.sourceId, activeSaved.record.recordKey);
-      setSaved(undefined);
+      if (opening.current === openGeneration) setSaved(undefined);
     } catch (reason) {
-      setError({ snapshot: activeSaved.snapshot, message: String(reason) });
+      if (opening.current === openGeneration) setError({ snapshot: activeSaved.snapshot, message: String(reason) });
     } finally {
       setBusy(false);
     }
   }
 
-  const pointerInResults = usePopupPointerFocus(showSearchResults, inputRef, results);
+  const pointerInResults = usePopupPointerFocus(showSearchResults, inputRef, panel);
+  useLayoutEffect(() => {
+    const element = focusedAction.current;
+    if (!element) return;
+    if (!element.isConnected) {
+      focusedAction.current = null;
+      if (showSearchResults) inputRef.current?.focus();
+    } else if (!busy) {
+      focusedAction.current = null;
+    }
+  }, [activeSaved, aliasAllowed, busy, inputRef, showSearchResults]);
   const activeId = activeRow?.snapshot === snapshot && activeRow?.query === query ? activeRow.id : undefined;
   const searchIndex = activeId ? Math.max(0, schemaSearchResults.findIndex((result) => objectId(result.table.key) === activeId)) : 0;
   const selectedSearchResult = schemaSearchResults[searchIndex];
@@ -150,7 +231,10 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         value={query}
         onFocus={() => { pointerSelection.current = false; setRowMenu(undefined); if (!open) setActiveRow(undefined); setOpen(true); }}
         onChange={(event) => {
+          opening.current += 1;
           pointerSelection.current = false;
+          setSaved(undefined);
+          setError(undefined);
           setRowMenu(undefined);
           setQuery(event.target.value);
           setActiveRow(undefined);
@@ -185,7 +269,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         }}
         disabled={!snapshot}
       />
-      {showSearchResults ? <div className="global-search-panel ds-surface">
+      {showSearchResults ? <div ref={panel} className="global-search-panel ds-surface">
         {snapshot ? <div className="global-search-scope">{frequent ? t("navigation.frequentTables") : t("navigation.searchInDatabase", { value0: snapshot.database.name })}</div> : null}
         <div ref={results} className="global-search-results" id={searchListId} role={schemaSearchResults.length ? "listbox" : "status"} aria-label={t("navigation.schemaSearchResults")}>
         {schemaSearchResults.length ? schemaSearchResults.map((result, index) => {
@@ -205,6 +289,8 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
               onClick={() => choose(result, () => onLocate(result))}>
               <strong>{result.table.key.name}</strong>
               <span>{result.alias ? t("searchAlias.match", { value0: result.alias })
+                : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
+                : result.semanticMatch ? t("navigation.searchSemanticMatch")
                 : <>{result.schema}{result.matchingColumns.length ? ` · ${result.matchingColumns.slice(0, 3).join(", ")}` : ""}</>}</span>
             </button>
             {canRemember && !remembered && <button type="button" className="global-search-alias-action" disabled={busy}
@@ -227,12 +313,15 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         </div>
         {error?.snapshot === snapshot && error && <div className="global-search-context" role="alert"><p>{error.message}</p></div>}
         {selectedSearchResult ? <div className="global-search-context">
-          {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias }) : searchMatch
-            ? t(searchMatch.expanded ? "navigation.searchExpansionMatch" : "navigation.searchMetadataMatch", {
-              value0: [t(`navigation.searchEvidence.${searchMatch.basis}`), searchMatch.column].filter(Boolean).join(" "),
-              value1: searchMatch.terms.join(", "),
-            })
-            : t(selectedSearchResult.nameMatch ? "navigation.searchNameMatch" : "navigation.searchFieldMatch")}</p>}
+          {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias })
+            : selectedSearchResult.assetMatch ? formatAssetMatch(selectedSearchResult.assetMatch, t)
+            : selectedSearchResult.semanticMatch ? t("navigation.searchSemanticMatch")
+            : searchMatch
+              ? t(searchMatch.expanded ? "navigation.searchExpansionMatch" : "navigation.searchMetadataMatch", {
+                value0: [t(`navigation.searchEvidence.${searchMatch.basis}`), searchMatch.column].filter(Boolean).join(" "),
+                value1: searchMatch.terms.join(", "),
+              })
+              : t(selectedSearchResult.nameMatch ? "navigation.searchNameMatch" : "navigation.searchFieldMatch")}</p>}
           {showActions && !frequent && <div className="global-search-actions">
             <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => choose(selectedSearchResult, () => onShowRelated(selectedSearchResult.table))}>{t("navigation.showRelatedTables")}</button>
             {canOpenInQuery
@@ -245,8 +334,12 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
           if (scope) void forgetAdaptation(scope, objectId(menu.result.table.key)).catch(() => undefined);
         } } : { label: t("searchAlias.rememberFor", { value0: objectLabel(menu.result.table.key) }), run: () => void remember(menu.result) }]}
         onClose={(restoreFocus) => {
-          setRowMenu(undefined);
-          if (restoreFocus) inputRef.current?.focus();
+          if (restoreFocus) {
+            setRowMenu(undefined);
+            inputRef.current?.focus();
+          } else {
+            close();
+          }
         }} />}
     </div>
   );

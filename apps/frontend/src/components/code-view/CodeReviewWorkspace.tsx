@@ -1,4 +1,6 @@
 import { LocalAdaptationEnabled, recordAdaptation } from "../../platform/local-adaptation";
+import type { CodeTableLink } from "../../platform/code-table-links";
+import { recordWorkingFile, useWorkingSetFiles } from "../../platform/working-set";
 import { useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
@@ -222,7 +224,7 @@ interface CodeFileOpenProps {
 }
 
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -230,6 +232,8 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   allowFinderReveal?: boolean;
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
+  activeDatabaseSourceId?: string;
+  codeTableLinks?: readonly CodeTableLink[];
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps) {
@@ -535,6 +539,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         projectsPanel={panel} showProjects={showProjects} setShowProjects={setShowProjects}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
+        activeDatabaseSourceId={activeDatabaseSourceId} codeTableLinks={codeTableLinks}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         onSendToAgent={onSendToAgent}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
@@ -900,7 +905,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
   </>;
 }
 
-function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, sidebarId, sidebarOpen, setSidebarOpen,
+function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
   changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest, onSendToAgent }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
   choose: React.ReactNode;
@@ -921,6 +926,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   revealInFinder?: RevealInFinder;
   allowDefinitions: boolean;
   eslintAvailability: EslintAvailability;
+  activeDatabaseSourceId?: string;
+  codeTableLinks?: readonly CodeTableLink[];
   extensionsApi?: CodeExtensionPlatform;
   extensionsOffline: boolean;
   syntaxExtensionsOnly: boolean;
@@ -1070,6 +1077,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [searchVersion, setSearchVersion] = useState(0);
   const [notice, setNotice] = useState("");
   const [quickOpen, setQuickOpen] = useState<{ findInFile: boolean } | undefined>(quickOpenInitially ? { findInFile: false } : undefined);
+  const workingSetFiles = useWorkingSetFiles(
+    project.id,
+    activeDatabaseSourceId,
+    codeTableLinks,
+    adaptFiles && Boolean(quickOpen),
+  );
   const [recentFiles, setRecentFiles] = useState(remembered?.recent ?? []);
   const [reveal, setReveal] = useState<{ path: string }>();
   const [focusedTreeKey, setFocusedTreeKey] = useState<string>();
@@ -1779,7 +1792,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     closedTabs.current = closedTabs.current.filter((closed) => closed !== path);
     setTabState((prev) => openTabInState(prev ?? currentTabState, path, options));
     setSelected(path);
-    if (!path.startsWith("\0")) setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
+    if (!path.startsWith("\0")) {
+      setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
+      if (adaptFiles) recordWorkingFile(project.id, path);
+    }
     setNotice("");
   };
   const openRequestedFile = useEffectEvent((request: CodeFileOpenRequest) => {
@@ -2987,6 +3003,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     </ModalSurface>}
     {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} repoKey={project.key} visible={Boolean(quickOpen)} anchor={searchAnchor}
       searchVersion={searchVersion}
+      workingSetScores={workingSetFiles}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
       onRevealInFinder={revealEntry}
       recent={quickOpenRecent} untracked={quickOpenUntracked} unavailable={quickOpenUnavailable}

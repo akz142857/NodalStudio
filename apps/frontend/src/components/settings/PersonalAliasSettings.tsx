@@ -1,22 +1,36 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { objectId, objectLabel } from "../../graph/snapshot-search-index";
 import { useI18n } from "../../i18n";
 import type { DataSourceProfile, NodalStudioPlatform } from "../../platform";
 import {
-  aliasQueryKey, copyPersonalAliases, deletePersonalAlias, savePersonalAlias, usePersonalAliases, type PersonalAlias,
+  clearSemanticIndex,
+  DEFAULT_SEMANTIC_STATUS,
+  getSemanticIndexStatus,
+  notifySemanticStatusChanged,
+  resetSemanticSyncState,
+  subscribeSemanticStatus,
+  type SemanticIndexStatus,
+} from "../../platform/local-semantic";
+import {
+  copyPersonalAliases, deletePersonalAlias, savePersonalAlias, usePersonalAliases, type PersonalAlias,
 } from "../../platform/search-aliases";
 import { PersonalAliasDialog } from "../PersonalAliasDialog";
-import { SelectRow } from "./SettingsControls";
+import { SelectRow, ToggleRow } from "./SettingsControls";
 
 function displayKey(key: string): string {
   try { return (JSON.parse(key) as string[]).join("."); }
   catch { return key; }
 }
 
-function databaseOption({ id, displayName, database }: DataSourceProfile): [string, string] {
-  return [id, database && database !== displayName ? `${displayName} · ${database}` : displayName];
+function databaseOption(source: DataSourceProfile): [string, string] {
+  const displayName = source.displayName.trim();
+  const database = source.database.trim();
+  const label = database && database !== displayName
+    ? [displayName, database].filter(Boolean).join(" · ")
+    : [displayName, database].filter(Boolean)[0] ?? source.id;
+  return [source.id, label];
 }
 
 function copyTableKey(key: string, source?: DataSourceProfile, target?: DataSourceProfile) {
@@ -56,11 +70,11 @@ export function PersonalAliasSettings({ profiles, platform, activeSourceId }: {
   return <>
     <SelectRow label={t("searchAlias.database")} value={sourceId ?? ""} onChange={setSelection}
       disabled={!sources.length} options={sources.length ? sources.map(databaseOption) : [["", t("searchAlias.chooseDatabase")]]} />
-    {sourceId && <AliasList key={sourceId} sourceId={sourceId} sources={sources} platform={platform} />}
+    {sourceId && <AliasList key={sourceId} sourceId={sourceId} sources={sources} profiles={profiles} platform={platform} />}
   </>;
 }
 
-function AliasList({ sourceId, sources, platform }: { sourceId: string; sources: DataSourceProfile[]; platform: NodalStudioPlatform }) {
+function AliasList({ sourceId, sources, profiles, platform }: { sourceId: string; sources: DataSourceProfile[]; profiles: DataSourceProfile[]; platform: NodalStudioPlatform }) {
   const { t } = useI18n();
   const client = useQueryClient();
   const aliases = usePersonalAliases(sourceId, true);
@@ -77,6 +91,8 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
   const targetAliases = usePersonalAliases(copyTarget, Boolean(copyTarget));
   const sourceProfile = sources.find(({ id }) => id === sourceId);
   const targetProfile = sources.find(({ id }) => id === copyTarget);
+  const targetEnvironment = targetProfile?.environment
+    ?? (targetProfile?.serverSourceId ? profiles.find(({ id }) => id === targetProfile.serverSourceId)?.environment : undefined);
   const targetKeys = new Map(target.data?.schemas.flatMap((schema) => schema.tables).map((table) => [objectId(table.key), objectLabel(table.key)]) ?? []);
   const conflicts = new Set(targetAliases.data?.map((record) => record.normalizedAlias));
   const records = aliases.data ?? [];
@@ -123,7 +139,18 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
     {records.length > 0 && <ul className="personal-alias-list" role="list">{records.map((record) => <li className="setting-row personal-alias-row" key={record.recordKey}>
       <span>{editing?.key === record.recordKey
         ? <input aria-label={t("searchAlias.alias")} className="ds-input" value={editing.text}
-          onChange={(event) => setEditing({ key: record.recordKey, text: event.target.value })} disabled={busy} />
+          onChange={(event) => setEditing({ key: record.recordKey, text: event.target.value })}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setEditing(undefined);
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              if (!busy && editing.text.trim()) update(record, editing.text, record.enabled);
+            }
+          }} disabled={busy} />
         : <strong>{record.alias}</strong>}
         <small>{displayKey(record.tableKey)}{!record.enabled && ` · ${t("settings.off")}`}</small></span>
       <div className="setting-action-row personal-alias-row-actions">
@@ -146,7 +173,7 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
         setCopyTarget(destination); setSelected(new Set()); setMessage(""); setError("");
       }}>{t("searchAlias.previewCopy")}</Button></div>
       {copyTarget && <section className="personal-alias-copy-list" aria-label={t("searchAlias.previewCopy")}>
-        {targetProfile?.environment === "production" && <p className="setting-inline-note" role="status">{t("searchAlias.productionCopy")}</p>}
+        {targetEnvironment === "production" && <p className="setting-inline-note" role="status">{t("searchAlias.productionCopy")}</p>}
         {target.isError || targetAliases.isError ? <p className="setting-inline-note" role="alert">{t("searchAlias.unavailable")}</p> : null}
         {target.isSuccess && targetAliases.isSuccess && <>
           <ul className="personal-alias-list" role="list">{copyRows.map(({ record, table, conflict }) => {
@@ -174,6 +201,91 @@ function AliasList({ sourceId, sources, platform }: { sourceId: string; sources:
       </section>}
     </>}
     {add && snapshot.data && <PersonalAliasDialog snapshot={snapshot.data} includeComments onClose={() => setAdd(false)}
-      onSave={async (input) => { await savePersonalAlias(input); await client.invalidateQueries({ queryKey: aliasQueryKey(sourceId) }); }} />}
+      onSave={async (input) => { await savePersonalAlias(input); await client.invalidateQueries({ queryKey: ["personal-search-aliases"] }); }} />}
+  </>;
+}
+
+function formatSemanticBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function LocalSemanticSettings({
+  enabled,
+  onToggle,
+  onClearMessage,
+  onError,
+}: {
+  enabled: boolean;
+  onToggle: (next: boolean) => Promise<unknown> | void;
+  onClearMessage?: (message: string) => void;
+  onError?: (error: string) => void;
+}) {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<SemanticIndexStatus>(DEFAULT_SEMANTIC_STATUS);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void getSemanticIndexStatus().then((next) => {
+        if (active) setStatus(next);
+      });
+    };
+    refresh();
+    const unsubscribe = subscribeSemanticStatus(refresh);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [enabled]);
+
+  return <>
+    <ToggleRow
+      label={t("settings.localSemanticSearchEnabled")}
+      description={t("settings.localSemanticSearchDescription")}
+      checked={enabled}
+      onChange={(next) => {
+        void Promise.resolve(onToggle(next)).then(() => {
+          if (!next) resetSemanticSyncState();
+          notifySemanticStatusChanged();
+        });
+      }}
+    />
+    <div className="external-capabilities">
+      <div>
+        <span>{t("settings.localSemanticModel")}</span>
+        <b>{status.modelId || t(status.installed ? "settings.localSemanticModelReady" : "settings.localSemanticModelNotInstalled")}</b>
+      </div>
+      <div>
+        <span>{t("settings.localSemanticIndexedTables")}</span>
+        <b>{status.indexedTables}</b>
+      </div>
+      <div>
+        <span>{t("settings.localSemanticCacheSize")}</span>
+        <b>{formatSemanticBytes(status.storageBytes)}</b>
+      </div>
+    </div>
+    <div className="setting-row search-setting-action">
+      <Button
+        size="small"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void clearSemanticIndex()
+            .then((next) => {
+              setStatus(next);
+              onClearMessage?.(t("settings.localSemanticCleared"));
+            })
+            .catch((reason) => {
+              onError?.(reason instanceof Error ? reason.message : String(reason));
+            })
+            .finally(() => { setBusy(false); });
+        }}
+      >
+        {t("settings.clearLocalSemanticCache")}
+      </Button>
+    </div>
   </>;
 }

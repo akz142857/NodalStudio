@@ -1,3 +1,4 @@
+import type { LocalContextSummary } from "../../platform/local-context-summary";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type {
   DatabaseInfo,
@@ -17,6 +18,7 @@ export interface AgentDbContextSelection {
   selectedTableIds: string[];
   selectedOntologyIds: string[];
   includeVirtualRelationships: boolean;
+  includeLocalContext?: boolean;
 }
 
 export const EMPTY_DB_CONTEXT_SELECTION: AgentDbContextSelection = {
@@ -24,6 +26,7 @@ export const EMPTY_DB_CONTEXT_SELECTION: AgentDbContextSelection = {
   selectedTableIds: [],
   selectedOntologyIds: [],
   includeVirtualRelationships: true,
+  includeLocalContext: true,
 };
 
 export interface CompiledAgentDbContext {
@@ -154,17 +157,55 @@ function formatOntologyMarkdown(entry: ConfirmedDefinition): string {
   return lines.join("\n");
 }
 
+function formatLocalContextSection(
+  localContext: LocalContextSummary | undefined,
+  tableMap: ReadonlyMap<string, TableDefinition>,
+): { markdown: string; summaryText: string } | null {
+  if (!localContext?.hasAny) return null;
+  const working = localContext.workingTables.filter((id) => tableMap.has(id));
+  const workingSet = new Set(working);
+  const frequent = localContext.frequentTables.filter((id) => tableMap.has(id) && !workingSet.has(id));
+  const joins = localContext.frequentJoins.filter(
+    (pair) => pair.tableA !== pair.tableB && tableMap.has(pair.tableA) && tableMap.has(pair.tableB),
+  );
+  const saved = localContext.savedQueryTables.filter((id) => tableMap.has(id));
+
+  const lines: string[] = [];
+  const parts: string[] = [];
+  if (working.length > 0) {
+    lines.push(`- Working set tables: ${working.map((id) => `\`${id}\``).join(", ")}`);
+    parts.push(`${working.length} working table(s)`);
+  }
+  if (frequent.length > 0) {
+    lines.push(`- Frequent tables: ${frequent.map((id) => `\`${id}\``).join(", ")}`);
+    parts.push(`${frequent.length} frequent table(s)`);
+  }
+  if (joins.length > 0) {
+    lines.push(`- Frequent JOIN pairs: ${joins.map((j) => `\`${j.tableA}\` <-> \`${j.tableB}\``).join(", ")}`);
+    parts.push(`${joins.length} join habit(s)`);
+  }
+  if (saved.length > 0) {
+    lines.push(`- Saved query tables: ${saved.map((id) => `\`${id}\``).join(", ")}`);
+    parts.push(`${saved.length} saved-query table(s)`);
+  }
+  if (lines.length === 0) return null;
+  return {
+    markdown: ["### Local Working Context", ...lines].join("\n"),
+    summaryText: `local working context (${parts.join(", ")})`,
+  };
+}
+
 /**
- * Compile explicitly selected database schema metadata, virtual relationships, and confirmed
- * ontology definitions into a compact Markdown block with strict privacy and token-budget guards.
- *
- * Opt-in only: returns empty output if the user has not selected any views, tables, or ontology entries.
+ * Compile explicitly selected database schema metadata, virtual relationships, confirmed
+ * ontology definitions, and optional auditable local working context into a compact Markdown
+ * block with strict privacy and token-budget guards.
  */
 export function compileAgentDatabaseContext(params: {
   snapshot: DatabaseSnapshot | undefined;
   semantics: SemanticBundle | undefined;
   ontologyDefinitions?: readonly ConfirmedDefinition[];
   selection: AgentDbContextSelection;
+  localContext?: LocalContextSummary;
   maxChars?: number;
 }): CompiledAgentDbContext {
   const {
@@ -172,6 +213,7 @@ export function compileAgentDatabaseContext(params: {
     semantics,
     ontologyDefinitions = [],
     selection,
+    localContext,
     maxChars = MAX_DB_CONTEXT_CHARS,
   } = params;
 
@@ -187,9 +229,18 @@ export function compileAgentDatabaseContext(params: {
   }
 
   const logicalDbName = sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType);
+  const allTables = listSnapshotTables(snapshot);
+  const tableMap = new Map<string, TableDefinition>(
+    allTables.map((table) => [formatTableId(table.key.schema, table.key.name), table]),
+  );
+  const localSection = selection.includeLocalContext !== false
+    ? formatLocalContextSection(localContext, tableMap)
+    : null;
+
   const hasAnySelection = selection.selectedViewIds.length > 0
     || selection.selectedTableIds.length > 0
-    || selection.selectedOntologyIds.length > 0;
+    || selection.selectedOntologyIds.length > 0
+    || localSection !== null;
 
   if (!hasAnySelection) {
     return {
@@ -202,10 +253,6 @@ export function compileAgentDatabaseContext(params: {
     };
   }
 
-  const allTables = listSnapshotTables(snapshot);
-  const tableMap = new Map<string, TableDefinition>(
-    allTables.map((table) => [formatTableId(table.key.schema, table.key.name), table]),
-  );
   const annotationMap = new Map<string, ObjectAnnotation>(
     (semantics?.annotations ?? [])
       .filter((ann) => ann.objectKey.kind === "table")
@@ -230,7 +277,7 @@ export function compileAgentDatabaseContext(params: {
     selection.selectedOntologyIds.includes(entry.id),
   );
 
-  if (resolvedTableIds.size === 0 && selectedOntology.length === 0) {
+  if (resolvedTableIds.size === 0 && selectedOntology.length === 0 && !localSection) {
     return {
       markdown: "",
       summary: [],
@@ -289,6 +336,10 @@ export function compileAgentDatabaseContext(params: {
     }
   }
 
+  if (localSection) {
+    sections.push(localSection.markdown);
+  }
+
   const rawMarkdown = sections.join("\n\n");
   const budget = Math.max(0, Math.min(MAX_DB_CONTEXT_CHARS, maxChars));
   const truncated = rawMarkdown.length > budget;
@@ -302,14 +353,23 @@ export function compileAgentDatabaseContext(params: {
   if (orderedTableIds.length > 0) summaryParts.push(`${orderedTableIds.length} table(s)`);
   if (selectedOntology.length > 0) summaryParts.push(`${selectedOntology.length} ontology`);
 
-  const summary: AgentContextItemSummary[] = [
-    {
+  const summary: AgentContextItemSummary[] = [];
+  if (summaryParts.length > 0) {
+    summary.push({
       kind: "database",
       path: `${logicalDbName}: ${summaryParts.join(", ")}`,
       truncated,
       charCount: markdown.length,
-    },
-  ];
+    });
+  }
+  if (localSection) {
+    summary.push({
+      kind: "database",
+      path: `${logicalDbName}: ${localSection.summaryText}`,
+      truncated,
+      charCount: Math.min(localSection.markdown.length, markdown.length),
+    });
+  }
 
   return {
     markdown,

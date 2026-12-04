@@ -47,6 +47,7 @@ pub(crate) async fn update_app_settings(
     settings: AppSettings,
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<EffectiveSettings, String> {
     settings
         .validate()
@@ -60,6 +61,9 @@ pub(crate) async fn update_app_settings(
     let effective = apply_policy(settings, None, &policy);
     adaptation
         .set_enabled(effective.app.privacy.local_adaptation)
+        .await;
+    semantic_index
+        .set_enabled(effective.app.privacy.local_semantic_search)
         .await;
     state.notify_offline(effective.app.privacy.offline_mode);
     Ok(effective)
@@ -91,8 +95,9 @@ pub(crate) async fn update_data_source_settings(
 pub(crate) async fn reset_app_settings(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<EffectiveSettings, String> {
-    update_app_settings(AppSettings::default(), state, adaptation).await
+    update_app_settings(AppSettings::default(), state, adaptation, semantic_index).await
 }
 
 #[tauri::command]

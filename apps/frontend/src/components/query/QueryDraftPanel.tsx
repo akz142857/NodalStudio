@@ -1,9 +1,10 @@
-import { databaseAdaptation, useAdaptation } from "../../platform/local-adaptation";
-import { matchingPersonalAliases, redactPersonalAliasText, useAliasesFor, type PersonalAlias } from "../../platform/search-aliases";
+import { databaseAdaptation, LocalAdaptationEnabled, useAdaptation } from "../../platform/local-adaptation";
+import { useLocalContextSummary } from "../../platform/local-context-summary";
+import { matchingPersonalAliases, redactPersonalAliasText, useAliasesStateFor, type PersonalAlias } from "../../platform/search-aliases";
 import { localDiscoveryOrder } from "../../graph/personalized-discovery";
 import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n, useEventTranslator } from "../../i18n";
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
   DatabaseSnapshot,
   DiscoveryInput,
@@ -88,6 +89,18 @@ const taskLabelKey = (kind: AgentTaskKind) => {
   }
 };
 
+function mergePersonalAliases(...groups: (readonly PersonalAlias[] | undefined)[]): PersonalAlias[] {
+  const merged: PersonalAlias[] = [];
+  for (const group of groups) {
+    for (const item of group ?? []) {
+      if (!merged.some((existing) => existing.recordKey === item.recordKey && existing.normalizedAlias === item.normalizedAlias)) {
+        merged.push(item);
+      }
+    }
+  }
+  return merged;
+}
+
 export function QueryDraftPanel({
   platform,
   snapshot,
@@ -115,7 +128,6 @@ export function QueryDraftPanel({
 
   const sourceId = snapshot.sourceId;
   const session = queryAgentStore.getOrCreateSession(sourceId);
-  const bindingKey = computeSessionBindingKey(snapshot, settings, semantics);
   const semanticBinding = computeSemanticBinding(semantics);
 
   const questionId = useId();
@@ -123,15 +135,21 @@ export function QueryDraftPanel({
   const composer = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const appliedSeedRef = useRef<string | undefined>(undefined);
+  const pendingVerificationRef = useRef<{ turnId: string; domainId: string } | undefined>(undefined);
 
   const [question, setQuestion] = useState("");
   const [contextOpen, setContextOpen] = useState(false);
   const [contextSearch, setContextSearch] = useState("");
   const [verified, setVerified] = useState<{ sourceId: string; snapshotId: string; latest: boolean; exact: boolean }>();
   const check = verified?.sourceId === sourceId && verified.snapshotId === snapshot.id ? verified : undefined;
-  const latest = check?.latest ?? true;
-  const aliases = useAliasesFor(sourceId, latest);
-  const { scores: discoveryScores } = useAdaptation(databaseAdaptation(sourceId), "table", undefined, Boolean(check?.exact));
+  const latest = Boolean(check?.exact);
+  const { records: aliases, ready: aliasesReady } = useAliasesStateFor(sourceId, latest);
+  const bindingKey = computeSessionBindingKey(snapshot, settings, semantics, aliases);
+  const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
+  const localContext = useLocalContextSummary(snapshot, Boolean(latest && localAdaptationEnabled));
+  const useLocalContext = session.useLocalContext !== false;
+  const activeLocalContext = useLocalContext && localContext.hasAny ? localContext : undefined;
+  const { scores: discoveryScores } = useAdaptation(databaseAdaptation(sourceId), "table", undefined, latest && useLocalContext);
   const [snapshotError, setSnapshotError] = useState("");
   const [composerError, setComposerError] = useState("");
   const [narrowView, setNarrowView] = useState<"conversation" | "canvas">("conversation");
@@ -146,17 +164,25 @@ export function QueryDraftPanel({
   const tables = snapshot.schemas.flatMap((schema) => schema.tables);
   const domains = semantics.domainGroups.filter((d) => d.sourceId === sourceId);
 
-  // Sync environment binding changes (snapshot/settings/semantics) into the App-level store.
+  // Sync environment binding changes (snapshot/settings/semantics/aliases) into the App-level store.
   useEffect(() => {
+    if (!check && !session.bindingKey) return;
     queryAgentStore.syncBinding(sourceId, bindingKey, platform);
-  }, [sourceId, bindingKey, platform]);
+  }, [check, session.bindingKey, sourceId, bindingKey, platform]);
 
-  // Verify whether this snapshot is the latest one for the source.
+  // Verify whether this snapshot is the latest one for the source (fail-closed).
   useEffect(() => {
     let active = true;
     void platform.listRecentSnapshotIds(sourceId)
-      .then(([latestId]) => { if (active) setVerified({ sourceId, snapshotId: snapshot.id, latest: !latestId || latestId === snapshot.id, exact: latestId === snapshot.id }); })
-      .catch(() => { if (active) setSnapshotError(eventBt("business.unableToVerifyTheLatestSnapshotReopenDraftingTo")); });
+      .then(([latestId]) => {
+        if (active) setVerified({ sourceId, snapshotId: snapshot.id, latest: latestId === snapshot.id, exact: latestId === snapshot.id });
+      })
+      .catch(() => {
+        if (active) {
+          setVerified({ sourceId, snapshotId: snapshot.id, latest: false, exact: false });
+          setSnapshotError(eventBt("business.unableToVerifyTheLatestSnapshotReopenDraftingTo"));
+        }
+      });
     return () => { active = false; };
   }, [platform, sourceId, snapshot.id, eventBt]);
 
@@ -509,7 +535,7 @@ export function QueryDraftPanel({
       return {};
     }
 
-    if (!latest) {
+    if (check && !latest) {
       queryAgentStore.appendTurn(sourceId, {
         sourceId,
         snapshotId: snapshot.id,
@@ -552,11 +578,16 @@ export function QueryDraftPanel({
         || (lastTurn.status === "answered" && !hasDifferentTopic && isSqlDraftRefinement(trimmed))
       ),
     );
-    const privateAliases = [...(options?.privateAliases ?? []), ...(currentSession.pinnedPrivateAliases ?? []),
-      ...(canContinueLastDraft ? lastTurn?.privateAliases ?? [] : []),
-      ...matchingPersonalAliases(trimmed, aliases)];
-    const baseGoal = canContinueLastDraft && lastTurn?.draftGoalBrief
-      ? buildDraftGoalBrief(lastTurn.draftGoalBrief ?? lastTurn.userText, [trimmed])
+    const privateAliases = mergePersonalAliases(
+      options?.privateAliases,
+      currentSession.pinnedPrivateAliases,
+      canContinueLastDraft ? lastTurn?.privateAliases : undefined,
+      matchingPersonalAliases(trimmed, aliases),
+    );
+    const inheritedPersonalAlias = Boolean(canContinueLastDraft && lastTurn?.personalAliasUsed);
+    const previousGoal = lastTurn?.remote.requestText ?? lastTurn?.draftGoalBrief;
+    const baseGoal = canContinueLastDraft && previousGoal
+      ? buildDraftGoalBrief(previousGoal, [trimmed])
       : buildDraftGoalBrief(trimmed, []);
     if (baseGoal.overLimit) {
       return { error: bt("business.thisConversationHasReachedTheContextLimitStartA") };
@@ -568,6 +599,8 @@ export function QueryDraftPanel({
     let blockedCode: AgentTurn["blockedCode"];
     let clarificationMessage: string | undefined;
     let clarificationChoices: { key: ObjectKey; reason: string }[] | undefined;
+    let localContextUsed: boolean | undefined;
+    let localContextTables: string[] | undefined;
 
     if (options?.explicitTables?.length) {
       const candidateContext: DraftContext = { root: options.explicitTables[0], tables: options.explicitTables };
@@ -600,9 +633,21 @@ export function QueryDraftPanel({
         blockedCode = problem === bt("queryContext.outOfScope") ? "outOfScope" : "invalidTables";
       }
     } else {
-      const resolved = resolveDraftContext(snapshot, semantics, settings, trimmed, activeDomain, initialTable?.key, bt, aliases);
+      const resolved = resolveDraftContext(
+        snapshot,
+        semantics,
+        settings,
+        trimmed,
+        activeDomain,
+        initialTable?.key,
+        bt,
+        aliases,
+        activeLocalContext,
+      );
       if (resolved.kind === "ready") {
         draftContext = resolved.context;
+        localContextUsed = resolved.localContextUsed;
+        localContextTables = resolved.localContextTables;
       } else if (resolved.kind === "clarify") {
         clarificationMessage = resolved.message;
         clarificationChoices = resolved.choices.map((c) => ({ key: c.key, reason: c.reason }));
@@ -617,6 +662,8 @@ export function QueryDraftPanel({
       blockedCode = "aiNotConfigured";
     }
 
+    const prepared = draftContext ? buildDiscoveryInput(trimmed, baseGoal.brief, draftContext, activeDomain, privateAliases) : undefined;
+    const personalAliasUsed = Boolean(inheritedPersonalAlias || privateAliases.length > 0 || prepared?.aliasRedacted);
     const boundTables = draftContext?.tables ?? options?.explicitTables ?? route.resolvedTables.map((t) => t.key);
     const created = queryAgentStore.appendTurn(sourceId, {
       sourceId,
@@ -629,9 +676,11 @@ export function QueryDraftPanel({
       boundTables,
       status: blockedReason ? "failed" : (clarificationMessage || clarificationChoices) ? "needs_clarification" : "awaiting_action",
       draftContext,
-      draftGoalBrief: baseGoal.brief,
+      draftGoalBrief: prepared ? prepared.input.task.question : baseGoal.brief,
       privateAliases,
-      personalAliasUsed: privateAliases.length > 0,
+      personalAliasUsed,
+      localContextUsed,
+      localContextTables,
       clarificationMessage,
       clarificationChoices,
       blockedReason,
@@ -642,20 +691,72 @@ export function QueryDraftPanel({
       trace,
     }, { nextTopic: route.nextTopic, platform });
 
-    const shouldPrepare = (options?.autoPrepare ?? true) && Boolean(draftContext && !blockedReason && configured && latest);
-    if (shouldPrepare && draftContext) {
-      void queryAgentStore.prepareRemotePreview({
-        platform,
-        snapshot,
-        settings,
-        sourceId,
-        turnId: created.turnId,
-        ...buildDiscoveryInput(trimmed, baseGoal.brief, draftContext, activeDomain, privateAliases),
-        autoSend: Boolean(currentSession.autoSendApproved),
-      });
+    const wantsPrepare = (options?.autoPrepare ?? true) && Boolean(draftContext && !blockedReason && configured);
+    if (wantsPrepare && draftContext && prepared) {
+      if (latest) {
+        pendingVerificationRef.current = undefined;
+        void queryAgentStore.prepareRemotePreview({
+          platform,
+          snapshot,
+          settings,
+          sourceId,
+          turnId: created.turnId,
+          ...prepared,
+          aliasRedacted: personalAliasUsed,
+          autoSend: Boolean(currentSession.autoSendApproved && aliasesReady && !personalAliasUsed),
+        });
+      } else if (!check) {
+        pendingVerificationRef.current = { turnId: created.turnId, domainId: activeDomain };
+      }
     }
     return {};
   }
+
+  const settlePendingVerification = useEffectEvent(() => {
+    const pending = pendingVerificationRef.current;
+    if (!check || !pending) return;
+    const currentSession = queryAgentStore.getSession(sourceId);
+    const targetTurn = currentSession?.turns.find((t) => t.turnId === pending.turnId);
+    pendingVerificationRef.current = undefined;
+    if (!targetTurn || targetTurn.snapshotId !== snapshot.id || targetTurn.remote.phase !== "idle" || targetTurn.status !== "awaiting_action") {
+      return;
+    }
+    if (!latest) {
+      queryAgentStore.updateTurn(sourceId, targetTurn.turnId, (t) => ({
+        ...t,
+        isHistoricalSnapshot: true,
+        status: "failed",
+        blockedCode: "historicalSnapshot",
+        blockedReason: bt("agent.historicalSnapshotNotice", { capturedAt: formatDate(snapshot.capturedAt, "local", { dateStyle: "medium", timeStyle: "short" }) }),
+      }));
+      return;
+    }
+    if (!targetTurn.draftContext || targetTurn.blockedReason || !configured) return;
+    const mergedPrivateAliases = mergePersonalAliases(targetTurn.privateAliases, matchingPersonalAliases(targetTurn.userText, aliases));
+    const prepared = buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, targetTurn.draftContext, pending.domainId, mergedPrivateAliases);
+    const aliasUsed = Boolean(targetTurn.personalAliasUsed || mergedPrivateAliases.length > 0 || prepared.aliasRedacted);
+    queryAgentStore.updateTurn(sourceId, targetTurn.turnId, (t) => ({
+      ...t,
+      draftGoalBrief: prepared.input.task.question,
+      privateAliases: mergedPrivateAliases,
+      personalAliasUsed: aliasUsed,
+    }));
+    void queryAgentStore.prepareRemotePreview({
+      platform,
+      snapshot,
+      settings,
+      sourceId,
+      turnId: targetTurn.turnId,
+      ...prepared,
+      aliasRedacted: aliasUsed,
+      autoSend: Boolean(currentSession?.autoSendApproved && aliasesReady && !aliasUsed),
+    });
+  });
+
+  useEffect(() => {
+    if (!check) return;
+    settlePendingVerification();
+  }, [check, latest, aliases, aliasesReady]);
 
   const applySeedToStore = useEffectEvent((incoming: QueryDraftSeed) => {
     if (incoming.domainId) queryAgentStore.setDomainId(sourceId, incoming.domainId, platform);
@@ -746,7 +847,7 @@ export function QueryDraftPanel({
         </div>
       </header>
 
-      {!latest ? (
+      {check && !latest ? (
         <div className="query-agent-banner" role="status">
           {bt("agent.historicalSnapshotNotice", { capturedAt: formatDate(snapshot.capturedAt, "local", { dateStyle: "medium", timeStyle: "short" }) })}
         </div>
@@ -987,6 +1088,56 @@ export function QueryDraftPanel({
                 ) : null}
               </div>
 
+              {localContext.hasAny ? (
+                <div className="query-local-context">
+                  <label className="query-autosend-toggle">
+                    <input
+                      type="checkbox"
+                      checked={useLocalContext}
+                      onChange={(e) => queryAgentStore.setUseLocalContext(sourceId, e.target.checked)}
+                    />
+                    <span>{bt("agent.useLocalContext")}</span>
+                  </label>
+                  <details className="query-local-context-details">
+                    <summary>
+                      {bt("agent.localContextTablesSummary", {
+                        count: new Set([
+                          ...localContext.workingTables,
+                          ...localContext.frequentTables,
+                          ...localContext.savedQueryTables,
+                        ]).size,
+                      })}
+                    </summary>
+                    <div className="query-local-context-body">
+                      {localContext.workingTables.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.workingTables")}</strong>
+                          <span>{localContext.workingTables.join(", ")}</span>
+                        </div>
+                      ) : null}
+                      {localContext.frequentTables.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.frequentTables")}</strong>
+                          <span>{localContext.frequentTables.join(", ")}</span>
+                        </div>
+                      ) : null}
+                      {localContext.frequentJoins.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.frequentJoins")}</strong>
+                          <span>{localContext.frequentJoins.map((j) => `${j.tableA} ↔ ${j.tableB}`).join(", ")}</span>
+                        </div>
+                      ) : null}
+                      {localContext.savedQueryTables.length > 0 ? (
+                        <div>
+                          <strong>{bt("localContext.savedQueryTables")}</strong>
+                          <span>{localContext.savedQueryTables.join(", ")}</span>
+                        </div>
+                      ) : null}
+                    </div>
+                  </details>
+                </div>
+              ) : null}
+
               {composerError ? <p role="alert">{composerError}</p> : null}
               <form className="query-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
                 <label className="visually-hidden" htmlFor={questionId}>{bt("business.questionDetail")}</label>
@@ -1070,9 +1221,13 @@ export function QueryDraftPanel({
                 queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, blockedReason: problem, clarificationChoices: undefined, status: "failed" }));
                 return;
               }
+              const prepared = buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, nextContext, domainId, targetTurn.privateAliases);
+              const aliasUsed = Boolean(targetTurn.personalAliasUsed || prepared.aliasRedacted);
               queryAgentStore.updateTurn(sourceId, turnId, (t) => ({
                 ...t,
                 draftContext: nextContext,
+                draftGoalBrief: prepared.input.task.question,
+                personalAliasUsed: aliasUsed,
                 boundTables: [key],
                 clarificationMessage: undefined,
                 clarificationChoices: undefined,
@@ -1086,22 +1241,36 @@ export function QueryDraftPanel({
                   settings,
                   sourceId,
                   turnId,
-                  ...buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, nextContext, domainId, targetTurn.privateAliases),
-                  autoSend: Boolean(session.autoSendApproved),
+                  ...prepared,
+                  aliasRedacted: aliasUsed,
+                  autoSend: Boolean(session.autoSendApproved && aliasesReady && !aliasUsed),
                 });
+              } else if (configured && !check) {
+                pendingVerificationRef.current = { turnId, domainId };
               }
             }}
             onUpdateGoalBrief={(turnId, nextBrief) => {
               const targetTurn = session.turns.find((t) => t.turnId === turnId);
-              if (!targetTurn?.draftContext) return;
-              queryAgentStore.updateTurn(sourceId, turnId, (t) => ({ ...t, draftGoalBrief: nextBrief }));
+              if (!targetTurn?.draftContext || !latest) return;
+              const mergedPrivateAliases = mergePersonalAliases(targetTurn.privateAliases, matchingPersonalAliases(nextBrief, aliases));
+              const prepared = buildDiscoveryInput(targetTurn.userText, nextBrief, targetTurn.draftContext, domainId, mergedPrivateAliases);
+              const safeBrief = prepared.input.task.question;
+              const aliasUsed = Boolean(targetTurn.personalAliasUsed || prepared.aliasRedacted || mergedPrivateAliases.length > 0);
+              queryAgentStore.updateTurn(sourceId, turnId, (t) => ({
+                ...t,
+                draftGoalBrief: safeBrief,
+                privateAliases: mergedPrivateAliases,
+                personalAliasUsed: aliasUsed,
+              }));
               void queryAgentStore.prepareRemotePreview({
                 platform,
                 snapshot,
                 settings,
                 sourceId,
                 turnId,
-                ...buildDiscoveryInput(targetTurn.userText, nextBrief, targetTurn.draftContext, domainId, targetTurn.privateAliases),
+                ...prepared,
+                aliasRedacted: aliasUsed,
+                autoSend: false,
               });
             }}
             onConfirmSend={(turnId, rememberSession) => {
@@ -1111,14 +1280,18 @@ export function QueryDraftPanel({
             onCancelRemote={(turnId) => queryAgentStore.cancelTurnRemote(sourceId, turnId, platform)}
             onRetryPrepare={(turnId) => {
               const targetTurn = session.turns.find((t) => t.turnId === turnId);
-              if (!targetTurn?.draftContext) return;
+              if (!targetTurn?.draftContext || !latest) return;
+              const prepared = buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, targetTurn.draftContext, domainId, targetTurn.privateAliases);
+              const aliasUsed = Boolean(targetTurn.personalAliasUsed || prepared.aliasRedacted);
               void queryAgentStore.prepareRemotePreview({
                 platform,
                 snapshot,
                 settings,
                 sourceId,
                 turnId,
-                ...buildDiscoveryInput(targetTurn.userText, targetTurn.draftGoalBrief ?? targetTurn.userText, targetTurn.draftContext, domainId, targetTurn.privateAliases),
+                ...prepared,
+                aliasRedacted: aliasUsed,
+                autoSend: false,
               });
             }}
             onUseSql={(sql, turnId) => onUseSql(sql, turnId)}

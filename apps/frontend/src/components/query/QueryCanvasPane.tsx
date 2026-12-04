@@ -391,6 +391,17 @@ function CanvasBody({
             </div>
           ) : null}
 
+          {turn.localContextUsed && turn.localContextTables?.length ? (
+            <details className="query-canvas-local-context">
+              <summary>{bt("agent.localContextReferenced")}</summary>
+              <ul>
+                {turn.localContextTables.map((table) => (
+                  <li key={table}><code>{table}</code></li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+
           {turn.blockedReason ? (
             <div className="query-canvas-blocked">
               <p role="alert">{turn.blockedReason}</p>

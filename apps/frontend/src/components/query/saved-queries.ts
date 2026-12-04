@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
@@ -5,8 +6,17 @@ const savedQuery = z.object({ id: z.string(), name: z.string(), sql: z.string() 
 export type SavedQuery = z.infer<typeof savedQuery>;
 export type SaveQueryOutcome = { query: SavedQuery } | { error: "nameTaken" | "storageError" };
 
+export const SAVED_QUERIES_CHANGED_EVENT = "nodalstudio:saved-queries-changed";
+
 const prefix = "nodalstudio.saved-queries.v1:";
+const emptySavedQueries: readonly SavedQuery[] = [];
 const keyFor = (sourceId: string) => prefix + encodeURIComponent(sourceId);
+
+function dispatchSavedQueriesChanged() {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(SAVED_QUERIES_CHANGED_EVENT));
+  }
+}
 
 function read(sourceId: string): SavedQuery[] {
   return z.array(savedQuery).parse(JSON.parse(localStorage.getItem(keyFor(sourceId)) ?? "[]"));
@@ -35,6 +45,7 @@ export function saveNamedQuery(sourceId: string, name: string, sql: string, id?:
       recordKey: "list",
       payloadJson: raw,
     });
+    dispatchSavedQueriesChanged();
     return { query };
   } catch {
     return { error: "storageError" };
@@ -58,6 +69,7 @@ export function deleteNamedQuery(sourceId: string, id: string): boolean {
       localStorage.removeItem(key);
       deleteWorkspaceRecordInBackground("saved_query", sourceId, "list");
     }
+    dispatchSavedQueriesChanged();
     return true;
   } catch {
     return false;
@@ -68,11 +80,28 @@ export function clearSavedQueries(sourceId?: string): void {
   try {
     if (sourceId !== undefined) {
       localStorage.removeItem(keyFor(sourceId));
+      dispatchSavedQueriesChanged();
       return;
     }
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
       if (key?.startsWith(prefix)) localStorage.removeItem(key);
     }
+    dispatchSavedQueriesChanged();
   } catch { /* Storage may be unavailable when clearing a source or workspace. */ }
+}
+
+export function useSavedQueries(sourceId: string | undefined, enabled = true): readonly SavedQuery[] {
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (!enabled || !sourceId || typeof window === "undefined") return;
+    const onChange = () => setRevision((value) => value + 1);
+    window.addEventListener(SAVED_QUERIES_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(SAVED_QUERIES_CHANGED_EVENT, onChange);
+  }, [enabled, sourceId]);
+  return useMemo(() => {
+    void revision;
+    if (!enabled || !sourceId) return emptySavedQueries;
+    return listSavedQueries(sourceId);
+  }, [enabled, revision, sourceId]);
 }

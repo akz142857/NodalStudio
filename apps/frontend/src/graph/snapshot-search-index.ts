@@ -24,8 +24,9 @@ export function stemEnglish(word: string): string {
 }
 
 export function indexedText(value: string) {
-  const lower = normalizeSearchText(value);
-  const tokens = splitIdentifierTokens(lower);
+  const folded = value.normalize("NFKC");
+  const tokens = splitIdentifierTokens(folded);
+  const lower = normalizeSearchText(folded);
   return { lower, tokens, stems: tokens.map(stemEnglish) };
 }
 

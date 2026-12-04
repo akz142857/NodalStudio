@@ -19,6 +19,10 @@ use super::{Kind, LocalAdaptation, Observation, Scope};
 const MAX_SQL_BYTES: usize = 256 * 1024;
 const MAX_SIGNALS: usize = 160;
 
+fn should_skip_sql(sql: &str) -> bool {
+    sql.len() > MAX_SQL_BYTES || sql.contains("/*!") || sql.contains("/*M!")
+}
+
 pub(crate) fn capture(
     app: &AppHandle,
     source_id: Uuid,
@@ -26,6 +30,9 @@ pub(crate) fn capture(
     sql: String,
     generation: u64,
 ) {
+    if should_skip_sql(&sql) {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let adaptation = app.state::<LocalAdaptation>();
@@ -48,7 +55,7 @@ pub(crate) fn capture(
         if signals.is_empty() {
             return;
         }
-        if adaptation.record(store, signals, generation).await.is_ok() {
+        if matches!(adaptation.record(store, signals, generation).await, Ok(true)) {
             let _ = app.emit("local-adaptation-updated", source_id);
         }
     });
@@ -69,7 +76,7 @@ struct Resolver<'a> {
 }
 
 fn extract(sql: &str, snapshot: &DatabaseSnapshot) -> Vec<Observation> {
-    if sql.len() > MAX_SQL_BYTES || sql.contains("/*!") || sql.contains("/*M!") {
+    if should_skip_sql(sql) {
         return Vec::new();
     }
     let dialect: &dyn Dialect = match snapshot.database.database_type {
@@ -94,11 +101,19 @@ fn extract(sql: &str, snapshot: &DatabaseSnapshot) -> Vec<Observation> {
 }
 
 impl<'a> Resolver<'a> {
+    fn shadow_key(&self, name: &str) -> String {
+        match self.snapshot.database.database_type {
+            DatabaseType::MySql | DatabaseType::Sqlite => name.to_ascii_lowercase(),
+            DatabaseType::PostgreSql => name.to_owned(),
+        }
+    }
+
     fn query(&mut self, query: &Query, inherited: &HashSet<String>) {
         let mut shadowed = inherited.clone();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
-                shadowed.insert(self.identifier(&cte.alias.name));
+                let name = self.identifier(&cte.alias.name);
+                shadowed.insert(self.shadow_key(&name));
             }
         }
         self.set(&query.body, &shadowed);
@@ -150,7 +165,7 @@ impl<'a> Resolver<'a> {
             .map(|part| part.as_ident().map(|id| self.identifier(id)))
             .collect::<Option<Vec<_>>>()?;
         let (schema, name) = match names.as_slice() {
-            [name] if !shadowed.contains(name) => (None, name),
+            [name] if !shadowed.contains(&self.shadow_key(name)) => (None, name),
             [schema, name] => (Some(schema), name),
             _ => return None,
         };
@@ -428,5 +443,56 @@ mod tests {
                 .any(|signal| signal.kind == Kind::SqlColumn && signal.key == "id")
         );
         assert!(extract("SELECT (( FROM orders", &snapshot()).is_empty());
+    }
+
+    #[test]
+    fn mysql_and_sqlite_shadow_ctes_case_insensitively_while_postgres_preserves_quotes() {
+        let mut mysql = snapshot();
+        mysql.database.database_type = DatabaseType::MySql;
+        let items = extract(
+            "WITH Orders AS (SELECT id FROM audit) SELECT orders.id FROM orders",
+            &mysql,
+        );
+        assert!(items.is_empty());
+        let backtick_items = extract(
+            "WITH `Orders` AS (SELECT id FROM audit) SELECT orders.id FROM orders",
+            &mysql,
+        );
+        assert!(backtick_items.is_empty());
+
+        let mut sqlite = snapshot();
+        sqlite.database.database_type = DatabaseType::Sqlite;
+        let sqlite_items = extract(
+            r#"WITH "Orders" AS (SELECT id FROM audit) SELECT orders.id FROM orders"#,
+            &sqlite,
+        );
+        assert!(sqlite_items.is_empty());
+
+        // PostgreSQL: quoted "Orders" CTE does NOT shadow unquoted lowercase orders table.
+        let pg = snapshot();
+        let pg_items = extract(
+            r#"WITH "Orders" AS (SELECT id FROM audit) SELECT orders.id FROM orders"#,
+            &pg,
+        );
+        assert!(
+            pg_items
+                .iter()
+                .any(|signal| signal.kind == Kind::Table && signal.key == r#"["public","orders"]"#)
+        );
+        // Unquoted CTE folds to lowercase and shadows lowercase orders.
+        let pg_unquoted = extract(
+            "WITH Orders AS (SELECT id FROM audit) SELECT orders.id FROM orders",
+            &pg,
+        );
+        assert!(pg_unquoted.is_empty());
+    }
+
+    #[test]
+    fn precheck_skips_oversized_and_conditional_comment_sql() {
+        assert!(should_skip_sql(&"a".repeat(MAX_SQL_BYTES + 1)));
+        assert!(!should_skip_sql(&"a".repeat(MAX_SQL_BYTES)));
+        assert!(should_skip_sql("SELECT /*!50001 1 */ FROM orders"));
+        assert!(should_skip_sql("SELECT /*M!100301 1 */ FROM orders"));
+        assert!(!should_skip_sql("SELECT id FROM orders"));
     }
 }

@@ -1,5 +1,5 @@
 import { databaseAdaptation, useAdaptation } from "../platform/local-adaptation";
-import { matchingPersonalAliases, redactPersonalAliasText, useAliasesFor } from "../platform/search-aliases";
+import { matchingPersonalAliases, redactPersonalAliasText, useAliasesFor, type PersonalAlias } from "../platform/search-aliases";
 import { localDiscoveryOrder } from "../graph/personalized-discovery";
 import { useI18n, useEventTranslator } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -19,6 +19,7 @@ interface Props {
   desktop: boolean;
   initialTable?: TableDefinition;
   initialQuestion?: string;
+  initialPrivateAliases?: readonly PersonalAlias[];
   sourceLabel?: string;
   onClose: () => void;
   onLocate: (table: TableDefinition) => void;
@@ -30,7 +31,7 @@ export function BusinessExplorer(props: Props) {
   // Changing the model, effective policy or semantic bindings destroys every old task and focus.
   return <ExplorerSession key={JSON.stringify([props.snapshot, props.semantics.domainGroups, props.semantics.logicalRelationships, props.settings.source, props.settings.app.privacy, props.desktop, props.semantics.knowledge])} {...props} />;
 }
-function ExplorerSession({ snapshot, semantics, settings, platform, desktop, initialTable, initialQuestion = "", sourceLabel, onClose, onLocate, onExplain, onOpenSettings, onDraftQuery }: Props) {
+function ExplorerSession({ snapshot, semantics, settings, platform, desktop, initialTable, initialQuestion = "", initialPrivateAliases, sourceLabel, onClose, onLocate, onExplain, onOpenSettings, onDraftQuery }: Props) {
   const { t: bt } = useI18n();
   const eventBt = useEventTranslator(bt);
   const contextual = Boolean(initialTable && initialQuestion);
@@ -66,9 +67,20 @@ function ExplorerSession({ snapshot, semantics, settings, platform, desktop, ini
   const publicCandidates = useMemo(() => discoverTables(snapshot, searched ? question : "", semantics.domainGroups, !!settings.source?.ai.includeComments, localDomain, terms, settings.source?.ai.includeConfirmedSemantics ? semantics.knowledge : []), [snapshot, searched, question, semantics.domainGroups, settings.source?.ai.includeComments, localDomain, terms, settings.source?.ai.includeConfirmedSemantics, semantics.knowledge]);
   const domainKeys = localDomain ? new Set(domains.find((domain) => domain.id === localDomain)?.tableKeys.map(objectId)) : undefined;
   const candidates = localDiscoveryOrder(snapshot, searched ? question : "", publicCandidates, aliases, scores, domainKeys);
-  const privateAliases = matchingPersonalAliases(question, aliases);
-  const visibleQuestion = redactPersonalAliasText(question, aliases, bt("searchAlias.promptReference"));
-  const aliasRedacted = visibleQuestion !== question;
+  const privateAliases = useMemo(() => {
+    const matched = matchingPersonalAliases(question, aliases);
+    if (!initialPrivateAliases?.length) return matched;
+    const merged = [...initialPrivateAliases];
+    for (const record of matched) {
+      if (!merged.some((item) => item.recordKey === record.recordKey && item.normalizedAlias === record.normalizedAlias)) {
+        merged.push(record);
+      }
+    }
+    return merged;
+  }, [aliases, initialPrivateAliases, question]);
+  const aliasTerms = useMemo(() => [...(initialPrivateAliases ?? []), ...aliases], [aliases, initialPrivateAliases]);
+  const visibleQuestion = redactPersonalAliasText(question, aliasTerms, bt("searchAlias.promptReference"));
+  const aliasRedacted = visibleQuestion !== question || Boolean(initialPrivateAliases?.length);
   const graph = useMemo(() => knownRelationships(snapshot, semantics.logicalRelationships), [snapshot, semantics.logicalRelationships]);
   const path = useMemo(() => {
     const keys = snapshot.schemas.flatMap((schema) => schema.tables).map((table) => table.key);
@@ -129,7 +141,7 @@ function ExplorerSession({ snapshot, semantics, settings, platform, desktop, ini
           {latestError ? <p role="alert">{latestError}</p> : null}
           {needsScope ? <p>{bt("business.rankingAndPathExplanationNeedOneHopWithAnExplicit")} <button type="button" onClick={onOpenSettings}>{bt("business.changeAISettings")}</button></p> : null}
           {!canStep ? <p>{operation === "rank" ? bt("business.runLocalSearchBeforeRankingCandidates") : bt("business.selectTwoTablesWithAKnownPathBeforeExplaining")}</p> : null}
-          {canStep && !needsScope ? <DiscoveryAssistant platform={platform} snapshot={snapshot} settings={settings} input={input} binding={JSON.stringify([localDomain, terms, depth, rootId, targetId, semantics.domainGroups, semantics.logicalRelationships, semantics.knowledge])} available={desktop && latest} onApplyTerms={(next) => { setTerms(next); setSearched(true); setLimit(5); }} onLocate={onLocate} onOpenSettings={onOpenSettings} /> : null}
+          {canStep && !needsScope ? <DiscoveryAssistant platform={platform} snapshot={snapshot} settings={settings} input={input} binding={JSON.stringify([localDomain, terms, depth, rootId, targetId, semantics.domainGroups, semantics.logicalRelationships, semantics.knowledge, aliasTerms.map((a) => `${a.recordKey}:${a.normalizedAlias}:${a.enabled ? 1 : 0}`).sort()])} available={desktop && latest} onApplyTerms={(next) => { setTerms(next); setSearched(true); setLimit(5); }} onLocate={onLocate} onOpenSettings={onOpenSettings} /> : null}
           {publicCandidates.length > 100 && operation === "rank" ? <p>{bt("business.onlyTheFirst100LocalCandidatesAreSubmittedFor")}</p> : null}
         </section>
       </details>
