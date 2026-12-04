@@ -160,7 +160,7 @@
 .table-column[data-change="modified"] { background: var(--ds-warning-soft); box-shadow: inset 3px 0 var(--ds-warning); }
 .table-column[data-change="deleted"] { background: var(--ds-danger-soft); box-shadow: inset 3px 0 var(--ds-danger); border-bottom-style: dashed; }
 .table-column[data-change="deleted"] .column-type { color: var(--ds-danger); }
-.table-node[data-selected="true"][data-change] { outline: 2px solid var(--ds-accent); outline-offset: 3px; }
+:where(.schema-canvas-flow:not(.multiple-tables-selected)) .table-node[data-selected="true"][data-change] { outline: 2px solid var(--ds-accent); outline-offset: 3px; }
 .table-node[data-relationship-highlighted="true"][data-change] { outline: 2px solid var(--ds-accent); outline-offset: 3px; }
 .react-flow__node.selectable:focus-visible > .table-node {
   outline: var(--ds-focus-ring);
