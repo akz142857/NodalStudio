@@ -2,7 +2,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -15,7 +15,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use tauri::State;
-use tokio::sync::{Mutex, MutexGuard, OnceCell, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, Semaphore};
 use uuid::Uuid;
 
 pub(crate) mod sql_usage;
@@ -25,12 +25,28 @@ use crate::AppState;
 const DAY_MS: i64 = 86_400_000;
 const MAX_AGE: i64 = 180 * DAY_MS;
 const HALF_LIFE: f64 = 30.0 * 86_400_000.0;
+const ENABLED_BIT: u64 = 1;
+const GENERATION_STEP: u64 = 1 << 1;
 const TABLES: [&str; 4] = [
     "adapt_frecency",
     "adapt_table_cooccurrence",
     "adapt_column_affinity",
     "adapt_alias_disambig",
 ];
+
+fn pack_state(enabled: bool, generation: u64) -> u64 {
+    (generation << 1) | u64::from(enabled)
+}
+
+fn unpack_generation(raw: u64) -> Option<u64> {
+    ((raw & ENABLED_BIT) != 0).then_some(raw >> 1)
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut path = base.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
 
 pub(crate) fn sha256(value: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(value.as_ref()))
@@ -63,17 +79,20 @@ fn network_scope(profile: &DataSourceProfile, server: bool) -> Option<String> {
     Some(format!("{}:v1:{key}", if server { "server" } else { "db" }))
 }
 
+pub(crate) fn server_scope(profile: &DataSourceProfile) -> Option<String> {
+    network_scope(profile, true)
+}
+
+#[allow(clippy::unused_async)]
 pub(crate) async fn database_scope(profile: &DataSourceProfile) -> Option<String> {
     if profile.database_type == DatabaseType::Sqlite {
         let sqlite = profile.sqlite.as_ref()?;
+        if sqlite.path.trim().is_empty() {
+            return None;
+        }
+        let _access = crate::sqlite_source::access(sqlite).ok();
         let local = PathBuf::from(&sqlite.path);
-        let path = match tokio::fs::canonicalize(&local).await {
-            Ok(path) => path,
-            Err(_) => tokio::fs::canonicalize(local.parent()?)
-                .await
-                .ok()?
-                .join(local.file_name()?),
-        };
+        let path = crate::file_access::normalize_path(&local);
         return Some(format!(
             "db:sqlite-local:{}",
             sha256(path.as_os_str().as_encoded_bytes())
@@ -222,34 +241,34 @@ fn valid_key(key: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Observation {
-    scope: Scope,
-    kind: Kind,
-    group: Option<String>,
-    key: String,
+    pub(crate) scope: Scope,
+    pub(crate) kind: Kind,
+    pub(crate) group: Option<String>,
+    pub(crate) key: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SignalRequest {
-    scope: Scope,
-    kind: Kind,
-    group: Option<String>,
+    pub(crate) scope: Scope,
+    pub(crate) kind: Kind,
+    pub(crate) group: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Signal {
-    key: String,
-    score: f64,
-    last_used_ms: i64,
+    pub(crate) key: String,
+    pub(crate) score: f64,
+    pub(crate) last_used_ms: i64,
 }
 
 pub(crate) struct LocalAdaptation {
     path: PathBuf,
-    pool: OnceCell<SqlitePool>,
+    pool: Mutex<Option<SqlitePool>>,
     mutation: Mutex<()>,
-    enabled: AtomicBool,
-    generation: AtomicU64,
+    // Bit 0 stores enabled; upper 63 bits store generation.
+    state: AtomicU64,
     parsers: Semaphore,
 }
 
@@ -257,66 +276,91 @@ impl LocalAdaptation {
     pub(crate) fn new(cache_dir: &Path, enabled: bool) -> Self {
         Self {
             path: cache_dir.join("local-adaptation.sqlite3"),
-            pool: OnceCell::new(),
+            pool: Mutex::new(None),
             mutation: Mutex::new(()),
-            enabled: AtomicBool::new(enabled),
-            generation: AtomicU64::new(0),
+            state: AtomicU64::new(pack_state(enabled, 0)),
             parsers: Semaphore::new(2),
         }
     }
 
-    async fn pool(&self) -> Result<&SqlitePool, sqlx::Error> {
-        self.pool
-            .get_or_try_init(|| async {
-                if let Some(parent) = self.path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(sqlx::Error::Io)?;
-                }
-                let pool = SqlitePoolOptions::new()
-                    .max_connections(2)
-                    .acquire_timeout(Duration::from_secs(3))
-                    .connect_with(
-                        SqliteConnectOptions::new()
-                            .filename(&self.path)
-                            .create_if_missing(true)
-                            .journal_mode(SqliteJournalMode::Wal)
-                            .synchronous(SqliteSynchronous::Normal)
-                            .busy_timeout(Duration::from_secs(3)),
-                    )
-                    .await?;
-                sqlx::raw_sql(include_str!("local_adaptation.sql"))
-                    .execute(&pool)
-                    .await?;
-                Ok(pool)
-            })
+    async fn has_pool(&self) -> bool {
+        self.pool.lock().await.is_some()
+    }
+
+    async fn open_pool(&self) -> Result<SqlitePool, sqlx::Error> {
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(sqlx::Error::Io)?;
+        }
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&self.path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(SqliteSynchronous::Normal)
+                    .busy_timeout(Duration::from_secs(3)),
+            )
+            .await?;
+        if let Err(error) = sqlx::raw_sql(include_str!("local_adaptation.sql"))
+            .execute(&pool)
             .await
-    }
-
-    pub(crate) async fn lock(&self) -> MutexGuard<'_, ()> {
-        self.mutation.lock().await
-    }
-
-    pub(crate) async fn set_enabled(&self, enabled: bool) {
-        let _guard = self.lock().await;
-        if self.enabled.swap(enabled, Ordering::Relaxed) != enabled {
-            self.generation.fetch_add(1, Ordering::Relaxed);
+        {
+            pool.close().await;
+            return Err(error);
         }
+        Ok(pool)
     }
 
-    pub(crate) fn generation(&self) -> Option<u64> {
-        self.enabled
-            .load(Ordering::Relaxed)
-            .then(|| self.generation.load(Ordering::Relaxed))
-    }
-
-    pub(crate) async fn clear(&self) -> Result<u64, sqlx::Error> {
-        let _guard = self.lock().await;
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        if self.pool.get().is_none() && !self.path.exists() {
-            return Ok(0);
+    async fn remove_database_files(&self) -> Result<(), std::io::Error> {
+        for path in [
+            self.path.clone(),
+            sidecar_path(&self.path, "-wal"),
+            sidecar_path(&self.path, "-shm"),
+        ] {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
-        let mut tx = self.pool().await?.begin().await?;
+        Ok(())
+    }
+
+    async fn pool(&self) -> Result<SqlitePool, sqlx::Error> {
+        let mut guard = self.pool.lock().await;
+        if let Some(pool) = guard.as_ref() {
+            return Ok(pool.clone());
+        }
+        let pool = if let Ok(pool) = self.open_pool().await {
+            pool
+        } else {
+            if let Some(old) = guard.take() {
+                old.close().await;
+            }
+            let _ = self.remove_database_files().await;
+            self.open_pool().await?
+        };
+        *guard = Some(pool.clone());
+        Ok(pool)
+    }
+
+    async fn try_open_without_rebuild(&self) -> Result<SqlitePool, sqlx::Error> {
+        let mut guard = self.pool.lock().await;
+        if let Some(pool) = guard.as_ref() {
+            return Ok(pool.clone());
+        }
+        let pool = self.open_pool().await?;
+        *guard = Some(pool.clone());
+        Ok(pool)
+    }
+
+    async fn delete_all_rows(&self) -> Result<u64, sqlx::Error> {
+        let pool = self.try_open_without_rebuild().await?;
+        let mut tx = pool.begin().await?;
         let mut deleted = 0;
         for table in TABLES {
             deleted += sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
@@ -328,36 +372,82 @@ impl LocalAdaptation {
         Ok(deleted)
     }
 
-    // The caller holds the mutation lock until the source has also been removed from the main store.
-    pub(crate) async fn clear_source(
-        &self,
-        profile: &DataSourceProfile,
-        parent: Option<&DataSourceProfile>,
-    ) -> Result<u64, sqlx::Error> {
-        if self.pool.get().is_none() && !self.path.exists() {
+    async fn close_and_remove_files(&self) -> Result<(), sqlx::Error> {
+        let mut guard = self.pool.lock().await;
+        if let Some(pool) = guard.take() {
+            pool.close().await;
+        }
+        self.remove_database_files().await.map_err(sqlx::Error::Io)
+    }
+
+    fn bump_generation(&self) {
+        self.state.fetch_add(GENERATION_STEP, Ordering::AcqRel);
+    }
+
+    pub(crate) async fn lock(&self) -> MutexGuard<'_, ()> {
+        self.mutation.lock().await
+    }
+
+    pub(crate) async fn set_enabled(&self, enabled: bool) {
+        let _guard = self.lock().await;
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let was_enabled = (current & ENABLED_BIT) != 0;
+                (was_enabled != enabled)
+                    .then(|| pack_state(enabled, (current >> 1).wrapping_add(1)))
+            });
+    }
+
+    pub(crate) fn generation(&self) -> Option<u64> {
+        unpack_generation(self.state.load(Ordering::Acquire))
+    }
+
+    pub(crate) async fn clear(&self) -> Result<u64, sqlx::Error> {
+        let _guard = self.lock().await;
+        self.bump_generation();
+        if !self.has_pool().await && !self.path.exists() {
             return Ok(0);
         }
-        let mut tx = self.pool().await?.begin().await?;
-        let scope = if profile.is_server_connection() {
-            network_scope(profile, true)
-        } else {
-            database_scope(profile).await
-        };
+        let deleted = self.delete_all_rows().await.unwrap_or(0);
+        self.close_and_remove_files().await?;
+        Ok(deleted)
+    }
+
+    // The caller holds the mutation lock until the source has also been removed from the main store.
+    pub(crate) async fn clear_source_scopes(
+        &self,
+        scope: Option<&str>,
+        server_database: Option<(&str, &str)>,
+    ) -> Result<u64, sqlx::Error> {
+        if (scope.is_none() && server_database.is_none())
+            || (!self.has_pool().await && !self.path.exists())
+        {
+            return Ok(0);
+        }
+        let pool = self.pool().await?;
+        let mut tx = pool.begin().await?;
         let mut deleted = 0;
         if let Some(scope) = scope {
             for table in TABLES {
                 deleted += sqlx::query(AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE scope_key = ?"
                 )))
-                .bind(&scope)
+                .bind(scope)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
             }
         }
-        if let Some(server) = parent.and_then(|profile| network_scope(profile, true)) {
-            deleted += sqlx::query("DELETE FROM adapt_frecency WHERE scope_key = ? AND entity_kind = 'database' AND entity_key = ?")
-                .bind(server).bind(&profile.database).execute(&mut *tx).await?.rows_affected();
+        if let Some((server, database)) = server_database {
+            deleted += sqlx::query(
+                "DELETE FROM adapt_frecency WHERE scope_key = ? AND entity_kind = 'database' AND entity_key = ?",
+            )
+            .bind(server)
+            .bind(database)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         }
         tx.commit().await?;
         Ok(deleted)
@@ -368,10 +458,10 @@ impl LocalAdaptation {
         store: &LocalSnapshotStore,
         observations: Vec<Observation>,
         generation: u64,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let _guard = self.lock().await;
         if self.generation() != Some(generation) || observations.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut scopes = HashMap::new();
         let mut events = HashSet::new();
@@ -403,10 +493,11 @@ impl LocalAdaptation {
             }
         }
         if events.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let now = chrono::Utc::now().timestamp_millis();
-        let mut tx = self.pool().await?.begin().await?;
+        let pool = self.pool().await?;
+        let mut tx = pool.begin().await?;
         let mut touched = HashSet::new();
         for (scope, kind, group, key) in events {
             SignalTable::write(&kind.table(), &mut tx, &scope, &group, &key, now).await?;
@@ -428,15 +519,19 @@ impl LocalAdaptation {
         for (scope, kind, group) in touched {
             kind.table().trim(&mut tx, &scope, &group, now).await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        Ok(true)
     }
 
-    async fn signals(
+    pub(crate) async fn signals(
         &self,
         store: &LocalSnapshotStore,
         input: SignalRequest,
     ) -> Result<Vec<Signal>, sqlx::Error> {
         if self.generation().is_none() || !input.scope.allows(input.kind) {
+            return Ok(Vec::new());
+        }
+        if !self.has_pool().await && !self.path.exists() {
             return Ok(Vec::new());
         }
         let Some(scope) = input.scope.resolve(store).await else {
@@ -463,11 +558,12 @@ impl LocalAdaptation {
                 group,
             )
         };
+        let pool = self.pool().await?;
         let rows = sqlx::query_as::<_, (String, f64, i64)>(AssertSqlSafe(query))
             .bind(scope)
             .bind(param)
             .bind(now - MAX_AGE)
-            .fetch_all(self.pool().await?)
+            .fetch_all(&pool)
             .await?;
         Ok(rows
             .into_iter()
@@ -489,11 +585,19 @@ impl LocalAdaptation {
         if input.kind != Kind::Table || !input.scope.allows(input.kind) {
             return Ok(());
         }
+        self.bump_generation();
+        if !self.has_pool().await && !self.path.exists() {
+            return Ok(());
+        }
         let Some(scope) = input.scope.resolve(store).await else {
             return Ok(());
         };
+        let pool = self.pool().await?;
         sqlx::query("DELETE FROM adapt_frecency WHERE scope_key = ? AND entity_kind = 'table' AND entity_key = ?")
-            .bind(scope).bind(key).execute(self.pool().await?).await?;
+            .bind(scope)
+            .bind(key)
+            .execute(&pool)
+            .await?;
         Ok(())
     }
 }
@@ -760,22 +864,24 @@ mod tests {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let cache = LocalAdaptation::new(directory.path(), true);
         let generation = cache.generation().unwrap();
-        cache
-            .record(
-                &store,
-                vec![
-                    command_observation("settings"),
-                    command_observation("settings"),
-                ],
-                generation,
-            )
-            .await
-            .unwrap();
+        assert!(
+            cache
+                .record(
+                    &store,
+                    vec![
+                        command_observation("settings"),
+                        command_observation("settings"),
+                    ],
+                    generation,
+                )
+                .await
+                .unwrap()
+        );
         let signals = cache.signals(&store, command_signals()).await.unwrap();
         assert_eq!(signals.len(), 1);
         assert!((signals[0].score - 1.0).abs() < 0.001);
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(cache.pool().await.unwrap())
+            .fetch_one(&cache.pool().await.unwrap())
             .await
             .unwrap();
         assert_eq!(mode, "wal");
@@ -792,10 +898,13 @@ mod tests {
             1
         );
         assert_eq!(reopened.clear().await.unwrap(), 1);
-        reopened
-            .record(&store, vec![command_observation("old-write")], generation)
-            .await
-            .unwrap();
+        assert!(!directory.path().join("local-adaptation.sqlite3").exists());
+        assert!(
+            !reopened
+                .record(&store, vec![command_observation("old-write")], generation)
+                .await
+                .unwrap()
+        );
         assert!(
             reopened
                 .signals(&store, command_signals())
@@ -813,11 +922,20 @@ mod tests {
 
         let generation = reopened.generation().unwrap();
         reopened.set_enabled(false).await;
-        reopened
-            .record(&store, vec![command_observation("disabled")], generation)
-            .await
-            .unwrap();
+        assert!(reopened.generation().is_none());
+        assert!(
+            !reopened
+                .record(&store, vec![command_observation("disabled")], generation)
+                .await
+                .unwrap()
+        );
         reopened.set_enabled(true).await;
+        assert!(
+            !reopened
+                .record(&store, vec![command_observation("stale")], generation)
+                .await
+                .unwrap()
+        );
         assert!(
             reopened
                 .signals(&store, command_signals())
@@ -840,27 +958,151 @@ mod tests {
              SELECT 'global:v1:commands', 'command', CAST(i AS TEXT), 10.0, ? FROM seq",
         )
         .bind(now)
-        .execute(pool)
+        .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
             "UPDATE adapt_frecency SET score = 1.0, last_used_ms = ? WHERE entity_key = '1'",
         )
         .bind(now - 90 * DAY_MS)
-        .execute(pool)
+        .execute(&pool)
         .await
         .unwrap();
-        cache
-            .record(
-                &store,
-                vec![command_observation("new")],
-                cache.generation().unwrap(),
-            )
-            .await
-            .unwrap();
+        assert!(
+            cache
+                .record(
+                    &store,
+                    vec![command_observation("new")],
+                    cache.generation().unwrap(),
+                )
+                .await
+                .unwrap()
+        );
         let signals = cache.signals(&store, command_signals()).await.unwrap();
         assert_eq!(signals.len(), 2000);
         assert!(signals.iter().any(|signal| signal.key == "new"));
         assert!(signals.iter().all(|signal| signal.key != "1"));
+    }
+
+    #[tokio::test]
+    async fn self_heals_corrupted_sqlite_cache_on_open_and_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("local-adaptation.sqlite3");
+        let wal_path = sidecar_path(&db_path, "-wal");
+        let shm_path = sidecar_path(&db_path, "-shm");
+        std::fs::write(&db_path, b"not a valid sqlite database").unwrap();
+        std::fs::write(&wal_path, b"corrupt wal").unwrap();
+        std::fs::write(&shm_path, b"corrupt shm").unwrap();
+
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let cache = LocalAdaptation::new(directory.path(), true);
+        let generation = cache.generation().unwrap();
+        assert!(
+            cache
+                .record(&store, vec![command_observation("healed")], generation)
+                .await
+                .unwrap()
+        );
+        let signals = cache.signals(&store, command_signals()).await.unwrap();
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].key, "healed");
+
+        // Close pool, re-corrupt all files on disk, and verify clear() removes them and heals.
+        cache.close_and_remove_files().await.unwrap();
+        std::fs::write(&db_path, b"corrupt again").unwrap();
+        std::fs::write(&wal_path, b"corrupt wal").unwrap();
+        std::fs::write(&shm_path, b"corrupt shm").unwrap();
+
+        assert_eq!(cache.clear().await.unwrap(), 0);
+        assert!(!db_path.exists());
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        let next_gen = cache.generation().unwrap();
+        assert_ne!(next_gen, generation);
+        assert!(
+            cache
+                .record(&store, vec![command_observation("fresh")], next_gen)
+                .await
+                .unwrap()
+        );
+        let signals = cache.signals(&store, command_signals()).await.unwrap();
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].key, "fresh");
+    }
+
+    #[tokio::test]
+    async fn signals_and_forget_skip_creating_empty_file_and_forget_bumps_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("local-adaptation.sqlite3");
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = profile("orders_db");
+        store.save_data_source(&source).await.unwrap();
+
+        let cache = LocalAdaptation::new(directory.path(), true);
+        assert!(
+            cache
+                .signals(&store, command_signals())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!db_path.exists());
+
+        let table_req = SignalRequest {
+            scope: Scope::Database {
+                source_id: source.id,
+            },
+            kind: Kind::Table,
+            group: None,
+        };
+        let before_gen = cache.generation().unwrap();
+        cache
+            .forget(&store, table_req, r#"["public","orders"]"#)
+            .await
+            .unwrap();
+        assert!(!db_path.exists());
+        assert_ne!(cache.generation().unwrap(), before_gen);
+
+        // An in-flight write captured before forget() must not write back the forgotten table.
+        assert!(
+            !cache
+                .record(
+                    &store,
+                    vec![Observation {
+                        scope: Scope::Database {
+                            source_id: source.id,
+                        },
+                        kind: Kind::Table,
+                        group: None,
+                        key: r#"["public","orders"]"#.into(),
+                    }],
+                    before_gen,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(!db_path.exists());
+    }
+
+    #[tokio::test]
+    async fn sqlite_database_scope_remains_stable_after_parent_directory_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("removed-folder").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let db_file = nested.join("app.sqlite");
+        std::fs::write(&db_file, b"").unwrap();
+
+        let mut local = profile("main");
+        local.database_type = DatabaseType::Sqlite;
+        local.sqlite = Some(SqliteFile {
+            path: db_file.display().to_string(),
+            access_directory: None,
+        });
+        let scope_before = database_scope(&local).await.unwrap();
+
+        std::fs::remove_dir_all(root.path().join("removed-folder")).unwrap();
+        let scope_after = database_scope(&local).await.unwrap();
+        assert_eq!(scope_before, scope_after);
     }
 }

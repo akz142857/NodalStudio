@@ -61,7 +61,7 @@ import { clearSavedQueries, deleteNamedQuery, listSavedQueries, saveNamedQuery, 
 import type { SchemaSearchResult } from "./graph/schema-search";
 import { GlobalSearch } from "./components/GlobalSearch";
 import { databaseAdaptation, discardPendingAdaptation, listenForSqlAdaptation, LocalAdaptationEnabled, recordAdaptation } from "./platform/local-adaptation";
-import { objectId as searchTableId } from "./graph/snapshot-search-index";
+import { normalizeSearchText, objectId as searchTableId } from "./graph/snapshot-search-index";
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
 import { aliasQueryKey, deletePersonalAlias, savePersonalAlias, SearchAliasesContext, matchingPersonalAliases, usePersonalAliases, type PersonalAlias, type SavePersonalAlias } from "./platform/search-aliases";
 import { createSchemaSearchStore, DeferredSearchQuery } from "./components/schema-search-store";
@@ -203,7 +203,7 @@ export function App() {
   const [changesView, setChangesView] = useState<"list" | "diagram">("list");
   const [searchStore] = useState(createSchemaSearchStore);
   const { setQuery, setOpen: setSearchOpen } = searchStore.getState();
-  const [relationshipSearch, setRelationshipSearch] = useState<{ snapshot: DatabaseSnapshot; mode: ViewMode; table: TableDefinition; question: string }>();
+  const [relationshipSearch, setRelationshipSearch] = useState<{ snapshot: DatabaseSnapshot; mode: ViewMode; table: TableDefinition; question: string; privateAliases?: readonly PersonalAlias[] }>();
   const [explainRequest, setExplainRequest] = useState(0);
   const [objectDocument, setObjectDocument] = useState<{ snapshot: DatabaseSnapshot; key: ObjectKey }>();
   const [selectedTable, setSelectedTable] = useState<TableDefinition>();
@@ -358,8 +358,14 @@ export function App() {
   });
   const aliasesLatest = Boolean(runtime.data?.kind === "desktop" && !historyPreview && snapshot && recentSnapshots.data?.[0] === snapshot.id);
   const personalAliases = usePersonalAliases(snapshot?.sourceId, aliasesLatest, snapshot?.id);
-  const aliasContext = useMemo(() => aliasesLatest && snapshot && personalAliases.data
-    ? { sourceId: snapshot.sourceId, records: personalAliases.data } : undefined, [aliasesLatest, personalAliases.data, snapshot]);
+  const aliasContext = useMemo(() => {
+    if (!snapshot) return undefined;
+    if (!aliasesLatest) return { sourceId: snapshot.sourceId, records: [] as readonly PersonalAlias[], ready: false };
+    if (personalAliases.isSuccess && personalAliases.data) {
+      return { sourceId: snapshot.sourceId, records: personalAliases.data, ready: true };
+    }
+    return { sourceId: snapshot.sourceId, records: [] as readonly PersonalAlias[], ready: false };
+  }, [aliasesLatest, personalAliases.data, personalAliases.isSuccess, snapshot]);
   async function saveAlias(input: SavePersonalAlias) {
     const record = await savePersonalAlias(input);
     queryClient.setQueriesData<PersonalAlias[]>({ queryKey: aliasQueryKey(input.sourceId) }, (current) =>
@@ -581,7 +587,7 @@ export function App() {
   }, [translate]);
 
   const adaptationEnabled = runtime.data?.kind === "desktop" && settings.app.privacy.localAdaptation;
-  const liveAdaptation = adaptationEnabled && !historyPreview;
+  const liveAdaptation = Boolean(adaptationEnabled && !historyPreview && snapshot && recentSnapshots.data?.[0] === snapshot.id);
   useEffect(() => {
     if (!adaptationEnabled) discardPendingAdaptation();
     else return listenForSqlAdaptation();
@@ -1429,10 +1435,62 @@ export function App() {
     setMode("database");
   }
 
+  function searchResultPrivateAliases(query: string, table: TableDefinition, matchedAlias?: string): PersonalAlias[] {
+    const records = aliasContext?.records ?? [];
+    const tableKey = searchTableId(table.key);
+    const normalized = normalizeSearchText(query);
+    const result: PersonalAlias[] = [...matchingPersonalAliases(query, records)];
+    const addUnique = (record: PersonalAlias) => {
+      if (!result.some((item) => item.recordKey === record.recordKey && item.normalizedAlias === record.normalizedAlias)) {
+        result.push(record);
+      }
+    };
+    const matchedRecords = records.filter((record) => record.enabled && (
+      (matchedAlias && record.alias === matchedAlias && record.tableKey === tableKey)
+      || (normalized && record.tableKey === tableKey && record.normalizedAlias.includes(normalized))
+    ));
+    for (const record of matchedRecords) addUnique(record);
+    if (matchedAlias || matchedRecords.length > 0) {
+      const base = matchedRecords[0];
+      const normalizedMatchedAlias = matchedAlias ? normalizeSearchText(matchedAlias) : "";
+      if (normalizedMatchedAlias && !result.some((item) => item.normalizedAlias === normalizedMatchedAlias)) {
+        addUnique({
+          recordKey: base?.recordKey ?? `search-alias:${tableKey}:${normalizedMatchedAlias}`,
+          alias: matchedAlias!,
+          normalizedAlias: normalizedMatchedAlias,
+          tableKey,
+          enabled: true,
+          sourceDisplayName: base?.sourceDisplayName ?? activeProfile?.displayName ?? snapshot?.database.name ?? "",
+        });
+      }
+      if (normalized && !result.some((item) => item.normalizedAlias === normalized)) {
+        addUnique(base
+          ? { ...base, normalizedAlias: normalized }
+          : {
+            recordKey: `search-alias:${tableKey}:${normalized}`,
+            alias: matchedAlias ?? query.trim(),
+            normalizedAlias: normalized,
+            tableKey,
+            enabled: true,
+            sourceDisplayName: activeProfile?.displayName ?? snapshot?.database.name ?? "",
+          });
+      }
+    }
+    return result;
+  }
+
   function showRelatedTables(table: TableDefinition) {
     if (!snapshot) return;
+    const query = searchStore.getState().query.trim();
+    const privateAliases = searchResultPrivateAliases(query, table);
     setSearchOpen(false);
-    setRelationshipSearch({ snapshot, mode, table, question: searchStore.getState().query.trim() });
+    setRelationshipSearch({
+      snapshot,
+      mode,
+      table,
+      question: query,
+      privateAliases: privateAliases.length ? privateAliases : undefined,
+    });
   }
 
   function openSearchResultInQuery(result: SchemaSearchResult) {
@@ -1443,9 +1501,17 @@ export function App() {
       openTableInQuery(table);
       return;
     }
-    draftFromContext({ sourceId: snapshot.sourceId, snapshotId: snapshot.id, question: searchStore.getState().query.trim(),
-      root: table.key, tables: [table.key], domainId: null,
-      privateAliases: result.alias ? matchingPersonalAliases(searchStore.getState().query, aliasContext?.records ?? []) : undefined });
+    const query = searchStore.getState().query.trim();
+    const privateAliases = searchResultPrivateAliases(query, table, result.alias);
+    draftFromContext({
+      sourceId: snapshot.sourceId,
+      snapshotId: snapshot.id,
+      question: query,
+      root: table.key,
+      tables: [table.key],
+      domainId: null,
+      privateAliases: privateAliases.length ? privateAliases : undefined,
+    });
   }
 
   function openSavedQuery(query?: SavedQuery) {
@@ -2051,7 +2117,7 @@ export function App() {
 
   return (
     <I18nProvider value={i18n}>
-    <LocalAdaptationEnabled.Provider value={liveAdaptation}>
+    <LocalAdaptationEnabled.Provider value={adaptationEnabled}>
     <SearchAliasesContext.Provider value={aliasContext}>
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`} onContextMenu={globalNote.contextMenu}>
       <header
@@ -2108,7 +2174,7 @@ export function App() {
             <span>{t(platform.codeReview.searchContent ? "codeReview.searchProject" : "codeReview.searchFiles")}</span>
             <kbd aria-hidden="true">{formatCommandShortcut("Mod+P", appleKeyboard)}</kbd>
           </button>
-        </div> : <GlobalSearch store={searchStore} inputRef={searchInputRef} snapshot={snapshot} context={searchContext} t={t}
+        </div> : <LocalAdaptationEnabled.Provider value={liveAdaptation}><GlobalSearch store={searchStore} inputRef={searchInputRef} snapshot={snapshot} context={searchContext} t={t}
           showActions={runtime.data?.kind === "desktop" && !historyPreview}
           canOpenInQuery={Boolean(querySupported && snapshot && recentSnapshots.data?.[0] === snapshot.id)}
           onLocate={locateSearchResult} onShowRelated={showRelatedTables} onOpenInQuery={openSearchResultInQuery}
@@ -2116,7 +2182,7 @@ export function App() {
           onChooseAliasTable={aliasesLatest && snapshot ? (term) => {
             setSearchOpen(false);
             setAliasDialog({ snapshot, term });
-          } : undefined} />}
+          } : undefined} /></LocalAdaptationEnabled.Provider>}
         <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")}>
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && hasGlobalReadOnlyApi ? (
             <GlobalReadOnlyControl
@@ -2644,6 +2710,7 @@ export function App() {
               />
             </Suspense>
           ) : null}
+          <LocalAdaptationEnabled.Provider value={liveAdaptation}>
           <DatabaseWorkbench
             store={workbenchStore}
             visible={mode === "database"}
@@ -2690,6 +2757,7 @@ export function App() {
             onCreateRelationship={openRelationshipCreate}
             onSendToAgent={desktopShortcuts ? ({ kind, prompt, notice }) => sendPromptToAgent({ source: kind, prompt, notice }) : undefined}
           />
+          </LocalAdaptationEnabled.Provider>
           {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
           {mode === "explore" && ontologySnapshot && !preflightOpen && !documentVisible ? (
             <div className="model-subview-toolbar">
@@ -2816,6 +2884,7 @@ export function App() {
             />
           ) : snapshot ? (
             <div className="object-canvas-host" style={documentVisible || preflightOpen ? { visibility: "hidden" } : undefined} inert={documentVisible || preflightOpen || Boolean(activeRelationshipSearch)}>
+            <LocalAdaptationEnabled.Provider value={liveAdaptation}>
             <DeferredSearchQuery store={searchStore}>{(query) => (
               <WorkspaceCanvas
                 onOpenHistory={mode === "explore" ? () => {
@@ -2863,6 +2932,7 @@ export function App() {
                 onClearSearch={() => setQuery("")}
               />
             )}</DeferredSearchQuery>
+            </LocalAdaptationEnabled.Provider>
             </div>
           ) : (
             <>
@@ -2881,10 +2951,11 @@ export function App() {
           {preflightMounted && !preflightOpen && snapshot && mode === "explore" ? <div className="preflight-resume ds-surface"><button onClick={() => setPreflightOpen(true)}>{t("preflight.resume")}</button></div> : null}
           {documentVisible && snapshot && documentObject ? <ObjectDocument key={JSON.stringify([snapshot.id, documentObject.key])} snapshot={snapshot} object={documentObject} onClose={closeObjectDocument} onSelect={openObjectDocument} onSelectTable={locateTable} /> : null}
           </div>
-          {snapshot && activeRelationshipSearch && runtime.data?.kind === "desktop" ? <BusinessExplorer
+          {snapshot && activeRelationshipSearch && runtime.data?.kind === "desktop" ? <LocalAdaptationEnabled.Provider value={liveAdaptation}><BusinessExplorer
             key={JSON.stringify([snapshot.id, activeRelationshipSearch.table.key, activeRelationshipSearch.question])}
             snapshot={snapshot} semantics={semantics} settings={settings} platform={platform} desktop
             initialTable={activeRelationshipSearch.table} initialQuestion={activeRelationshipSearch.question}
+            initialPrivateAliases={activeRelationshipSearch.privateAliases}
             sourceLabel={dataSources.find((source) => source.id === snapshot.sourceId)?.displayName}
             onDraftQuery={querySupported && snapshot.database.databaseType !== "sqlite" ? draftFromContext : undefined}
             onClose={() => {
@@ -2895,7 +2966,7 @@ export function App() {
             onLocate={locateTable}
             onExplain={(table) => { locateTable(table); setRightPanel((panel) => ({ ...panel, expanded: true })); setExplainRequest((value) => value + 1); }}
             onOpenSettings={() => openSettings("ai")}
-          /> : null}
+          /></LocalAdaptationEnabled.Provider> : null}
         </section>
 
         {(modelInspectorVisible || mode === "database") && <SidebarRail
@@ -2924,6 +2995,7 @@ export function App() {
           {modelInspectorVisible && documentVisible && documentObject ? <ObjectDocumentProperties key={JSON.stringify(documentObject.key)} object={documentObject} /> : null}
           <div className="inspector-page" ref={setPreflightDetailHost} hidden={!modelInspectorVisible || !preflightOpen} />
           <div className="inspector-page" hidden={!modelInspectorVisible || documentVisible || preflightOpen}>
+          <LocalAdaptationEnabled.Provider value={liveAdaptation}>
           <InspectorPanel
             onOpenObject={openObjectDocument}
             columnFocus={columnFocus?.snapshot === snapshot && columnFocus?.table === selectedTable ? columnFocus : undefined}
@@ -2959,6 +3031,7 @@ export function App() {
             onCompareSnapshots={handleComparison}
             onReviewChanges={() => { setReviewView("history"); setMode("changes"); setChangesView("list"); }}
           />
+          </LocalAdaptationEnabled.Provider>
           </div>
         </aside>
       </section>

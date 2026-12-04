@@ -284,14 +284,18 @@ pub(crate) async fn copy_search_aliases(
     input: CopyInput,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    copy_search_aliases_inner(input, &state).await
+}
+
+async fn copy_search_aliases_inner(input: CopyInput, state: &AppState) -> Result<usize, String> {
     if input.from_source_id == input.to_source_id || input.record_keys.len() > MAX_ALIASES {
         return Err("Select another database and at most 500 aliases.".into());
     }
     // Sort both locks so simultaneous copies in opposite directions cannot deadlock.
     let first = input.from_source_id.min(input.to_source_id);
     let second = input.from_source_id.max(input.to_source_id);
-    let _first = crate::acquire_cloud_operation(&state, first).await?;
-    let _second = crate::acquire_cloud_operation(&state, second).await?;
+    let _first = crate::acquire_cloud_operation(state, first).await?;
+    let _second = crate::acquire_cloud_operation(state, second).await?;
     let _aliases = ALIAS_WRITES.lock().await;
     let (from, from_profile) = source(&state.store, input.from_source_id).await?;
     let (target, profile) = source(&state.store, input.to_source_id).await?;
@@ -308,6 +312,7 @@ pub(crate) async fn copy_search_aliases(
         .map(|record| &record.payload.normalized_alias)
         .collect();
     let chosen: HashSet<_> = input.record_keys.iter().collect();
+    let mut seen_targets = HashSet::new();
     let mut batch = Vec::new();
     for mut record in list(&state.store, &from).await? {
         if !chosen.contains(&record.record_key)
@@ -329,6 +334,9 @@ pub(crate) async fn copy_search_aliases(
             continue;
         }
         let target_key = alias_key(&record.payload.normalized_alias, &record.payload.table_key);
+        if !seen_targets.insert(target_key.clone()) {
+            continue;
+        }
         record
             .payload
             .source_display_name
@@ -425,5 +433,112 @@ mod tests {
         assert!(!a.contains('|'));
         assert!(normalize("a\nb").is_err());
         assert!(normalize(&"中".repeat(25)).is_err());
+    }
+
+    #[tokio::test]
+    async fn copy_search_aliases_deduplicates_colliding_target_keys_across_mysql_schemas() {
+        use schema_model::{
+            ConnectionSecurity, DatabaseInfo, SchemaDefinition, SslMode, TableDefinition,
+        };
+        let now = chrono::Utc::now();
+        let make_mysql = |database: &str| DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: database.into(),
+            host: "127.0.0.1".into(),
+            port: 3306,
+            database: database.into(),
+            username: "reader".into(),
+            database_type: DatabaseType::MySql,
+            ssl_mode: SslMode::Disable,
+            security: ConnectionSecurity::default(),
+            sqlite: None,
+            connection_sync: None,
+            server_source_id: None,
+            environment: None,
+            read_only_lock: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let from_profile = make_mysql("shop_dev");
+        let to_profile = make_mysql("shop_prod");
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        store.save_data_source(&from_profile).await.unwrap();
+        store.save_data_source(&to_profile).await.unwrap();
+
+        let snapshot = DatabaseSnapshot::new(
+            to_profile.id,
+            DatabaseInfo {
+                name: "shop_prod".into(),
+                database_type: DatabaseType::MySql,
+                version: "8.0".into(),
+            },
+            vec![SchemaDefinition {
+                name: "shop_prod".into(),
+                tables: vec![TableDefinition::empty("shop_prod", "orders")],
+                views: vec![],
+                enums: vec![],
+                programs: vec![],
+                dependencies: vec![],
+            }],
+        );
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+
+        let from_scope = alias_scope(&from_profile).unwrap();
+        let p1 = alias_payload(
+            "orders",
+            r#"["shop_dev","orders"]"#.into(),
+            true,
+            &from_profile.display_name,
+        )
+        .unwrap();
+        let p2 = alias_payload(
+            "orders",
+            r#"["shop_prod","orders"]"#.into(),
+            false,
+            &from_profile.display_name,
+        )
+        .unwrap();
+        let k1 = alias_key(&p1.normalized_alias, &p1.table_key);
+        let k2 = alias_key(&p2.normalized_alias, &p2.table_key);
+        assert_ne!(k1, k2);
+        let mut first_record = upsert(&from_scope, &k1, &p1).unwrap();
+        first_record.id = Some("00000000-0000-0000-0000-000000000001".into());
+        let mut second_record = upsert(&from_scope, &k2, &p2).unwrap();
+        second_record.id = Some("00000000-0000-0000-0000-000000000002".into());
+        store
+            .write_search_aliases(&[first_record, second_record], None)
+            .await
+            .unwrap();
+
+        let state = AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: std::sync::Arc::new(tokio::sync::Semaphore::new(840)),
+            snapshot_captures: std::sync::Arc::default(),
+            cloud_operations: std::sync::Arc::default(),
+            active_queries: std::sync::Arc::default(),
+            write_gates: std::sync::Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
+        };
+
+        let copied = copy_search_aliases_inner(
+            CopyInput {
+                from_source_id: from_profile.id,
+                to_source_id: to_profile.id,
+                snapshot_id: snapshot.id,
+                record_keys: vec![k1, k2],
+            },
+            &state,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(copied, 1);
+        let target_scope = alias_scope(&to_profile).unwrap();
+        let stored = list(&state.store, &target_scope).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].payload.table_key, r#"["shop_prod","orders"]"#);
+        // First alias must not be overwritten by the duplicate second one.
+        assert!(stored[0].payload.enabled);
     }
 }

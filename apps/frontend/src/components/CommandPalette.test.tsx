@@ -1,10 +1,24 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalAdaptationEnabled, invalidateAdaptation } from "../platform/local-adaptation";
 import { CommandPalette } from "./CommandPalette";
 import { formatCommandShortcut } from "./command-shortcuts";
 import { useState } from "react";
 
-afterEach(cleanup);
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: tauriMocks.isTauri }));
+vi.mock("../platform/desktop-invoke", () => ({ invoke: tauriMocks.invoke }));
+
+afterEach(() => {
+  cleanup();
+  tauriMocks.isTauri.mockReturnValue(false);
+  tauriMocks.invoke.mockReset();
+  invalidateAdaptation();
+});
 
 const settingsCommand = { group: "settings", icon: "settings" } as const;
 
@@ -74,5 +88,56 @@ describe("CommandPalette", () => {
     expect(formatCommandShortcut("Mod+Shift+R", true)).toBe("⇧⌘R");
     expect(formatCommandShortcut("Mod+,", true)).toBe("⌘,");
     expect(formatCommandShortcut("Mod+Alt+Enter", false)).toBe("Ctrl+Alt+Enter");
+  });
+
+  it("ranks visible label exact and prefix matches above hidden keyword matches even with higher frecency", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.invoke.mockResolvedValue([
+      { key: "hidden-hit", score: 100, lastUsedMs: 1000 },
+      { key: "contains-hit", score: 80, lastUsedMs: 900 },
+      { key: "prefix-hit", score: 10, lastUsedMs: 500 },
+    ]);
+    render(
+      <LocalAdaptationEnabled.Provider value={true}>
+        <CommandPalette commands={[
+          { ...settingsCommand, id: "hidden-hit", label: "Workspace Preferences", keywords: "settings" },
+          { ...settingsCommand, id: "contains-hit", label: "Edit All Settings Here", keywords: "" },
+          { ...settingsCommand, id: "prefix-hit", label: "Settings Export", keywords: "" },
+          { ...settingsCommand, id: "exact-hit", label: "Settings", keywords: "" },
+        ]} onRun={vi.fn()} onClose={vi.fn()} />
+      </LocalAdaptationEnabled.Provider>,
+    );
+    await waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalled());
+    const search = screen.getByRole("combobox", { name: "Find a command" });
+    fireEvent.change(search, { target: { value: "settings" } });
+    const labels = screen.getAllByRole("option").map((option) => option.getAttribute("aria-label"));
+    expect(labels).toEqual(["Settings", "Settings Export", "Workspace Preferences", "Edit All Settings Here"]);
+  });
+
+  it("keeps the active selection pinned by group and id when recent commands load asynchronously", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    let resolveSignals!: (value: { key: string; score: number; lastUsedMs: number }[]) => void;
+    tauriMocks.invoke.mockReturnValue(new Promise((resolve) => { resolveSignals = resolve; }));
+    render(
+      <LocalAdaptationEnabled.Provider value={true}>
+        <CommandPalette commands={[
+          { id: "first", group: "view", icon: "search", label: "First view command", keywords: "" },
+          { id: "second", group: "view", icon: "search", label: "Second view command", keywords: "" },
+          { id: "third", group: "settings", icon: "settings", label: "Third settings command", keywords: "" },
+        ]} onRun={vi.fn()} onClose={vi.fn()} />
+      </LocalAdaptationEnabled.Provider>,
+    );
+    const input = screen.getByRole("combobox");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    const secondBefore = screen.getByRole("option", { name: "Second view command", selected: true });
+    expect(input).toHaveAttribute("aria-activedescendant", secondBefore.id);
+    await act(async () => {
+      resolveSignals([{ key: "third", score: 10, lastUsedMs: 5000 }]);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("group", { name: "Recently used" })).toBeVisible();
+    // Highlight remains on the exact same view:second item instead of jumping into Recent or another row.
+    expect(screen.getByRole("option", { name: "Second view command", selected: true }).id).toBe(secondBefore.id);
+    expect(input).toHaveAttribute("aria-activedescendant", secondBefore.id);
   });
 });

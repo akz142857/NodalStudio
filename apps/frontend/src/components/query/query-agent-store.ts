@@ -127,7 +127,13 @@ export function computeSessionBindingKey(
   snapshot: DatabaseSnapshot,
   settings: EffectiveSettings,
   semantics: SemanticBundle,
+  personalAliases?: readonly PersonalAlias[],
 ): string {
+  const aliasFingerprint = personalAliases?.length
+    ? personalAliases
+      .map((alias) => `${alias.recordKey}:${alias.normalizedAlias}:${alias.tableKey}:${alias.enabled ? 1 : 0}`)
+      .sort()
+    : [];
   return JSON.stringify([
     snapshot.id,
     snapshot.sourceId,
@@ -137,6 +143,7 @@ export function computeSessionBindingKey(
     semantics.logicalRelationships,
     semantics.domainGroups,
     semantics.knowledge,
+    aliasFingerprint,
   ]);
 }
 
@@ -526,7 +533,7 @@ export class QueryAgentStore {
         ...current,
         sqlDraft,
         status: sqlDraft?.clarification.length ? "needs_clarification" : "answered",
-        remote: { phase: "done", requestId: undefined, preview, metrics: result.metrics },
+        remote: { phase: "done", requestId: undefined, preview, requestText: current.remote.requestText, metrics: result.metrics },
         trace: [...current.trace, { stage: "send_remote", count: result.metrics?.httpAttempts ?? 1, durationMs, reasonCode: sqlDraft?.sql ? "sql_draft_ready" : "clarification_needed" }],
       }));
       return result;
@@ -537,7 +544,7 @@ export class QueryAgentStore {
       this.updateTurn(sourceId, turnId, (current) => ({
         ...current,
         status: "failed",
-        remote: { phase: "failed", preview, errorMessage, errorCode: "send_failed" },
+        remote: { phase: "failed", preview, requestText: current.remote.requestText, errorMessage, errorCode: "send_failed" },
         trace: [...current.trace, { stage: "send_remote", count: 0, durationMs, reasonCode: "send_failed" }],
       }));
       return undefined;

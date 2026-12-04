@@ -1,12 +1,14 @@
 import { createRef, useState } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import { createTranslator } from "../i18n";
 import { objectId } from "../graph/snapshot-search-index";
 import { SearchAliasesContext, type PersonalAlias } from "../platform/search-aliases";
 import { reportSnapshot } from "../test/schema-report-fixture";
 import { GlobalSearch, type GlobalSearchProps } from "./GlobalSearch";
 import { createSchemaSearchStore } from "./schema-search-store";
+
+afterEach(cleanup);
 
 const [customers, orders] = reportSnapshot.schemas[0].tables;
 const label = (name: string) => new RegExp(name, "i");
@@ -67,4 +69,80 @@ it("does not display a previous database alias after the visible snapshot change
     <GlobalSearch {...props} snapshot={{ ...reportSnapshot, sourceId: "different-source", id: "other" }} />
   </SearchAliasesContext.Provider>);
   expect(screen.queryByRole("option", { name: label("orders") })).toBeNull();
+});
+
+it("closes the search panel when clicking outside an open row context menu", () => {
+  const snapshot = {
+    ...reportSnapshot,
+    schemas: [{ ...reportSnapshot.schemas[0], tables: [customers, orders].map((table) => ({ ...table, comment: "客户明细" })) }],
+  };
+  const store = createSchemaSearchStore();
+  render(
+    <div>
+      <button type="button">Outside</button>
+      <GlobalSearch store={store} inputRef={createRef<HTMLInputElement>()} snapshot={snapshot}
+        context={{ includeComments: true }} showActions={false} canOpenInQuery={false} t={createTranslator("en")}
+        onLocate={vi.fn()} onShowRelated={vi.fn()} onOpenInQuery={vi.fn()} onSaveAlias={vi.fn()} />
+    </div>,
+  );
+  const input = screen.getByRole("combobox");
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "客户明细" } });
+  const option = screen.getByRole("option", { name: label("customers") });
+  fireEvent.contextMenu(option, { clientX: 20, clientY: 20 });
+  expect(screen.getByRole("menu")).toBeVisible();
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Outside" }));
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(screen.queryByRole("listbox")).toBeNull();
+});
+
+it("allows aliases for disabled duplicates and dotless schema prefixes, clears status on input change, and restores focus after keyboard save/undo", async () => {
+  const snapshot = {
+    ...reportSnapshot,
+    schemas: [{ ...reportSnapshot.schemas[0], tables: [customers, orders].map((table) => ({ ...table, comment: "客户明细" })) }],
+  };
+  const disabledAlias: PersonalAlias = {
+    alias: "pub", normalizedAlias: "pub", tableKey: objectId(customers.key),
+    recordKey: "disabled-1", enabled: false, sourceDisplayName: snapshot.database.name,
+  };
+  const savedAlias: PersonalAlias = {
+    alias: "pub", normalizedAlias: "pub", tableKey: objectId(customers.key),
+    recordKey: "saved-1", enabled: true, sourceDisplayName: snapshot.database.name,
+  };
+  const onSaveAlias = vi.fn().mockResolvedValue(savedAlias);
+  const onUndoAlias = vi.fn().mockResolvedValue(undefined);
+  const inputRef = createRef<HTMLInputElement>();
+  const store = createSchemaSearchStore();
+  render(
+    <SearchAliasesContext.Provider value={{ sourceId: snapshot.sourceId, records: [disabledAlias] }}>
+      <GlobalSearch store={store} inputRef={inputRef} snapshot={snapshot}
+        context={{ includeComments: true }} showActions={false} canOpenInQuery={false} t={createTranslator("en")}
+        onLocate={vi.fn()} onShowRelated={vi.fn()} onOpenInQuery={vi.fn()}
+        onSaveAlias={onSaveAlias} onUndoAlias={onUndoAlias} />
+    </SearchAliasesContext.Provider>,
+  );
+  const input = screen.getByRole("combobox");
+  // "pub" is a dotless prefix of schema "public" and matches a disabled alias, so saving is still allowed.
+  fireEvent.change(input, { target: { value: "pub" } });
+  const saveButton = screen.getByRole("button", { name: "Save alias for public.customers" });
+  saveButton.focus();
+  expect(saveButton).toHaveFocus();
+  fireEvent.click(saveButton);
+  const undoButton = await screen.findByRole("button", { name: "Undo" });
+  // Save button unmounted -> focus returns to input.
+  expect(input).toHaveFocus();
+  // Undo via keyboard (button focused) -> Undo button unmounts -> focus returns to input.
+  undoButton.focus();
+  expect(undoButton).toHaveFocus();
+  fireEvent.click(undoButton);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Undo" })).toBeNull());
+  expect(input).toHaveFocus();
+  // Typing clears error/saved state.
+  onSaveAlias.mockRejectedValueOnce(new Error("boom"));
+  fireEvent.click(screen.getByRole("button", { name: "Save alias for public.customers" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("boom");
+  fireEvent.change(input, { target: { value: "public.cust" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  // With a dot, "public.cust" is a qualified name prefix -> saving alias is suppressed.
+  expect(screen.queryByRole("button", { name: /Save alias/ })).toBeNull();
 });

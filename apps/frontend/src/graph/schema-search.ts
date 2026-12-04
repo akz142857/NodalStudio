@@ -27,6 +27,12 @@ export interface SearchContext {
   scoredAlias?: string;
 }
 
+const emptyAliases: readonly SearchAliasMatch[] = [];
+const emptyDomainGroups: NonNullable<SearchContext["semantics"]>["domainGroups"] = [];
+const emptyKnowledge: NonNullable<SearchContext["semantics"]>["knowledge"] = [];
+const emptyModelTerms: string[] = [];
+const emptyColumns: string[] = [];
+
 export function searchSchema(
   snapshot: DatabaseSnapshot | undefined,
   query: string,
@@ -49,7 +55,7 @@ export function searchSchema(
   const tiers: SchemaSearchResult[][] = [[], [], [], [], []];
   const selected = new Set<string>();
   const aliasMatches = new Map<string, { tier: number; alias: string }>();
-  for (const alias of context?.aliases ?? []) {
+  for (const alias of context?.aliases ?? emptyAliases) {
     if (!alias.enabled) continue;
     const term = alias.normalizedAlias;
     const tier = term === normalized ? 1 : term.startsWith(normalized) ? 2 : term.includes(normalized) ? 3 : undefined;
@@ -57,9 +63,10 @@ export function searchSchema(
       aliasMatches.set(alias.tableKey, { tier, alias: alias.alias });
     }
   }
+  const hasSchemaQualifier = normalized.includes(".");
   for (const { id, table, name, qualified } of index.tables) {
     const nameTier = name.lower === normalized || qualified.lower === normalized ? 0
-      : name.lower.startsWith(normalized) || qualified.lower.startsWith(normalized) ? 2
+      : name.lower.startsWith(normalized) || (hasSchemaQualifier && qualified.lower.startsWith(normalized)) ? 2
         : name.lower.includes(normalized) || qualified.lower.includes(normalized) ? 3 : Infinity;
     const alias = aliasMatches.get(id);
     const tier = Math.min(nameTier, alias?.tier ?? Infinity);
@@ -81,7 +88,13 @@ export function searchSchema(
     }
     if (context && selected.size < limit) {
       for (const { table, matchingColumns, match } of discoverTables(
-        snapshot, normalized, context.semantics?.domainGroups ?? [], context.includeComments, "", [], context.semantics?.knowledge ?? [],
+        snapshot,
+        normalized,
+        context.semantics?.domainGroups ?? emptyDomainGroups,
+        context.includeComments,
+        "",
+        emptyModelTerms,
+        context.semantics?.knowledge ?? emptyKnowledge,
       )) {
         const id = index.byTable.get(table)?.id;
         if (!id || selected.has(id)) continue;
@@ -92,15 +105,24 @@ export function searchSchema(
   }
 
   const aliasRank = (result: SchemaSearchResult) =>
-    result.alias && normalizeSearchText(result.alias) === context?.scoredAlias
-      ? context.aliasScores?.get(index.byTable.get(result.table)?.id ?? "") ?? 0 : 0;
+    context?.aliasScores?.get(index.byTable.get(result.table)?.id ?? "") ?? 0;
   const rank = (result: SchemaSearchResult) => readScore(index.byTable.get(result.table)?.id ?? "");
+  const compare = (a: SchemaSearchResult, b: SchemaSearchResult) => {
+    if (context?.scoredAlias && a.alias && b.alias) {
+      const aAlias = normalizeSearchText(a.alias);
+      if (aAlias === context.scoredAlias && aAlias === normalizeSearchText(b.alias)) {
+        const aliasDiff = aliasRank(b) - aliasRank(a);
+        if (aliasDiff !== 0) return aliasDiff;
+      }
+    }
+    return rank(b) - rank(a);
+  };
   return tiers.flatMap((tier) => scores?.size || context?.aliasScores?.size
-    ? tier.sort((a, b) => aliasRank(b) - aliasRank(a) || rank(b) - rank(a)) : tier)
+    ? tier.sort(compare) : tier)
     .slice(0, limit)
     .map((result) => result.matchingColumns.length || result.match ? result : {
       ...result,
       matchingColumns: index.byTable.get(result.table)?.columns
-        .filter((column) => column.name.lower.includes(normalized)).map(({ column }) => column.name) ?? [],
+        .filter((column) => column.name.lower.includes(normalized)).map(({ column }) => column.name) ?? emptyColumns,
     });
 }

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { DatabaseSnapshot, TableDefinition } from "../platform";
+import type { PersonalAlias } from "../platform/search-aliases";
+import { discoverTables } from "./business-discovery";
+import { localDiscoveryOrder } from "./personalized-discovery";
 import { searchSchema } from "./schema-search";
+import { indexedText, objectId } from "./snapshot-search-index";
 
 function table(name: string, columns: string[]): TableDefinition {
   return {
@@ -52,6 +56,85 @@ it("returns at most five scoped frequent tables and restores empty results when 
   expect(searchSchema(fixture, "", 10, { includeComments: false, tableScores }).map(({ table }) => table.key.name))
     .toEqual(["table_11", "table_10", "table_9", "table_8", "table_7"]);
   expect(searchSchema(fixture, "", 10, { includeComments: false })).toEqual([]);
+});
+
+it("splits camelCase and NFKC identifiers into searchable tokens", () => {
+  expect(indexedText("orderItems")).toEqual({
+    lower: "orderitems",
+    tokens: ["order", "items"],
+    stems: ["order", "item"],
+  });
+  expect(indexedText("customerId")).toEqual({
+    lower: "customerid",
+    tokens: ["customer", "id"],
+    stems: ["customer", "id"],
+  });
+  expect(indexedText("ｏｒｄｅｒＩｔｅｍｓ").tokens).toEqual(["order", "items"]);
+});
+
+it("only promotes qualified name prefixes to tier 2 when the query contains a dot", () => {
+  const ordersTable = table("orders", ["id"]);
+  const publishersTable = table("publishers", ["id"]);
+  const fixture = { ...snapshot, schemas: [{ ...snapshot.schemas[0], tables: [ordersTable, publishersTable] }] };
+  const tableScores = new Map([[objectId(ordersTable.key), 100]]);
+  // Without a dot, "pub" should put publishers in tier 2 ahead of public.orders (tier 3) even if orders has higher frecency.
+  expect(searchSchema(fixture, "pub", 5, { includeComments: false, tableScores }).map(({ table }) => table.key.name))
+    .toEqual(["publishers", "orders"]);
+  // With a dot, "public.ord" matches qualified prefix in tier 2.
+  expect(searchSchema(fixture, "public.ord", 5, { includeComments: false }).map(({ table }) => table.key.name))
+    .toEqual(["orders"]);
+});
+
+it("uses aliasScores only when two candidates share the same scored normalized alias", () => {
+  const summary = table("sales_summary", []);
+  const firstAlias = table("purchases", []);
+  const secondAlias = table("invoices", []);
+  const fixture = { ...snapshot, schemas: [{ ...snapshot.schemas[0], tables: [firstAlias, secondAlias, summary] }] };
+  const aliases = [
+    { alias: "sales_report", normalizedAlias: "sales_report", tableKey: objectId(firstAlias.key), enabled: true },
+    { alias: "sales_report", normalizedAlias: "sales_report", tableKey: objectId(secondAlias.key), enabled: true },
+  ];
+  const tableScores = new Map([
+    [objectId(summary.key), 50],
+    [objectId(firstAlias.key), 1],
+    [objectId(secondAlias.key), 1],
+  ]);
+  const aliasScores = new Map([
+    [objectId(secondAlias.key), 10],
+    [objectId(firstAlias.key), 2],
+  ]);
+  // In tier 2 ("sales"), high-frecency table prefix sales_summary must not be overtaken by alias prefix sales_report,
+  // while invoices vs purchases share the same scored alias and disambiguate via aliasScores.
+  expect(searchSchema(fixture, "sales", 5, {
+    includeComments: false,
+    aliases,
+    tableScores,
+    aliasScores,
+    scoredAlias: "sales_report",
+  }).map(({ table }) => table.key.name)).toEqual(["sales_summary", "invoices", "purchases"]);
+
+  // In tier 1 ("sales_report"), both share the exact alias and disambiguate via aliasScores ahead of tier-4 discovery.
+  expect(searchSchema(fixture, "sales_report", 5, {
+    includeComments: false,
+    aliases,
+    tableScores,
+    aliasScores,
+    scoredAlias: "sales_report",
+  }).map(({ table }) => table.key.name)).toEqual(["invoices", "purchases", "sales_summary"]);
+});
+
+it("ranks full personal aliases in tier 1 and prefix-only aliases in tier 2 in localDiscoveryOrder", () => {
+  const salesSummary = table("sales_summary", ["id"]);
+  const exactAliasTable = table("purchases", ["id"]);
+  const prefixAliasTable = table("invoices", ["id"]);
+  const fixture = { ...snapshot, schemas: [{ ...snapshot.schemas[0], tables: [prefixAliasTable, salesSummary, exactAliasTable] }] };
+  const aliases: PersonalAlias[] = [
+    { alias: "sales", normalizedAlias: "sales", tableKey: objectId(exactAliasTable.key), recordKey: "r1", enabled: true, sourceDisplayName: "app" },
+    { alias: "sales_report", normalizedAlias: "sales_report", tableKey: objectId(prefixAliasTable.key), recordKey: "r2", enabled: true, sourceDisplayName: "app" },
+  ];
+  const base = discoverTables(fixture, "sales", [], false);
+  const ordered = localDiscoveryOrder(fixture, "sales", base, aliases, new Map());
+  expect(ordered.map(({ table }) => table.key.name)).toEqual(["purchases", "sales_summary", "invoices"]);
 });
 
 it.skipIf(process.env.NODAL_SEARCH_BENCH !== "1")("measures warm personalization overhead on 1,200 tables and 14,400 columns", () => {

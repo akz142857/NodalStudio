@@ -1,5 +1,7 @@
 //! Local storage usage, cleanup and data-source management commands.
 
+use std::collections::HashSet;
+
 #[allow(clippy::wildcard_imports)]
 use crate::*;
 
@@ -36,42 +38,97 @@ pub(crate) async fn delete_source_data(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
 ) -> Result<u64, String> {
+    delete_source_data_inner(input, &state, &adaptation).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn delete_source_data_inner(
+    input: DeleteSourceDataInput,
+    state: &AppState,
+    adaptation: &local_adaptation::LocalAdaptation,
+) -> Result<u64, String> {
     if !input.selection.connection && !input.selection.history && !input.selection.semantics {
         return Err("Select at least one local data category to delete.".into());
     }
-    let _operation = acquire_cloud_operation(&state, input.source_id).await?;
+    let _operation = acquire_cloud_operation(state, input.source_id).await?;
     let _aliases = super::search_aliases::ALIAS_WRITES.lock().await;
     let _adaptation = adaptation.lock().await;
-    let profile = state
+    let all_sources = state
         .store
-        .get_data_source(input.source_id)
+        .list_data_sources()
         .await
         .map_err(safe_store_error)?;
+    let profile = all_sources
+        .iter()
+        .find(|source| source.id == input.source_id)
+        .cloned();
     let sqlite_source = profile
         .as_ref()
         .is_some_and(|p| p.database_type == DatabaseType::Sqlite);
-    let mut cleared = 0;
+    let mut alias_scopes = Vec::new();
+    let mut l1_scope = None;
+    let mut l1_server_database = None;
     if input.selection.connection
         && let Some(profile) = &profile
     {
-        let parent = if let Some(id) = profile.server_source_id {
-            state
-                .store
-                .get_data_source(id)
-                .await
-                .map_err(safe_store_error)?
+        let surviving: Vec<&DataSourceProfile> = all_sources
+            .iter()
+            .filter(|source| source.id != input.source_id)
+            .collect();
+        let surviving_by_id: HashMap<Uuid, &DataSourceProfile> = surviving
+            .iter()
+            .map(|source| (source.id, *source))
+            .collect();
+
+        let mut retained_alias_scopes = HashSet::new();
+        let mut retained_l1_scopes = HashSet::new();
+        let mut retained_server_databases = HashSet::new();
+        for other in &surviving {
+            retained_alias_scopes.extend(super::search_aliases::deletion_scopes(other));
+            if other.is_server_connection() {
+                if let Some(scope) = local_adaptation::server_scope(other) {
+                    retained_l1_scopes.insert(scope);
+                }
+            } else {
+                if let Some(scope) = local_adaptation::database_scope(other).await {
+                    retained_l1_scopes.insert(scope);
+                }
+                if !other.database.is_empty() {
+                    if let Some(server) = local_adaptation::server_scope(other) {
+                        retained_server_databases.insert((server, other.database.clone()));
+                    }
+                    if let Some(parent_id) = other.server_source_id
+                        && let Some(other_parent) = surviving_by_id.get(&parent_id)
+                        && let Some(server) = local_adaptation::server_scope(other_parent)
+                    {
+                        retained_server_databases.insert((server, other.database.clone()));
+                    }
+                }
+            }
+        }
+
+        alias_scopes = super::search_aliases::deletion_scopes(profile)
+            .into_iter()
+            .filter(|scope| !retained_alias_scopes.contains(scope))
+            .collect();
+
+        let target_scope = if profile.is_server_connection() {
+            local_adaptation::server_scope(profile)
         } else {
-            None
+            local_adaptation::database_scope(profile).await
         };
-        cleared = adaptation
-            .clear_source(profile, parent.as_ref())
-            .await
-            .unwrap_or_default();
+        l1_scope = target_scope.filter(|scope| !retained_l1_scopes.contains(scope));
+
+        let parent = profile
+            .server_source_id
+            .and_then(|id| surviving_by_id.get(&id).copied());
+        l1_server_database = parent
+            .and_then(local_adaptation::server_scope)
+            .filter(|_| !profile.database.is_empty())
+            .map(|server| (server, profile.database.clone()))
+            .filter(|pair| !retained_server_databases.contains(pair));
     }
-    let scopes = profile
-        .as_ref()
-        .map(super::search_aliases::deletion_scopes)
-        .unwrap_or_default();
+
     let affected = state
         .store
         .delete_source_data_with_aliases(
@@ -79,14 +136,30 @@ pub(crate) async fn delete_source_data(
             input.selection.connection,
             input.selection.history,
             input.selection.semantics,
-            &scopes,
+            &alias_scopes,
         )
         .await
         .map_err(safe_store_error)?;
+
+    let cleared =
+        if input.selection.connection && (l1_scope.is_some() || l1_server_database.is_some()) {
+            adaptation
+                .clear_source_scopes(
+                    l1_scope.as_deref(),
+                    l1_server_database
+                        .as_ref()
+                        .map(|(server, db)| (server.as_str(), db.as_str())),
+                )
+                .await
+                .unwrap_or_default()
+        } else {
+            0
+        };
+
     if input.selection.connection
         && let Some(profile) = &profile
     {
-        sqlite_source::revoke_unused_grants(&state, profile).await?;
+        sqlite_source::revoke_unused_grants(state, profile).await?;
     }
     if input.remove_database_credential && !sqlite_source {
         delete_secret(KEYRING_SERVICE, input.source_id)?;
@@ -229,6 +302,7 @@ pub(crate) async fn factory_reset(
     }
     let _connection_sync =
         connection_sync::folder::prepare_factory_reset(&connection_folder, &state.store).await?;
+    let _aliases = super::search_aliases::ALIAS_WRITES.lock().await;
     let profiles = state
         .store
         .list_data_sources()
@@ -255,4 +329,292 @@ pub(crate) async fn factory_reset(
         .await;
     state.notify_offline(false);
     Ok(affected + cleared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_adaptation::{Kind, LocalAdaptation, Observation, Scope, SignalRequest};
+    use schema_model::{ConnectionSecurity, SslMode};
+    use snapshot_store::UpsertWorkspaceRecord;
+
+    fn pg_profile(
+        database: &str,
+        username: &str,
+        server_source_id: Option<Uuid>,
+    ) -> DataSourceProfile {
+        let now = Utc::now();
+        DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: format!("{username}@{database}"),
+            host: "db.internal".into(),
+            port: 5432,
+            database: database.into(),
+            username: username.into(),
+            database_type: DatabaseType::PostgreSql,
+            ssl_mode: SslMode::Require,
+            security: ConnectionSecurity::default(),
+            sqlite: None,
+            connection_sync: None,
+            server_source_id,
+            environment: None,
+            read_only_lock: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn state_with_store(store: LocalSnapshotStore) -> AppState {
+        AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: Arc::new(Semaphore::new(840)),
+            snapshot_captures: Arc::default(),
+            cloud_operations: Arc::default(),
+            active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
+        }
+    }
+
+    fn delete_connection_input(source_id: Uuid) -> DeleteSourceDataInput {
+        DeleteSourceDataInput {
+            source_id,
+            selection: DeleteSourceSelection {
+                connection: true,
+                history: false,
+                semantics: false,
+            },
+            remove_database_credential: false,
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn delete_source_data_preserves_shared_l1_and_l2_scopes_until_last_connection_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let server = pg_profile("", "admin", None);
+        let reader = pg_profile("shop", "reader", Some(server.id));
+        let writer = pg_profile("shop", "writer", Some(server.id));
+        store.save_data_source(&server).await.unwrap();
+        store.save_data_source(&reader).await.unwrap();
+        store.save_data_source(&writer).await.unwrap();
+
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let generation = adaptation.generation().unwrap();
+        assert!(
+            adaptation
+                .record(
+                    &store,
+                    vec![
+                        Observation {
+                            scope: Scope::Database {
+                                source_id: reader.id,
+                            },
+                            kind: Kind::Table,
+                            group: None,
+                            key: r#"["public","orders"]"#.into(),
+                        },
+                        Observation {
+                            scope: Scope::Server {
+                                source_id: server.id,
+                            },
+                            kind: Kind::Database,
+                            group: None,
+                            key: "shop".into(),
+                        },
+                    ],
+                    generation,
+                )
+                .await
+                .unwrap()
+        );
+
+        let shared_alias_scope = local_adaptation::alias_scope(&reader).unwrap();
+        assert_eq!(
+            Some(shared_alias_scope.as_str()),
+            local_adaptation::alias_scope(&writer).as_deref()
+        );
+        store
+            .write_search_aliases(
+                &[UpsertWorkspaceRecord {
+                    id: None,
+                    entity_type: super::super::search_aliases::ENTITY.into(),
+                    scope_key: shared_alias_scope.clone(),
+                    record_key: "alias-key-1".into(),
+                    workspace_id: Some("personal".into()),
+                    owner_id: None,
+                    visibility: Some("personal".into()),
+                    status: None,
+                    payload_json: "{}".into(),
+                    external_ref_json: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let state = state_with_store(store);
+
+        // Delete the first account; surviving writer shares both DB scope and (server, "shop").
+        delete_source_data_inner(delete_connection_input(reader.id), &state, &adaptation)
+            .await
+            .unwrap();
+
+        let db_signals = adaptation
+            .signals(
+                &state.store,
+                SignalRequest {
+                    scope: Scope::Database {
+                        source_id: writer.id,
+                    },
+                    kind: Kind::Table,
+                    group: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(db_signals.len(), 1);
+
+        let server_signals = adaptation
+            .signals(
+                &state.store,
+                SignalRequest {
+                    scope: Scope::Server {
+                        source_id: server.id,
+                    },
+                    kind: Kind::Database,
+                    group: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(server_signals.len(), 1);
+        assert_eq!(server_signals[0].key, "shop");
+
+        assert_eq!(
+            state
+                .store
+                .list_personal_search_aliases(&shared_alias_scope)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Delete the last connection referencing that DB; now L1 DB scope, (server, "shop"), and L2 aliases must be cleaned.
+        delete_source_data_inner(delete_connection_input(writer.id), &state, &adaptation)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .store
+                .list_personal_search_aliases(&shared_alias_scope)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let server_signals = adaptation
+            .signals(
+                &state.store,
+                SignalRequest {
+                    scope: Scope::Server {
+                        source_id: server.id,
+                    },
+                    kind: Kind::Database,
+                    group: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(server_signals.is_empty());
+
+        // Re-save a connection with the same DB identity to verify L1 DB scope was actually wiped.
+        let recreated = pg_profile("shop", "new_user", Some(server.id));
+        state.store.save_data_source(&recreated).await.unwrap();
+        let db_signals = adaptation
+            .signals(
+                &state.store,
+                SignalRequest {
+                    scope: Scope::Database {
+                        source_id: recreated.id,
+                    },
+                    kind: Kind::Table,
+                    group: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(db_signals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_source_data_preserves_l1_cache_when_main_store_deletion_fails() {
+        use sqlx::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.sqlite3");
+        let store_url = format!("sqlite://{}?mode=rwc", store_path.display());
+        let store = LocalSnapshotStore::open(&store_url).await.unwrap();
+        let source = pg_profile("orders_db", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let generation = adaptation.generation().unwrap();
+        assert!(
+            adaptation
+                .record(
+                    &store,
+                    vec![Observation {
+                        scope: Scope::Database {
+                            source_id: source.id,
+                        },
+                        kind: Kind::Table,
+                        group: None,
+                        key: r#"["public","orders"]"#.into(),
+                    }],
+                    generation,
+                )
+                .await
+                .unwrap()
+        );
+
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&store_path),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_data_source_delete BEFORE DELETE ON data_sources
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+
+        let state = state_with_store(store);
+        let result =
+            delete_source_data_inner(delete_connection_input(source.id), &state, &adaptation).await;
+        assert!(result.is_err());
+
+        // Main store failed, so L1 adaptation data must NOT have been prematurely cleared.
+        let signals = adaptation
+            .signals(
+                &state.store,
+                SignalRequest {
+                    scope: Scope::Database {
+                        source_id: source.id,
+                    },
+                    kind: Kind::Table,
+                    group: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].key, r#"["public","orders"]"#);
+    }
 }

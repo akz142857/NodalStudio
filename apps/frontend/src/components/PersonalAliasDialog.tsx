@@ -29,6 +29,7 @@ export function PersonalAliasDialog({ snapshot, term = "", table, includeComment
 
   async function save() {
     if (!target || saving) return;
+    setError("");
     setSaving(true);
     try {
       await onSave({ sourceId: snapshot.sourceId, snapshotId: snapshot.id, alias, tableKey: objectId(target.key), enabled: true });

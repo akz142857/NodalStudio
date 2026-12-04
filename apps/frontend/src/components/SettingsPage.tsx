@@ -1,5 +1,6 @@
+import { QueryClientContext } from "@tanstack/react-query";
 import { PersonalAliasSettings } from "./settings/PersonalAliasSettings";
-import { resetLocalAdaptation } from "../platform/local-adaptation";
+import { discardPendingAdaptation, resetLocalAdaptation } from "../platform/local-adaptation";
 import { AiReplyPreferences } from "./settings/AiReplyPreferences";
 import { AgentModelConnectionsSettings } from "./settings/AgentModelConnectionsSettings";
 import { Button } from "../design-system/Button";
@@ -13,7 +14,7 @@ import type { ConnectionFolderStatus } from "../platform/types";
 import type { ConnectionSyncErrorMessage } from "./connection-sync-messages";
 import { isSavedConnection, isServerConnection } from "../platform/database-server";
 import { useUpdateBlocker } from "../platform/update-guard";
-import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, formatCommandShortcut, shortcutBindingId, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
@@ -53,7 +54,7 @@ const categories = [
   ["ai", "AI", "provider model context privacy explanation reply preferences instructions language detail terminology"],
   ["model-connections", "Model Connections", "openai claude anthropic gemini api key model connection agent provider"],
   ["cloud", "Cloud Sync", "iCloud Drive Google Drive connection folder personal team project sync offline queue conflict"],
-  ["privacy", "Privacy & Security", "offline diagnostics token keychain log database read-only readonly write"],
+  ["privacy", "Privacy & Security", "offline diagnostics token keychain log database read-only readonly write alias aliases search adaptation habits"],
   ["notifications", "Notifications", "schema change conflict warning quiet"],
   ["shortcuts", "Keyboard Shortcuts", "keyboard command focus refresh sidebar"],
   ["updates", "Updates & About", "version update channel license logs"],
@@ -96,7 +97,7 @@ const debugShortcutRows = [
   ["codeReview.debug.stepOut", CODE_SHORTCUTS["debug-step-out"]],
   ["settings.codeShortcut.stopDebug", CODE_SHORTCUTS["debug-stop"]],
 ] as const;
-const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全 数据库 只读 全局只读 写入","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
+const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全 数据库 只读 全局只读 写入 别名 个人别名 搜索 习惯","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
 const navigationGroups = [
   { title: "settings.group.workspace", items: categories.slice(0, 6) },
   { title: "settings.group.services", items: categories.slice(6, 10) },
@@ -162,6 +163,7 @@ function SettingsContent({
   onRequestUnlockGlobalReadOnly,
 }: SettingsPageProps) {
   const { t, locale, plural } = useI18n();
+  const queryClient = useContext(QueryClientContext);
   const connections = dataSources.filter(isSavedConnection);
   const activeProfile = dataSources.find((profile) => profile.id === activeSourceId);
   const currentConnection = connections.find((profile) => profile.id === (activeConnectionId ?? activeProfile?.serverSourceId ?? activeProfile?.id));
@@ -746,7 +748,7 @@ function SettingsContent({
               <SettingsGroup title={t("settings.savedConnections")}>
               <div className="data-source-settings-list">{connections.length === 0 ? <p className="settings-empty-inline">{t("settings.noSavedConnectionsAddADataSourceFrom")}</p> : null}{connections.map((profile) => <article key={profile.id}><div><header><strong>{profile.displayName}</strong>{currentConnection?.id === profile.id ? <small>{t("settings.activeConnection")}</small> : null}</header><span>{profile.databaseType === "sqlite" ? "SQLite" : profile.databaseType === "mySql" ? "MySQL" : "PostgreSQL"} · {profile.databaseType === "sqlite" ? profile.sqlite?.path ?? t("sqlite.unbound") : `${profile.host}:${profile.port}${profile.database ? `/${profile.database}` : ""} · SSL ${profile.sslMode}`}</span></div>
                 <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => { const displayName = window.prompt(t("settings.renameDataSource"), profile.displayName)?.trim(); if (!displayName || displayName === profile.displayName) return; await platform.renameDataSource(profile.id, displayName); await onDataSourcesChanged(); setOperationMessage(t("settings.dataSourceRenamed")); })}>{t("settings.rename")}</Button><Button type="button" onClick={() => void runOperation(async () => { const copy = await platform.duplicateDataSource(profile.id); await onDataSourcesChanged(); setOperationMessage(t("settings.createdWithoutCredentialsSelectItInTheConnection", { value0: copy.displayName })); })}>{t("settings.duplicateParameters")}</Button></div>
-                <details className="settings-disclosure"><summary>{t("settings.connectionMaintenance")}</summary><div className="setting-action-row"><Button type="button" variant="danger" disabled={profile.databaseType === "sqlite"} onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.forgetTheSavedDatabaseAndSSHPasswordsFor", { value0: profile.displayName }))) return; await platform.clearCredentials(profile.id, { database: true, ai: false, cloud: false }); setOperationMessage(t("settings.databaseAndSSHCredentialsRemovedFromSystemCredential")); })}>{t("settings.forgetPassword")}</Button>{!isServerConnection(profile) ? workspaceMaintenance(profile) : null}<Button type="button" variant="danger" className="danger-setting-action" onClick={() => void runOperation(async () => { if (!await confirmSourceDeletion(profile, "connection")) return; await platform.deleteSourceData(profile.id, { deleteConnection: true, deleteHistory: false, deleteSemantics: false, removeDatabaseCredential: true }); await onDataSourcesChanged(); await onReload(); setOperationMessage(t("settings.dataSourceConnectionRemoved")); })}>{t("settings.removeConnection")}</Button></div></details>
+                <details className="settings-disclosure"><summary>{t("settings.connectionMaintenance")}</summary><div className="setting-action-row"><Button type="button" variant="danger" disabled={profile.databaseType === "sqlite"} onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.forgetTheSavedDatabaseAndSSHPasswordsFor", { value0: profile.displayName }))) return; await platform.clearCredentials(profile.id, { database: true, ai: false, cloud: false }); setOperationMessage(t("settings.databaseAndSSHCredentialsRemovedFromSystemCredential")); })}>{t("settings.forgetPassword")}</Button>{!isServerConnection(profile) ? workspaceMaintenance(profile) : null}<Button type="button" variant="danger" className="danger-setting-action" onClick={() => void runOperation(async () => { if (!await confirmSourceDeletion(profile, "connection")) return; await platform.deleteSourceData(profile.id, { deleteConnection: true, deleteHistory: false, deleteSemantics: false, removeDatabaseCredential: true }); discardPendingAdaptation(); if (queryClient) await queryClient.invalidateQueries({ queryKey: ["personal-search-aliases"] }); await onDataSourcesChanged(); await onReload(); setOperationMessage(t("settings.dataSourceConnectionRemoved")); })}>{t("settings.removeConnection")}</Button></div></details>
               </article>)}</div>
               </SettingsGroup>
               {currentConnection && activeProfile?.serverSourceId === currentConnection.id ? <SettingsGroup title={t("settings.currentDatabaseMaintenance", { database: activeProfile.database })}>
