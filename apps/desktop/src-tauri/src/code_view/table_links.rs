@@ -371,8 +371,7 @@ impl<'a> FileLinkAccumulator<'a> {
         };
         let draft = self.by_table.entry(table_key).or_default();
         if let Some(sym) = symbol {
-            let should_replace =
-                draft.symbol.is_none() || (from_orm && !draft.symbol_from_orm);
+            let should_replace = draft.symbol.is_none() || (from_orm && !draft.symbol_from_orm);
             if should_replace {
                 draft.symbol = Some(sym.clone());
                 draft.symbol_from_orm = from_orm;
@@ -563,10 +562,7 @@ fn advance_dollar_quoted(text: &str, start: usize) -> Option<usize> {
     let rest = &text[start + 1..];
     let close_offset = rest.find('$')?;
     let tag = &rest[..close_offset];
-    if !tag
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return None;
     }
     let marker = format!("${tag}$");
@@ -952,7 +948,10 @@ fn extract_cte_names_lexical(tokens: &[SqlLexToken]) -> HashSet<String> {
     while index < tokens.len() {
         if tokens[index].is_keyword("WITH") {
             let mut cursor = index + 1;
-            if tokens.get(cursor).is_some_and(|t| t.is_keyword("RECURSIVE")) {
+            if tokens
+                .get(cursor)
+                .is_some_and(|t| t.is_keyword("RECURSIVE"))
+            {
                 cursor += 1;
             }
             while let Some(name) = tokens.get(cursor).and_then(SqlLexToken::ident) {
@@ -1178,8 +1177,7 @@ fn lex_code_literals_and_comments(content: &str, lang: CodeLang) -> CodeLexResul
         }
         if lang == CodeLang::Rust
             && b == b'r'
-            && (index == 0
-                || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_')
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_')
             && let Some((lit, end, newlines)) = read_rust_raw_string(content, index)
         {
             strings.push(StringLiteralSpan { line, content: lit });
@@ -1187,8 +1185,10 @@ fn lex_code_literals_and_comments(content: &str, lang: CodeLang) -> CodeLexResul
             index = end;
             continue;
         }
-        if matches!(lang, CodeLang::Python | CodeLang::JavaKotlin | CodeLang::Graphql)
-            && (b == b'"' || b == b'\'')
+        if matches!(
+            lang,
+            CodeLang::Python | CodeLang::JavaKotlin | CodeLang::Graphql
+        ) && (b == b'"' || b == b'\'')
             && index + 2 < len
             && bytes[index + 1] == b
             && bytes[index + 2] == b
@@ -1450,12 +1450,14 @@ fn orm_regexes() -> &'static [OrmRegexSpec] {
     SPECS.get_or_init(|| {
         ORM_PATTERNS
             .iter()
-            .map(|&(pattern, direction, schema_group, table_group)| OrmRegexSpec {
-                regex: Regex::new(pattern).expect("valid static ORM regex"),
-                direction,
-                schema_group,
-                table_group,
-            })
+            .map(
+                |&(pattern, direction, schema_group, table_group)| OrmRegexSpec {
+                    regex: Regex::new(pattern).expect("valid static ORM regex"),
+                    direction,
+                    schema_group,
+                    table_group,
+                },
+            )
             .collect()
     })
 }
@@ -1656,8 +1658,7 @@ fn looks_like_embedded_sql(text: &str) -> bool {
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_uppercase)
         .collect();
-    let has_from = words.contains("FROM")
-        && (words.contains("SELECT") || words.contains("DELETE"));
+    let has_from = words.contains("FROM") && (words.contains("SELECT") || words.contains("DELETE"));
     let has_join = words.contains("JOIN")
         && (words.contains("ON") || words.contains("USING") || words.contains("SELECT"));
     let has_into = words.contains("INTO")
@@ -1833,11 +1834,7 @@ fn collect_python_docstring_after(lines: &[&str], class_line: usize) -> String {
         return after_open[..close_pos].to_owned();
     }
     let mut out = String::from(after_open);
-    for line in lines
-        .iter()
-        .skip(first_idx + 1)
-        .take(6)
-    {
+    for line in lines.iter().skip(first_idx + 1).take(6) {
         let trimmed = line.trim();
         if let Some(close_pos) = trimmed.find(delim) {
             out.push('\n');
@@ -2019,7 +2016,9 @@ fn push_normalized_term(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: 
         return;
     }
     if collapsed.chars().any(char::is_control)
-        || collapsed.chars().all(|ch| ch.is_ascii_digit() || ch == '_' || ch == '-')
+        || collapsed
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == '_' || ch == '-')
     {
         return;
     }
@@ -2307,9 +2306,21 @@ SELECT * FROM nonexistent_ghost_table;
         assert!(payout.terms.contains(&"结算回写状态".to_owned()));
 
         // CTE `orders`, literal `'FROM audit_log'`, and fake table must NOT be indexed
-        assert!(!links.iter().any(|link| link.table_key == r#"["public","orders"]"#));
-        assert!(!links.iter().any(|link| link.table_key == r#"["public","audit_log"]"#));
-        assert!(!links.iter().any(|link| link.table_key.contains("nonexistent_ghost_table")));
+        assert!(
+            !links
+                .iter()
+                .any(|link| link.table_key == r#"["public","orders"]"#)
+        );
+        assert!(
+            !links
+                .iter()
+                .any(|link| link.table_key == r#"["public","audit_log"]"#)
+        );
+        assert!(
+            !links
+                .iter()
+                .any(|link| link.table_key.contains("nonexistent_ghost_table"))
+        );
     }
 
     #[tokio::test]
@@ -2460,7 +2471,11 @@ export function loadPaidOrders() {
         assert!(orders.terms.contains(&"查询已支付订单".to_owned()));
 
         // UI string mentioning "update payout_record" without SQL SET must NOT be matched
-        assert!(!links.iter().any(|link| link.table_key == r#"["public","payout_record"]"#));
+        assert!(
+            !links
+                .iter()
+                .any(|link| link.table_key == r#"["public","payout_record"]"#)
+        );
     }
 
     #[tokio::test]
@@ -2516,9 +2531,7 @@ export function loadPaidOrders() {
         store.save_captured_snapshot(&new_snapshot).await.unwrap();
 
         let review = ReviewState::default();
-        let project_id = review
-            .activate_for_test(temp.path().to_path_buf())
-            .unwrap();
+        let project_id = review.activate_for_test(temp.path().to_path_buf()).unwrap();
 
         // Requesting historical snapshot returns empty (even with a non-existent project_id, no scan occurs)
         let historical = index_code_table_links_with_store(

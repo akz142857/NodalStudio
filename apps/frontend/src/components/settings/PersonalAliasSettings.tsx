@@ -8,9 +8,12 @@ import {
   clearSemanticIndex,
   DEFAULT_SEMANTIC_STATUS,
   getSemanticIndexStatus,
+  listenForSemanticStatus,
   notifySemanticStatusChanged,
+  redownloadSemanticPack,
   resetSemanticSyncState,
   subscribeSemanticStatus,
+  uninstallSemanticPack,
   type SemanticIndexStatus,
 } from "../../platform/local-semantic";
 import {
@@ -211,6 +214,13 @@ function formatSemanticBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function formatDownloadPercent(progress: number | null): number | null {
+  if (progress === null || !Number.isFinite(progress)) return null;
+  if (progress <= 0) return 0;
+  if (progress < 1) return Math.round(progress * 100);
+  return Math.min(100, Math.round(progress));
+}
+
 export function LocalSemanticSettings({
   enabled,
   onToggle,
@@ -228,18 +238,50 @@ export function LocalSemanticSettings({
 
   useEffect(() => {
     let active = true;
+    let requestId = 0;
     const refresh = () => {
+      const currentId = ++requestId;
       void getSemanticIndexStatus().then((next) => {
-        if (active) setStatus(next);
+        if (active && currentId === requestId) setStatus(next);
       });
     };
     refresh();
     const unsubscribe = subscribeSemanticStatus(refresh);
+    const unlisten = listenForSemanticStatus();
     return () => {
       active = false;
       unsubscribe();
+      unlisten();
     };
   }, [enabled]);
+
+  const isDownloading = status.packState === "downloading";
+  const downloadPercent = formatDownloadPercent(status.downloadProgress);
+  const packStatusText = status.packState === "downloading"
+    ? (downloadPercent !== null
+      ? t("settings.localSemanticPackDownloadingProgress", { value0: downloadPercent })
+      : t("settings.localSemanticPackDownloading"))
+    : status.packState === "ready" && status.packSource === "downloaded"
+      ? t("settings.localSemanticPackReadyDownloaded")
+      : status.packState === "builtinFallback" || (status.packState === "ready" && status.packSource === "builtin")
+        ? t("settings.localSemanticPackReadyBuiltin")
+        : t("settings.localSemanticModelNotInstalled");
+
+  function runSemanticAction(
+    action: () => Promise<SemanticIndexStatus>,
+    successMessage: (next: SemanticIndexStatus) => string,
+  ) {
+    setBusy(true);
+    void action()
+      .then((next) => {
+        setStatus(next);
+        onClearMessage?.(successMessage(next));
+      })
+      .catch((reason) => {
+        onError?.(reason instanceof Error ? reason.message : String(reason));
+      })
+      .finally(() => { setBusy(false); });
+  }
 
   return <>
     <ToggleRow
@@ -255,8 +297,12 @@ export function LocalSemanticSettings({
     />
     <div className="external-capabilities">
       <div>
+        <span>{t("settings.localSemanticPackStatus")}</span>
+        <b>{packStatusText}</b>
+      </div>
+      <div>
         <span>{t("settings.localSemanticModel")}</span>
-        <b>{status.modelId || t(status.installed ? "settings.localSemanticModelReady" : "settings.localSemanticModelNotInstalled")}</b>
+        <b>{status.modelId || "—"}</b>
       </div>
       <div>
         <span>{t("settings.localSemanticIndexedTables")}</span>
@@ -267,25 +313,45 @@ export function LocalSemanticSettings({
         <b>{formatSemanticBytes(status.storageBytes)}</b>
       </div>
     </div>
-    <div className="setting-row search-setting-action">
+    {enabled && <div className="setting-action-row">
+      <Button
+        size="small"
+        disabled={busy || isDownloading}
+        onClick={() => {
+          runSemanticAction(
+            redownloadSemanticPack,
+            (next) => (next.packState === "ready" && next.packSource === "downloaded"
+              ? t("settings.localSemanticRedownloadCompleted")
+              : t("settings.localSemanticRedownloadStarted")),
+          );
+        }}
+      >
+        {t("settings.redownloadLocalSemanticPack")}
+      </Button>
+      {status.packSource === "downloaded" && <Button
+        size="small"
+        disabled={busy || isDownloading}
+        onClick={() => {
+          runSemanticAction(
+            uninstallSemanticPack,
+            () => t("settings.localSemanticPackUninstalled"),
+          );
+        }}
+      >
+        {t("settings.uninstallLocalSemanticPack")}
+      </Button>}
       <Button
         size="small"
         disabled={busy}
         onClick={() => {
-          setBusy(true);
-          void clearSemanticIndex()
-            .then((next) => {
-              setStatus(next);
-              onClearMessage?.(t("settings.localSemanticCleared"));
-            })
-            .catch((reason) => {
-              onError?.(reason instanceof Error ? reason.message : String(reason));
-            })
-            .finally(() => { setBusy(false); });
+          runSemanticAction(
+            clearSemanticIndex,
+            () => t("settings.localSemanticCleared"),
+          );
         }}
       >
         {t("settings.clearLocalSemanticCache")}
       </Button>
-    </div>
+    </div>}
   </>;
 }

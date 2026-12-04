@@ -94,6 +94,7 @@ mod github_releases;
 mod knowledge;
 mod local_adaptation;
 mod local_semantic_index;
+mod local_semantic_pack;
 mod ontology;
 mod postgres_export;
 mod purchase;
@@ -2530,6 +2531,7 @@ pub fn run() {
             purchase::start(app.handle().clone());
             connection_sync::folder::start(app.handle().clone());
             ops::start_autoconnect_tunnels(app.handle());
+            local_semantic_pack::start_background_download(app.handle().clone());
             #[cfg(not(mobile))]
             startup_window::show_main_window(app)?;
             Ok(())
@@ -2790,6 +2792,8 @@ pub fn run() {
                 local_semantic_index::semantic_index_sync,
                 local_semantic_index::semantic_index_search,
                 local_semantic_index::semantic_index_clear,
+                local_semantic_index::semantic_index_redownload,
+                local_semantic_index::semantic_index_uninstall_pack,
                 commands::search_aliases::list_search_aliases,
                 commands::search_aliases::save_search_alias,
                 commands::search_aliases::delete_search_alias,

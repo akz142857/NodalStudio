@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const tauriMocks = vi.hoisted(() => ({
   isTauri: vi.fn(() => false),
   invoke: vi.fn(),
+  listen: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -12,15 +13,23 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: tauriMocks.invoke,
 }));
 
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: tauriMocks.listen,
+}));
+
 import {
   clearSemanticIndex,
   DEFAULT_SEMANTIC_STATUS,
   getSemanticIndexStatus,
+  listenForSemanticStatus,
   LocalSemanticEnabled,
+  redownloadSemanticPack,
   resetSemanticSyncState,
   SEMANTIC_RECALL_DEBOUNCE_MS,
+  SEMANTIC_STATUS_CHANGED_EVENT,
   subscribeSemanticStatus,
   syncSemanticIndex,
+  uninstallSemanticPack,
   useSemanticRecall,
   type SemanticIndexStatus,
   type SemanticRecallHit,
@@ -39,6 +48,7 @@ afterEach(() => {
   tauriMocks.isTauri.mockReset();
   tauriMocks.isTauri.mockReturnValue(false);
   tauriMocks.invoke.mockReset();
+  tauriMocks.listen.mockReset();
   vi.useRealTimers();
 });
 
@@ -51,6 +61,10 @@ describe("local-semantic", () => {
       await expect(getSemanticIndexStatus()).resolves.toEqual(DEFAULT_SEMANTIC_STATUS);
       await expect(syncSemanticIndex("src-1", "snap-1")).resolves.toBeUndefined();
       await expect(clearSemanticIndex()).resolves.toEqual(DEFAULT_SEMANTIC_STATUS);
+      await expect(redownloadSemanticPack()).resolves.toEqual(DEFAULT_SEMANTIC_STATUS);
+      await expect(uninstallSemanticPack()).resolves.toEqual(DEFAULT_SEMANTIC_STATUS);
+      const unlisten = listenForSemanticStatus();
+      unlisten();
 
       const { result } = renderHook(
         () => useSemanticRecall("src-1", "snap-1", "达人商品", true),
@@ -61,6 +75,7 @@ describe("local-semantic", () => {
       });
       expect(result.current).toEqual([]);
       expect(tauriMocks.invoke).not.toHaveBeenCalled();
+      expect(tauriMocks.listen).not.toHaveBeenCalled();
       expect(setItemSpy).not.toHaveBeenCalled();
     } finally {
       setItemSpy.mockRestore();
@@ -112,6 +127,9 @@ describe("local-semantic", () => {
         modelId: "bge-small-zh-int8",
         indexedTables: 0,
         storageBytes: 0,
+        packState: "ready",
+        packSource: "downloaded",
+        downloadProgress: null,
       };
       tauriMocks.invoke.mockResolvedValueOnce(clearedStatus);
       await expect(clearSemanticIndex()).resolves.toEqual(clearedStatus);
@@ -229,7 +247,7 @@ describe("local-semantic", () => {
     expect(hook.result.current).toEqual([]);
   });
 
-  it("reads semantic_index_status and degrades to default status on IPC error", async () => {
+  it("reads semantic_index_status, normalizes legacy payloads, and degrades to default status on IPC error", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     const activeStatus: SemanticIndexStatus = {
       enabled: true,
@@ -237,12 +255,129 @@ describe("local-semantic", () => {
       modelId: "bge-small-zh-int8",
       indexedTables: 42,
       storageBytes: 65536,
+      packState: "ready",
+      packSource: "downloaded",
+      downloadProgress: null,
     };
     tauriMocks.invoke.mockResolvedValueOnce(activeStatus);
     await expect(getSemanticIndexStatus()).resolves.toEqual(activeStatus);
     expect(tauriMocks.invoke).toHaveBeenCalledWith("semantic_index_status");
 
+    // Backward-compatible fallback when older mocks omit packState/packSource/downloadProgress.
+    tauriMocks.invoke.mockResolvedValueOnce({
+      enabled: true,
+      installed: true,
+      modelId: "legacy-model",
+      indexedTables: 5,
+      storageBytes: 1024,
+    });
+    await expect(getSemanticIndexStatus()).resolves.toEqual({
+      enabled: true,
+      installed: true,
+      modelId: "legacy-model",
+      indexedTables: 5,
+      storageBytes: 1024,
+      packState: "ready",
+      packSource: "builtin",
+      downloadProgress: null,
+    });
+
     tauriMocks.invoke.mockRejectedValueOnce(new Error("unavailable"));
     await expect(getSemanticIndexStatus()).resolves.toEqual(DEFAULT_SEMANTIC_STATUS);
+  });
+
+  it("redownloads and uninstalls semantic pack, resets sync state, and notifies subscribers", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    const statusListener = vi.fn();
+    const unsubscribe = subscribeSemanticStatus(statusListener);
+    try {
+      // Seed completed sync state.
+      tauriMocks.invoke.mockResolvedValueOnce({ indexedTables: 8, skippedTables: 0, removedTables: 0 });
+      await syncSemanticIndex("src-1", "snap-1");
+      expect(statusListener).toHaveBeenCalledTimes(1);
+
+      const downloadingStatus: SemanticIndexStatus = {
+        enabled: true,
+        installed: false,
+        modelId: "bge-small-zh-int8",
+        indexedTables: 8,
+        storageBytes: 2048,
+        packState: "downloading",
+        packSource: "builtin",
+        downloadProgress: 25,
+      };
+      tauriMocks.invoke.mockResolvedValueOnce(downloadingStatus);
+      await expect(redownloadSemanticPack()).resolves.toEqual(downloadingStatus);
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("semantic_index_redownload");
+      expect(statusListener).toHaveBeenCalledTimes(2);
+
+      // Sync state was reset so (src-1, snap-1) can sync again.
+      tauriMocks.invoke.mockResolvedValueOnce({ indexedTables: 8, skippedTables: 0, removedTables: 0 });
+      await expect(syncSemanticIndex("src-1", "snap-1")).resolves.toEqual({
+        indexedTables: 8,
+        skippedTables: 0,
+        removedTables: 0,
+      });
+      expect(statusListener).toHaveBeenCalledTimes(3);
+
+      const fallbackStatus: SemanticIndexStatus = {
+        enabled: true,
+        installed: true,
+        modelId: "builtin-bilingual-v1",
+        indexedTables: 0,
+        storageBytes: 0,
+        packState: "builtinFallback",
+        packSource: "builtin",
+        downloadProgress: null,
+      };
+      tauriMocks.invoke.mockResolvedValueOnce(fallbackStatus);
+      await expect(uninstallSemanticPack()).resolves.toEqual(fallbackStatus);
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("semantic_index_uninstall_pack");
+      expect(statusListener).toHaveBeenCalledTimes(4);
+
+      // Sync state was reset again by uninstallSemanticPack.
+      tauriMocks.invoke.mockResolvedValueOnce({ indexedTables: 8, skippedTables: 0, removedTables: 0 });
+      await expect(syncSemanticIndex("src-1", "snap-1")).resolves.toEqual({
+        indexedTables: 8,
+        skippedTables: 0,
+        removedTables: 0,
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("listens for Tauri local-semantic-status-changed events and cleans up safely", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    let eventCallback: (() => void) | undefined;
+    const unlistenSpy = vi.fn();
+    let resolveListen!: (unlisten: () => void) => void;
+    tauriMocks.listen.mockImplementationOnce((_event: string, cb: () => void) => {
+      eventCallback = cb;
+      return new Promise<() => void>((resolve) => {
+        resolveListen = resolve;
+      });
+    });
+
+    const statusListener = vi.fn();
+    const unsubscribe = subscribeSemanticStatus(statusListener);
+    try {
+      const stopListening = listenForSemanticStatus();
+      expect(tauriMocks.listen).toHaveBeenCalledWith(SEMANTIC_STATUS_CHANGED_EVENT, expect.any(Function));
+
+      eventCallback?.();
+      expect(statusListener).toHaveBeenCalledTimes(1);
+
+      // Stop listening before the listen() promise resolves.
+      stopListening();
+      eventCallback?.();
+      expect(statusListener).toHaveBeenCalledTimes(1);
+
+      resolveListen(unlistenSpy);
+      await Promise.resolve();
+      expect(unlistenSpy).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribe();
+    }
   });
 });

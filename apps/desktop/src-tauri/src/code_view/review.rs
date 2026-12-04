@@ -474,9 +474,9 @@ impl ReviewState {
     }
 
     pub(super) fn project_matching(&self, id: Uuid) -> Result<Option<Arc<Project>>, String> {
-        Ok(self.current()?.filter(|project| {
-            project.info.id == id || project.info.saved_project_id == Some(id)
-        }))
+        Ok(self
+            .current()?
+            .filter(|project| project.info.id == id || project.info.saved_project_id == Some(id)))
     }
 
     #[cfg(test)]

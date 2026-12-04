@@ -20,7 +20,7 @@ use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
-use tauri::State;
+use tauri::{Emitter, State};
 use tokio::sync::{Mutex, MutexGuard, RwLock};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -28,13 +28,18 @@ use uuid::Uuid;
 use crate::{
     AppState,
     local_adaptation::{database_scope, sha256},
+    local_semantic_pack::{
+        PACKS_DIR_NAME, PackDownloadState, STATUS_CHANGED_EVENT, SemanticPackBundle,
+        SemanticPackSource, SemanticPackState, is_uninstalled_marked, load_installed_pack,
+        packs_storage_bytes, remove_active_pack_files, remove_all_pack_storage,
+        remove_uninstalled_marker, write_uninstalled_marker,
+    },
 };
 
 pub(crate) const BUILTIN_MODEL_ID: &str = "bilingual-hybrid-v1";
 pub(crate) const BUILTIN_DIMENSIONS: usize = 128;
 
 const DB_FILENAME: &str = "local-semantic-index.sqlite3";
-const PACKS_DIR_NAME: &str = "semantic-packs";
 const MAX_INDEXED_COLUMNS: usize = 24;
 const MAX_STORED_TERMS: usize = 128;
 const MAX_QUERY_CHARS: usize = 256;
@@ -81,6 +86,7 @@ pub(crate) trait SemanticEmbedder: Send + Sync {
 }
 
 /// Deterministic, 100% offline 128-dim L2-normalized bilingual concept + subword embedder.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct BilingualLocalEmbedder;
 
@@ -94,25 +100,29 @@ impl SemanticEmbedder for BilingualLocalEmbedder {
     }
 
     fn embed(&self, text: &str) -> Vec<f32> {
-        let features = extract_features(text);
-        let mut vec = vec![0.0_f32; BUILTIN_DIMENSIONS];
-
-        for (concept, count) in &features.concepts {
-            let weight = 3.5 * (1.0 + f32::from(*count).ln());
-            project_signed(&mut vec, b'C', concept.as_bytes(), weight, 4);
-        }
-        for (term, count) in &features.lexical_terms {
-            let weight = 1.6 * (1.0 + f32::from(*count).ln());
-            project_signed(&mut vec, b'T', term.as_bytes(), weight, 2);
-        }
-        for (ngram, count) in &features.subwords {
-            let weight = 0.55 * (1.0 + f32::from(*count).ln());
-            project_signed(&mut vec, b'G', ngram.as_bytes(), weight, 1);
-        }
-
-        l2_normalize(&mut vec);
-        vec
+        embed_with_lexicon(text, &ConceptLexicon::builtin())
     }
+}
+
+fn embed_with_lexicon(text: &str, lexicon: &ConceptLexicon) -> Vec<f32> {
+    let features = extract_features_with_lexicon(text, lexicon);
+    let mut vec = vec![0.0_f32; BUILTIN_DIMENSIONS];
+
+    for (concept, count) in &features.concepts {
+        let weight = 3.5 * (1.0 + f32::from(*count).ln());
+        project_signed(&mut vec, b'C', concept.as_bytes(), weight, 4);
+    }
+    for (term, count) in &features.lexical_terms {
+        let weight = 1.6 * (1.0 + f32::from(*count).ln());
+        project_signed(&mut vec, b'T', term.as_bytes(), weight, 2);
+    }
+    for (ngram, count) in &features.subwords {
+        let weight = 0.55 * (1.0 + f32::from(*count).ln());
+        project_signed(&mut vec, b'G', ngram.as_bytes(), weight, 1);
+    }
+
+    l2_normalize(&mut vec);
+    vec
 }
 
 struct ConceptCluster {
@@ -259,39 +269,15 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
             "账面收入",
         ],
         en: &[
-            "revenue",
-            "gmv",
-            "turnover",
-            "billing",
-            "income",
-            "earning",
-            "earnings",
-            "sales",
-            "sale",
-            "gross",
-            "profit",
-            "margin",
-            "proceeds",
-            "arr",
-            "mrr",
+            "revenue", "gmv", "turnover", "billing", "income", "earning", "earnings", "sales",
+            "sale", "gross", "profit", "margin", "proceeds", "arr", "mrr",
         ],
     },
     ConceptCluster {
         id: "fulfillment",
         zh: &[
-            "履约",
-            "发货",
-            "签收",
-            "物流",
-            "配送",
-            "快递",
-            "运单",
-            "承运",
-            "揽收",
-            "派送",
-            "托运",
-            "出货",
-            "转运",
+            "履约", "发货", "签收", "物流", "配送", "快递", "运单", "承运", "揽收", "派送", "托运",
+            "出货", "转运",
         ],
         en: &[
             "fulfillment",
@@ -316,17 +302,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "retention",
         zh: &[
-            "留存",
-            "活跃",
-            "复购",
-            "回访",
-            "粘性",
-            "日活",
-            "月活",
-            "周活",
-            "流失",
-            "召回",
-            "拉活",
+            "留存", "活跃", "复购", "回访", "粘性", "日活", "月活", "周活", "流失", "召回", "拉活",
             "次留",
         ],
         en: &[
@@ -444,17 +420,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "campaign",
         zh: &[
-            "营销",
-            "活动",
-            "投放",
-            "广告",
-            "促销",
-            "推广",
-            "大促",
-            "种草",
-            "买量",
-            "素材",
-            "计划",
+            "营销", "活动", "投放", "广告", "促销", "推广", "大促", "种草", "买量", "素材", "计划",
             "创意",
         ],
         en: &[
@@ -479,16 +445,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "subscription",
         zh: &[
-            "订阅",
-            "续费",
-            "会员",
-            "套餐",
-            "权益",
-            "年卡",
-            "月卡",
-            "包月",
-            "续约",
-            "等级",
+            "订阅", "续费", "会员", "套餐", "权益", "年卡", "月卡", "包月", "续约", "等级",
         ],
         en: &[
             "subscription",
@@ -564,17 +521,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "inventory",
         zh: &[
-            "库存",
-            "入库",
-            "出库",
-            "仓储",
-            "仓库",
-            "盘点",
-            "调拨",
-            "库位",
-            "现货",
-            "备货",
-            "缺货",
+            "库存", "入库", "出库", "仓储", "仓库", "盘点", "调拨", "库位", "现货", "备货", "缺货",
             "滞销",
         ],
         en: &[
@@ -595,16 +542,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "refund",
         zh: &[
-            "退款",
-            "退货",
-            "退单",
-            "撤单",
-            "退换",
-            "换货",
-            "冲正",
-            "退费",
-            "拒付",
-            "逆向",
+            "退款", "退货", "退单", "撤单", "退换", "换货", "冲正", "退费", "拒付", "逆向",
         ],
         en: &[
             "refund",
@@ -727,19 +665,8 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
             "账户",
         ],
         en: &[
-            "payment",
-            "pay",
-            "paid",
-            "charge",
-            "checkout",
-            "deposit",
-            "topup",
-            "wallet",
-            "balance",
-            "cashier",
-            "gateway",
-            "capture",
-            "escrow",
+            "payment", "pay", "paid", "charge", "checkout", "deposit", "topup", "wallet",
+            "balance", "cashier", "gateway", "capture", "escrow",
         ],
     },
     ConceptCluster {
@@ -1003,16 +930,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "category",
         zh: &[
-            "类目",
-            "分类",
-            "品类",
-            "标签",
-            "属性",
-            "规格",
-            "型号",
-            "品牌",
-            "目录",
-            "层级",
+            "类目", "分类", "品类", "标签", "属性", "规格", "型号", "品牌", "目录", "层级",
         ],
         en: &[
             "category",
@@ -1410,17 +1328,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "booking",
         zh: &[
-            "预约",
-            "预订",
-            "预定",
-            "排号",
-            "挂号",
-            "房态",
-            "座位",
-            "行程",
-            "票务",
-            "核票",
-            "入住",
+            "预约", "预订", "预定", "排号", "挂号", "房态", "座位", "行程", "票务", "核票", "入住",
             "退房",
         ],
         en: &[
@@ -1501,17 +1409,7 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     ConceptCluster {
         id: "social",
         zh: &[
-            "关注",
-            "粉丝",
-            "好友",
-            "群组",
-            "私信",
-            "点赞",
-            "转发",
-            "分享",
-            "拉黑",
-            "互动",
-            "社区",
+            "关注", "粉丝", "好友", "群组", "私信", "点赞", "转发", "分享", "拉黑", "互动", "社区",
             "话题",
         ],
         en: &[
@@ -1593,20 +1491,134 @@ const CONCEPT_CLUSTERS: &[ConceptCluster] = &[
     },
 ];
 
-fn english_concept_map() -> &'static HashMap<&'static str, Vec<&'static str>> {
-    static MAP: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let mut map: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-        for cluster in CONCEPT_CLUSTERS {
-            for &word in cluster.en {
-                let entry = map.entry(word).or_default();
-                if !entry.contains(&cluster.id) {
-                    entry.push(cluster.id);
+struct OwnedConceptCluster {
+    id: String,
+    zh: Vec<String>,
+    en: Vec<String>,
+}
+
+struct ConceptLexicon {
+    model_id: String,
+    clusters: Vec<OwnedConceptCluster>,
+    en_map: HashMap<String, Vec<String>>,
+    is_downloaded_pack: bool,
+}
+
+impl ConceptLexicon {
+    fn from_clusters(
+        model_id: String,
+        clusters: Vec<OwnedConceptCluster>,
+        is_downloaded_pack: bool,
+    ) -> Self {
+        let mut en_map: HashMap<String, Vec<String>> = HashMap::new();
+        for cluster in &clusters {
+            for word in &cluster.en {
+                let entry = en_map.entry(word.clone()).or_default();
+                if !entry.iter().any(|existing| existing == &cluster.id) {
+                    entry.push(cluster.id.clone());
                 }
             }
         }
-        map
-    })
+        Self {
+            model_id,
+            clusters,
+            en_map,
+            is_downloaded_pack,
+        }
+    }
+
+    fn builtin_clusters() -> Vec<OwnedConceptCluster> {
+        CONCEPT_CLUSTERS
+            .iter()
+            .map(|cluster| OwnedConceptCluster {
+                id: cluster.id.to_owned(),
+                zh: cluster.zh.iter().map(|&s| s.to_owned()).collect(),
+                en: cluster.en.iter().map(|&s| s.to_owned()).collect(),
+            })
+            .collect()
+    }
+
+    fn builtin() -> Arc<Self> {
+        static BUILTIN: OnceLock<Arc<ConceptLexicon>> = OnceLock::new();
+        Arc::clone(BUILTIN.get_or_init(|| {
+            Arc::new(Self::from_clusters(
+                BUILTIN_MODEL_ID.to_owned(),
+                Self::builtin_clusters(),
+                false,
+            ))
+        }))
+    }
+
+    fn with_pack(bundle: &SemanticPackBundle) -> Arc<Self> {
+        let mut clusters = Self::builtin_clusters();
+        let mut by_id: HashMap<String, usize> = clusters
+            .iter()
+            .enumerate()
+            .map(|(idx, cluster)| (cluster.id.clone(), idx))
+            .collect();
+
+        for pack_cluster in &bundle.clusters {
+            let id = pack_cluster.id.trim().to_ascii_lowercase();
+            if id.is_empty() {
+                continue;
+            }
+            let normalized_zh: Vec<String> = pack_cluster
+                .zh
+                .iter()
+                .map(|phrase| phrase.trim().nfkc().collect::<String>().to_lowercase())
+                .filter(|phrase| !phrase.is_empty())
+                .collect();
+            let normalized_en: Vec<String> = pack_cluster
+                .en
+                .iter()
+                .map(|word| word.trim().to_ascii_lowercase())
+                .filter(|word| !word.is_empty())
+                .collect();
+
+            if let Some(&existing_idx) = by_id.get(&id) {
+                let target = &mut clusters[existing_idx];
+                for phrase in normalized_zh {
+                    if !target.zh.contains(&phrase) {
+                        target.zh.push(phrase);
+                    }
+                }
+                for word in normalized_en {
+                    if !target.en.contains(&word) {
+                        target.en.push(word);
+                    }
+                }
+            } else {
+                let mut zh = Vec::new();
+                for phrase in normalized_zh {
+                    if !zh.contains(&phrase) {
+                        zh.push(phrase);
+                    }
+                }
+                let mut en = Vec::new();
+                for word in normalized_en {
+                    if !en.contains(&word) {
+                        en.push(word);
+                    }
+                }
+                if zh.is_empty() && en.is_empty() {
+                    continue;
+                }
+                let idx = clusters.len();
+                clusters.push(OwnedConceptCluster {
+                    id: id.clone(),
+                    zh,
+                    en,
+                });
+                by_id.insert(id, idx);
+            }
+        }
+
+        Arc::new(Self::from_clusters(
+            bundle.model_id.trim().to_owned(),
+            clusters,
+            true,
+        ))
+    }
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -1748,7 +1760,7 @@ fn split_identifier(raw: &str) -> String {
 }
 
 struct ExtractedFeatures {
-    concepts: HashMap<&'static str, u16>,
+    concepts: HashMap<String, u16>,
     lexical_terms: HashMap<String, u16>,
     subwords: HashMap<String, u16>,
 }
@@ -1756,7 +1768,7 @@ struct ExtractedFeatures {
 impl ExtractedFeatures {
     fn bm25_terms(&self) -> HashMap<String, u16> {
         let mut combined: HashMap<String, u16> = self.lexical_terms.clone();
-        for (&concept, &count) in &self.concepts {
+        for (concept, &count) in &self.concepts {
             let key = format!("@c:{concept}");
             let entry = combined.entry(key).or_insert(0);
             *entry = entry.saturating_add(count);
@@ -1778,7 +1790,7 @@ impl ExtractedFeatures {
     }
 
     fn sorted_concepts(&self) -> Vec<String> {
-        let mut list: Vec<String> = self.concepts.keys().map(|id| (*id).to_owned()).collect();
+        let mut list: Vec<String> = self.concepts.keys().cloned().collect();
         list.sort_unstable();
         list
     }
@@ -1789,10 +1801,10 @@ fn bump_count<K: Eq + std::hash::Hash>(map: &mut HashMap<K, u16>, key: K) {
     *entry = entry.saturating_add(1);
 }
 
-fn extract_features(text: &str) -> ExtractedFeatures {
+fn extract_features_with_lexicon(text: &str, lexicon: &ConceptLexicon) -> ExtractedFeatures {
     let split = split_identifier(text);
-    let en_map = english_concept_map();
-    let mut concepts: HashMap<&'static str, u16> = HashMap::new();
+    let en_map = &lexicon.en_map;
+    let mut concepts: HashMap<String, u16> = HashMap::new();
     let mut lexical_terms: HashMap<String, u16> = HashMap::new();
     let mut subwords: HashMap<String, u16> = HashMap::new();
 
@@ -1813,21 +1825,21 @@ fn extract_features(text: &str) -> ExtractedFeatures {
                 bump_count(&mut lexical_terms, stem.clone());
             }
 
-            let mut matched_concepts: Vec<&'static str> = Vec::new();
+            let mut matched_concepts: Vec<&str> = Vec::new();
             if let Some(ids) = en_map.get(token) {
-                matched_concepts.extend(ids.iter().copied());
+                matched_concepts.extend(ids.iter().map(String::as_str));
             }
             if stem != token
                 && let Some(ids) = en_map.get(stem.as_str())
             {
-                for &id in ids {
-                    if !matched_concepts.contains(&id) {
-                        matched_concepts.push(id);
+                for id in ids {
+                    if !matched_concepts.contains(&id.as_str()) {
+                        matched_concepts.push(id.as_str());
                     }
                 }
             }
             for id in matched_concepts {
-                bump_count(&mut concepts, id);
+                bump_count(&mut concepts, id.to_owned());
             }
 
             // Character 2-3grams for subword resilience (e.g. partial names or typos).
@@ -1869,8 +1881,8 @@ fn extract_features(text: &str) -> ExtractedFeatures {
     for pair in ascii_tokens.windows(2) {
         let joined = format!("{}_{}", pair[0], pair[1]);
         if let Some(ids) = en_map.get(joined.as_str()) {
-            for &id in ids {
-                bump_count(&mut concepts, id);
+            for id in ids {
+                bump_count(&mut concepts, id.clone());
             }
             bump_count(&mut lexical_terms, joined);
         }
@@ -1879,16 +1891,16 @@ fn extract_features(text: &str) -> ExtractedFeatures {
     // Bilingual Chinese concept matching against normalized text when CJK is present.
     if has_cjk {
         let normalized_lower: String = text.nfkc().collect::<String>().to_lowercase();
-        for cluster in CONCEPT_CLUSTERS {
+        for cluster in &lexicon.clusters {
             let mut cluster_hits: u16 = 0;
-            for &phrase in cluster.zh {
-                if normalized_lower.contains(phrase) {
+            for phrase in &cluster.zh {
+                if normalized_lower.contains(phrase.as_str()) {
                     cluster_hits = cluster_hits.saturating_add(1);
-                    bump_count(&mut lexical_terms, phrase.to_owned());
+                    bump_count(&mut lexical_terms, phrase.clone());
                 }
             }
             if cluster_hits > 0 {
-                let entry = concepts.entry(cluster.id).or_insert(0);
+                let entry = concepts.entry(cluster.id.clone()).or_insert(0);
                 *entry = entry.saturating_add(cluster_hits);
             }
         }
@@ -1903,7 +1915,8 @@ fn extract_features(text: &str) -> ExtractedFeatures {
 
 /// Deterministic FNV-1a + `SplitMix64` finalizer for signed feature hashing.
 fn stable_hash64(tag: u8, seed: u64, bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(tag) ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut hash: u64 =
+        0xcbf2_9ce4_8422_2325 ^ u64::from(tag) ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -1924,7 +1937,11 @@ fn project_signed(vec: &mut [f32], tag: u8, bytes: &[u8], weight: f32, projectio
         let h = stable_hash64(tag, i, bytes);
         #[allow(clippy::cast_possible_truncation)]
         let idx = (h as usize) % dims;
-        let sign = if ((h >> 63) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+        let sign = if ((h >> 63) & 1) == 0 {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
         vec[idx] += sign * weight;
     }
 }
@@ -2028,6 +2045,9 @@ pub(crate) struct SemanticIndexStatus {
     pub(crate) model_id: String,
     pub(crate) indexed_tables: u64,
     pub(crate) storage_bytes: u64,
+    pub(crate) pack_state: SemanticPackState,
+    pub(crate) pack_source: SemanticPackSource,
+    pub(crate) download_progress: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2112,16 +2132,38 @@ pub(crate) struct LocalSemanticIndex {
     pool: Mutex<Option<SqlitePool>>,
     mutation: Mutex<()>,
     scopes: RwLock<HashMap<String, Arc<CachedScope>>>,
-    embedder: Arc<dyn SemanticEmbedder>,
+    custom_embedder: Option<Arc<dyn SemanticEmbedder>>,
+    lexicon: std::sync::RwLock<Arc<ConceptLexicon>>,
+    download_flight: Arc<Mutex<()>>,
+    download_state: std::sync::Mutex<PackDownloadState>,
+    pack_epoch: AtomicU64,
     // Bit 0 stores enabled; upper 63 bits store generation.
     state: AtomicU64,
 }
 
 impl LocalSemanticIndex {
     pub(crate) fn new(cache_dir: &Path, enabled: bool) -> Self {
-        Self::with_embedder(cache_dir, enabled, Arc::new(BilingualLocalEmbedder))
+        let packs_dir = cache_dir.join(PACKS_DIR_NAME);
+        let lexicon = load_installed_pack(&packs_dir)
+            .map_or_else(ConceptLexicon::builtin, |bundle| {
+                ConceptLexicon::with_pack(&bundle)
+            });
+        Self {
+            path: cache_dir.join(DB_FILENAME),
+            packs_dir,
+            pool: Mutex::new(None),
+            mutation: Mutex::new(()),
+            scopes: RwLock::new(HashMap::new()),
+            custom_embedder: None,
+            lexicon: std::sync::RwLock::new(lexicon),
+            download_flight: Arc::new(Mutex::new(())),
+            download_state: std::sync::Mutex::new(PackDownloadState::Idle),
+            pack_epoch: AtomicU64::new(0),
+            state: AtomicU64::new(pack_state(enabled, 0)),
+        }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_embedder(
         cache_dir: &Path,
         enabled: bool,
@@ -2133,14 +2175,142 @@ impl LocalSemanticIndex {
             pool: Mutex::new(None),
             mutation: Mutex::new(()),
             scopes: RwLock::new(HashMap::new()),
-            embedder,
+            custom_embedder: Some(embedder),
+            lexicon: std::sync::RwLock::new(ConceptLexicon::builtin()),
+            download_flight: Arc::new(Mutex::new(())),
+            download_state: std::sync::Mutex::new(PackDownloadState::Idle),
+            pack_epoch: AtomicU64::new(0),
             state: AtomicU64::new(pack_state(enabled, 0)),
         }
     }
 
-    fn effective_model_id(&self) -> String {
-        detect_external_pack_model_id(&self.packs_dir)
-            .unwrap_or_else(|| self.embedder.model_id().to_owned())
+    fn active_lexicon(&self) -> Arc<ConceptLexicon> {
+        Arc::clone(
+            &self
+                .lexicon
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn embedder_dimensions(&self) -> usize {
+        self.custom_embedder
+            .as_ref()
+            .map_or(BUILTIN_DIMENSIONS, |embedder| embedder.dimensions())
+    }
+
+    fn embed_text(&self, text: &str, lexicon: &ConceptLexicon) -> Vec<f32> {
+        if let Some(embedder) = &self.custom_embedder {
+            embedder.embed(text)
+        } else {
+            embed_with_lexicon(text, lexicon)
+        }
+    }
+
+    fn effective_model_id_with_lexicon(&self, lexicon: &ConceptLexicon) -> String {
+        if lexicon.is_downloaded_pack {
+            return lexicon.model_id.clone();
+        }
+        detect_external_pack_model_id(&self.packs_dir).unwrap_or_else(|| {
+            self.custom_embedder
+                .as_ref()
+                .map_or_else(|| lexicon.model_id.clone(), |e| e.model_id().to_owned())
+        })
+    }
+
+    pub(crate) fn packs_dir(&self) -> &Path {
+        &self.packs_dir
+    }
+
+    pub(crate) fn has_downloaded_pack(&self) -> bool {
+        self.active_lexicon().is_downloaded_pack
+    }
+
+    pub(crate) fn is_uninstalled_marked(&self) -> bool {
+        is_uninstalled_marked(&self.packs_dir)
+    }
+
+    pub(crate) fn pack_epoch(&self) -> u64 {
+        self.pack_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_acquire_download_flight(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.download_flight).try_lock_owned().ok()
+    }
+
+    pub(crate) fn set_download_state(&self, next: PackDownloadState) {
+        *self
+            .download_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    /// Hot-reloads the installed semantic pack from `semantic-packs/active/pack.json`.
+    /// Clears in-memory scope caches and increments generation so subsequent sync/search
+    /// operations immediately use the new concept clusters and `model_id`.
+    pub(crate) async fn reload_pack(&self) -> bool {
+        let _guard = self.lock().await;
+        let Some(bundle) = load_installed_pack(&self.packs_dir) else {
+            return false;
+        };
+        let next = ConceptLexicon::with_pack(&bundle);
+        *self
+            .lexicon
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        self.scopes.write().await.clear();
+        self.bump_generation();
+        true
+    }
+
+    pub(crate) async fn clear_uninstalled_marker(&self) {
+        let _guard = self.lock().await;
+        remove_uninstalled_marker(&self.packs_dir);
+    }
+
+    /// Physically removes downloaded semantic packs and vector cache, writes the local
+    /// uninstall marker so startup does not re-download against user intent, and reverts
+    /// the runtime embedder to the built-in 48-cluster fallback.
+    pub(crate) async fn uninstall_pack(&self) -> Result<SemanticIndexStatus, sqlx::Error> {
+        {
+            let _guard = self.lock().await;
+            self.pack_epoch.fetch_add(1, Ordering::AcqRel);
+            self.bump_generation();
+            self.scopes.write().await.clear();
+            *self
+                .lexicon
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ConceptLexicon::builtin();
+            self.set_download_state(PackDownloadState::Idle);
+            remove_active_pack_files(&self.packs_dir).map_err(sqlx::Error::Io)?;
+            write_uninstalled_marker(&self.packs_dir).map_err(sqlx::Error::Io)?;
+            if self.has_pool().await || self.path.exists() {
+                let _ = self.delete_all_rows().await;
+                self.close_and_remove_files().await?;
+            }
+        }
+        Ok(self.status().await)
+    }
+
+    /// Removes both the `SQLite` vector cache and all downloaded semantic pack storage
+    /// (including any uninstall marker) for factory reset.
+    pub(crate) async fn factory_reset(&self) -> Result<u64, sqlx::Error> {
+        let _guard = self.lock().await;
+        self.pack_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_generation();
+        self.scopes.write().await.clear();
+        *self
+            .lexicon
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ConceptLexicon::builtin();
+        self.set_download_state(PackDownloadState::Idle);
+        let _ = remove_all_pack_storage(&self.packs_dir);
+        if !self.has_pool().await && !self.path.exists() {
+            return Ok(0);
+        }
+        let deleted = self.delete_all_rows().await.unwrap_or(0);
+        self.close_and_remove_files().await?;
+        Ok(deleted)
     }
 
     async fn has_pool(&self) -> bool {
@@ -2301,39 +2471,60 @@ impl LocalSemanticIndex {
                 total = total.saturating_add(meta.len());
             }
         }
-        total
+        total.saturating_add(packs_storage_bytes(&self.packs_dir))
     }
 
     pub(crate) async fn status(&self) -> SemanticIndexStatus {
         let enabled = self.generation().is_some();
-        let model_id = self.effective_model_id();
+        let lexicon = self.active_lexicon();
+        let model_id = self.effective_model_id_with_lexicon(&lexicon);
+        let has_downloaded = lexicon.is_downloaded_pack;
+        let download_state = *self
+            .download_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pack_source = if has_downloaded {
+            SemanticPackSource::Downloaded
+        } else {
+            SemanticPackSource::Builtin
+        };
+        let (pack_state, download_progress) = match download_state {
+            PackDownloadState::Downloading { progress } => {
+                (SemanticPackState::Downloading, Some(progress))
+            }
+            PackDownloadState::Idle if has_downloaded => (SemanticPackState::Ready, None),
+            PackDownloadState::Idle if self.is_uninstalled_marked() || !enabled => {
+                (SemanticPackState::NotInstalled, None)
+            }
+            PackDownloadState::Idle | PackDownloadState::Fallback => {
+                (SemanticPackState::BuiltinFallback, None)
+            }
+        };
+        let storage_bytes = self.storage_bytes().await;
         let has_store = self.has_pool().await || self.path.exists();
-        if !has_store {
-            return SemanticIndexStatus {
-                enabled,
-                installed: true,
-                model_id,
-                indexed_tables: 0,
-                storage_bytes: 0,
-            };
-        }
-        let indexed_tables = if let Ok(pool) = self.try_open_without_rebuild().await {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM semantic_table_vectors")
-                .fetch_one(&pool)
-                .await
-                .ok()
-                .and_then(|count| u64::try_from(count).ok())
-                .unwrap_or(0)
+        let indexed_tables = if has_store {
+            if let Ok(pool) = self.try_open_without_rebuild().await {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM semantic_table_vectors")
+                    .fetch_one(&pool)
+                    .await
+                    .ok()
+                    .and_then(|count| u64::try_from(count).ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            }
         } else {
             0
         };
-        let storage_bytes = self.storage_bytes().await;
         SemanticIndexStatus {
             enabled,
             installed: true,
             model_id,
             indexed_tables,
             storage_bytes,
+            pack_state,
+            pack_source,
+            download_progress,
         }
     }
 
@@ -2362,7 +2553,7 @@ impl LocalSemanticIndex {
         .fetch_all(&pool)
         .await?;
 
-        let expected_dims = self.embedder.dimensions();
+        let expected_dims = self.embedder_dimensions();
         let mut entries = Vec::with_capacity(rows.len());
         for (table_key, dims, blob, terms_json, concepts_json) in rows {
             let Ok(dims) = usize::try_from(dims) else {
@@ -2414,12 +2605,13 @@ impl LocalSemanticIndex {
         };
 
         let table_docs = collect_table_documents(store, &snapshot).await?;
-        let model_id = self.effective_model_id();
 
         let _guard = self.lock().await;
         if self.generation() != Some(generation) {
             return Ok(SemanticSyncResult::default());
         }
+        let lexicon = self.active_lexicon();
+        let model_id = self.effective_model_id_with_lexicon(&lexicon);
         if table_docs.is_empty() && !self.has_pool().await && !self.path.exists() {
             return Ok(SemanticSyncResult::default());
         }
@@ -2429,11 +2621,13 @@ impl LocalSemanticIndex {
             .await
             .map_err(|_| "Unable to open the local semantic index cache.".to_owned())?;
         let result = self
-            .apply_sync_transaction(&pool, &scope_key, &model_id, table_docs)
+            .apply_sync_transaction(&pool, &scope_key, &model_id, &lexicon, table_docs)
             .await?;
 
         if result.indexed_tables > 0 || result.removed_tables > 0 {
-            if let Ok(Some(cached)) = self.load_scope_from_db(&scope_key, &model_id, generation).await
+            if let Ok(Some(cached)) = self
+                .load_scope_from_db(&scope_key, &model_id, generation)
+                .await
             {
                 self.scopes.write().await.insert(scope_key, cached);
             } else {
@@ -2448,6 +2642,7 @@ impl LocalSemanticIndex {
         pool: &SqlitePool,
         scope_key: &str,
         model_id: &str,
+        lexicon: &ConceptLexicon,
         table_docs: Vec<(String, String)>,
     ) -> Result<SemanticSyncResult, String> {
         let existing_rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -2463,7 +2658,7 @@ impl LocalSemanticIndex {
             .map(|(table_key, existing_model, fp)| (table_key, (existing_model, fp)))
             .collect();
 
-        let expected_dims = self.embedder.dimensions();
+        let expected_dims = self.embedder_dimensions();
         let now = chrono::Utc::now().timestamp_millis();
         let mut tx = pool
             .begin()
@@ -2487,14 +2682,14 @@ impl LocalSemanticIndex {
                 continue;
             }
 
-            let vector = self.embedder.embed(&doc_text);
+            let vector = self.embed_text(&doc_text, lexicon);
             if vector.len() != expected_dims {
                 return Err("Semantic embedder returned an unexpected vector dimension.".into());
             }
             let dims = i64::try_from(vector.len())
                 .map_err(|_| "Semantic vector dimension overflow.".to_owned())?;
             let vector_blob = encode_vector(&vector);
-            let features = extract_features(&doc_text);
+            let features = extract_features_with_lexicon(&doc_text, lexicon);
             let terms_json = serde_json::to_string(&features.bm25_terms())
                 .map_err(|_| "Unable to encode semantic terms.".to_owned())?;
             let concepts_json = serde_json::to_string(&features.sorted_concepts())
@@ -2590,15 +2785,13 @@ impl LocalSemanticIndex {
         };
 
         // Fast snapshot & scope validation bounded by the 15 ms hard timeout.
-        let latest_id = match tokio::time::timeout(
-            remaining,
-            store.list_recent_snapshot_ids(input.source_id),
-        )
-        .await
-        {
-            Ok(Ok(ids)) => ids.into_iter().next(),
-            _ => return Ok(Vec::new()),
-        };
+        let latest_id =
+            match tokio::time::timeout(remaining, store.list_recent_snapshot_ids(input.source_id))
+                .await
+            {
+                Ok(Ok(ids)) => ids.into_iter().next(),
+                _ => return Ok(Vec::new()),
+            };
         if latest_id != Some(input.snapshot_id) {
             return Ok(Vec::new());
         }
@@ -2606,16 +2799,14 @@ impl LocalSemanticIndex {
         let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
             return Ok(Vec::new());
         };
-        let Ok(Some(scope_key)) = tokio::time::timeout(
-            remaining,
-            Self::resolve_scope(store, input.source_id),
-        )
-        .await
+        let Ok(Some(scope_key)) =
+            tokio::time::timeout(remaining, Self::resolve_scope(store, input.source_id)).await
         else {
             return Ok(Vec::new());
         };
 
-        let model_id = self.effective_model_id();
+        let lexicon = self.active_lexicon();
+        let model_id = self.effective_model_id_with_lexicon(&lexicon);
 
         let cached_scope = {
             let guard = self.scopes.read().await;
@@ -2654,13 +2845,14 @@ impl LocalSemanticIndex {
             return Ok(Vec::new());
         }
 
-        let query_vec = self.embedder.embed(&query);
+        let query_vec = self.embed_text(&query, &lexicon);
         if started.elapsed() > timeout {
             return Ok(Vec::new());
         }
-        let query_features = extract_features(&query);
+        let query_features = extract_features_with_lexicon(&query, &lexicon);
         let query_terms = query_features.bm25_terms();
-        let query_concepts: HashSet<&str> = query_features.concepts.keys().copied().collect();
+        let query_concepts: HashSet<&str> =
+            query_features.concepts.keys().map(String::as_str).collect();
 
         Ok(rank_hybrid_candidates(
             &scope,
@@ -2990,6 +3182,41 @@ pub(crate) async fn semantic_index_clear(
     Ok(semantic_index.status().await)
 }
 
+#[tauri::command]
+pub(crate) async fn semantic_index_redownload(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    semantic_index: State<'_, LocalSemanticIndex>,
+) -> Result<SemanticIndexStatus, &'static str> {
+    semantic_index.clear_uninstalled_marker().await;
+    let (enabled, offline_mode) = match crate::effective_settings(&state.store, None).await {
+        Ok(effective) => (
+            effective.app.privacy.local_semantic_search,
+            effective.app.privacy.offline_mode,
+        ),
+        Err(_) => (semantic_index.generation().is_some(), true),
+    };
+    if enabled && !offline_mode {
+        crate::local_semantic_pack::trigger_forced_redownload(app.clone());
+    }
+    let status = semantic_index.status().await;
+    let _ = app.emit(STATUS_CHANGED_EVENT, &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub(crate) async fn semantic_index_uninstall_pack(
+    app: tauri::AppHandle,
+    semantic_index: State<'_, LocalSemanticIndex>,
+) -> Result<SemanticIndexStatus, &'static str> {
+    let status = semantic_index
+        .uninstall_pack()
+        .await
+        .map_err(|_| "Unable to uninstall local semantic pack.")?;
+    let _ = app.emit(STATUS_CHANGED_EVENT, &status);
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3039,7 +3266,11 @@ mod tests {
         }
     }
 
-    fn make_table(name: &str, comment: Option<&str>, columns: &[(&str, Option<&str>)]) -> TableDefinition {
+    fn make_table(
+        name: &str,
+        comment: Option<&str>,
+        columns: &[(&str, Option<&str>)],
+    ) -> TableDefinition {
         let mut table = TableDefinition::empty("public", name);
         table.comment = comment.map(ToOwned::to_owned);
         table.columns = columns
@@ -3233,7 +3464,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(noise.is_empty(), "expected empty noise results, got {noise:?}");
+        assert!(
+            noise.is_empty(),
+            "expected empty noise results, got {noise:?}"
+        );
 
         // Verify WAL mode on the dedicated semantic SQLite cache.
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
@@ -3327,10 +3561,16 @@ mod tests {
         let profile = make_profile("history_guard");
         store.save_data_source(&profile).await.unwrap();
 
-        let snap1 = make_snapshot(profile.id, vec![make_table("customer_ticket", None, &[("id", None)])]);
+        let snap1 = make_snapshot(
+            profile.id,
+            vec![make_table("customer_ticket", None, &[("id", None)])],
+        );
         store.save_captured_snapshot(&snap1).await.unwrap();
 
-        let mut snap2 = make_snapshot(profile.id, vec![make_table("payout_record", None, &[("id", None)])]);
+        let mut snap2 = make_snapshot(
+            profile.id,
+            vec![make_table("payout_record", None, &[("id", None)])],
+        );
         snap2.captured_at = snap1.captured_at + chrono::Duration::seconds(5);
         store.save_captured_snapshot(&snap2).await.unwrap();
 
@@ -3497,7 +3737,10 @@ mod tests {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let profile = make_profile("heal_test");
         store.save_data_source(&profile).await.unwrap();
-        let snapshot = make_snapshot(profile.id, vec![make_table("payout_record", None, &[("id", None)])]);
+        let snapshot = make_snapshot(
+            profile.id,
+            vec![make_table("payout_record", None, &[("id", None)])],
+        );
         store.save_captured_snapshot(&snapshot).await.unwrap();
 
         let index = LocalSemanticIndex::new(dir.path(), true);
@@ -3547,10 +3790,12 @@ mod tests {
         store.save_data_source(&profile).await.unwrap();
 
         // Build a table with 30 columns: column #25..#30 must NOT enter structural doc.
-        let mut cols: Vec<(String, Option<String>)> = (1..=24)
-            .map(|i| (format!("col_{i}"), None))
-            .collect();
-        cols.push(("secret_overflow_column_25".into(), Some("不应被索引的第25列".into())));
+        let mut cols: Vec<(String, Option<String>)> =
+            (1..=24).map(|i| (format!("col_{i}"), None)).collect();
+        cols.push((
+            "secret_overflow_column_25".into(),
+            Some("不应被索引的第25列".into()),
+        ));
         let col_refs: Vec<(&str, Option<&str>)> = cols
             .iter()
             .map(|(n, c)| (n.as_str(), c.as_deref()))
@@ -3558,7 +3803,10 @@ mod tests {
         let opaque_table = make_table("t_biz_001", None, &col_refs);
         let table_key = opaque_table.key.clone();
         let snapshot = make_snapshot(profile.id, vec![opaque_table]);
-        store.save_verified_source(&profile, &snapshot).await.unwrap();
+        store
+            .save_verified_source(&profile, &snapshot)
+            .await
+            .unwrap();
 
         // Add confirmed team note + domain group name.
         let basis = KnowledgeBasis::from_tables(&snapshot, std::slice::from_ref(&table_key), &[]);
@@ -3659,7 +3907,10 @@ mod tests {
         store.save_captured_snapshot(&snapshot).await.unwrap();
 
         // External pack manifest inside semantic-packs/ is detected cleanly without creating dir first.
-        let pack_dir = dir.path().join(PACKS_DIR_NAME).join("multilingual-e5-small");
+        let pack_dir = dir
+            .path()
+            .join(PACKS_DIR_NAME)
+            .join("multilingual-e5-small");
         std::fs::create_dir_all(&pack_dir).unwrap();
         std::fs::write(pack_dir.join("model.onnx"), b"stub").unwrap();
         std::fs::write(

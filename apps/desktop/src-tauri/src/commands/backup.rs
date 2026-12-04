@@ -37,12 +37,17 @@ pub(crate) async fn export_settings_file(
 
 #[tauri::command]
 pub(crate) async fn import_settings_file(
+    app: tauri::AppHandle,
     input: SettingsFileInput,
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<SettingsFileReceipt, String> {
-    import_settings_file_inner(input, &state, &adaptation, &semantic_index).await
+    let receipt = import_settings_file_inner(input, &state, &adaptation, &semantic_index).await?;
+    if semantic_index.generation().is_some() && !*state.subscribe_offline().borrow() {
+        local_semantic_pack::trigger_background_download(app);
+    }
+    Ok(receipt)
 }
 
 async fn import_settings_file_inner(

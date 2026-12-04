@@ -569,7 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebind_personal_search_aliases_is_noop_for_same_scope_and_overwrites_target_tombstones()
-    {
+     {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let make = |scope: &str, key: &str, payload: &str| UpsertWorkspaceRecord {
             id: None,

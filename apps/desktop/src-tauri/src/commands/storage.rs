@@ -350,7 +350,7 @@ pub(crate) async fn factory_reset(
         .await
         .map_err(safe_store_error)?;
     let cleared = adaptation.clear().await.unwrap_or_default();
-    let semantic_cleared = semantic_index.clear().await.unwrap_or_default();
+    let semantic_cleared = semantic_index.factory_reset().await.unwrap_or_default();
     let default_privacy = AppSettings::default().privacy;
     adaptation
         .set_enabled(default_privacy.local_adaptation)
@@ -367,9 +367,7 @@ mod tests {
     use super::*;
     use crate::{
         local_adaptation::{Kind, LocalAdaptation, Observation, Scope, SignalRequest},
-        local_semantic_index::{
-            LocalSemanticIndex, SemanticSearchInput, SemanticSyncInput,
-        },
+        local_semantic_index::{LocalSemanticIndex, SemanticSearchInput, SemanticSyncInput},
     };
     use schema_model::{
         ConnectionSecurity, DatabaseInfo, SchemaDefinition, SslMode, TableDefinition,
@@ -487,11 +485,17 @@ mod tests {
             }],
         );
         reader_snapshot.canonicalize().unwrap();
-        store.save_captured_snapshot(&reader_snapshot).await.unwrap();
+        store
+            .save_captured_snapshot(&reader_snapshot)
+            .await
+            .unwrap();
         let mut writer_snapshot = reader_snapshot.clone();
         writer_snapshot.id = Uuid::new_v4();
         writer_snapshot.source_id = writer.id;
-        store.save_captured_snapshot(&writer_snapshot).await.unwrap();
+        store
+            .save_captured_snapshot(&writer_snapshot)
+            .await
+            .unwrap();
         semantic_index
             .sync(
                 &store,

@@ -55,7 +55,10 @@ pub(crate) fn capture(
         if signals.is_empty() {
             return;
         }
-        if matches!(adaptation.record(store, signals, generation).await, Ok(true)) {
+        if matches!(
+            adaptation.record(store, signals, generation).await,
+            Ok(true)
+        ) {
             let _ = app.emit("local-adaptation-updated", source_id);
         }
     });

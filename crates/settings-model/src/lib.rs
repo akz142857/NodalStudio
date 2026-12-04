@@ -312,9 +312,9 @@ impl Default for HistorySettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacySettings {
-    #[serde(default = "local_adaptation_default")]
+    #[serde(default = "default_true")]
     pub local_adaptation: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub local_semantic_search: bool,
     pub offline_mode: bool,
     pub diagnostics_enabled: bool,
@@ -323,15 +323,15 @@ pub struct PrivacySettings {
     pub log_retention_days: u16,
 }
 
-const fn local_adaptation_default() -> bool {
+const fn default_true() -> bool {
     true
 }
 
 impl Default for PrivacySettings {
     fn default() -> Self {
         Self {
-            local_adaptation: local_adaptation_default(),
-            local_semantic_search: false,
+            local_adaptation: default_true(),
+            local_semantic_search: default_true(),
             offline_mode: false,
             diagnostics_enabled: false,
             crash_reports_enabled: false,
@@ -1316,23 +1316,23 @@ mod tests {
     }
 
     #[test]
-    fn local_semantic_search_defaults_off_for_legacy_settings_and_round_trips() {
+    fn local_semantic_search_defaults_on_for_legacy_settings_and_round_trips() {
         let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
         let privacy = legacy["privacy"].as_object_mut().unwrap();
         assert_eq!(
             privacy.get("localSemanticSearch"),
-            Some(&serde_json::json!(false))
+            Some(&serde_json::json!(true))
         );
         privacy.remove("localSemanticSearch");
 
         let mut restored: AppSettings = serde_json::from_value(legacy).unwrap();
-        assert!(!restored.privacy.local_semantic_search);
+        assert!(restored.privacy.local_semantic_search);
         assert!(restored.privacy.local_adaptation);
 
-        restored.privacy.local_semantic_search = true;
+        restored.privacy.local_semantic_search = false;
         let round_tripped: AppSettings =
             serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
-        assert!(round_tripped.privacy.local_semantic_search);
+        assert!(!round_tripped.privacy.local_semantic_search);
         assert!(round_tripped.validate().is_ok());
     }
 }
