@@ -208,6 +208,7 @@ export interface EffectiveSettings {
   source: DataSourceSettings | null;
   project: ProjectSettings | null;
   managed: ManagedSetting[];
+  remoteAiAllowed?: boolean;
 }
 
 export interface ProjectSettings {

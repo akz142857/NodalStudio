@@ -161,10 +161,22 @@ pub enum ReviewDecision {
 /// Result of reconciling a single entity against unseen remote revisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
-    /// Local state already matches or supersedes remote; advance cursor silently.
+    /// Local state already matches remote; advance cursor silently.
     NoOp {
         absorb_rev: Uuid,
         absorb_hlc: HlcTimestamp,
+        merged_parents: Vec<Uuid>,
+    },
+    /// Keep unpublished local edits or deletions intact without overwriting `base_payload`,
+    /// `base_deleted`, or `local_ref_id`.
+    ///
+    /// - When `advance_head_to` is `Some((rev_id, hlc))` (e.g. peer reverted `O -> Y -> O` while
+    ///   local edited or deleted `O`), advance `base_rev_id`/`head_rev_id` and `base_hlc`/`head_hlc`
+    ///   so the next outbound push fast-forwards cleanly on top of the peer's latest revision.
+    /// - When `advance_head_to` is `None` (e.g. an older compacted checkpoint root), leave the
+    ///   persisted base state untouched.
+    KeepLocal {
+        advance_head_to: Option<(Uuid, HlcTimestamp)>,
         merged_parents: Vec<Uuid>,
     },
     /// Deterministic merge succeeded cleanly; must still pass [`crate::assess_security_boundary`].

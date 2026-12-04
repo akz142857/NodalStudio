@@ -103,8 +103,53 @@ fn encode_bound_secret(binding: &SshSecretBinding, secret: &str) -> Result<Strin
     .map_err(|_| "Unable to encode SSH credential.".to_owned())
 }
 
-fn decode_bound_secret(raw: &str, expected: &SshSecretBinding) -> Option<String> {
-    let parsed: BoundOpsSshSecret = serde_json::from_str(raw).ok()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CredentialLookup {
+    Bound(String),
+    LegacyUnbound,
+    BindingMismatch,
+    Missing,
+}
+
+impl CredentialLookup {
+    pub(crate) const fn is_bound(&self) -> bool {
+        matches!(self, Self::Bound(_))
+    }
+
+    pub(crate) const fn needs_rebind(&self) -> bool {
+        matches!(self, Self::LegacyUnbound | Self::BindingMismatch)
+    }
+
+    pub(crate) fn rebind_error(&self, auth: OpsSshAuth) -> Option<String> {
+        match (self, auth) {
+            (Self::LegacyUnbound, OpsSshAuth::Password) => Some(
+                "Saved SSH password from an earlier version must be re-entered and saved in Edit Host to bind it to this host, port, username, and ProxyJump settings."
+                    .to_owned(),
+            ),
+            (Self::LegacyUnbound, OpsSshAuth::PrivateKey) => Some(
+                "Saved SSH key passphrase from an earlier version must be re-entered and saved in Edit Host to bind it to this host, port, username, and key file (or clear it if no passphrase is needed)."
+                    .to_owned(),
+            ),
+            (Self::BindingMismatch, OpsSshAuth::Password) => Some(
+                "Saved SSH password does not match this host's current host, port, username, or ProxyJump settings. Re-enter and save it in Edit Host to rebind it."
+                    .to_owned(),
+            ),
+            (Self::BindingMismatch, OpsSshAuth::PrivateKey) => Some(
+                "Saved SSH key passphrase does not match this host's current host, port, username, ProxyJump, or key file settings. Re-enter and save it in Edit Host to rebind it (or clear it if not needed)."
+                    .to_owned(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn classify_stored_secret(raw: &str, expected: &SshSecretBinding) -> CredentialLookup {
+    if raw.is_empty() {
+        return CredentialLookup::Missing;
+    }
+    let Ok(parsed) = serde_json::from_str::<BoundOpsSshSecret>(raw) else {
+        return CredentialLookup::LegacyUnbound;
+    };
     let stored = SshSecretBinding {
         host: parsed.host,
         port: parsed.port,
@@ -114,7 +159,11 @@ fn decode_bound_secret(raw: &str, expected: &SshSecretBinding) -> Option<String>
         proxy_jump_raw: parsed.proxy_jump_raw,
         private_key_path: parsed.private_key_path,
     };
-    stored.matches(expected).then_some(parsed.secret)
+    if stored.matches(expected) {
+        CredentialLookup::Bound(parsed.secret)
+    } else {
+        CredentialLookup::BindingMismatch
+    }
 }
 
 pub(crate) fn save_bound_secret(
@@ -128,19 +177,33 @@ pub(crate) fn save_bound_secret(
         .map_err(|_| "Unable to save the SSH credential in the system credential store.".to_owned())
 }
 
-pub(crate) fn load_bound_secret(
+pub(crate) fn inspect_secret(
     host_id: Uuid,
     expected: &SshSecretBinding,
-) -> Result<Option<String>, String> {
+) -> Result<CredentialLookup, String> {
     match entry(host_id)?.get_password() {
-        Ok(raw) => Ok(decode_bound_secret(&raw, expected)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Ok(raw) => Ok(classify_stored_secret(&raw, expected)),
+        Err(keyring::Error::NoEntry) => Ok(CredentialLookup::Missing),
         Err(_) => {
             Err("Unable to read the SSH credential from the system credential store.".to_owned())
         }
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn load_bound_secret(
+    host_id: Uuid,
+    expected: &SshSecretBinding,
+) -> Result<Option<String>, String> {
+    match inspect_secret(host_id, expected)? {
+        CredentialLookup::Bound(secret) => Ok(Some(secret)),
+        CredentialLookup::LegacyUnbound
+        | CredentialLookup::BindingMismatch
+        | CredentialLookup::Missing => Ok(None),
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn has_bound_secret(host_id: Uuid, expected: &SshSecretBinding) -> bool {
     load_bound_secret(host_id, expected)
         .ok()
@@ -171,36 +234,101 @@ mod tests {
         };
         let encoded = encode_bound_secret(&original, "s3cr3t-pass").unwrap();
         assert_eq!(
-            decode_bound_secret(&encoded, &original).as_deref(),
-            Some("s3cr3t-pass")
+            classify_stored_secret(&encoded, &original),
+            CredentialLookup::Bound("s3cr3t-pass".into())
         );
 
         let mut wrong_host = original.clone();
         wrong_host.host = "attacker.example".into();
-        assert!(decode_bound_secret(&encoded, &wrong_host).is_none());
+        assert_eq!(
+            classify_stored_secret(&encoded, &wrong_host),
+            CredentialLookup::BindingMismatch
+        );
 
         let mut wrong_port = original.clone();
         wrong_port.port = 2222;
-        assert!(decode_bound_secret(&encoded, &wrong_port).is_none());
+        assert_eq!(
+            classify_stored_secret(&encoded, &wrong_port),
+            CredentialLookup::BindingMismatch
+        );
 
         let mut wrong_user = original.clone();
         wrong_user.username = "root".into();
-        assert!(decode_bound_secret(&encoded, &wrong_user).is_none());
+        assert_eq!(
+            classify_stored_secret(&encoded, &wrong_user),
+            CredentialLookup::BindingMismatch
+        );
 
         let mut wrong_auth = original.clone();
         wrong_auth.auth = OpsSshAuth::PrivateKey;
-        assert!(decode_bound_secret(&encoded, &wrong_auth).is_none());
+        assert_eq!(
+            classify_stored_secret(&encoded, &wrong_auth),
+            CredentialLookup::BindingMismatch
+        );
 
         // Injecting ProxyJump MUST reject the saved secret so SSH_ASKPASS cannot leak to attacker!
         let mut hijacked_jump = original.clone();
         hijacked_jump.proxy_jump_raw = Some("attacker@evil.example".into());
-        assert!(decode_bound_secret(&encoded, &hijacked_jump).is_none());
+        assert_eq!(
+            classify_stored_secret(&encoded, &hijacked_jump),
+            CredentialLookup::BindingMismatch
+        );
 
         let mut changed_key = original.clone();
         changed_key.private_key_path = Some("/tmp/other_key".into());
-        assert!(decode_bound_secret(&encoded, &changed_key).is_none());
+        assert_eq!(
+            classify_stored_secret(&encoded, &changed_key),
+            CredentialLookup::BindingMismatch
+        );
 
-        // Plaintext non-JSON secrets are never accepted as bound credentials.
-        assert!(decode_bound_secret("raw-plaintext-password", &original).is_none());
+        // Plaintext v1.7.10 secrets are classified as LegacyUnbound and never accepted as bound credentials.
+        assert_eq!(
+            classify_stored_secret("raw-plaintext-password", &original),
+            CredentialLookup::LegacyUnbound
+        );
+        assert!(CredentialLookup::LegacyUnbound.needs_rebind());
+        assert!(!CredentialLookup::LegacyUnbound.is_bound());
+        assert!(CredentialLookup::BindingMismatch.needs_rebind());
+        assert!(!CredentialLookup::BindingMismatch.is_bound());
+
+        // Empty stored values map to Missing.
+        assert_eq!(
+            classify_stored_secret("", &original),
+            CredentialLookup::Missing
+        );
+        assert!(!CredentialLookup::Missing.needs_rebind());
+        assert!(!CredentialLookup::Missing.is_bound());
+
+        // Rebind errors cover both Password and PrivateKey for LegacyUnbound and BindingMismatch.
+        assert!(
+            CredentialLookup::LegacyUnbound
+                .rebind_error(OpsSshAuth::Password)
+                .is_some()
+        );
+        assert!(
+            CredentialLookup::LegacyUnbound
+                .rebind_error(OpsSshAuth::PrivateKey)
+                .is_some()
+        );
+        assert!(
+            CredentialLookup::BindingMismatch
+                .rebind_error(OpsSshAuth::Password)
+                .is_some()
+        );
+        assert!(
+            CredentialLookup::BindingMismatch
+                .rebind_error(OpsSshAuth::PrivateKey)
+                .is_some()
+        );
+        assert!(
+            CredentialLookup::LegacyUnbound
+                .rebind_error(OpsSshAuth::Agent)
+                .is_none()
+        );
+        assert!(
+            CredentialLookup::Missing
+                .rebind_error(OpsSshAuth::Password)
+                .is_none()
+        );
     }
 }

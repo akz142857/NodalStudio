@@ -21,16 +21,19 @@ import {
   clearSemanticIndex,
   DEFAULT_SEMANTIC_STATUS,
   getSemanticIndexStatus,
+  getSemanticModelRevision,
   listenForSemanticStatus,
   LocalSemanticEnabled,
   redownloadSemanticPack,
   resetSemanticSyncState,
   SEMANTIC_RECALL_DEBOUNCE_MS,
   SEMANTIC_STATUS_CHANGED_EVENT,
+  subscribeSemanticModelRevision,
   subscribeSemanticStatus,
   syncSemanticIndex,
   uninstallSemanticPack,
   useSemanticRecall,
+  useSemanticStatusRevision,
   type SemanticIndexStatus,
   type SemanticRecallHit,
   type SemanticSyncResult,
@@ -378,6 +381,112 @@ describe("local-semantic", () => {
       expect(unlistenSpy).toHaveBeenCalledOnce();
     } finally {
       unsubscribe();
+    }
+  });
+
+  it("invalidates completedSyncs, bumps semanticModelRevision, and refreshes useSemanticRecall when modelId changes", async () => {
+    vi.useFakeTimers();
+    tauriMocks.isTauri.mockReturnValue(true);
+    let eventCallback: ((event?: { payload?: Partial<SemanticIndexStatus> }) => void) | undefined;
+    const unlistenSpy = vi.fn();
+    tauriMocks.listen.mockImplementation((_event: string, cb: (event?: { payload?: Partial<SemanticIndexStatus> }) => void) => {
+      eventCallback = cb;
+      return Promise.resolve(unlistenSpy);
+    });
+
+    const revisionListener = vi.fn();
+    const unsubRev = subscribeSemanticModelRevision(revisionListener);
+    try {
+      const startRev = getSemanticModelRevision();
+      const revHook = renderHook(() => useSemanticStatusRevision(true));
+      expect(revHook.result.current).toBe(startRev);
+
+      // Initial builtin sync completes and is cached.
+      tauriMocks.invoke.mockResolvedValueOnce({ indexedTables: 10, skippedTables: 0, removedTables: 0 });
+      await syncSemanticIndex("src-1", "snap-1");
+      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1);
+
+      // Duplicate sync under the same model is skipped.
+      await expect(syncSemanticIndex("src-1", "snap-1")).resolves.toBeUndefined();
+      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1);
+
+      // Mount an active recall hook while on builtin model.
+      tauriMocks.invoke.mockResolvedValueOnce([
+        { tableKey: JSON.stringify(["public", "kol_orders"]), score: 0.72 },
+      ]);
+      const recallHook = renderHook(
+        () => useSemanticRecall("src-1", "snap-1", "达人订单", true, 10),
+        { wrapper: semanticWrapper(true) },
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SEMANTIC_RECALL_DEBOUNCE_MS + 5);
+        await Promise.resolve();
+      });
+      expect(recallHook.result.current).toEqual([
+        { tableKey: JSON.stringify(["public", "kol_orders"]), score: 0.72 },
+      ]);
+
+      // Downloading progress events for the builtin model should NOT spuriously invalidate sync cache.
+      act(() => {
+        eventCallback?.({
+          payload: {
+            enabled: true,
+            installed: true,
+            modelId: "bilingual-hybrid-v1",
+            indexedTables: 10,
+            storageBytes: 4096,
+            packState: "downloading",
+            packSource: "builtin",
+            downloadProgress: 40,
+          },
+        });
+      });
+      expect(revHook.result.current).toBe(startRev);
+      expect(revisionListener).not.toHaveBeenCalled();
+
+      // Pack download finishes -> modelId switches to downloaded neural model.
+      act(() => {
+        eventCallback?.({
+          payload: {
+            enabled: true,
+            installed: true,
+            modelId: "bge-small-zh-v1.5-q8",
+            indexedTables: 10,
+            storageBytes: 4096,
+            packState: "ready",
+            packSource: "downloaded",
+            downloadProgress: null,
+          },
+        });
+      });
+      expect(revHook.result.current).toBe(startRev + 1);
+      expect(revisionListener).toHaveBeenCalledTimes(1);
+
+      // Same (src-1, snap-1) can now be re-synced for the new neural model!
+      tauriMocks.invoke.mockImplementation((cmd: string) => {
+        if (cmd === "semantic_index_sync") {
+          return Promise.resolve({ indexedTables: 10, skippedTables: 0, removedTables: 0 });
+        }
+        if (cmd === "semantic_index_search") {
+          return Promise.resolve([
+            { tableKey: JSON.stringify(["public", "creator_orders"]), score: 0.94 },
+          ]);
+        }
+        return Promise.resolve(undefined);
+      });
+      await act(async () => {
+        const res = await syncSemanticIndex("src-1", "snap-1");
+        expect(res).toEqual({ indexedTables: 10, skippedTables: 0, removedTables: 0 });
+        await vi.advanceTimersByTimeAsync(SEMANTIC_RECALL_DEBOUNCE_MS + 5);
+        await Promise.resolve();
+      });
+
+      // Recall hook automatically refreshed with the new neural search results.
+      expect(recallHook.result.current).toEqual([
+        { tableKey: JSON.stringify(["public", "creator_orders"]), score: 0.94 },
+      ]);
+    } finally {
+      unsubRev();
     }
   });
 });

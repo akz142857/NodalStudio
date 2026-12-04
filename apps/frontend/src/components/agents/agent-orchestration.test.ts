@@ -6,8 +6,12 @@ import {
   deriveRoleCapabilities,
   extractActiveMentionQuery,
   extractMentionedSpecialists,
+  loadStoredOrchestrationByRepo,
+  planStatusLabel,
   reduceOrchestratorEvent,
+  saveStoredOrchestrationByRepo,
 } from "./agent-orchestration";
+import { createTranslator } from "../../i18n";
 import {
   LEAD_AGENT_ID,
   type AgentRoleRecord,
@@ -234,5 +238,155 @@ describe("agent-orchestration", () => {
     expect(cleanListItemPrefix("3) Verify keyboard input")).toBe("Verify keyboard input");
     expect(cleanListItemPrefix("- Keep workspace read-only")).toBe("Keep workspace read-only");
     expect(cleanListItemPrefix("Already clean item")).toBe("Already clean item");
+  });
+
+  it("downgrades hydrated active plans, running steps, delegations, and pending decisions on reload", () => {
+    window.localStorage.clear();
+    saveStoredOrchestrationByRepo({
+      "repo-1": {
+        activePlanId: "plan_await",
+        plansById: {
+          plan_await: {
+            id: "plan_await",
+            repoKey: "repo-1",
+            title: "Pending approval",
+            userRequest: "Edit file",
+            acceptanceCriteria: ["Done"],
+            constraints: [],
+            autonomyLevel: "L2",
+            approved: false,
+            status: "awaiting_approval",
+            steps: [
+              {
+                id: "s1",
+                title: "Step 1",
+                assigneeRoleId: "role-dev",
+                assigneeLabel: "Dev",
+                assigneeTool: "claude_code",
+                mode: "write",
+                dependsOn: [],
+                goal: "Write",
+                state: "running",
+                attempt: 1,
+                stale: false,
+                contractViolation: false,
+                crossEngine: false,
+              },
+            ],
+            createdAt: "2026-12-04T00:00:00Z",
+            updatedAt: "2026-12-04T00:00:00Z",
+          },
+          plan_running: {
+            id: "plan_running",
+            repoKey: "repo-1",
+            title: "In progress plan",
+            userRequest: "Run checks",
+            acceptanceCriteria: [],
+            constraints: [],
+            autonomyLevel: "L2",
+            approved: true,
+            status: "in_progress",
+            steps: [],
+            createdAt: "2026-12-04T00:00:00Z",
+            updatedAt: "2026-12-04T00:00:00Z",
+          },
+          plan_done: {
+            id: "plan_done",
+            repoKey: "repo-1",
+            title: "Accepted plan",
+            userRequest: "Review",
+            acceptanceCriteria: [],
+            constraints: [],
+            autonomyLevel: "L2",
+            approved: true,
+            status: "accepted",
+            steps: [],
+            createdAt: "2026-12-04T00:00:00Z",
+            updatedAt: "2026-12-04T00:00:00Z",
+          },
+        },
+        delegations: [
+          {
+            delegationId: "dlg_run",
+            requestId: "req_1",
+            repoKey: "repo-1",
+            planId: "plan_await",
+            stepId: "s1",
+            targetRoleId: "role-dev",
+            targetRoleLabel: "Dev",
+            targetTool: "claude_code",
+            mode: "write",
+            title: "Step 1",
+            goal: "Write",
+            status: "running",
+            crossEngine: false,
+            contractViolation: false,
+            violationReason: null,
+            beforeFingerprint: null,
+            afterFingerprint: null,
+            dirtyFilesDelta: [],
+            artifact: null,
+            startedAt: "2026-12-04T00:00:00Z",
+            completedAt: null,
+          },
+        ],
+        decisions: [
+          {
+            decisionId: "dec_open",
+            repoKey: "repo-1",
+            kind: "plan_approval",
+            planId: "plan_await",
+            question: "Approve?",
+            options: [],
+            context: null,
+            resolved: false,
+            approved: null,
+            answer: null,
+          },
+          {
+            decisionId: "dec_done",
+            repoKey: "repo-1",
+            kind: "plan_approval",
+            planId: "plan_done",
+            question: "Approve?",
+            options: [],
+            context: null,
+            resolved: true,
+            approved: true,
+            answer: null,
+          },
+        ],
+        verdictsByPlanId: {},
+      },
+    });
+
+    const loaded = loadStoredOrchestrationByRepo()["repo-1"];
+    expect(loaded?.plansById.plan_await?.status).toBe("interrupted");
+    expect(loaded?.plansById.plan_await?.steps[0]?.state).toBe("blocked");
+    expect(loaded?.plansById.plan_running?.status).toBe("interrupted");
+    expect(loaded?.plansById.plan_done?.status).toBe("accepted");
+    expect(loaded?.delegations[0]?.status).toBe("failed");
+    expect(loaded?.decisions[0]).toMatchObject({ decisionId: "dec_open", resolved: true, approved: false });
+    expect(loaded?.decisions[1]).toMatchObject({ decisionId: "dec_done", resolved: true, approved: true });
+  });
+
+  it("prioritizes explicit plan statuses ahead of the unapproved fallback in planStatusLabel", () => {
+    const t = createTranslator("en");
+    expect(planStatusLabel("draft", false, t)).toBe(t("agentsWorkspace.orchestrator.planStatus.draft"));
+    expect(planStatusLabel("blocked", false, t)).toBe(t("agentsWorkspace.orchestrator.planStatus.blocked"));
+    expect(planStatusLabel("interrupted", false, t)).toBe(
+      t("agentsWorkspace.orchestrator.planStatus.interrupted"),
+    );
+    expect(planStatusLabel("needs_changes", false, t)).toBe(
+      t("agentsWorkspace.orchestrator.planStatus.needs_changes"),
+    );
+    expect(planStatusLabel("completed", false, t)).toBe(t("agentsWorkspace.orchestrator.stateCompleted"));
+    expect(planStatusLabel("failed", false, t)).toBe(t("agentsWorkspace.orchestrator.stateFailed"));
+    expect(planStatusLabel("unknown_status", false, t)).toBe(
+      t("agentsWorkspace.orchestrator.planStatus.awaiting_approval"),
+    );
+    expect(planStatusLabel("in_progress", true, t)).toBe(
+      t("agentsWorkspace.orchestrator.planStatus.in_progress"),
+    );
   });
 });

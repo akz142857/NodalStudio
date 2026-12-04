@@ -322,6 +322,18 @@ impl LocalSnapshotStore {
         Ok(())
     }
 
+    /// Removes only the legacy v1.7.10 `app_settings['connection-folder']` row after migrating
+    /// to `sync_folder_binding`.
+    ///
+    /// # Errors
+    /// Returns an error when the `SQLite` statement fails.
+    pub async fn clear_legacy_connection_folder_state(&self) -> Result<(), SnapshotStoreError> {
+        sqlx::query("DELETE FROM app_settings WHERE settings_key = 'connection-folder'")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Atomically applies all `SQLite` business mutations and sync cursor updates in a single
     /// `BEGIN IMMEDIATE` transaction so partial failures can never advance cursors silently.
     ///

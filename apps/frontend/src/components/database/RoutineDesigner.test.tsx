@@ -404,4 +404,116 @@ describe("RoutineDesigner", () => {
     expect(screen.getByText("Stored routines are not supported in SQLite")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Create Function" })).not.toBeInTheDocument();
   });
+
+  it("uses ALTER fast path for MySQL metadata-only edits and enforces high-risk grant ack + PROD typed name on MySQL rebuild", async () => {
+    const { platform, executeRoutineDdl } = makePlatform(mysqlSnapshot);
+    executeRoutineDdl.mockResolvedValueOnce({
+      kind: "refreshed",
+      capture: {
+        snapshot: { ...mysqlSnapshot, id: "snap-mysql-r2" },
+        stored: true,
+        changeSet: null,
+      },
+      warnings: [],
+    });
+
+    render(
+      <Harness
+        mode="edit"
+        routineKind="procedure"
+        platform={platform}
+        snapshot={mysqlSnapshot}
+        schema="shop"
+        program={mysqlProcedure}
+        ddlTarget={mysqlTarget}
+        connectionName="Shop Prod"
+        connectionEnvironment="production"
+        readOnlyLock={false}
+        runtimeKind="desktop"
+      />,
+    );
+
+    const editorDom = screen.getByRole("textbox", { name: "Routine SQL definition" });
+    const view = EditorView.findFromDOM(editorDom)!;
+    const originalDoc = view.state.doc.toString();
+
+    // 1. Metadata-only edit (COMMENT change) -> ALTER fast path, no DROP, no typed PROD name, grants preserved!
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: originalDoc.replace("Nightly reconciliation", "Updated reconciliation"),
+        },
+      });
+    });
+
+    expect(screen.getByText(/Metadata-only edit detected/i)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Save Routine" }));
+    const alterDialog = screen.getByRole("region", { name: "Alter Procedure Characteristics" });
+    expect(alterDialog).toHaveTextContent("ALTER PROCEDURE `shop`.`reconcile_orders` COMMENT 'Updated reconciliation';");
+    expect(within(alterDialog).queryByLabelText(/Type the routine name/i)).toBeNull();
+    fireEvent.click(within(alterDialog).getByRole("button", { name: "Confirm & Execute" }));
+
+    await waitFor(() => {
+      expect(executeRoutineDdl).toHaveBeenCalledTimes(1);
+    });
+    const firstArg = executeRoutineDdl.mock.calls[0]?.[0] as {
+      action?: { kind?: string; routineKind?: string; schema?: string; name?: string; comment?: string };
+    } | undefined;
+    expect(firstArg?.action).toMatchObject({
+      kind: "alterCharacteristics",
+      routineKind: "procedure",
+      schema: "shop",
+      name: "reconcile_orders",
+      comment: "Updated reconciliation",
+    });
+    expect(screen.getByText(/characteristics updated via ALTER \(grants preserved\)/i)).toBeVisible();
+
+    // 2. Body edit -> MySQL DROP + CREATE rebuild requires grants checkbox AND typed routine name on PROD,
+    // and surfaces backend grant-loss warning banner with warning tone instead of plain green updated banner.
+    executeRoutineDdl.mockResolvedValueOnce({
+      kind: "refreshed",
+      capture: {
+        snapshot: { ...mysqlSnapshot, id: "snap-mysql-r3" },
+        stored: true,
+        changeSet: null,
+      },
+      warnings: [
+        "MySQL rebuilt procedure `shop`.`reconcile_orders` via DROP + CREATE, which revokes routine-level grants. Re-apply EXECUTE / ALTER ROUTINE privileges as needed.",
+      ],
+    });
+
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: view.state.doc.toString().replace("SELECT COUNT(*) FROM orders;", "SELECT 42;"),
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Routine" }));
+    const replaceDialog = screen.getByRole("region", { name: "Update Procedure" });
+    const confirmBtn = within(replaceDialog).getByRole("button", { name: "Confirm & Execute" });
+    expect(confirmBtn).toBeDisabled();
+
+    // Typing name alone is not enough without acknowledging grant loss.
+    fireEvent.change(within(replaceDialog).getByLabelText(/Type the routine name/i), {
+      target: { value: "reconcile_orders" },
+    });
+    expect(confirmBtn).toBeDisabled();
+
+    // Acknowledging routine-level grant loss unlocks Confirm.
+    fireEvent.click(within(replaceDialog).getByLabelText(/drops routine-level EXECUTE/i));
+    expect(confirmBtn).toBeEnabled();
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(executeRoutineDdl).toHaveBeenCalledTimes(2);
+    });
+    const warningBanner = screen.getByText(/revokes routine-level grants/i).closest(".obj-designer-banner");
+    expect(warningBanner).toHaveAttribute("data-tone", "warning");
+  });
 });

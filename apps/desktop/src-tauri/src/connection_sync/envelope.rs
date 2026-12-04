@@ -29,15 +29,51 @@ pub(super) const ENVELOPE_VERSION: u8 = 2;
 pub(super) const MANIFEST_MAGIC: &[u8] = b"NODAL-SYNC-MANIFEST";
 pub(super) const DELTA_MAGIC: &[u8] = b"NODAL-SYNC-DELTA";
 pub(super) const CHECKPOINT_MAGIC: &[u8] = b"NODAL-SYNC-CKPT";
+pub(super) const LEGACY_LIBRARY_MAGIC: &[u8] = b"NODAL-LIBRARY";
+pub(super) const LEGACY_REVISION_MAGIC: &[u8] = b"NODAL-REVISION";
+pub(super) const LEGACY_EXTRA_REVISION_MAGIC: &[u8] = b"NODAL-EXTRA-REV";
+pub(super) const LEGACY_VERSION: u8 = 1;
 
 pub(super) const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 pub(super) const MAX_DELTA_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_LEGACY_REVISION_BYTES: usize = 64 * 1024;
+pub(super) const MAX_LEGACY_EXTRA_REVISION_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_FILES_PER_CYCLE: usize = 500;
 pub(super) const COMPACT_DELTA_COUNT_THRESHOLD: usize = 120;
 pub(super) const COMPACT_DELTA_BYTES_THRESHOLD: u64 = 4 * 1024 * 1024;
 pub(super) const GC_GRACE_SECS: u64 = 24 * 60 * 60;
 pub(super) const TOMBSTONE_RETENTION_DAYS: i64 = 90;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyLibrary {
+    pub id: Uuid,
+    pub key: [u8; 32],
+}
+
+impl Drop for LegacyLibrary {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LegacyRevisionFileEntry {
+    pub library_id: Uuid,
+    pub revision_id: Uuid,
+    pub server_scoped: bool,
+    pub path: PathBuf,
+    pub evicted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LegacyExtraRevisionFileEntry {
+    pub library_id: Uuid,
+    pub revision_id: Uuid,
+    pub path: PathBuf,
+    pub evicted: bool,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,6 +115,10 @@ pub(super) struct BatchFileEntry {
 pub(super) struct FolderCatalog {
     pub root: PathBuf,
     pub libraries: BTreeSet<Uuid>,
+    pub legacy_libraries: BTreeSet<Uuid>,
+    pub legacy_library_files: BTreeMap<Uuid, (PathBuf, bool)>,
+    pub legacy_revisions: BTreeMap<Uuid, Vec<LegacyRevisionFileEntry>>,
+    pub legacy_extra_revisions: BTreeMap<Uuid, Vec<LegacyExtraRevisionFileEntry>>,
     pub manifests: BTreeMap<Uuid, Vec<ManifestEntry>>,
     pub deltas: BTreeMap<Uuid, Vec<BatchFileEntry>>,
     pub checkpoints: BTreeMap<Uuid, Vec<BatchFileEntry>>,
@@ -205,6 +245,16 @@ fn parse_batch_stem(stem: &str, prefix: &str) -> Option<(Uuid, u32, HlcTimestamp
     Some((lib, epoch, hlc, id))
 }
 
+fn parse_legacy_library_stem(stem: &str) -> Option<Uuid> {
+    exact_uuid(stem.strip_prefix("library-")?)
+}
+
+fn parse_legacy_pair_stem(stem: &str, prefix: &str) -> Option<(Uuid, Uuid)> {
+    let rest = stem.strip_prefix(prefix)?;
+    let (lib_raw, rev_raw) = rest.split_once('-')?;
+    Some((exact_uuid(lib_raw)?, exact_uuid(rev_raw)?))
+}
+
 fn resolve_library_root(path: &Path) -> PathBuf {
     if path.file_name().is_some_and(|name| name == LIBRARY_DIR) {
         path.to_path_buf()
@@ -214,6 +264,7 @@ fn resolve_library_root(path: &Path) -> PathBuf {
 }
 
 /// Scans the sync directory without crashing on iCloud/Google Drive conflict copies.
+#[allow(clippy::too_many_lines)]
 pub(super) fn scan_directory(path: &Path) -> Result<FolderCatalog, SyncError> {
     if !path.is_dir() {
         return Err(SyncError::CannotRead);
@@ -301,6 +352,62 @@ pub(super) fn scan_directory(path: &Path) -> Result<FolderCatalog, SyncError> {
                     path: logical_path,
                     evicted,
                     size,
+                });
+        } else if let Some(lib) = parse_legacy_library_stem(stem) {
+            catalog.legacy_libraries.insert(lib);
+            if evicted {
+                catalog.evicted_paths.push(logical_path.clone());
+            }
+            catalog
+                .legacy_library_files
+                .entry(lib)
+                .and_modify(|existing| {
+                    if existing.1 && !evicted {
+                        *existing = (logical_path.clone(), false);
+                    }
+                })
+                .or_insert((logical_path, evicted));
+        } else if let Some((lib, rev)) = parse_legacy_pair_stem(stem, "extra-revision-") {
+            if evicted {
+                catalog.evicted_paths.push(logical_path.clone());
+            }
+            catalog.legacy_extra_revisions.entry(lib).or_default().push(
+                LegacyExtraRevisionFileEntry {
+                    library_id: lib,
+                    revision_id: rev,
+                    path: logical_path,
+                    evicted,
+                },
+            );
+        } else if let Some((lib, rev)) = parse_legacy_pair_stem(stem, "server-revision-") {
+            if evicted {
+                catalog.evicted_paths.push(logical_path.clone());
+            }
+            catalog
+                .legacy_revisions
+                .entry(lib)
+                .or_default()
+                .push(LegacyRevisionFileEntry {
+                    library_id: lib,
+                    revision_id: rev,
+                    server_scoped: true,
+                    path: logical_path,
+                    evicted,
+                });
+        } else if let Some((lib, rev)) = parse_legacy_pair_stem(stem, "revision-") {
+            if evicted {
+                catalog.evicted_paths.push(logical_path.clone());
+            }
+            catalog
+                .legacy_revisions
+                .entry(lib)
+                .or_default()
+                .push(LegacyRevisionFileEntry {
+                    library_id: lib,
+                    revision_id: rev,
+                    server_scoped: false,
+                    path: logical_path,
+                    evicted,
                 });
         } else if stem.starts_with("delta-")
             || stem.starts_with("checkpoint-")
@@ -519,6 +626,68 @@ fn open_envelope<T: serde::de::DeserializeOwned>(
     Ok((header_item, decoded))
 }
 
+pub(super) fn delta_envelope_overhead() -> usize {
+    DELTA_MAGIC.len() + 1 + 16 + 4 + 16 + NONCE_LEN + aead::MAX_TAG_LEN
+}
+
+pub(super) fn open_legacy_library(
+    bytes: &[u8],
+    passphrase: &str,
+    expected_library: Uuid,
+) -> Result<LegacyLibrary, SyncError> {
+    let lib: LegacyLibrary = open_password(LEGACY_LIBRARY_MAGIC, bytes, passphrase)?;
+    if lib.id != expected_library {
+        return Err(SyncError::InvalidFile);
+    }
+    Ok(lib)
+}
+
+pub(super) fn open_legacy_revision_raw<T: serde::de::DeserializeOwned>(
+    magic: &[u8],
+    file: &[u8],
+    key: &[u8; 32],
+) -> Result<T, SyncError> {
+    let prefix = magic.len() + 1;
+    let header_len = prefix + NONCE_LEN;
+    if file.len() < header_len + aead::MAX_TAG_LEN || !file.starts_with(magic) {
+        return Err(SyncError::InvalidFile);
+    }
+    if file[prefix - 1] != LEGACY_VERSION {
+        return Err(SyncError::UnsupportedVersion);
+    }
+    let (header, payload) = file.split_at(header_len);
+    open_payload(&aead_key(key), header, &header[prefix..], payload)
+}
+
+#[cfg(test)]
+pub(super) fn seal_legacy_library(
+    lib: &LegacyLibrary,
+    passphrase: &str,
+) -> Result<Vec<u8>, SyncError> {
+    seal_password(LEGACY_LIBRARY_MAGIC, LEGACY_VERSION, lib, passphrase)
+}
+
+#[cfg(test)]
+pub(super) fn seal_legacy_revision_raw<T: Serialize>(
+    magic: &[u8],
+    data: &T,
+    key: &[u8; 32],
+    max_bytes: usize,
+) -> Result<Vec<u8>, SyncError> {
+    let mut nonce = [0_u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| SyncError::Unavailable)?;
+    let mut header = magic.to_vec();
+    header.push(LEGACY_VERSION);
+    header.extend_from_slice(&nonce);
+    let payload = Zeroizing::new(serde_json::to_vec(data).map_err(|_| SyncError::Unavailable)?);
+    if header.len() + payload.len() + aead::MAX_TAG_LEN > max_bytes {
+        return Err(SyncError::TooLarge);
+    }
+    seal_payload(&aead_key(key), header, &nonce, payload)
+}
+
 pub(super) fn seal_delta(batch: &DeltaBatch, key: &[u8; 32]) -> Result<Vec<u8>, SyncError> {
     seal_envelope(
         DELTA_MAGIC,
@@ -709,30 +878,37 @@ pub(super) fn gc_superseded_manifests(
     }
 }
 
-/// Removes all files belonging to epochs strictly older than `active_epoch` after key rotation.
-pub(super) fn gc_old_epochs(catalog: &FolderCatalog, library_id: Uuid, active_epoch: u32) {
+/// Removes superseded manifests and ONLY the specific old-epoch delta, checkpoint, and conflict-copy
+/// files proven to have been absorbed into the new epoch checkpoint. Never deletes late-arriving
+/// old-epoch files or unabsorbed/active-epoch conflict copies.
+pub(super) fn gc_old_epochs(
+    catalog: &FolderCatalog,
+    library_id: Uuid,
+    active_epoch: u32,
+    absorbed_deltas: &BTreeSet<Uuid>,
+    absorbed_checkpoints: &BTreeSet<Uuid>,
+    absorbed_conflict_copies: &BTreeSet<PathBuf>,
+) {
     for entry in catalog.manifests.get(&library_id).into_iter().flatten() {
         if entry.key_epoch < active_epoch {
             let _ = fs::remove_file(&entry.path);
         }
     }
     for entry in catalog.deltas.get(&library_id).into_iter().flatten() {
-        if entry.key_epoch < active_epoch {
+        if entry.key_epoch < active_epoch && absorbed_deltas.contains(&entry.id) && !entry.evicted {
             let _ = fs::remove_file(&entry.path);
         }
     }
     for entry in catalog.checkpoints.get(&library_id).into_iter().flatten() {
-        if entry.key_epoch < active_epoch {
+        if entry.key_epoch < active_epoch
+            && absorbed_checkpoints.contains(&entry.id)
+            && !entry.evicted
+        {
             let _ = fs::remove_file(&entry.path);
         }
     }
-    let lib_tag = library_id.simple().to_string();
     for copy in &catalog.conflict_copies {
-        if copy
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains(&lib_tag))
-        {
+        if absorbed_conflict_copies.contains(copy) {
             let _ = fs::remove_file(copy);
         }
     }

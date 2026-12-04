@@ -74,6 +74,7 @@ pub enum SyncError {
     Offline,
     Paused,
     KeyRotationRequired,
+    LegacyUpgradeRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

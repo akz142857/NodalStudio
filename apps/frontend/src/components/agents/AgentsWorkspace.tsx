@@ -229,6 +229,8 @@ export function AgentsWorkspace({
   terminalSettings,
   codeNavigation,
   offlineMode = false,
+  remoteAiAllowed = true,
+  databaseRemoteAiAllowed = true,
   allowFinder = false,
   allowFinderReveal = allowFinder,
   visible = true,
@@ -258,6 +260,8 @@ export function AgentsWorkspace({
   terminalSettings?: TerminalSettings;
   codeNavigation?: TerminalCodeNavigation;
   offlineMode?: boolean;
+  remoteAiAllowed?: boolean;
+  databaseRemoteAiAllowed?: boolean;
   allowFinder?: boolean;
   allowFinderReveal?: boolean;
   visible?: boolean;
@@ -309,6 +313,7 @@ export function AgentsWorkspace({
   const liveTurnThinkingByRequestIdRef = useRef<Record<string, string>>({});
   const liveTurnToolsByRequestIdRef = useRef<Record<string, string[]>>({});
   const delegatedRunByRequestIdRef = useRef<Record<string, AgentRunRecord>>({});
+  const liveTurnScopeByRequestIdRef = useRef<Record<string, string>>({});
   const [orchestratorMode, setOrchestratorMode] = useState<OrchestratorMode>(
     () => loadLeadOrchestratorPrefs().mode,
   );
@@ -685,8 +690,10 @@ export function AgentsWorkspace({
             : translate("agentsWorkspace.orchestrator.modeReadOnly");
         const leadName = leadLabelRef.current || translate("agentsWorkspace.leadAgent");
         const delegatedPrompt = `[${translate("agentsWorkspace.orchestrator.delegatedFrom", { lead: leadName })} · ${modeTag}] ${ev.title ?? ""}\n\n${ev.goal ?? ""}`.trim();
-        const scopeKey = workspaceScopeKeyRef.current;
-        const sessionToolKey = `${scopeKey}:${roleId}:${tool}`;
+        const eventScopeKey = ev.worktreePath !== undefined
+          ? `${ev.repoKey}:${ev.worktreePath}`
+          : workspaceScopeKeyRef.current;
+        const sessionToolKey = `${eventScopeKey}:${roleId}:${tool}`;
         const initialRun: AgentRunRecord = {
           id: runId,
           repoKey: ev.repoKey,
@@ -713,6 +720,7 @@ export function AgentsWorkspace({
           completedAt: null,
         };
         delegatedRunByRequestIdRef.current[reqId] = initialRun;
+        liveTurnScopeByRequestIdRef.current[reqId] = eventScopeKey;
         liveTurnTextByRequestIdRef.current[reqId] = "";
         liveTurnThinkingByRequestIdRef.current[reqId] = "";
         liveTurnToolsByRequestIdRef.current[reqId] = [];
@@ -722,7 +730,7 @@ export function AgentsWorkspace({
             requestId: reqId,
             runId,
             repoKey: ev.repoKey,
-            workspaceScopeKey: scopeKey,
+            workspaceScopeKey: eventScopeKey,
             sessionId: roleId,
             sessionToolKey,
             tool,
@@ -737,7 +745,9 @@ export function AgentsWorkspace({
       } else if (ev.kind === "delegation_completed" && ev.requestId) {
         const reqId = ev.requestId;
         const existingRun = delegatedRunByRequestIdRef.current[reqId];
+        const existingTurnScopeKey = liveTurnScopeByRequestIdRef.current[reqId];
         delete delegatedRunByRequestIdRef.current[reqId];
+        delete liveTurnScopeByRequestIdRef.current[reqId];
         const streamedText = liveTurnTextByRequestIdRef.current[reqId] ?? "";
         const streamedThinking = (liveTurnThinkingByRequestIdRef.current[reqId] ?? "").trim() || null;
         const streamedTools = liveTurnToolsByRequestIdRef.current[reqId] ?? [];
@@ -753,7 +763,10 @@ export function AgentsWorkspace({
         });
 
         if (ev.providerSessionId && ev.targetRoleId && ev.targetTool) {
-          const toolKey = `${workspaceScopeKeyRef.current}:${ev.targetRoleId}:${ev.targetTool}`;
+          const eventScopeKey = ev.worktreePath !== undefined
+            ? `${ev.repoKey}:${ev.worktreePath}`
+            : (existingTurnScopeKey ?? workspaceScopeKeyRef.current);
+          const toolKey = `${eventScopeKey}:${ev.targetRoleId}:${ev.targetTool}`;
           const sid = ev.providerSessionId;
           setProviderSessionIdBySession((stored) => {
             if (stored[toolKey] === sid) return stored;
@@ -1063,23 +1076,76 @@ export function AgentsWorkspace({
       answer: answer ?? null,
     });
     if (!ok) {
-      showToast(t("agentsWorkspace.orchestrator.decisionAnswered"), "ok");
+      setOrchestrationByRepo((prev) => {
+        const current = prev[repoKey];
+        if (!current) return prev;
+        const expiredDecision = current.decisions.find((d) => d.decisionId === decisionId);
+        const nextDecisions = current.decisions.map((d) => (
+          d.decisionId === decisionId
+            ? { ...d, resolved: true, approved: false, answer: d.answer ?? null }
+            : d
+        ));
+        const nextPlansById = { ...current.plansById };
+        if (expiredDecision?.planId) {
+          const affected = nextPlansById[expiredDecision.planId];
+          if (affected && affected.status === "awaiting_approval") {
+            nextPlansById[expiredDecision.planId] = {
+              ...affected,
+              status: "interrupted",
+            };
+          }
+        }
+        const next = {
+          ...prev,
+          [repoKey]: {
+            ...current,
+            plansById: nextPlansById,
+            decisions: nextDecisions,
+          },
+        };
+        saveStoredOrchestrationByRepo(next);
+        return next;
+      });
+      showToast(t("agentsWorkspace.orchestrator.decisionExpired"), "error");
     }
-  }, [showToast, t]);
+  }, [repoKey, showToast, t]);
+
+  const remoteAiBlocked = offlineMode || !remoteAiAllowed;
+  const dbContextAllowed = !remoteAiBlocked && databaseRemoteAiAllowed;
+  const remoteAiBlockMessage = remoteAiBlocked
+    ? (offlineMode
+      ? t("settings.modelConnections.offlineWarning")
+      : t("agentsWorkspace.remoteAiBlockedPolicy"))
+    : "";
+  const dbContextBlockedReason = remoteAiBlocked
+    ? remoteAiBlockMessage
+    : (!databaseRemoteAiAllowed ? t("agentsWorkspace.dbContextRemoteAiBlocked") : null);
 
   const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
   const localContextEnabled = Boolean(localAdaptationEnabled && isLatestSnapshot && !historyPreview);
   const localContext = useLocalContextSummary(snapshot, localContextEnabled);
 
   const compiledDbContext = useMemo(
-    () => compileAgentDatabaseContext({
-      snapshot,
-      semantics,
-      ontologyDefinitions,
-      selection: dbSelection,
-      localContext,
-    }),
-    [dbSelection, localContext, ontologyDefinitions, semantics, snapshot],
+    () => (dbContextAllowed
+      ? compileAgentDatabaseContext({
+        snapshot,
+        semantics,
+        ontologyDefinitions,
+        selection: dbSelection,
+        localContext,
+      })
+      : {
+        markdown: "",
+        summary: [],
+        charCount: 0,
+        truncated: false,
+        selectedTableCount: 0,
+        localTableCount: 0,
+        localJoinCount: 0,
+        attachmentDetail: "",
+        logicalDatabaseName: logicalDbName,
+      }),
+    [dbContextAllowed, dbSelection, localContext, logicalDbName, ontologyDefinitions, semantics, snapshot],
   );
 
   const handleCopy = useCallback((text: string, notice?: string) => {
@@ -1103,7 +1169,7 @@ export function AgentsWorkspace({
       switchViewMode("chat");
       setDraftBySession((prev) => ({ ...prev, [targetSessionKey]: prompt }));
       setComposerFocusTick((n) => n + 1);
-      if (mountTableIds && mountTableIds.length > 0 && targetSourceId) {
+      if (dbContextAllowed && mountTableIds && mountTableIds.length > 0 && targetSourceId) {
         setInspectorTab("context");
         setDbSelectionBySource((prev) => {
           const current = prev[targetSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
@@ -1123,7 +1189,7 @@ export function AgentsWorkspace({
       }
       onConsumePromptRequest?.(id);
     });
-  }, [activeSessionKey, onConsumePromptRequest, promptRequest, showToast, snapshotSourceId, switchViewMode, waitingForProjectScope]);
+  }, [activeSessionKey, dbContextAllowed, onConsumePromptRequest, promptRequest, showToast, snapshotSourceId, switchViewMode, waitingForProjectScope]);
 
   const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }) => {
     if (!codeNavigation) return;
@@ -1418,8 +1484,8 @@ export function AgentsWorkspace({
     userMessage: string;
   }) {
     if (!activeWorktreePath) return;
-    if (offlineMode) {
-      showToast(t("settings.modelConnections.offlineWarning"), "error");
+    if (remoteAiBlocked) {
+      showToast(remoteAiBlockMessage, "error");
       return;
     }
     const cleanPrompt = params.userMessage.trim();
@@ -1520,6 +1586,9 @@ export function AgentsWorkspace({
         })
         : null;
 
+      const attachedDatabaseSourceId = compiledDbContext.markdown.trim() && snapshot?.sourceId
+        ? snapshot.sourceId
+        : null;
       const result = await runAgentCliTurn({
         requestId,
         tool: params.tool,
@@ -1527,6 +1596,7 @@ export function AgentsWorkspace({
         prompt: fullPrompt,
         providerSessionId: providerSessionIdBySession[sessionToolKey] ?? null,
         orchestration: orchestrationConfig,
+        attachedDatabaseSourceId,
       });
       if (result.providerSessionId) {
         setProviderSessionIdBySession((prev) => {
@@ -2385,7 +2455,13 @@ export function AgentsWorkspace({
                         <div className="agents-workspace-context-pills">
                           {compiledDbContext.markdown.trim() && (
                             <span className="agents-workspace-context-pill">
-                              {t("agentsWorkspace.dbContextMounted", { chars: compiledDbContext.charCount })}
+                              {compiledDbContext.logicalDatabaseName && compiledDbContext.attachmentDetail
+                                ? t("agentsWorkspace.dbContextMountedDetail", {
+                                  db: compiledDbContext.logicalDatabaseName,
+                                  details: compiledDbContext.attachmentDetail,
+                                  chars: compiledDbContext.charCount,
+                                })
+                                : t("agentsWorkspace.dbContextMounted", { chars: compiledDbContext.charCount })}
                             </span>
                           )}
                           {includeChangedSummary && changedPaths.length > 0 && (
@@ -2415,7 +2491,7 @@ export function AgentsWorkspace({
                           }
                           if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
-                            if (activeDraft.trim() && !activeSessionLiveTurn && !offlineMode) {
+                            if (activeDraft.trim() && !activeSessionLiveTurn && !remoteAiBlocked) {
                               void executeStreamingTurn({
                                 session: activeSession,
                                 tool: activeTool,
@@ -2434,9 +2510,9 @@ export function AgentsWorkspace({
                               onChange={handleChangeOrchestratorMode}
                             />
                           )}
-                          {offlineMode && (
+                          {remoteAiBlocked && (
                             <span className="agents-chat-sub-hint">
-                              {t("settings.modelConnections.offlineWarning")}
+                              {remoteAiBlockMessage}
                             </span>
                           )}
                         </div>
@@ -2461,7 +2537,7 @@ export function AgentsWorkspace({
                               type="button"
                               variant="primary"
                               size="small"
-                              disabled={offlineMode || Boolean(activeSessionLiveTurn) || !activeDraft.trim()}
+                              disabled={remoteAiBlocked || Boolean(activeSessionLiveTurn) || !activeDraft.trim()}
                               onClick={() => void executeStreamingTurn({
                                 session: activeSession,
                                 tool: activeTool,
@@ -2489,6 +2565,7 @@ export function AgentsWorkspace({
                     cwd={entry.cwd}
                     visible={isActiveTerminal}
                     offlineMode={offlineMode}
+                    remoteAiAllowed={remoteAiAllowed}
                     settings={terminalSettings}
                     colorMode={colorMode}
                     codeNavigation={codeNavigation}
@@ -2550,6 +2627,8 @@ export function AgentsWorkspace({
             localContext={localContext}
             compiledDbCharCount={compiledDbContext.charCount}
             compiledDbTruncated={compiledDbContext.truncated}
+            dbContextAllowed={dbContextAllowed}
+            dbContextBlockedReason={dbContextBlockedReason}
             projectName={projectName}
             worktreePath={activeWorktreePath}
             branchName={changesQuery.data?.git?.branch ?? null}

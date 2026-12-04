@@ -28,6 +28,7 @@ import {
   buildRoutineDdlInput,
   buildRoutineTemplate,
   deriveRoutineIdentityArguments,
+  detectMySqlCharacteristicOnlyEdit,
   formatRoutineDdl,
   parseRoutineHeader,
   splitRoutineKeyName,
@@ -127,6 +128,7 @@ export function RoutineConfirmDialog({
   const { t } = useI18n();
   const [typedName, setTypedName] = useState("");
   const [cascade, setCascade] = useState(action.kind === "drop" ? Boolean(action.cascade) : false);
+  const [grantsAcknowledged, setGrantsAcknowledged] = useState(false);
   const titleId = useId();
   const sqlPreviewLabelId = useId();
   const confirmInputId = useId();
@@ -140,18 +142,26 @@ export function RoutineConfirmDialog({
 
   const sqlPreview = useMemo(() => buildRoutineActionSql(dialect, effectiveAction), [dialect, effectiveAction]);
   const isDrop = effectiveAction.kind === "drop";
+  const isAlter = effectiveAction.kind === "alterCharacteristics";
+  const isMySqlReplace = dialect === "mySql" && effectiveAction.kind === "replace";
+  const isHighRisk = isDrop || isMySqlReplace;
   const isProd = environment === "production";
-  const requiresTypedName = isDrop && isProd;
+  const requiresTypedName = isProd && (isDrop || isMySqlReplace);
   const targetBaseName = splitRoutineKeyName(effectiveAction.name).baseName;
   const typedMatches = typedName.trim() === targetBaseName || typedName.trim() === effectiveAction.name;
-  const canConfirm = !busy && !readOnlyLock && (!requiresTypedName || typedMatches);
+  const canConfirm = !busy
+    && !readOnlyLock
+    && (!requiresTypedName || typedMatches)
+    && (!isMySqlReplace || grantsAcknowledged);
 
   const isProc = effectiveAction.routineKind === "procedure";
   const title = effectiveAction.kind === "create"
     ? t(isProc ? "routineDesigner.confirm.createProcedureTitle" : "routineDesigner.confirm.createFunctionTitle")
-    : effectiveAction.kind === "replace"
-      ? t(isProc ? "routineDesigner.confirm.replaceProcedureTitle" : "routineDesigner.confirm.replaceFunctionTitle")
-      : t(isProc ? "routineDesigner.confirm.dropProcedureTitle" : "routineDesigner.confirm.dropFunctionTitle");
+    : effectiveAction.kind === "alterCharacteristics"
+      ? t(isProc ? "routineDesigner.confirm.alterProcedureTitle" : "routineDesigner.confirm.alterFunctionTitle")
+      : effectiveAction.kind === "replace"
+        ? t(isProc ? "routineDesigner.confirm.replaceProcedureTitle" : "routineDesigner.confirm.replaceFunctionTitle")
+        : t(isProc ? "routineDesigner.confirm.dropProcedureTitle" : "routineDesigner.confirm.dropFunctionTitle");
 
   const qualifiedRoutineName = `${effectiveAction.schema}.${effectiveAction.name}`;
 
@@ -161,7 +171,7 @@ export function RoutineConfirmDialog({
         <section
           className="obj-confirm-dialog ds-surface"
           aria-labelledby={titleId}
-          data-danger={isDrop ? "true" : undefined}
+          data-danger={isHighRisk ? "true" : undefined}
           data-environment={environment || undefined}
         >
           <form
@@ -172,8 +182,8 @@ export function RoutineConfirmDialog({
             }}
           >
             <header className="obj-confirm-header">
-              <span className="obj-confirm-icon" data-danger={(isDrop || isProd) ? "true" : undefined} aria-hidden="true">
-                <ActionIcon name={isDrop || isProd ? "warning" : (isProc ? "procedure" : "function")} />
+              <span className="obj-confirm-icon" data-danger={(isHighRisk || isProd) ? "true" : undefined} aria-hidden="true">
+                <ActionIcon name={isHighRisk || isProd ? "warning" : (isProc ? "procedure" : "function")} />
               </span>
               <div className="obj-confirm-heading">
                 <div className="obj-confirm-title-row">
@@ -198,11 +208,28 @@ export function RoutineConfirmDialog({
                 <span>{t("routineDesigner.confirm.prodWarning")}</span>
               </div>
             ) : null}
-            {dialect === "mySql" && effectiveAction.kind === "replace" ? (
-              <div className="obj-designer-banner" data-tone="warning" role="status">
-                <ActionIcon name="warning" />
-                <span>{t("routineDesigner.confirm.mysqlImplicitCommitWarning")}</span>
+            {isAlter ? (
+              <div className="obj-designer-banner" data-tone="info" role="status">
+                <ActionIcon name="info" />
+                <span>{t("routineDesigner.confirm.mysqlAlterNotice")}</span>
               </div>
+            ) : null}
+            {isMySqlReplace ? (
+              <>
+                <div className="obj-designer-banner" data-tone="warning" role="alert">
+                  <ActionIcon name="warning" />
+                  <span>{t("routineDesigner.confirm.mysqlImplicitCommitWarning")}</span>
+                </div>
+                <label className="obj-hig-check">
+                  <input
+                    type="checkbox"
+                    checked={grantsAcknowledged}
+                    disabled={busy}
+                    onChange={(event) => setGrantsAcknowledged(event.target.checked)}
+                  />
+                  <span>{t("routineDesigner.confirm.mysqlGrantsAck")}</span>
+                </label>
+              </>
             ) : null}
             {dialect === "postgreSql" && effectiveAction.kind === "drop" ? (
               <label className="obj-hig-check">
@@ -222,7 +249,10 @@ export function RoutineConfirmDialog({
             {requiresTypedName ? (
               <div className="obj-confirm-prod-gate">
                 <label htmlFor={confirmInputId}>
-                  {t("routineDesigner.confirm.dropProdPrompt", { value0: targetBaseName })}
+                  {t(
+                    isDrop ? "routineDesigner.confirm.dropProdPrompt" : "routineDesigner.confirm.replaceProdPrompt",
+                    { value0: targetBaseName },
+                  )}
                 </label>
                 <input
                   id={confirmInputId}
@@ -248,7 +278,7 @@ export function RoutineConfirmDialog({
               </button>
               <button
                 type="submit"
-                className={isDrop ? "ds-danger" : "ds-primary"}
+                className={isHighRisk ? "ds-danger" : "ds-primary"}
                 disabled={!canConfirm}
               >
                 {busy
@@ -484,6 +514,13 @@ function NetworkRoutineDesigner({
     : draft.routineKind;
   const identityArgs = useMemo(() => deriveRoutineIdentityArguments(program), [program]);
 
+  const mysqlAlterPatch = useMemo(
+    () => (mode === "edit" && dialect === "mySql" && program
+      ? detectMySqlCharacteristicOnlyEdit(baseline.sql, draft.sql)
+      : undefined),
+    [baseline.sql, dialect, draft.sql, mode, program],
+  );
+
   const previewAction = useMemo<RoutineDdlAction>(() => {
     const targetName = mode === "edit" && program
       ? splitRoutineKeyName(program.key.name).baseName
@@ -498,6 +535,17 @@ function NetworkRoutineDesigner({
         ddlSql: draft.sql,
       };
     }
+    if (mysqlAlterPatch) {
+      return {
+        kind: "alterCharacteristics",
+        routineKind: effectiveKind,
+        schema: targetSchema,
+        name: targetName,
+        sqlSecurity: mysqlAlterPatch.sqlSecurity ?? null,
+        sqlDataAccess: mysqlAlterPatch.sqlDataAccess ?? null,
+        comment: mysqlAlterPatch.comment ?? null,
+      };
+    }
     return {
       kind: "replace",
       routineKind: effectiveKind,
@@ -506,7 +554,7 @@ function NetworkRoutineDesigner({
       existingSignature: dialect === "postgreSql" ? identityArgs : null,
       ddlSql: draft.sql,
     };
-  }, [dialect, draft.name, draft.schema, draft.sql, effectiveKind, identityArgs, mode, program]);
+  }, [dialect, draft.name, draft.schema, draft.sql, effectiveKind, identityArgs, mode, mysqlAlterPatch, program]);
 
   const previewSql = useMemo(() => buildRoutineActionSql(dialect, previewAction), [dialect, previewAction]);
 
@@ -604,10 +652,23 @@ function NetworkRoutineDesigner({
           setFeedback({ tone: "positive", message: t("routineDesigner.feedback.created", { value0: action.name }) });
           if (createdProgram) onRoutineCreated?.(createdKey, createdProgram);
           else onRoutineCreated?.(createdKey);
+        } else if (action.kind === "alterCharacteristics") {
+          setBaseline(draft);
+          onDirtyChange?.(false);
+          setFeedback({ tone: "positive", message: t("routineDesigner.feedback.altered", { value0: action.name }) });
         } else if (action.kind === "replace") {
           setBaseline(draft);
           onDirtyChange?.(false);
-          setFeedback({ tone: "positive", message: t("routineDesigner.feedback.saved", { value0: action.name }) });
+          if (receipt.warnings && receipt.warnings.length > 0) {
+            setFeedback({ tone: "warning", message: receipt.warnings.join(" ") });
+          } else if (dialect === "mySql" && receipt.warnings === undefined) {
+            setFeedback({
+              tone: "warning",
+              message: t("routineDesigner.feedback.mysqlReplacedVerifyGrants", { value0: action.name }),
+            });
+          } else {
+            setFeedback({ tone: "positive", message: t("routineDesigner.feedback.saved", { value0: action.name }) });
+          }
         } else if (action.kind === "drop") {
           onDirtyChange?.(false);
           setFeedback({ tone: "positive", message: t("routineDesigner.feedback.dropped", { value0: action.name }) });
@@ -776,7 +837,7 @@ function NetworkRoutineDesigner({
           {showMySqlReplaceInfo ? (
             <div className="obj-designer-banner" data-tone="info" role="status">
               <ActionIcon name="info" />
-              <span>{t("routineDesigner.mysqlReplaceInfo")}</span>
+              <span>{t(mysqlAlterPatch ? "routineDesigner.mysqlAlterInfo" : "routineDesigner.mysqlReplaceInfo")}</span>
             </div>
           ) : null}
           {feedback ? (

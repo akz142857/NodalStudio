@@ -708,6 +708,8 @@ pub struct EffectiveSettings {
     pub source: Option<DataSourceSettings>,
     pub project: Option<ProjectSettings>,
     pub managed: Vec<ManagedSetting>,
+    #[serde(default = "default_true")]
+    pub remote_ai_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -835,6 +837,7 @@ pub fn apply_policy(
     apply_settings_layers(app, source, None, policy)
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn apply_settings_layers(
     mut app: AppSettings,
     mut source: Option<DataSourceSettings>,
@@ -908,13 +911,18 @@ pub fn apply_settings_layers(
             "External update checks are not allowed.",
         );
     }
-    if let Some(settings) = &mut source {
-        if !policy.allow_remote_ai || app.privacy.offline_mode {
-            if settings.ai.provider != AiProviderKind::Offline {
-                settings.ai.enabled = false;
-            }
-            lock("ai.enabled", "Remote AI is disabled by privacy policy.");
+    let remote_ai_allowed = !app.privacy.offline_mode
+        && policy.allow_remote_ai
+        && project.as_ref().is_none_or(|p| p.allow_remote_ai);
+    if !policy.allow_remote_ai || app.privacy.offline_mode {
+        if let Some(settings) = &mut source
+            && settings.ai.provider != AiProviderKind::Offline
+        {
+            settings.ai.enabled = false;
         }
+        lock("ai.enabled", "Remote AI is disabled by privacy policy.");
+    }
+    if let Some(settings) = &mut source {
         if !policy.allow_cloud_sync || app.privacy.offline_mode {
             settings.cloud.enabled = false;
             lock("cloud.enabled", "Cloud sync is disabled by privacy policy.");
@@ -935,6 +943,7 @@ pub fn apply_settings_layers(
         source,
         project,
         managed,
+        remote_ai_allowed,
     }
 }
 
@@ -1334,6 +1343,62 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
         assert!(!round_tripped.privacy.local_semantic_search);
         assert!(round_tripped.validate().is_ok());
+    }
+
+    #[test]
+    fn remote_ai_policy_applies_without_source_and_deserializes_backward_compatibly() {
+        let org_blocked = apply_policy(
+            AppSettings::default(),
+            None,
+            &OrganizationPolicy {
+                source: "Corp Policy".into(),
+                allow_remote_ai: false,
+                ..OrganizationPolicy::default()
+            },
+        );
+        assert!(!org_blocked.remote_ai_allowed);
+        assert!(
+            org_blocked
+                .managed
+                .iter()
+                .any(|item| item.path == "ai.enabled" && item.source == "Corp Policy")
+        );
+
+        let offline_blocked = apply_policy(
+            AppSettings::default(),
+            None,
+            &OrganizationPolicy {
+                source: "Corp Policy".into(),
+                force_offline: true,
+                allow_remote_ai: true,
+                ..OrganizationPolicy::default()
+            },
+        );
+        assert!(!offline_blocked.remote_ai_allowed);
+        assert!(
+            offline_blocked
+                .managed
+                .iter()
+                .any(|item| item.path == "ai.enabled")
+        );
+
+        let mut project = ProjectSettings::defaults_for("proj-strict");
+        project.allow_remote_ai = false;
+        let project_blocked = apply_settings_layers(
+            AppSettings::default(),
+            None,
+            Some(project),
+            &OrganizationPolicy::default(),
+        );
+        assert!(!project_blocked.remote_ai_allowed);
+
+        let allowed = apply_policy(AppSettings::default(), None, &OrganizationPolicy::default());
+        assert!(allowed.remote_ai_allowed);
+
+        let mut legacy = serde_json::to_value(&allowed).unwrap();
+        legacy.as_object_mut().unwrap().remove("remoteAiAllowed");
+        let restored: EffectiveSettings = serde_json::from_value(legacy).unwrap();
+        assert!(restored.remote_ai_allowed);
     }
 }
 

@@ -3,7 +3,15 @@ import { terminalWrappedRowWidth } from "./terminal-paths";
 
 type Point = { row: number; column: number };
 type Anchor = { marker: IMarker; offset: number; invalid?: boolean };
-type Running = { prompt?: IMarker; start?: Anchor; cwd?: string; aid?: string; outputDiscarded?: boolean };
+type Segment = { start: Anchor; cwd?: string };
+type Running = {
+  prompt?: IMarker;
+  start?: Anchor;
+  segments: Segment[];
+  alternateCwd?: string;
+  aid?: string;
+  outputDiscarded?: boolean;
+};
 type Completed = Running & { start: Anchor; end: Anchor };
 type Direction = -1 | 1;
 
@@ -62,6 +70,9 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
   function disposeCommand(command: Running, end?: Anchor) {
     command.prompt?.dispose();
     command.start?.marker.dispose();
+    for (const segment of command.segments) {
+      if (segment.start !== command.start) segment.start.marker.dispose();
+    }
     end?.marker.dispose();
   }
 
@@ -107,7 +118,8 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       const cwd = candidate?.point.row === point.row && candidate.point.column === point.column ? candidate.path : undefined;
       candidate = undefined;
       resetNavigation();
-      running = { prompt, start, cwd, aid };
+      const segments: Segment[] = start ? [{ start, cwd }] : [];
+      running = { prompt, start, segments, alternateCwd: cwd, aid };
       prompt = undefined;
     } else if (event === "D" && running && (!aid || !running.aid || running.aid === aid)) {
       const value = args[0];
@@ -115,9 +127,21 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       if (exitValue && (!/^[0-9]{1,3}$/u.test(exitValue) || Number(exitValue) > 255)) return;
       const status = exitValue ? Number(exitValue) : undefined;
       const end = running.start && !running.start.marker.isDisposed && !running.outputDiscarded ? savePoint() : undefined;
-      lastCompleted = running.start && end ? { ...running, start: running.start, end } : undefined;
-      if (lastCompleted) completed.push(lastCompleted);
-      else disposeCommand(running, end);
+      if (running.start && end) {
+        const endPoint = locate(end);
+        const trailing = running.segments.at(-1);
+        const trailingPoint = trailing ? locate(trailing.start) : undefined;
+        if (running.segments.length >= 2 && endPoint && trailingPoint && at(trailingPoint) === at(endPoint)) {
+          // A directory change reported at the exact command end with zero output after it
+          // signals an unhooked `cd -q`; mark the preceding segment ambiguous while keeping earlier hooked segments.
+          running.segments[running.segments.length - 2].cwd = undefined;
+        }
+        lastCompleted = { ...running, start: running.start, end };
+        completed.push(lastCompleted);
+      } else {
+        lastCompleted = undefined;
+        disposeCommand(running, end);
+      }
       running = undefined;
       candidate = undefined;
       prune();
@@ -126,9 +150,30 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
   }
 
   function reportDirectory(path: string | undefined) {
-    // A compound command can cd before emitting paths. Its start directory is no longer sufficient.
-    if (running && running.cwd !== path) running.cwd = undefined;
+    if (term.buffer.active.type === "alternate") {
+      if (running) running.alternateCwd = path;
+      return;
+    }
     if (term.buffer.active.type !== "normal") return;
+    if (running) {
+      running.alternateCwd = path;
+      const latest = running.segments.at(-1);
+      if (!latest || latest.cwd !== path) {
+        const start = savePoint();
+        if (start) {
+          const prevPoint = latest && locate(latest.start);
+          const currPoint = locate(start);
+          if (latest && prevPoint && currPoint && at(prevPoint) === at(currPoint)) {
+            latest.cwd = path;
+            start.marker.dispose();
+          } else {
+            running.segments.push({ start, cwd: path });
+          }
+        } else if (latest) {
+          latest.cwd = undefined;
+        }
+      }
+    }
     candidate = path ? { path, point: cursor() } : undefined;
   }
 
@@ -143,9 +188,13 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       if (anchor?.marker.line === first && anchor.offset !== 0) anchor.invalid = true;
     };
     invalidate(running?.start);
+    if (running) {
+      for (const segment of running.segments) invalidate(segment.start);
+    }
     for (const command of completed) {
       invalidate(command.start);
       invalidate(command.end);
+      for (const segment of command.segments) invalidate(segment.start);
     }
   }
 
@@ -219,20 +268,46 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       }
       return output.join("");
     },
+    isAtPrompt: () => Boolean(prompt && !prompt.isDisposed && !running && term.buffer.active.type === "normal"),
     cwdAt(row: number, column: number, length: number) {
       if (term.buffer.active.type !== "normal") return;
       prune();
       const start = at({ row, column });
+      const end = start + length;
       for (let index = completed.length - 1; index >= 0; index -= 1) {
         const command = completed[index];
         const bounds = range(command);
-        if (bounds && start >= at(bounds.start) && start + length <= at(bounds.end)) return command.cwd;
+        if (!bounds || start < at(bounds.start) || end > at(bounds.end)) continue;
+        for (let segIndex = command.segments.length - 1; segIndex >= 0; segIndex -= 1) {
+          const from = locate(command.segments[segIndex].start);
+          const to = segIndex + 1 < command.segments.length
+            ? locate(command.segments[segIndex + 1].start)
+            : bounds.end;
+          if (!from || !to) continue;
+          if (at(from) < at(to) && start >= at(from) && end <= at(to)) {
+            return command.segments[segIndex].cwd;
+          }
+        }
+        return;
       }
     },
-    liveCwdAt(row: number, column: number) {
-      if (term.buffer.active.type === "alternate") return running?.cwd;
-      const start = running?.start && locate(running.start);
-      if (start && at({ row, column }) >= at(start)) return running?.cwd;
+    liveCwdAt(row: number, column: number, length = 0) {
+      if (term.buffer.active.type === "alternate") return running?.alternateCwd;
+      if (term.buffer.active.type !== "normal" || !running) return;
+      const start = at({ row, column });
+      const end = start + length;
+      for (let segIndex = running.segments.length - 1; segIndex >= 0; segIndex -= 1) {
+        const from = locate(running.segments[segIndex].start);
+        if (!from) continue;
+        if (segIndex + 1 < running.segments.length) {
+          const next = locate(running.segments[segIndex + 1].start);
+          if (!next) continue;
+          const within = length > 0 ? end <= at(next) : start < at(next);
+          if (start >= at(from) && within) return running.segments[segIndex].cwd;
+        } else if (start >= at(from)) {
+          return running.segments[segIndex].cwd;
+        }
+      }
     },
   };
 }

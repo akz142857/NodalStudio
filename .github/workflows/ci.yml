@@ -152,6 +152,11 @@ jobs:
           toolchain: 1.95.0
       - uses: swatinem/rust-cache@v2
       - run: pnpm install --frozen-lockfile
+      - name: Fetch Cargo dependencies and verify third-party notices
+        run: |
+          cargo fetch --locked
+          python3 -B Scripts/test_third_party_notices.py
+          python3 -B Scripts/generate_third_party_notices.py --check
       - name: Build unsigned macOS application bundle
         run: pnpm --filter @nodalstudio/desktop tauri build --config src-tauri/tauri.release.conf.json --bundles app
       - name: Verify application bundle

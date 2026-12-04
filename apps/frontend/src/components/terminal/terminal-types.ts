@@ -103,6 +103,7 @@ export interface TerminalPaneController {
   pasteText(text: string): void;
   pasteCommand?(command: string): boolean;
   isBracketedPasteEnabled?(): boolean;
+  isAtShellPrompt?(): boolean;
   selectAll(): void;
   openSearch(): void;
   getLastCommandOutput?(): string | undefined;

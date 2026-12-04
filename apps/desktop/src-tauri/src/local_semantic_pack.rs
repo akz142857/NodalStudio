@@ -1124,8 +1124,22 @@ async fn download_and_stage(
     .await
 }
 
+fn is_offline_now(
+    offline_mode: bool,
+    offline_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    offline_mode || offline_rx.is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_until_offline(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if rx.wait_for(|offline| *offline).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Core single-flight download + verify + atomic install + hot-reload pipeline.
 /// Never panics and never surfaces user-facing errors; falls back silently on any failure.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run_download_once(
     semantic_index: &LocalSemanticIndex,
     manifest_url: &str,
@@ -1134,7 +1148,30 @@ pub(crate) async fn run_download_once(
     force_redownload: bool,
     on_status_change: impl Fn(SemanticIndexStatus) + Send + Sync,
 ) -> DownloadOutcome {
-    if !enabled || offline_mode {
+    run_download_once_with_offline(
+        semantic_index,
+        manifest_url,
+        enabled,
+        offline_mode,
+        force_redownload,
+        None,
+        on_status_change,
+    )
+    .await
+}
+
+/// Core single-flight download pipeline that also observes live offline-mode toggles via
+/// `offline_rx`, cancelling in-flight requests and preventing activation immediately when offline.
+pub(crate) async fn run_download_once_with_offline(
+    semantic_index: &LocalSemanticIndex,
+    manifest_url: &str,
+    enabled: bool,
+    offline_mode: bool,
+    force_redownload: bool,
+    offline_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    on_status_change: impl Fn(SemanticIndexStatus) + Send + Sync,
+) -> DownloadOutcome {
+    if !enabled || is_offline_now(offline_mode, offline_rx.as_ref()) {
         return DownloadOutcome::SkippedDisabledOrOffline;
     }
     let Some(_flight) = semantic_index.try_acquire_download_flight() else {
@@ -1146,21 +1183,30 @@ pub(crate) async fn run_download_once(
         enabled,
         offline_mode,
         force_redownload,
+        offline_rx,
         on_status_change,
     )
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_download_holding_flight(
     semantic_index: &LocalSemanticIndex,
     manifest_url: &str,
     enabled: bool,
     offline_mode: bool,
     force_redownload: bool,
+    mut offline_rx: Option<tokio::sync::watch::Receiver<bool>>,
     on_status_change: impl Fn(SemanticIndexStatus) + Send + Sync,
 ) -> DownloadOutcome {
-    if !enabled || offline_mode || semantic_index.generation().is_none() {
+    if !enabled
+        || is_offline_now(offline_mode, offline_rx.as_ref())
+        || semantic_index.generation().is_none()
+    {
         restore_non_downloading_state(semantic_index, false);
+        if force_redownload {
+            on_status_change(semantic_index.status().await);
+        }
         return DownloadOutcome::SkippedDisabledOrOffline;
     }
     if !force_redownload {
@@ -1180,12 +1226,35 @@ async fn run_download_holding_flight(
     on_status_change(progress_status.clone());
 
     let packs_dir = semantic_index.packs_dir().to_path_buf();
-    let staged = download_and_stage(&packs_dir, manifest_url, |progress| {
-        semantic_index.set_download_state(PackDownloadState::Downloading { progress });
-        progress_status.download_progress = Some(progress);
-        on_status_change(progress_status.clone());
-    })
-    .await;
+    let staged = if let Some(rx) = offline_rx.as_mut() {
+        let download_fut = download_and_stage(&packs_dir, manifest_url, |progress| {
+            semantic_index.set_download_state(PackDownloadState::Downloading { progress });
+            progress_status.download_progress = Some(progress);
+            on_status_change(progress_status.clone());
+        });
+        tokio::select! {
+            biased;
+            () = wait_until_offline(rx) => {
+                restore_non_downloading_state(semantic_index, false);
+                on_status_change(semantic_index.status().await);
+                return DownloadOutcome::SkippedDisabledOrOffline;
+            }
+            result = download_fut => result,
+        }
+    } else {
+        download_and_stage(&packs_dir, manifest_url, |progress| {
+            semantic_index.set_download_state(PackDownloadState::Downloading { progress });
+            progress_status.download_progress = Some(progress);
+            on_status_change(progress_status.clone());
+        })
+        .await
+    };
+
+    if is_offline_now(offline_mode, offline_rx.as_ref()) {
+        restore_non_downloading_state(semantic_index, false);
+        on_status_change(semantic_index.status().await);
+        return DownloadOutcome::SkippedDisabledOrOffline;
+    }
 
     let Ok(mut guard) = staged else {
         restore_non_downloading_state(semantic_index, true);
@@ -1193,7 +1262,8 @@ async fn run_download_holding_flight(
         return DownloadOutcome::Fallback;
     };
 
-    // Re-check invariants right before activating so a concurrent uninstall or disable wins cleanly.
+    // Re-check invariants right before activating so a concurrent offline toggle, uninstall,
+    // or disable wins cleanly.
     if semantic_index.pack_epoch() != start_epoch
         || semantic_index.generation().is_none()
         || (!force_redownload && semantic_index.is_uninstalled_marked())
@@ -1203,28 +1273,50 @@ async fn run_download_holding_flight(
         return DownloadOutcome::SkippedUninstalled;
     }
 
+    #[allow(clippy::items_after_statements)]
+    enum SwapOutcome {
+        Swapped,
+        CancelledOffline,
+        CancelledUninstalled,
+        Failed,
+    }
+
     let active_dir = active_pack_dir(&packs_dir);
-    let swap_result = {
+    let swap_outcome = {
         let _mutation = semantic_index.lock().await;
-        if semantic_index.pack_epoch() != start_epoch
+        if is_offline_now(offline_mode, offline_rx.as_ref()) {
+            SwapOutcome::CancelledOffline
+        } else if semantic_index.pack_epoch() != start_epoch
             || semantic_index.generation().is_none()
             || (!force_redownload && semantic_index.is_uninstalled_marked())
         {
-            Err("cancelled")
+            SwapOutcome::CancelledUninstalled
+        } else if atomic_swap_dir(&guard.path, &active_dir, &packs_dir).is_ok() {
+            guard.disarm();
+            remove_uninstalled_marker(&packs_dir);
+            SwapOutcome::Swapped
         } else {
-            let res = atomic_swap_dir(&guard.path, &active_dir, &packs_dir);
-            if res.is_ok() {
-                guard.disarm();
-                remove_uninstalled_marker(&packs_dir);
-            }
-            res
+            SwapOutcome::Failed
         }
     };
 
-    if swap_result.is_err() {
-        restore_non_downloading_state(semantic_index, true);
-        on_status_change(semantic_index.status().await);
-        return DownloadOutcome::Fallback;
+    match swap_outcome {
+        SwapOutcome::Swapped => {}
+        SwapOutcome::CancelledOffline => {
+            restore_non_downloading_state(semantic_index, false);
+            on_status_change(semantic_index.status().await);
+            return DownloadOutcome::SkippedDisabledOrOffline;
+        }
+        SwapOutcome::CancelledUninstalled => {
+            restore_non_downloading_state(semantic_index, false);
+            on_status_change(semantic_index.status().await);
+            return DownloadOutcome::SkippedUninstalled;
+        }
+        SwapOutcome::Failed => {
+            restore_non_downloading_state(semantic_index, true);
+            on_status_change(semantic_index.status().await);
+            return DownloadOutcome::Fallback;
+        }
     }
 
     if !semantic_index.reload_pack().await {
@@ -1270,14 +1362,18 @@ pub(crate) fn start_background_download(app: tauri::AppHandle) {
         if !enabled || offline_mode {
             return;
         }
+        let offline_rx = app
+            .try_state::<AppState>()
+            .map(|state| state.subscribe_offline());
         let manifest_url = resolve_manifest_url();
         let emit_app = app.clone();
-        let _ = run_download_once(
+        let _ = run_download_once_with_offline(
             &semantic_index,
             &manifest_url,
             enabled,
             offline_mode,
             false,
+            offline_rx,
             move |status| {
                 let _ = emit_app.emit(STATUS_CHANGED_EVENT, status);
             },
@@ -1296,14 +1392,18 @@ pub(crate) fn trigger_background_download(app: tauri::AppHandle) {
         if !enabled || offline_mode {
             return;
         }
+        let offline_rx = app
+            .try_state::<AppState>()
+            .map(|state| state.subscribe_offline());
         let manifest_url = resolve_manifest_url();
         let emit_app = app.clone();
-        let _ = run_download_once(
+        let _ = run_download_once_with_offline(
             &semantic_index,
             &manifest_url,
             enabled,
             offline_mode,
             false,
+            offline_rx,
             move |status| {
                 let _ = emit_app.emit(STATUS_CHANGED_EVENT, status);
             },
@@ -1327,6 +1427,9 @@ pub(crate) fn trigger_forced_redownload(app: tauri::AppHandle) {
             return;
         };
         let (enabled, offline_mode) = read_effective_privacy(&app).await;
+        let offline_rx = app
+            .try_state::<AppState>()
+            .map(|state| state.subscribe_offline());
         let manifest_url = resolve_manifest_url();
         let emit_app = app.clone();
         let _ = run_download_holding_flight(
@@ -1335,6 +1438,7 @@ pub(crate) fn trigger_forced_redownload(app: tauri::AppHandle) {
             enabled,
             offline_mode,
             true,
+            offline_rx,
             move |status| {
                 let _ = emit_app.emit(STATUS_CHANGED_EVENT, status);
             },
@@ -2377,5 +2481,129 @@ mod tests {
 
         primary_server.abort();
         mirror_server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn toggling_offline_mid_download_cancels_in_flight_and_prevents_subsequent_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_hits = Arc::new(AtomicUsize::new(0));
+        let manifest_hits = Arc::new(AtomicUsize::new(0));
+        let manifest_entered = Arc::new(tokio::sync::Notify::new());
+        let manifest_entered_clone = Arc::clone(&manifest_entered);
+        let manifest_hits_clone = Arc::clone(&manifest_hits);
+        let pack_hits_clone = Arc::clone(&pack_hits);
+
+        let bundle = sample_bundle("offline-cancel-v1");
+        let pack_body = serde_json::to_string(&bundle).unwrap();
+        let pack_sha = hex::encode(Sha256::digest(pack_body.as_bytes()));
+        let manifest_body = serde_json::to_string(&SemanticPackManifest {
+            format_version: FORMAT_VERSION,
+            model_id: "offline-cancel-v1".into(),
+            version: "2.0.0".into(),
+            sha256: pack_sha,
+            bytes: pack_body.len() as u64,
+            download_url: None,
+            clusters_file: Some("pack.json".into()),
+        })
+        .unwrap();
+
+        // Manifest endpoint pauses long enough for offline mode to flip while in-flight,
+        // proving the active HTTP request is cancelled and pack.json is NEVER requested.
+        let app = Router::new()
+            .route(
+                "/manifest.json",
+                get(move || {
+                    let entered = Arc::clone(&manifest_entered_clone);
+                    let hits = Arc::clone(&manifest_hits_clone);
+                    let body = manifest_body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        (StatusCode::OK, [("content-type", "application/json")], body)
+                    }
+                }),
+            )
+            .route(
+                "/pack.json",
+                get(move || {
+                    let hits = Arc::clone(&pack_hits_clone);
+                    let body = pack_body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, [("content-type", "application/json")], body)
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let index = Arc::new(LocalSemanticIndex::new(dir.path(), true));
+        let (offline_tx, offline_rx) = tokio::sync::watch::channel(false);
+        let idx_clone = Arc::clone(&index);
+        let url = format!("http://{addr}/manifest.json");
+        let dl_task = tokio::spawn(async move {
+            run_download_once_with_offline(
+                &idx_clone,
+                &url,
+                true,
+                false,
+                false,
+                Some(offline_rx),
+                |_| {},
+            )
+            .await
+        });
+
+        // Wait until the manifest request is in flight, then toggle offline immediately.
+        tokio::time::timeout(Duration::from_secs(2), manifest_entered.notified())
+            .await
+            .expect("download should start requesting manifest");
+        offline_tx.send(true).unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), dl_task)
+            .await
+            .expect("download should cancel promptly when toggled offline")
+            .unwrap();
+        assert_eq!(outcome, DownloadOutcome::SkippedDisabledOrOffline);
+        assert_eq!(manifest_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pack_hits.load(Ordering::SeqCst),
+            0,
+            "subsequent pack.json request must NEVER be made after going offline"
+        );
+        assert!(!active_pack_dir(&dir.path().join(PACKS_DIR_NAME)).exists());
+        assert_eq!(
+            index.download_state(),
+            PackDownloadState::Idle,
+            "cancelling on offline must restore clean PackDownloadState::Idle, NOT Fallback"
+        );
+        // When the pack was previously uninstalled and a forced redownload is cancelled on offline,
+        // `status().pack_state` must remain NotInstalled rather than switching to BuiltinFallback.
+        write_uninstalled_marker(&dir.path().join(PACKS_DIR_NAME)).unwrap();
+        let (offline_sender_uninstalled, offline_watch_uninstalled) =
+            tokio::sync::watch::channel(true);
+        let outcome2 = run_download_once_with_offline(
+            &index,
+            &format!("http://{addr}/manifest.json"),
+            true,
+            false,
+            true,
+            Some(offline_watch_uninstalled),
+            |_| {},
+        )
+        .await;
+        drop(offline_sender_uninstalled);
+        assert_eq!(outcome2, DownloadOutcome::SkippedDisabledOrOffline);
+        assert_eq!(index.download_state(), PackDownloadState::Idle);
+        assert_eq!(
+            index.status().await.pack_state,
+            SemanticPackState::NotInstalled
+        );
+        server.abort();
     }
 }

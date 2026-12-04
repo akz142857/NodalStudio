@@ -13,7 +13,7 @@ use sqlparser::{
     dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect},
     parser::Parser,
 };
-use sqlx::{AssertSqlSafe, Connection as _, MySqlPool, PgPool};
+use sqlx::{AssertSqlSafe, Connection as _, MySqlPool, PgPool, Row as _};
 
 use crate::{
     guard::{validate_read_only_mysql, validate_read_only_postgres, validate_read_only_sqlite},
@@ -62,6 +62,9 @@ pub struct BuiltObjectDdl {
     /// (e.g., `PostgreSQL` `REFRESH MATERIALIZED VIEW CONCURRENTLY`).
     #[serde(default)]
     pub outside_transaction: bool,
+    /// Non-fatal post-execution warnings (e.g., `MySQL` routine-level grant loss reminders).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl BuiltObjectDdl {
@@ -185,6 +188,20 @@ pub enum RoutineDdlAction {
         #[serde(alias = "sql")]
         ddl_sql: String,
     },
+    /// Metadata-only `MySQL` `ALTER PROCEDURE` / `ALTER FUNCTION` that updates characteristics
+    /// (`SQL SECURITY`, data access, `COMMENT`) atomically while preserving routine-level grants.
+    #[serde(rename_all = "camelCase")]
+    AlterCharacteristics {
+        routine_kind: RoutineKind,
+        schema: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sql_security: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sql_data_access: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Drop {
         routine_kind: RoutineKind,
@@ -242,6 +259,7 @@ pub fn build_postgres_view_ddl(action: &ViewDdlAction) -> Result<BuiltObjectDdl,
                     }
                 ),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
         ViewDdlAction::RefreshMaterialized {
@@ -265,6 +283,7 @@ pub fn build_postgres_view_ddl(action: &ViewDdlAction) -> Result<BuiltObjectDdl,
                     if *concurrently { " concurrently" } else { "" }
                 ),
                 outside_transaction: *concurrently,
+                warnings: Vec::new(),
             })
         }
     }
@@ -371,6 +390,7 @@ fn build_pg_create_or_replace_view(
         risk_level: ObjectDdlRiskLevel::Medium,
         summary,
         outside_transaction: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -409,6 +429,7 @@ pub fn build_mysql_view_ddl(
                 risk_level: ObjectDdlRiskLevel::High,
                 summary: format!("Drop MySQL view {schema}.{name}"),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
         ViewDdlAction::RefreshMaterialized { .. } => Err(DdlError::Validation(
@@ -474,6 +495,7 @@ fn build_mysql_create_or_replace_view(
             spec.name
         ),
         outside_transaction: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -503,6 +525,7 @@ pub fn build_sqlite_view_ddl(action: &ViewDdlAction) -> Result<BuiltObjectDdl, D
                 risk_level: ObjectDdlRiskLevel::High,
                 summary: format!("Drop SQLite view main.{name}"),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
         ViewDdlAction::RefreshMaterialized { .. } => Err(DdlError::Validation(
@@ -537,6 +560,7 @@ fn build_sqlite_create_or_replace_view(
             spec.name
         ),
         outside_transaction: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -590,8 +614,13 @@ pub fn build_postgres_routine_ddl(action: &RoutineDdlAction) -> Result<BuiltObje
                     routine_kind.label()
                 ),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
+        RoutineDdlAction::AlterCharacteristics { .. } => Err(DdlError::Validation(
+            "PostgreSQL routines update atomically via CREATE OR REPLACE and do not use MySQL AlterCharacteristics."
+                .into(),
+        )),
         RoutineDdlAction::Drop {
             routine_kind,
             schema,
@@ -625,6 +654,7 @@ pub fn build_postgres_routine_ddl(action: &RoutineDdlAction) -> Result<BuiltObje
                     routine_kind.label()
                 ),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
     }
@@ -635,6 +665,7 @@ pub fn build_postgres_routine_ddl(action: &RoutineDdlAction) -> Result<BuiltObje
 /// # Errors
 /// Returns [`DdlError::Validation`] or [`DdlError::MySqlComment`] on invalid SQL, unbalanced
 /// compound blocks, multiple statements, executable comments, or cross-database targets.
+#[allow(clippy::too_many_lines)]
 pub fn build_mysql_routine_ddl(
     database: &str,
     action: &RoutineDdlAction,
@@ -663,6 +694,7 @@ pub fn build_mysql_routine_ddl(
                     routine_kind.label()
                 ),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
         RoutineDdlAction::Replace {
@@ -688,12 +720,66 @@ pub fn build_mysql_routine_ddl(
             );
             Ok(BuiltObjectDdl {
                 statements: vec![drop_stmt, statement],
-                risk_level: ObjectDdlRiskLevel::Medium,
+                // Rebuilding a MySQL routine requires DROP + CREATE with implicit commit and
+                // revokes routine-level EXECUTE / ALTER ROUTINE grants, so escalate to High.
+                risk_level: ObjectDdlRiskLevel::High,
                 summary: format!(
                     "Replace MySQL {} {schema}.{expected_bare_name}",
                     routine_kind.label()
                 ),
                 outside_transaction: false,
+                warnings: Vec::new(),
+            })
+        }
+        RoutineDdlAction::AlterCharacteristics {
+            routine_kind,
+            schema,
+            name,
+            sql_security,
+            sql_data_access,
+            comment,
+        } => {
+            let expected_bare_name = strip_routine_args(name);
+            validate_mysql_target_object(database, schema, expected_bare_name, "Routine")?;
+            let mut clauses = Vec::new();
+            if let Some(access) = normalize_mysql_routine_data_access(sql_data_access.as_deref())? {
+                clauses.push(access.to_owned());
+            }
+            if let Some(sec) = normalize_mysql_sql_security(sql_security.as_deref())? {
+                clauses.push(format!("SQL SECURITY {sec}"));
+            }
+            if let Some(comment_text) = comment.as_deref() {
+                validate_comment_text(comment_text, "Routine comment")?;
+                reject_nul_and_mysql_exec_comments(comment_text, "Routine comment")?;
+                clauses.push(format!("COMMENT {}", quote_mysql_string(comment_text)));
+            }
+            if clauses.is_empty() {
+                return Err(DdlError::Validation(
+                    "At least one routine characteristic (SQL SECURITY, data access, or COMMENT) must be provided for ALTER."
+                        .into(),
+                ));
+            }
+            let alter_stmt = format!(
+                "ALTER {} {}.{} {}",
+                routine_kind.as_sql(),
+                quote_backtick_ident(schema),
+                quote_backtick_ident(expected_bare_name),
+                clauses.join(" ")
+            );
+            if split_sql_statements(SqlDialectKind::MySql, &alter_stmt).len() != 1 {
+                return Err(DdlError::Validation(
+                    "Routine ALTER statement must form exactly one MySQL statement.".into(),
+                ));
+            }
+            Ok(BuiltObjectDdl {
+                statements: vec![alter_stmt],
+                risk_level: ObjectDdlRiskLevel::Medium,
+                summary: format!(
+                    "Alter MySQL {} {schema}.{expected_bare_name} characteristics",
+                    routine_kind.label()
+                ),
+                outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
         RoutineDdlAction::Drop {
@@ -714,6 +800,7 @@ pub fn build_mysql_routine_ddl(
                 risk_level: ObjectDdlRiskLevel::High,
                 summary: format!("Drop MySQL {} {schema}.{name}", routine_kind.label()),
                 outside_transaction: false,
+                warnings: Vec::new(),
             })
         }
     }
@@ -773,6 +860,11 @@ pub async fn execute_postgres_routine_ddl(
 /// Executes a `MySQL` routine DDL action over the non-prepared text protocol on a detached
 /// connection (avoiding `MySQL` Error 1295 `ER_UNSUPPORTED_PS`).
 ///
+/// For `RoutineDdlAction::Replace`, captures a live `SHOW CREATE` backup and inspects
+/// `mysql.procs_priv` (best-effort) before running `DROP`, attempts best-effort restoration if
+/// `CREATE` fails, and populates `BuiltObjectDdl::warnings` if routine-level grants existed or
+/// could not be verified.
+///
 /// # Errors
 /// Returns validation, database, timeout, or unknown-outcome errors.
 pub async fn execute_mysql_routine_ddl(
@@ -780,8 +872,26 @@ pub async fn execute_mysql_routine_ddl(
     database: &str,
     action: &RoutineDdlAction,
 ) -> Result<BuiltObjectDdl, DdlError> {
-    let built = build_mysql_routine_ddl(database, action)?;
-    execute_mysql_built_ddl(pool, database, &built).await?;
+    let mut built = build_mysql_routine_ddl(database, action)?;
+    if let RoutineDdlAction::Replace {
+        routine_kind,
+        schema,
+        name,
+        ..
+    } = action
+    {
+        execute_mysql_routine_replace(
+            pool,
+            database,
+            *routine_kind,
+            schema,
+            strip_routine_args(name),
+            &mut built,
+        )
+        .await?;
+    } else {
+        execute_mysql_built_ddl(pool, database, &built).await?;
+    }
     Ok(built)
 }
 
@@ -953,6 +1063,291 @@ async fn execute_mysql_built_ddl(
     final_result
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MysqlRoutineGrantsInspection {
+    NoneFound,
+    ExistingGrants(Vec<String>),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MysqlRestoreOutcome {
+    Restored,
+    RestoreFailed {
+        restore_error: String,
+        backup_sql: String,
+    },
+    NoBackupAvailable,
+}
+
+fn build_mysql_replace_grants_warning(
+    routine_kind: RoutineKind,
+    schema: &str,
+    bare_name: &str,
+    inspection: &MysqlRoutineGrantsInspection,
+) -> Option<String> {
+    let label = routine_kind.label();
+    match inspection {
+        MysqlRoutineGrantsInspection::NoneFound => None,
+        MysqlRoutineGrantsInspection::ExistingGrants(grantees) => Some(format!(
+            "MySQL rebuilt {label} `{schema}`.`{bare_name}` via DROP + CREATE, which revokes routine-level grants. Previous grants existed for: {}. Re-apply EXECUTE / ALTER ROUTINE privileges as needed.",
+            grantees.join(", ")
+        )),
+        MysqlRoutineGrantsInspection::Unavailable => Some(format!(
+            "MySQL rebuilt {label} `{schema}`.`{bare_name}` via DROP + CREATE, which revokes routine-level grants. Could not read mysql.procs_priv to verify existing privileges; review and re-apply EXECUTE / ALTER ROUTINE grants if callers depend on them."
+        )),
+    }
+}
+
+fn format_mysql_replace_create_failure(
+    create_err: &DdlError,
+    restore_outcome: MysqlRestoreOutcome,
+) -> DdlError {
+    let create_msg = create_err.to_string();
+    match restore_outcome {
+        MysqlRestoreOutcome::Restored => DdlError::Database(format!(
+            "{create_msg} The original routine was restored from the pre-drop SHOW CREATE backup, but routine-level EXECUTE / ALTER ROUTINE grants may need to be re-applied."
+        )),
+        MysqlRestoreOutcome::RestoreFailed {
+            restore_error,
+            backup_sql,
+        } => DdlError::Database(format!(
+            "{create_msg} The previous routine was dropped and automatic restoration from backup also failed ({restore_error}). Backup definition captured before DROP:\n{backup_sql}"
+        )),
+        MysqlRestoreOutcome::NoBackupAvailable => DdlError::Database(format!(
+            "{create_msg} The previous routine was dropped and no SHOW CREATE backup was available to restore it."
+        )),
+    }
+}
+
+async fn open_verified_mysql_ddl_connection(
+    pool: &MySqlPool,
+    database: &str,
+) -> Result<sqlx::MySqlConnection, DdlError> {
+    let mut conn = tokio::time::timeout(SETUP_TIMEOUT, pool.acquire())
+        .await
+        .map_err(|_| DdlError::Timeout)?
+        .map_err(|error| database_error(&error))?
+        .detach();
+    let actual_database: Option<String> = tokio::time::timeout(
+        SETUP_TIMEOUT,
+        sqlx::query_scalar("SELECT DATABASE()").fetch_one(&mut conn),
+    )
+    .await
+    .map_err(|_| DdlError::Timeout)?
+    .map_err(|error| database_error(&error))?;
+    if actual_database.as_deref() != Some(database) {
+        drop(conn);
+        return Err(DdlError::Validation(
+            "The MySQL session is connected to a different database.".into(),
+        ));
+    }
+    tokio::time::timeout(
+        SETUP_TIMEOUT,
+        sqlx::raw_sql(
+            "SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',ANSI_QUOTES,', ','), ',NO_BACKSLASH_ESCAPES,', ',')), lock_wait_timeout = 5, innodb_lock_wait_timeout = 5",
+        )
+        .execute(&mut conn),
+    )
+    .await
+    .map_err(|_| DdlError::Timeout)?
+    .map_err(|error| database_error(&error))?;
+    Ok(conn)
+}
+
+async fn fetch_mysql_routine_show_create(
+    conn: &mut sqlx::MySqlConnection,
+    routine_kind: RoutineKind,
+    schema: &str,
+    bare_name: &str,
+) -> Option<String> {
+    let show_sql = format!(
+        "SHOW CREATE {} {}.{}",
+        routine_kind.as_sql(),
+        quote_backtick_ident(schema),
+        quote_backtick_ident(bare_name)
+    );
+    let row = tokio::time::timeout(
+        SETUP_TIMEOUT,
+        sqlx::raw_sql(AssertSqlSafe(show_sql)).fetch_optional(conn),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    row.try_get::<Option<String>, _>(2)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+async fn inspect_mysql_routine_grants(
+    conn: &mut sqlx::MySqlConnection,
+    routine_kind: RoutineKind,
+    schema: &str,
+    bare_name: &str,
+) -> MysqlRoutineGrantsInspection {
+    let query = sqlx::query(
+        "SELECT User, Host, CAST(Proc_priv AS CHAR) \
+         FROM mysql.procs_priv \
+         WHERE Db = ? AND Routine_name = ? AND Routine_type = ?",
+    )
+    .bind(schema)
+    .bind(bare_name)
+    .bind(routine_kind.as_sql());
+    let Ok(Ok(rows)) = tokio::time::timeout(SETUP_TIMEOUT, query.fetch_all(conn)).await else {
+        return MysqlRoutineGrantsInspection::Unavailable;
+    };
+    if rows.is_empty() {
+        return MysqlRoutineGrantsInspection::NoneFound;
+    }
+    let grantees: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let user = row.try_get::<String, _>(0).ok()?;
+            let host = row.try_get::<String, _>(1).ok()?;
+            let privs = row.try_get::<String, _>(2).unwrap_or_default();
+            if privs.is_empty() {
+                Some(format!("'{user}'@'{host}'"))
+            } else {
+                Some(format!("'{user}'@'{host}' ({privs})"))
+            }
+        })
+        .collect();
+    if grantees.is_empty() {
+        MysqlRoutineGrantsInspection::NoneFound
+    } else {
+        MysqlRoutineGrantsInspection::ExistingGrants(grantees)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_mysql_routine_replace(
+    pool: &MySqlPool,
+    database: &str,
+    routine_kind: RoutineKind,
+    schema: &str,
+    bare_name: &str,
+    built: &mut BuiltObjectDdl,
+) -> Result<(), DdlError> {
+    let [drop_stmt, create_stmt] = built.statements.as_slice() else {
+        return execute_mysql_built_ddl(pool, database, built).await;
+    };
+
+    let mut conn = open_verified_mysql_ddl_connection(pool, database).await?;
+
+    // 1. Capture live SHOW CREATE backup and best-effort routine-level grant inventory BEFORE DROP.
+    let backup_create_sql =
+        fetch_mysql_routine_show_create(&mut conn, routine_kind, schema, bare_name).await;
+    let grants_inspection =
+        inspect_mysql_routine_grants(&mut conn, routine_kind, schema, bare_name).await;
+
+    // 2. Execute DROP ... IF EXISTS ...
+    let drop_outcome = tokio::time::timeout(
+        WIRE_TIMEOUT,
+        sqlx::raw_sql(AssertSqlSafe(drop_stmt.clone())).execute(&mut conn),
+    )
+    .await;
+    match drop_outcome {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            drop(conn);
+            return Err(after_dispatch(&error));
+        }
+        Err(_) => {
+            drop(conn);
+            return Err(DdlError::OutcomeUnknown);
+        }
+    }
+
+    // 3. Execute CREATE ...
+    let create_outcome = tokio::time::timeout(
+        WIRE_TIMEOUT,
+        sqlx::raw_sql(AssertSqlSafe(create_stmt.clone())).execute(&mut conn),
+    )
+    .await;
+
+    match create_outcome {
+        Ok(Ok(_)) => {
+            if let Some(warning) = build_mysql_replace_grants_warning(
+                routine_kind,
+                schema,
+                bare_name,
+                &grants_inspection,
+            ) {
+                built.warnings.push(warning);
+            }
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await;
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            let create_err = after_dispatch(&error);
+            let restore_outcome = if let Some(backup_sql) = backup_create_sql {
+                match tokio::time::timeout(
+                    WIRE_TIMEOUT,
+                    sqlx::raw_sql(AssertSqlSafe(backup_sql.clone())).execute(&mut conn),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => MysqlRestoreOutcome::Restored,
+                    Ok(Err(restore_err)) => MysqlRestoreOutcome::RestoreFailed {
+                        restore_error: database_error(&restore_err).to_string(),
+                        backup_sql,
+                    },
+                    Err(_) => MysqlRestoreOutcome::RestoreFailed {
+                        restore_error: "restore timed out".into(),
+                        backup_sql,
+                    },
+                }
+            } else {
+                MysqlRestoreOutcome::NoBackupAvailable
+            };
+            drop(conn);
+            Err(format_mysql_replace_create_failure(
+                &create_err,
+                restore_outcome,
+            ))
+        }
+        Err(_) => {
+            drop(conn);
+            let restore_outcome = if let Some(backup_sql) = backup_create_sql {
+                match open_verified_mysql_ddl_connection(pool, database).await {
+                    Ok(mut restore_conn) => {
+                        let res = tokio::time::timeout(
+                            WIRE_TIMEOUT,
+                            sqlx::raw_sql(AssertSqlSafe(backup_sql.clone()))
+                                .execute(&mut restore_conn),
+                        )
+                        .await;
+                        drop(restore_conn);
+                        match res {
+                            Ok(Ok(_)) => MysqlRestoreOutcome::Restored,
+                            Ok(Err(restore_err)) => MysqlRestoreOutcome::RestoreFailed {
+                                restore_error: database_error(&restore_err).to_string(),
+                                backup_sql,
+                            },
+                            Err(_) => MysqlRestoreOutcome::RestoreFailed {
+                                restore_error: "restore timed out".into(),
+                                backup_sql,
+                            },
+                        }
+                    }
+                    Err(conn_err) => MysqlRestoreOutcome::RestoreFailed {
+                        restore_error: conn_err.to_string(),
+                        backup_sql,
+                    },
+                }
+            } else {
+                MysqlRestoreOutcome::NoBackupAvailable
+            };
+            Err(format_mysql_replace_create_failure(
+                &DdlError::OutcomeUnknown,
+                restore_outcome,
+            ))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared validation helpers
 // ---------------------------------------------------------------------------
@@ -1056,6 +1451,33 @@ fn quote_backtick_ident(ident: &str) -> String {
 
 fn quote_pg_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+fn quote_mysql_string(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn normalize_mysql_routine_data_access(
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, DdlError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    match normalized.as_str() {
+        "CONTAINS SQL" => Ok(Some("CONTAINS SQL")),
+        "NO SQL" => Ok(Some("NO SQL")),
+        "READS SQL DATA" => Ok(Some("READS SQL DATA")),
+        "MODIFIES SQL DATA" => Ok(Some("MODIFIES SQL DATA")),
+        _ => Err(DdlError::Validation(
+            "MySQL routine data access must be CONTAINS SQL, NO SQL, READS SQL DATA, or MODIFIES SQL DATA."
+                .into(),
+        )),
+    }
 }
 
 fn normalize_check_option(raw: Option<&str>) -> Result<Option<&'static str>, DdlError> {
@@ -2679,6 +3101,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replaced.statements.len(), 2);
+        assert_eq!(replaced.risk_level, ObjectDdlRiskLevel::High);
         assert_eq!(
             replaced.statements[0],
             "DROP FUNCTION IF EXISTS `app`.`calc_tax`"
@@ -2928,5 +3351,159 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn builds_mysql_alter_characteristics_and_formats_grant_warnings_and_restore_errors() {
+        let alter = build_mysql_routine_ddl(
+            "shop",
+            &RoutineDdlAction::AlterCharacteristics {
+                routine_kind: RoutineKind::Procedure,
+                schema: "shop".into(),
+                name: "reconcile_orders".into(),
+                sql_security: Some("INVOKER".into()),
+                sql_data_access: Some("READS SQL DATA".into()),
+                comment: Some("Updated 'nightly' job".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(alter.risk_level, ObjectDdlRiskLevel::Medium);
+        assert_eq!(
+            alter.statements,
+            vec![
+                "ALTER PROCEDURE `shop`.`reconcile_orders` READS SQL DATA SQL SECURITY INVOKER COMMENT 'Updated ''nightly'' job'"
+            ]
+        );
+        assert!(alter.warnings.is_empty());
+
+        // Clearing comment to empty string is valid.
+        let clear_comment = build_mysql_routine_ddl(
+            "shop",
+            &RoutineDdlAction::AlterCharacteristics {
+                routine_kind: RoutineKind::Function,
+                schema: "shop".into(),
+                name: "calc_tax".into(),
+                sql_security: None,
+                sql_data_access: None,
+                comment: Some(String::new()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            clear_comment.statements,
+            vec!["ALTER FUNCTION `shop`.`calc_tax` COMMENT ''"]
+        );
+
+        // Reject empty characteristic set, invalid access, executable comment, and PostgreSQL.
+        assert!(
+            build_mysql_routine_ddl(
+                "shop",
+                &RoutineDdlAction::AlterCharacteristics {
+                    routine_kind: RoutineKind::Procedure,
+                    schema: "shop".into(),
+                    name: "reconcile_orders".into(),
+                    sql_security: None,
+                    sql_data_access: None,
+                    comment: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            build_mysql_routine_ddl(
+                "shop",
+                &RoutineDdlAction::AlterCharacteristics {
+                    routine_kind: RoutineKind::Procedure,
+                    schema: "shop".into(),
+                    name: "reconcile_orders".into(),
+                    sql_security: None,
+                    sql_data_access: Some("INVALID".into()),
+                    comment: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            build_mysql_routine_ddl(
+                "shop",
+                &RoutineDdlAction::AlterCharacteristics {
+                    routine_kind: RoutineKind::Procedure,
+                    schema: "shop".into(),
+                    name: "reconcile_orders".into(),
+                    sql_security: None,
+                    sql_data_access: None,
+                    comment: Some("/*!50000 bad */".into()),
+                },
+            ),
+            Err(DdlError::MySqlComment)
+        ));
+        assert!(
+            build_postgres_routine_ddl(&RoutineDdlAction::AlterCharacteristics {
+                routine_kind: RoutineKind::Procedure,
+                schema: "public".into(),
+                name: "p".into(),
+                sql_security: Some("INVOKER".into()),
+                sql_data_access: None,
+                comment: None,
+            })
+            .is_err()
+        );
+
+        // Grant warnings
+        assert_eq!(
+            build_mysql_replace_grants_warning(
+                RoutineKind::Procedure,
+                "shop",
+                "reconcile_orders",
+                &MysqlRoutineGrantsInspection::NoneFound,
+            ),
+            None
+        );
+        let existing_warn = build_mysql_replace_grants_warning(
+            RoutineKind::Procedure,
+            "shop",
+            "reconcile_orders",
+            &MysqlRoutineGrantsInspection::ExistingGrants(vec![
+                "'app_caller'@'%' (Execute)".into(),
+            ]),
+        )
+        .unwrap();
+        assert!(existing_warn.contains("'app_caller'@'%' (Execute)"));
+        assert!(existing_warn.contains("EXECUTE"));
+
+        let unavail_warn = build_mysql_replace_grants_warning(
+            RoutineKind::Function,
+            "shop",
+            "calc_tax",
+            &MysqlRoutineGrantsInspection::Unavailable,
+        )
+        .unwrap();
+        assert!(unavail_warn.contains("mysql.procs_priv"));
+        assert!(unavail_warn.contains("EXECUTE"));
+
+        // Restore outcomes after CREATE failure
+        let restored = format_mysql_replace_create_failure(
+            &DdlError::Database("syntax error near END".into()),
+            MysqlRestoreOutcome::Restored,
+        );
+        assert!(
+            restored
+                .to_string()
+                .contains("restored from the pre-drop SHOW CREATE backup")
+        );
+        assert_eq!(restored.audit_message(), "Database error");
+
+        let backup_sql = "CREATE PROCEDURE `shop`.`reconcile_orders`() BEGIN SELECT 1; END";
+        let failed_restore = format_mysql_replace_create_failure(
+            &DdlError::Database("Access denied for DEFINER".into()),
+            MysqlRestoreOutcome::RestoreFailed {
+                restore_error: "connection closed".into(),
+                backup_sql: backup_sql.into(),
+            },
+        );
+        assert!(failed_restore.to_string().contains(backup_sql));
+        assert!(failed_restore.to_string().contains("connection closed"));
+        assert_eq!(failed_restore.audit_message(), "Database error");
     }
 }

@@ -135,6 +135,7 @@ export class WebPlatform implements NodalStudioPlatform {
   inspectConnectionFolder(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }
   previewConnectionFolderSetup(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }
   enableConnectionFolder(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }
+  migrateLegacyConnectionFolder(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }
   getConnectionFolderStatus(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }
   checkConnectionFolder(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }
   setConnectionFolderPaused(): Promise<never> { return Promise.reject(new Error("Connection sync requires the desktop app.")); }

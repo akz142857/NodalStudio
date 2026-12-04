@@ -496,16 +496,7 @@ async fn ensure_host_confirmed(
 }
 
 async fn ensure_remote_allowed(state: &AppState) -> Result<(), String> {
-    let app = state
-        .store
-        .get_app_settings()
-        .await
-        .map_err(safe_store_error)?;
-    if app.privacy.offline_mode {
-        return Err(
-            "offline_mode::Remote model requests are blocked by completely offline mode.".into(),
-        );
-    }
+    super::agent_cli_driver::ensure_remote_ai_allowed(&state.store, None).await?;
     state
         .store
         .record_external_access("ai", "attempted")

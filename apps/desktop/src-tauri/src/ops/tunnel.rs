@@ -529,7 +529,47 @@ fn summarize_error_line(lines: &VecDeque<String>) -> Option<String> {
     lines.back().cloned()
 }
 
+pub(crate) fn resolve_tunnel_secret(
+    auth: OpsSshAuth,
+    lookup: credentials::CredentialLookup,
+) -> Result<Option<String>, String> {
+    if let Some(message) = lookup.rebind_error(auth) {
+        return Err(message);
+    }
+    match (auth, lookup) {
+        (OpsSshAuth::Agent, _)
+        | (OpsSshAuth::PrivateKey, credentials::CredentialLookup::Missing) => Ok(None),
+        (
+            OpsSshAuth::Password | OpsSshAuth::PrivateKey,
+            credentials::CredentialLookup::Bound(secret),
+        ) => Ok(Some(secret)),
+        (OpsSshAuth::Password, credentials::CredentialLookup::Missing) => {
+            Err("Save the SSH password before starting tunnels for this host.".to_owned())
+        }
+        (
+            _,
+            credentials::CredentialLookup::LegacyUnbound
+            | credentials::CredentialLookup::BindingMismatch,
+        ) => unreachable!("rebind_error handles unbound and mismatched secrets"),
+    }
+}
+
 impl OpsTunnelManager {
+    pub(crate) fn record_error(&self, app: &AppHandle, host_id: Uuid, message: String) {
+        update_and_emit(
+            app,
+            &self.statuses,
+            HostTunnelRuntime {
+                host_id,
+                state: TunnelConnectionState::Error,
+                active_rule_ids: Vec::new(),
+                connected_at: None,
+                last_error: Some(message.clone()),
+                recent_logs: vec![message],
+            },
+        );
+    }
+
     pub(crate) fn list_statuses(&self) -> Vec<HostTunnelRuntime> {
         self.statuses
             .lock()
@@ -558,16 +598,14 @@ impl OpsTunnelManager {
             OpsSshAuth::Agent => None,
             OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
                 let binding = credentials::SshSecretBinding::from_profile(host);
-                tauri::async_runtime::spawn_blocking(move || {
-                    credentials::load_bound_secret(host_id, &binding)
+                let lookup = tauri::async_runtime::spawn_blocking(move || {
+                    credentials::inspect_secret(host_id, &binding)
                 })
                 .await
-                .map_err(|error| format!("Failed to load SSH credential: {error}"))??
+                .map_err(|error| format!("Failed to load SSH credential: {error}"))??;
+                resolve_tunnel_secret(auth, lookup)?
             }
         };
-        if auth == OpsSshAuth::Password && secret.is_none() {
-            return Err("Save the SSH password before starting tunnels for this host.".to_owned());
-        }
 
         // Stop any existing runner and wait briefly for it to release its local bound ports
         // before running port preflight so we don't collide with ourselves.

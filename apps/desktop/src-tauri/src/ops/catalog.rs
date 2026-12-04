@@ -132,6 +132,8 @@ pub(crate) struct SshHostProfile {
     pub tunnels: Vec<PortForwardRule>,
     #[serde(default)]
     pub has_saved_secret: bool,
+    #[serde(default)]
+    pub credential_needs_rebind: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +395,7 @@ impl OpsCatalog {
             profile.auto_connect_tunnels = false;
         }
         profile.has_saved_secret = false;
+        profile.credential_needs_rebind = false;
         validate_host_profile_inner(&mut profile, false)?;
         let valid_tags: HashSet<Uuid> = self.tags.iter().map(|tag| tag.id).collect();
         profile.tag_ids.retain(|id| valid_tags.contains(id));

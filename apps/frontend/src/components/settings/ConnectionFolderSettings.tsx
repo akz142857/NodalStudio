@@ -62,7 +62,11 @@ export function ConnectionFolderSettings({
   const conflictStrategy = conflictChoice ?? status?.conflictStrategy ?? "keepBoth";
   const [folder, setFolder] = useState<string>();
   const [libraries, setLibraries] = useState<string[]>();
+  const [legacyLibraries, setLegacyLibraries] = useState<string[]>([]);
   const [library, setLibrary] = useState<string | null>(null);
+  const [legacyPassphrase, setLegacyPassphrase] = useState("");
+  const [legacyNewPassphrase, setLegacyNewPassphrase] = useState("");
+  const [legacyConfirmNewPassphrase, setLegacyConfirmNewPassphrase] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [preview, setPreview] = useState<ConnectionFolderPreview>();
@@ -113,9 +117,13 @@ export function ConnectionFolderSettings({
   function resetSetup() {
     setFolder(undefined);
     setLibraries(undefined);
+    setLegacyLibraries([]);
     setLibrary(null);
     setPassphrase("");
     setConfirmation("");
+    setLegacyPassphrase("");
+    setLegacyNewPassphrase("");
+    setLegacyConfirmNewPassphrase("");
     setPreview(undefined);
     setError("");
   }
@@ -130,10 +138,15 @@ export function ConnectionFolderSettings({
 
   async function inspect(path: string) {
     setLibraries(undefined);
+    setLegacyLibraries([]);
     setLibrary(null);
     const result = await platform.inspectConnectionFolder(path);
     setLibraries(result.libraries);
+    setLegacyLibraries(result.legacyLibraries ?? []);
     if (result.libraries.length === 1) setLibrary(result.libraries[0]);
+    else if (result.libraries.length === 0 && (result.legacyLibraries?.length ?? 0) === 1) {
+      setLibrary(result.legacyLibraries![0]);
+    }
   }
 
   function chooseFolder() {
@@ -285,6 +298,25 @@ export function ConnectionFolderSettings({
     });
   }
 
+  function handleMigrateLegacy(targetFolder?: string | null, targetLibrary?: string | null) {
+    if (typeof platform.migrateLegacyConnectionFolder !== "function") return;
+    void run(async () => {
+      const result = await platform.migrateLegacyConnectionFolder?.({
+        passphrase: legacyPassphrase,
+        folder: targetFolder ?? status?.legacyFolder ?? null,
+        provider: targetFolder ? provider : (status?.legacyProvider ?? provider),
+        library: targetLibrary ?? status?.legacyLibrary ?? null,
+        newPassphrase: legacyNewPassphrase.trim() ? legacyNewPassphrase : null,
+      });
+      if (!result) return;
+      onMergeError?.(undefined);
+      onStatus(result);
+      resetSetup();
+      setMessage(t("connectionFolder.legacyUpgraded"));
+      await refreshAppData();
+    });
+  }
+
   const hasConflicts = preview?.rows.some(({ action }) => action === "conflict");
   const syncProblem = !status?.paused && !offline ? status?.problem : null;
   const keyRotationRequired = syncProblem === "keyRotationRequired";
@@ -296,12 +328,68 @@ export function ConnectionFolderSettings({
   const inReviewView = Boolean(folder || preview || pendingReviews);
   const conflictCount = status?.conflictCount ?? 0;
   const securityCount = status?.securityCount ?? 0;
+  const canSubmitLegacyUpgrade =
+    Boolean(legacyPassphrase.trim())
+    && (!legacyNewPassphrase || (isValidSyncPassphrase(legacyNewPassphrase) && legacyNewPassphrase === legacyConfirmNewPassphrase));
+  const showLegacySetupUpgrade = Boolean(folder && libraries?.length === 0 && legacyLibraries.length > 0);
   const canSubmitNewPassphrase =
     Boolean(currentPassphrase.trim())
     && isValidSyncPassphrase(newPassphrase)
     && newPassphrase === confirmNewPassphrase;
 
   return <SettingsSection title={t("connectionFolder.title")} description={t("connectionFolder.description")}>
+    {status?.legacyUpgradeRequired && !status?.folder && !inReviewView ? <SettingsGroup title={t("connectionFolder.legacyUpgradeTitle")}>
+      <p className="setting-inline-note">{t("connectionFolder.legacyUpgradeDescription")}</p>
+      {status.legacyFolder ? <div className="setting-row connection-folder-location">
+        <span><strong>{t("connectionFolder.currentFolder")}</strong></span>
+        <span className="connection-folder-path">{status.legacyFolder}</span>
+      </div> : null}
+      {typeof platform.migrateLegacyConnectionFolder === "function" ? (
+        <form
+          className="connection-folder-form"
+          autoComplete="off"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!canSubmitLegacyUpgrade || uiLocked) return;
+            handleMigrateLegacy(status.legacyFolder, status.legacyLibrary);
+          }}
+        >
+          <div className="connection-folder-passphrases">
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.currentPassphrase")}</strong>
+              <input type="password" value={legacyPassphrase} disabled={uiLocked} autoComplete="off"
+                onChange={(event) => setLegacyPassphrase(event.currentTarget.value)} />
+            </label>
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.legacyNewPassphraseOptional")}</strong>
+              <input type="password" value={legacyNewPassphrase} disabled={uiLocked} autoComplete="new-password"
+                onChange={(event) => setLegacyNewPassphrase(event.currentTarget.value)} />
+            </label>
+            {legacyNewPassphrase ? <label className="connection-folder-field">
+              <strong>{t("connectionFolder.confirmNewPassphrase")}</strong>
+              <input type="password" value={legacyConfirmNewPassphrase} disabled={uiLocked} autoComplete="new-password"
+                onChange={(event) => setLegacyConfirmNewPassphrase(event.currentTarget.value)} />
+            </label> : null}
+          </div>
+          {legacyNewPassphrase && !isValidSyncPassphrase(legacyNewPassphrase) ? (
+            <p className="setting-inline-note">{t("connectionFolder.passphraseHint")}</p>
+          ) : null}
+          {legacyConfirmNewPassphrase && legacyNewPassphrase !== legacyConfirmNewPassphrase ? (
+            <p className="settings-operation-error">{t("connectionSync.passphraseMismatch")}</p>
+          ) : null}
+          <div className="setting-action-row connection-folder-actions">
+            <Button type="submit" variant="primary" disabled={uiLocked || !canSubmitLegacyUpgrade}>
+              {t("connectionFolder.upgradeLegacy")}
+            </Button>
+            {typeof platform.disconnectConnectionFolder === "function" ? (
+              <Button variant="danger" disabled={busy} onClick={handleDisconnect}>
+                {t("connectionFolder.disconnect")}
+              </Button>
+            ) : null}
+          </div>
+        </form>
+      ) : null}
+    </SettingsGroup> : null}
     {status?.folder && !inReviewView ? <SettingsGroup title={t("connectionFolder.state")}>
       <div className="connection-folder-summary" role="status">
         <strong className="connection-folder-state" data-tone={needsAttention ? "warning" : syncActive ? "positive" : undefined}>
@@ -585,7 +673,40 @@ export function ConnectionFolderSettings({
         {libraries === undefined ? <div className="setting-action-row connection-folder-actions">
           <Button disabled={busy} onClick={resetSetup}>{t("business.cancel")}</Button>
           <Button disabled={uiLocked} onClick={() => void run(async () => inspect(folder))}>{t("connectionFolder.recheckFolder")}</Button>
-        </div> : <>
+        </div> : showLegacySetupUpgrade ? <>
+          <p className="setting-inline-note">{t("connectionFolder.legacyUpgradeRequired")}</p>
+          {legacyLibraries.length > 1 ? <SelectRow label={t("connectionFolder.library")} value={library ?? ""} disabled={uiLocked}
+            options={[["", t("connectionFolder.chooseLibraryOption")], ...legacyLibraries.map((id) => [id, id] as const)]}
+            onChange={(value) => setLibrary(value || null)} /> : null}
+          <div className="connection-folder-passphrases">
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.currentPassphrase")}</strong>
+              <input type="password" value={legacyPassphrase} disabled={uiLocked} autoComplete="off"
+                onChange={(event) => setLegacyPassphrase(event.currentTarget.value)} />
+            </label>
+            <label className="connection-folder-field">
+              <strong>{t("connectionFolder.legacyNewPassphraseOptional")}</strong>
+              <input type="password" value={legacyNewPassphrase} disabled={uiLocked} autoComplete="new-password"
+                onChange={(event) => setLegacyNewPassphrase(event.currentTarget.value)} />
+            </label>
+            {legacyNewPassphrase ? <label className="connection-folder-field">
+              <strong>{t("connectionFolder.confirmNewPassphrase")}</strong>
+              <input type="password" value={legacyConfirmNewPassphrase} disabled={uiLocked} autoComplete="new-password"
+                onChange={(event) => setLegacyConfirmNewPassphrase(event.currentTarget.value)} />
+            </label> : null}
+          </div>
+          <div className="setting-action-row connection-folder-actions">
+            <Button disabled={busy} onClick={resetSetup}>{t("business.cancel")}</Button>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={uiLocked || !canSubmitLegacyUpgrade || (legacyLibraries.length > 1 && !library) || typeof platform.migrateLegacyConnectionFolder !== "function"}
+              onClick={() => handleMigrateLegacy(folder, library ?? legacyLibraries[0] ?? null)}
+            >
+              {t("connectionFolder.upgradeLegacy")}
+            </Button>
+          </div>
+        </> : <>
           <p className="setting-inline-note">{t(createsLibrary ? "connectionFolder.createDescription" : "connectionFolder.joinDescription")}</p>
           {libraries.length > 1 ? <SelectRow label={t("connectionFolder.library")} value={library ?? ""} disabled={uiLocked}
             options={[["", t("connectionFolder.chooseLibraryOption")], ...libraries.map((id) => [id, id] as const)]}

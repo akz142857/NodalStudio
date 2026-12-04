@@ -1,6 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  AgentCliTurnEvent,
+  AgentOrchestratorEvent,
+} from "../../platform/agent-cli-driver";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
@@ -14,6 +18,38 @@ import {
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import { ALL_AVATAR_PORTRAIT_REGISTRY, HIDDEN_AVATAR_PORTRAIT_REGISTRY } from "./avatar";
 import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
+
+const driverMocks = vi.hoisted(() => ({
+  runAgentCliTurn: vi.fn(),
+  respondAgentOrchestratorDecision: vi.fn(),
+  orchestratorListeners: [] as Array<(ev: AgentOrchestratorEvent) => void>,
+  cliTurnListeners: [] as Array<(ev: AgentCliTurnEvent) => void>,
+}));
+
+vi.mock("../../platform/agent-cli-driver", async () => {
+  const actual = await vi.importActual<typeof import("../../platform/agent-cli-driver")>(
+    "../../platform/agent-cli-driver",
+  );
+  return {
+    ...actual,
+    runAgentCliTurn: driverMocks.runAgentCliTurn,
+    respondAgentOrchestratorDecision: driverMocks.respondAgentOrchestratorDecision,
+    listenAgentOrchestratorEvents: vi.fn((handler: (ev: AgentOrchestratorEvent) => void) => {
+      driverMocks.orchestratorListeners.push(handler);
+      return Promise.resolve(() => {
+        const idx = driverMocks.orchestratorListeners.indexOf(handler);
+        if (idx >= 0) driverMocks.orchestratorListeners.splice(idx, 1);
+      });
+    }),
+    listenAgentCliTurnEvents: vi.fn((handler: (ev: AgentCliTurnEvent) => void) => {
+      driverMocks.cliTurnListeners.push(handler);
+      return Promise.resolve(() => {
+        const idx = driverMocks.cliTurnListeners.indexOf(handler);
+        if (idx >= 0) driverMocks.cliTurnListeners.splice(idx, 1);
+      });
+    }),
+  };
+});
 
 const mockSnapshot: DatabaseSnapshot = {
   id: "snap-1",
@@ -77,6 +113,9 @@ function renderWorkspace(props?: {
   onConsumePromptRequest?: (id: number) => void;
   localAdaptationEnabled?: boolean;
   historyPreview?: boolean;
+  offlineMode?: boolean;
+  remoteAiAllowed?: boolean;
+  databaseRemoteAiAllowed?: boolean;
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -87,6 +126,9 @@ function renderWorkspace(props?: {
         <AgentsWorkspace
           codeReview={props?.codeReview}
           snapshot={mockSnapshot}
+          offlineMode={props?.offlineMode ?? false}
+          remoteAiAllowed={props?.remoteAiAllowed ?? true}
+          databaseRemoteAiAllowed={props?.databaseRemoteAiAllowed ?? true}
           historyPreview={props?.historyPreview ?? false}
           semantics={mockSemantics}
           ontologyDefinitions={[]}
@@ -106,6 +148,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     resetInMemoryAgentStoreForTests();
     clearWorkingSet();
     localStorage.clear();
+    driverMocks.runAgentCliTurn.mockReset();
+    driverMocks.respondAgentOrchestratorDecision.mockReset();
+    driverMocks.orchestratorListeners.length = 0;
+    driverMocks.cliTurnListeners.length = 0;
   });
 
   it("creates a new agent in 1 click named after its avatar, filters by search, keeps toolbar free of handoff clutter, and mounts DB context", async () => {
@@ -400,15 +446,24 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
   });
 
-  it("renders auditable local habits checkbox and collapsible preview in Context tab, and hides it on history preview", async () => {
+  it("renders auditable local habits checkbox as opt-in by default, mounts on check, and hides on history preview", async () => {
     recordWorkingTable(mockSnapshot.sourceId, objectId({ kind: "table", schema: "public", name: "orders" }));
 
     const view = renderWorkspace({ localAdaptationEnabled: true });
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
 
     const localCheckbox = screen.getByLabelText("Include local frequent tables & join habits");
-    expect(localCheckbox).toBeChecked();
+    // Must be opt-in by default (unchecked, 0 chars mounted).
+    expect(localCheckbox).not.toBeChecked();
+    expect(screen.getByText(/0 \/ 12,000 chars/)).toBeTruthy();
     expect(screen.getByText(/Inspect local context \(1\)/)).toBeTruthy();
+
+    // Checking opts in and mounts the local context.
+    fireEvent.click(localCheckbox);
+    expect(localCheckbox).toBeChecked();
+    await waitFor(() => {
+      expect(screen.queryByText(/0 \/ 12,000 chars/)).toBeNull();
+    });
 
     // Unchecking disables Local Working Context and drops mounted char count back to 0.
     fireEvent.click(localCheckbox);
@@ -422,5 +477,228 @@ describe("AgentsWorkspace Agent Roster", () => {
     renderWorkspace({ localAdaptationEnabled: true, historyPreview: true });
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     expect(screen.queryByLabelText("Include local frequent tables & join habits")).toBeNull();
+  });
+
+  it("blocks CLI turns when remoteAiAllowed is false and passes attachedDatabaseSourceId only when DB context is mounted", async () => {
+    const mockProject = {
+      id: "proj-1",
+      key: "repo-demo",
+      name: "DemoRepo",
+      baseline: null,
+      git: "folder" as const,
+      savedProjectId: "saved-1",
+    };
+    const mockCodeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(mockProject),
+      choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({ files: [], limited: false }),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+      file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+      projects: {
+        list: () => Promise.resolve({
+          projects: [{ id: "saved-1", name: "DemoRepo", path: "/tmp/demo-repo", pinned: false, missing: false }],
+          groups: [],
+        }),
+        open: () => Promise.resolve(mockProject),
+        relocate: () => Promise.resolve(null),
+        remove: () => Promise.resolve(null),
+        pin: () => Promise.resolve(undefined),
+        editGroups: () => Promise.resolve(undefined),
+      },
+    };
+
+    // 1. remoteAiAllowed=false blocks sending and disables DB context checkboxes.
+    const blockedView = renderWorkspace({ codeReview: mockCodeReview, remoteAiAllowed: false });
+    const blockedInput = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.change(blockedInput, { target: { value: "Hello" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    expect(screen.getByLabelText("public.orders")).toBeDisabled();
+    blockedView.unmount();
+
+    // 2. databaseRemoteAiAllowed=false prevents attaching DB context while allowing non-DB turns.
+    driverMocks.runAgentCliTurn.mockResolvedValue({
+      requestId: "req-1",
+      providerSessionId: null,
+      content: "OK",
+      exitCode: 0,
+      completedAt: "2026-12-04T00:00:00Z",
+    });
+    const dbBlockedView = renderWorkspace({ codeReview: mockCodeReview, databaseRemoteAiAllowed: false });
+    const dbBlockedInput = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    expect(screen.getByLabelText("public.orders")).toBeDisabled();
+    fireEvent.change(dbBlockedInput, { target: { value: "Explain build script" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => {
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1);
+    });
+    const dbBlockedCall = driverMocks.runAgentCliTurn.mock.calls[0]?.[0] as { attachedDatabaseSourceId?: string | null } | undefined;
+    expect(dbBlockedCall?.attachedDatabaseSourceId).toBeNull();
+    dbBlockedView.unmount();
+
+    // 3. When DB context is explicitly selected & allowed, attachedDatabaseSourceId is sent!
+    driverMocks.runAgentCliTurn.mockClear();
+    renderWorkspace({ codeReview: mockCodeReview, remoteAiAllowed: true, databaseRemoteAiAllowed: true });
+    const input = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    fireEvent.click(screen.getByLabelText("public.orders"));
+    fireEvent.change(input, { target: { value: "Inspect orders schema" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => {
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1);
+    });
+    const allowedCall = driverMocks.runAgentCliTurn.mock.calls[0]?.[0] as { attachedDatabaseSourceId?: string | null } | undefined;
+    expect(allowedCall?.attachedDatabaseSourceId).toBe("src-1");
+  });
+
+  it("binds delegation providerSessionId to the event worktreePath even after switching active worktrees, and marks expired decisions interrupted", async () => {
+    const mockProject = {
+      id: "proj-1",
+      key: "repo-demo",
+      name: "DemoRepo",
+      baseline: null,
+      git: "ready" as const,
+      savedProjectId: "saved-1",
+    };
+    const mockCodeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(mockProject),
+      choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({
+        files: [],
+        limited: false,
+        git: {
+          branch: "main",
+          baseline: "abc1234",
+          head: "abc1234",
+          baselineChanged: false,
+          indexRevision: "rev-1",
+          worktrees: [
+            { path: "/tmp/wt-a", name: "wt-a", branch: "feat-a", head: "abc1234", primary: true, current: false, bare: false, detached: false },
+            { path: "/tmp/wt-b", name: "wt-b", branch: "feat-b", head: "abc1234", primary: false, current: true, bare: false, detached: false },
+          ],
+        },
+      }),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+      file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+      projects: {
+        list: () => Promise.resolve({
+          projects: [{ id: "saved-1", name: "DemoRepo", path: "/tmp/wt-b", pinned: false, missing: false }],
+          groups: [],
+        }),
+        open: () => Promise.resolve(mockProject),
+        relocate: () => Promise.resolve(null),
+        remove: () => Promise.resolve(null),
+        pin: () => Promise.resolve(undefined),
+        editGroups: () => Promise.resolve(undefined),
+      },
+    };
+
+    renderWorkspace({ codeReview: mockCodeReview });
+    await screen.findByPlaceholderText(/Message Codex/);
+    await waitFor(() => {
+      expect(driverMocks.orchestratorListeners.length).toBeGreaterThan(0);
+      expect(driverMocks.cliTurnListeners.length).toBeGreaterThan(0);
+    });
+
+    // Emit delegation_started + streaming session + delegation_completed for /tmp/wt-a while active worktree is /tmp/wt-b!
+    act(() => {
+      for (const listener of driverMocks.orchestratorListeners) {
+        listener({
+          contextId: "ctx_wt_a",
+          repoKey: "repo-demo",
+          worktreePath: "/tmp/wt-a",
+          leadSessionId: "lead",
+          kind: "delegation_started",
+          delegationId: "dlg_wt_a",
+          requestId: "req_wt_a",
+          targetRoleId: "role_dev",
+          targetRoleLabel: "Dev",
+          targetTool: "claude_code",
+          mode: "read_only",
+          title: "Review A",
+          goal: "Inspect A",
+        });
+      }
+    });
+    act(() => {
+      for (const listener of driverMocks.cliTurnListeners) {
+        listener({
+          requestId: "req_wt_a",
+          kind: "session",
+          providerSessionId: "sess_stream_a",
+        });
+      }
+    });
+    act(() => {
+      for (const listener of driverMocks.orchestratorListeners) {
+        listener({
+          contextId: "ctx_wt_a",
+          repoKey: "repo-demo",
+          worktreePath: "/tmp/wt-a",
+          leadSessionId: "lead",
+          kind: "delegation_completed",
+          delegationId: "dlg_wt_a",
+          requestId: "req_wt_a",
+          targetRoleId: "role_dev",
+          targetRoleLabel: "Dev",
+          targetTool: "claude_code",
+          mode: "read_only",
+          status: "completed",
+          providerSessionId: "sess_final_a",
+        });
+      }
+    });
+
+    await waitFor(() => {
+      const stored = JSON.parse(localStorage.getItem("nodalstudio.agents.providerSessions.v1") ?? "{}") as Record<string, string>;
+      expect(stored["repo-demo:/tmp/wt-a:role_dev:claude_code"]).toBe("sess_final_a");
+      expect(stored["repo-demo:/tmp/wt-b:role_dev:claude_code"]).toBeUndefined();
+    });
+
+    // Emit an awaiting_approval plan, then respond when backend returns false -> decision resolved & plan marked interrupted!
+    driverMocks.respondAgentOrchestratorDecision.mockResolvedValue(false);
+    act(() => {
+      for (const listener of driverMocks.orchestratorListeners) {
+        listener({
+          contextId: "ctx_wt_a",
+          repoKey: "repo-demo",
+          worktreePath: "/tmp/wt-b",
+          leadSessionId: "lead",
+          kind: "plan_updated",
+          decisionId: "dec_expired_1",
+          plan: {
+            id: "plan_exp_1",
+            repoKey: "repo-demo",
+            worktreePath: "/tmp/wt-b",
+            title: "Approve write",
+            userRequest: "Write code",
+            acceptanceCriteria: ["Done"],
+            constraints: [],
+            autonomyLevel: "L2",
+            approved: false,
+            status: "awaiting_approval",
+            steps: [],
+            createdAt: "2026-12-04T00:00:00Z",
+            updatedAt: "2026-12-04T00:00:00Z",
+          },
+        });
+      }
+    });
+
+    const approveBtn = await screen.findByRole("button", { name: "Approve & Run" });
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      const stored = JSON.parse(localStorage.getItem("nodalstudio.agents.orchestration.v1") ?? "{}") as Record<string, {
+        plansById: Record<string, { status: string }>;
+        decisions: Array<{ decisionId: string; resolved: boolean; approved: boolean | null }>;
+      }>;
+      expect(stored["repo-demo"]?.plansById.plan_exp_1?.status).toBe("interrupted");
+      expect(stored["repo-demo"]?.decisions[0]).toMatchObject({
+        decisionId: "dec_expired_1",
+        resolved: true,
+        approved: false,
+      });
+    });
   });
 });

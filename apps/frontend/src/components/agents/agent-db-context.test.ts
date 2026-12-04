@@ -346,35 +346,45 @@ describe("agent-db-context", () => {
     expect(withLocal.summary).toHaveLength(2);
     expect(withLocal.summary[1]?.path).toContain("local working context");
 
-    // Works standalone when local context is active even without explicit table checkboxes.
-    const localOnly = compileAgentDatabaseContext({
+    // Default selection keeps Local Working Context strictly opt-in so DB metadata is never silently attached.
+    const defaultOptOut = compileAgentDatabaseContext({
       snapshot: sampleSnapshot,
       semantics: sampleSemantics,
       selection: EMPTY_DB_CONTEXT_SELECTION,
+      localContext,
+    });
+    expect(EMPTY_DB_CONTEXT_SELECTION.includeLocalContext).toBe(false);
+    expect(defaultOptOut.markdown).toBe("");
+    expect(defaultOptOut.summary).toHaveLength(0);
+    expect(defaultOptOut.localTableCount).toBe(0);
+    expect(defaultOptOut.localJoinCount).toBe(0);
+
+    // Explicit opt-in works standalone even without table checkboxes and populates explicit table/JOIN counts.
+    const localOnly = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot,
+      semantics: sampleSemantics,
+      selection: {
+        ...EMPTY_DB_CONTEXT_SELECTION,
+        includeLocalContext: true,
+      },
       localContext,
     });
     expect(localOnly.markdown).toContain("### Local Working Context");
     expect(localOnly.summary).toHaveLength(1);
     expect(localOnly.summary[0]?.path).toContain("local working context");
-
-    // One-click opt-out removes the Local Working Context section completely.
-    const optedOut = compileAgentDatabaseContext({
-      snapshot: sampleSnapshot,
-      semantics: sampleSemantics,
-      selection: {
-        ...EMPTY_DB_CONTEXT_SELECTION,
-        includeLocalContext: false,
-      },
-      localContext,
-    });
-    expect(optedOut.markdown).toBe("");
-    expect(optedOut.summary).toHaveLength(0);
+    expect(localOnly.localTableCount).toBe(2);
+    expect(localOnly.localJoinCount).toBe(1);
+    expect(localOnly.attachmentDetail).toContain("2 local table(s)");
+    expect(localOnly.attachmentDetail).toContain("1 JOIN(s)");
 
     // Respects maxChars truncation budget even with Local Working Context.
     const truncated = compileAgentDatabaseContext({
       snapshot: sampleSnapshot,
       semantics: sampleSemantics,
-      selection: EMPTY_DB_CONTEXT_SELECTION,
+      selection: {
+        ...EMPTY_DB_CONTEXT_SELECTION,
+        includeLocalContext: true,
+      },
       localContext,
       maxChars: 120,
     });

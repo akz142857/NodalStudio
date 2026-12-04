@@ -64,7 +64,13 @@ import type { SchemaSearchResult, SearchContext } from "./graph/schema-search";
 import { GlobalSearch } from "./components/GlobalSearch";
 import { useCodeTableLinks } from "./platform/code-table-links";
 import { databaseAdaptation, discardPendingAdaptation, listenForSqlAdaptation, LocalAdaptationEnabled, recordAdaptation } from "./platform/local-adaptation";
-import { LocalSemanticEnabled, notifySemanticStatusChanged, resetSemanticSyncState, syncSemanticIndex } from "./platform/local-semantic";
+import {
+  LocalSemanticEnabled,
+  notifySemanticStatusChanged,
+  resetSemanticSyncState,
+  syncSemanticIndex,
+  useSemanticStatusRevision,
+} from "./platform/local-semantic";
 import { clearWorkingSet, recordWorkingTable, useWorkingSetTables, WorkingSetBridgeContext } from "./platform/working-set";
 import { normalizeSearchText, objectId as searchTableId, snapshotSearchIndex } from "./graph/snapshot-search-index";
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
@@ -611,10 +617,11 @@ export function App() {
       resetSemanticSyncState();
     }
   }, [settings.app.privacy.localSemanticSearch]);
+  const semanticModelRevision = useSemanticStatusRevision(semanticSearchEnabled);
   useEffect(() => {
     if (!semanticSearchEnabled || !snapshot) return;
     void syncSemanticIndex(snapshot.sourceId, snapshot.id);
-  }, [semanticSearchEnabled, snapshot]);
+  }, [semanticSearchEnabled, semanticModelRevision, snapshot]);
   useEffect(() => {
     previousTableAccess.current = undefined;
   }, [snapshot?.sourceId, historyPreview, liveAdaptation]);
@@ -2772,6 +2779,13 @@ export function App() {
                 terminalSettings={settings.app.terminal}
                 codeNavigation={terminalCodeNavigation}
                 offlineMode={settings.app.privacy.offlineMode}
+                remoteAiAllowed={!settings.app.privacy.offlineMode && settings.remoteAiAllowed !== false}
+                databaseRemoteAiAllowed={
+                  !settings.app.privacy.offlineMode
+                  && settings.remoteAiAllowed !== false
+                  && settings.project?.allowRemoteAi !== false
+                  && (!settings.source || (settings.source.ai.enabled && settings.source.ai.provider !== "offline"))
+                }
                 allowFinder={runtime.data?.codeFinderActions === true}
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 visible={mode === "agents"}

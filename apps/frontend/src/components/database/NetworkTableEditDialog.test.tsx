@@ -79,4 +79,27 @@ describe("NetworkTableEditDialog", () => {
     expect(screen.queryByText(/Production database warning/i)).toBeNull();
     expect(screen.getByRole("alert")).toHaveTextContent(/Row conflict: expected 1 row affected, got 0/i);
   });
+
+  it("does NOT falsely prepend 'Save rolled back:' to OutcomeUnknown, non-transactional, or partial-write errors and shows MySQL engine scope hint", () => {
+    const unknownOutcome = "The server did not confirm the commit outcome. Refresh the table before retrying.";
+    render(
+      <Harness
+        connectionName="MySQL Prod"
+        schema="app"
+        table="legacy_logs"
+        databaseType="mySql"
+        environment="development"
+        preview={samplePreview}
+        error={unknownOutcome}
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Save failed:");
+    expect(alert).toHaveTextContent(unknownOutcome);
+    expect(alert).not.toHaveTextContent(/Save rolled back/i);
+    expect(screen.getByText(/requires a transactional MySQL storage engine such as InnoDB/i)).toBeVisible();
+  });
 });

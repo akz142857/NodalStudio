@@ -791,6 +791,7 @@ pub(super) fn portable_to_ops_host(
         notify_on_status_change: host.notify_on_status_change,
         tunnels,
         has_saved_secret: false,
+        credential_needs_rebind: false,
     })
 }
 

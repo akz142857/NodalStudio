@@ -530,11 +530,138 @@ it("uses the command directory for historical locations and skips remote or chan
     await write(`${osc133("A")}shell> cd -q B && test\r\n${osc7("localhost/project/A%20space%23")}${osc133("C")}${diagnostic}\r\n${osc7("localhost/project/B")}${osc133("D;2")}`);
     expect(history.cwdAt(1, 0, diagnostic.length)).toBe("/project/A space#");
     expect(history.cwdAt(0, 0, 6)).toBeUndefined();
-    expect(history.cwdAt(3, 0, diagnostic.length)).toBeUndefined();
+    expect(history.cwdAt(3, 0, diagnostic.length)).toBe("/project/B");
     expect(history.cwdAt(5, 0, diagnostic.length)).toBeUndefined();
     expect(history.cwdAt(7, 0, diagnostic.length)).toBeUndefined();
     expect(onExit.mock.calls).toEqual([[0], [1], [130], [2]]);
   } finally { term.dispose(); }
+});
+
+it("tracks cursor-anchored directory segments for multi-segment, in-flight, and alternate-screen cd reports", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    // 1. Multi-segment completed command: ls && cd B && test
+    await write(
+      `${osc133("A")}shell> ls && cd B && test\r\n` +
+      `${osc7("localhost/project/A")}${osc133("C")}a.ts\r\n` +
+      `${osc7("localhost/project/B")}b.ts\r\n${osc133("D;0")}`,
+    );
+    expect(history.cwdAt(1, 0, 4)).toBe("/project/A");
+    expect(history.cwdAt(2, 0, 4)).toBe("/project/B");
+
+    // 2. Hooked segment preserved when a later unhooked `cd -q` reports at command end
+    await write(
+      `${osc133("A")}shell> ls && cd B && test && cd -q C\r\n` +
+      `${osc7("localhost/project/A")}${osc133("C")}first.ts\r\n` +
+      `${osc7("localhost/project/B")}second.ts\r\n` +
+      `${osc7("localhost/project/C")}${osc133("D;0")}`,
+    );
+    expect(history.cwdAt(4, 0, 8)).toBe("/project/A");
+    expect(history.cwdAt(5, 0, 9)).toBeUndefined();
+
+    // 3. In-flight normal cd (liveCwdAt) and alternate-screen OSC 7 report
+    await write(
+      `${osc133("A")}shell> live-cli\r\n` +
+      `${osc7("localhost/project/A")}${osc133("C")}before.ts\r\n` +
+      `${osc7("localhost/project/B")}after.ts\r\n`,
+    );
+    expect(history.liveCwdAt(7, 0, 9)).toBe("/project/A");
+    expect(history.liveCwdAt(8, 0, 8)).toBe("/project/B");
+
+    // Enter alternate screen and emit OSC 7 -> updates alternate liveCwdAt without wiping normal segments
+    await write(`\x1b[?1049h${osc7("localhost/project/alt")}alt.ts\r\n`);
+    expect(term.buffer.active.type).toBe("alternate");
+    expect(history.liveCwdAt(0, 0)).toBe("/project/alt");
+    await write("\x1b[?1049l");
+    expect(term.buffer.active.type).toBe("normal");
+    expect(history.liveCwdAt(7, 0, 9)).toBe("/project/A");
+    expect(history.liveCwdAt(8, 0, 8)).toBe("/project/B");
+  } finally { term.dispose(); }
+});
+
+it("only reuses the active terminal for openRequest commands when confirmed at an idle shell prompt", async () => {
+  configureTerminalTestEnvironment(true);
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.spyOn(FitAddon.prototype, "fit").mockImplementation(() => {});
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 320 : Number.parseFloat(this.style.width) || 640;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("xterm-char-measure-element") ? 16 : Number.parseFloat(this.style.height) || 240;
+  });
+  const terminalOpen = vi.spyOn(WorkspaceTerminal.prototype, "open");
+  const streams = new Map<string, (event: TerminalStreamEvent) => void>();
+  let seq = 0;
+  const spawn = vi.fn<TerminalPlatform["spawn"]>((input, onEvent) => {
+    seq += 1;
+    const sessionId = `prompt-guard-${seq}`;
+    streams.set(sessionId, onEvent);
+    return Promise.resolve({
+      sessionId,
+      shellName: "zsh",
+      initialCwd: input.cwd ?? "/project",
+      pid: 2000 + seq,
+      sessionKind: "local",
+    });
+  });
+  const writeToPty = vi.fn<TerminalPlatform["write"]>().mockResolvedValue(undefined);
+  const api: TerminalPlatform = {
+    listProfiles: vi.fn<TerminalPlatform["listProfiles"]>().mockResolvedValue([]),
+    spawn,
+    write: writeToPty,
+    resize: vi.fn<TerminalPlatform["resize"]>().mockResolvedValue(undefined),
+    kill: vi.fn<TerminalPlatform["kill"]>().mockResolvedValue(undefined),
+    ack: vi.fn<TerminalPlatform["ack"]>().mockResolvedValue(undefined),
+    openUrl: vi.fn<TerminalPlatform["openUrl"]>().mockResolvedValue(undefined),
+    getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
+  };
+
+  const renderProps = (openRequest?: TerminalWorkspaceProps["openRequest"]) =>
+    createElement(TerminalWorkspaceHarness, { api, visible: true, openRequest });
+
+  const { rerender, unmount } = render(renderProps());
+  onTestFinished(() => unmount());
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+
+  const writeTo = async (sessionId: string, termIndex: number, text: string) => {
+    const term = terminalOpen.mock.contexts[termIndex] as WorkspaceTerminal;
+    await act(async () => {
+      streams.get(sessionId)?.({ kind: "data", bytes: Array.from(new TextEncoder().encode(text)) });
+      await new Promise<void>((done) => term.write("", done));
+    });
+  };
+  const decodeWrite = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
+
+  // Case 1: Shell without OSC 133 (`prompt === undefined`) -> opens a new tab instead of reusing session 1
+  rerender(renderProps({ id: 1, cwd: "/project", command: "echo no-osc133" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+  expect(ui.getAllByRole("tab")).toHaveLength(2);
+
+  // Case 2: Active tab receives OSC 133;A (idle shell prompt) -> reuses tab 2 without spawning a new tab
+  await writeTo("prompt-guard-2", 1, `${osc133("A")}project> `);
+  writeToPty.mockClear();
+  rerender(renderProps({ id: 2, cwd: "/project", command: "echo idle-reuse" }));
+  await waitFor(() => {
+    expect(writeToPty.mock.calls.some(([sid, data]) => sid === "prompt-guard-2" && decodeWrite(data).includes("echo idle-reuse"))).toBe(true);
+  });
+  expect(spawn).toHaveBeenCalledTimes(2);
+  expect(ui.getAllByRole("tab")).toHaveLength(2);
+
+  // Case 3: Active 133;C foreground CLI (even with ?2004h bracketed paste enabled) -> opens a new tab
+  await writeTo("prompt-guard-2", 1, `${osc133("C")}\x1b[?2004hRunning foreground CLI...\r\n`);
+  writeToPty.mockClear();
+  rerender(renderProps({ id: 3, cwd: "/project", command: "echo running-cli" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(3));
+  expect(ui.getAllByRole("tab")).toHaveLength(3);
+  expect(writeToPty.mock.calls.some(([sid]) => sid === "prompt-guard-2")).toBe(false);
+
+  // Case 4: Alternate-screen TUI (\x1b[?1049h) -> opens a new tab even if it previously emitted 133;A
+  await writeTo("prompt-guard-3", 2, `${osc133("A")}\x1b[?1049h`);
+  writeToPty.mockClear();
+  rerender(renderProps({ id: 4, cwd: "/project", command: "echo alt-screen" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(4));
+  expect(ui.getAllByRole("tab")).toHaveLength(4);
+  expect(writeToPty.mock.calls.some(([sid]) => sid === "prompt-guard-3")).toBe(false);
 });
 
 it("copies long, wrapped and unterminated output without including commands or the following prompt", async () => {

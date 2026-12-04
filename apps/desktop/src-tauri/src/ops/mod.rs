@@ -51,12 +51,27 @@ fn catalog_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Could not resolve Ops catalog path: {error}"))
 }
 
+fn hydrate_credential_state(host: &mut SshHostProfile) {
+    if host.auth == catalog::OpsSshAuth::Agent {
+        host.has_saved_secret = false;
+        host.credential_needs_rebind = false;
+        return;
+    }
+    let binding = credentials::SshSecretBinding::from_profile(host);
+    if let Ok(lookup) = credentials::inspect_secret(host.id, &binding) {
+        host.has_saved_secret = lookup.is_bound();
+        host.credential_needs_rebind = lookup.needs_rebind();
+    } else {
+        host.has_saved_secret = false;
+        host.credential_needs_rebind = false;
+    }
+}
+
 fn load_catalog_hydrated(app: &AppHandle) -> Result<OpsCatalog, String> {
     let path = catalog_path(app)?;
     let mut catalog = OpsCatalog::load(&path)?;
     for host in &mut catalog.hosts {
-        let binding = credentials::SshSecretBinding::from_profile(host);
-        host.has_saved_secret = credentials::has_bound_secret(host.id, &binding);
+        hydrate_credential_state(host);
     }
     Ok(catalog)
 }
@@ -244,11 +259,14 @@ pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
         };
         let all_hosts = catalog.hosts.clone();
         for host in &catalog.hosts {
-            if host.auto_connect_tunnels && host.tunnels.iter().any(|rule| rule.enabled) {
-                let _ = state
+            if host.auto_connect_tunnels
+                && host.tunnels.iter().any(|rule| rule.enabled)
+                && let Err(error) = state
                     .tunnels
                     .connect(app_handle.clone(), host, &all_hosts)
-                    .await;
+                    .await
+            {
+                state.tunnels.record_error(&app_handle, host.id, error);
             }
         }
     });
@@ -321,6 +339,7 @@ pub(crate) async fn ops_save_host(
 
         // Never persist credential presence in JSON; compute dynamically on read.
         profile.has_saved_secret = false;
+        profile.credential_needs_rebind = false;
         let mut saved = catalog.upsert_host(profile)?;
         let binding = credentials::SshSecretBinding::from_profile(&saved);
 
@@ -333,7 +352,7 @@ pub(crate) async fn ops_save_host(
         }
 
         catalog.save(&path)?;
-        saved.has_saved_secret = credentials::has_bound_secret(saved.id, &binding);
+        hydrate_credential_state(&mut saved);
         Ok::<_, String>((saved, catalog.hosts))
     })
     .await
@@ -341,7 +360,9 @@ pub(crate) async fn ops_save_host(
 
     if state.tunnels.is_active(saved.id) {
         if saved.tunnels.iter().any(|rule| rule.enabled) {
-            let _ = state.tunnels.connect(app, &saved, &all_hosts).await;
+            if let Err(error) = state.tunnels.connect(app.clone(), &saved, &all_hosts).await {
+                state.tunnels.record_error(&app, saved.id, error);
+            }
         } else {
             state.tunnels.disconnect(&app, saved.id);
         }
@@ -405,6 +426,7 @@ pub(crate) async fn ops_duplicate_host(
         copy.pinned = false;
         copy.auto_connect_tunnels = false;
         copy.has_saved_secret = false;
+        copy.credential_needs_rebind = false;
         for rule in &mut copy.tunnels {
             rule.id = Uuid::new_v4();
         }
@@ -572,15 +594,32 @@ pub(crate) async fn ops_test_host(
         .is_some_and(|saved| can_reuse_saved_secret(saved, &input.profile));
     let secret = if let Some(typed) = input.secret.filter(|value| !value.is_empty()) {
         Some(typed)
-    } else if input.clear_secret || !saved_matches {
+    } else if input.clear_secret
+        || !saved_matches
+        || input.profile.auth == catalog::OpsSshAuth::Agent
+    {
         None
     } else {
         let binding = credentials::SshSecretBinding::from_profile(&input.profile);
-        tauri::async_runtime::spawn_blocking(move || {
-            credentials::load_bound_secret(host_id, &binding)
+        let lookup = tauri::async_runtime::spawn_blocking(move || {
+            credentials::inspect_secret(host_id, &binding)
         })
         .await
-        .map_err(|error| format!("Could not load SSH credential: {error}"))??
+        .map_err(|error| format!("Could not load SSH credential: {error}"))??;
+        if let Some(message) = lookup.rebind_error(input.profile.auth) {
+            return Ok(SshTestResult {
+                ok: false,
+                latency_ms: 0,
+                message,
+                remote_info: None,
+            });
+        }
+        match lookup {
+            credentials::CredentialLookup::Bound(secret) => Some(secret),
+            credentials::CredentialLookup::LegacyUnbound
+            | credentials::CredentialLookup::BindingMismatch
+            | credentials::CredentialLookup::Missing => None,
+        }
     };
 
     Ok(test_ssh_connection(&input.profile, &all_hosts, secret).await)
@@ -640,6 +679,7 @@ mod tests {
                 },
             ],
             has_saved_secret: false,
+            credential_needs_rebind: false,
         }
     }
 
@@ -826,5 +866,44 @@ Host prod-api
         let (flag, spec) = super::tunnel::format_forward_flag(&ipv6_rule).unwrap();
         assert_eq!(flag, "-L");
         assert_eq!(spec, "[::1]:8080:[::1]:80");
+    }
+
+    #[test]
+    fn tunnel_secret_resolution_surfaces_rebind_errors_for_password_and_private_key() {
+        use super::credentials::CredentialLookup;
+        use super::tunnel::resolve_tunnel_secret;
+
+        assert_eq!(
+            resolve_tunnel_secret(OpsSshAuth::Password, CredentialLookup::Bound("pw".into())),
+            Ok(Some("pw".into()))
+        );
+        assert_eq!(
+            resolve_tunnel_secret(OpsSshAuth::PrivateKey, CredentialLookup::Bound("kp".into())),
+            Ok(Some("kp".into()))
+        );
+        assert_eq!(
+            resolve_tunnel_secret(OpsSshAuth::PrivateKey, CredentialLookup::Missing),
+            Ok(None)
+        );
+        assert!(
+            resolve_tunnel_secret(OpsSshAuth::Password, CredentialLookup::Missing)
+                .unwrap_err()
+                .contains("Save the SSH password")
+        );
+
+        for auth in [OpsSshAuth::Password, OpsSshAuth::PrivateKey] {
+            let legacy_err =
+                resolve_tunnel_secret(auth, CredentialLookup::LegacyUnbound).unwrap_err();
+            assert!(
+                legacy_err.contains("earlier version") && legacy_err.contains("Edit Host"),
+                "unexpected legacy error for {auth:?}: {legacy_err}"
+            );
+            let mismatch_err =
+                resolve_tunnel_secret(auth, CredentialLookup::BindingMismatch).unwrap_err();
+            assert!(
+                mismatch_err.contains("does not match") && mismatch_err.contains("Edit Host"),
+                "unexpected mismatch error for {auth:?}: {mismatch_err}"
+            );
+        }
     }
 }

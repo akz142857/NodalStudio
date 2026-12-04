@@ -400,4 +400,41 @@ describe("OpsSidebarRegion", () => {
     expect(await screen.findByText("work-mini")).toBeTruthy();
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining("1"));
   });
+
+  it("shows a legacy credential rebind indicator in the sidebar and inline notice in the editor modal", async () => {
+    const legacyHost: SshHostProfile = {
+      ...INITIAL_HOSTS[1],
+      id: "host-legacy",
+      name: "Legacy Bastion",
+      auth: "privateKey",
+      privateKeyPath: "~/.ssh/id_ed25519",
+      hasSavedSecret: false,
+      credentialNeedsRebind: true,
+    };
+    const { api, mocks } = createMockOpsApi({ hosts: [legacyHost] });
+    render(<Harness api={api} />);
+
+    expect(await screen.findByText("Legacy Bastion")).toBeTruthy();
+    expect(screen.getByText("Re-enter credential")).toBeTruthy();
+    const sidebarNotice = screen.getByRole("button", {
+      name: /Saved credential needs re-confirmation after upgrade/i,
+    });
+    fireEvent.click(sidebarNotice);
+
+    expect(await screen.findByRole("heading", { name: "Edit SSH Host" })).toBeTruthy();
+    expect(
+      screen.getByText(/saved key passphrase from an earlier version must be re-entered and saved/i),
+    ).toBeTruthy();
+    expect(screen.getByPlaceholderText("Re-enter credential to bind to this host")).toBeTruthy();
+
+    // User can clear an unneeded legacy passphrase and save
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(mocks.saveHost).toHaveBeenCalledTimes(1));
+    expect(mocks.saveHost.mock.calls[0]?.[0]).toMatchObject({
+      clearSecret: true,
+      profile: { id: "host-legacy" },
+    });
+  });
 });

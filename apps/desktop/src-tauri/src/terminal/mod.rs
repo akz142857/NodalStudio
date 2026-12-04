@@ -201,6 +201,34 @@ pub(crate) async fn terminal_list_profiles() -> Result<Vec<ShellProfile>, String
         .map_err(|error| format!("Failed to list shell profiles: {error}"))
 }
 
+fn resolve_ssh_terminal_secret(
+    auth: OpsSshAuth,
+    lookup: ops_credentials::CredentialLookup,
+) -> Result<Option<String>, String> {
+    if let Some(message) = lookup.rebind_error(auth) {
+        return Err(message);
+    }
+    match (auth, lookup) {
+        (OpsSshAuth::Agent, _) => Ok(None),
+        (
+            OpsSshAuth::Password | OpsSshAuth::PrivateKey,
+            ops_credentials::CredentialLookup::Bound(secret),
+        ) => Ok(Some(secret)),
+        #[cfg(feature = "sandboxed-ops-ssh")]
+        (OpsSshAuth::Password, ops_credentials::CredentialLookup::Missing) => {
+            Err("Save the SSH password before opening this host.".to_owned())
+        }
+        #[cfg(not(feature = "sandboxed-ops-ssh"))]
+        (OpsSshAuth::Password, ops_credentials::CredentialLookup::Missing) => Ok(None),
+        (OpsSshAuth::PrivateKey, ops_credentials::CredentialLookup::Missing) => Ok(None),
+        (
+            _,
+            ops_credentials::CredentialLookup::LegacyUnbound
+            | ops_credentials::CredentialLookup::BindingMismatch,
+        ) => unreachable!("rebind_error handles unbound and mismatched secrets"),
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 pub(crate) async fn terminal_spawn(
@@ -255,11 +283,12 @@ pub(crate) async fn terminal_spawn(
             OpsSshAuth::Agent => None,
             OpsSshAuth::PrivateKey | OpsSshAuth::Password => {
                 let binding = ops_credentials::SshSecretBinding::from_profile(&host);
-                tauri::async_runtime::spawn_blocking(move || {
-                    ops_credentials::load_bound_secret(host_id, &binding)
+                let lookup = tauri::async_runtime::spawn_blocking(move || {
+                    ops_credentials::inspect_secret(host_id, &binding)
                 })
                 .await
-                .map_err(|error| format!("Failed to load SSH credential: {error}"))??
+                .map_err(|error| format!("Failed to load SSH credential: {error}"))??;
+                resolve_ssh_terminal_secret(auth, lookup)?
             }
         };
         let askpass = match secret.as_deref() {
@@ -267,10 +296,6 @@ pub(crate) async fn terminal_spawn(
             None => None,
         };
 
-        #[cfg(feature = "sandboxed-ops-ssh")]
-        if auth == OpsSshAuth::Password && askpass.is_none() {
-            return Err("Save the SSH password before opening this host.".to_owned());
-        }
         #[cfg(feature = "sandboxed-ops-ssh")]
         if askpass.is_none() {
             args.extend(["-o".to_owned(), "BatchMode=yes".to_owned()]);
@@ -1328,5 +1353,43 @@ mod tests {
         ));
         assert!(!super::shell::is_leaked_launcher_env_key("NVM_DIR"));
         assert!(!super::shell::is_leaked_launcher_env_key("PATH"));
+    }
+
+    #[test]
+    fn ssh_terminal_secret_resolution_surfaces_rebind_errors_for_password_and_private_key() {
+        use super::OpsSshAuth;
+        use super::ops_credentials::CredentialLookup;
+        use super::resolve_ssh_terminal_secret;
+
+        assert_eq!(
+            resolve_ssh_terminal_secret(OpsSshAuth::Password, CredentialLookup::Bound("pw".into())),
+            Ok(Some("pw".into()))
+        );
+        assert_eq!(
+            resolve_ssh_terminal_secret(
+                OpsSshAuth::PrivateKey,
+                CredentialLookup::Bound("kp".into())
+            ),
+            Ok(Some("kp".into()))
+        );
+        assert_eq!(
+            resolve_ssh_terminal_secret(OpsSshAuth::PrivateKey, CredentialLookup::Missing),
+            Ok(None)
+        );
+
+        for auth in [OpsSshAuth::Password, OpsSshAuth::PrivateKey] {
+            let legacy_err =
+                resolve_ssh_terminal_secret(auth, CredentialLookup::LegacyUnbound).unwrap_err();
+            assert!(
+                legacy_err.contains("earlier version") && legacy_err.contains("Edit Host"),
+                "unexpected legacy error for {auth:?}: {legacy_err}"
+            );
+            let mismatch_err =
+                resolve_ssh_terminal_secret(auth, CredentialLookup::BindingMismatch).unwrap_err();
+            assert!(
+                mismatch_err.contains("does not match") && mismatch_err.contains("Edit Host"),
+                "unexpected mismatch error for {auth:?}: {mismatch_err}"
+            );
+        }
     }
 }

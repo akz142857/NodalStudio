@@ -12,7 +12,11 @@ use crate::{
     DEFAULT_CELL_BYTES, DEFAULT_RESULT_BYTES, MAX_ROW_LIMIT, MAX_TIMEOUT_MS, QueryCell,
     QueryColumn, QueryError,
     mysql_value::cells_from_row as mysql_cells_from_row,
-    sql_risk::{SqlClassificationReport, SqlDialectKind, SqlRiskLevel, SqlStatementCategory},
+    sql_risk::{
+        ExplicitTxBatchAnalysis, ExplicitTxEffect, MysqlBatchWriteTargets, MysqlWriteTargetTable,
+        SqlClassificationReport, SqlDialectKind, SqlRiskLevel, SqlStatementCategory,
+        analyze_explicit_transactions, classify_explicit_tx_effect, extract_mysql_write_targets,
+    },
     value::cells_from_row as pg_cells_from_row,
 };
 
@@ -21,6 +25,7 @@ const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_MYSQL_WARNINGS: usize = 20;
+const MYSQL_WARNING_NOT_COMPLETE_ROLLBACK: u64 = 1196;
 const MAX_ERROR_CHARS: usize = 400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +86,12 @@ pub enum WriteSqlError {
         statement_index: Option<usize>,
         rolled_back: bool,
     },
+    #[error("{}", format_partial_rollback_error(*statement_index, message, detail))]
+    PartialRollback {
+        message: String,
+        statement_index: Option<usize>,
+        detail: String,
+    },
     #[error(
         "The server did not confirm the commit outcome; changes may have been committed. Verify or refresh before retrying."
     )]
@@ -100,6 +111,7 @@ impl WriteSqlError {
             | Self::UnsupportedType { rolled_back, .. } => *rolled_back,
             Self::Validation(_)
             | Self::Connection(_)
+            | Self::PartialRollback { .. }
             | Self::OutcomeUnknown
             | Self::Internal(_) => false,
         }
@@ -122,6 +134,7 @@ impl WriteSqlError {
             Self::Cancelled { .. } => "Cancelled",
             Self::ResultLimit { .. } => "Result size limit exceeded",
             Self::UnsupportedType { .. } => "Unsupported database value",
+            Self::PartialRollback { .. } => "Rollback incomplete; partial commit possible",
             Self::OutcomeUnknown => "Outcome unknown",
             Self::Internal(_) => "Internal error",
         }
@@ -142,6 +155,49 @@ fn format_statement_error(
     } else {
         format!("{prefix}: {detail}")
     }
+}
+
+fn format_partial_rollback_error(
+    statement_index: Option<usize>,
+    message: &str,
+    detail: &str,
+) -> String {
+    let prefix = match statement_index {
+        Some(idx) => format!("Statement #{} failed", idx + 1),
+        None => "SQL execution failed".to_owned(),
+    };
+    format!(
+        "{prefix} (rollback incomplete — partial changes may have persisted): {message}. {detail}"
+    )
+}
+
+/// Validates explicit transaction control before connecting or executing a controlled write batch.
+///
+/// Controlled Write SQL runs each batch on an isolated session that closes immediately upon
+/// completion, so leaving an explicit transaction open or disabling autocommit would silently
+/// roll back uncommitted work on disconnect while appearing successful.
+///
+/// # Errors
+/// Returns [`WriteSqlError::Validation`] if the batch disables autocommit or leaves an explicit
+/// transaction open at the end of the script.
+pub fn validate_explicit_tx_batch(
+    dialect: SqlDialectKind,
+    report: &SqlClassificationReport,
+) -> Result<ExplicitTxBatchAnalysis, WriteSqlError> {
+    let analysis = analyze_explicit_transactions(dialect, &report.statements);
+    if analysis.disables_autocommit {
+        return Err(WriteSqlError::Validation(
+            "Disabling autocommit (SET autocommit = 0/OFF/FALSE) is not supported in Controlled Write SQL because each batch runs on an isolated session that closes immediately. Use an explicit BEGIN ... COMMIT block instead."
+                .into(),
+        ));
+    }
+    if analysis.leaves_transaction_open {
+        return Err(WriteSqlError::Validation(
+            "Unclosed explicit transaction detected: Controlled Write SQL runs on an isolated session that closes immediately, rolling back uncommitted work. End every BEGIN or START TRANSACTION with COMMIT or ROLLBACK in the same batch."
+                .into(),
+        ));
+    }
+    Ok(analysis)
 }
 
 /// Decides whether the executor should wrap a classified batch in an outer transaction.
@@ -202,6 +258,7 @@ pub async fn execute_write_sql_mysql(
         ));
     }
     validate_write_limits(report, row_limit, timeout_ms)?;
+    let tx_analysis = validate_explicit_tx_batch(SqlDialectKind::MySql, report)?;
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
@@ -228,6 +285,8 @@ pub async fn execute_write_sql_mysql(
     let use_tx = should_wrap_in_transaction(SqlDialectKind::MySql, report, rollback_on_error);
     let mut connection_id: Option<u64> = None;
     let mut tx_open = false;
+    let mut explicit_tx_active = false;
+    let mut prior_committed_in_batch = false;
 
     let exec_result = {
         let operation = async {
@@ -257,6 +316,7 @@ pub async fn execute_write_sql_mysql(
                 .map_err(|error| map_mysql_error(&error, None, false))?;
 
             if use_tx {
+                verify_mysql_write_targets_transactional(&mut connection, database, report).await?;
                 sqlx::raw_sql("START TRANSACTION")
                     .execute(&mut connection)
                     .await
@@ -266,16 +326,25 @@ pub async fn execute_write_sql_mysql(
 
             let mut results = Vec::with_capacity(report.statements.len());
             let mut total_rows_affected = 0u64;
+            let mut explicit_rollback_incomplete = false;
 
             for stmt in &report.statements {
                 if cancellation.is_cancelled() {
-                    let rolled_back = rollback_mysql_if_open(&mut connection, &mut tx_open).await;
-                    return Err(WriteSqlError::Cancelled {
-                        statement_index: Some(stmt.index),
-                        rolled_back,
-                    });
+                    let mut any_open = tx_open || explicit_tx_active;
+                    let rb = rollback_mysql_if_open(&mut connection, &mut any_open).await;
+                    tx_open = false;
+                    explicit_tx_active = false;
+                    return Err(apply_mysql_rollback_outcome(
+                        WriteSqlError::Cancelled {
+                            statement_index: Some(stmt.index),
+                            rolled_back: false,
+                        },
+                        rb,
+                        prior_committed_in_batch,
+                    ));
                 }
 
+                let tx_effect = classify_explicit_tx_effect(SqlDialectKind::MySql, &stmt.sql);
                 let stmt_started = Instant::now();
                 let mut columns = Vec::new();
                 let mut rows = Vec::new();
@@ -319,11 +388,57 @@ pub async fn execute_write_sql_mysql(
                 .await;
 
                 if let Err(err) = exec_res {
-                    let rolled_back = rollback_mysql_if_open(&mut connection, &mut tx_open).await;
-                    return Err(attach_rolled_back(err, rolled_back));
+                    let mut any_open = tx_open || explicit_tx_active;
+                    let rb = rollback_mysql_if_open(&mut connection, &mut any_open).await;
+                    tx_open = false;
+                    explicit_tx_active = false;
+                    return Err(apply_mysql_rollback_outcome(
+                        err,
+                        rb,
+                        prior_committed_in_batch,
+                    ));
                 }
 
-                let notices = fetch_mysql_warnings(&mut connection).await;
+                let warning_tuples = fetch_mysql_warning_tuples(&mut connection)
+                    .await
+                    .unwrap_or_default();
+                if tx_effect == ExplicitTxEffect::Rollback
+                    && detect_mysql_incomplete_rollback_warning(&warning_tuples).is_some()
+                {
+                    explicit_rollback_incomplete = true;
+                }
+                let notices = format_mysql_warnings(&warning_tuples);
+
+                if !use_tx {
+                    match tx_effect {
+                        ExplicitTxEffect::Begin | ExplicitTxEffect::ContinueOpen => {
+                            explicit_tx_active = true;
+                        }
+                        ExplicitTxEffect::CommitAndChain => {
+                            prior_committed_in_batch = true;
+                            explicit_tx_active = true;
+                        }
+                        ExplicitTxEffect::Commit => {
+                            prior_committed_in_batch = true;
+                            explicit_tx_active = false;
+                        }
+                        ExplicitTxEffect::Rollback => {
+                            explicit_tx_active = false;
+                        }
+                        ExplicitTxEffect::DisableAutocommit
+                        | ExplicitTxEffect::EnableAutocommit => {}
+                        ExplicitTxEffect::None => {
+                            if stmt.is_implicit_commit_ddl {
+                                prior_committed_in_batch = true;
+                                explicit_tx_active = false;
+                            } else if !explicit_tx_active
+                                && stmt.category != SqlStatementCategory::ReadOnly
+                            {
+                                prior_committed_in_batch = true;
+                            }
+                        }
+                    }
+                }
 
                 total_rows_affected = total_rows_affected.saturating_add(rows_affected);
                 results.push(WriteSqlStatementResult {
@@ -343,7 +458,15 @@ pub async fn execute_write_sql_mysql(
                 });
             }
 
-            Ok((results, total_rows_affected))
+            if !use_tx {
+                verify_mysql_no_dangling_transaction(&mut connection).await?;
+            }
+
+            let batch_rolled_back = !use_tx
+                && tx_analysis.ended_with_explicit_rollback
+                && !explicit_rollback_incomplete;
+
+            Ok((results, total_rows_affected, batch_rolled_back))
         };
 
         tokio::select! {
@@ -360,14 +483,18 @@ pub async fn execute_write_sql_mysql(
     };
 
     let result = match exec_result {
-        Ok((results, total_rows_affected)) => {
+        Ok((results, total_rows_affected, batch_rolled_back)) => {
             if tx_open {
                 if cancellation.is_cancelled() {
-                    let rolled_back = rollback_mysql_if_open(&mut connection, &mut tx_open).await;
-                    Err(WriteSqlError::Cancelled {
-                        statement_index: None,
-                        rolled_back,
-                    })
+                    let rb = rollback_mysql_if_open(&mut connection, &mut tx_open).await;
+                    Err(apply_mysql_rollback_outcome(
+                        WriteSqlError::Cancelled {
+                            statement_index: None,
+                            rolled_back: false,
+                        },
+                        rb,
+                        prior_committed_in_batch,
+                    ))
                 } else {
                     let commit_res = tokio::select! {
                         biased;
@@ -400,7 +527,7 @@ pub async fn execute_write_sql_mysql(
                     statements: results,
                     total_rows_affected,
                     duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    rolled_back: false,
+                    rolled_back: batch_rolled_back,
                 })
             }
         }
@@ -415,12 +542,8 @@ pub async fn execute_write_sql_mysql(
                 })
                 .await;
             }
-            // If preempted while a transaction was open, dropping the detached socket rolls it back.
-            let err = if tx_open {
-                attach_rolled_back(err, true)
-            } else {
-                err
-            };
+            // Do NOT blindly mark MySQL preemptions as rolled back: without a verified ROLLBACK
+            // + SHOW WARNINGS check, non-transactional side effects (e.g. triggers) may persist.
             Err(err)
         }
     };
@@ -456,6 +579,7 @@ pub async fn execute_write_sql_postgres(
         ));
     }
     validate_write_limits(report, row_limit, timeout_ms)?;
+    let tx_analysis = validate_explicit_tx_batch(SqlDialectKind::PostgreSql, report)?;
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
@@ -482,6 +606,8 @@ pub async fn execute_write_sql_postgres(
     let use_tx = should_wrap_in_transaction(SqlDialectKind::PostgreSql, report, rollback_on_error);
     let mut backend_pid: Option<i32> = None;
     let mut tx_open = false;
+    let mut explicit_tx_active = false;
+    let mut prior_committed_in_batch = false;
 
     let exec_result = {
         let operation = async {
@@ -520,14 +646,17 @@ pub async fn execute_write_sql_postgres(
 
             for stmt in &report.statements {
                 if cancellation.is_cancelled() {
-                    let rolled_back =
-                        rollback_postgres_if_open(&mut connection, &mut tx_open).await;
+                    let mut any_open = tx_open || explicit_tx_active;
+                    let rb_ok = rollback_postgres_if_open(&mut connection, &mut any_open).await;
+                    tx_open = false;
+                    explicit_tx_active = false;
                     return Err(WriteSqlError::Cancelled {
                         statement_index: Some(stmt.index),
-                        rolled_back,
+                        rolled_back: rb_ok && !prior_committed_in_batch,
                     });
                 }
 
+                let tx_effect = classify_explicit_tx_effect(SqlDialectKind::PostgreSql, &stmt.sql);
                 let stmt_started = Instant::now();
                 let mut columns = Vec::new();
                 let mut rows = Vec::new();
@@ -571,9 +700,39 @@ pub async fn execute_write_sql_postgres(
                 .await;
 
                 if let Err(err) = exec_res {
-                    let rolled_back =
-                        rollback_postgres_if_open(&mut connection, &mut tx_open).await;
-                    return Err(attach_rolled_back(err, rolled_back));
+                    let mut any_open = tx_open || explicit_tx_active;
+                    let rb_ok = rollback_postgres_if_open(&mut connection, &mut any_open).await;
+                    tx_open = false;
+                    explicit_tx_active = false;
+                    return Err(attach_rolled_back(err, rb_ok && !prior_committed_in_batch));
+                }
+
+                if !use_tx {
+                    match tx_effect {
+                        ExplicitTxEffect::Begin | ExplicitTxEffect::ContinueOpen => {
+                            explicit_tx_active = true;
+                        }
+                        ExplicitTxEffect::CommitAndChain => {
+                            prior_committed_in_batch = true;
+                            explicit_tx_active = true;
+                        }
+                        ExplicitTxEffect::Commit => {
+                            prior_committed_in_batch = true;
+                            explicit_tx_active = false;
+                        }
+                        ExplicitTxEffect::Rollback => {
+                            explicit_tx_active = false;
+                        }
+                        ExplicitTxEffect::DisableAutocommit
+                        | ExplicitTxEffect::EnableAutocommit => {}
+                        ExplicitTxEffect::None => {
+                            if !explicit_tx_active
+                                && stmt.category != SqlStatementCategory::ReadOnly
+                            {
+                                prior_committed_in_batch = true;
+                            }
+                        }
+                    }
                 }
 
                 total_rows_affected = total_rows_affected.saturating_add(rows_affected);
@@ -594,7 +753,13 @@ pub async fn execute_write_sql_postgres(
                 });
             }
 
-            Ok((results, total_rows_affected))
+            if !use_tx {
+                verify_postgres_no_dangling_transaction(&mut connection).await?;
+            }
+
+            let batch_rolled_back = !use_tx && tx_analysis.ended_with_explicit_rollback;
+
+            Ok((results, total_rows_affected, batch_rolled_back))
         };
 
         tokio::select! {
@@ -611,7 +776,7 @@ pub async fn execute_write_sql_postgres(
     };
 
     let result = match exec_result {
-        Ok((results, total_rows_affected)) => {
+        Ok((results, total_rows_affected, batch_rolled_back)) => {
             if tx_open {
                 if cancellation.is_cancelled() {
                     let rolled_back =
@@ -652,7 +817,7 @@ pub async fn execute_write_sql_postgres(
                     statements: results,
                     total_rows_affected,
                     duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    rolled_back: false,
+                    rolled_back: batch_rolled_back,
                 })
             }
         }
@@ -668,7 +833,7 @@ pub async fn execute_write_sql_postgres(
                 })
                 .await;
             }
-            let err = if tx_open {
+            let err = if (tx_open || explicit_tx_active) && !prior_committed_in_batch {
                 attach_rolled_back(err, true)
             } else {
                 err
@@ -686,21 +851,322 @@ pub async fn execute_write_sql_postgres(
     result
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MysqlRollbackOutcome {
+    NotOpen,
+    RolledBack,
+    PartialRollbackWarning(String),
+    RollbackFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PgTxProbeState {
+    Idle,
+    OpenTransaction,
+    AbortedTransaction,
+    UnknownError,
+}
+
+fn classify_pg_tx_probe_result(probe: Result<(), Option<&str>>) -> PgTxProbeState {
+    match probe {
+        Ok(()) => PgTxProbeState::OpenTransaction,
+        Err(Some("25P01")) => PgTxProbeState::Idle,
+        Err(Some("25P02")) => PgTxProbeState::AbortedTransaction,
+        Err(_) => PgTxProbeState::UnknownError,
+    }
+}
+
+fn validate_mysql_write_target_engine(
+    target: &MysqlWriteTargetTable,
+    metadata: Option<(Option<&str>, Option<&str>, Option<&str>)>,
+) -> Result<(), String> {
+    let Some((table_type, engine, transactions)) = metadata else {
+        // Missing table will fail on execution without persisting non-transactional rows.
+        return Ok(());
+    };
+    let Some(kind) = table_type else {
+        return Err(format!(
+            "{}.{} (unknown table type)",
+            target.schema, target.table
+        ));
+    };
+    if !kind.eq_ignore_ascii_case("BASE TABLE") {
+        return Err(format!(
+            "{}.{} ({kind} — underlying storage engines cannot be verified)",
+            target.schema, target.table
+        ));
+    }
+    if !transactions.is_some_and(|tx| tx.eq_ignore_ascii_case("YES")) {
+        let engine_label = engine
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("unknown engine");
+        return Err(format!(
+            "{}.{} ({engine_label})",
+            target.schema, target.table
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_mysql_write_targets_transactional(
+    connection: &mut sqlx::MySqlConnection,
+    database: &str,
+    report: &SqlClassificationReport,
+) -> Result<(), WriteSqlError> {
+    let targets = match extract_mysql_write_targets(database, report) {
+        MysqlBatchWriteTargets::Resolved(targets) => targets,
+        MysqlBatchWriteTargets::Unverifiable(reason) => {
+            return Err(WriteSqlError::Validation(format!(
+                "{reason} Disable \"Roll back all statements on error\" to run without an atomic rollback guarantee."
+            )));
+        }
+    };
+
+    let mut non_transactional = Vec::new();
+    for target in &targets {
+        let row = sqlx::query(
+            "SELECT t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
+             FROM information_schema.TABLES t \
+             LEFT JOIN information_schema.ENGINES e ON UPPER(e.ENGINE) = UPPER(t.ENGINE) \
+             WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?",
+        )
+        .bind(&target.schema)
+        .bind(&target.table)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(|error| map_mysql_error(&error, None, false))?;
+
+        let meta = match row {
+            Some(row) => {
+                let table_type: Option<String> = row.try_get(0).ok().flatten();
+                let engine: Option<String> = row.try_get(1).ok().flatten();
+                let transactions: Option<String> = row.try_get(2).ok().flatten();
+                Some((table_type, engine, transactions))
+            }
+            None => None,
+        };
+        let meta_ref = meta
+            .as_ref()
+            .map(|(tt, eng, tx)| (tt.as_deref(), eng.as_deref(), tx.as_deref()));
+        if let Err(problem) = validate_mysql_write_target_engine(target, meta_ref) {
+            non_transactional.push(problem);
+        }
+    }
+
+    if !non_transactional.is_empty() {
+        return Err(WriteSqlError::Validation(format!(
+            "Atomic batch rollback is unavailable because one or more MySQL target tables do not support transactions: {}. Disable \"Roll back all statements on error\" to run with partial commit risk.",
+            non_transactional.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+async fn verify_mysql_no_dangling_transaction(
+    connection: &mut sqlx::MySqlConnection,
+) -> Result<(), WriteSqlError> {
+    let autocommit: Option<i64> = tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        sqlx::query_scalar("SELECT CAST(@@SESSION.autocommit AS SIGNED)")
+            .fetch_one(&mut *connection),
+    )
+    .await
+    .map_err(|_| WriteSqlError::OutcomeUnknown)?
+    .ok();
+
+    if autocommit == Some(0) {
+        let mut open = true;
+        let rb = rollback_mysql_if_open(connection, &mut open).await;
+        return Err(apply_mysql_rollback_outcome(
+            WriteSqlError::Validation(
+                "Session autocommit was left disabled (0) at the end of the batch; uncommitted changes were rolled back before closing the session."
+                    .into(),
+            ),
+            rb,
+            false,
+        ));
+    }
+
+    // Best-effort check for an active InnoDB transaction on this session (ignore privilege errors).
+    if let Ok(Ok(Some(_))) = tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = CONNECTION_ID() LIMIT 1",
+        )
+        .fetch_optional(&mut *connection),
+    )
+    .await
+    {
+        let mut open = true;
+        let rb = rollback_mysql_if_open(connection, &mut open).await;
+        return Err(apply_mysql_rollback_outcome(
+            WriteSqlError::Validation(
+                "An explicit MySQL transaction remained open after the final statement and was rolled back before closing the session. End every BEGIN or START TRANSACTION with COMMIT or ROLLBACK in the same batch."
+                    .into(),
+            ),
+            rb,
+            false,
+        ));
+    }
+
+    Ok(())
+}
+
+async fn verify_postgres_no_dangling_transaction(
+    connection: &mut sqlx::PgConnection,
+) -> Result<(), WriteSqlError> {
+    let probe = tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        sqlx::raw_sql("SAVEPOINT __nodal_tx_probe").execute(&mut *connection),
+    )
+    .await;
+
+    let state = match probe {
+        Ok(Ok(_)) => classify_pg_tx_probe_result(Ok(())),
+        Ok(Err(ref err)) => {
+            let code = err
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code);
+            classify_pg_tx_probe_result(Err(code.as_deref()))
+        }
+        Err(_) => PgTxProbeState::UnknownError,
+    };
+
+    match state {
+        PgTxProbeState::Idle => Ok(()),
+        PgTxProbeState::OpenTransaction => {
+            let mut open = true;
+            let _ = rollback_postgres_if_open(connection, &mut open).await;
+            Err(WriteSqlError::Validation(
+                "An explicit PostgreSQL transaction remained open after the final statement and was rolled back before closing the session. End every BEGIN or START TRANSACTION with COMMIT or ROLLBACK in the same batch."
+                    .into(),
+            ))
+        }
+        PgTxProbeState::AbortedTransaction => {
+            let mut open = true;
+            let _ = rollback_postgres_if_open(connection, &mut open).await;
+            Err(WriteSqlError::Validation(
+                "An explicit PostgreSQL transaction ended in an aborted state and was rolled back before closing the session."
+                    .into(),
+            ))
+        }
+        PgTxProbeState::UnknownError => {
+            let mut open = true;
+            let _ = rollback_postgres_if_open(connection, &mut open).await;
+            Err(WriteSqlError::OutcomeUnknown)
+        }
+    }
+}
+
+fn detect_mysql_incomplete_rollback_warning(warnings: &[(String, u64, String)]) -> Option<String> {
+    warnings
+        .iter()
+        .find(|(_, code, _)| *code == MYSQL_WARNING_NOT_COMPLETE_ROLLBACK)
+        .map(|(_, code, message)| {
+            let trimmed: String = message.trim().chars().take(MAX_ERROR_CHARS).collect();
+            if trimmed.is_empty() {
+                format!("MySQL warning {code} (ER_WARNING_NOT_COMPLETE_ROLLBACK)")
+            } else {
+                format!("MySQL warning {code}: {trimmed}")
+            }
+        })
+}
+
 async fn rollback_mysql_if_open(
     connection: &mut sqlx::MySqlConnection,
     tx_open: &mut bool,
-) -> bool {
+) -> MysqlRollbackOutcome {
     if !*tx_open {
-        return false;
+        return MysqlRollbackOutcome::NotOpen;
     }
     *tx_open = false;
-    let _ = tokio::time::timeout(
+    let rollback = tokio::time::timeout(
         ROLLBACK_TIMEOUT,
-        sqlx::raw_sql("ROLLBACK").execute(connection),
+        sqlx::raw_sql("ROLLBACK").execute(&mut *connection),
     )
     .await;
-    // Detached connection is dropped on error, guaranteeing rollback of non-DDL transactions.
-    true
+    if !matches!(rollback, Ok(Ok(_))) {
+        return MysqlRollbackOutcome::RollbackFailed;
+    }
+    let Ok(warnings) = fetch_mysql_warning_tuples(connection).await else {
+        return MysqlRollbackOutcome::RollbackFailed;
+    };
+    if let Some(detail) = detect_mysql_incomplete_rollback_warning(&warnings) {
+        MysqlRollbackOutcome::PartialRollbackWarning(detail)
+    } else {
+        MysqlRollbackOutcome::RolledBack
+    }
+}
+
+fn apply_mysql_rollback_outcome(
+    error: WriteSqlError,
+    outcome: MysqlRollbackOutcome,
+    prior_committed: bool,
+) -> WriteSqlError {
+    let extract_parts = |err: &WriteSqlError| -> (Option<usize>, String) {
+        match err {
+            WriteSqlError::Database {
+                message,
+                statement_index,
+                ..
+            } => (*statement_index, message.clone()),
+            WriteSqlError::Timeout {
+                statement_index, ..
+            } => (*statement_index, "Execution timed out.".to_owned()),
+            WriteSqlError::Cancelled {
+                statement_index, ..
+            } => (*statement_index, "Execution was cancelled.".to_owned()),
+            WriteSqlError::ResultLimit {
+                statement_index, ..
+            } => (
+                *statement_index,
+                "Result exceeded the configured size limit.".to_owned(),
+            ),
+            WriteSqlError::UnsupportedType {
+                statement_index, ..
+            } => (
+                *statement_index,
+                "An unsupported database value was returned.".to_owned(),
+            ),
+            other => (None, other.to_string()),
+        }
+    };
+
+    match outcome {
+        MysqlRollbackOutcome::NotOpen => error,
+        MysqlRollbackOutcome::RolledBack => {
+            if prior_committed {
+                let (statement_index, message) = extract_parts(&error);
+                WriteSqlError::PartialRollback {
+                    message,
+                    statement_index,
+                    detail: "Active transaction rolled back, but earlier committed statements in this batch remained applied."
+                        .into(),
+                }
+            } else {
+                attach_rolled_back(error, true)
+            }
+        }
+        MysqlRollbackOutcome::PartialRollbackWarning(detail) => {
+            let (statement_index, message) = extract_parts(&error);
+            WriteSqlError::PartialRollback {
+                message,
+                statement_index,
+                detail,
+            }
+        }
+        MysqlRollbackOutcome::RollbackFailed => {
+            let (statement_index, message) = extract_parts(&error);
+            WriteSqlError::PartialRollback {
+                message,
+                statement_index,
+                detail:
+                    "Automatic ROLLBACK failed or timed out; partial changes may have persisted."
+                        .into(),
+            }
+        }
+    }
 }
 
 async fn rollback_postgres_if_open(
@@ -711,35 +1177,52 @@ async fn rollback_postgres_if_open(
         return false;
     }
     *tx_open = false;
-    let _ = tokio::time::timeout(
-        ROLLBACK_TIMEOUT,
-        sqlx::raw_sql("ROLLBACK").execute(connection),
+    matches!(
+        tokio::time::timeout(
+            ROLLBACK_TIMEOUT,
+            sqlx::raw_sql("ROLLBACK").execute(connection),
+        )
+        .await,
+        Ok(Ok(_))
     )
-    .await;
-    true
 }
 
-async fn fetch_mysql_warnings(connection: &mut sqlx::MySqlConnection) -> Vec<String> {
-    let Ok(Ok(rows)) = tokio::time::timeout(
+async fn fetch_mysql_warning_tuples(
+    connection: &mut sqlx::MySqlConnection,
+) -> Result<Vec<(String, u64, String)>, ()> {
+    let rows = tokio::time::timeout(
         CONTROL_TIMEOUT,
         sqlx::raw_sql("SHOW WARNINGS").fetch_all(connection),
     )
     .await
-    else {
-        return Vec::new();
-    };
-    rows.into_iter()
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    Ok(rows
+        .into_iter()
         .take(MAX_MYSQL_WARNINGS)
         .filter_map(|row| {
             let level = row.try_get::<String, _>(0).ok()?;
             let code = row
                 .try_get::<u64, _>(1)
-                .map(|c| c.to_string())
-                .or_else(|_| row.try_get::<String, _>(1))
-                .unwrap_or_default();
+                .or_else(|_| {
+                    row.try_get::<i64, _>(1)
+                        .map(|v| u64::try_from(v).unwrap_or(0))
+                })
+                .or_else(|_| {
+                    row.try_get::<String, _>(1)
+                        .map(|s| s.trim().parse::<u64>().unwrap_or(0))
+                })
+                .ok()?;
             let message = row.try_get::<String, _>(2).ok()?;
-            Some(format!("[{level} {code}] {message}"))
+            Some((level, code, message))
         })
+        .collect())
+}
+
+fn format_mysql_warnings(warnings: &[(String, u64, String)]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|(level, code, message)| format!("[{level} {code}] {message}"))
         .collect()
 }
 
@@ -1060,6 +1543,161 @@ mod tests {
             }
             .audit_message(),
             "Cancelled"
+        );
+    }
+
+    #[test]
+    fn mysql_write_target_engine_validation_and_partial_rollback_outcomes_are_honest() {
+        let target = MysqlWriteTargetTable {
+            schema: "shop".into(),
+            table: "legacy_logs".into(),
+        };
+        assert!(
+            validate_mysql_write_target_engine(
+                &target,
+                Some((Some("BASE TABLE"), Some("InnoDB"), Some("YES")))
+            )
+            .is_ok()
+        );
+        assert!(validate_mysql_write_target_engine(&target, None).is_ok());
+
+        let myisam_err = validate_mysql_write_target_engine(
+            &target,
+            Some((Some("BASE TABLE"), Some("MyISAM"), Some("NO"))),
+        )
+        .unwrap_err();
+        assert!(myisam_err.contains("shop.legacy_logs"));
+        assert!(myisam_err.contains("MyISAM"));
+
+        let view_err =
+            validate_mysql_write_target_engine(&target, Some((Some("VIEW"), None, None)))
+                .unwrap_err();
+        assert!(view_err.contains("VIEW"));
+
+        // Warning 1196 NEVER reports rolled_back == true or "(transaction rolled back)"!
+        let db_err = WriteSqlError::Database {
+            message: "Duplicate entry '1'".into(),
+            statement_index: Some(1),
+            rolled_back: false,
+        };
+        let warning = detect_mysql_incomplete_rollback_warning(&[(
+            "Warning".into(),
+            1196,
+            "Some non-transactional changed tables couldn't be rolled back".into(),
+        )])
+        .unwrap();
+        let partial = apply_mysql_rollback_outcome(
+            db_err,
+            MysqlRollbackOutcome::PartialRollbackWarning(warning),
+            false,
+        );
+        assert!(!partial.rolled_back());
+        assert!(!partial.to_string().contains("(transaction rolled back)"));
+        assert!(partial.to_string().contains("1196"));
+        assert!(
+            partial
+                .to_string()
+                .contains("partial changes may have persisted")
+        );
+        assert_eq!(
+            partial.audit_message(),
+            "Rollback incomplete; partial commit possible"
+        );
+
+        // Rollback failure ALSO never reports rolled_back == true.
+        let failed = apply_mysql_rollback_outcome(
+            WriteSqlError::Timeout {
+                statement_index: Some(0),
+                rolled_back: false,
+            },
+            MysqlRollbackOutcome::RollbackFailed,
+            false,
+        );
+        assert!(!failed.rolled_back());
+        assert!(!failed.to_string().contains("(transaction rolled back)"));
+
+        // Clean rollback without prior commit DOES report rolled_back == true.
+        let clean = apply_mysql_rollback_outcome(
+            WriteSqlError::Database {
+                message: "constraint failed".into(),
+                statement_index: Some(1),
+                rolled_back: false,
+            },
+            MysqlRollbackOutcome::RolledBack,
+            false,
+        );
+        assert!(clean.rolled_back());
+        assert!(clean.to_string().contains("(transaction rolled back)"));
+
+        // Clean rollback WITH prior committed statement in the same batch MUST NOT report whole batch rolled back.
+        let after_commit = apply_mysql_rollback_outcome(
+            WriteSqlError::Database {
+                message: "constraint failed".into(),
+                statement_index: Some(3),
+                rolled_back: false,
+            },
+            MysqlRollbackOutcome::RolledBack,
+            true,
+        );
+        assert!(!after_commit.rolled_back());
+        assert!(
+            after_commit
+                .to_string()
+                .contains("earlier committed statements")
+        );
+    }
+
+    #[test]
+    fn validates_explicit_tx_batches_and_classifies_pg_tx_probe_states() {
+        let unclosed_mysql = classify_sql(
+            SqlDialectKind::MySql,
+            "app",
+            false,
+            "BEGIN; UPDATE users SET active = 1 WHERE id = 1;",
+        )
+        .unwrap();
+        let err = validate_explicit_tx_batch(SqlDialectKind::MySql, &unclosed_mysql).unwrap_err();
+        assert!(matches!(err, WriteSqlError::Validation(_)));
+        assert!(err.to_string().contains("Unclosed explicit transaction"));
+
+        let autocommit_off = classify_sql(
+            SqlDialectKind::MySql,
+            "app",
+            false,
+            "SET autocommit = 0; UPDATE users SET active = 1 WHERE id = 1;",
+        )
+        .unwrap();
+        let ac_err =
+            validate_explicit_tx_batch(SqlDialectKind::MySql, &autocommit_off).unwrap_err();
+        assert!(matches!(ac_err, WriteSqlError::Validation(_)));
+        assert!(ac_err.to_string().contains("autocommit"));
+
+        let closed_rollback = classify_sql(
+            SqlDialectKind::PostgreSql,
+            "app",
+            false,
+            "BEGIN; UPDATE users SET active = false WHERE id = 1; ROLLBACK;",
+        )
+        .unwrap();
+        let analysis =
+            validate_explicit_tx_batch(SqlDialectKind::PostgreSql, &closed_rollback).unwrap();
+        assert!(analysis.ended_with_explicit_rollback);
+
+        assert_eq!(
+            classify_pg_tx_probe_result(Err(Some("25P01"))),
+            PgTxProbeState::Idle
+        );
+        assert_eq!(
+            classify_pg_tx_probe_result(Ok(())),
+            PgTxProbeState::OpenTransaction
+        );
+        assert_eq!(
+            classify_pg_tx_probe_result(Err(Some("25P02"))),
+            PgTxProbeState::AbortedTransaction
+        );
+        assert_eq!(
+            classify_pg_tx_probe_result(Err(Some("08006"))),
+            PgTxProbeState::UnknownError
         );
     }
 }

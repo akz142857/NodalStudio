@@ -51,29 +51,49 @@ def load_supplements(directory):
         result.setdefault(key, []).append((heading, data.decode('utf-8')))
     return result
 
-def main(check=False):
+def is_first_party_workspace_package(manifest, repo_root=ROOT):
+    resolved = manifest.resolve()
+    root_resolved = repo_root.resolve()
+    try:
+        rel = resolved.relative_to(root_resolved)
+    except ValueError:
+        return False
+    return 'node_modules' not in rel.parts
+
+def collect_npm_packages(entry_dir, repo_root=ROOT):
     packages = {}
     missing = []
+    visited = set()
+
     def visit(manifest):
-        data = json.loads(manifest.read_text())
-        key = ('npm', data['name'], data['version'])
-        if key in packages:
+        resolved = manifest.resolve()
+        if resolved in visited:
             return
-        packages[key] = (data.get('license', 'UNDECLARED'), texts(manifest.parent))
+        visited.add(resolved)
+        data = json.loads(resolved.read_text())
+        if not is_first_party_workspace_package(resolved, repo_root):
+            key = ('npm', data['name'], data['version'])
+            if key in packages:
+                return
+            packages[key] = (data.get('license', 'UNDECLARED'), texts(resolved.parent))
         for name in data.get('dependencies', {}):
-            dependency = resolve_package(manifest.parent, name)
+            dependency = resolve_package(resolved.parent, name)
             if dependency:
                 visit(dependency)
             else:
                 missing.append('Unresolved npm dependency: ' + name)
 
-    frontend = ROOT / 'apps/frontend'
-    for name in json.loads((frontend/'package.json').read_text())['dependencies']:
-        manifest = resolve_package(frontend, name)
+    for name in json.loads((entry_dir / 'package.json').read_text()).get('dependencies', {}):
+        manifest = resolve_package(entry_dir, name)
         if manifest:
             visit(manifest)
         else:
             missing.append('Unresolved npm dependency: ' + name)
+    return packages, missing
+
+def main(check=False):
+    frontend = ROOT / 'apps/frontend'
+    packages, missing = collect_npm_packages(frontend, ROOT)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--offline', '--format-version', '1'], cwd=ROOT))
     # Includes build/target-specific Rust crates so the notices are a conservative superset.
     for data in metadata['packages']:

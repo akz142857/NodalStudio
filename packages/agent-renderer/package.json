@@ -2,6 +2,7 @@
   "name": "@nodalstudio/agent-renderer",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Portable, offline-first, Apple HIG flat editorial Agent content and turn rendering engine (Markdown AST, Mermaid SVG, Math, Disclosures, Image Lightbox).",
   "exports": {

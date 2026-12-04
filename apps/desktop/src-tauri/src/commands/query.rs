@@ -252,7 +252,8 @@ async fn classify_sql_for_state(
         }
     };
     crate::write_guard::ensure_database_scoped_profile(&profile)?;
-    let is_production = profile.environment == Some(ConnectionEnvironment::Production);
+    let effective = crate::write_guard::resolve_effective_safety(&state.store, &profile).await?;
+    let is_production = effective.environment == Some(ConnectionEnvironment::Production);
     query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
         .map_err(|error| error.public_message())
 }
@@ -328,10 +329,15 @@ async fn run_write_sql(
         }
     };
     crate::write_guard::ensure_database_scoped_profile(&profile)?;
-    let is_production = profile.environment == Some(ConnectionEnvironment::Production);
+    let effective = crate::write_guard::resolve_effective_safety(&state.store, &profile).await?;
+    let is_production = effective.environment == Some(ConnectionEnvironment::Production);
     let report =
         query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
             .map_err(|error| error.public_message())?;
+
+    // Fail closed before connecting if the script disables autocommit or leaves an explicit tx open.
+    query_engine::write_sql::validate_explicit_tx_batch(dialect, &report)
+        .map_err(|error| error.to_string())?;
 
     if input.acknowledged_risk < report.highest_risk {
         return Err(format!(
@@ -460,6 +466,7 @@ impl WriteSqlAuditTemplate {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_write_sql_owned(
     state: &AppState,
     profile: DataSourceProfile,
@@ -512,10 +519,15 @@ async fn execute_write_sql_owned(
 
     match outcome {
         Ok(batch) => {
+            let audit_status = if batch.rolled_back {
+                WriteAuditStatus::RolledBack
+            } else {
+                WriteAuditStatus::Succeeded
+            };
             crate::write_guard::record_write_audit(
                 state,
                 audit.entry(
-                    WriteAuditStatus::Succeeded,
+                    audit_status,
                     Some(batch.total_rows_affected),
                     batch.duration_ms,
                     None,
@@ -523,16 +535,17 @@ async fn execute_write_sql_owned(
             )
             .await;
             state.active_queries.lock().await.remove(&input.query_id);
-            let (ddl_refreshed, refreshed_capture, refresh_error) = if report.contains_ddl {
-                match refresh_snapshot_after_write_ddl(state, &profile, &target, &session.pool)
-                    .await
-                {
-                    Ok(capture) => (true, Some(Box::new(capture)), None),
-                    Err(message) => (false, None, Some(message)),
-                }
-            } else {
-                (false, None, None)
-            };
+            let (ddl_refreshed, refreshed_capture, refresh_error) =
+                if report.contains_ddl && !batch.rolled_back {
+                    match refresh_snapshot_after_write_ddl(state, &profile, &target, &session.pool)
+                        .await
+                    {
+                        Ok(capture) => (true, Some(Box::new(capture)), None),
+                        Err(message) => (false, None, Some(message)),
+                    }
+                } else {
+                    (false, None, None)
+                };
             Ok(WriteSqlExecutionResult {
                 query_id: input.query_id,
                 highest_risk: report.highest_risk,
@@ -1244,5 +1257,113 @@ mod tests {
                 .unwrap_or_default()
                 .contains(raw_secret)
         );
+    }
+
+    #[tokio::test]
+    async fn classify_and_execute_write_sql_inherit_parent_server_prod_and_lock() {
+        let mut prod_server = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Production),
+            false,
+        );
+        prod_server.database.clear();
+
+        let mut child_db = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Development),
+            false,
+        );
+        child_db.server_source_id = Some(prod_server.id);
+
+        let mut locked_server = sample_profile(
+            DatabaseType::PostgreSql,
+            Some(ConnectionEnvironment::Staging),
+            true,
+        );
+        locked_server.database.clear();
+        let mut unlocked_child = sample_profile(
+            DatabaseType::PostgreSql,
+            Some(ConnectionEnvironment::Development),
+            false,
+        );
+        unlocked_child.server_source_id = Some(locked_server.id);
+
+        let state = test_state(&[&prod_server, &child_db, &locked_server, &unlocked_child]).await;
+
+        // Parent is Production -> child requires production target confirmation on High risk SQL.
+        let report = classify_sql_for_state(
+            &state,
+            ClassifySqlInput {
+                source_id: child_db.id,
+                sql: "DELETE FROM orders".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.requires_target_confirmation);
+        assert_eq!(report.confirmation_target.as_deref(), Some("orders"));
+
+        let missing_confirm = run_write_sql(
+            &state,
+            write_input(&child_db, "DELETE FROM orders", SqlRiskLevel::High, None),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_confirm.contains("orders"));
+
+        // Parent is read-only locked -> unlocked child is blocked before executing.
+        let locked_err = run_write_sql(
+            &state,
+            write_input(
+                &unlocked_child,
+                "UPDATE users SET active = false WHERE id = 1",
+                SqlRiskLevel::Medium,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(locked_err, READ_ONLY_LOCK_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn execute_write_sql_rejects_unclosed_explicit_tx_and_autocommit_zero_before_connecting()
+    {
+        let dev_mysql = sample_profile(
+            DatabaseType::MySql,
+            Some(ConnectionEnvironment::Development),
+            false,
+        );
+        let state = test_state(&[&dev_mysql]).await;
+
+        let unclosed_err = run_write_sql(
+            &state,
+            write_input(
+                &dev_mysql,
+                "BEGIN; UPDATE users SET active = 1 WHERE id = 1;",
+                SqlRiskLevel::High,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(unclosed_err.contains("Unclosed explicit transaction"));
+
+        let autocommit_err = run_write_sql(
+            &state,
+            write_input(
+                &dev_mysql,
+                "SET autocommit = 0; UPDATE users SET active = 1 WHERE id = 1;",
+                SqlRiskLevel::High,
+                None,
+            ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(autocommit_err.contains("autocommit"));
     }
 }

@@ -2320,6 +2320,14 @@ impl LocalSemanticIndex {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
+    #[cfg(test)]
+    pub(crate) fn download_state(&self) -> PackDownloadState {
+        *self
+            .download_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Hot-reloads the installed semantic pack from `semantic-packs/active/`
     /// (either a v2 `neuralBert` model or a v1 `pack.json` concept bundle).
     /// Immediately unloads any previous neural model, clears in-memory scope caches,
@@ -2953,7 +2961,7 @@ impl LocalSemanticIndex {
         .await
         .ok()?
         .ok()??;
-        if self.generation() == Some(generation) {
+        if self.generation() == Some(generation) && !loaded.entries.is_empty() {
             self.scopes
                 .write()
                 .await
@@ -2962,6 +2970,7 @@ impl LocalSemanticIndex {
         Some(loaded)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn search_with_timeout(
         &self,
         store: &LocalSnapshotStore,
@@ -3005,17 +3014,17 @@ impl LocalSemanticIndex {
             return Ok(Vec::new());
         };
 
-        let lexicon = self.active_lexicon();
-        let neural = self
+        let mut lexicon = self.active_lexicon();
+        let mut neural = self
             .custom_embedder
             .is_none()
             .then(|| self.active_neural())
             .flatten();
-        let is_neural = neural.is_some();
+        let mut is_neural = neural.is_some();
         let model_id = self.effective_model_id(&lexicon, neural.as_deref());
         let expected_dims = self.embedder_dimensions_for(neural.as_deref());
 
-        let Some(scope) = self
+        let mut scope = self
             .resolve_cached_scope(
                 &scope_key,
                 &model_id,
@@ -3024,8 +3033,35 @@ impl LocalSemanticIndex {
                 started,
                 timeout,
             )
+            .await;
+
+        // When a newly activated downloaded/neural model has 0 rows in SQLite (rebuild pending or
+        // in progress), fall back transparently to existing builtin vectors for this search call so
+        // semantic recall never drops out before the new model's sync transaction commits.
+        let needs_builtin_fallback = self.custom_embedder.is_none()
+            && model_id != BUILTIN_MODEL_ID
+            && scope.as_ref().is_none_or(|s| s.entries.is_empty());
+        if needs_builtin_fallback
+            && let Some(remaining) = timeout.checked_sub(started.elapsed())
+            && let Ok(Ok(Some(builtin_scope))) = tokio::time::timeout(
+                remaining,
+                self.load_scope_from_db(
+                    &scope_key,
+                    BUILTIN_MODEL_ID,
+                    BUILTIN_DIMENSIONS,
+                    generation,
+                ),
+            )
             .await
-        else {
+            && !builtin_scope.entries.is_empty()
+        {
+            scope = Some(builtin_scope);
+            lexicon = ConceptLexicon::builtin();
+            neural = None;
+            is_neural = false;
+        }
+
+        let Some(scope) = scope else {
             return Ok(Vec::new());
         };
         if scope.entries.is_empty() || started.elapsed() > timeout {
@@ -4150,5 +4186,140 @@ mod tests {
             .await
             .unwrap();
         assert!(timed_out.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reload_pack_keeps_builtin_recall_without_caching_empty_scope_until_resync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let profile = make_profile("pack_upgrade_fallback");
+        store.save_data_source(&profile).await.unwrap();
+        let snapshot = make_snapshot(profile.id, business_tables());
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+
+        let index = LocalSemanticIndex::new(dir.path(), true);
+        index
+            .sync(
+                &store,
+                SemanticSyncInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                },
+            )
+            .await
+            .unwrap();
+
+        let before_hits = index
+            .search(
+                &store,
+                SemanticSearchInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                    query: "达人商品".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            before_hits
+                .iter()
+                .any(|hit| hit.table_key == r#"["public","influencer_sale_goods"]"#),
+            "expected builtin recall hit before pack upgrade, got {before_hits:?}"
+        );
+
+        // Install a downloaded concept pack into semantic-packs/active/ and hot-reload without
+        // re-syncing the snapshot yet.
+        let active_dir = dir.path().join(PACKS_DIR_NAME).join("active");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let bundle = serde_json::json!({
+            "formatVersion": 1,
+            "modelId": "downloaded-pack-v2",
+            "version": "2.0.0",
+            "clusters": [{
+                "id": "genomics_custom",
+                "zh": ["基因测序"],
+                "en": ["genomics"]
+            }]
+        });
+        let pack_bytes = serde_json::to_vec(&bundle).unwrap();
+        std::fs::write(active_dir.join("pack.json"), &pack_bytes).unwrap();
+        let manifest = serde_json::json!({
+            "formatVersion": 1,
+            "modelId": "downloaded-pack-v2",
+            "version": "2.0.0",
+            "sha256": "",
+            "bytes": pack_bytes.len(),
+        });
+        std::fs::write(
+            active_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(index.reload_pack().await);
+        assert_eq!(index.status().await.model_id, "downloaded-pack-v2");
+
+        // Search BEFORE resync MUST still return semantic recall via builtin fallback and MUST NOT
+        // cache an empty scope for `downloaded-pack-v2`.
+        let fallback_hits = index
+            .search(
+                &store,
+                SemanticSearchInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                    query: "达人商品".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            fallback_hits
+                .iter()
+                .any(|hit| hit.table_key == r#"["public","influencer_sale_goods"]"#),
+            "expected builtin fallback recall after reload_pack before resync, got {fallback_hits:?}"
+        );
+        assert!(
+            index.scopes.read().await.is_empty(),
+            "must NOT cache an empty CachedScope for the new unindexed model"
+        );
+
+        // After resync commits vectors under `downloaded-pack-v2`, search uses the new model and caches it.
+        index
+            .sync(
+                &store,
+                SemanticSyncInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                },
+            )
+            .await
+            .unwrap();
+        let after_hits = index
+            .search(
+                &store,
+                SemanticSearchInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                    query: "达人商品".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            after_hits
+                .iter()
+                .any(|hit| hit.table_key == r#"["public","influencer_sale_goods"]"#),
+            "expected recall hits after resync under new model, got {after_hits:?}"
+        );
+        let cached = index.scopes.read().await;
+        assert_eq!(cached.len(), 1);
+        assert_eq!(
+            cached.values().next().unwrap().model_id,
+            "downloaded-pack-v2"
+        );
     }
 }

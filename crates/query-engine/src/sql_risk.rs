@@ -1,6 +1,6 @@
 //! Dialect-aware SQL statement splitting and fail-closed risk grading for controlled write mode.
 
-use std::ops::ControlFlow;
+use std::{collections::HashMap, ops::ControlFlow};
 
 use serde::{Deserialize, Serialize};
 use sqlparser::{
@@ -1329,18 +1329,516 @@ fn looks_like_ddl(dialect: SqlDialectKind, sql: &str) -> bool {
     })
 }
 
-pub(crate) fn is_explicit_transaction_control(dialect: SqlDialectKind, sql: &str) -> bool {
-    let Some(first) = first_sql_keyword(dialect, sql) else {
-        return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MysqlWriteTargetTable {
+    pub schema: String,
+    pub table: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MysqlBatchWriteTargets {
+    /// Direct base target tables resolved for every mutating statement in the batch.
+    /// Empty for pure read-only batches.
+    Resolved(Vec<MysqlWriteTargetTable>),
+    /// At least one statement cannot have its target storage engines statically verified
+    /// (e.g., `CALL`, unparsed SQL, dynamic target, or non-standard mutating statement).
+    Unverifiable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplicitTxEffect {
+    None,
+    Begin,
+    DisableAutocommit,
+    EnableAutocommit,
+    ContinueOpen,
+    CommitAndChain,
+    Commit,
+    Rollback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ExplicitTxBatchAnalysis {
+    pub has_explicit_tx_control: bool,
+    pub disables_autocommit: bool,
+    pub leaves_transaction_open: bool,
+    /// `true` when explicit transaction control rolled back all work in the batch without any
+    /// committed write before or after the final `ROLLBACK` / `ABORT`.
+    pub ended_with_explicit_rollback: bool,
+}
+
+/// Extracts write-target tables from a classified `MySQL` batch so the executor can verify
+/// storage-engine transactional support before promising atomic rollback.
+#[must_use]
+pub fn extract_mysql_write_targets(
+    target_database: &str,
+    report: &SqlClassificationReport,
+) -> MysqlBatchWriteTargets {
+    let mut targets = Vec::new();
+    for stmt in &report.statements {
+        if stmt.category == SqlStatementCategory::ReadOnly {
+            continue;
+        }
+        if stmt.category == SqlStatementCategory::ProcedureCall {
+            return MysqlBatchWriteTargets::Unverifiable(
+                "Stored procedure CALL statements may modify non-transactional tables or trigger implicit commits."
+                    .into(),
+            );
+        }
+        if stmt.category == SqlStatementCategory::UnparsedHighRisk {
+            return MysqlBatchWriteTargets::Unverifiable(
+                "Unparsed or administrative MySQL statements cannot be verified for transactional rollback."
+                    .into(),
+            );
+        }
+        let Ok(parsed) = Parser::parse_sql(&MySqlDialect {}, &stmt.sql) else {
+            return MysqlBatchWriteTargets::Unverifiable(
+                "One or more MySQL statements could not be parsed to verify target storage engines."
+                    .into(),
+            );
+        };
+        let [ast] = parsed.as_slice() else {
+            return MysqlBatchWriteTargets::Unverifiable(
+                "Statement did not parse into a single AST node for target engine verification."
+                    .into(),
+            );
+        };
+        if let Err(reason) =
+            collect_mysql_write_targets_from_ast(target_database, ast, &mut targets)
+        {
+            return MysqlBatchWriteTargets::Unverifiable(reason);
+        }
+    }
+
+    let mut deduped: Vec<MysqlWriteTargetTable> = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !deduped.iter().any(|existing| {
+            existing.schema.eq_ignore_ascii_case(&target.schema)
+                && existing.table.eq_ignore_ascii_case(&target.table)
+        }) {
+            deduped.push(target);
+        }
+    }
+    MysqlBatchWriteTargets::Resolved(deduped)
+}
+
+fn resolve_mysql_object_name(
+    target_database: &str,
+    name: &ObjectName,
+) -> Result<MysqlWriteTargetTable, String> {
+    if name.0.iter().any(|part| part.as_ident().is_none()) {
+        return Err("Write target uses a non-identifier object reference.".into());
+    }
+    match name.0.as_slice() {
+        [table] => Ok(MysqlWriteTargetTable {
+            schema: target_database.to_owned(),
+            table: table
+                .as_ident()
+                .ok_or_else(|| "Write target table identifier is missing.".to_owned())?
+                .value
+                .clone(),
+        }),
+        [schema, table] => Ok(MysqlWriteTargetTable {
+            schema: schema
+                .as_ident()
+                .ok_or_else(|| "Write target schema identifier is missing.".to_owned())?
+                .value
+                .clone(),
+            table: table
+                .as_ident()
+                .ok_or_else(|| "Write target table identifier is missing.".to_owned())?
+                .value
+                .clone(),
+        }),
+        _ => Err("Write target uses an unsupported multi-part table qualifier.".into()),
+    }
+}
+
+fn collect_table_factors_with_aliases(
+    target_database: &str,
+    table: &TableWithJoins,
+    tables: &mut Vec<(Option<String>, MysqlWriteTargetTable)>,
+) -> Result<(), String> {
+    collect_single_table_factor(target_database, &table.relation, tables)?;
+    for join in &table.joins {
+        collect_single_table_factor(target_database, &join.relation, tables)?;
+    }
+    Ok(())
+}
+
+fn collect_single_table_factor(
+    target_database: &str,
+    factor: &TableFactor,
+    tables: &mut Vec<(Option<String>, MysqlWriteTargetTable)>,
+) -> Result<(), String> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            let resolved = resolve_mysql_object_name(target_database, name)?;
+            let alias_name = alias.as_ref().map(|a| a.name.value.clone());
+            tables.push((alias_name, resolved));
+            Ok(())
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_table_factors_with_aliases(target_database, table_with_joins, tables),
+        // Derived subqueries in JOIN clauses cannot themselves be written to in MySQL.
+        TableFactor::Derived { .. } => Ok(()),
+        _ => Err(
+            "Statement references a table source whose storage engine cannot be verified.".into(),
+        ),
+    }
+}
+
+fn collect_mysql_write_targets_from_ast(
+    target_database: &str,
+    statement: &Statement,
+    out: &mut Vec<MysqlWriteTargetTable>,
+) -> Result<(), String> {
+    match statement {
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => {
+                out.push(resolve_mysql_object_name(target_database, name)?);
+                Ok(())
+            }
+            TableObject::TableFunction(_) | TableObject::TableQuery(_) => Err(
+                "INSERT target is not a direct base table and cannot be verified for rollback."
+                    .into(),
+            ),
+        },
+        Statement::Update(update) => {
+            let mut from_tables = Vec::new();
+            collect_table_factors_with_aliases(target_database, &update.table, &mut from_tables)?;
+            if from_tables.is_empty() {
+                return Err("Could not resolve UPDATE target table for engine verification.".into());
+            }
+            for (_, target) in from_tables {
+                out.push(target);
+            }
+            Ok(())
+        }
+        Statement::Delete(delete) => {
+            let mut from_tables = Vec::new();
+            let from_list = match &delete.from {
+                FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list,
+            };
+            for table in from_list {
+                collect_table_factors_with_aliases(target_database, table, &mut from_tables)?;
+            }
+            if delete.tables.is_empty() {
+                if from_tables.is_empty() {
+                    return Err(
+                        "Could not resolve DELETE target table for engine verification.".into(),
+                    );
+                }
+                for (_, target) in from_tables {
+                    out.push(target);
+                }
+                return Ok(());
+            }
+
+            let mut alias_map: HashMap<String, MysqlWriteTargetTable> = HashMap::new();
+            for (alias, target) in &from_tables {
+                if let Some(alias_name) = alias {
+                    alias_map.insert(alias_name.to_ascii_lowercase(), target.clone());
+                }
+                alias_map.insert(target.table.to_ascii_lowercase(), target.clone());
+            }
+
+            for target_ref in &delete.tables {
+                if let [single] = target_ref.0.as_slice()
+                    && let Some(ident) = single.as_ident()
+                    && let Some(resolved) = alias_map.get(&ident.value.to_ascii_lowercase())
+                {
+                    out.push(resolved.clone());
+                } else {
+                    out.push(resolve_mysql_object_name(target_database, target_ref)?);
+                }
+            }
+            Ok(())
+        }
+        Statement::Merge(merge) => {
+            let mut tables = Vec::new();
+            collect_single_table_factor(target_database, &merge.table, &mut tables)?;
+            if tables.is_empty() {
+                return Err("Could not resolve MERGE target table for engine verification.".into());
+            }
+            for (_, target) in tables {
+                out.push(target);
+            }
+            Ok(())
+        }
+        Statement::Explain {
+            analyze,
+            statement: inner,
+            options,
+            ..
+        } => {
+            if has_explain_analyze(*analyze, options.as_deref()) {
+                collect_mysql_write_targets_from_ast(target_database, inner, out)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(
+            "Statement type cannot have its MySQL target storage engines verified for atomic rollback."
+                .into(),
+        ),
+    }
+}
+
+/// Classifies how a single SQL statement affects explicit transaction state.
+#[must_use]
+pub fn classify_explicit_tx_effect(dialect: SqlDialectKind, sql: &str) -> ExplicitTxEffect {
+    let tokens = match dialect {
+        SqlDialectKind::PostgreSql => Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize(),
+        SqlDialectKind::MySql => Tokenizer::new(&MySqlDialect {}, sql).tokenize(),
     };
-    first.eq_ignore_ascii_case("BEGIN")
-        || first.eq_ignore_ascii_case("START")
-        || first.eq_ignore_ascii_case("COMMIT")
-        || first.eq_ignore_ascii_case("ROLLBACK")
-        || first.eq_ignore_ascii_case("SAVEPOINT")
-        || first.eq_ignore_ascii_case("RELEASE")
-        || first.eq_ignore_ascii_case("END")
-        || (dialect == SqlDialectKind::PostgreSql && first.eq_ignore_ascii_case("ABORT"))
+    let Ok(tokens) = tokens else {
+        return classify_explicit_tx_effect_fallback(dialect, sql);
+    };
+
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|tok| !matches!(tok, Token::Whitespace(_)))
+        .collect();
+    if significant.is_empty() {
+        return ExplicitTxEffect::None;
+    }
+
+    let word_at = |idx: usize| -> Option<&str> {
+        match significant.get(idx) {
+            Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.as_str()),
+            _ => None,
+        }
+    };
+    let has_and_chain = || -> bool {
+        significant.windows(2).any(|pair| {
+            matches!(pair[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AND"))
+                && matches!(pair[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("CHAIN"))
+        })
+    };
+
+    let Some(first) = word_at(0) else {
+        return ExplicitTxEffect::None;
+    };
+
+    if first.eq_ignore_ascii_case("BEGIN") {
+        return ExplicitTxEffect::Begin;
+    }
+    if first.eq_ignore_ascii_case("START") {
+        if word_at(1).is_some_and(|w| w.eq_ignore_ascii_case("TRANSACTION")) {
+            return ExplicitTxEffect::Begin;
+        }
+        return ExplicitTxEffect::None;
+    }
+    if first.eq_ignore_ascii_case("SAVEPOINT") || first.eq_ignore_ascii_case("RELEASE") {
+        return ExplicitTxEffect::ContinueOpen;
+    }
+    if first.eq_ignore_ascii_case("COMMIT") {
+        return if has_and_chain() {
+            ExplicitTxEffect::CommitAndChain
+        } else {
+            ExplicitTxEffect::Commit
+        };
+    }
+    if first.eq_ignore_ascii_case("ROLLBACK") {
+        let is_to_savepoint = significant.iter().skip(1).any(|tok| {
+            matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TO"))
+        });
+        if is_to_savepoint || has_and_chain() {
+            return ExplicitTxEffect::ContinueOpen;
+        }
+        return ExplicitTxEffect::Rollback;
+    }
+    if dialect == SqlDialectKind::PostgreSql && first.eq_ignore_ascii_case("END") {
+        return if has_and_chain() {
+            ExplicitTxEffect::CommitAndChain
+        } else {
+            ExplicitTxEffect::Commit
+        };
+    }
+    if dialect == SqlDialectKind::PostgreSql && first.eq_ignore_ascii_case("ABORT") {
+        return if has_and_chain() {
+            ExplicitTxEffect::ContinueOpen
+        } else {
+            ExplicitTxEffect::Rollback
+        };
+    }
+    if first.eq_ignore_ascii_case("SET") {
+        return detect_set_autocommit_effect(&significant);
+    }
+
+    ExplicitTxEffect::None
+}
+
+fn detect_set_autocommit_effect(significant: &[&Token]) -> ExplicitTxEffect {
+    let mut i = 1usize;
+    let mut effect = ExplicitTxEffect::None;
+    while i < significant.len() {
+        let is_autocommit_ident = match significant[i] {
+            Token::Word(w) => {
+                let raw = w.value.as_str();
+                raw.eq_ignore_ascii_case("autocommit")
+                    || raw.eq_ignore_ascii_case("@@autocommit")
+                    || raw.eq_ignore_ascii_case("@@session.autocommit")
+                    || raw.eq_ignore_ascii_case("@@local.autocommit")
+            }
+            _ => false,
+        };
+        if is_autocommit_ident {
+            let mut next = i + 1;
+            let has_assign_sep = matches!(
+                significant.get(next),
+                Some(Token::Eq | Token::Assignment)
+            ) || matches!(
+                significant.get(next),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TO")
+            );
+            if has_assign_sep {
+                next += 1;
+            } else {
+                i += 1;
+                continue;
+            }
+            if let Some(val) = significant.get(next) {
+                match val {
+                    Token::Number(n, _) if n == "0" => {
+                        return ExplicitTxEffect::DisableAutocommit;
+                    }
+                    Token::Word(w)
+                        if w.value.eq_ignore_ascii_case("OFF")
+                            || w.value.eq_ignore_ascii_case("FALSE") =>
+                    {
+                        return ExplicitTxEffect::DisableAutocommit;
+                    }
+                    Token::SingleQuotedString(s)
+                        if s.eq_ignore_ascii_case("0")
+                            || s.eq_ignore_ascii_case("OFF")
+                            || s.eq_ignore_ascii_case("FALSE") =>
+                    {
+                        return ExplicitTxEffect::DisableAutocommit;
+                    }
+                    Token::Number(n, _) if n == "1" => {
+                        effect = ExplicitTxEffect::EnableAutocommit;
+                    }
+                    Token::Word(w)
+                        if w.value.eq_ignore_ascii_case("ON")
+                            || w.value.eq_ignore_ascii_case("TRUE")
+                            || w.value.eq_ignore_ascii_case("DEFAULT") =>
+                    {
+                        effect = ExplicitTxEffect::EnableAutocommit;
+                    }
+                    _ => {
+                        // Unknown expression assigned to autocommit: fail closed as disabling autocommit.
+                        return ExplicitTxEffect::DisableAutocommit;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    effect
+}
+
+fn classify_explicit_tx_effect_fallback(dialect: SqlDialectKind, sql: &str) -> ExplicitTxEffect {
+    let Some(first) = first_sql_keyword(dialect, sql) else {
+        return ExplicitTxEffect::None;
+    };
+    if first.eq_ignore_ascii_case("BEGIN") || first.eq_ignore_ascii_case("START") {
+        ExplicitTxEffect::Begin
+    } else if first.eq_ignore_ascii_case("COMMIT") {
+        ExplicitTxEffect::Commit
+    } else if first.eq_ignore_ascii_case("ROLLBACK") {
+        ExplicitTxEffect::Rollback
+    } else if first.eq_ignore_ascii_case("SAVEPOINT") || first.eq_ignore_ascii_case("RELEASE") {
+        ExplicitTxEffect::ContinueOpen
+    } else if dialect == SqlDialectKind::PostgreSql && first.eq_ignore_ascii_case("END") {
+        ExplicitTxEffect::Commit
+    } else if dialect == SqlDialectKind::PostgreSql && first.eq_ignore_ascii_case("ABORT") {
+        ExplicitTxEffect::Rollback
+    } else {
+        ExplicitTxEffect::None
+    }
+}
+
+/// Statically analyzes explicit transaction control across a classified batch.
+#[must_use]
+pub fn analyze_explicit_transactions(
+    dialect: SqlDialectKind,
+    statements: &[ClassifiedSqlStatement],
+) -> ExplicitTxBatchAnalysis {
+    let mut has_explicit_tx_control = false;
+    let mut disables_autocommit = false;
+    let mut tx_open = false;
+    let mut last_closed_by_rollback = false;
+    let mut any_committed_write = false;
+    let mut mutated_after_last_rollback = false;
+
+    for stmt in statements {
+        match classify_explicit_tx_effect(dialect, &stmt.sql) {
+            ExplicitTxEffect::Begin | ExplicitTxEffect::ContinueOpen => {
+                has_explicit_tx_control = true;
+                tx_open = true;
+                last_closed_by_rollback = false;
+            }
+            ExplicitTxEffect::DisableAutocommit => {
+                has_explicit_tx_control = true;
+                disables_autocommit = true;
+            }
+            ExplicitTxEffect::EnableAutocommit => {
+                has_explicit_tx_control = true;
+            }
+            ExplicitTxEffect::CommitAndChain => {
+                has_explicit_tx_control = true;
+                any_committed_write = true;
+                tx_open = true;
+                last_closed_by_rollback = false;
+            }
+            ExplicitTxEffect::Commit => {
+                has_explicit_tx_control = true;
+                any_committed_write = true;
+                tx_open = false;
+                last_closed_by_rollback = false;
+            }
+            ExplicitTxEffect::Rollback => {
+                has_explicit_tx_control = true;
+                tx_open = false;
+                last_closed_by_rollback = true;
+                mutated_after_last_rollback = false;
+            }
+            ExplicitTxEffect::None => {
+                if dialect == SqlDialectKind::MySql && stmt.is_implicit_commit_ddl {
+                    if tx_open {
+                        tx_open = false;
+                    }
+                    any_committed_write = true;
+                    last_closed_by_rollback = false;
+                    mutated_after_last_rollback = true;
+                } else if !tx_open && stmt.category != SqlStatementCategory::ReadOnly {
+                    any_committed_write = true;
+                    mutated_after_last_rollback = true;
+                }
+            }
+        }
+    }
+
+    let ended_with_explicit_rollback = has_explicit_tx_control
+        && !tx_open
+        && last_closed_by_rollback
+        && !mutated_after_last_rollback
+        && !any_committed_write;
+
+    ExplicitTxBatchAnalysis {
+        has_explicit_tx_control,
+        disables_autocommit,
+        leaves_transaction_open: tx_open,
+        ended_with_explicit_rollback,
+    }
+}
+
+pub(crate) fn is_explicit_transaction_control(dialect: SqlDialectKind, sql: &str) -> bool {
+    classify_explicit_tx_effect(dialect, sql) != ExplicitTxEffect::None
 }
 
 /// Detects `PostgreSQL` statements that cannot run inside a transaction block
@@ -2281,5 +2779,192 @@ mod tests {
             let round_tripped: SqlRiskReasonCode = serde_json::from_value(serialized).unwrap();
             assert_eq!(round_tripped, variant);
         }
+    }
+
+    #[test]
+    fn extracts_mysql_write_targets_and_marks_unverifiable_statements_conservatively() {
+        let dml = classify_sql(
+            SqlDialectKind::MySql,
+            "shop",
+            false,
+            "SELECT * FROM users; INSERT INTO orders (id) VALUES (1); UPDATE shop.orders o JOIN items i ON o.id = i.order_id SET o.status = 'done' WHERE o.id = 1; DELETE a FROM audit_logs AS a WHERE a.id = 2;",
+        )
+        .unwrap();
+        let targets = extract_mysql_write_targets("shop", &dml);
+        assert_eq!(
+            targets,
+            MysqlBatchWriteTargets::Resolved(vec![
+                MysqlWriteTargetTable {
+                    schema: "shop".into(),
+                    table: "orders".into(),
+                },
+                MysqlWriteTargetTable {
+                    schema: "shop".into(),
+                    table: "items".into(),
+                },
+                MysqlWriteTargetTable {
+                    schema: "shop".into(),
+                    table: "audit_logs".into(),
+                },
+            ])
+        );
+
+        let pure_read = classify_sql(
+            SqlDialectKind::MySql,
+            "shop",
+            false,
+            "SELECT 1; SHOW TABLES;",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_mysql_write_targets("shop", &pure_read),
+            MysqlBatchWriteTargets::Resolved(vec![])
+        );
+
+        let proc_call = classify_sql(
+            SqlDialectKind::MySql,
+            "shop",
+            false,
+            "INSERT INTO orders (id) VALUES (1); CALL rebuild_stats(1);",
+        )
+        .unwrap();
+        assert!(matches!(
+            extract_mysql_write_targets("shop", &proc_call),
+            MysqlBatchWriteTargets::Unverifiable(_)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn explicit_transaction_tracker_detects_unclosed_autocommit_and_rollback_batches() {
+        // Unclosed BEGIN / START TRANSACTION
+        for (dialect, sql) in [
+            (
+                SqlDialectKind::MySql,
+                "BEGIN; UPDATE users SET active = 1 WHERE id = 1;",
+            ),
+            (
+                SqlDialectKind::MySql,
+                "START TRANSACTION; INSERT INTO users VALUES (1);",
+            ),
+            (
+                SqlDialectKind::PostgreSql,
+                "BEGIN; UPDATE users SET active = true WHERE id = 1;",
+            ),
+            (
+                SqlDialectKind::PostgreSql,
+                "BEGIN; UPDATE users SET active = true WHERE id = 1; SAVEPOINT sp1; ROLLBACK TO SAVEPOINT sp1;",
+            ),
+            (
+                SqlDialectKind::MySql,
+                "BEGIN; UPDATE users SET active = 1 WHERE id = 1; COMMIT AND CHAIN;",
+            ),
+            (
+                SqlDialectKind::PostgreSql,
+                "BEGIN; UPDATE users SET active = true WHERE id = 1; ROLLBACK AND CHAIN;",
+            ),
+        ] {
+            let report = classify_sql(dialect, "app", false, sql).unwrap();
+            let analysis = analyze_explicit_transactions(dialect, &report.statements);
+            assert!(
+                analysis.leaves_transaction_open,
+                "expected unclosed tx for {dialect:?}: {sql}"
+            );
+            assert!(!analysis.ended_with_explicit_rollback);
+        }
+
+        // Properly closed with COMMIT / PG END
+        for (dialect, sql) in [
+            (
+                SqlDialectKind::MySql,
+                "BEGIN; UPDATE users SET active = 1 WHERE id = 1; COMMIT;",
+            ),
+            (
+                SqlDialectKind::PostgreSql,
+                "BEGIN; UPDATE users SET active = true WHERE id = 1; SAVEPOINT sp1; ROLLBACK TO SAVEPOINT sp1; END WORK;",
+            ),
+        ] {
+            let report = classify_sql(dialect, "app", false, sql).unwrap();
+            let analysis = analyze_explicit_transactions(dialect, &report.statements);
+            assert!(!analysis.leaves_transaction_open, "closed: {sql}");
+            assert!(!analysis.ended_with_explicit_rollback, "committed: {sql}");
+        }
+
+        // Explicit ROLLBACK / PG ABORT batches
+        for (dialect, sql) in [
+            (
+                SqlDialectKind::MySql,
+                "BEGIN; UPDATE users SET active = 1 WHERE id = 1; ROLLBACK;",
+            ),
+            (
+                SqlDialectKind::MySql,
+                "START TRANSACTION; DELETE FROM users WHERE id = 1; ROLLBACK; SELECT COUNT(*) FROM users;",
+            ),
+            (
+                SqlDialectKind::PostgreSql,
+                "BEGIN; UPDATE users SET active = true WHERE id = 1; ABORT;",
+            ),
+        ] {
+            let report = classify_sql(dialect, "app", false, sql).unwrap();
+            let analysis = analyze_explicit_transactions(dialect, &report.statements);
+            assert!(!analysis.leaves_transaction_open, "closed rollback: {sql}");
+            assert!(
+                analysis.ended_with_explicit_rollback,
+                "expected ended_with_explicit_rollback for {sql}"
+            );
+        }
+
+        // Prior committed write + later ROLLBACK must NOT report whole batch rolled back.
+        let mixed = classify_sql(
+            SqlDialectKind::PostgreSql,
+            "app",
+            false,
+            "BEGIN; UPDATE users SET active = true WHERE id = 1; COMMIT AND CHAIN; UPDATE users SET active = false WHERE id = 2; ROLLBACK;",
+        )
+        .unwrap();
+        let mixed_analysis =
+            analyze_explicit_transactions(SqlDialectKind::PostgreSql, &mixed.statements);
+        assert!(!mixed_analysis.leaves_transaction_open);
+        assert!(!mixed_analysis.ended_with_explicit_rollback);
+
+        // Autocommit write followed by stray ROLLBACK must NOT report rolled back.
+        let stray_rb = classify_sql(
+            SqlDialectKind::MySql,
+            "app",
+            false,
+            "INSERT INTO users (id) VALUES (1); ROLLBACK;",
+        )
+        .unwrap();
+        let stray_analysis =
+            analyze_explicit_transactions(SqlDialectKind::MySql, &stray_rb.statements);
+        assert!(!stray_analysis.leaves_transaction_open);
+        assert!(!stray_analysis.ended_with_explicit_rollback);
+
+        // SET autocommit = 0 / OFF / FALSE detection (and string literal non-match)
+        for disable_sql in [
+            "SET autocommit = 0; UPDATE users SET active = 1 WHERE id = 1;",
+            "SET SESSION autocommit = OFF",
+            "SET @@session.autocommit = FALSE",
+            "SET @a = 1, autocommit = 0",
+        ] {
+            let report = classify_sql(SqlDialectKind::MySql, "app", false, disable_sql).unwrap();
+            assert!(!report.can_rollback_batch);
+            let analysis = analyze_explicit_transactions(SqlDialectKind::MySql, &report.statements);
+            assert!(
+                analysis.disables_autocommit,
+                "expected disables_autocommit for {disable_sql}"
+            );
+        }
+
+        let harmless_string = classify_sql(
+            SqlDialectKind::MySql,
+            "app",
+            false,
+            "SET @note = 'autocommit = 0'",
+        )
+        .unwrap();
+        let harmless_analysis =
+            analyze_explicit_transactions(SqlDialectKind::MySql, &harmless_string.statements);
+        assert!(!harmless_analysis.disables_autocommit);
     }
 }

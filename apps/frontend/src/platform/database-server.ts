@@ -1,6 +1,19 @@
-import type { DataSourceProfile } from "./types";
+import type { ConnectionEnvironment, DataSourceProfile } from "./types";
 
 type ConnectionTarget = Pick<DataSourceProfile, "databaseType" | "database">;
+
+function environmentRestrictiveness(env?: ConnectionEnvironment): number {
+  switch (env) {
+    case "production":
+      return 3;
+    case "staging":
+      return 2;
+    case "development":
+      return 1;
+    default:
+      return 0;
+  }
+}
 
 export function isSavedConnection(profile: Pick<DataSourceProfile, "serverSourceId">): boolean {
   return !profile.serverSourceId;
@@ -16,25 +29,57 @@ export function isServerConnectionForm(form: ConnectionTarget): boolean {
 
 /**
  * Mirrors Rust's `propagate_server_safety_to_children`: when a server connection's
- * `environment` or `readOnlyLock` changes, propagate those fields and the server's
- * new `updatedAt` to linked child profiles. Leave children untouched when neither
- * safety field changed so their `updatedAt` remains intact.
+ * `environment` or `readOnlyLock` changes relative to `previousServer`, propagate only
+ * the changed fields and the server's new `updatedAt` to linked child profiles, while
+ * never downgrading a child's explicitly stricter `environment` or `readOnlyLock`.
+ * Rename-only saves leave all children untouched.
  */
 export function propagateServerSafetyToChildren(
   profiles: readonly DataSourceProfile[],
   savedProfile: DataSourceProfile,
+  previousServer?: DataSourceProfile,
 ): DataSourceProfile[] {
   if (!isServerConnection(savedProfile)) return [...profiles];
+  const envChanged = previousServer ? previousServer.environment !== savedProfile.environment : true;
+  const lockChanged = previousServer
+    ? Boolean(previousServer.readOnlyLock) !== Boolean(savedProfile.readOnlyLock)
+    : true;
+  if (!envChanged && !lockChanged) return [...profiles];
+
   return profiles.map((item) => {
     if (item.serverSourceId !== savedProfile.id) return item;
-    const safetyChanged =
-      item.environment !== savedProfile.environment ||
-      Boolean(item.readOnlyLock) !== Boolean(savedProfile.readOnlyLock);
-    if (!safetyChanged) return item;
+
+    let nextEnvironment = item.environment;
+    let nextReadOnlyLock = item.readOnlyLock;
+    let changed = false;
+
+    if (envChanged) {
+      const childExplicitlyStricter = Boolean(
+        previousServer
+          && item.environment !== previousServer.environment
+          && environmentRestrictiveness(item.environment) > environmentRestrictiveness(savedProfile.environment),
+      );
+      if (!childExplicitlyStricter && item.environment !== savedProfile.environment) {
+        nextEnvironment = savedProfile.environment;
+        changed = true;
+      }
+    }
+
+    if (lockChanged) {
+      const childHasIndependentLock = Boolean(
+        previousServer && Boolean(item.readOnlyLock) && !previousServer.readOnlyLock && !savedProfile.readOnlyLock,
+      );
+      if (!childHasIndependentLock && Boolean(item.readOnlyLock) !== Boolean(savedProfile.readOnlyLock)) {
+        nextReadOnlyLock = savedProfile.readOnlyLock;
+        changed = true;
+      }
+    }
+
+    if (!changed) return item;
     return {
       ...item,
-      environment: savedProfile.environment,
-      readOnlyLock: savedProfile.readOnlyLock,
+      environment: nextEnvironment,
+      readOnlyLock: nextReadOnlyLock,
       updatedAt: savedProfile.updatedAt,
     };
   });

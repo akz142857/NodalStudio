@@ -33,8 +33,47 @@ use super::agent_tools::AgentNativeToolKind;
 use super::agent_tools::{resolve_native_tool_binary, resolved_shell_path_env};
 #[cfg(not(feature = "mac-app-store"))]
 use crate::AppState;
-#[cfg(not(feature = "mac-app-store"))]
-use crate::effective_settings;
+use crate::{LocalSnapshotStore, effective_settings};
+use settings_model::AiProviderKind;
+use uuid::Uuid;
+
+pub(crate) async fn ensure_remote_ai_allowed(
+    store: &LocalSnapshotStore,
+    database_source_id: Option<Uuid>,
+) -> Result<(), String> {
+    let effective = effective_settings(store, database_source_id).await?;
+    let policy = crate::write_guard::active_organization_policy(store).await?;
+    if effective.app.privacy.offline_mode {
+        return Err(
+            "offline_mode::Remote AI requests are blocked by completely offline mode.".into(),
+        );
+    }
+    if !policy.allow_remote_ai {
+        return Err("policy_blocked::Remote AI is disabled by organization policy.".into());
+    }
+    if database_source_id.is_some() {
+        if effective
+            .project
+            .as_ref()
+            .is_some_and(|p| !p.allow_remote_ai)
+        {
+            return Err("policy_blocked::Remote AI is disabled for this database project.".into());
+        }
+        if effective
+            .source
+            .as_ref()
+            .is_some_and(|s| !s.ai.enabled || s.ai.provider == AiProviderKind::Offline)
+        {
+            return Err(
+                "policy_blocked::Remote AI is disabled for the attached database source.".into(),
+            );
+        }
+    }
+    if !effective.remote_ai_allowed {
+        return Err("policy_blocked::Remote AI is disabled by policy.".into());
+    }
+    Ok(())
+}
 
 #[cfg(not(feature = "mac-app-store"))]
 const CLI_TURN_EVENT_NAME: &str = "agent-cli-turn-event";
@@ -89,6 +128,8 @@ pub(crate) struct RunAgentCliTurnInput {
     pub sandbox_mode: Option<String>,
     #[serde(default)]
     pub orchestration: Option<OrchestratorTurnConfig>,
+    #[serde(default)]
+    pub attached_database_source_id: Option<Uuid>,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -265,6 +306,14 @@ fn ensure_loopback_no_proxy(extra_env: &mut Vec<(String, String)>) {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) fn supports_enforced_read_only(tool: AgentNativeToolKind) -> bool {
+    matches!(
+        tool,
+        AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
+    )
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn prepare_cli_launch(
     tool: AgentNativeToolKind,
@@ -272,6 +321,11 @@ pub(crate) fn prepare_cli_launch(
     provider_session_id: Option<&str>,
     extras: &CliLaunchExtras,
 ) -> Result<PreparedCliLaunch, String> {
+    if extras.read_only && !supports_enforced_read_only(tool) {
+        return Err(format!(
+            "unsupported_sandbox::Engine {tool:?} does not support enforced read-only/verify execution mode."
+        ));
+    }
     let validated_sid = match provider_session_id {
         Some(raw) if !raw.trim().is_empty() => Some(validate_provider_session_id(raw)?),
         _ => None,
@@ -292,7 +346,12 @@ pub(crate) fn prepare_cli_launch(
                 "--verbose".into(),
             ]);
             if extras.read_only {
-                args.extend(["--permission-mode".into(), "plan".into()]);
+                args.extend([
+                    "--permission-mode".into(),
+                    "plan".into(),
+                    "--disallowedTools".into(),
+                    "Edit,Write,NotebookEdit".into(),
+                ]);
             }
             if let Some(ref mcp) = extras.mcp_endpoint {
                 let cfg = serde_json::json!({
@@ -882,19 +941,12 @@ pub(crate) async fn execute_cli_turn_internal(
     provider_session_id: Option<String>,
     sandbox_mode: Option<String>,
     mcp_endpoint: Option<ScopedMcpEndpoint>,
+    attached_database_source_id: Option<Uuid>,
 ) -> Result<AgentCliTurnResult, String> {
     let app_state = app.state::<AppState>();
     let cli_state = app.state::<AgentCliState>();
 
-    let effective = effective_settings(&app_state.store, None)
-        .await
-        .map_err(|e| format!("internal::Failed to read settings: {e}"))?;
-    if effective.app.privacy.offline_mode {
-        return Err(
-            "offline_mode::Remote agent CLI requests are blocked by completely offline mode."
-                .into(),
-        );
-    }
+    ensure_remote_ai_allowed(&app_state.store, attached_database_source_id).await?;
     let _ = app_state
         .store
         .record_external_access("ai", "attempted")
@@ -1109,6 +1161,7 @@ pub(crate) async fn run_agent_cli_turn(
             &input.provider_session_id,
             &input.sandbox_mode,
             &input.orchestration,
+            &input.attached_database_source_id,
         );
         Err("sandbox_restricted::Direct CLI agent execution is unavailable in the Mac App Store edition.".into())
     }
@@ -1132,6 +1185,7 @@ pub(crate) async fn run_agent_cli_turn(
                     input.worktree_path.clone(),
                     input.tool,
                     orch_cfg.clone(),
+                    input.attached_database_source_id,
                 )
                 .await?;
             effective_prompt = build_lead_orchestrator_prompt(&orch_cfg, &effective_prompt);
@@ -1150,6 +1204,7 @@ pub(crate) async fn run_agent_cli_turn(
             input.provider_session_id,
             effective_sandbox,
             mcp_endpoint,
+            input.attached_database_source_id,
         )
         .await
     }
@@ -1655,16 +1710,24 @@ mod tests {
 
     #[test]
     fn prepares_mcp_injection_and_readonly_flags_for_all_four_engines() {
+        assert!(supports_enforced_read_only(AgentNativeToolKind::Codex));
+        assert!(supports_enforced_read_only(AgentNativeToolKind::ClaudeCode));
+        assert!(!supports_enforced_read_only(AgentNativeToolKind::Opencode));
+        assert!(!supports_enforced_read_only(
+            AgentNativeToolKind::Antigravity
+        ));
+
         let endpoint = ScopedMcpEndpoint {
             url: "http://127.0.0.1:4242/mcp/ctx_1".into(),
             bearer_token: "tok_secret_123".into(),
         };
-        let extras = CliLaunchExtras {
+        let readonly_extras = CliLaunchExtras {
             read_only: true,
-            mcp_endpoint: Some(endpoint),
+            mcp_endpoint: Some(endpoint.clone()),
         };
 
-        let codex = prepare_cli_launch(AgentNativeToolKind::Codex, "plan", None, &extras).unwrap();
+        let codex =
+            prepare_cli_launch(AgentNativeToolKind::Codex, "plan", None, &readonly_extras).unwrap();
         assert!(codex.args.iter().any(|a| a == "sandbox_mode=\"read-only\""));
         assert!(
             codex
@@ -1680,14 +1743,52 @@ mod tests {
                 .any(|(k, v)| k == "NODAL_MCP_TOKEN" && v == "tok_secret_123")
         );
 
-        let claude =
-            prepare_cli_launch(AgentNativeToolKind::ClaudeCode, "plan", None, &extras).unwrap();
+        let claude = prepare_cli_launch(
+            AgentNativeToolKind::ClaudeCode,
+            "plan",
+            None,
+            &readonly_extras,
+        )
+        .unwrap();
         assert!(claude.args.contains(&"--permission-mode".to_string()));
         assert!(claude.args.contains(&"plan".to_string()));
+        assert!(claude.args.contains(&"--disallowedTools".to_string()));
+        assert!(claude.args.contains(&"Edit,Write,NotebookEdit".to_string()));
         assert!(claude.args.contains(&"--mcp-config".to_string()));
 
-        let agy =
-            prepare_cli_launch(AgentNativeToolKind::Antigravity, "plan", None, &extras).unwrap();
+        // Opencode & Antigravity MUST fail closed when read_only is requested.
+        let agy_ro_err = prepare_cli_launch(
+            AgentNativeToolKind::Antigravity,
+            "plan",
+            None,
+            &readonly_extras,
+        )
+        .err()
+        .expect("Antigravity must fail closed in read-only mode");
+        assert!(agy_ro_err.starts_with("unsupported_sandbox::"));
+
+        let oc_ro_err = prepare_cli_launch(
+            AgentNativeToolKind::Opencode,
+            "plan",
+            None,
+            &readonly_extras,
+        )
+        .err()
+        .expect("Opencode must fail closed in read-only mode");
+        assert!(oc_ro_err.starts_with("unsupported_sandbox::"));
+
+        // Non-read-only launch still prepares MCP injection for Antigravity & Opencode.
+        let writable_extras = CliLaunchExtras {
+            read_only: false,
+            mcp_endpoint: Some(endpoint),
+        };
+        let agy = prepare_cli_launch(
+            AgentNativeToolKind::Antigravity,
+            "plan",
+            None,
+            &writable_extras,
+        )
+        .unwrap();
         assert!(agy.args.contains(&"--settings".to_string()));
         assert!(
             agy.extra_env
@@ -1695,14 +1796,103 @@ mod tests {
                 .any(|(k, v)| k == "NO_PROXY" && v.contains("127.0.0.1"))
         );
 
-        let opencode =
-            prepare_cli_launch(AgentNativeToolKind::Opencode, "plan", None, &extras).unwrap();
+        let opencode = prepare_cli_launch(
+            AgentNativeToolKind::Opencode,
+            "plan",
+            None,
+            &writable_extras,
+        )
+        .unwrap();
         assert!(
             opencode
                 .extra_env
                 .iter()
                 .any(|(k, v)| k == "OPENCODE_CONFIG_CONTENT" && v.contains("nodal_orchestrator"))
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_remote_ai_policy_across_org_offline_project_and_source() {
+        use settings_model::{
+            AppSettings, DataSourceSettings, OrganizationPolicy, ProjectSettings,
+        };
+
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_id = Uuid::new_v4();
+
+        // Default: allowed without database source, blocked with default (offline/disabled) database source.
+        assert!(ensure_remote_ai_allowed(&store, None).await.is_ok());
+        let src_err = ensure_remote_ai_allowed(&store, Some(source_id))
+            .await
+            .unwrap_err();
+        assert!(src_err.starts_with("policy_blocked::"));
+
+        // Enable remote AI on the data source -> allowed with database source.
+        let mut ds = DataSourceSettings::defaults_for(source_id);
+        ds.ai.enabled = true;
+        ds.ai.provider = AiProviderKind::OpenAiCompatible;
+        ds.cloud.project_id = "proj-1".into();
+        store.save_data_source_settings(&ds).await.unwrap();
+        assert!(
+            ensure_remote_ai_allowed(&store, Some(source_id))
+                .await
+                .is_ok()
+        );
+
+        // Project policy disabling remote AI blocks attached database source.
+        let mut proj = ProjectSettings::defaults_for("proj-1");
+        proj.allow_remote_ai = false;
+        store.save_project_settings(&proj).await.unwrap();
+        let proj_err = ensure_remote_ai_allowed(&store, Some(source_id))
+            .await
+            .unwrap_err();
+        assert!(proj_err.starts_with("policy_blocked::"));
+        // Re-enable project remote AI.
+        proj.allow_remote_ai = true;
+        store.save_project_settings(&proj).await.unwrap();
+        assert!(
+            ensure_remote_ai_allowed(&store, Some(source_id))
+                .await
+                .is_ok()
+        );
+
+        // Org policy allow_remote_ai=false blocks even when database_source_id is None!
+        store
+            .save_organization_policy(&OrganizationPolicy {
+                allow_remote_ai: false,
+                ..OrganizationPolicy::default()
+            })
+            .await
+            .unwrap();
+        let org_err = ensure_remote_ai_allowed(&store, None).await.unwrap_err();
+        assert!(org_err.starts_with("policy_blocked::"));
+        let org_src_err = ensure_remote_ai_allowed(&store, Some(source_id))
+            .await
+            .unwrap_err();
+        assert!(org_src_err.starts_with("policy_blocked::"));
+
+        // Org policy force_offline=true blocks with offline_mode::.
+        store
+            .save_organization_policy(&OrganizationPolicy {
+                force_offline: true,
+                allow_remote_ai: true,
+                ..OrganizationPolicy::default()
+            })
+            .await
+            .unwrap();
+        let force_off_err = ensure_remote_ai_allowed(&store, None).await.unwrap_err();
+        assert!(force_off_err.starts_with("offline_mode::"));
+
+        // Local app offline_mode=true also blocks with offline_mode::.
+        store
+            .save_organization_policy(&OrganizationPolicy::default())
+            .await
+            .unwrap();
+        let mut app = AppSettings::default();
+        app.privacy.offline_mode = true;
+        store.save_app_settings(&app).await.unwrap();
+        let local_off_err = ensure_remote_ai_allowed(&store, None).await.unwrap_err();
+        assert!(local_off_err.starts_with("offline_mode::"));
     }
 
     #[test]

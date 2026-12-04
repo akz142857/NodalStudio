@@ -56,6 +56,7 @@ export function AgentSessionTerminal({
   cwd,
   visible,
   offlineMode = false,
+  remoteAiAllowed = true,
   settings = DEFAULT_TERMINAL_SETTINGS,
   colorMode = "light",
   codeNavigation,
@@ -71,6 +72,7 @@ export function AgentSessionTerminal({
   cwd: string;
   visible: boolean;
   offlineMode?: boolean;
+  remoteAiAllowed?: boolean;
   settings?: TerminalSettings;
   colorMode?: "light" | "dark";
   codeNavigation?: TerminalCodeNavigation;
@@ -121,6 +123,7 @@ export function AgentSessionTerminal({
   } | null>(null);
 
   const cliCommand = TOOL_CLI_COMMAND[tool];
+  const terminalBlocked = offlineMode || !remoteAiAllowed;
 
   const writeToSession = useCallback((text: string) => {
     if (!text) return;
@@ -163,7 +166,7 @@ export function AgentSessionTerminal({
   );
 
   useEffect(() => {
-    if (!terminalApi || !cwd || !hostRef.current || offlineMode) return;
+    if (!terminalApi || !cwd || !hostRef.current || terminalBlocked) return;
     let disposed = false;
     const container = hostRef.current;
     const apple = usesAppleKeyboard();
@@ -432,7 +435,7 @@ export function AgentSessionTerminal({
       fitAddonRef.current = null;
       searchAddonRef.current = null;
     };
-    }, [clearTerminal, cwd, offlineMode, pasteFromClipboard, restartToken, terminalApi, tool]);
+    }, [clearTerminal, cwd, pasteFromClipboard, restartToken, terminalApi, terminalBlocked, tool]);
 
   // Apply theme updates dynamically without restarting the CLI session.
   useEffect(() => {
@@ -738,9 +741,13 @@ export function AgentSessionTerminal({
         </div>
       )}
       <div ref={hostRef} className="agent-session-xterm" />
-      {offlineMode ? (
+      {terminalBlocked ? (
         <div className="agent-session-overlay" role="status">
-          <span>{t("settings.modelConnections.offlineWarning")}</span>
+          <span>
+            {offlineMode
+              ? t("settings.modelConnections.offlineWarning")
+              : t("agentsWorkspace.remoteAiBlockedPolicy")}
+          </span>
         </div>
       ) : (status === "exited" || status === "error") && (
         <div className="agent-session-overlay" role="status">

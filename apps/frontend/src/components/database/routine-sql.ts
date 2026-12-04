@@ -198,6 +198,356 @@ export function buildRoutineDropSql(
   return `DROP ${keyword} ${ifExistsClause}${qualified};`;
 }
 
+export function buildRoutineAlterCharacteristicsSql(
+  routineKind: RoutineKind,
+  schema: string,
+  name: string,
+  characteristics: {
+    sqlSecurity?: SqlSecurityType | null;
+    sqlDataAccess?: string | null;
+    comment?: string | null;
+  },
+): string {
+  const keyword = routineKind === "procedure" ? "PROCEDURE" : "FUNCTION";
+  const qualified = quoteQualifiedRoutineName("mySql", schema, name);
+  const clauses: string[] = [];
+  if (characteristics.sqlDataAccess?.trim()) {
+    clauses.push(characteristics.sqlDataAccess.trim().toUpperCase());
+  }
+  if (characteristics.sqlSecurity?.trim()) {
+    clauses.push(`SQL SECURITY ${characteristics.sqlSecurity.trim().toUpperCase()}`);
+  }
+  if (characteristics.comment !== undefined && characteristics.comment !== null) {
+    clauses.push(`COMMENT ${quoteMySqlString(characteristics.comment)}`);
+  }
+  return `ALTER ${keyword} ${qualified}${clauses.length > 0 ? ` ${clauses.join(" ")}` : ""};`;
+}
+
+export interface MySqlRoutineCharacteristicPatch {
+  sqlSecurity?: SqlSecurityType;
+  sqlDataAccess?: MySqlRoutineDataAccess;
+  comment?: string;
+}
+
+interface ParsedMySqlRoutineSections {
+  prefixAndSignature: string;
+  deterministic?: boolean;
+  sqlSecurity?: SqlSecurityType;
+  sqlDataAccess?: MySqlRoutineDataAccess;
+  comment?: string;
+  body: string;
+}
+
+function normalizeSqlFragment(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ");
+}
+
+function skipWsAndCommentsMySql(sql: string, start: number): number {
+  let i = start;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-" && (i + 2 >= len || /[\s-]/.test(sql[i + 2]))) {
+      i += 2;
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "#") {
+      i += 1;
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i = Math.min(len, i + 2);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readWordMySql(sql: string, pos: number): { word: string; next: number } | undefined {
+  const start = skipWsAndCommentsMySql(sql, pos);
+  if (start >= sql.length || !/[A-Za-z_]/.test(sql[start])) return undefined;
+  let end = start + 1;
+  while (end < sql.length && /[A-Za-z0-9_$]/.test(sql[end])) end += 1;
+  return { word: sql.slice(start, end), next: end };
+}
+
+function readMySqlStringLiteral(sql: string, pos: number): { value: string; next: number } | undefined {
+  const start = skipWsAndCommentsMySql(sql, pos);
+  if (start >= sql.length || (sql[start] !== "'" && sql[start] !== '"')) return undefined;
+  const quote = sql[start];
+  let i = start + 1;
+  let buf = "";
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "\\" && i + 1 < sql.length) {
+      buf += sql[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      if (sql[i + 1] === quote) {
+        buf += quote;
+        i += 2;
+        continue;
+      }
+      return { value: buf, next: i + 1 };
+    }
+    buf += ch;
+    i += 1;
+  }
+  return undefined;
+}
+
+function parseMySqlRoutineSections(sql: string): ParsedMySqlRoutineSections | undefined {
+  const header = parseRoutineHeader(sql);
+  if (!header) return undefined;
+
+  // Locate the parameter list `(...)` after the routine name.
+  let i = 0;
+  let openParen = -1;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      i += 1;
+      while (i < sql.length) {
+        if (q !== "`" && sql[i] === "\\") { i += 2; continue; }
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      // Skip `CURRENT_USER()` inside DEFINER clause if present.
+      const before = sql.slice(0, i).trimEnd();
+      if (/CURRENT_USER$/i.test(before)) {
+        i += 1;
+        while (i < sql.length && sql[i] !== ")") i += 1;
+        i += 1;
+        continue;
+      }
+      openParen = i;
+      break;
+    }
+    i += 1;
+  }
+  if (openParen < 0) return undefined;
+
+  // Find matching closing `)` of parameter list.
+  let depth = 0;
+  let closeParen = -1;
+  for (let p = openParen; p < sql.length; p += 1) {
+    const ch = sql[p];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      p += 1;
+      while (p < sql.length) {
+        if (q !== "`" && sql[p] === "\\") { p += 2; continue; }
+        if (sql[p] === q) {
+          if (sql[p + 1] === q) { p += 2; continue; }
+          break;
+        }
+        p += 1;
+      }
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        closeParen = p;
+        break;
+      }
+    }
+  }
+  if (closeParen < 0) return undefined;
+
+  let cursor = closeParen + 1;
+  // For functions, consume `RETURNS <type>` into prefixAndSignature.
+  if (header.routineKind === "function") {
+    const retKw = readWordMySql(sql, cursor);
+    if (!retKw || retKw.word.toUpperCase() !== "RETURNS") return undefined;
+    cursor = retKw.next;
+    // Scan return type (may include parenthesized length, UNSIGNED, ZEROFILL, CHARACTER SET x, COLLATE y)
+    // until a characteristic keyword or body starter (`BEGIN`, `RETURN`).
+    const stopWords = new Set([
+      "COMMENT",
+      "LANGUAGE",
+      "NOT",
+      "DETERMINISTIC",
+      "CONTAINS",
+      "NO",
+      "READS",
+      "MODIFIES",
+      "SQL",
+      "BEGIN",
+      "RETURN",
+    ]);
+    let parenDepth = 0;
+    while (cursor < sql.length) {
+      const wsNext = skipWsAndCommentsMySql(sql, cursor);
+      if (wsNext >= sql.length) break;
+      const ch = sql[wsNext];
+      if (parenDepth === 0 && /[A-Za-z_]/.test(ch)) {
+        const w = readWordMySql(sql, wsNext);
+        if (w && stopWords.has(w.word.toUpperCase())) {
+          cursor = wsNext;
+          break;
+        }
+        if (w) {
+          cursor = w.next;
+          continue;
+        }
+      }
+      if (ch === "(") parenDepth += 1;
+      else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+      cursor = wsNext + 1;
+    }
+  }
+
+  const prefixAndSignature = normalizeSqlFragment(sql.slice(0, cursor));
+  let deterministic: boolean | undefined;
+  let sqlSecurity: SqlSecurityType | undefined;
+  let sqlDataAccess: MySqlRoutineDataAccess | undefined;
+  let comment: string | undefined;
+
+  // Parse zero or more MySQL routine characteristics in any order.
+  while (cursor < sql.length) {
+    const w1 = readWordMySql(sql, cursor);
+    if (!w1) break;
+    const u1 = w1.word.toUpperCase();
+    if (u1 === "COMMENT") {
+      const lit = readMySqlStringLiteral(sql, w1.next);
+      if (!lit) return undefined;
+      comment = lit.value;
+      cursor = lit.next;
+      continue;
+    }
+    if (u1 === "LANGUAGE") {
+      const w2 = readWordMySql(sql, w1.next);
+      if (!w2 || w2.word.toUpperCase() !== "SQL") return undefined;
+      cursor = w2.next;
+      continue;
+    }
+    if (u1 === "DETERMINISTIC") {
+      deterministic = true;
+      cursor = w1.next;
+      continue;
+    }
+    if (u1 === "NOT") {
+      const w2 = readWordMySql(sql, w1.next);
+      if (w2 && w2.word.toUpperCase() === "DETERMINISTIC") {
+        deterministic = false;
+        cursor = w2.next;
+        continue;
+      }
+      break;
+    }
+    if (u1 === "CONTAINS" || u1 === "NO") {
+      const w2 = readWordMySql(sql, w1.next);
+      if (w2 && w2.word.toUpperCase() === "SQL") {
+        sqlDataAccess = u1 === "CONTAINS" ? "CONTAINS SQL" : "NO SQL";
+        cursor = w2.next;
+        continue;
+      }
+      break;
+    }
+    if (u1 === "READS" || u1 === "MODIFIES") {
+      const w2 = readWordMySql(sql, w1.next);
+      const w3 = w2 ? readWordMySql(sql, w2.next) : undefined;
+      if (w2 && w3 && w2.word.toUpperCase() === "SQL" && w3.word.toUpperCase() === "DATA") {
+        sqlDataAccess = u1 === "READS" ? "READS SQL DATA" : "MODIFIES SQL DATA";
+        cursor = w3.next;
+        continue;
+      }
+      break;
+    }
+    if (u1 === "SQL") {
+      const w2 = readWordMySql(sql, w1.next);
+      const w3 = w2 ? readWordMySql(sql, w2.next) : undefined;
+      if (w2 && w3 && w2.word.toUpperCase() === "SECURITY") {
+        const sec = w3.word.toUpperCase();
+        if (sec === "DEFINER" || sec === "INVOKER") {
+          sqlSecurity = sec;
+          cursor = w3.next;
+          continue;
+        }
+      }
+      break;
+    }
+    break;
+  }
+
+  const body = sql.slice(skipWsAndCommentsMySql(sql, cursor)).trim().replace(/;+$/, "").trim();
+  if (!body) return undefined;
+
+  return {
+    prefixAndSignature,
+    deterministic,
+    sqlSecurity,
+    sqlDataAccess,
+    comment,
+    body,
+  };
+}
+
+/**
+ * Detects whether a MySQL routine edit changed ONLY metadata characteristics supported by
+ * `ALTER PROCEDURE` / `ALTER FUNCTION` (`SQL SECURITY`, data access, `COMMENT`) while leaving
+ * the header, DEFINER, signature, DETERMINISTIC flag, and body unchanged.
+ */
+export function detectMySqlCharacteristicOnlyEdit(
+  baselineSql: string,
+  draftSql: string,
+): MySqlRoutineCharacteristicPatch | undefined {
+  const before = parseMySqlRoutineSections(baselineSql);
+  const after = parseMySqlRoutineSections(draftSql);
+  if (!before || !after) return undefined;
+
+  if (
+    before.prefixAndSignature !== after.prefixAndSignature
+    || before.deterministic !== after.deterministic
+    || before.body !== after.body
+  ) {
+    return undefined;
+  }
+
+  const patch: MySqlRoutineCharacteristicPatch = {};
+  let changed = false;
+
+  if (before.sqlSecurity !== after.sqlSecurity) {
+    if (!after.sqlSecurity) return undefined;
+    patch.sqlSecurity = after.sqlSecurity;
+    changed = true;
+  }
+  if (before.sqlDataAccess !== after.sqlDataAccess) {
+    if (!after.sqlDataAccess) return undefined;
+    patch.sqlDataAccess = after.sqlDataAccess;
+    changed = true;
+  }
+  const beforeComment = before.comment ?? "";
+  const afterComment = after.comment ?? "";
+  if (beforeComment !== afterComment) {
+    patch.comment = afterComment;
+    changed = true;
+  }
+
+  return changed ? patch : undefined;
+}
+
 export function buildRoutineActionSql(dialect: RoutineDialect, action: RoutineDdlAction): string {
   switch (action.kind) {
     case "create":
@@ -218,6 +568,13 @@ export function buildRoutineActionSql(dialect: RoutineDialect, action: RoutineDd
       }
       return sql;
     }
+    case "alterCharacteristics":
+      return buildRoutineAlterCharacteristicsSql(
+        action.routineKind,
+        action.schema,
+        action.name,
+        action,
+      );
     case "drop":
       return buildRoutineDropSql(
         dialect,

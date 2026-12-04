@@ -232,6 +232,8 @@ describe("WriteSqlConfirmDialog", () => {
     });
     expect(rollbackCheckbox).toBeEnabled();
     expect(rollbackCheckbox).toBeChecked();
+    expect(within(dialog).getByText(/InnoDB/i)).toBeVisible();
+    expect(within(dialog).getByText(/triggers or procedures that modify non-transactional tables cannot be rolled back/i)).toBeVisible();
 
     fireEvent.click(rollbackCheckbox);
     expect(rollbackCheckbox).not.toBeChecked();

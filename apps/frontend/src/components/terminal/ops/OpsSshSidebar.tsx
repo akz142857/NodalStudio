@@ -1,7 +1,7 @@
 import { useState, type KeyboardEvent, type MouseEvent } from "react";
 import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
-import { useI18n } from "../../../i18n";
+import { useI18n, type Translate } from "../../../i18n";
 import type {
   HostTunnelRuntime,
   OpsTag,
@@ -45,6 +45,11 @@ export interface OpsSshSidebarProps {
   onCreateTag: () => void;
   onEditTag: (tag: OpsTag) => void;
   onDisconnectAll: () => void;
+}
+
+function translateOptional(t: Translate, key: string, fallback: string): string {
+  const translated = (t as (k: string) => string)(key);
+  return translated === key ? fallback : translated;
 }
 
 function formatRuleShort(rule: PortForwardRule): { kindBadge: string; localEndpoint: string; remoteEndpoint?: string } {
@@ -265,6 +270,19 @@ export function OpsSshSidebar({
           <div className="ops-host-meta">
             <div className="ops-host-title-line">
               <strong className="ops-host-name">{host.name}</strong>
+              {host.credentialNeedsRebind && (
+                <span
+                  className="ops-tab-count-pill"
+                  data-rebind="true"
+                  title={translateOptional(
+                    t,
+                    "ops.credentialRebindSidebarNotice",
+                    "Saved credential needs re-confirmation after upgrade. Click to update.",
+                  )}
+                >
+                  {translateOptional(t, "ops.credentialRebindBadge", "Re-enter credential")}
+                </span>
+              )}
               {host.tagIds.length > 0 && (
                 <span className="ops-host-tag-dots" aria-hidden="true">
                   {host.tagIds.slice(0, 3).map((tagId) => {
@@ -337,10 +355,28 @@ export function OpsSshSidebar({
           <button
             type="button"
             className="ops-host-error-line"
-            onClick={() => onEditHost(host, "details")}
+            onClick={() => onEditHost(host, host.credentialNeedsRebind ? "config" : "details")}
           >
             <ActionIcon name="warning" />
             <span>{runtime.lastError}</span>
+          </button>
+        )}
+
+        {host.credentialNeedsRebind && !(state === "error" && runtime?.lastError) && (
+          <button
+            type="button"
+            className="ops-host-error-line"
+            data-rebind-notice="true"
+            onClick={() => onEditHost(host, "config")}
+          >
+            <ActionIcon name="warning" />
+            <span>
+              {translateOptional(
+                t,
+                "ops.credentialRebindSidebarNotice",
+                "Saved credential needs re-confirmation after upgrade. Click to update.",
+              )}
+            </span>
           </button>
         )}
 

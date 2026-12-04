@@ -18,26 +18,35 @@ if [[ -o interactive ]]; then
     builtin printf '\e]7;file://localhost%s\a' "$encoded"
   }
 
+  function __nodal_track_directory() {
+    __nodal_reported_cwd=$PWD
+    __nodal_report_directory
+  }
+
   function __nodal_precmd() {
     builtin local -i exit_code=$?
-    # Some directory changes bypass chpwd. Report the final directory before committing the result.
-    __nodal_report_directory
     if (( __nodal_running )); then
+      # Some directory changes bypass chpwd (such as cd -q). Report the mismatch before committing 133;D.
+      if [[ $PWD != $__nodal_reported_cwd ]]; then
+        __nodal_track_directory
+      fi
       builtin printf '\e]133;D;%d\a' "$exit_code"
       __nodal_running=0
     fi
+    __nodal_track_directory
     builtin printf '\e]133;A\a'
   }
 
   function __nodal_preexec() {
-    __nodal_report_directory
+    __nodal_track_directory
     builtin printf '\e]133;C\a'
     __nodal_running=1
   }
 
   builtin typeset -gi __nodal_running=0
+  builtin typeset -g __nodal_reported_cwd=
   builtin autoload -Uz add-zsh-hook
   add-zsh-hook precmd __nodal_precmd
   add-zsh-hook preexec __nodal_preexec
-  add-zsh-hook chpwd __nodal_report_directory
+  add-zsh-hook chpwd __nodal_track_directory
 fi

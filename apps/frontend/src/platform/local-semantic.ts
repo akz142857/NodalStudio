@@ -57,11 +57,39 @@ const emptyHits: readonly SemanticRecallHit[] = [];
 const inFlightSyncs = new Map<string, { sourceId: string; epoch: number; promise: Promise<SemanticSyncResult | undefined> }>();
 const completedSyncs = new Map<string, string>();
 const statusListeners = new Set<() => void>();
+const modelRevisionListeners = new Set<() => void>();
+const syncCompletedListeners = new Set<(sourceId: string, snapshotId: string) => void>();
 const MAX_COMPLETED_SYNCS = 128;
 let syncEpoch = 0;
+let activeModelId = "";
+let semanticModelRevision = 0;
 
-function syncKey(sourceId: string, snapshotId: string) {
-  return JSON.stringify([sourceId, snapshotId]);
+function syncKey(sourceId: string, snapshotId: string, modelId = activeModelId) {
+  return JSON.stringify([sourceId, snapshotId, modelId]);
+}
+
+function bumpSemanticModelRevision() {
+  semanticModelRevision += 1;
+  for (const listener of modelRevisionListeners) listener();
+}
+
+function observeSemanticStatus(raw?: Partial<SemanticIndexStatus> | null): SemanticIndexStatus {
+  const status = normalizeSemanticStatus(raw);
+  const nextModelId = status.modelId.trim();
+  if (nextModelId && nextModelId !== activeModelId) {
+    const hadPreviousModel = activeModelId !== "";
+    const hadPriorSyncs = completedSyncs.size > 0 || inFlightSyncs.size > 0;
+    const switchedToDownloaded = status.packState !== "downloading" && status.packSource === "downloaded" && hadPriorSyncs;
+    const switchedActiveModel = status.packState !== "downloading" && hadPreviousModel;
+    if (switchedActiveModel || switchedToDownloaded) {
+      resetSemanticSyncState();
+      activeModelId = nextModelId;
+      bumpSemanticModelRevision();
+    } else if (!hadPreviousModel) {
+      activeModelId = nextModelId;
+    }
+  }
+  return status;
 }
 
 function defaultStatus(): SemanticIndexStatus {
@@ -105,6 +133,15 @@ export function subscribeSemanticStatus(listener: () => void) {
   return () => { statusListeners.delete(listener); };
 }
 
+export function getSemanticModelRevision(): number {
+  return semanticModelRevision;
+}
+
+export function subscribeSemanticModelRevision(listener: () => void) {
+  modelRevisionListeners.add(listener);
+  return () => { modelRevisionListeners.delete(listener); };
+}
+
 export function notifySemanticStatusChanged() {
   for (const listener of statusListeners) listener();
 }
@@ -112,9 +149,16 @@ export function notifySemanticStatusChanged() {
 export function listenForSemanticStatus(): () => void {
   if (!isTauri()) return () => undefined;
   let disposed = false;
-  const listener = listen(SEMANTIC_STATUS_CHANGED_EVENT, () => {
-    if (!disposed) notifySemanticStatusChanged();
-  });
+  const listener = listen<Partial<SemanticIndexStatus> | null | undefined>(
+    SEMANTIC_STATUS_CHANGED_EVENT,
+    (event) => {
+      if (disposed) return;
+      if (event && typeof event === "object" && "payload" in event) {
+        observeSemanticStatus(event.payload);
+      }
+      notifySemanticStatusChanged();
+    },
+  );
   void listener.catch(() => undefined);
   return () => {
     disposed = true;
@@ -122,9 +166,28 @@ export function listenForSemanticStatus(): () => void {
   };
 }
 
+export function useSemanticStatusRevision(enabled = true): number {
+  const [revision, setRevision] = useState(getSemanticModelRevision);
+
+  useEffect(() => {
+    if (!enabled || !isTauri()) return;
+    const unlisten = listenForSemanticStatus();
+    const unsubscribe = subscribeSemanticModelRevision(() => {
+      setRevision(getSemanticModelRevision());
+    });
+    return () => {
+      unsubscribe();
+      unlisten();
+    };
+  }, [enabled]);
+
+  return revision;
+}
+
 export function resetSemanticSyncState(sourceId?: string) {
   if (!sourceId) {
     syncEpoch += 1;
+    activeModelId = "";
     completedSyncs.clear();
     inFlightSyncs.clear();
     return;
@@ -142,7 +205,7 @@ export function syncSemanticIndex(
   snapshotId: string | undefined,
 ): Promise<SemanticSyncResult | undefined> {
   if (!isTauri() || !sourceId || !snapshotId) return Promise.resolve(undefined);
-  const key = syncKey(sourceId, snapshotId);
+  const key = syncKey(sourceId, snapshotId, activeModelId);
   if (completedSyncs.has(key)) return Promise.resolve(undefined);
   const active = inFlightSyncs.get(key);
   if (active) return active.promise;
@@ -160,6 +223,7 @@ export function syncSemanticIndex(
         if (oldest !== undefined) completedSyncs.delete(oldest);
       }
       notifySemanticStatusChanged();
+      for (const listener of syncCompletedListeners) listener(sourceId, snapshotId);
     }
     return result;
   }).catch(() => {
@@ -175,7 +239,7 @@ export async function getSemanticIndexStatus(): Promise<SemanticIndexStatus> {
   if (!isTauri()) return defaultStatus();
   try {
     const status = await invoke<Partial<SemanticIndexStatus>>("semantic_index_status");
-    return normalizeSemanticStatus(status);
+    return observeSemanticStatus(status);
   } catch {
     return defaultStatus();
   }
@@ -186,24 +250,27 @@ export async function clearSemanticIndex(): Promise<SemanticIndexStatus> {
   if (!isTauri()) return defaultStatus();
   const status = await invoke<Partial<SemanticIndexStatus>>("semantic_index_clear");
   resetSemanticSyncState();
+  const normalized = observeSemanticStatus(status);
   notifySemanticStatusChanged();
-  return normalizeSemanticStatus(status);
+  return normalized;
 }
 
 export async function redownloadSemanticPack(): Promise<SemanticIndexStatus> {
   if (!isTauri()) return defaultStatus();
   const status = await invoke<Partial<SemanticIndexStatus>>("semantic_index_redownload");
   resetSemanticSyncState();
+  const normalized = observeSemanticStatus(status);
   notifySemanticStatusChanged();
-  return normalizeSemanticStatus(status);
+  return normalized;
 }
 
 export async function uninstallSemanticPack(): Promise<SemanticIndexStatus> {
   if (!isTauri()) return defaultStatus();
   const status = await invoke<Partial<SemanticIndexStatus>>("semantic_index_uninstall_pack");
   resetSemanticSyncState();
+  const normalized = observeSemanticStatus(status);
   notifySemanticStatusChanged();
-  return normalizeSemanticStatus(status);
+  return normalized;
 }
 
 export function useSemanticRecall(
@@ -218,11 +285,26 @@ export function useSemanticRecall(
   const boundedLimit = Math.max(1, Math.floor(limit));
   const active = Boolean(enabled && shouldQuery && sourceId && snapshotId && trimmed.length >= 2);
   const requestKey = active ? JSON.stringify([sourceId, snapshotId, trimmed, boundedLimit]) : "";
+  const [refreshTick, setRefreshTick] = useState(0);
   const [state, setState] = useState<{ key: string; hits: readonly SemanticRecallHit[] }>({
     key: "",
     hits: emptyHits,
   });
   const generationRef = useRef(0);
+
+  useEffect(() => {
+    if (!enabled || !sourceId || !snapshotId) return;
+    const bump = () => setRefreshTick((tick) => tick + 1);
+    const unsubModel = subscribeSemanticModelRevision(bump);
+    const onSync = (syncedSourceId: string, syncedSnapshotId: string) => {
+      if (syncedSourceId === sourceId && syncedSnapshotId === snapshotId) bump();
+    };
+    syncCompletedListeners.add(onSync);
+    return () => {
+      unsubModel();
+      syncCompletedListeners.delete(onSync);
+    };
+  }, [enabled, snapshotId, sourceId]);
 
   useEffect(() => {
     const generation = ++generationRef.current;
@@ -256,7 +338,7 @@ export function useSemanticRecall(
       clearTimeout(timer);
       generationRef.current += 1;
     };
-  }, [active, boundedLimit, requestKey, snapshotId, sourceId, trimmed]);
+  }, [active, boundedLimit, refreshTick, requestKey, snapshotId, sourceId, trimmed]);
 
   return active && state.key === requestKey ? state.hits : emptyHits;
 }

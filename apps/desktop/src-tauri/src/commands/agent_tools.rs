@@ -252,17 +252,22 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn launch_native_agent_tool(
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn launch_native_agent_tool(
     input: LaunchNativeToolInput,
+    state: tauri::State<'_, crate::AppState>,
 ) -> Result<LaunchNativeToolResult, String> {
     #[cfg(feature = "mac-app-store")]
     {
-        let _ = (&input.tool, &input.worktree_path);
+        let _ = (&input.tool, &input.worktree_path, state);
         Err("sandbox_restricted::Direct tool launching is unavailable in the Mac App Store edition. Copy the handoff Markdown and worktree path instead.".into())
     }
 
     #[cfg(not(feature = "mac-app-store"))]
     {
+        super::agent_cli_driver::ensure_remote_ai_allowed(&state.store, None).await?;
+        let _ = state.store.record_external_access("ai", "attempted").await;
+
         let trimmed = input.worktree_path.trim();
         if trimmed.is_empty() {
             return Err("invalid_input::Worktree path is required.".into());

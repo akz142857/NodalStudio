@@ -16,13 +16,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use snapshot_store::{
     LocalSnapshotStore, StoredAppliedBatch, StoredPendingReview, StoredSyncEntityState,
-    SyncTransactionBatch,
+    SyncTransactionBatch, WorkspaceRecord,
 };
 use sync_engine::{
     Checkpoint, DeltaBatch, EntityBaseState, EntityChange, EntityKind, EntityOp, HlcClock,
     HlcTimestamp, MergeConfig, MergeOutcome, ReviewDecision, ReviewReason, SecurityAction,
     SecurityAssessment, assess_security_boundary, canonical_digest, canonicalize_json,
-    reconcile_entity, select_entity_heads,
+    reconcile_entity, select_entity_heads, strip_sensitive_json_fields,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
@@ -30,22 +30,30 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    MergeAction, PortableConnection, PreviewRow, SyncError,
+    MergeAction, PortableConnection, PreviewRow, SyncEntry, SyncError,
     entity_codec::{
         LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
-        entity_enabled, is_global_note_entity, is_valid_remote_entity, stage_entity_delete,
-        stage_entity_upsert, summarize_entity, target_database_type_is_sqlite,
+        encode_workspace_record_outbound, entity_enabled, is_global_note_entity,
+        is_valid_remote_entity, stage_entity_delete, stage_entity_upsert, summarize_entity,
+        target_database_type_is_sqlite, workspace_entity_id,
     },
     envelope::{
         COMPACT_DELTA_BYTES_THRESHOLD, COMPACT_DELTA_COUNT_THRESHOLD, ConflictCopyPayload,
-        FolderCatalog, GC_GRACE_SECS, LibraryManifest, MAX_CHECKPOINT_BYTES, MAX_DELTA_BYTES,
-        MAX_FILES_PER_CYCLE, MAX_MANIFEST_BYTES, TOMBSTONE_RETENTION_DAYS, checkpoint_filename,
-        delta_filename, gc_absorbed_files, gc_old_epochs, gc_superseded_manifests,
-        manifest_filename, open_checkpoint_verified, open_delta_verified, open_manifest_verified,
-        read_bounded, scan_directory, seal_checkpoint, seal_delta, seal_manifest,
-        trigger_icloud_downloads, try_open_conflict_copy, write_immutable_file,
+        FolderCatalog, GC_GRACE_SECS, LEGACY_EXTRA_REVISION_MAGIC, LEGACY_REVISION_MAGIC,
+        LibraryManifest, MAX_CHECKPOINT_BYTES, MAX_DELTA_BYTES, MAX_FILES_PER_CYCLE,
+        MAX_LEGACY_EXTRA_REVISION_BYTES, MAX_LEGACY_REVISION_BYTES, MAX_MANIFEST_BYTES,
+        TOMBSTONE_RETENTION_DAYS, checkpoint_filename, delta_envelope_overhead, delta_filename,
+        gc_absorbed_files, gc_old_epochs, gc_superseded_manifests, manifest_filename,
+        open_checkpoint_verified, open_delta_verified, open_legacy_library,
+        open_legacy_revision_raw, open_manifest_verified, read_bounded, scan_directory,
+        seal_checkpoint, seal_delta, seal_manifest, trigger_icloud_downloads,
+        try_open_conflict_copy, write_immutable_file,
     },
-    extras::{ExtraKind, ExtraPreviewRow, SyncConflictStrategy, SyncLocalCounts, SyncScope},
+    extras::{
+        ExtraKind, ExtraPreviewRow, PortableModelRelationship, PortableModelTarget,
+        PortableModelView, PortableOpsTag, PortableSshHost, PortableWorkspaceRecord,
+        SyncConflictStrategy, SyncLocalCounts, SyncScope,
+    },
     validate_passphrase,
 };
 use crate::{
@@ -195,6 +203,10 @@ pub struct FolderStatus {
     pub ignored_corrupt_files: usize,
     pub key_epoch: Option<u32>,
     pub device_name: Option<String>,
+    pub legacy_upgrade_required: bool,
+    pub legacy_folder: Option<String>,
+    pub legacy_library: Option<Uuid>,
+    pub legacy_provider: Option<FolderProvider>,
 }
 
 impl FolderStatus {
@@ -213,6 +225,135 @@ impl FolderStatus {
             ..Self::default()
         }
     }
+
+    fn from_legacy_binding(legacy: &LegacyBinding) -> Self {
+        Self {
+            paused: legacy.paused,
+            last_write: legacy.last_write.clone(),
+            problem: Some(SyncError::LegacyUpgradeRequired),
+            scope: legacy.scope,
+            conflict_strategy: legacy.conflict_strategy,
+            legacy_upgrade_required: true,
+            legacy_folder: Some(legacy.path.clone()),
+            legacy_library: Some(legacy.library),
+            legacy_provider: Some(legacy.provider),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyRevision {
+    library: Uuid,
+    id: Uuid,
+    parent: Option<Uuid>,
+    entry: SyncEntry,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LegacyLink {
+    revision: Uuid,
+    origin: Uuid,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyQueuedRevision {
+    profile: Uuid,
+    link: LegacyLink,
+    sealed: Vec<u8>,
+    #[serde(default)]
+    server_scoped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyExtraLink {
+    revision: Uuid,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyQueuedExtraRevision {
+    stream: String,
+    link: LegacyExtraLink,
+    sealed: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+enum LegacyExtraPayload {
+    SshCatalog {
+        #[serde(default)]
+        tags: Vec<PortableOpsTag>,
+        #[serde(default)]
+        hosts: Vec<PortableSshHost>,
+    },
+    ModelViews {
+        target: PortableModelTarget,
+        #[serde(default)]
+        views: Vec<PortableModelView>,
+    },
+    ModelRelationships {
+        target: PortableModelTarget,
+        #[serde(default)]
+        relationships: Vec<PortableModelRelationship>,
+    },
+    WorkspaceRecords {
+        entity_type: String,
+        #[serde(default)]
+        records: Vec<PortableWorkspaceRecord>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyExtraRevision {
+    library: Uuid,
+    id: Uuid,
+    parent: Option<Uuid>,
+    payload: LegacyExtraPayload,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyBinding {
+    path: String,
+    provider: FolderProvider,
+    library: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlock_slot: Option<Uuid>,
+    manifest_digest: String,
+    known_libraries: BTreeSet<Uuid>,
+    paused: bool,
+    #[serde(default = "legacy_folder_scope")]
+    scope: SyncScope,
+    #[serde(default)]
+    conflict_strategy: SyncConflictStrategy,
+    links: BTreeMap<Uuid, LegacyLink>,
+    seen: BTreeSet<Uuid>,
+    outbox: Vec<LegacyQueuedRevision>,
+    #[serde(default)]
+    extra_links: BTreeMap<String, LegacyExtraLink>,
+    #[serde(default)]
+    extra_outbox: Vec<LegacyQueuedExtraRevision>,
+    last_write: Option<String>,
+}
+
+impl LegacyBinding {
+    fn keychain_slot(&self) -> Uuid {
+        self.unlock_slot.unwrap_or(self.library)
+    }
+}
+
+async fn load_legacy_binding(
+    store: &LocalSnapshotStore,
+) -> Result<Option<LegacyBinding>, SyncError> {
+    store
+        .connection_folder_state()
+        .await
+        .map_err(|_| SyncError::Unavailable)?
+        .map(|json| serde_json::from_str(&json).map_err(|_| SyncError::Unavailable))
+        .transpose()
 }
 
 #[derive(Default)]
@@ -324,6 +465,15 @@ pub(crate) async fn prepare_factory_reset<'a>(
         )?;
         let _ = crate::file_access::forget(Path::new(&binding.path));
     }
+    if let Ok(Some(legacy)) = load_legacy_binding(store).await {
+        let legacy_slot = legacy.keychain_slot();
+        background(move || delete_unlock_key(legacy_slot))
+            .await
+            .map_err(|_| {
+                "Unable to remove the legacy connection sync key from the system credential store."
+            })?;
+        let _ = crate::file_access::forget(Path::new(&legacy.path));
+    }
     *runtime.key.write().await = None;
     *runtime.status.write().await = FolderStatus::default();
     *runtime.default_scope.write().await = SyncScope::default();
@@ -429,7 +579,9 @@ struct ScannedRemote {
     latest_checkpoint_id: Option<Uuid>,
     absorbed_batches: BTreeSet<Uuid>,
     absorbed_checkpoints: BTreeSet<Uuid>,
+    absorbed_conflict_copies: BTreeSet<PathBuf>,
     waiting_downloads: usize,
+    has_more_files: bool,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -525,7 +677,9 @@ fn scan_remote_folder(
                 latest_checkpoint_id: None,
                 absorbed_batches: known_absorbed_batches.clone(),
                 absorbed_checkpoints: known_absorbed_checkpoints.clone(),
+                absorbed_conflict_copies: BTreeSet::new(),
                 waiting_downloads: needed_evicted.len(),
+                has_more_files: false,
             },
         ));
     }
@@ -535,22 +689,25 @@ fn scan_remote_folder(
     let mut covered_batches = applied_batch_ids.clone();
     let mut absorbed_batches = known_absorbed_batches.clone();
     let mut absorbed_checkpoints = known_absorbed_checkpoints.clone();
+    let mut absorbed_conflict_copies: BTreeSet<PathBuf> = BTreeSet::new();
     let mut latest_checkpoint_id: Option<Uuid> = None;
     let mut ignored_corrupt_files = 0_usize;
     let mut files_processed = 0_usize;
+    let mut has_more_files = false;
 
     // Open ALL unapplied non-absorbed checkpoints (newest first) so concurrent compactions
     // never cause missed entities and a single spoofed/corrupt file cannot DoS sync.
     for ckpt_entry in &checkpoints {
-        if files_processed >= MAX_FILES_PER_CYCLE {
-            break;
-        }
         if covered_batches.contains(&ckpt_entry.id) || absorbed_checkpoints.contains(&ckpt_entry.id)
         {
             if latest_checkpoint_id.is_none() {
                 latest_checkpoint_id = Some(ckpt_entry.id);
             }
             continue;
+        }
+        if files_processed >= MAX_FILES_PER_CYCLE {
+            has_more_files = true;
+            break;
         }
         files_processed += 1;
         let bytes = match read_bounded(&ckpt_entry.path, MAX_CHECKPOINT_BYTES) {
@@ -586,11 +743,12 @@ fn scan_remote_folder(
     }
 
     for delta_entry in &deltas {
-        if files_processed >= MAX_FILES_PER_CYCLE {
-            break;
-        }
         if covered_batches.contains(&delta_entry.id) || absorbed_batches.contains(&delta_entry.id) {
             continue;
+        }
+        if files_processed >= MAX_FILES_PER_CYCLE {
+            has_more_files = true;
+            break;
         }
         files_processed += 1;
         let bytes = match read_bounded(&delta_entry.path, MAX_DELTA_BYTES) {
@@ -614,17 +772,20 @@ fn scan_remote_folder(
     // ignore duplicates or corrupt files so they NEVER brick sync.
     for copy_path in &catalog.conflict_copies {
         if files_processed >= MAX_FILES_PER_CYCLE {
+            has_more_files = true;
             break;
         }
         files_processed += 1;
         match try_open_conflict_copy(copy_path, key, library_id, key_epoch) {
             ConflictCopyPayload::Delta(batch) => {
+                absorbed_conflict_copies.insert(copy_path.clone());
                 if covered_batches.insert(batch.batch_id) {
                     new_applied.push((batch.batch_id, "delta".to_owned()));
                     changes.extend(batch.changes);
                 }
             }
             ConflictCopyPayload::Checkpoint(ckpt) => {
+                absorbed_conflict_copies.insert(copy_path.clone());
                 if covered_batches.insert(ckpt.checkpoint_id) {
                     new_applied.push((ckpt.checkpoint_id, "checkpoint".to_owned()));
                     for absorbed in &ckpt.absorbed_batches {
@@ -668,7 +829,9 @@ fn scan_remote_folder(
         latest_checkpoint_id,
         absorbed_batches,
         absorbed_checkpoints,
+        absorbed_conflict_copies,
         waiting_downloads: 0,
+        has_more_files,
     };
     Ok((catalog, result))
 }
@@ -710,6 +873,17 @@ fn entity_kind_priority(kind: EntityKind) -> u8 {
     }
 }
 
+struct OutboundItem {
+    change: EntityChange,
+    next_state: EntityBaseState,
+    cleared_merge_key: Option<String>,
+}
+
+struct OutboundChunk {
+    batch: DeltaBatch,
+    items: Vec<OutboundItem>,
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_outbound_changes(
     binding: &FolderBinding,
@@ -718,10 +892,9 @@ fn build_outbound_changes(
     entity_states: &BTreeMap<(EntityKind, String), EntityBaseState>,
     pending_keys: &BTreeSet<(EntityKind, String)>,
     capped_live_runs: &BTreeSet<String>,
-) -> (Vec<EntityChange>, Vec<EntityBaseState>, Vec<String>) {
-    let mut outgoing = Vec::new();
-    let mut updated_states = Vec::new();
-    let mut cleared_merge_keys = Vec::new();
+) -> Vec<OutboundItem> {
+    let mut items = Vec::new();
+    let mut seen_merge_keys = BTreeSet::new();
     let now_rfc3339 = Utc::now().to_rfc3339();
 
     // 1. Detect new, modified, or merge-commit-pending local entities.
@@ -748,38 +921,44 @@ fn build_outbound_changes(
 
         let rev_id = Uuid::new_v4();
         let hlc = clock.now_tick();
-        let parent_revs = if let Some(parents) = pending_parents {
-            cleared_merge_keys.push(merge_key);
-            parents.clone()
+        let (parent_revs, cleared_merge_key) = if let Some(parents) = pending_parents {
+            seen_merge_keys.insert(merge_key.clone());
+            (parents.clone(), Some(merge_key))
         } else {
-            prev.and_then(|s| s.head_rev_id.or(s.base_rev_id))
-                .into_iter()
-                .collect()
+            (
+                prev.and_then(|s| s.head_rev_id.or(s.base_rev_id))
+                    .into_iter()
+                    .collect(),
+                None,
+            )
         };
 
-        outgoing.push(EntityChange {
-            kind: *kind,
-            entity_id: entity_id.clone(),
-            rev_id,
-            parent_revs,
-            hlc,
-            device_id: binding.device_id,
-            device_name: binding.device_name.clone(),
-            op: EntityOp::Upsert {
-                payload: payload.clone(),
+        items.push(OutboundItem {
+            change: EntityChange {
+                kind: *kind,
+                entity_id: entity_id.clone(),
+                rev_id,
+                parent_revs,
+                hlc,
+                device_id: binding.device_id,
+                device_name: binding.device_name.clone(),
+                op: EntityOp::Upsert {
+                    payload: payload.clone(),
+                },
             },
-        });
-        updated_states.push(EntityBaseState {
-            kind: *kind,
-            entity_id: entity_id.clone(),
-            local_ref_id: local_ref.clone(),
-            base_rev_id: Some(rev_id),
-            base_hlc: Some(hlc),
-            base_payload: Some(payload.clone()),
-            base_deleted: false,
-            head_rev_id: Some(rev_id),
-            head_hlc: Some(hlc),
-            tombstone_at: None,
+            next_state: EntityBaseState {
+                kind: *kind,
+                entity_id: entity_id.clone(),
+                local_ref_id: local_ref.clone(),
+                base_rev_id: Some(rev_id),
+                base_hlc: Some(hlc),
+                base_payload: Some(payload.clone()),
+                base_deleted: false,
+                head_rev_id: Some(rev_id),
+                head_hlc: Some(hlc),
+                tombstone_at: None,
+            },
+            cleared_merge_key,
         });
     }
 
@@ -797,45 +976,52 @@ fn build_outbound_changes(
             continue;
         }
         let merge_key = entity_state_key(*kind, entity_id);
-        let parent_revs = if let Some(parents) = binding.pending_merge_parents.get(&merge_key) {
-            cleared_merge_keys.push(merge_key);
-            parents.clone()
-        } else {
-            state
-                .head_rev_id
-                .or(state.base_rev_id)
-                .into_iter()
-                .collect()
-        };
+        let (parent_revs, cleared_merge_key) =
+            if let Some(parents) = binding.pending_merge_parents.get(&merge_key) {
+                seen_merge_keys.insert(merge_key.clone());
+                (parents.clone(), Some(merge_key))
+            } else {
+                (
+                    state
+                        .head_rev_id
+                        .or(state.base_rev_id)
+                        .into_iter()
+                        .collect(),
+                    None,
+                )
+            };
         let rev_id = Uuid::new_v4();
         let hlc = clock.now_tick();
-        outgoing.push(EntityChange {
-            kind: *kind,
-            entity_id: entity_id.clone(),
-            rev_id,
-            parent_revs,
-            hlc,
-            device_id: binding.device_id,
-            device_name: binding.device_name.clone(),
-            op: EntityOp::Delete,
-        });
-        updated_states.push(EntityBaseState {
-            kind: *kind,
-            entity_id: entity_id.clone(),
-            local_ref_id: None,
-            base_rev_id: Some(rev_id),
-            base_hlc: Some(hlc),
-            base_payload: None,
-            base_deleted: true,
-            head_rev_id: Some(rev_id),
-            head_hlc: Some(hlc),
-            tombstone_at: Some(now_rfc3339.clone()),
+        items.push(OutboundItem {
+            change: EntityChange {
+                kind: *kind,
+                entity_id: entity_id.clone(),
+                rev_id,
+                parent_revs,
+                hlc,
+                device_id: binding.device_id,
+                device_name: binding.device_name.clone(),
+                op: EntityOp::Delete,
+            },
+            next_state: EntityBaseState {
+                kind: *kind,
+                entity_id: entity_id.clone(),
+                local_ref_id: None,
+                base_rev_id: Some(rev_id),
+                base_hlc: Some(hlc),
+                base_payload: None,
+                base_deleted: true,
+                head_rev_id: Some(rev_id),
+                head_hlc: Some(hlc),
+                tombstone_at: Some(now_rfc3339.clone()),
+            },
+            cleared_merge_key,
         });
     }
 
     // 3. Emit merge commits for resolved KeepLocal deletions where both base & local are deleted.
     for (merge_key, parents) in &binding.pending_merge_parents {
-        if cleared_merge_keys.contains(merge_key) {
+        if seen_merge_keys.contains(merge_key) {
             continue;
         }
         let Some((kind_str, entity_id)) = merge_key.split_once('|') else {
@@ -852,33 +1038,104 @@ fn build_outbound_changes(
         if !local_entities.contains_key(&(kind, entity_id.to_owned())) {
             let rev_id = Uuid::new_v4();
             let hlc = clock.now_tick();
-            cleared_merge_keys.push(merge_key.clone());
-            outgoing.push(EntityChange {
-                kind,
-                entity_id: entity_id.to_owned(),
-                rev_id,
-                parent_revs: parents.clone(),
-                hlc,
-                device_id: binding.device_id,
-                device_name: binding.device_name.clone(),
-                op: EntityOp::Delete,
-            });
-            updated_states.push(EntityBaseState {
-                kind,
-                entity_id: entity_id.to_owned(),
-                local_ref_id: None,
-                base_rev_id: Some(rev_id),
-                base_hlc: Some(hlc),
-                base_payload: None,
-                base_deleted: true,
-                head_rev_id: Some(rev_id),
-                head_hlc: Some(hlc),
-                tombstone_at: Some(now_rfc3339.clone()),
+            seen_merge_keys.insert(merge_key.clone());
+            items.push(OutboundItem {
+                change: EntityChange {
+                    kind,
+                    entity_id: entity_id.to_owned(),
+                    rev_id,
+                    parent_revs: parents.clone(),
+                    hlc,
+                    device_id: binding.device_id,
+                    device_name: binding.device_name.clone(),
+                    op: EntityOp::Delete,
+                },
+                next_state: EntityBaseState {
+                    kind,
+                    entity_id: entity_id.to_owned(),
+                    local_ref_id: None,
+                    base_rev_id: Some(rev_id),
+                    base_hlc: Some(hlc),
+                    base_payload: None,
+                    base_deleted: true,
+                    head_rev_id: Some(rev_id),
+                    head_hlc: Some(hlc),
+                    tombstone_at: Some(now_rfc3339.clone()),
+                },
+                cleared_merge_key: Some(merge_key.clone()),
             });
         }
     }
 
-    (outgoing, updated_states, cleared_merge_keys)
+    items
+}
+
+fn empty_delta_batch_bytes(batch: &DeltaBatch) -> Result<usize, SyncError> {
+    let payload_len = serde_json::to_vec(batch)
+        .map_err(|_| SyncError::Unavailable)?
+        .len();
+    Ok(delta_envelope_overhead() + payload_len)
+}
+
+fn partition_outbound_batches(
+    binding: &FolderBinding,
+    clock: &mut HlcClock,
+    items: Vec<OutboundItem>,
+) -> Result<(Vec<OutboundChunk>, Vec<OutboundItem>), SyncError> {
+    let mut chunks: Vec<OutboundChunk> = Vec::new();
+    let mut oversized: Vec<OutboundItem> = Vec::new();
+    let mut current: Option<(DeltaBatch, Vec<OutboundItem>, usize)> = None;
+
+    for item in items {
+        let item_len = serde_json::to_vec(&item.change)
+            .map_err(|_| SyncError::Unavailable)?
+            .len();
+
+        // Check if this item fits inside the currently accumulating chunk.
+        if let Some((ref mut batch, ref mut batch_items, ref mut batch_bytes)) = current
+            && batch_bytes.saturating_add(1).saturating_add(item_len) <= MAX_DELTA_BYTES
+        {
+            batch.changes.push(item.change.clone());
+            batch_items.push(item);
+            *batch_bytes += 1 + item_len;
+            continue;
+        }
+
+        // Start a fresh candidate batch and check whether this item fits on its own.
+        let candidate_hlc = clock.now_tick();
+        let mut candidate = DeltaBatch {
+            library_id: binding.library_id,
+            key_epoch: binding.key_epoch,
+            batch_id: Uuid::new_v4(),
+            device_id: binding.device_id,
+            device_name: binding.device_name.clone(),
+            created_hlc: candidate_hlc,
+            changes: Vec::new(),
+        };
+        let base_bytes = empty_delta_batch_bytes(&candidate)?;
+        if base_bytes.saturating_add(item_len) > MAX_DELTA_BYTES {
+            oversized.push(item);
+            continue;
+        }
+
+        if let Some((prev_batch, prev_items, _)) = current.take() {
+            chunks.push(OutboundChunk {
+                batch: prev_batch,
+                items: prev_items,
+            });
+        }
+        candidate.changes.push(item.change.clone());
+        current = Some((candidate, vec![item], base_bytes + item_len));
+    }
+
+    if let Some((last_batch, last_items, _)) = current {
+        chunks.push(OutboundChunk {
+            batch: last_batch,
+            items: last_items,
+        });
+    }
+
+    Ok((chunks, oversized))
 }
 
 fn build_checkpoint_entities(
@@ -930,22 +1187,44 @@ fn build_checkpoint_entities(
     entities
 }
 
-#[allow(clippy::too_many_lines)]
+struct SyncCycleOutcome {
+    status: FolderStatus,
+    has_more_files: bool,
+    absorbed_conflict_copies: BTreeSet<PathBuf>,
+}
+
 async fn sync_cycle(
     runtime: &FolderRuntime,
     store: &LocalSnapshotStore,
     app: Option<&AppHandle>,
 ) -> Result<FolderStatus, SyncError> {
+    Ok(sync_cycle_detailed(runtime, store, app).await?.status)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn sync_cycle_detailed(
+    runtime: &FolderRuntime,
+    store: &LocalSnapshotStore,
+    app: Option<&AppHandle>,
+) -> Result<SyncCycleOutcome, SyncError> {
     let mut snapshot = LocalSnapshot::load(store, app).await?;
     let Some(mut binding) = load_binding(store).await? else {
-        let status = FolderStatus {
-            scope: *runtime.default_scope.read().await,
-            conflict_strategy: *runtime.default_conflict_strategy.read().await,
-            local_counts: snapshot.local_counts(),
-            ..FolderStatus::default()
+        let mut status = if let Some(legacy) = load_legacy_binding(store).await? {
+            FolderStatus::from_legacy_binding(&legacy)
+        } else {
+            FolderStatus {
+                scope: *runtime.default_scope.read().await,
+                conflict_strategy: *runtime.default_conflict_strategy.read().await,
+                ..FolderStatus::default()
+            }
         };
+        status.local_counts = snapshot.local_counts();
         *runtime.status.write().await = status.clone();
-        return Ok(status);
+        return Ok(SyncCycleOutcome {
+            status,
+            has_more_files: false,
+            absorbed_conflict_copies: BTreeSet::new(),
+        });
     };
 
     let mut status = FolderStatus::from_binding(&binding);
@@ -971,10 +1250,23 @@ async fn sync_cycle(
     if binding.paused {
         status.last_check = prev_last_check;
         *runtime.status.write().await = status.clone();
-        return Ok(status);
+        return Ok(SyncCycleOutcome {
+            status,
+            has_more_files: false,
+            absorbed_conflict_copies: BTreeSet::new(),
+        });
     }
 
-    let cycle_result: Result<(usize, usize, usize), SyncError> = async {
+    #[allow(clippy::items_after_statements)]
+    struct CycleSuccess {
+        waiting_downloads: usize,
+        ignored_corrupt_files: usize,
+        has_more_files: bool,
+        absorbed_conflict_copies: BTreeSet<PathBuf>,
+        oversized_count: usize,
+    }
+
+    let cycle_result: Result<CycleSuccess, SyncError> = async {
         require_online(store).await?;
         let key = load_key(runtime, &binding).await?;
         let applied_rows = store
@@ -1015,7 +1307,13 @@ async fn sync_cycle(
         .await?;
 
         if scanned.waiting_downloads > 0 {
-            return Ok((0, scanned.waiting_downloads, scanned.ignored_corrupt_files));
+            return Ok(CycleSuccess {
+                waiting_downloads: scanned.waiting_downloads,
+                ignored_corrupt_files: scanned.ignored_corrupt_files,
+                has_more_files: scanned.has_more_files,
+                absorbed_conflict_copies: scanned.absorbed_conflict_copies,
+                oversized_count: 0,
+            });
         }
 
         if scanned.latest_manifest_revision > binding.manifest_revision
@@ -1230,6 +1528,33 @@ async fn sync_cycle(
                         .push(base_to_stored_state(&next_state));
                     entity_states.insert((kind, entity_id.clone()), next_state);
                     if let Some(rev) = existing_review {
+                        tx_batch
+                            .delete_pending_review_ids
+                            .push(rev.review_id.clone());
+                    }
+                }
+                MergeOutcome::KeepLocal {
+                    advance_head_to, ..
+                } => {
+                    if let Some((rev_id, hlc)) = advance_head_to
+                        && let Some(prev) = raw_base_state
+                    {
+                        let next_state = EntityBaseState {
+                            base_rev_id: Some(rev_id),
+                            base_hlc: Some(hlc),
+                            head_rev_id: Some(rev_id),
+                            head_hlc: Some(hlc),
+                            ..prev
+                        };
+                        tx_batch
+                            .upsert_entity_states
+                            .push(base_to_stored_state(&next_state));
+                        entity_states.insert((kind, entity_id.clone()), next_state);
+                    }
+                    if advance_head_to.is_some()
+                        && incoming_supersedes_review
+                        && let Some(rev) = existing_review
+                    {
                         tx_batch
                             .delete_pending_review_ids
                             .push(rev.review_id.clone());
@@ -1488,7 +1813,7 @@ async fn sync_cycle(
         let fresh_local = snapshot.canonical_entities(binding.scope, &fresh_origins);
         let capped_live_runs = snapshot.capped_live_agent_runs();
 
-        let (outgoing_changes, next_states, cleared_merge_keys) = build_outbound_changes(
+        let outgoing_items = build_outbound_changes(
             &binding,
             &mut clock,
             &fresh_local,
@@ -1499,58 +1824,60 @@ async fn sync_cycle(
 
         let mut unabsorbed_delta_count = scanned.unabsorbed_delta_count;
         let mut unabsorbed_delta_bytes = scanned.unabsorbed_delta_bytes;
+        let mut oversized_count = 0_usize;
 
-        if !outgoing_changes.is_empty() {
-            let batch_id = Uuid::new_v4();
-            let created_hlc = clock.now_tick();
-            let batch = DeltaBatch {
-                library_id: binding.library_id,
-                key_epoch: binding.key_epoch,
-                batch_id,
-                device_id: binding.device_id,
-                device_name: binding.device_name.clone(),
-                created_hlc,
-                changes: outgoing_changes,
-            };
-            let sealed = seal_delta(&batch, key.as_ref())?;
-            let sealed_len = sealed.len() as u64;
-            let file_name =
-                delta_filename(binding.library_id, binding.key_epoch, created_hlc, batch_id);
-            let root = catalog.root.clone();
-            let path_for_access = binding.path.clone();
-            background(move || {
-                let _scope = crate::file_access::access(Path::new(&path_for_access))
-                    .map_err(|_| SyncError::InvalidSelection)?;
-                write_immutable_file(&root, &file_name, &sealed)
-            })
-            .await?;
+        if !outgoing_items.is_empty() {
+            let (chunks, oversized) =
+                partition_outbound_batches(&binding, &mut clock, outgoing_items)?;
+            oversized_count = oversized.len();
 
-            unabsorbed_delta_count += 1;
-            unabsorbed_delta_bytes += sealed_len;
-            for mk in cleared_merge_keys {
-                binding.pending_merge_parents.remove(&mk);
+            for chunk in chunks {
+                let batch_id = chunk.batch.batch_id;
+                let created_hlc = chunk.batch.created_hlc;
+                let sealed = seal_delta(&chunk.batch, key.as_ref())?;
+                let sealed_len = sealed.len() as u64;
+                let file_name =
+                    delta_filename(binding.library_id, binding.key_epoch, created_hlc, batch_id);
+                let root = catalog.root.clone();
+                let path_for_access = binding.path.clone();
+                background(move || {
+                    let _scope = crate::file_access::access(Path::new(&path_for_access))
+                        .map_err(|_| SyncError::InvalidSelection)?;
+                    write_immutable_file(&root, &file_name, &sealed)
+                })
+                .await?;
+
+                unabsorbed_delta_count += 1;
+                unabsorbed_delta_bytes += sealed_len;
+                let mut next_states = Vec::with_capacity(chunk.items.len());
+                for item in chunk.items {
+                    if let Some(mk) = item.cleared_merge_key {
+                        binding.pending_merge_parents.remove(&mk);
+                    }
+                    next_states.push(base_to_stored_state(&item.next_state));
+                }
+                binding.last_hlc = Some(clock.last());
+                binding.last_write = Some(Utc::now().to_rfc3339());
+
+                let push_tx = SyncTransactionBatch {
+                    binding_json: Some(
+                        serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?,
+                    ),
+                    upsert_entity_states: next_states,
+                    applied_batches: vec![StoredAppliedBatch {
+                        batch_id: batch_id.to_string(),
+                        library_id: binding.library_id.to_string(),
+                        key_epoch: i64::from(binding.key_epoch),
+                        kind: "delta".to_owned(),
+                        applied_at: Utc::now().to_rfc3339(),
+                    }],
+                    ..SyncTransactionBatch::default()
+                };
+                store
+                    .apply_sync_transaction(&push_tx)
+                    .await
+                    .map_err(|_| SyncError::Unavailable)?;
             }
-            binding.last_hlc = Some(clock.last());
-            binding.last_write = Some(Utc::now().to_rfc3339());
-
-            let push_tx = SyncTransactionBatch {
-                binding_json: Some(
-                    serde_json::to_string(&binding).map_err(|_| SyncError::Unavailable)?,
-                ),
-                upsert_entity_states: next_states.iter().map(base_to_stored_state).collect(),
-                applied_batches: vec![StoredAppliedBatch {
-                    batch_id: batch_id.to_string(),
-                    library_id: binding.library_id.to_string(),
-                    key_epoch: i64::from(binding.key_epoch),
-                    kind: "delta".to_owned(),
-                    applied_at: Utc::now().to_rfc3339(),
-                }],
-                ..SyncTransactionBatch::default()
-            };
-            store
-                .apply_sync_transaction(&push_tx)
-                .await
-                .map_err(|_| SyncError::Unavailable)?;
         }
 
         // 4. COMPACTION / OPPORTUNISTIC GC: only compact based on UNABSORBED deltas so absorbed
@@ -1589,7 +1916,13 @@ async fn sync_cycle(
             .await;
         }
 
-        Ok((auto_merged, 0, scanned.ignored_corrupt_files))
+        Ok(CycleSuccess {
+            waiting_downloads: 0,
+            ignored_corrupt_files: scanned.ignored_corrupt_files,
+            has_more_files: scanned.has_more_files,
+            absorbed_conflict_copies: scanned.absorbed_conflict_copies,
+            oversized_count,
+        })
     }
     .await;
 
@@ -1609,24 +1942,33 @@ async fn sync_cycle(
     status.conflict_count = conflicts;
     status.security_count = security;
     status.pending_id = pending_id_for_reviews(&final_reviews)?;
-    match cycle_result {
-        Ok((_auto_merged, waiting, ignored)) => {
-            status.waiting_downloads = waiting;
-            status.ignored_corrupt_files = ignored;
-            status.problem = if waiting > 0 {
+    let (has_more_files, absorbed_conflict_copies) = match cycle_result {
+        Ok(success) => {
+            status.waiting_downloads = success.waiting_downloads;
+            status.ignored_corrupt_files = success.ignored_corrupt_files;
+            status.queued = success.oversized_count;
+            status.problem = if success.waiting_downloads > 0 {
                 Some(SyncError::FolderWaiting)
+            } else if success.oversized_count > 0 {
+                Some(SyncError::TooLarge)
             } else {
                 None
             };
             status.last_check = Some(Utc::now().to_rfc3339());
+            (success.has_more_files, success.absorbed_conflict_copies)
         }
         Err(err) => {
             status.problem = Some(err);
             status.last_check = prev_last_check;
+            (false, BTreeSet::new())
         }
-    }
+    };
     *runtime.status.write().await = status.clone();
-    Ok(status)
+    Ok(SyncCycleOutcome {
+        status,
+        has_more_files,
+        absorbed_conflict_copies,
+    })
 }
 
 async fn compact_library_internal(
@@ -1748,6 +2090,7 @@ pub fn start(app: AppHandle) {
 #[serde(rename_all = "camelCase")]
 pub struct FolderInspection {
     pub libraries: BTreeSet<Uuid>,
+    pub legacy_libraries: Vec<Uuid>,
 }
 
 #[tauri::command]
@@ -1766,6 +2109,7 @@ pub async fn inspect_connection_folder(
         }
         Ok(FolderInspection {
             libraries: catalog.libraries,
+            legacy_libraries: catalog.legacy_libraries.into_iter().collect(),
         })
     })
     .await
@@ -1824,6 +2168,9 @@ fn select_or_create_manifest(
     } else {
         if !catalog.libraries.is_empty() {
             return Err(SyncError::ChooseLibrary);
+        }
+        if !catalog.legacy_libraries.is_empty() {
+            return Err(SyncError::LegacyUpgradeRequired);
         }
         let mut key = [0_u8; 32];
         SystemRandom::new()
@@ -2036,6 +2383,7 @@ pub async fn preview_connection_folder_setup(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_lines)]
 pub async fn enable_connection_folder(
     input: SetupInput,
     token: String,
@@ -2092,6 +2440,9 @@ pub async fn enable_connection_folder(
             let recheck = scan_directory(path)?;
             if !recheck.libraries.is_empty() {
                 return Err(SyncError::StalePreview);
+            }
+            if !recheck.legacy_libraries.is_empty() {
+                return Err(SyncError::LegacyUpgradeRequired);
             }
             let file_name = manifest_filename(
                 manifest.library_id,
@@ -2175,6 +2526,8 @@ pub async fn get_connection_folder_status(
         status.key_epoch = Some(bound.key_epoch);
         status.device_name = Some(bound.device_name.clone());
         status.last_auto_merged = bound.last_auto_merged;
+    } else if let Some(legacy) = load_legacy_binding(&app.store).await? {
+        status = FolderStatus::from_legacy_binding(&legacy);
     } else {
         status = FolderStatus {
             scope: *runtime.default_scope.read().await,
@@ -2708,6 +3061,11 @@ pub async fn disconnect_connection_folder(
         let _ = background(move || delete_unlock_key(slot)).await;
         let _ = crate::file_access::forget(Path::new(&binding.path));
     }
+    if let Ok(Some(legacy)) = load_legacy_binding(&app.store).await {
+        let legacy_slot = legacy.keychain_slot();
+        let _ = background(move || delete_unlock_key(legacy_slot)).await;
+        let _ = crate::file_access::forget(Path::new(&legacy.path));
+    }
     app.store
         .clear_sync_folder_state()
         .await
@@ -2797,7 +3155,6 @@ pub async fn change_sync_passphrase(
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_lines)]
 pub async fn rotate_sync_library_key(
     passphrase: String,
     app_handle: AppHandle,
@@ -2805,27 +3162,81 @@ pub async fn rotate_sync_library_key(
     runtime: State<'_, FolderRuntime>,
 ) -> Result<FolderStatus, SyncError> {
     let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
-    require_online(&app.store).await?;
-    // First absorb latest remote deltas cleanly so rotation never drops unseen peer updates.
-    let pre_status = sync_cycle(&runtime, &app.store, Some(&app_handle)).await?;
-    if pre_status.pending > 0 || pre_status.waiting_downloads > 0 {
-        return Err(SyncError::Busy);
-    }
-    if let Some(problem) = pre_status.problem {
-        return Err(problem);
-    }
+    rotate_sync_library_key_internal(
+        passphrase,
+        Some(&app_handle),
+        &app.store,
+        &runtime,
+        true,
+        None,
+    )
+    .await
+}
 
-    let Some(mut binding) = load_binding(&app.store).await? else {
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+async fn rotate_sync_library_key_internal(
+    passphrase: String,
+    app_handle: Option<&AppHandle>,
+    store: &LocalSnapshotStore,
+    runtime: &FolderRuntime,
+    persist_keychain: bool,
+    before_publish_hook: Option<Box<dyn FnOnce(&Path) + Send>>,
+) -> Result<FolderStatus, SyncError> {
+    require_online(store).await?;
+    let Some(initial_binding) = load_binding(store).await? else {
         return Err(SyncError::InvalidSelection);
     };
-    let all_states: Vec<EntityBaseState> = app
-        .store
+    if initial_binding.paused {
+        return Err(SyncError::Paused);
+    }
+
+    // First absorb latest remote deltas cleanly so rotation never drops unseen peer updates.
+    let pre = sync_cycle_detailed(runtime, store, app_handle).await?;
+    if let Some(problem) = pre.status.problem {
+        return Err(problem);
+    }
+    if pre.has_more_files || pre.status.waiting_downloads > 0 {
+        return Err(SyncError::FolderWaiting);
+    }
+    if pre.status.pending > 0 || pre.status.ignored_corrupt_files > 0 {
+        return Err(SyncError::Busy);
+    }
+
+    let Some(mut binding) = load_binding(store).await? else {
+        return Err(SyncError::InvalidSelection);
+    };
+    if binding.paused {
+        return Err(SyncError::Paused);
+    }
+    let all_states: Vec<EntityBaseState> = store
         .list_sync_entity_states()
         .await
         .map_err(|_| SyncError::Unavailable)?
         .iter()
         .filter_map(stored_to_base_state)
         .collect();
+    let applied_rows = store
+        .list_sync_applied_batches_for_epoch(
+            &binding.library_id.to_string(),
+            i64::from(binding.key_epoch),
+        )
+        .await
+        .map_err(|_| SyncError::Unavailable)?;
+    let mut known_applied_deltas = binding.last_checkpoint_absorbed_batches.clone();
+    let mut known_applied_checkpoints = binding.last_checkpoint_absorbed_checkpoints.clone();
+    for row in &applied_rows {
+        if let Ok(id) = Uuid::parse_str(&row.batch_id) {
+            if row.kind == "checkpoint" {
+                known_applied_checkpoints.insert(id);
+            } else {
+                known_applied_deltas.insert(id);
+            }
+        }
+    }
+    if let Some(last_ckpt) = binding.last_checkpoint_id {
+        known_applied_checkpoints.insert(last_ckpt);
+    }
+    let absorbed_conflict_copies = pre.absorbed_conflict_copies;
 
     let mut clock = HlcClock::new(binding.device_id, binding.last_hlc);
     let ckpt_id = Uuid::new_v4();
@@ -2841,11 +3252,17 @@ pub async fn rotate_sync_library_key(
     let device_name = binding.device_name.clone();
     let old_slot = binding.unlock_slot;
     let new_slot = Uuid::new_v4();
+    let verify_deltas = known_applied_deltas.clone();
+    let verify_checkpoints = known_applied_checkpoints.clone();
+    let verify_copies = absorbed_conflict_copies.clone();
 
     let (new_epoch, new_rev, new_key) = background(move || {
         validate_passphrase(&pass)?;
         let path = Path::new(&folder);
         let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
+        if let Some(hook) = before_publish_hook {
+            hook(path);
+        }
         let catalog = scan_directory(path)?;
         let entry = catalog
             .latest_manifest(lib_id)
@@ -2857,13 +3274,48 @@ pub async fn rotate_sync_library_key(
             return Err(SyncError::FolderChanged);
         }
         let bytes = read_bounded(&entry.path, MAX_MANIFEST_BYTES)?;
-        let _old_manifest = open_manifest_verified(
+        let old_manifest = open_manifest_verified(
             &bytes,
             &pass,
             lib_id,
             entry.key_epoch,
             entry.manifest_revision,
         )?;
+
+        // TOCTOU safety check: abort rotation if ANY epoch-N delta, checkpoint, or valid
+        // conflict copy arrived after pre-sync and is not proven to be absorbed into local state.
+        for delta in catalog.epoch_deltas(lib_id, expected_epoch) {
+            if delta.evicted || !verify_deltas.contains(&delta.id) {
+                return Err(SyncError::FolderWaiting);
+            }
+        }
+        for ckpt in catalog.epoch_checkpoints(lib_id, expected_epoch) {
+            if ckpt.evicted || !verify_checkpoints.contains(&ckpt.id) {
+                return Err(SyncError::FolderWaiting);
+            }
+        }
+        for copy_path in &catalog.conflict_copies {
+            if verify_copies.contains(copy_path) {
+                continue;
+            }
+            match try_open_conflict_copy(
+                copy_path,
+                &old_manifest.current_key,
+                lib_id,
+                expected_epoch,
+            ) {
+                ConflictCopyPayload::Delta(batch) if !verify_deltas.contains(&batch.batch_id) => {
+                    return Err(SyncError::FolderWaiting);
+                }
+                ConflictCopyPayload::Checkpoint(ckpt)
+                    if !verify_checkpoints.contains(&ckpt.checkpoint_id) =>
+                {
+                    return Err(SyncError::FolderWaiting);
+                }
+                _ => {}
+            }
+        }
+
         let mut fresh_key = [0_u8; 32];
         SystemRandom::new()
             .fill(&mut fresh_key)
@@ -2896,9 +3348,11 @@ pub async fn rotate_sync_library_key(
 
         // 2. Store `fresh_key` in a brand-new Keychain slot BEFORE publishing manifest-(N+1)
         //    so failure never overwrites or bricks the current epoch's local Keychain secret.
-        keyring_entry(new_slot)?
-            .set_secret(&fresh_key)
-            .map_err(|_| SyncError::Locked)?;
+        if persist_keychain {
+            keyring_entry(new_slot)?
+                .set_secret(&fresh_key)
+                .map_err(|_| SyncError::Locked)?;
+        }
 
         // 3. Publish manifest-(N+1); on failure clean up the unused new Keychain slot.
         let next_manifest = LibraryManifest {
@@ -2911,13 +3365,17 @@ pub async fn rotate_sync_library_key(
         let sealed_manifest = match seal_manifest(&next_manifest, &pass) {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = delete_unlock_key(new_slot);
+                if persist_keychain {
+                    let _ = delete_unlock_key(new_slot);
+                }
                 return Err(err);
             }
         };
         let manifest_name = manifest_filename(lib_id, next_epoch, next_rev);
         if let Err(err) = write_immutable_file(&catalog.root, &manifest_name, &sealed_manifest) {
-            let _ = delete_unlock_key(new_slot);
+            if persist_keychain {
+                let _ = delete_unlock_key(new_slot);
+            }
             return Err(err);
         }
         Ok((next_epoch, next_rev, Arc::new(Zeroizing::new(fresh_key))))
@@ -2943,12 +3401,13 @@ pub async fn rotate_sync_library_key(
         }],
         ..SyncTransactionBatch::default()
     };
-    if app.store.apply_sync_transaction(&tx).await.is_err() {
-        let _ = background(move || delete_unlock_key(new_slot)).await;
+    if store.apply_sync_transaction(&tx).await.is_err() {
+        if persist_keychain {
+            let _ = background(move || delete_unlock_key(new_slot)).await;
+        }
         return Err(SyncError::Unavailable);
     }
-    let _ = app
-        .store
+    let _ = store
         .prune_sync_applied_batches_before_epoch(
             &binding.library_id.to_string(),
             i64::from(new_epoch),
@@ -2956,19 +3415,645 @@ pub async fn rotate_sync_library_key(
         .await;
     *runtime.key.write().await = Some((new_slot, new_epoch, Arc::clone(&new_key)));
 
-    // Clean up old Keychain slot and purge old epoch files so revoked keys cannot decrypt new state.
+    // Clean up old Keychain slot and purge ONLY the exact old-epoch files proven to be absorbed
+    // into the new epoch checkpoint.
     let folder_gc = binding.path.clone();
     let _ = background(move || {
-        let _ = delete_unlock_key(old_slot);
+        if persist_keychain {
+            let _ = delete_unlock_key(old_slot);
+        }
         let path = Path::new(&folder_gc);
         let _scope = crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?;
         let catalog = scan_directory(path)?;
-        gc_old_epochs(&catalog, lib_id, new_epoch);
+        gc_old_epochs(
+            &catalog,
+            lib_id,
+            new_epoch,
+            &known_applied_deltas,
+            &known_applied_checkpoints,
+            &absorbed_conflict_copies,
+        );
         Ok(())
     })
     .await;
 
-    sync_cycle(&runtime, &app.store, Some(&app_handle)).await
+    sync_cycle(runtime, store, app_handle).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyMigrationInput {
+    pub passphrase: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub provider: Option<FolderProvider>,
+    #[serde(default)]
+    pub library: Option<Uuid>,
+    #[serde(default)]
+    pub new_passphrase: Option<String>,
+}
+
+fn validate_legacy_passphrase(passphrase: &str) -> Result<(), SyncError> {
+    if passphrase.len() > 1024 || passphrase.trim().is_empty() || passphrase.chars().count() < 4 {
+        return Err(SyncError::PassphraseLength);
+    }
+    Ok(())
+}
+
+fn legacy_extra_payload_to_entities(
+    payload: &LegacyExtraPayload,
+) -> Vec<(EntityKind, String, Value)> {
+    let mut out = Vec::new();
+    match payload {
+        LegacyExtraPayload::SshCatalog { tags, hosts } => {
+            for tag in tags {
+                if !tag.id.is_nil()
+                    && !tag.name.trim().is_empty()
+                    && let Ok(val) = serde_json::to_value(tag)
+                {
+                    out.push((
+                        EntityKind::SshTag,
+                        tag.id.to_string(),
+                        canonicalize_json(&val),
+                    ));
+                }
+            }
+            for host in hosts {
+                if host.is_valid() {
+                    let mut export_host = host.clone();
+                    export_host.auto_connect_tunnels = false;
+                    if let Ok(mut val) = serde_json::to_value(&export_host) {
+                        let _ = strip_sensitive_json_fields(&mut val);
+                        out.push((
+                            EntityKind::SshHost,
+                            host.id.to_string(),
+                            canonicalize_json(&val),
+                        ));
+                    }
+                }
+            }
+        }
+        LegacyExtraPayload::ModelViews { views, .. } => {
+            for view in views {
+                if view.is_valid()
+                    && let Ok(val) = serde_json::to_value(view)
+                {
+                    out.push((
+                        EntityKind::ModelView,
+                        view.id.to_string(),
+                        canonicalize_json(&val),
+                    ));
+                }
+            }
+        }
+        LegacyExtraPayload::ModelRelationships { relationships, .. } => {
+            for rel in relationships {
+                if rel.is_valid()
+                    && let Ok(val) = serde_json::to_value(rel)
+                {
+                    out.push((
+                        EntityKind::ModelRelationship,
+                        rel.id.to_string(),
+                        canonicalize_json(&val),
+                    ));
+                }
+            }
+        }
+        LegacyExtraPayload::WorkspaceRecords { records, .. } => {
+            for rec in records {
+                if rec.deleted_at.is_some() || !rec.is_valid() {
+                    continue;
+                }
+                let ws = WorkspaceRecord {
+                    id: String::new(),
+                    entity_type: rec.entity_type.clone(),
+                    scope_key: rec.scope_key.clone(),
+                    record_key: rec.record_key.clone(),
+                    workspace_id: rec.workspace_id.clone(),
+                    owner_id: rec.owner_id.clone(),
+                    visibility: rec.visibility.clone(),
+                    status: rec.status.clone(),
+                    version: rec.version,
+                    payload_json: rec.payload_json.clone(),
+                    external_ref_json: rec.external_ref_json.clone(),
+                    created_at: rec.created_at.clone(),
+                    updated_at: rec.updated_at.clone(),
+                    deleted_at: None,
+                };
+                let entity_id = workspace_entity_id(&ws);
+                if let Some(val) = encode_workspace_record_outbound(&ws) {
+                    out.push((EntityKind::WorkspaceRecord, entity_id, val));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn migrate_legacy_connection_folder(
+    input: LegacyMigrationInput,
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    runtime: State<'_, FolderRuntime>,
+) -> Result<FolderStatus, SyncError> {
+    let _operation = runtime.gate.try_lock().map_err(|_| SyncError::Busy)?;
+    migrate_legacy_connection_folder_internal(input, Some(&app_handle), &app.store, &runtime, true)
+        .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn migrate_legacy_connection_folder_internal(
+    input: LegacyMigrationInput,
+    app_handle: Option<&AppHandle>,
+    store: &LocalSnapshotStore,
+    runtime: &FolderRuntime,
+    persist_keychain: bool,
+) -> Result<FolderStatus, SyncError> {
+    require_online(store).await?;
+    if load_binding(store).await?.is_some() {
+        return Err(SyncError::InvalidSelection);
+    }
+
+    let legacy_binding = load_legacy_binding(store).await?;
+    let explicit_folder = input.folder.is_some();
+    let (
+        folder,
+        provider,
+        requested_library,
+        scope,
+        conflict_strategy,
+        paused,
+        old_unlock_slot,
+        seen_ids,
+        legacy_links,
+        outbox_links,
+        outbox_sealed,
+        extra_outbox_sealed,
+        known_libraries,
+        last_write,
+    ) = if let Some(legacy) = legacy_binding {
+        let old_slot = legacy.keychain_slot();
+        let outbox_links: Vec<(Uuid, Uuid)> = legacy
+            .outbox
+            .iter()
+            .map(|item| (item.profile, item.link.origin))
+            .collect();
+        let outbox_sealed: Vec<Vec<u8>> = legacy.outbox.into_iter().map(|i| i.sealed).collect();
+        let extra_outbox_sealed: Vec<Vec<u8>> =
+            legacy.extra_outbox.into_iter().map(|i| i.sealed).collect();
+        (
+            input.folder.unwrap_or(legacy.path),
+            input.provider.unwrap_or(legacy.provider),
+            input.library.or(Some(legacy.library)),
+            legacy.scope,
+            legacy.conflict_strategy,
+            legacy.paused,
+            Some(old_slot),
+            legacy.seen,
+            legacy.links,
+            outbox_links,
+            outbox_sealed,
+            extra_outbox_sealed,
+            legacy.known_libraries,
+            legacy.last_write,
+        )
+    } else {
+        let Some(folder) = input.folder else {
+            return Err(SyncError::InvalidSelection);
+        };
+        (
+            folder,
+            input.provider.unwrap_or(FolderProvider::ICloud),
+            input.library,
+            *runtime.default_scope.read().await,
+            *runtime.default_conflict_strategy.read().await,
+            false,
+            None,
+            BTreeSet::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            BTreeSet::new(),
+            None,
+        )
+    };
+
+    let pass = Zeroizing::new(input.passphrase);
+    let new_pass = input.new_passphrase.map(Zeroizing::new);
+    validate_legacy_passphrase(&pass)?;
+    if let Some(ref np) = new_pass {
+        validate_passphrase(np)?;
+    }
+
+    let folder_bg = folder.clone();
+    let new_slot = Uuid::new_v4();
+
+    #[allow(clippy::items_after_statements)]
+    struct LegacyMigrationRead {
+        manifest: LibraryManifest,
+        unseen_entities: Vec<(EntityKind, String, Value)>,
+        known_libraries: BTreeSet<Uuid>,
+        key: LibraryKey,
+    }
+
+    let read_result = background(move || {
+        let path = Path::new(&folder_bg);
+        let _scope = if explicit_folder {
+            connection_sync_access(path, SelectionKind::ConnectionSyncFolder)
+                .map_err(|_| SyncError::InvalidSelection)?
+        } else {
+            crate::file_access::access(path).map_err(|_| SyncError::InvalidSelection)?
+        };
+        let catalog = scan_directory(path)?;
+
+        let lib_id = match requested_library {
+            Some(id) => {
+                if !catalog.legacy_libraries.contains(&id) {
+                    return Err(SyncError::FolderChanged);
+                }
+                id
+            }
+            None => match catalog.legacy_libraries.len() {
+                0 => return Err(SyncError::FolderChanged),
+                1 => *catalog.legacy_libraries.iter().next().unwrap(),
+                _ => return Err(SyncError::ChooseLibrary),
+            },
+        };
+
+        let Some((legacy_lib_path, evicted)) = catalog.legacy_library_files.get(&lib_id) else {
+            return Err(SyncError::FolderChanged);
+        };
+        if *evicted {
+            trigger_icloud_downloads(&catalog.evicted_paths);
+            return Err(SyncError::FolderWaiting);
+        }
+        let legacy_lib_bytes = read_bounded(legacy_lib_path, MAX_LEGACY_REVISION_BYTES)?;
+        let legacy_lib = open_legacy_library(&legacy_lib_bytes, &pass, lib_id)?;
+
+        // Check if any unseen legacy revision/extra files are evicted in iCloud.
+        let rev_entries = catalog
+            .legacy_revisions
+            .get(&lib_id)
+            .map_or(&[][..], Vec::as_slice);
+        let extra_entries = catalog
+            .legacy_extra_revisions
+            .get(&lib_id)
+            .map_or(&[][..], Vec::as_slice);
+
+        let mut needed_evicted = Vec::new();
+        for entry in rev_entries {
+            if !seen_ids.contains(&entry.revision_id) && entry.evicted {
+                needed_evicted.push(entry.path.clone());
+            }
+        }
+        for entry in extra_entries {
+            if !seen_ids.contains(&entry.revision_id) && entry.evicted {
+                needed_evicted.push(entry.path.clone());
+            }
+        }
+        if !needed_evicted.is_empty() {
+            trigger_icloud_downloads(&needed_evicted);
+            return Err(SyncError::FolderWaiting);
+        }
+
+        // Open unseen v1 connection revisions and reduce to heads (excluding parent revisions).
+        let mut decoded_revs: BTreeMap<Uuid, LegacyRevision> = BTreeMap::new();
+        for entry in rev_entries {
+            if seen_ids.contains(&entry.revision_id) {
+                continue;
+            }
+            let bytes = read_bounded(&entry.path, MAX_LEGACY_REVISION_BYTES)?;
+            let rev: LegacyRevision =
+                open_legacy_revision_raw(LEGACY_REVISION_MAGIC, &bytes, &legacy_lib.key)?;
+            if rev.id != entry.revision_id
+                || rev.library != lib_id
+                || rev.entry.origin_id.is_nil()
+                || !rev.entry.connection.is_valid()
+            {
+                return Err(SyncError::InvalidFile);
+            }
+            decoded_revs.insert(rev.id, rev);
+        }
+        // Also decrypt any local v1 outbox revisions so unpublished local snapshots are accounted for.
+        for sealed in &outbox_sealed {
+            if let Ok(rev) = open_legacy_revision_raw::<LegacyRevision>(
+                LEGACY_REVISION_MAGIC,
+                sealed,
+                &legacy_lib.key,
+            ) && rev.library == lib_id
+                && !rev.entry.origin_id.is_nil()
+                && rev.entry.connection.is_valid()
+            {
+                decoded_revs.entry(rev.id).or_insert(rev);
+            }
+        }
+        let rev_parents: BTreeSet<Uuid> = decoded_revs.values().filter_map(|r| r.parent).collect();
+        let mut unseen_entities: Vec<(EntityKind, String, Value)> = Vec::new();
+        for rev in decoded_revs.values() {
+            if rev_parents.contains(&rev.id) {
+                continue;
+            }
+            if let Ok(mut val) = serde_json::to_value(&rev.entry.connection) {
+                let _ = strip_sensitive_json_fields(&mut val);
+                unseen_entities.push((
+                    EntityKind::Connection,
+                    rev.entry.origin_id.to_string(),
+                    canonicalize_json(&val),
+                ));
+            }
+        }
+
+        // Open unseen v1 extra revisions and reduce to heads.
+        let mut decoded_extras: BTreeMap<Uuid, LegacyExtraRevision> = BTreeMap::new();
+        for entry in extra_entries {
+            if seen_ids.contains(&entry.revision_id) {
+                continue;
+            }
+            let bytes = read_bounded(&entry.path, MAX_LEGACY_EXTRA_REVISION_BYTES)?;
+            let rev: LegacyExtraRevision =
+                open_legacy_revision_raw(LEGACY_EXTRA_REVISION_MAGIC, &bytes, &legacy_lib.key)?;
+            if rev.id != entry.revision_id || rev.library != lib_id {
+                return Err(SyncError::InvalidFile);
+            }
+            decoded_extras.insert(rev.id, rev);
+        }
+        for sealed in &extra_outbox_sealed {
+            if let Ok(rev) = open_legacy_revision_raw::<LegacyExtraRevision>(
+                LEGACY_EXTRA_REVISION_MAGIC,
+                sealed,
+                &legacy_lib.key,
+            ) && rev.library == lib_id
+            {
+                decoded_extras.entry(rev.id).or_insert(rev);
+            }
+        }
+        let extra_parents: BTreeSet<Uuid> =
+            decoded_extras.values().filter_map(|r| r.parent).collect();
+        for rev in decoded_extras.values() {
+            if extra_parents.contains(&rev.id) {
+                continue;
+            }
+            unseen_entities.extend(legacy_extra_payload_to_entities(&rev.payload));
+        }
+
+        // Multi-device upgrade safety: if another device already created a v2 manifest for this
+        // same `lib_id`, adopt its (key_epoch, manifest_revision, current_key) instead of creating
+        // a divergent epoch-1 manifest.
+        let v2_pass = new_pass.as_deref().map_or(pass.as_str(), String::as_str);
+        let manifest = if let Some(existing) = catalog.latest_manifest(lib_id) {
+            if existing.evicted {
+                trigger_icloud_downloads(&catalog.evicted_paths);
+                return Err(SyncError::FolderWaiting);
+            }
+            let bytes = read_bounded(&existing.path, MAX_MANIFEST_BYTES)?;
+            match open_manifest_verified(
+                &bytes,
+                v2_pass,
+                lib_id,
+                existing.key_epoch,
+                existing.manifest_revision,
+            ) {
+                Ok(m) => m,
+                Err(SyncError::CannotDecrypt) if new_pass.is_some() => open_manifest_verified(
+                    &bytes,
+                    &pass,
+                    lib_id,
+                    existing.key_epoch,
+                    existing.manifest_revision,
+                )?,
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut key_bytes = [0_u8; 32];
+            SystemRandom::new()
+                .fill(&mut key_bytes)
+                .map_err(|_| SyncError::Unavailable)?;
+            let manifest = LibraryManifest {
+                library_id: lib_id,
+                manifest_revision: 1,
+                key_epoch: 1,
+                current_key: key_bytes,
+                rotated_at: Utc::now().to_rfc3339(),
+            };
+            let sealed = seal_manifest(&manifest, v2_pass)?;
+            let file_name = manifest_filename(
+                manifest.library_id,
+                manifest.key_epoch,
+                manifest.manifest_revision,
+            );
+            write_immutable_file(&catalog.root, &file_name, &sealed)?;
+            manifest
+        };
+
+        if explicit_folder {
+            crate::file_access::remember(path).map_err(|_| SyncError::InvalidSelection)?;
+        }
+        if persist_keychain {
+            keyring_entry(new_slot)?
+                .set_secret(&manifest.current_key)
+                .map_err(|_| SyncError::Locked)?;
+        }
+
+        let mut all_known = known_libraries;
+        all_known.extend(catalog.libraries);
+        all_known.insert(lib_id);
+        let key = Arc::new(Zeroizing::new(manifest.current_key));
+        Ok(LegacyMigrationRead {
+            manifest,
+            unseen_entities,
+            known_libraries: all_known,
+            key,
+        })
+    })
+    .await?;
+
+    // Seed `sync_entity_state` (preserving `legacy.links` origin_id mapping) and absorb unseen v1
+    // entities into local state inside one atomic transaction.
+    let mut snapshot = LocalSnapshot::load(store, app_handle).await?;
+    let mut origin_map: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+    for (local_id, link) in &legacy_links {
+        origin_map.insert(*local_id, link.origin);
+    }
+    for (local_id, origin_id) in &outbox_links {
+        origin_map.entry(*local_id).or_insert(*origin_id);
+    }
+    for profile in &snapshot.profiles {
+        if let Some(identity) = profile.connection_sync {
+            origin_map.entry(profile.id).or_insert(identity.origin_id);
+        }
+    }
+
+    let mut tx_batch = SyncTransactionBatch::default();
+    let mut ops_batch = OpsCatalogMutations::default();
+    let mut seeded_states: BTreeMap<(EntityKind, String), EntityBaseState> = BTreeMap::new();
+
+    // Preserve `legacy.links` (local_profile_id -> origin_id) with `base_payload = None` so the
+    // first v2 sync cycle publishes under the preserved origin_id or cleanly NoOps against an
+    // already-upgraded peer without duplicating connections.
+    for profile in &snapshot.profiles {
+        if profile.server_source_id.is_some() {
+            continue;
+        }
+        if let Some(&origin_id) = origin_map.get(&profile.id) {
+            let state = EntityBaseState {
+                kind: EntityKind::Connection,
+                entity_id: origin_id.to_string(),
+                local_ref_id: Some(profile.id.to_string()),
+                base_rev_id: None,
+                base_hlc: None,
+                base_payload: None,
+                base_deleted: false,
+                head_rev_id: None,
+                head_hlc: None,
+                tombstone_at: None,
+            };
+            seeded_states.insert((EntityKind::Connection, origin_id.to_string()), state);
+        }
+    }
+
+    let local_entities = snapshot.canonical_entities(scope, &origin_map);
+    let mut ordered_unseen = read_result.unseen_entities;
+    ordered_unseen.sort_by_key(|(kind, id, _)| (entity_kind_priority(*kind), id.clone()));
+    let now_str = Utc::now().to_rfc3339();
+    let mut clock = HlcClock::new(Uuid::new_v4(), None);
+
+    for (kind, entity_id, payload) in ordered_unseen {
+        if !entity_enabled(kind, &entity_id, scope)
+            || !is_valid_remote_entity(kind, &entity_id, &payload)
+        {
+            continue;
+        }
+        let local_val = local_entities
+            .get(&(kind, entity_id.clone()))
+            .map(|(_, v)| v);
+        if local_val.is_some_and(|loc| canonical_digest(loc) == canonical_digest(&payload)) {
+            continue;
+        }
+        let assessment = assess_security_boundary(kind, local_val, Some(&payload), &[]);
+        if assessment.action == SecurityAction::AutoApplySafe {
+            let staged = stage_entity_upsert(
+                kind,
+                &entity_id,
+                &payload,
+                &assessment,
+                &mut snapshot,
+                &origin_map,
+                &mut tx_batch,
+                &mut ops_batch,
+            )?;
+            if let Some((ref_id, _)) = staged {
+                if kind == EntityKind::Connection
+                    && let (Ok(local_uuid), Ok(origin_uuid)) =
+                        (Uuid::parse_str(&ref_id), Uuid::parse_str(&entity_id))
+                {
+                    origin_map.insert(local_uuid, origin_uuid);
+                }
+                seeded_states.insert(
+                    (kind, entity_id.clone()),
+                    EntityBaseState {
+                        kind,
+                        entity_id,
+                        local_ref_id: Some(ref_id),
+                        base_rev_id: None,
+                        base_hlc: None,
+                        base_payload: None,
+                        base_deleted: false,
+                        head_rev_id: None,
+                        head_hlc: None,
+                        tombstone_at: None,
+                    },
+                );
+            }
+        } else {
+            let (title, detail) = summarize_entity(kind, &entity_id, local_val, Some(&payload));
+            let review = PendingSyncReviewItem {
+                review_id: Uuid::new_v4().to_string(),
+                entity_kind: kind,
+                entity_id: entity_id.clone(),
+                title,
+                detail,
+                reason: ReviewReason::SecurityBoundary,
+                warnings: assessment.warnings.clone(),
+                assessment,
+                remote_device_name: "v1.7.10".to_owned(),
+                remote_hlc: clock.now_tick(),
+                remote_rev_id: Uuid::new_v4(),
+                local_rev_id: None,
+                merged_parents: Vec::new(),
+                needs_merge_commit: false,
+                local_deleted: local_val.is_none(),
+                remote_deleted: false,
+                base_payload: None,
+                local_payload: local_val.cloned(),
+                remote_payload: Some(payload),
+                diffs: Vec::new(),
+            };
+            let payload_json =
+                serde_json::to_string(&review).map_err(|_| SyncError::Unavailable)?;
+            tx_batch.upsert_pending_reviews.push(StoredPendingReview {
+                review_id: review.review_id,
+                entity_kind: kind.as_str().to_owned(),
+                entity_id,
+                payload_json,
+                created_at: now_str.clone(),
+            });
+        }
+    }
+
+    for state in seeded_states.values() {
+        tx_batch
+            .upsert_entity_states
+            .push(base_to_stored_state(state));
+    }
+
+    let mut new_binding = FolderBinding::new(
+        folder,
+        provider,
+        read_result.manifest.library_id,
+        read_result.manifest.key_epoch,
+        read_result.manifest.manifest_revision,
+        scope,
+        conflict_strategy,
+    );
+    new_binding.unlock_slot = new_slot;
+    new_binding.paused = paused;
+    new_binding.known_libraries = read_result.known_libraries;
+    new_binding.last_write = last_write;
+
+    tx_batch.binding_json =
+        Some(serde_json::to_string(&new_binding).map_err(|_| SyncError::Unavailable)?);
+
+    if let Err(err) = ops_batch.apply(app_handle) {
+        if persist_keychain {
+            let _ = background(move || delete_unlock_key(new_slot)).await;
+        }
+        return Err(err);
+    }
+    if store.apply_sync_transaction(&tx_batch).await.is_err() {
+        if persist_keychain {
+            let _ = background(move || delete_unlock_key(new_slot)).await;
+        }
+        return Err(SyncError::Unavailable);
+    }
+
+    // ONLY after the v2 transaction commits cleanly: remove legacy `app_settings['connection-folder']`
+    // and clean up the old Keychain slot. Leave all v1 files intact on disk for recoverability.
+    let _ = store.clear_legacy_connection_folder_state().await;
+    if persist_keychain
+        && let Some(old_slot) = old_unlock_slot
+        && old_slot != new_slot
+    {
+        let _ = background(move || delete_unlock_key(old_slot)).await;
+    }
+
+    *runtime.default_scope.write().await = new_binding.scope;
+    *runtime.default_conflict_strategy.write().await = new_binding.conflict_strategy;
+    *runtime.key.write().await = Some((new_slot, new_binding.key_epoch, read_result.key));
+
+    sync_cycle(runtime, store, app_handle).await
 }
 
 #[tauri::command]
@@ -3947,5 +5032,633 @@ mod tests {
             .unwrap();
         let status_rollback = sync_cycle(&rt_a, &store_a, None).await.unwrap();
         assert_eq!(status_rollback.problem, Some(SyncError::FolderChanged));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn legacy_v1_7_10_detection_blocks_new_v2_library_and_migrates_multi_device_cleanly() {
+        use crate::connection_sync::envelope::{
+            EXTENSION, LEGACY_EXTRA_REVISION_MAGIC, LEGACY_REVISION_MAGIC, LegacyLibrary,
+            MAX_LEGACY_EXTRA_REVISION_BYTES, MAX_LEGACY_REVISION_BYTES, seal_legacy_library,
+            seal_legacy_revision_raw,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib_root = dir
+            .path()
+            .join(crate::connection_sync::envelope::LIBRARY_DIR);
+        fs::create_dir_all(&lib_root).unwrap();
+
+        let legacy_lib_id = Uuid::new_v4();
+        let legacy_key = [0x42_u8; 32];
+        let legacy_lib = LegacyLibrary {
+            id: legacy_lib_id,
+            key: legacy_key,
+        };
+        let lib_bytes = seal_legacy_library(&legacy_lib, STRONG_PASS).unwrap();
+        let lib_filename = format!("library-{}{EXTENSION}", legacy_lib_id.simple());
+        fs::write(lib_root.join(&lib_filename), &lib_bytes).unwrap();
+
+        // Shared connection existing on BOTH v1.7.10 devices under different local UUIDs, same origin_id.
+        let shared_origin = Uuid::new_v4();
+        let profile_a = sample_profile("Prod DB", "prod.internal", 5432);
+        let mut profile_b = profile_a.clone();
+        profile_b.id = Uuid::new_v4();
+        let shared_rev_id = Uuid::new_v4();
+        let shared_digest = hash_json(&SyncEntry::from_profile(&profile_a).connection).unwrap();
+
+        // Unseen v1 connection revision written by a 3rd v1.7.10 device.
+        let unseen_profile = sample_profile("Analytics V1", "analytics.internal", 5432);
+        let unseen_origin = Uuid::new_v4();
+        let unseen_rev_id = Uuid::new_v4();
+        let unseen_rev = LegacyRevision {
+            library: legacy_lib_id,
+            id: unseen_rev_id,
+            parent: None,
+            entry: SyncEntry {
+                origin_id: unseen_origin,
+                connection: SyncEntry::from_profile(&unseen_profile).connection,
+            },
+        };
+        let unseen_rev_bytes = seal_legacy_revision_raw(
+            LEGACY_REVISION_MAGIC,
+            &unseen_rev,
+            &legacy_key,
+            MAX_LEGACY_REVISION_BYTES,
+        )
+        .unwrap();
+        let unseen_rev_name = format!(
+            "revision-{}-{}{EXTENSION}",
+            legacy_lib_id.simple(),
+            unseen_rev_id.simple()
+        );
+        fs::write(lib_root.join(&unseen_rev_name), &unseen_rev_bytes).unwrap();
+
+        // Unseen v1 extra revision (a saved_query workspace record).
+        let unseen_extra_id = Uuid::new_v4();
+        let now_str = Utc::now().to_rfc3339();
+        let unseen_extra = LegacyExtraRevision {
+            library: legacy_lib_id,
+            id: unseen_extra_id,
+            parent: None,
+            payload: LegacyExtraPayload::WorkspaceRecords {
+                entity_type: "saved_query".to_owned(),
+                records: vec![PortableWorkspaceRecord {
+                    entity_type: "saved_query".to_owned(),
+                    scope_key: "v1-scope".to_owned(),
+                    record_key: "q-v1".to_owned(),
+                    workspace_id: "personal".to_owned(),
+                    owner_id: "local".to_owned(),
+                    visibility: "private".to_owned(),
+                    status: "active".to_owned(),
+                    version: 1,
+                    payload_json: r#"{"sql":"SELECT 42"}"#.to_owned(),
+                    external_ref_json: None,
+                    created_at: now_str.clone(),
+                    updated_at: now_str,
+                    deleted_at: None,
+                }],
+            },
+        };
+        let unseen_extra_bytes = seal_legacy_revision_raw(
+            LEGACY_EXTRA_REVISION_MAGIC,
+            &unseen_extra,
+            &legacy_key,
+            MAX_LEGACY_EXTRA_REVISION_BYTES,
+        )
+        .unwrap();
+        let unseen_extra_name = format!(
+            "extra-revision-{}-{}{EXTENSION}",
+            legacy_lib_id.simple(),
+            unseen_extra_id.simple()
+        );
+        fs::write(lib_root.join(&unseen_extra_name), &unseen_extra_bytes).unwrap();
+
+        // 1. Directory scan detects legacy library and blocks creating a parallel v2 library.
+        let catalog = scan_directory(dir.path()).unwrap();
+        assert!(catalog.legacy_libraries.contains(&legacy_lib_id));
+        assert!(catalog.libraries.is_empty());
+        assert_eq!(
+            select_or_create_manifest(&catalog, None, STRONG_PASS, false).err(),
+            Some(SyncError::LegacyUpgradeRequired)
+        );
+
+        // Prepare Device A and Device B with v1.7.10 `app_settings['connection-folder']`.
+        let store_a = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let rt_a = FolderRuntime::default();
+        store_a.save_data_source(&profile_a).await.unwrap();
+        let legacy_scope = SyncScope {
+            workspace_records: true,
+            global_note: false,
+            ..SyncScope::default()
+        };
+        let legacy_binding_a = LegacyBinding {
+            path: dir.path().to_string_lossy().into_owned(),
+            provider: FolderProvider::ICloud,
+            library: legacy_lib_id,
+            unlock_slot: Some(Uuid::new_v4()),
+            manifest_digest: "digest-v1".into(),
+            known_libraries: BTreeSet::from([legacy_lib_id]),
+            paused: false,
+            scope: legacy_scope,
+            conflict_strategy: SyncConflictStrategy::KeepLocal,
+            links: BTreeMap::from([(
+                profile_a.id,
+                LegacyLink {
+                    revision: shared_rev_id,
+                    origin: shared_origin,
+                    digest: shared_digest.clone(),
+                },
+            )]),
+            seen: BTreeSet::from([shared_rev_id]),
+            outbox: Vec::new(),
+            extra_links: BTreeMap::new(),
+            extra_outbox: Vec::new(),
+            last_write: None,
+        };
+        store_a
+            .commit_connection_folder(
+                None,
+                &serde_json::to_string(&legacy_binding_a).unwrap(),
+                None,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let store_b = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let rt_b = FolderRuntime::default();
+        store_b.save_data_source(&profile_b).await.unwrap();
+        let legacy_binding_b = LegacyBinding {
+            path: dir.path().to_string_lossy().into_owned(),
+            provider: FolderProvider::ICloud,
+            library: legacy_lib_id,
+            unlock_slot: Some(Uuid::new_v4()),
+            manifest_digest: "digest-v1".into(),
+            known_libraries: BTreeSet::from([legacy_lib_id]),
+            paused: false,
+            scope: legacy_scope,
+            conflict_strategy: SyncConflictStrategy::KeepRemote,
+            links: BTreeMap::from([(
+                profile_b.id,
+                LegacyLink {
+                    revision: shared_rev_id,
+                    origin: shared_origin,
+                    digest: shared_digest,
+                },
+            )]),
+            seen: BTreeSet::from([shared_rev_id]),
+            outbox: Vec::new(),
+            extra_links: BTreeMap::new(),
+            extra_outbox: Vec::new(),
+            last_write: None,
+        };
+        store_b
+            .commit_connection_folder(
+                None,
+                &serde_json::to_string(&legacy_binding_b).unwrap(),
+                None,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // 2. Before migration, sync_cycle surfaces legacy upgrade status instead of disconnected.
+        let status_before = sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        assert!(status_before.legacy_upgrade_required);
+        assert_eq!(status_before.legacy_library, Some(legacy_lib_id));
+        assert_eq!(status_before.legacy_provider, Some(FolderProvider::ICloud));
+        assert_eq!(
+            status_before.problem,
+            Some(SyncError::LegacyUpgradeRequired)
+        );
+
+        // 3. Device A migrates first: unlocks v1, absorbs unseen connection + workspace record,
+        //    preserves origin_id + scope + strategy, writes v2 manifest, removes legacy setting,
+        //    and leaves v1 files intact on disk.
+        let status_a = migrate_legacy_connection_folder_internal(
+            LegacyMigrationInput {
+                passphrase: STRONG_PASS.to_owned(),
+                folder: None,
+                provider: None,
+                library: None,
+                new_passphrase: None,
+            },
+            None,
+            &store_a,
+            &rt_a,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!status_a.legacy_upgrade_required);
+        assert!(status_a.problem.is_none());
+        assert_eq!(status_a.library, Some(legacy_lib_id));
+        assert_eq!(status_a.key_epoch, Some(1));
+        assert_eq!(status_a.conflict_strategy, SyncConflictStrategy::KeepLocal);
+        assert_eq!(status_a.scope, legacy_scope);
+        assert!(store_a.connection_folder_state().await.unwrap().is_none());
+        // Legacy files stay intact on disk for recoverability.
+        assert!(lib_root.join(&lib_filename).is_file());
+        assert!(lib_root.join(&unseen_rev_name).is_file());
+        assert!(lib_root.join(&unseen_extra_name).is_file());
+        // Device A absorbed unseen v1 connection and workspace record!
+        let a_profiles = store_a.list_data_sources().await.unwrap();
+        assert_eq!(a_profiles.len(), 2);
+        assert!(a_profiles.iter().any(|p| p.display_name == "Analytics V1"));
+        let a_ws = store_a
+            .list_workspace_records(Some("saved_query"), Some("v1-scope"), false)
+            .await
+            .unwrap();
+        assert_eq!(a_ws.len(), 1);
+
+        // 4. Device B upgrades second: adopts Device A's v2 manifest (same library_id, epoch 1, rev 1),
+        //    preserves its local_b -> shared_origin link so ZERO duplicates are created!
+        let status_b = migrate_legacy_connection_folder_internal(
+            LegacyMigrationInput {
+                passphrase: STRONG_PASS.to_owned(),
+                folder: None,
+                provider: None,
+                library: None,
+                new_passphrase: None,
+            },
+            None,
+            &store_b,
+            &rt_b,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!status_b.legacy_upgrade_required);
+        assert!(status_b.problem.is_none());
+        assert_eq!(status_b.library, Some(legacy_lib_id));
+        assert_eq!(status_b.key_epoch, Some(1));
+        assert!(store_b.connection_folder_state().await.unwrap().is_none());
+
+        let b_profiles = store_b.list_data_sources().await.unwrap();
+        assert_eq!(
+            b_profiles.len(),
+            2,
+            "shared connection must NOT be duplicated when Device B upgrades after Device A"
+        );
+        assert!(b_profiles.iter().any(|p| p.id == profile_b.id));
+        assert!(b_profiles.iter().any(|p| p.display_name == "Analytics V1"));
+        let b_ws = store_b
+            .list_workspace_records(Some("saved_query"), Some("v1-scope"), false)
+            .await
+            .unwrap();
+        assert_eq!(b_ws.len(), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rotate_key_rejects_paused_toctou_and_truncation_and_gc_only_deletes_absorbed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+
+        let p_a = sample_profile("Alpha", "alpha.internal", 5432);
+        store_a.save_data_source(&p_a).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        // 1. Paused device MUST be rejected immediately before rotating key.
+        let mut paused_binding = load_binding(&store_a).await.unwrap().unwrap();
+        paused_binding.paused = true;
+        store_a
+            .save_sync_folder_binding(&serde_json::to_string(&paused_binding).unwrap())
+            .await
+            .unwrap();
+        let p_b = sample_profile("Beta", "beta.internal", 5432);
+        store_b.save_data_source(&p_b).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        let paused_err = rotate_sync_library_key_internal(
+            STRONG_PASS.to_owned(),
+            None,
+            &store_a,
+            &rt_a,
+            false,
+            None,
+        )
+        .await
+        .err();
+        assert_eq!(paused_err, Some(SyncError::Paused));
+        // Manifest is still epoch 1 and Device B's delta is untouched!
+        let cat_after_paused = scan_directory(dir.path()).unwrap();
+        assert_eq!(
+            cat_after_paused
+                .latest_manifest(manifest.library_id)
+                .unwrap()
+                .key_epoch,
+            1
+        );
+        assert_eq!(
+            cat_after_paused.epoch_deltas(manifest.library_id, 1).len(),
+            2
+        );
+
+        // Unpause Device A.
+        paused_binding.paused = false;
+        store_a
+            .save_sync_folder_binding(&serde_json::to_string(&paused_binding).unwrap())
+            .await
+            .unwrap();
+
+        // 2. TOCTOU race: an unseen epoch-1 peer delta lands AFTER pre-sync and BEFORE manifest-2
+        //    write -> rotation MUST abort with FolderWaiting and preserve the unseen delta!
+        let lib_id = manifest.library_id;
+        let key_bytes = manifest.current_key;
+        let late_batch_id = Uuid::new_v4();
+        let late_hlc = HlcTimestamp {
+            wall_ms: Utc::now().timestamp_millis().cast_unsigned() + 10_000,
+            logical: 0,
+            device_id: Uuid::new_v4(),
+        };
+        let late_delta = DeltaBatch {
+            library_id: lib_id,
+            key_epoch: 1,
+            batch_id: late_batch_id,
+            device_id: late_hlc.device_id,
+            device_name: "Mac-C".into(),
+            created_hlc: late_hlc,
+            changes: vec![EntityChange {
+                kind: EntityKind::Connection,
+                entity_id: Uuid::new_v4().to_string(),
+                rev_id: Uuid::new_v4(),
+                parent_revs: Vec::new(),
+                hlc: late_hlc,
+                device_id: late_hlc.device_id,
+                device_name: "Mac-C".into(),
+                op: EntityOp::Upsert {
+                    payload: serde_json::to_value(
+                        &SyncEntry::from_profile(&sample_profile("Gamma", "gamma.internal", 5432))
+                            .connection,
+                    )
+                    .unwrap(),
+                },
+            }],
+        };
+        let late_sealed = seal_delta(&late_delta, &key_bytes).unwrap();
+        let late_name = delta_filename(lib_id, 1, late_hlc, late_batch_id);
+        let late_name_clone = late_name.clone();
+        let toctou_err = rotate_sync_library_key_internal(
+            STRONG_PASS.to_owned(),
+            None,
+            &store_a,
+            &rt_a,
+            false,
+            Some(Box::new(move |path: &Path| {
+                let root = path.join(crate::connection_sync::envelope::LIBRARY_DIR);
+                write_immutable_file(&root, &late_name_clone, &late_sealed).unwrap();
+            })),
+        )
+        .await
+        .err();
+        assert_eq!(toctou_err, Some(SyncError::FolderWaiting));
+        let cat_after_toctou = scan_directory(dir.path()).unwrap();
+        assert_eq!(
+            cat_after_toctou.latest_manifest(lib_id).unwrap().key_epoch,
+            1
+        );
+        assert!(cat_after_toctou.root.join(&late_name).is_file());
+
+        // 3. Now rotate cleanly (absorbing Gamma first!) and verify `gc_old_epochs` ONLY deletes
+        //    explicitly absorbed epoch-1 files, NEVER an unabsorbed file or unabsorbed conflict copy.
+        let status_rot = rotate_sync_library_key_internal(
+            STRONG_PASS.to_owned(),
+            None,
+            &store_a,
+            &rt_a,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_rot.key_epoch, Some(2));
+        assert!(status_rot.problem.is_none());
+        let a_profiles = store_a.list_data_sources().await.unwrap();
+        assert_eq!(a_profiles.len(), 3); // Alpha, Beta, Gamma all preserved!
+
+        // Test `gc_old_epochs` directly with an unabsorbed epoch-1 delta and an unabsorbed conflict copy.
+        let unabsorbed_delta_id = Uuid::new_v4();
+        let unabsorbed_name = delta_filename(lib_id, 1, late_hlc, unabsorbed_delta_id);
+        let root = dir
+            .path()
+            .join(crate::connection_sync::envelope::LIBRARY_DIR);
+        fs::write(root.join(&unabsorbed_name), b"late-epoch1-bytes").unwrap();
+        let unabsorbed_copy = root.join(format!("delta-{} (1).nodalconnections", lib_id.simple()));
+        fs::write(&unabsorbed_copy, b"unabsorbed-conflict-copy").unwrap();
+        let cat_gc = scan_directory(dir.path()).unwrap();
+        gc_old_epochs(
+            &cat_gc,
+            lib_id,
+            2,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(
+            root.join(&unabsorbed_name).is_file(),
+            "gc_old_epochs must NEVER delete an unabsorbed old-epoch delta"
+        );
+        assert!(
+            unabsorbed_copy.is_file(),
+            "gc_old_epochs must NEVER delete an unabsorbed conflict copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotate_key_rejects_when_scan_truncated_by_max_files_per_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let root = dir
+            .path()
+            .join(crate::connection_sync::envelope::LIBRARY_DIR);
+
+        // Place MAX_FILES_PER_CYCLE + 1 valid empty delta files so one cycle truncates!
+        let peer_dev = Uuid::new_v4();
+        for i in 0..=(MAX_FILES_PER_CYCLE as u64) {
+            let batch_id = Uuid::new_v4();
+            let hlc = HlcTimestamp {
+                wall_ms: 1_700_000_000_000 + i,
+                logical: 0,
+                device_id: peer_dev,
+            };
+            let batch = DeltaBatch {
+                library_id: manifest.library_id,
+                key_epoch: 1,
+                batch_id,
+                device_id: peer_dev,
+                device_name: "Bulk-Peer".into(),
+                created_hlc: hlc,
+                changes: Vec::new(),
+            };
+            let sealed = seal_delta(&batch, &manifest.current_key).unwrap();
+            let name = delta_filename(manifest.library_id, 1, hlc, batch_id);
+            fs::write(root.join(name), sealed).unwrap();
+        }
+
+        let err = rotate_sync_library_key_internal(
+            STRONG_PASS.to_owned(),
+            None,
+            &store_a,
+            &rt_a,
+            false,
+            None,
+        )
+        .await
+        .err();
+        assert_eq!(err, Some(SyncError::FolderWaiting));
+        let cat = scan_directory(dir.path()).unwrap();
+        assert_eq!(
+            cat.latest_manifest(manifest.library_id).unwrap().key_epoch,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn case2_peer_revert_preserves_unpublished_local_edit_and_local_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+
+        let mut p_edit = sample_profile("OrigEdit", "edit.internal", 5432);
+        let p_del = sample_profile("OrigDel", "del.internal", 5432);
+        store_a.save_data_source(&p_edit).await.unwrap();
+        store_a.save_data_source(&p_del).await.unwrap();
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        // Device B modifies both O -> Y and pushes, then reverts Y -> O and pushes!
+        let mut b_profiles = store_b.list_data_sources().await.unwrap();
+        for p in &mut b_profiles {
+            let orig = p.display_name.clone();
+            p.display_name = format!("{orig}-Temp");
+            store_b.save_data_source(p).await.unwrap();
+        }
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        let mut b_profiles = store_b.list_data_sources().await.unwrap();
+        for p in &mut b_profiles {
+            p.display_name = p.display_name.trim_end_matches("-Temp").to_owned();
+            store_b.save_data_source(p).await.unwrap();
+        }
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        // Meanwhile on Device A: unpublished local edit on p_edit AND unpublished local deletion of p_del!
+        p_edit.display_name = "LocalEditByA".into();
+        store_a.save_data_source(&p_edit).await.unwrap();
+        store_a
+            .delete_source_data(p_del.id, true, true, true)
+            .await
+            .unwrap();
+
+        // Device A syncs: MUST push both LocalEditByA and deletion of OrigDel (NOT drop as NoOp!).
+        let status_a = sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        assert!(status_a.problem.is_none());
+        assert_eq!(status_a.pending, 0);
+
+        // Device B syncs and receives BOTH Device A's edit AND deletion!
+        let status_b = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert!(status_b.problem.is_none());
+        assert_eq!(status_b.pending, 0);
+        let final_b = store_b.list_data_sources().await.unwrap();
+        assert_eq!(final_b.len(), 1);
+        assert_eq!(final_b[0].display_name, "LocalEditByA");
+    }
+
+    #[tokio::test]
+    async fn outbound_chunking_splits_large_batches_and_skips_oversized_without_blocking_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let (store_a, rt_a, _) =
+            init_device(dir.path(), "Mac-A", &manifest, SyncScope::default()).await;
+        let (store_b, rt_b, _) =
+            init_device(dir.path(), "Mac-B", &manifest, SyncScope::default()).await;
+
+        // 1 normal connection + 3 valid ~1.8 MiB notes (combined > 4 MiB) + 1 oversized ~4.5 MiB note.
+        let conn = sample_profile("NormalDB", "normal.internal", 5432);
+        store_a.save_data_source(&conn).await.unwrap();
+        let medium_body = "x".repeat(1_800_000);
+        for idx in 0..3 {
+            store_a
+                .upsert_workspace_record(&UpsertWorkspaceRecord {
+                    id: None,
+                    entity_type: "code_review_note".into(),
+                    scope_key: "chunk-test".into(),
+                    record_key: format!("medium-{idx}"),
+                    workspace_id: None,
+                    owner_id: None,
+                    visibility: None,
+                    status: None,
+                    payload_json: serde_json::json!({ "markdown": &medium_body }).to_string(),
+                    external_ref_json: None,
+                })
+                .await
+                .unwrap();
+        }
+        let huge_body = "z".repeat(4_500_000);
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "code_review_note".into(),
+                scope_key: "chunk-test".into(),
+                record_key: "oversized-1".into(),
+                workspace_id: None,
+                owner_id: None,
+                visibility: None,
+                status: None,
+                payload_json: serde_json::json!({ "markdown": &huge_body }).to_string(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+
+        let status_a = sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        assert_eq!(status_a.problem, Some(SyncError::TooLarge));
+        assert_eq!(status_a.queued, 1);
+
+        // Multiple delta files were written on disk, each <= MAX_DELTA_BYTES.
+        let cat = scan_directory(dir.path()).unwrap();
+        let deltas = cat.epoch_deltas(manifest.library_id, 1);
+        assert!(
+            deltas.len() >= 2,
+            "expected valid items > 4 MiB combined to be split across multiple delta batches, got {}",
+            deltas.len()
+        );
+        for d in &deltas {
+            assert!(d.size <= MAX_DELTA_BYTES as u64);
+        }
+
+        // Oversized record's EntityBaseState was NOT advanced, while valid items were committed.
+        let entity_states_a = store_a.list_sync_entity_states().await.unwrap();
+        assert!(
+            entity_states_a
+                .iter()
+                .all(|s| !s.entity_id.ends_with("|oversized-1"))
+        );
+
+        // Device B pulls cleanly and receives the normal connection + all 3 medium records!
+        let status_b = sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        assert!(status_b.problem.is_none());
+        let b_profiles = store_b.list_data_sources().await.unwrap();
+        assert_eq!(b_profiles.len(), 1);
+        assert_eq!(b_profiles[0].display_name, "NormalDB");
+        let b_notes = store_b
+            .list_workspace_records(Some("code_review_note"), Some("chunk-test"), false)
+            .await
+            .unwrap();
+        assert_eq!(b_notes.len(), 3);
     }
 }

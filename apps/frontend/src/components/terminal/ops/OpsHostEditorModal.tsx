@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import "../../../design-system/forms.css";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
-import { useI18n } from "../../../i18n";
+import { useI18n, type Translate } from "../../../i18n";
 import type {
   HostTunnelRuntime,
   OpsSshAuth,
@@ -34,6 +34,11 @@ export interface OpsHostEditorModalProps {
   onClose: () => void;
 }
 
+function translateOptional(t: Translate, key: string, fallback: string): string {
+  const translated = (t as (k: string) => string)(key);
+  return translated === key ? fallback : translated;
+}
+
 const CUSTOM_PROXY_VALUE = "__custom__";
 
 function makeUuid(): string {
@@ -61,6 +66,7 @@ function emptyHost(sandboxed: boolean, defaultTagId?: string): SshHostProfile {
     notifyOnStatusChange: false,
     tunnels: [],
     hasSavedSecret: false,
+    credentialNeedsRebind: false,
   };
 }
 
@@ -633,6 +639,22 @@ export function OpsHostEditorModal({
                       </div>
                     )}
 
+                    {draft.auth !== "agent" && draft.credentialNeedsRebind && !clearSecret && !secret && (
+                      <div className="ops-modal-error" role="status" data-rebind-notice="true">
+                        {draft.auth === "password"
+                          ? translateOptional(
+                              t,
+                              "ops.editor.credentialRebindNoticePassword",
+                              "A saved password from an earlier version must be re-entered and saved to bind it to this host, port, username, and ProxyJump settings.",
+                            )
+                          : translateOptional(
+                              t,
+                              "ops.editor.credentialRebindNoticePassphrase",
+                              "A saved key passphrase from an earlier version must be re-entered and saved to bind it to this host, port, username, and key file (or clear it if no passphrase is needed).",
+                            )}
+                      </div>
+                    )}
+
                     {draft.auth !== "agent" && (
                       <div className="ops-key-row">
                         <label className="ops-field ops-field-grow">
@@ -647,9 +669,15 @@ export function OpsHostEditorModal({
                             type="password"
                             autoComplete="new-password"
                             placeholder={
-                              draft.hasSavedSecret && !clearSecret
-                                ? t("ops.editor.secretSavedPlaceholder")
-                                : t("ops.editor.secretPlaceholder")
+                              draft.credentialNeedsRebind && !clearSecret
+                                ? translateOptional(
+                                    t,
+                                    "ops.editor.secretRebindPlaceholder",
+                                    "Re-enter credential to bind to this host",
+                                  )
+                                : draft.hasSavedSecret && !clearSecret
+                                  ? t("ops.editor.secretSavedPlaceholder")
+                                  : t("ops.editor.secretPlaceholder")
                             }
                             value={secret}
                             onChange={(event) => {
@@ -659,7 +687,7 @@ export function OpsHostEditorModal({
                             }}
                           />
                         </label>
-                        {draft.hasSavedSecret && !clearSecret && (
+                        {(draft.hasSavedSecret || draft.credentialNeedsRebind) && !clearSecret && (
                           <Button
                             type="button"
                             variant="ghost"

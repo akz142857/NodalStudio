@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { ProgramDefinition } from "../../platform/types";
 import {
   buildRoutineActionSql,
+  buildRoutineAlterCharacteristicsSql,
   buildRoutineDdlInput,
   buildRoutineDropSql,
   buildRoutineTemplate,
   deriveRoutineIdentityArguments,
+  detectMySqlCharacteristicOnlyEdit,
   formatRoutineDdl,
   parseRoutineHeader,
   splitRoutineKeyName,
@@ -193,5 +195,47 @@ describe("routine-sql", () => {
     );
     expect(input.databaseType).toBe("postgreSql");
     expect(input.action.kind).toBe("drop");
+  });
+
+  it("detects MySQL metadata-only characteristic edits for ALTER fast path and falls back to replace for body/signature changes", () => {
+    const baseline = [
+      "CREATE DEFINER = `app`@`%` PROCEDURE `shop`.`reconcile_orders`(IN batch_size INT)",
+      "NOT DETERMINISTIC",
+      "READS SQL DATA",
+      "SQL SECURITY DEFINER",
+      "COMMENT 'Nightly reconciliation'",
+      "BEGIN",
+      "  SELECT COUNT(*) FROM orders;",
+      "END",
+    ].join("\n");
+
+    const metadataOnlyEdit = baseline
+      .replace("SQL SECURITY DEFINER", "SQL SECURITY INVOKER")
+      .replace("COMMENT 'Nightly reconciliation'", "COMMENT 'Hourly reconciliation'");
+
+    expect(detectMySqlCharacteristicOnlyEdit(baseline, metadataOnlyEdit)).toEqual({
+      sqlSecurity: "INVOKER",
+      comment: "Hourly reconciliation",
+    });
+
+    const alterSql = buildRoutineAlterCharacteristicsSql("procedure", "shop", "reconcile_orders", {
+      sqlSecurity: "INVOKER",
+      comment: "Hourly reconciliation",
+    });
+    expect(alterSql).toBe(
+      "ALTER PROCEDURE `shop`.`reconcile_orders` SQL SECURITY INVOKER COMMENT 'Hourly reconciliation';",
+    );
+
+    // Body change must NOT use ALTER fast path.
+    const bodyEdit = baseline.replace("SELECT COUNT(*) FROM orders;", "SELECT 1;");
+    expect(detectMySqlCharacteristicOnlyEdit(baseline, bodyEdit)).toBeUndefined();
+
+    // DETERMINISTIC change is NOT supported by MySQL ALTER and must fall back to replace.
+    const detEdit = baseline.replace("NOT DETERMINISTIC", "DETERMINISTIC");
+    expect(detectMySqlCharacteristicOnlyEdit(baseline, detEdit)).toBeUndefined();
+
+    // Parameter signature change must fall back to replace.
+    const sigEdit = baseline.replace("IN batch_size INT", "IN batch_size BIGINT");
+    expect(detectMySqlCharacteristicOnlyEdit(baseline, sigEdit)).toBeUndefined();
   });
 });

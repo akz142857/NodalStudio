@@ -126,7 +126,7 @@ export function TerminalPane({
     const { row, column, length, reference: { path } } = hit;
     const homeOrAbsolute = path.absolute || /^~(?:[/\\]|$)/u.test(path.path);
     const history = commandHistoryRef.current;
-    const cwd = homeOrAbsolute ? undefined : history?.cwdAt(row, column, length) ?? history?.liveCwdAt(row, column);
+    const cwd = homeOrAbsolute ? undefined : history?.cwdAt(row, column, length) ?? history?.liveCwdAt(row, column, length);
     if (!homeOrAbsolute && !cwd) return;
     return { sessionId, cwd, path };
   }
@@ -660,7 +660,9 @@ export function TerminalPane({
       },
       pasteText: (text: string) => term.paste(text),
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
+      isAtShellPrompt: () => Boolean(commandHistoryRef.current?.isAtPrompt() && terminalRef.current?.buffer.active.type === "normal"),
       pasteCommand: (command: string) => {
+        if (term.buffer.active.type === "alternate") return false;
         const clean = stripTerminalControlChars(command).replace(/[\r\n]+$/, "").trim();
         if (!clean) return true;
         if (clean.includes("\n") && !term.modes.bracketedPasteMode) {

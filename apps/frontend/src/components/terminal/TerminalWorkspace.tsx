@@ -157,24 +157,23 @@ export function TerminalWorkspace({
       const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
       const currentPane = currentTab?.kind === "terminal" ? state.panes[currentTab.activePaneId] : undefined;
       const effectiveCwd = currentPane?.cwd ?? currentPane?.requestedCwd;
+      const controller = currentPane ? controllersRef.current.get(currentPane.paneId) : undefined;
       const canReuseActivePane = Boolean(
         currentPane
           && !currentPane.sshHostId
           && currentPane.sessionKind !== "ssh"
           && currentPane.status === "running"
-          && (!openRequest.cwd || effectiveCwd === openRequest.cwd),
+          && (!openRequest.cwd || effectiveCwd === openRequest.cwd)
+          && controller?.isAtShellPrompt?.() === true,
       );
-      if (canReuseActivePane && currentPane) {
-        const controller = controllersRef.current.get(currentPane.paneId);
-        if (controller) {
-          const delivered = controller.pasteCommand
-            ? controller.pasteCommand(sanitizedCommand)
-            : (!sanitizedCommand.includes("\n") && (controller.pasteText(sanitizedCommand), true));
-          if (delivered) {
-            controller.focus();
-            onConsumeOpenRequest?.(openRequest.id);
-            return;
-          }
+      if (canReuseActivePane && controller) {
+        const delivered = controller.pasteCommand
+          ? controller.pasteCommand(sanitizedCommand)
+          : (!sanitizedCommand.includes("\n") && (controller.pasteText(sanitizedCommand), true));
+        if (delivered) {
+          controller.focus();
+          onConsumeOpenRequest?.(openRequest.id);
+          return;
         }
       }
     }

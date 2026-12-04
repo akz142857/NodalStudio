@@ -369,6 +369,19 @@ pub(super) async fn open_server_database(
     open_database(input, &state).await
 }
 
+fn resolve_child_safety_on_open(
+    server: &DataSourceProfile,
+    previous: Option<&DataSourceProfile>,
+) -> (Option<schema_model::ConnectionEnvironment>, bool) {
+    match previous {
+        Some(prev) => {
+            let merged = crate::write_guard::merge_profile_safety(prev, Some(server));
+            (merged.environment, merged.read_only_lock)
+        }
+        None => (server.environment, server.read_only_lock),
+    }
+}
+
 fn can_reuse_cached_profile(
     saved: &DataSourceProfile,
     server: &DataSourceProfile,
@@ -411,6 +424,8 @@ async fn open_database(
             profile.server_source_id == Some(server.id) && profile.database == input.database
         });
     let now = Utc::now();
+    let (resolved_environment, resolved_read_only_lock) =
+        resolve_child_safety_on_open(&server, previous.as_ref());
     let profile = DataSourceProfile {
         id: previous
             .as_ref()
@@ -421,6 +436,8 @@ async fn open_database(
         ),
         database: input.database,
         server_source_id: Some(server.id),
+        environment: resolved_environment,
+        read_only_lock: resolved_read_only_lock,
         connection_sync: previous
             .as_ref()
             .and_then(|profile| profile.connection_sync),
@@ -682,6 +699,35 @@ mod tests {
         let mut stale_lock = candidate.clone();
         stale_lock.read_only_lock = false;
         assert!(!can_reuse_cached_profile(&stale_lock, &server, &candidate));
+
+        // Reopening a stricter child profile under a looser server preserves child safety.
+        let mut dev_server = server.clone();
+        dev_server.environment = Some(schema_model::ConnectionEnvironment::Development);
+        dev_server.read_only_lock = false;
+        let stricter_child = DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: "Dev Server · prod_mirror".into(),
+            database: "prod_mirror".into(),
+            server_source_id: Some(dev_server.id),
+            environment: Some(schema_model::ConnectionEnvironment::Production),
+            read_only_lock: true,
+            updated_at: now,
+            ..dev_server.clone()
+        };
+        let (env, lock) = resolve_child_safety_on_open(&dev_server, Some(&stricter_child));
+        assert_eq!(env, Some(schema_model::ConnectionEnvironment::Production));
+        assert!(lock);
+
+        let reopened_candidate = DataSourceProfile {
+            environment: env,
+            read_only_lock: lock,
+            ..stricter_child.clone()
+        };
+        assert!(can_reuse_cached_profile(
+            &stricter_child,
+            &dev_server,
+            &reopened_candidate
+        ));
     }
 
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]

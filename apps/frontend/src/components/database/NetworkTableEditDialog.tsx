@@ -119,7 +119,9 @@ export function NetworkTableEditDialog({
                 </li>
               ))}
             </ol>
-            <p className="network-table-edit-tx-hint">{t("networkTableEdit.dialog.txHint")}</p>
+            <p className="network-table-edit-tx-hint">
+              {t(databaseType === "mySql" ? "networkTableEdit.dialog.txHintMysql" : "networkTableEdit.dialog.txHint")}
+            </p>
           </section>
 
           {error ? (

@@ -202,12 +202,37 @@ export function loadStoredOrchestrationByRepo(): Record<string, RepoOrchestratio
     for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
       if (!val || typeof val !== "object" || Array.isArray(val)) continue;
       const rec = val as Partial<RepoOrchestrationState>;
+      const hydratedPlansById: Record<string, OrchestratorPlan> = {};
+      if (rec.plansById && typeof rec.plansById === "object") {
+        for (const [planId, plan] of Object.entries(rec.plansById)) {
+          if (!plan || typeof plan !== "object") continue;
+          const hydratedStatus = plan.status === "awaiting_approval" || plan.status === "in_progress"
+            ? "interrupted"
+            : plan.status;
+          const hydratedSteps = Array.isArray(plan.steps)
+            ? plan.steps.map((step) => (
+              step.state === "running" ? { ...step, state: "blocked" } : step
+            ))
+            : [];
+          hydratedPlansById[planId] = {
+            ...plan,
+            status: hydratedStatus,
+            steps: hydratedSteps,
+          };
+        }
+      }
       result[key] = {
-        plansById: rec.plansById && typeof rec.plansById === "object" ? rec.plansById : {},
+        plansById: hydratedPlansById,
         activePlanId: typeof rec.activePlanId === "string" ? rec.activePlanId : null,
-        delegations: Array.isArray(rec.delegations) ? rec.delegations.slice(-20) : [],
+        delegations: Array.isArray(rec.delegations)
+          ? rec.delegations.slice(-20).map((d) => (
+            d.status === "running" ? { ...d, status: "failed" as const } : d
+          ))
+          : [],
         decisions: Array.isArray(rec.decisions)
-          ? rec.decisions.map((d) => ({ ...d, resolved: true }))
+          ? rec.decisions.map((d) => (
+            d.resolved ? d : { ...d, resolved: true, approved: false }
+          ))
           : [],
         verdictsByPlanId:
           rec.verdictsByPlanId && typeof rec.verdictsByPlanId === "object"
@@ -455,7 +480,6 @@ export function stepStateLabel(state: string, stale: boolean, t: Translate): str
 }
 
 export function planStatusLabel(status: string, approved: boolean, t: Translate): string {
-  if (!approved) return t("agentsWorkspace.orchestrator.planStatus.awaiting_approval");
   switch (status) {
     case "draft":
       return t("agentsWorkspace.orchestrator.planStatus.draft");
@@ -467,7 +491,14 @@ export function planStatusLabel(status: string, approved: boolean, t: Translate)
       return t("agentsWorkspace.orchestrator.planStatus.needs_changes");
     case "blocked":
       return t("agentsWorkspace.orchestrator.planStatus.blocked");
+    case "interrupted":
+      return t("agentsWorkspace.orchestrator.planStatus.interrupted");
+    case "completed":
+      return t("agentsWorkspace.orchestrator.stateCompleted");
+    case "failed":
+      return t("agentsWorkspace.orchestrator.stateFailed");
     default:
+      if (!approved) return t("agentsWorkspace.orchestrator.planStatus.awaiting_approval");
       return t("agentsWorkspace.orchestrator.planStatus.in_progress");
   }
 }

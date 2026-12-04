@@ -231,6 +231,7 @@ export interface RoutineMetadata {
 export type RoutineDdlAction =
   | { kind: "create"; routineKind: RoutineKind; schema: string; name: string; ddlSql: string }
   | { kind: "replace"; routineKind: RoutineKind; schema: string; name: string; existingSignature?: string | null; ddlSql: string }
+  | { kind: "alterCharacteristics"; routineKind: RoutineKind; schema: string; name: string; sqlSecurity?: SqlSecurityType | null; sqlDataAccess?: string | null; comment?: string | null }
   | { kind: "drop"; routineKind: RoutineKind; schema: string; name: string; signature?: string | null; identityArguments?: string | null; cascade?: boolean };
 
 export interface ExecuteRoutineDdlInput {
@@ -490,6 +491,18 @@ export interface ConnectionFolderStatus {
   ignoredCorruptFiles?: number;
   keyEpoch?: number | null;
   deviceName?: string | null;
+  legacyUpgradeRequired?: boolean;
+  legacyFolder?: string | null;
+  legacyLibrary?: string | null;
+  legacyProvider?: ConnectionFolderProvider | null;
+}
+
+export interface LegacyConnectionFolderMigrationInput {
+  passphrase: string;
+  folder?: string | null;
+  provider?: ConnectionFolderProvider | null;
+  library?: string | null;
+  newPassphrase?: string | null;
 }
 
 export interface CaptureSnapshotResult {
@@ -1133,9 +1146,10 @@ export interface NodalStudioPlatform {
   exportConnectionSync(folder: string, passphrase: string): Promise<ConnectionSyncExportReceipt>;
   previewConnectionSync(path: string, passphrase: string): Promise<ConnectionSyncPreview>;
   importConnectionSync(path: string, passphrase: string, token: string): Promise<DataSourceProfile[]>;
-  inspectConnectionFolder(folder: string): Promise<{ libraries: string[] }>;
+  inspectConnectionFolder(folder: string): Promise<{ libraries: string[]; legacyLibraries?: string[] }>;
   previewConnectionFolderSetup(input: ConnectionFolderSetup): Promise<ConnectionFolderPreview>;
   enableConnectionFolder(input: ConnectionFolderSetup, token: string): Promise<ConnectionFolderStatus>;
+  migrateLegacyConnectionFolder?(input: LegacyConnectionFolderMigrationInput): Promise<ConnectionFolderStatus>;
   getConnectionFolderStatus(): Promise<ConnectionFolderStatus>;
   checkConnectionFolder(): Promise<ConnectionFolderStatus>;
   setConnectionFolderPaused(paused: boolean): Promise<ConnectionFolderStatus>;

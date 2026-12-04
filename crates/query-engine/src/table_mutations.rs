@@ -135,10 +135,17 @@ pub struct NetworkRowData {
     pub cells: Vec<QueryCell>,
 }
 
+const MYSQL_WARNING_NOT_COMPLETE_ROLLBACK: u64 = 1196;
+const MAX_MYSQL_WARNINGS: usize = 20;
+
 #[derive(Debug, Error)]
 pub enum TableMutationError {
     #[error("{0}")]
     Validation(String),
+    #[error(
+        "Inline row batch editing requires a transactional MySQL storage engine (such as InnoDB), but this table uses {engine}."
+    )]
+    NonTransactionalTable { engine: String },
     #[error("The table structure changed since it was last loaded: {0}")]
     StaleSchema(String),
     #[error(
@@ -153,6 +160,8 @@ pub enum TableMutationError {
     Database(String),
     #[error("The database operation timed out and all changes were rolled back.")]
     Timeout,
+    #[error("{0}")]
+    PartialWritePossible(String),
     #[error("The server did not confirm the commit outcome. Refresh the table before retrying.")]
     OutcomeUnknown,
     #[error("The returned row exceeded the maximum allowed size.")]
@@ -168,12 +177,18 @@ impl TableMutationError {
     pub const fn audit_message(&self) -> &'static str {
         match self {
             Self::Validation(_) => "Validation failed.",
+            Self::NonTransactionalTable { .. } => {
+                "Target table uses a non-transactional storage engine."
+            }
             Self::StaleSchema(_) => "Table structure changed since last load.",
             Self::ConcurrencyConflict => "Concurrency conflict; transaction rolled back.",
             Self::RowNotFoundOrNotUnique(_) => "Target row could not be uniquely located.",
             Self::Connection => "Database connection unavailable.",
             Self::Database(_) => "Database operation failed; transaction rolled back.",
             Self::Timeout => "Operation timed out; transaction rolled back.",
+            Self::PartialWritePossible(_) => {
+                "Operation failed; rollback incomplete or unconfirmed (partial write possible)."
+            }
             Self::OutcomeUnknown => "Commit outcome unknown.",
             Self::ResultLimit => "Returned row exceeded size limit.",
             Self::UnsupportedType => "Unsupported database value returned.",
@@ -1038,7 +1053,7 @@ pub async fn fetch_network_row_mysql(
             .await
             .map_err(|err| map_mysql_db_error(&err))?;
 
-        verify_mysql_base_table(&mut connection, schema, table).await?;
+        verify_mysql_base_table(&mut connection, schema, table, false).await?;
         let live_cols = load_live_mysql_columns(&mut connection, schema, table).await?;
         if live_cols.is_empty() {
             return Err(TableMutationError::StaleSchema(
@@ -1350,6 +1365,7 @@ pub async fn save_network_table_changes_mysql(
         .detach();
 
     let mut tx_open = false;
+    let mut wrote_any = false;
     let body = async {
         verify_mysql_session_database(&mut connection, target_database).await?;
         sqlx::raw_sql(
@@ -1359,13 +1375,15 @@ pub async fn save_network_table_changes_mysql(
         .await
         .map_err(|err| map_mysql_db_error(&err))?;
 
+        // Fail closed before starting a write transaction if the target table is non-transactional.
+        verify_mysql_base_table(&mut connection, schema, table, true).await?;
+
         sqlx::raw_sql("START TRANSACTION")
             .execute(&mut connection)
             .await
             .map_err(|err| map_mysql_db_error(&err))?;
         tx_open = true;
 
-        verify_mysql_base_table(&mut connection, schema, table).await?;
         let live_cols = load_live_mysql_columns(&mut connection, schema, table).await?;
         let live_specs = verify_live_mysql_schema(
             &mut connection,
@@ -1394,6 +1412,7 @@ pub async fn save_network_table_changes_mysql(
             for param in &built.params {
                 query = bind_mysql_param(query, param);
             }
+            wrote_any = true;
             let done = query
                 .execute(&mut connection)
                 .await
@@ -1452,24 +1471,27 @@ pub async fn save_network_table_changes_mysql(
             }
         }
         Ok(Err(err)) => {
-            if tx_open {
-                let _ = tokio::time::timeout(
-                    ROLLBACK_TIMEOUT,
-                    sqlx::raw_sql("ROLLBACK").execute(&mut connection),
-                )
-                .await;
-            }
-            Err(err)
+            let rollback = if tx_open {
+                Some(rollback_mysql_tx(&mut connection).await)
+            } else {
+                None
+            };
+            Err(finalize_mysql_mutation_error(
+                err, tx_open, wrote_any, rollback,
+            ))
         }
         Err(_) => {
-            if tx_open {
-                let _ = tokio::time::timeout(
-                    ROLLBACK_TIMEOUT,
-                    sqlx::raw_sql("ROLLBACK").execute(&mut connection),
-                )
-                .await;
-            }
-            Err(TableMutationError::Timeout)
+            let rollback = if tx_open {
+                Some(rollback_mysql_tx(&mut connection).await)
+            } else {
+                None
+            };
+            Err(finalize_mysql_mutation_error(
+                TableMutationError::Timeout,
+                tx_open,
+                wrote_any,
+                rollback,
+            ))
         }
     };
 
@@ -1730,28 +1752,182 @@ fn verify_live_binary_restrictions<'a>(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MySqlRollbackOutcome {
+    RolledBack,
+    IncompleteRollbackWarning(String),
+    RollbackFailed,
+}
+
+fn detect_mysql_incomplete_rollback_warning(warnings: &[(String, u64, String)]) -> Option<String> {
+    warnings
+        .iter()
+        .find(|(_, code, _)| *code == MYSQL_WARNING_NOT_COMPLETE_ROLLBACK)
+        .map(|(_, code, msg)| {
+            let trimmed: String = msg.trim().chars().take(MAX_ERROR_CHARS).collect();
+            if trimmed.is_empty() {
+                format!("MySQL warning {code} (ER_WARNING_NOT_COMPLETE_ROLLBACK)")
+            } else {
+                format!("MySQL warning {code}: {trimmed}")
+            }
+        })
+}
+
+async fn rollback_mysql_tx(connection: &mut sqlx::MySqlConnection) -> MySqlRollbackOutcome {
+    let rollback = tokio::time::timeout(
+        ROLLBACK_TIMEOUT,
+        sqlx::raw_sql("ROLLBACK").execute(&mut *connection),
+    )
+    .await;
+    if !matches!(rollback, Ok(Ok(_))) {
+        return MySqlRollbackOutcome::RollbackFailed;
+    }
+
+    let Ok(Ok(rows)) = tokio::time::timeout(
+        ROLLBACK_TIMEOUT,
+        sqlx::raw_sql("SHOW WARNINGS").fetch_all(connection),
+    )
+    .await
+    else {
+        return MySqlRollbackOutcome::RollbackFailed;
+    };
+
+    let warnings: Vec<(String, u64, String)> = rows
+        .into_iter()
+        .take(MAX_MYSQL_WARNINGS)
+        .filter_map(|row| {
+            let level = row.try_get::<String, _>(0).ok()?;
+            let code = row
+                .try_get::<u64, _>(1)
+                .or_else(|_| {
+                    row.try_get::<i64, _>(1)
+                        .map(|v| u64::try_from(v).unwrap_or(0))
+                })
+                .or_else(|_| {
+                    row.try_get::<String, _>(1)
+                        .map(|s| s.trim().parse::<u64>().unwrap_or(0))
+                })
+                .ok()?;
+            let message = row.try_get::<String, _>(2).ok()?;
+            Some((level, code, message))
+        })
+        .collect();
+
+    if let Some(detail) = detect_mysql_incomplete_rollback_warning(&warnings) {
+        MySqlRollbackOutcome::IncompleteRollbackWarning(detail)
+    } else {
+        MySqlRollbackOutcome::RolledBack
+    }
+}
+
+fn base_failure_without_rollback_claim(err: &TableMutationError) -> String {
+    match err {
+        TableMutationError::ConcurrencyConflict => {
+            "A row was modified or deleted by another session.".to_owned()
+        }
+        TableMutationError::Timeout => "The database operation timed out.".to_owned(),
+        TableMutationError::Database(msg) => format!("Database operation failed: {msg}"),
+        other => other.to_string(),
+    }
+}
+
+fn finalize_mysql_mutation_error(
+    err: TableMutationError,
+    tx_open: bool,
+    wrote_any: bool,
+    rollback: Option<MySqlRollbackOutcome>,
+) -> TableMutationError {
+    if !tx_open || !wrote_any {
+        return err;
+    }
+    match rollback {
+        Some(MySqlRollbackOutcome::RolledBack) => err,
+        Some(MySqlRollbackOutcome::IncompleteRollbackWarning(detail)) => {
+            TableMutationError::PartialWritePossible(format!(
+                "{} Rollback was incomplete ({detail}); non-transactional changes may have persisted. Refresh the table and inspect rows before retrying.",
+                base_failure_without_rollback_claim(&err)
+            ))
+        }
+        Some(MySqlRollbackOutcome::RollbackFailed) | None => {
+            TableMutationError::PartialWritePossible(format!(
+                "{} Automatic rollback could not be confirmed; partial changes may have persisted. Refresh the table and inspect rows before retrying.",
+                base_failure_without_rollback_claim(&err)
+            ))
+        }
+    }
+}
+
+fn validate_mysql_table_metadata(
+    table_type: Option<&str>,
+    engine: Option<&str>,
+    transactions: Option<&str>,
+    require_transactional: bool,
+) -> Result<(), TableMutationError> {
+    match table_type {
+        Some(kind) if kind.eq_ignore_ascii_case("BASE TABLE") => {}
+        Some(_) => {
+            return Err(TableMutationError::StaleSchema(
+                "Target object is not a base table and cannot be edited.".into(),
+            ));
+        }
+        None => {
+            return Err(TableMutationError::StaleSchema(
+                "Target table no longer exists.".into(),
+            ));
+        }
+    }
+
+    if require_transactional && !transactions.is_some_and(|tx| tx.eq_ignore_ascii_case("YES")) {
+        let engine_label = engine
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("an unknown storage engine")
+            .to_owned();
+        return Err(TableMutationError::NonTransactionalTable {
+            engine: engine_label,
+        });
+    }
+
+    Ok(())
+}
+
 async fn verify_mysql_base_table(
     connection: &mut sqlx::MySqlConnection,
     schema: &str,
     table: &str,
+    require_transactional: bool,
 ) -> Result<(), TableMutationError> {
-    let table_type: Option<String> = sqlx::query_scalar(
-        "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+    let row = sqlx::query(
+        "SELECT t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
+         FROM information_schema.TABLES t \
+         LEFT JOIN information_schema.ENGINES e ON UPPER(e.ENGINE) = UPPER(t.ENGINE) \
+         WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?",
     )
     .bind(schema)
     .bind(table)
     .fetch_optional(connection)
     .await
     .map_err(|err| map_mysql_db_error(&err))?;
-    match table_type.as_deref() {
-        Some(kind) if kind.eq_ignore_ascii_case("BASE TABLE") => Ok(()),
-        Some(_) => Err(TableMutationError::StaleSchema(
-            "Target object is not a base table and cannot be edited.".into(),
-        )),
-        None => Err(TableMutationError::StaleSchema(
-            "Target table no longer exists.".into(),
-        )),
-    }
+
+    let Some(row) = row else {
+        return validate_mysql_table_metadata(None, None, None, require_transactional);
+    };
+    let table_type: Option<String> = row
+        .try_get(0)
+        .map_err(|_| TableMutationError::UnsupportedType)?;
+    let engine: Option<String> = row
+        .try_get(1)
+        .map_err(|_| TableMutationError::UnsupportedType)?;
+    let transactions: Option<String> = row
+        .try_get(2)
+        .map_err(|_| TableMutationError::UnsupportedType)?;
+
+    validate_mysql_table_metadata(
+        table_type.as_deref(),
+        engine.as_deref(),
+        transactions.as_deref(),
+        require_transactional,
+    )
 }
 
 async fn load_live_mysql_columns(
@@ -3521,5 +3697,157 @@ mod tests {
             query_cell_byte_len(&QueryCell::Binary { byte_length: 999 }),
             0
         );
+    }
+
+    #[test]
+    fn mysql_table_metadata_validation_fails_closed_for_non_transactional_engines() {
+        assert!(
+            validate_mysql_table_metadata(Some("BASE TABLE"), Some("InnoDB"), Some("YES"), true)
+                .is_ok()
+        );
+        assert!(
+            validate_mysql_table_metadata(Some("base table"), Some("InnoDB"), Some("yes"), true)
+                .is_ok()
+        );
+
+        let myisam =
+            validate_mysql_table_metadata(Some("BASE TABLE"), Some("MyISAM"), Some("NO"), true)
+                .unwrap_err();
+        assert!(matches!(
+            myisam,
+            TableMutationError::NonTransactionalTable { ref engine } if engine == "MyISAM"
+        ));
+        assert!(myisam.to_string().contains("MyISAM"));
+        assert!(myisam.to_string().contains("InnoDB"));
+        assert_eq!(
+            myisam.audit_message(),
+            "Target table uses a non-transactional storage engine."
+        );
+
+        let memory =
+            validate_mysql_table_metadata(Some("BASE TABLE"), Some("MEMORY"), Some("NO"), true)
+                .unwrap_err();
+        assert!(matches!(
+            memory,
+            TableMutationError::NonTransactionalTable { ref engine } if engine == "MEMORY"
+        ));
+
+        // Unknown / NULL TRANSACTIONS must fail closed when writes require transactions.
+        let unknown_tx =
+            validate_mysql_table_metadata(Some("BASE TABLE"), Some("CustomEngine"), None, true)
+                .unwrap_err();
+        assert!(matches!(
+            unknown_tx,
+            TableMutationError::NonTransactionalTable { ref engine } if engine == "CustomEngine"
+        ));
+
+        let unknown_engine =
+            validate_mysql_table_metadata(Some("BASE TABLE"), None, None, true).unwrap_err();
+        assert!(matches!(
+            unknown_engine,
+            TableMutationError::NonTransactionalTable { ref engine } if engine == "an unknown storage engine"
+        ));
+
+        // Read-only single-row fetch still works on MyISAM base tables.
+        assert!(
+            validate_mysql_table_metadata(Some("BASE TABLE"), Some("MyISAM"), Some("NO"), false)
+                .is_ok()
+        );
+
+        // Non-base tables and missing tables still return StaleSchema.
+        assert!(matches!(
+            validate_mysql_table_metadata(Some("VIEW"), None, None, true),
+            Err(TableMutationError::StaleSchema(_))
+        ));
+        assert!(matches!(
+            validate_mysql_table_metadata(None, None, None, true),
+            Err(TableMutationError::StaleSchema(_))
+        ));
+    }
+
+    #[test]
+    fn mysql_rollback_warning_1196_and_rollback_failure_report_partial_write_honestly() {
+        let warnings = vec![
+            ("Note".to_owned(), 1003u64, "unrelated note".to_owned()),
+            (
+                "Warning".to_owned(),
+                1196u64,
+                "Some non-transactional changed tables couldn't be rolled back".to_owned(),
+            ),
+        ];
+        let detected = detect_mysql_incomplete_rollback_warning(&warnings).unwrap();
+        assert!(detected.contains("1196"));
+        assert!(detected.contains("non-transactional"));
+        assert_eq!(
+            detect_mysql_incomplete_rollback_warning(&[(
+                "Note".to_owned(),
+                1003u64,
+                "other".to_owned()
+            )]),
+            None
+        );
+
+        // Clean rollback keeps the original ConcurrencyConflict error intact.
+        let clean = finalize_mysql_mutation_error(
+            TableMutationError::ConcurrencyConflict,
+            true,
+            true,
+            Some(MySqlRollbackOutcome::RolledBack),
+        );
+        assert!(matches!(clean, TableMutationError::ConcurrencyConflict));
+
+        // Warning 1196 MUST NOT claim all changes were rolled back.
+        let partial = finalize_mysql_mutation_error(
+            TableMutationError::ConcurrencyConflict,
+            true,
+            true,
+            Some(MySqlRollbackOutcome::IncompleteRollbackWarning(detected)),
+        );
+        assert!(matches!(
+            partial,
+            TableMutationError::PartialWritePossible(_)
+        ));
+        assert!(
+            !partial
+                .to_string()
+                .contains("All changes in this batch were rolled back")
+        );
+        assert!(partial.to_string().contains("1196"));
+        assert!(partial.to_string().contains("incomplete"));
+        assert_eq!(
+            partial.audit_message(),
+            "Operation failed; rollback incomplete or unconfirmed (partial write possible)."
+        );
+
+        // Rollback failure after timeout MUST NOT claim all changes were rolled back.
+        let failed_rb = finalize_mysql_mutation_error(
+            TableMutationError::Timeout,
+            true,
+            true,
+            Some(MySqlRollbackOutcome::RollbackFailed),
+        );
+        assert!(matches!(
+            failed_rb,
+            TableMutationError::PartialWritePossible(_)
+        ));
+        assert!(
+            !failed_rb
+                .to_string()
+                .contains("all changes were rolled back")
+        );
+        assert!(
+            failed_rb
+                .to_string()
+                .contains("partial changes may have persisted")
+        );
+
+        // Errors before any write ran stay intact even if rollback failed.
+        let pre_write = finalize_mysql_mutation_error(
+            TableMutationError::StaleSchema("dropped column".into()),
+            true,
+            false,
+            Some(MySqlRollbackOutcome::RollbackFailed),
+        );
+        assert!(matches!(pre_write, TableMutationError::StaleSchema(_)));
     }
 }

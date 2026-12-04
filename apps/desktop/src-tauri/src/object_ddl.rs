@@ -114,11 +114,25 @@ pub async fn execute_view_ddl(
         .map_err(|_| "Unable to complete the view operation.".to_owned())?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RoutineDdlReceipt {
+    Refreshed {
+        capture: Box<CaptureSnapshotResult>,
+        warnings: Vec<String>,
+    },
+    RefreshFailed {
+        message: String,
+        warnings: Vec<String>,
+    },
+    OutcomeUnknown,
+}
+
 #[tauri::command]
 pub async fn execute_routine_ddl(
     input: ExecuteRoutineDdlInput,
     state: State<'_, AppState>,
-) -> Result<DdlReceipt, String> {
+) -> Result<RoutineDdlReceipt, String> {
     let state = state.inner().clone();
     tokio::spawn(async move { execute_routine(&state, input).await })
         .await
@@ -127,7 +141,10 @@ pub async fn execute_routine_ddl(
 
 enum ObjectDdlRunOutcome {
     OutcomeUnknown,
-    Captured(Result<DatabaseSnapshot, String>),
+    Captured {
+        capture: Result<DatabaseSnapshot, String>,
+        warnings: Vec<String>,
+    },
 }
 
 async fn execute_view(state: &AppState, input: ExecuteViewDdlInput) -> Result<DdlReceipt, String> {
@@ -184,7 +201,7 @@ async fn execute_view(state: &AppState, input: ExecuteViewDdlInput) -> Result<Dd
     .await?
     {
         ObjectDdlRunOutcome::OutcomeUnknown => return Ok(DdlReceipt::OutcomeUnknown),
-        ObjectDdlRunOutcome::Captured(capture) => capture,
+        ObjectDdlRunOutcome::Captured { capture, .. } => capture,
     };
 
     Ok(match persist_capture(state, &target, capture).await {
@@ -267,7 +284,7 @@ async fn execute_sqlite_view_locked(
 async fn execute_routine(
     state: &AppState,
     input: ExecuteRoutineDdlInput,
-) -> Result<DdlReceipt, String> {
+) -> Result<RoutineDdlReceipt, String> {
     if input.database_type == DatabaseType::Sqlite {
         return Err("Stored functions and procedures are not supported by SQLite.".into());
     }
@@ -305,7 +322,7 @@ async fn execute_routine(
         .await
         .map_err(|error| error.public_message())?;
 
-    let capture = match run_network_routine_ddl_and_inspect(
+    let (capture, warnings) = match run_network_routine_ddl_and_inspect(
         state,
         &profile,
         &input.action,
@@ -317,15 +334,16 @@ async fn execute_routine(
     )
     .await?
     {
-        ObjectDdlRunOutcome::OutcomeUnknown => return Ok(DdlReceipt::OutcomeUnknown),
-        ObjectDdlRunOutcome::Captured(capture) => capture,
+        ObjectDdlRunOutcome::OutcomeUnknown => return Ok(RoutineDdlReceipt::OutcomeUnknown),
+        ObjectDdlRunOutcome::Captured { capture, warnings } => (capture, warnings),
     };
 
     Ok(match persist_capture(state, &target, capture).await {
-        Ok(capture) => DdlReceipt::Refreshed {
+        Ok(capture) => RoutineDdlReceipt::Refreshed {
             capture: Box::new(capture),
+            warnings,
         },
-        Err(message) => DdlReceipt::RefreshFailed { message },
+        Err(message) => RoutineDdlReceipt::RefreshFailed { message, warnings },
     })
 }
 
@@ -388,7 +406,10 @@ async fn run_network_view_ddl_and_inspect(
                     .map_err(|_| "PostgreSQL introspection timed out.".to_owned())
                     .and_then(|snapshot| snapshot.map_err(crate::safe_connection_error));
             pool.close().await;
-            Ok(ObjectDdlRunOutcome::Captured(capture))
+            Ok(ObjectDdlRunOutcome::Captured {
+                capture,
+                warnings: Vec::new(),
+            })
         }
         DatabaseType::MySql => {
             let options = crate::mysql_connection_options_from_profile(profile, password)
@@ -416,7 +437,10 @@ async fn run_network_view_ddl_and_inspect(
                     .map_err(|_| "MySQL introspection timed out.".to_owned())
                     .and_then(|snapshot| snapshot.map_err(crate::safe_mysql_error));
             pool.close().await;
-            Ok(ObjectDdlRunOutcome::Captured(capture))
+            Ok(ObjectDdlRunOutcome::Captured {
+                capture,
+                warnings: Vec::new(),
+            })
         }
         DatabaseType::Sqlite => unreachable!("SQLite view DDL runs through its local file path"),
     }
@@ -462,19 +486,22 @@ async fn run_network_routine_ddl_and_inspect(
             let pool = postgres_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_connection_error)?;
-            if let Err(error) = execute_postgres_routine_ddl(&pool, &profile.database, action).await
-            {
-                pool.close().await;
-                record_write_audit(
-                    state,
-                    record(
-                        WriteAuditStatus::Failed,
-                        Some(error.audit_message().to_owned()),
-                    ),
-                )
-                .await;
-                return ddl_run_failure(&error);
-            }
+            let executed =
+                match execute_postgres_routine_ddl(&pool, &profile.database, action).await {
+                    Ok(executed) => executed,
+                    Err(error) => {
+                        pool.close().await;
+                        record_write_audit(
+                            state,
+                            record(
+                                WriteAuditStatus::Failed,
+                                Some(error.audit_message().to_owned()),
+                            ),
+                        )
+                        .await;
+                        return ddl_run_failure(&error);
+                    }
+                };
             record_write_audit(state, record(WriteAuditStatus::Succeeded, None)).await;
             let capture =
                 tokio::time::timeout(timeout, postgres_adapter::inspect_schema(&pool, profile.id))
@@ -482,7 +509,10 @@ async fn run_network_routine_ddl_and_inspect(
                     .map_err(|_| "PostgreSQL introspection timed out.".to_owned())
                     .and_then(|snapshot| snapshot.map_err(crate::safe_connection_error));
             pool.close().await;
-            Ok(ObjectDdlRunOutcome::Captured(capture))
+            Ok(ObjectDdlRunOutcome::Captured {
+                capture,
+                warnings: executed.warnings,
+            })
         }
         DatabaseType::MySql => {
             let options = crate::mysql_connection_options_from_profile(profile, password)
@@ -491,18 +521,21 @@ async fn run_network_routine_ddl_and_inspect(
             let pool = mysql_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_mysql_error)?;
-            if let Err(error) = execute_mysql_routine_ddl(&pool, &profile.database, action).await {
-                pool.close().await;
-                record_write_audit(
-                    state,
-                    record(
-                        WriteAuditStatus::Failed,
-                        Some(error.audit_message().to_owned()),
-                    ),
-                )
-                .await;
-                return ddl_run_failure(&error);
-            }
+            let executed = match execute_mysql_routine_ddl(&pool, &profile.database, action).await {
+                Ok(executed) => executed,
+                Err(error) => {
+                    pool.close().await;
+                    record_write_audit(
+                        state,
+                        record(
+                            WriteAuditStatus::Failed,
+                            Some(error.audit_message().to_owned()),
+                        ),
+                    )
+                    .await;
+                    return ddl_run_failure(&error);
+                }
+            };
             record_write_audit(state, record(WriteAuditStatus::Succeeded, None)).await;
             let capture =
                 tokio::time::timeout(timeout, mysql_adapter::inspect_schema(&pool, profile.id))
@@ -510,7 +543,10 @@ async fn run_network_routine_ddl_and_inspect(
                     .map_err(|_| "MySQL introspection timed out.".to_owned())
                     .and_then(|snapshot| snapshot.map_err(crate::safe_mysql_error));
             pool.close().await;
-            Ok(ObjectDdlRunOutcome::Captured(capture))
+            Ok(ObjectDdlRunOutcome::Captured {
+                capture,
+                warnings: executed.warnings,
+            })
         }
         DatabaseType::Sqlite => unreachable!("SQLite does not support stored routines"),
     }

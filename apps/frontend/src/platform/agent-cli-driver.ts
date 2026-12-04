@@ -51,6 +51,7 @@ export interface OrchestratorPlanStep {
   attempt: number;
   artifactId?: string | null;
   boundDiffFingerprint?: string | null;
+  specialistVerdict?: string | null;
   stale: boolean;
   contractViolation: boolean;
   crossEngine: boolean;
@@ -59,6 +60,10 @@ export interface OrchestratorPlanStep {
 export interface OrchestratorPlan {
   id: string;
   repoKey: string;
+  worktreePath?: string;
+  version?: number;
+  approvedVersion?: number | null;
+  approvedByHuman?: boolean;
   title: string;
   userRequest: string;
   acceptanceCriteria: string[];
@@ -90,6 +95,7 @@ export interface OrchestratorArtifact {
   violationReason?: string | null;
   dirtyFilesDelta: string[];
   crossEngine: boolean;
+  specialistVerdict?: string | null;
   createdAt: string;
 }
 
@@ -102,6 +108,7 @@ export interface VerifiedCriterion {
 export interface AgentOrchestratorEvent {
   contextId: string;
   repoKey: string;
+  worktreePath?: string;
   leadSessionId: string;
   kind:
     | "plan_updated"
@@ -158,6 +165,7 @@ export interface RunAgentCliTurnInput {
   providerSessionId?: string | null;
   sandboxMode?: "read_only" | "workspace_write" | null;
   orchestration?: OrchestratorTurnConfig | null;
+  attachedDatabaseSourceId?: string | null;
 }
 
 export interface AgentCliTurnResult {

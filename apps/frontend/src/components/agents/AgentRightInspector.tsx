@@ -158,6 +158,8 @@ export interface AgentRightInspectorProps {
   localContext?: LocalContextSummary;
   compiledDbCharCount: number;
   compiledDbTruncated: boolean;
+  dbContextAllowed?: boolean;
+  dbContextBlockedReason?: string | null;
   projectName: string;
   worktreePath?: string | null;
   branchName: string | null;
@@ -213,6 +215,8 @@ export function AgentRightInspector({
   localContext,
   compiledDbCharCount,
   compiledDbTruncated,
+  dbContextAllowed = true,
+  dbContextBlockedReason = null,
   projectName,
   worktreePath,
   branchName,
@@ -263,7 +267,8 @@ export function AgentRightInspector({
 
   const hasDbSelection = dbSelection.selectedViewIds.length > 0
     || dbSelection.selectedTableIds.length > 0
-    || dbSelection.selectedOntologyIds.length > 0;
+    || dbSelection.selectedOntologyIds.length > 0
+    || dbSelection.includeLocalContext === true;
   const completedChecklistTasks = artifacts.tasks.filter((task) => task.checked).length;
 
   const orchestratorArtifacts = delegations
@@ -1012,12 +1017,9 @@ export function AgentRightInspector({
                   type="button"
                   className="agents-workspace-link-btn"
                   data-hidden={hasDbSelection ? "false" : "true"}
-                  disabled={!hasDbSelection}
-                  tabIndex={hasDbSelection ? 0 : -1}
-                  onClick={() => onDbSelectionChange((prev) => ({
-                    ...EMPTY_DB_CONTEXT_SELECTION,
-                    includeLocalContext: prev.includeLocalContext,
-                  }))}
+                  disabled={!hasDbSelection || !dbContextAllowed}
+                  tabIndex={hasDbSelection && dbContextAllowed ? 0 : -1}
+                  onClick={() => onDbSelectionChange({ ...EMPTY_DB_CONTEXT_SELECTION })}
                 >
                   {t("agentsWorkspace.dbContextClear")}
                 </button>
@@ -1046,6 +1048,12 @@ export function AgentRightInspector({
                       {DB_ENGINE_LABELS[snapshot.database.databaseType]}
                     </span>
                   </div>
+
+                  {!dbContextAllowed && dbContextBlockedReason && (
+                    <p className="agents-workspace-privacy-note" role="status">
+                      {dbContextBlockedReason}
+                    </p>
+                  )}
 
                   <div className="agents-workspace-budget-block">
                     <div className="agents-workspace-budget-row">
@@ -1079,6 +1087,7 @@ export function AgentRightInspector({
                           <label key={view.id} className="agents-workspace-check-item">
                             <input
                               type="checkbox"
+                              disabled={!dbContextAllowed}
                               checked={dbSelection.selectedViewIds.includes(view.id)}
                               onChange={() => onToggleViewId(view.id)}
                             />
@@ -1115,6 +1124,7 @@ export function AgentRightInspector({
                             <label key={tableId} className="agents-workspace-check-item">
                               <input
                                 type="checkbox"
+                                disabled={!dbContextAllowed}
                                 checked={dbSelection.selectedTableIds.includes(tableId)}
                                 onChange={() => onToggleTableId(tableId)}
                               />
@@ -1129,6 +1139,7 @@ export function AgentRightInspector({
                   <label className="agents-workspace-check-item">
                     <input
                       type="checkbox"
+                      disabled={!dbContextAllowed}
                       checked={dbSelection.includeVirtualRelationships}
                       onChange={(e) => {
                         const checked = e.currentTarget.checked;
@@ -1146,7 +1157,8 @@ export function AgentRightInspector({
                       <label className="agents-workspace-check-item">
                         <input
                           type="checkbox"
-                          checked={dbSelection.includeLocalContext !== false}
+                          disabled={!dbContextAllowed}
+                          checked={dbSelection.includeLocalContext === true}
                           onChange={(e) => {
                             const checked = e.currentTarget.checked;
                             onDbSelectionChange((prev) => ({
@@ -1225,6 +1237,7 @@ export function AgentRightInspector({
                           <label key={entry.id} className="agents-workspace-check-item">
                             <input
                               type="checkbox"
+                              disabled={!dbContextAllowed}
                               checked={dbSelection.selectedOntologyIds.includes(entry.id)}
                               onChange={() => onToggleOntologyId(entry.id)}
                             />

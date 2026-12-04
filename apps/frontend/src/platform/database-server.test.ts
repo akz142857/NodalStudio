@@ -122,4 +122,44 @@ describe("propagateServerSafetyToChildren", () => {
     expect(result).toEqual([baseServer, childProfile, savedNonServer]);
     expect(result[1]).toBe(childProfile);
   });
+
+  it("never downgrades stricter child environment or readOnlyLock on rename-only or partial server saves", () => {
+    const stricterChild: DataSourceProfile = {
+      ...childProfile,
+      environment: "production",
+      readOnlyLock: true,
+      updatedAt: "2026-12-01T01:00:00Z",
+    };
+
+    // Rename-only save on server: neither environment nor readOnlyLock changed vs previousServer.
+    const renamedServer: DataSourceProfile = {
+      ...baseServer,
+      displayName: "RDS Server Renamed",
+      updatedAt: "2026-12-02T14:00:00Z",
+    };
+    const afterRename = propagateServerSafetyToChildren(
+      [renamedServer, stricterChild],
+      renamedServer,
+      baseServer,
+    );
+    expect(afterRename[1]).toBe(stricterChild);
+    expect(afterRename[1].environment).toBe("production");
+    expect(afterRename[1].readOnlyLock).toBe(true);
+    expect(afterRename[1].updatedAt).toBe("2026-12-01T01:00:00Z");
+
+    // Server downgraded Staging -> Development: child with stricter Production + lock stays protected.
+    const devServer: DataSourceProfile = {
+      ...baseServer,
+      environment: "development",
+      updatedAt: "2026-12-02T15:00:00Z",
+    };
+    const afterDowngrade = propagateServerSafetyToChildren(
+      [devServer, stricterChild],
+      devServer,
+      baseServer,
+    );
+    expect(afterDowngrade[1]).toBe(stricterChild);
+    expect(afterDowngrade[1].environment).toBe("production");
+    expect(afterDowngrade[1].readOnlyLock).toBe(true);
+  });
 });

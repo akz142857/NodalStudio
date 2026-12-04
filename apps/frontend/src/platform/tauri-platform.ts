@@ -35,6 +35,7 @@ import type {
   ConnectionFolderPreview,
   ConnectionFolderSetup,
   ConnectionFolderStatus,
+  LegacyConnectionFolderMigrationInput,
   PendingSyncReviewItem,
   SyncReviewResolution,
   WorkspacePathKind,
@@ -331,7 +332,7 @@ export class TauriPlatform implements NodalStudioPlatform {
   importConnectionSync(path: string, passphrase: string, token: string): Promise<DataSourceProfile[]> {
     return invoke("import_connection_sync", { path, passphrase, token });
   }
-  inspectConnectionFolder(folder: string): Promise<{ libraries: string[] }> {
+  inspectConnectionFolder(folder: string): Promise<{ libraries: string[]; legacyLibraries?: string[] }> {
     return invoke("inspect_connection_folder", { folder });
   }
   previewConnectionFolderSetup(input: ConnectionFolderSetup): Promise<ConnectionFolderPreview> {
@@ -339,6 +340,9 @@ export class TauriPlatform implements NodalStudioPlatform {
   }
   enableConnectionFolder(input: ConnectionFolderSetup, token: string): Promise<ConnectionFolderStatus> {
     return invoke("enable_connection_folder", { input, token });
+  }
+  migrateLegacyConnectionFolder(input: LegacyConnectionFolderMigrationInput): Promise<ConnectionFolderStatus> {
+    return invoke("migrate_legacy_connection_folder", { input });
   }
   getConnectionFolderStatus(): Promise<ConnectionFolderStatus> {
     return invoke("get_connection_folder_status");

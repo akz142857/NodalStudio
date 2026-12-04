@@ -54,6 +54,7 @@ export interface SshHostProfile {
   notifyOnStatusChange: boolean;
   tunnels: PortForwardRule[];
   hasSavedSecret?: boolean;
+  credentialNeedsRebind?: boolean;
 }
 
 export type TunnelConnectionState =

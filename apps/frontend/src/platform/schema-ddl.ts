@@ -7,8 +7,8 @@ export type SchemaDdlTarget =
 export type SchemaDdlInput = SchemaDdlTarget & { sql: string };
 
 export type SchemaDdlReceipt =
-  | { kind: "refreshed"; capture: CaptureSnapshotResult }
-  | { kind: "refreshFailed"; message: string }
+  | { kind: "refreshed"; capture: CaptureSnapshotResult; warnings?: string[] }
+  | { kind: "refreshFailed"; message: string; warnings?: string[] }
   | { kind: "outcomeUnknown" };
 
 export function schemaDdlTarget(profile: DataSourceProfile): SchemaDdlTarget | undefined {

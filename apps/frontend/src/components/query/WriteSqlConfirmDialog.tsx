@@ -265,9 +265,11 @@ export function WriteSqlConfirmDialog({
                   </label>
                   <p className="write-sql-tx-hint">
                     {t(
-                      databaseType === "postgreSql" && report.containsDdl
-                        ? "writeSql.confirm.rollbackPgDdlHint"
-                        : "writeSql.confirm.rollbackDmlHint",
+                      databaseType === "mySql"
+                        ? "writeSql.confirm.rollbackMysqlDmlHint"
+                        : report.containsDdl
+                          ? "writeSql.confirm.rollbackPgDdlHint"
+                          : "writeSql.confirm.rollbackDmlHint",
                     )}
                   </p>
                 </div>

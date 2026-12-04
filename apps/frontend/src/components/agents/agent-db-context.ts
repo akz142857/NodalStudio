@@ -26,7 +26,7 @@ export const EMPTY_DB_CONTEXT_SELECTION: AgentDbContextSelection = {
   selectedTableIds: [],
   selectedOntologyIds: [],
   includeVirtualRelationships: true,
-  includeLocalContext: true,
+  includeLocalContext: false,
 };
 
 export interface CompiledAgentDbContext {
@@ -35,6 +35,9 @@ export interface CompiledAgentDbContext {
   charCount: number;
   truncated: boolean;
   selectedTableCount: number;
+  localTableCount: number;
+  localJoinCount: number;
+  attachmentDetail: string;
   logicalDatabaseName: string | null;
 }
 
@@ -160,7 +163,7 @@ function formatOntologyMarkdown(entry: ConfirmedDefinition): string {
 function formatLocalContextSection(
   localContext: LocalContextSummary | undefined,
   tableMap: ReadonlyMap<string, TableDefinition>,
-): { markdown: string; summaryText: string } | null {
+): { markdown: string; summaryText: string; tableCount: number; joinCount: number } | null {
   if (!localContext?.hasAny) return null;
   const working = localContext.workingTables.filter((id) => tableMap.has(id));
   const workingSet = new Set(working);
@@ -189,9 +192,12 @@ function formatLocalContextSection(
     parts.push(`${saved.length} saved-query table(s)`);
   }
   if (lines.length === 0) return null;
+  const uniqueLocalTables = new Set([...working, ...frequent, ...saved]);
   return {
     markdown: ["### Local Working Context", ...lines].join("\n"),
     summaryText: `local working context (${parts.join(", ")})`,
+    tableCount: uniqueLocalTables.size,
+    joinCount: joins.length,
   };
 }
 
@@ -224,6 +230,9 @@ export function compileAgentDatabaseContext(params: {
       charCount: 0,
       truncated: false,
       selectedTableCount: 0,
+      localTableCount: 0,
+      localJoinCount: 0,
+      attachmentDetail: "",
       logicalDatabaseName: null,
     };
   }
@@ -233,7 +242,7 @@ export function compileAgentDatabaseContext(params: {
   const tableMap = new Map<string, TableDefinition>(
     allTables.map((table) => [formatTableId(table.key.schema, table.key.name), table]),
   );
-  const localSection = selection.includeLocalContext !== false
+  const localSection = selection.includeLocalContext === true
     ? formatLocalContextSection(localContext, tableMap)
     : null;
 
@@ -249,6 +258,9 @@ export function compileAgentDatabaseContext(params: {
       charCount: 0,
       truncated: false,
       selectedTableCount: 0,
+      localTableCount: 0,
+      localJoinCount: 0,
+      attachmentDetail: "",
       logicalDatabaseName: logicalDbName,
     };
   }
@@ -284,6 +296,9 @@ export function compileAgentDatabaseContext(params: {
       charCount: 0,
       truncated: false,
       selectedTableCount: 0,
+      localTableCount: 0,
+      localJoinCount: 0,
+      attachmentDetail: "",
       logicalDatabaseName: logicalDbName,
     };
   }
@@ -371,12 +386,21 @@ export function compileAgentDatabaseContext(params: {
     });
   }
 
+  const localTableCount = localSection?.tableCount ?? 0;
+  const localJoinCount = localSection?.joinCount ?? 0;
+  const detailParts: string[] = [...summaryParts];
+  if (localTableCount > 0) detailParts.push(`${localTableCount} local table(s)`);
+  if (localJoinCount > 0) detailParts.push(`${localJoinCount} JOIN(s)`);
+
   return {
     markdown,
     summary,
     charCount: markdown.length,
     truncated,
     selectedTableCount: orderedTableIds.length,
+    localTableCount,
+    localJoinCount,
+    attachmentDetail: detailParts.join(", "),
     logicalDatabaseName: logicalDbName,
   };
 }

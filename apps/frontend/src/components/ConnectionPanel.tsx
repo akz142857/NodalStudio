@@ -357,6 +357,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
         propagateServerSafetyToChildren(
           [profile, ...current.filter((item) => item.id !== profile.id)],
           profile,
+          editingProfile ?? undefined,
         ),
       );
       if (isServerConnection(profile)) {
@@ -390,6 +391,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
         propagateServerSafetyToChildren(
           [profile, ...current.filter((item) => item.id !== profile.id)],
           profile,
+          editingProfile ?? undefined,
         ),
       );
       onSnapshot(result.capture);

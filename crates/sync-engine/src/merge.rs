@@ -545,31 +545,31 @@ pub fn reconcile_entity(
         });
     }
 
-    // Case 2: Remote is already equal to base (stale remote while local edited) -> keep local.
+    // Case 2: Remote is already equal to base (e.g. peer did O -> Y -> O while local edited or
+    // deleted O) -> keep unpublished local changes and advance head cursor to peer's latest rev.
     let remote_equals_base = match (&remote_c, remote_deleted, base_deleted, &base_c) {
         (_, true, true, _) => base_state.is_some(),
         (Some(rem), false, false, Some(base)) => rem == base,
         _ => false,
     };
     if remote_equals_base && base_rev.is_some_and(|b| remote_ancestors.contains(&b)) {
-        return Some(MergeOutcome::NoOp {
-            absorb_rev: primary.rev_id,
-            absorb_hlc: primary.hlc,
+        return Some(MergeOutcome::KeepLocal {
+            advance_head_to: Some((primary.rev_id, primary.hlc)),
             merged_parents,
         });
     }
 
     // Case 2b: Stale compacted checkpoint root (`parent_revs` empty) whose HLC is strictly older
-    // than our local head -> never roll back a newer local head to an older checkpoint!
+    // than our local head -> never roll back a newer local head or overwrite unpublished local
+    // mutations with an older checkpoint!
     let local_head_hlc = base_state.and_then(|s| s.head_hlc.or(s.base_hlc));
     if heads.len() == 1
         && primary.parent_revs.is_empty()
         && local_head_hlc.is_some_and(|lh| primary.hlc < lh)
     {
-        return Some(MergeOutcome::NoOp {
-            absorb_rev: local_head_rev.unwrap_or(primary.rev_id),
-            absorb_hlc: local_head_hlc.unwrap_or(primary.hlc),
-            merged_parents,
+        return Some(MergeOutcome::KeepLocal {
+            advance_head_to: None,
+            merged_parents: Vec::new(),
         });
     }
 
@@ -1149,6 +1149,163 @@ mod tests {
             &MergeConfig::nodal_defaults(),
         )
         .unwrap();
-        assert!(matches!(outcome, MergeOutcome::NoOp { .. }));
+        assert_eq!(
+            outcome,
+            MergeOutcome::KeepLocal {
+                advance_head_to: None,
+                merged_parents: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn case2_peer_reverted_to_base_preserves_unpublished_local_edit_and_delete() {
+        let base_rev = Uuid::from_u128(10);
+        let peer_y_rev = Uuid::from_u128(11);
+        let peer_revert_rev = Uuid::from_u128(12);
+        let base_val = json!({"displayName": "Original", "port": 5432});
+        let peer_y_val = json!({"displayName": "Temp", "port": 5432});
+        let local_x_val = json!({"displayName": "LocalEdit", "port": 5432});
+
+        let base_state = EntityBaseState {
+            kind: EntityKind::Connection,
+            entity_id: "c1".into(),
+            local_ref_id: Some("local-1".into()),
+            base_rev_id: Some(base_rev),
+            base_hlc: Some(HlcTimestamp {
+                wall_ms: 1000,
+                logical: 0,
+                device_id: Uuid::from_u128(1),
+            }),
+            base_payload: Some(base_val.clone()),
+            base_deleted: false,
+            head_rev_id: Some(base_rev),
+            head_hlc: Some(HlcTimestamp {
+                wall_ms: 1000,
+                logical: 0,
+                device_id: Uuid::from_u128(1),
+            }),
+            tombstone_at: None,
+        };
+        let peer_y = make_change(
+            "c1",
+            peer_y_rev,
+            vec![base_rev],
+            2000,
+            2,
+            EntityOp::Upsert {
+                payload: peer_y_val,
+            },
+        );
+        let peer_revert = make_change(
+            "c1",
+            peer_revert_rev,
+            vec![peer_y_rev],
+            3000,
+            2,
+            EntityOp::Upsert { payload: base_val },
+        );
+
+        // Local has an unpublished edit O -> X.
+        let edit_outcome = reconcile_entity(
+            Some(&base_state),
+            Some(&local_x_val),
+            &[peer_y.clone(), peer_revert.clone()],
+            &MergeConfig::nodal_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            edit_outcome,
+            MergeOutcome::KeepLocal {
+                advance_head_to: Some((peer_revert_rev, peer_revert.hlc)),
+                merged_parents: vec![peer_revert_rev],
+            }
+        );
+
+        // Local has an unpublished deletion of O.
+        let delete_outcome = reconcile_entity(
+            Some(&base_state),
+            None,
+            &[peer_y, peer_revert.clone()],
+            &MergeConfig::nodal_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            delete_outcome,
+            MergeOutcome::KeepLocal {
+                advance_head_to: Some((peer_revert_rev, peer_revert.hlc)),
+                merged_parents: vec![peer_revert_rev],
+            }
+        );
+    }
+
+    #[test]
+    fn case2b_stale_checkpoint_preserves_unpublished_local_edit_and_delete() {
+        let base_rev = Uuid::from_u128(20);
+        let ckpt_rev = Uuid::from_u128(19);
+        let base_val = json!({"displayName": "Base", "port": 5432});
+        let local_edit_val = json!({"displayName": "UnpublishedEdit", "port": 5432});
+        let old_ckpt_val = json!({"displayName": "Ancient", "port": 5432});
+
+        let base_state = EntityBaseState {
+            kind: EntityKind::Connection,
+            entity_id: "c1".into(),
+            local_ref_id: Some("local-1".into()),
+            base_rev_id: Some(base_rev),
+            base_hlc: Some(HlcTimestamp {
+                wall_ms: 5000,
+                logical: 0,
+                device_id: Uuid::from_u128(1),
+            }),
+            base_payload: Some(base_val),
+            base_deleted: false,
+            head_rev_id: Some(base_rev),
+            head_hlc: Some(HlcTimestamp {
+                wall_ms: 5000,
+                logical: 0,
+                device_id: Uuid::from_u128(1),
+            }),
+            tombstone_at: None,
+        };
+        let stale_ckpt = make_change(
+            "c1",
+            ckpt_rev,
+            vec![],
+            1000,
+            2,
+            EntityOp::Upsert {
+                payload: old_ckpt_val,
+            },
+        );
+
+        let edit_outcome = reconcile_entity(
+            Some(&base_state),
+            Some(&local_edit_val),
+            std::slice::from_ref(&stale_ckpt),
+            &MergeConfig::nodal_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            edit_outcome,
+            MergeOutcome::KeepLocal {
+                advance_head_to: None,
+                merged_parents: Vec::new(),
+            }
+        );
+
+        let delete_outcome = reconcile_entity(
+            Some(&base_state),
+            None,
+            &[stale_ckpt],
+            &MergeConfig::nodal_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            delete_outcome,
+            MergeOutcome::KeepLocal {
+                advance_head_to: None,
+                merged_parents: Vec::new(),
+            }
+        );
     }
 }

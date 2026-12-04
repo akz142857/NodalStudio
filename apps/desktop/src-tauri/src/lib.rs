@@ -1130,16 +1130,28 @@ async fn save_data_source_using(
         return Err(safe_store_error(error));
     }
     if profile.is_server_connection() {
-        propagate_server_safety_to_children(state, &profile, now).await?;
+        propagate_server_safety_to_children(state, existing.as_ref(), &profile, now).await?;
     }
     Ok(profile)
 }
 
 async fn propagate_server_safety_to_children(
     state: &AppState,
+    previous_server: Option<&DataSourceProfile>,
     server: &DataSourceProfile,
     updated_at: chrono::DateTime<Utc>,
 ) -> Result<(), String> {
+    let (env_changed, lock_changed) = match previous_server {
+        Some(prev) => (
+            prev.environment != server.environment,
+            prev.read_only_lock != server.read_only_lock,
+        ),
+        None => (true, true),
+    };
+    if !env_changed && !lock_changed {
+        return Ok(());
+    }
+
     let child_ids: Vec<Uuid> = state
         .store
         .list_data_sources()
@@ -1159,12 +1171,31 @@ async fn propagate_server_safety_to_children(
         else {
             continue;
         };
-        if child.server_source_id == Some(server.id)
-            && (child.environment != server.environment
-                || child.read_only_lock != server.read_only_lock)
-        {
-            child.environment = server.environment;
-            child.read_only_lock = server.read_only_lock;
+        if child.server_source_id != Some(server.id) {
+            continue;
+        }
+        let mut changed = false;
+        if env_changed {
+            let child_is_explicitly_stricter = previous_server.is_some_and(|prev| {
+                child.environment != prev.environment
+                    && write_guard::environment_restrictiveness(child.environment)
+                        > write_guard::environment_restrictiveness(server.environment)
+            });
+            if !child_is_explicitly_stricter && child.environment != server.environment {
+                child.environment = server.environment;
+                changed = true;
+            }
+        }
+        if lock_changed {
+            let child_has_independent_lock = previous_server
+                .is_some_and(|prev| child.read_only_lock && !prev.read_only_lock)
+                && !server.read_only_lock;
+            if !child_has_independent_lock && child.read_only_lock != server.read_only_lock {
+                child.read_only_lock = server.read_only_lock;
+                changed = true;
+            }
+        }
+        if changed {
             child.updated_at = updated_at;
             state
                 .store
@@ -2733,6 +2764,7 @@ pub fn run() {
                 connection_sync::folder::inspect_connection_folder,
                 connection_sync::folder::preview_connection_folder_setup,
                 connection_sync::folder::enable_connection_folder,
+                connection_sync::folder::migrate_legacy_connection_folder,
                 connection_sync::folder::get_connection_folder_status,
                 connection_sync::folder::check_connection_folder,
                 connection_sync::folder::set_connection_folder_paused,
@@ -3150,6 +3182,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn server_safety_updates_propagate_to_child_databases() {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let state = AppState {
@@ -3205,7 +3238,7 @@ mod tests {
         state.store.save_data_source(&unrelated).await.unwrap();
 
         let propagated_at = Utc::now();
-        propagate_server_safety_to_children(&state, &server, propagated_at)
+        propagate_server_safety_to_children(&state, None, &server, propagated_at)
             .await
             .unwrap();
 
@@ -3229,6 +3262,73 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(refreshed_unrelated, unrelated);
+
+        // Rename-only save on a Staging unlocked server must NOT downgrade a stricter child.
+        let mut staging_server = server.clone();
+        staging_server.id = Uuid::new_v4();
+        staging_server.environment = Some(schema_model::ConnectionEnvironment::Staging);
+        staging_server.read_only_lock = false;
+        let stricter_child = DataSourceProfile {
+            id: Uuid::new_v4(),
+            display_name: "Staging · billing".into(),
+            database: "billing".into(),
+            server_source_id: Some(staging_server.id),
+            environment: Some(schema_model::ConnectionEnvironment::Production),
+            read_only_lock: true,
+            updated_at: initial_time,
+            ..staging_server.clone()
+        };
+        state.store.save_data_source(&staging_server).await.unwrap();
+        state.store.save_data_source(&stricter_child).await.unwrap();
+
+        let mut renamed_server = staging_server.clone();
+        renamed_server.display_name = "Staging Renamed".into();
+        let rename_time = Utc::now() + chrono::Duration::seconds(1);
+        propagate_server_safety_to_children(
+            &state,
+            Some(&staging_server),
+            &renamed_server,
+            rename_time,
+        )
+        .await
+        .unwrap();
+        let after_rename = state
+            .store
+            .get_data_source(stricter_child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_rename.environment,
+            Some(schema_model::ConnectionEnvironment::Production)
+        );
+        assert!(after_rename.read_only_lock);
+        assert_eq!(after_rename.updated_at, initial_time);
+
+        // Downgrading server Staging -> Development also preserves stricter Production child & lock.
+        let mut dev_server = renamed_server.clone();
+        dev_server.environment = Some(schema_model::ConnectionEnvironment::Development);
+        let downgrade_time = Utc::now() + chrono::Duration::seconds(2);
+        propagate_server_safety_to_children(
+            &state,
+            Some(&renamed_server),
+            &dev_server,
+            downgrade_time,
+        )
+        .await
+        .unwrap();
+        let after_downgrade = state
+            .store
+            .get_data_source(stricter_child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_downgrade.environment,
+            Some(schema_model::ConnectionEnvironment::Production)
+        );
+        assert!(after_downgrade.read_only_lock);
+        assert_eq!(after_downgrade.updated_at, initial_time);
     }
 
     #[tokio::test]

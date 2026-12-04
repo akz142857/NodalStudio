@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use chrono::{DateTime, Utc};
-use schema_model::{DataSourceProfile, DatabaseType};
+use schema_model::{ConnectionEnvironment, DataSourceProfile, DatabaseType};
 use serde::{Deserialize, Serialize};
 use settings_model::OrganizationPolicy;
 use snapshot_store::{LocalSnapshotStore, WriteAuditLogEntry};
@@ -195,11 +195,87 @@ pub async fn ensure_global_write_allowed(state: &AppState) -> Result<(), String>
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveProfileSafety {
+    pub environment: Option<ConnectionEnvironment>,
+    pub read_only_lock: bool,
+}
+
+#[must_use]
+pub const fn environment_restrictiveness(env: Option<ConnectionEnvironment>) -> u8 {
+    match env {
+        None => 0,
+        Some(ConnectionEnvironment::Development) => 1,
+        Some(ConnectionEnvironment::Staging) => 2,
+        Some(ConnectionEnvironment::Production) => 3,
+    }
+}
+
+/// Merges child and optional parent server safety settings using the strictest effective
+/// policy: `read_only_lock` is OR'd and `environment` takes the most restrictive level
+/// (`Production` > `Staging` > `Development` > `None`).
+#[must_use]
+pub fn merge_profile_safety(
+    profile: &DataSourceProfile,
+    parent: Option<&DataSourceProfile>,
+) -> EffectiveProfileSafety {
+    let Some(parent) = parent else {
+        return EffectiveProfileSafety {
+            environment: profile.environment,
+            read_only_lock: profile.read_only_lock,
+        };
+    };
+    let read_only_lock = profile.read_only_lock || parent.read_only_lock;
+    let environment = match (profile.environment, parent.environment) {
+        (None, parent_env) => parent_env,
+        (child_env, None) => child_env,
+        (child_env, parent_env) => {
+            if environment_restrictiveness(parent_env) >= environment_restrictiveness(child_env) {
+                parent_env
+            } else {
+                child_env
+            }
+        }
+    };
+    EffectiveProfileSafety {
+        environment,
+        read_only_lock,
+    }
+}
+
+/// Resolves the effective safety policy for a profile by loading its parent server profile
+/// (when `server_source_id` is set) and merging parent and child protections.
+pub async fn resolve_effective_safety(
+    store: &LocalSnapshotStore,
+    profile: &DataSourceProfile,
+) -> Result<EffectiveProfileSafety, String> {
+    let parent = if let Some(parent_id) = profile.server_source_id {
+        store
+            .get_data_source(parent_id)
+            .await
+            .map_err(safe_store_error)?
+    } else {
+        None
+    };
+    Ok(merge_profile_safety(profile, parent.as_ref()))
+}
+
 pub fn ensure_profile_writable(profile: &DataSourceProfile) -> Result<(), String> {
     if profile.read_only_lock {
         return Err(READ_ONLY_LOCK_MESSAGE.to_owned());
     }
     Ok(())
+}
+
+pub async fn ensure_effective_profile_writable(
+    store: &LocalSnapshotStore,
+    profile: &DataSourceProfile,
+) -> Result<EffectiveProfileSafety, String> {
+    let effective = resolve_effective_safety(store, profile).await?;
+    if effective.read_only_lock {
+        return Err(READ_ONLY_LOCK_MESSAGE.to_owned());
+    }
+    Ok(effective)
 }
 
 pub fn ensure_database_scoped_profile(profile: &DataSourceProfile) -> Result<(), String> {
@@ -223,7 +299,7 @@ pub async fn verify_network_write_allowed(
         .ok_or_else(|| {
             "The selected database connection changed. Review the statement again.".to_owned()
         })?;
-    ensure_profile_writable(&profile)?;
+    ensure_effective_profile_writable(&state.store, &profile).await?;
     ensure_database_scoped_profile(&profile)?;
     Ok(profile)
 }
@@ -239,7 +315,7 @@ pub async fn verify_source_write_allowed(
         .await
         .map_err(safe_store_error)?
         .ok_or_else(|| "The selected data source no longer exists.".to_owned())?;
-    ensure_profile_writable(&profile)?;
+    ensure_effective_profile_writable(&state.store, &profile).await?;
     Ok(profile)
 }
 
@@ -600,5 +676,67 @@ mod tests {
                 assert_eq!(err, SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn write_guards_and_effective_safety_inherit_stricter_parent_server_protections() {
+        let mut parent = sample_profile(true);
+        parent.database.clear();
+        parent.environment = Some(ConnectionEnvironment::Production);
+
+        let mut child = sample_profile(false);
+        child.server_source_id = Some(parent.id);
+        child.environment = Some(ConnectionEnvironment::Development);
+
+        let state = test_state(Some(&parent), false).await;
+        state.store.save_data_source(&child).await.unwrap();
+
+        let effective = resolve_effective_safety(&state.store, &child)
+            .await
+            .unwrap();
+        assert!(effective.read_only_lock);
+        assert_eq!(
+            effective.environment,
+            Some(ConnectionEnvironment::Production)
+        );
+
+        // Even though child.read_only_lock == false, parent.read_only_lock == true blocks both guards.
+        assert_eq!(
+            verify_network_write_allowed(&state, &fingerprint_for(&child))
+                .await
+                .unwrap_err(),
+            READ_ONLY_LOCK_MESSAGE
+        );
+        assert_eq!(
+            verify_source_write_allowed(&state, child.id)
+                .await
+                .unwrap_err(),
+            READ_ONLY_LOCK_MESSAGE
+        );
+
+        // Conversely, unlocked Staging parent + Production locked child stays Production + locked.
+        let mut staging_parent = sample_profile(false);
+        staging_parent.database.clear();
+        staging_parent.environment = Some(ConnectionEnvironment::Staging);
+        let mut prod_child = sample_profile(true);
+        prod_child.server_source_id = Some(staging_parent.id);
+        prod_child.environment = Some(ConnectionEnvironment::Production);
+        state.store.save_data_source(&staging_parent).await.unwrap();
+        state.store.save_data_source(&prod_child).await.unwrap();
+
+        let child_effective = resolve_effective_safety(&state.store, &prod_child)
+            .await
+            .unwrap();
+        assert!(child_effective.read_only_lock);
+        assert_eq!(
+            child_effective.environment,
+            Some(ConnectionEnvironment::Production)
+        );
+        assert_eq!(
+            verify_network_write_allowed(&state, &fingerprint_for(&prod_child))
+                .await
+                .unwrap_err(),
+            READ_ONLY_LOCK_MESSAGE
+        );
     }
 }

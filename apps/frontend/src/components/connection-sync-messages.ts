@@ -18,6 +18,7 @@ const syncErrors = {
   offline: "connectionFolder.offline",
   paused: "connectionFolder.paused",
   keyRotationRequired: "connectionFolder.keyRotationRequired",
+  legacyUpgradeRequired: "connectionFolder.legacyUpgradeRequired",
 } as const;
 
 export type ConnectionSyncErrorMessage = (typeof syncErrors)[keyof typeof syncErrors];
