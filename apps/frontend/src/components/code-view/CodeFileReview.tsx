@@ -138,11 +138,9 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const isSvgText = mediaKind === "image" && fileExtension(displayPath) === "svg" && fullText !== undefined;
   const canPreviewMarkdown = Boolean(markdownPreviewEnabled && isMarkdownPreviewable(displayPath) && fullText !== undefined);
   const canPreviewTextVisual = canPreviewMarkdown || isSvgText;
-  const canPreviewBinaryMedia = Boolean(
-    mediaKind && !diff && fullText === undefined
-    && (source.state === "binary" || source.state === "tooLarge")
-    && api.readMedia,
-  );
+  const isTextEncodedPdf = mediaKind === "pdf" && source.state === "text" && source.text.startsWith("%PDF-");
+  const canPreviewMedia = Boolean(mediaKind && api.readMedia && !diff && (isTextEncodedPdf
+    || (fullText === undefined && (source.state === "binary" || source.state === "encoding" || source.state === "tooLarge"))));
   const parts = displayPath.replaceAll("\\", "/").split("/").filter(Boolean);
   const filename = parts.pop() ?? displayPath;
   const positionKey = JSON.stringify([path, diff ? scope ?? "diff" : "source", ...(branchReviewKey ? [branchReviewKey] : previousReview && diff ? ["previous"] : [])]);
@@ -245,7 +243,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       : previewing && fullText !== undefined ? <CodeMarkdownPreview
       text={fullText} viewSwitcher={viewSwitcher} heading={heading} onCopy={onCopy}
       outline={inspector} dock={dock} footer={status} comparison={comparison} />
-      : canPreviewBinaryMedia && mediaKind ? <CodeMediaPreview
+      : canPreviewMedia && mediaKind ? <CodeMediaPreview
       api={api} projectId={project.id} path={path} filename={filename} kind={mediaKind}
       heading={heading} outline={inspector} dock={dock} footer={status}
       comparison={comparison} onRefresh={onRefresh} onRevealInFinder={onRevealInFinder} />

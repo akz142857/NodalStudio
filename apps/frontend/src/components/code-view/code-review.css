@@ -3401,7 +3401,7 @@
 .code-changes-group-pending + .code-changes-group-count { margin-inline-start: 0; }
 
 .code-review-markdown-frame {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   overflow: auto;
@@ -3434,7 +3434,7 @@
 }
 
 .code-review-media-frame {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -3443,13 +3443,12 @@
 }
 
 .code-review-media-image-stage {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex: 1 1 auto;
-  min-width: 100%;
-  min-height: 100%;
-  padding: 24px;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
   box-sizing: border-box;
   background-image:
     linear-gradient(45deg, color-mix(in srgb, var(--ds-separator) 55%, transparent) 25%, transparent 25%),
@@ -3461,9 +3460,12 @@
 }
 
 .code-review-media-image-stage[data-zoom="custom"] {
+  display: flex;
   align-items: flex-start;
   justify-content: flex-start;
 }
+
+.code-review-media-image-stage[data-zoom="custom"] > .code-review-media-image { flex: none; }
 
 .code-review-media-image {
   display: block;
@@ -3478,14 +3480,16 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
-  padding: 24px;
   box-sizing: border-box;
 }
 
+:is(.code-review-media-image-stage, .code-review-media-stage) { padding: clamp(8px, 3%, 24px); }
+
 .code-review-media-video {
+  min-width: 0;
   max-width: 100%;
   max-height: 100%;
   border-radius: var(--ds-radius-control);
@@ -3499,7 +3503,9 @@
   align-items: center;
   gap: 14px;
   width: min(440px, 100%);
-  padding: 24px;
+  min-width: 0;
+  padding: clamp(8px, 4%, 24px);
+  box-sizing: border-box;
   border: 1px solid var(--ds-separator);
   border-radius: var(--ds-radius-dialog);
   background: var(--ds-surface);
@@ -3519,7 +3525,10 @@
 }
 
 .code-review-media-pdf {
-  flex: 1 1 auto;
+  /* The embedded PDF viewer scales its own pages to the frame. */
+  zoom: calc(1 / var(--ui-scale, 1));
+  flex: 1 1 0;
+  min-width: 0;
   width: 100%;
   height: 100%;
   border: 0;
@@ -3528,6 +3537,8 @@
 
 .code-review-media-fallback-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 8px;
 }

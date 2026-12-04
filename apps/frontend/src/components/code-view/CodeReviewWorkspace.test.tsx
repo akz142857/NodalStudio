@@ -2290,7 +2290,7 @@ it("defaults Markdown preview on in Extensions and renders Preview | Source togg
   window.localStorage.removeItem("nodalstudio.code.markdownPreview");
 });
 
-it("previews image and PDF files in the Code canvas when text preview reports tooLarge or binary", async () => {
+it("previews files in the Code canvas even when the source reader cannot decode them", async () => {
   const project = { id: "media-proj", key: "media-proj", name: "Assets", git: "folder", baseline: null } as const;
   const readMedia = vi.fn((_: string, path: string) => {
     if (path.endsWith(".png")) {
@@ -2301,6 +2301,9 @@ it("previews image and PDF files in the Code canvas when text preview reports to
         dataBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       });
     }
+    if (path.endsWith(".mp4")) return Promise.resolve({
+      kind: "video" as const, mime: "video/mp4", size: 4, dataBase64: "AAAAAA==",
+    });
     return Promise.resolve({
       kind: "pdf" as const,
       mime: "application/pdf",
@@ -2317,12 +2320,15 @@ it("previews image and PDF files in the Code canvas when text preview reports to
       entries: [
         { name: "amber.png", path: "amber.png", directory: false },
         { name: "spec.pdf", path: "spec.pdf", directory: false },
+        { name: "text.pdf", path: "text.pdf", directory: false },
+        { name: "wide.mp4", path: "wide.mp4", directory: false },
       ],
       limited: false,
     }),
     file: (_, path) => Promise.resolve({
       before: null,
-      after: { state: path.endsWith(".png") ? "tooLarge" : "binary" },
+      after: path === "text.pdf" ? { state: "text", text: "%PDF-1.4\n" }
+        : { state: path.endsWith(".png") ? "tooLarge" : path.endsWith(".mp4") ? "encoding" : "binary" },
       evidence: null,
       indexOnly: false,
     }),
@@ -2338,6 +2344,14 @@ it("previews image and PDF files in the Code canvas when text preview reports to
   fireEvent.click(screen.getByRole("button", { name: "spec.pdf" }));
   await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "spec.pdf"));
   await waitFor(() => expect(document.querySelector('iframe[title="spec.pdf"]')).toBeInTheDocument());
+
+  fireEvent.click(await screen.findByRole("button", { name: "text.pdf" }));
+  await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "text.pdf"));
+  await waitFor(() => expect(document.querySelector('iframe[title="text.pdf"]')).toBeInTheDocument());
+
+  fireEvent.click(await screen.findByRole("button", { name: "wide.mp4" }));
+  await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "wide.mp4"));
+  await waitFor(() => expect(document.querySelector("video[controls]")).toBeInTheDocument());
 });
 
 it("auto-jumps to the first change in Source, shows inline hunk prev/next controls, and supports inline line comments", async () => {
