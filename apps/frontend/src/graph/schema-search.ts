@@ -1,4 +1,5 @@
 import type { DatabaseSnapshot, SemanticBundle, TableDefinition } from "../platform";
+import type { SemanticRecallHit } from "../platform/local-semantic";
 import { matchAssetLinks, type SearchAssetLink, type SearchAssetMatch } from "./asset-links";
 import { discoverTables, type DiscoveryEvidence } from "./business-discovery";
 import { normalizeSearchText, snapshotSearchIndex } from "./snapshot-search-index";
@@ -11,6 +12,7 @@ export interface SchemaSearchResult {
   nameMatch?: boolean;
   alias?: string;
   assetMatch?: SearchAssetMatch;
+  semanticMatch?: { score: number };
 }
 
 export interface SearchAliasMatch {
@@ -25,6 +27,7 @@ export interface SearchContext {
   semantics?: Pick<SemanticBundle, "domainGroups" | "knowledge">;
   aliases?: readonly SearchAliasMatch[];
   assetLinks?: readonly SearchAssetLink[];
+  semanticHits?: readonly SemanticRecallHit[];
   tableScores?: ReadonlyMap<string, number>;
   workingSetScores?: ReadonlyMap<string, number>;
   aliasScores?: ReadonlyMap<string, number>;
@@ -58,7 +61,7 @@ export function searchSchema(
       .map(({ table }) => ({ schema: table.key.schema, table, matchingColumns: [] }));
   }
 
-  const tiers: SchemaSearchResult[][] = [[], [], [], [], []];
+  const tiers: SchemaSearchResult[][] = [[], [], [], [], [], []];
   const selected = new Set<string>();
   const aliasMatches = new Map<string, { tier: number; alias: string }>();
   for (const alias of context?.aliases ?? emptyAliases) {
@@ -123,6 +126,30 @@ export function searchSchema(
         tiers[4].push({ schema: table.key.schema, table, matchingColumns, match });
       }
     }
+    if (selected.size < limit && context?.semanticHits?.length) {
+      const semanticByKey = new Map<string, number>();
+      for (const hit of context.semanticHits) {
+        if (!hit.tableKey || !Number.isFinite(hit.score) || hit.score <= 0) continue;
+        const previous = semanticByKey.get(hit.tableKey);
+        if (previous === undefined || hit.score > previous) {
+          semanticByKey.set(hit.tableKey, hit.score);
+        }
+      }
+      if (semanticByKey.size) {
+        for (const { id, table } of index.tables) {
+          if (selected.has(id)) continue;
+          const score = semanticByKey.get(id);
+          if (score === undefined) continue;
+          selected.add(id);
+          tiers[5].push({
+            schema: table.key.schema,
+            table,
+            matchingColumns: [],
+            semanticMatch: { score },
+          });
+        }
+      }
+    }
   }
 
   const aliasRank = (result: SchemaSearchResult) =>
@@ -142,11 +169,19 @@ export function searchSchema(
     if (workingDiff !== 0) return workingDiff;
     return rank(b) - rank(a);
   };
+  const compareSemantic = (a: SchemaSearchResult, b: SchemaSearchResult) => {
+    const workingDiff = workingSetRank(b) - workingSetRank(a);
+    if (workingDiff !== 0) return workingDiff;
+    const semanticDiff = (b.semanticMatch?.score ?? 0) - (a.semanticMatch?.score ?? 0);
+    if (semanticDiff !== 0) return semanticDiff;
+    return rank(b) - rank(a);
+  };
   const hasRankingSignals = Boolean(scores?.size || workingSet?.size || context?.aliasScores?.size);
-  return tiers.flatMap((tier) => hasRankingSignals
-    ? tier.sort(compare) : tier)
+  return tiers.flatMap((tier, tierIndex) => tierIndex === 5
+    ? tier.sort(compareSemantic)
+    : hasRankingSignals ? tier.sort(compare) : tier)
     .slice(0, limit)
-    .map((result) => result.matchingColumns.length || result.match || result.assetMatch ? result : {
+    .map((result) => result.matchingColumns.length || result.match || result.assetMatch || result.semanticMatch ? result : {
       ...result,
       matchingColumns: index.byTable.get(result.table)?.columns
         .filter((column) => column.name.lower.includes(normalized)).map(({ column }) => column.name) ?? emptyColumns,

@@ -40,14 +40,16 @@ pub(crate) async fn import_settings_file(
     input: SettingsFileInput,
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<SettingsFileReceipt, String> {
-    import_settings_file_inner(input, &state, &adaptation).await
+    import_settings_file_inner(input, &state, &adaptation, &semantic_index).await
 }
 
 async fn import_settings_file_inner(
     input: SettingsFileInput,
     state: &AppState,
     adaptation: &local_adaptation::LocalAdaptation,
+    semantic_index: &local_semantic_index::LocalSemanticIndex,
 ) -> Result<SettingsFileReceipt, String> {
     let path = validate_settings_file_path(&input.path)?;
     let _access = file_access::access(&path)?;
@@ -71,6 +73,9 @@ async fn import_settings_file_inner(
     let effective = apply_policy(bundle.app, None, &policy);
     adaptation
         .set_enabled(effective.app.privacy.local_adaptation)
+        .await;
+    semantic_index
+        .set_enabled(effective.app.privacy.local_semantic_search)
         .await;
     state.notify_offline(effective.app.privacy.offline_mode);
     for source in &mut bundle.sources {
@@ -419,6 +424,7 @@ mod tests {
         let file = dir.path().join("settings.json");
         let mut app = AppSettings::default();
         app.privacy.local_adaptation = false;
+        app.privacy.local_semantic_search = true;
         app.privacy.offline_mode = true;
         let bundle = SettingsExportBundle {
             format_version: settings_model::SETTINGS_SCHEMA_VERSION,
@@ -431,7 +437,9 @@ mod tests {
         let state = test_app_state().await;
         let offline_rx = state.subscribe_offline();
         let adaptation = local_adaptation::LocalAdaptation::new(dir.path(), true);
+        let semantic_index = local_semantic_index::LocalSemanticIndex::new(dir.path(), false);
         assert!(adaptation.generation().is_some());
+        assert!(semantic_index.generation().is_none());
 
         import_settings_file_inner(
             SettingsFileInput {
@@ -439,16 +447,19 @@ mod tests {
             },
             &state,
             &adaptation,
+            &semantic_index,
         )
         .await
         .unwrap();
 
         assert!(adaptation.generation().is_none());
+        assert!(semantic_index.generation().is_some());
         assert!(*offline_rx.borrow());
 
-        // Re-importing with local_adaptation = true and offline_mode = false re-enables L1 and clears offline.
+        // Re-importing with local_adaptation = true, local_semantic_search = false, and offline_mode = false syncs both flags.
         let mut app_enabled = AppSettings::default();
         app_enabled.privacy.local_adaptation = true;
+        app_enabled.privacy.local_semantic_search = false;
         app_enabled.privacy.offline_mode = false;
         let bundle_enabled = SettingsExportBundle {
             format_version: settings_model::SETTINGS_SCHEMA_VERSION,
@@ -464,11 +475,13 @@ mod tests {
             },
             &state,
             &adaptation,
+            &semantic_index,
         )
         .await
         .unwrap();
 
         assert!(adaptation.generation().is_some());
+        assert!(semantic_index.generation().is_none());
         assert!(!*offline_rx.borrow());
     }
 }

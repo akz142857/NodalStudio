@@ -93,6 +93,7 @@ mod git_readiness;
 mod github_releases;
 mod knowledge;
 mod local_adaptation;
+mod local_semantic_index;
 mod ontology;
 mod postgres_export;
 mod purchase;
@@ -2498,11 +2499,19 @@ pub fn run() {
             let initial_offline = initial_settings
                 .as_ref()
                 .is_ok_and(|settings| settings.app.privacy.offline_mode);
-            let adaptation_enabled =
-                initial_settings.is_ok_and(|settings| settings.app.privacy.local_adaptation);
+            let adaptation_enabled = initial_settings
+                .as_ref()
+                .is_ok_and(|settings| settings.app.privacy.local_adaptation);
+            let semantic_enabled = initial_settings
+                .as_ref()
+                .is_ok_and(|settings| settings.app.privacy.local_semantic_search);
             app.manage(local_adaptation::LocalAdaptation::new(
                 &cache_dir,
                 adaptation_enabled,
+            ));
+            app.manage(local_semantic_index::LocalSemanticIndex::new(
+                &cache_dir,
+                semantic_enabled,
             ));
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
@@ -2777,6 +2786,10 @@ pub fn run() {
                 local_adaptation::adaptation_record,
                 local_adaptation::adaptation_signals,
                 local_adaptation::adaptation_forget,
+                local_semantic_index::semantic_index_status,
+                local_semantic_index::semantic_index_sync,
+                local_semantic_index::semantic_index_search,
+                local_semantic_index::semantic_index_clear,
                 commands::search_aliases::list_search_aliases,
                 commands::search_aliases::save_search_alias,
                 commands::search_aliases::delete_search_alias,

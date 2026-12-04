@@ -25,11 +25,17 @@ pub(crate) async fn clear_layouts(
 #[tauri::command]
 pub(crate) async fn clear_regenerable_cache(
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<u64, String> {
-    adaptation
+    let adaptation_cleared = adaptation
         .clear()
         .await
-        .map_err(|_| "Unable to clear local usage.".into())
+        .map_err(|_| "Unable to clear local usage.".to_owned())?;
+    let semantic_cleared = semantic_index
+        .clear()
+        .await
+        .map_err(|_| "Unable to clear local semantic index.".to_owned())?;
+    Ok(adaptation_cleared + semantic_cleared)
 }
 
 #[tauri::command]
@@ -37,8 +43,9 @@ pub(crate) async fn delete_source_data(
     input: DeleteSourceDataInput,
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<u64, String> {
-    delete_source_data_inner(input, &state, &adaptation).await
+    delete_source_data_inner(input, &state, &adaptation, &semantic_index).await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -46,6 +53,7 @@ async fn delete_source_data_inner(
     input: DeleteSourceDataInput,
     state: &AppState,
     adaptation: &local_adaptation::LocalAdaptation,
+    semantic_index: &local_semantic_index::LocalSemanticIndex,
 ) -> Result<u64, String> {
     if !input.selection.connection && !input.selection.history && !input.selection.semantics {
         return Err("Select at least one local data category to delete.".into());
@@ -53,6 +61,7 @@ async fn delete_source_data_inner(
     let _operation = acquire_cloud_operation(state, input.source_id).await?;
     let _aliases = super::search_aliases::ALIAS_WRITES.lock().await;
     let _adaptation = adaptation.lock().await;
+    let _semantic = semantic_index.lock().await;
     let all_sources = state
         .store
         .list_data_sources()
@@ -68,9 +77,8 @@ async fn delete_source_data_inner(
     let mut alias_scopes = Vec::new();
     let mut l1_scope = None;
     let mut l1_server_database = None;
-    if input.selection.connection
-        && let Some(profile) = &profile
-    {
+    let mut semantic_scope = None;
+    if let Some(profile) = &profile {
         let surviving: Vec<&DataSourceProfile> = all_sources
             .iter()
             .filter(|source| source.id != input.source_id)
@@ -107,26 +115,34 @@ async fn delete_source_data_inner(
             }
         }
 
-        alias_scopes = super::search_aliases::deletion_scopes(profile)
-            .into_iter()
-            .filter(|scope| !retained_alias_scopes.contains(scope))
-            .collect();
+        if !profile.is_server_connection() {
+            semantic_scope = local_adaptation::database_scope(profile)
+                .await
+                .filter(|scope| !retained_l1_scopes.contains(scope));
+        }
 
-        let target_scope = if profile.is_server_connection() {
-            local_adaptation::server_scope(profile)
-        } else {
-            local_adaptation::database_scope(profile).await
-        };
-        l1_scope = target_scope.filter(|scope| !retained_l1_scopes.contains(scope));
+        if input.selection.connection {
+            alias_scopes = super::search_aliases::deletion_scopes(profile)
+                .into_iter()
+                .filter(|scope| !retained_alias_scopes.contains(scope))
+                .collect();
 
-        let parent = profile
-            .server_source_id
-            .and_then(|id| surviving_by_id.get(&id).copied());
-        l1_server_database = parent
-            .and_then(local_adaptation::server_scope)
-            .filter(|_| !profile.database.is_empty())
-            .map(|server| (server, profile.database.clone()))
-            .filter(|pair| !retained_server_databases.contains(pair));
+            let target_scope = if profile.is_server_connection() {
+                local_adaptation::server_scope(profile)
+            } else {
+                local_adaptation::database_scope(profile).await
+            };
+            l1_scope = target_scope.filter(|scope| !retained_l1_scopes.contains(scope));
+
+            let parent = profile
+                .server_source_id
+                .and_then(|id| surviving_by_id.get(&id).copied());
+            l1_server_database = parent
+                .and_then(local_adaptation::server_scope)
+                .filter(|_| !profile.database.is_empty())
+                .map(|server| (server, profile.database.clone()))
+                .filter(|pair| !retained_server_databases.contains(pair));
+        }
     }
 
     let affected = state
@@ -156,6 +172,15 @@ async fn delete_source_data_inner(
             0
         };
 
+    let semantic_cleared = if let Some(scope) = semantic_scope.as_deref() {
+        semantic_index
+            .clear_scope_locked(scope)
+            .await
+            .unwrap_or_default()
+    } else {
+        0
+    };
+
     if input.selection.connection
         && let Some(profile) = &profile
     {
@@ -165,7 +190,7 @@ async fn delete_source_data_inner(
         delete_secret(KEYRING_SERVICE, input.source_id)?;
         delete_secret(connection_credentials::SSH_SERVICE, input.source_id)?;
     }
-    Ok(affected + cleared)
+    Ok(affected + cleared + semantic_cleared)
 }
 
 #[tauri::command]
@@ -296,6 +321,7 @@ pub(crate) async fn factory_reset(
     connection_folder: State<'_, connection_sync::folder::FolderRuntime>,
     review: State<'_, code_view::review::ReviewState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
+    semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
 ) -> Result<u64, String> {
     if input.confirmation != "DELETE LOCAL DATA" {
         return Err("Factory reset requires the exact confirmation phrase.".into());
@@ -324,18 +350,30 @@ pub(crate) async fn factory_reset(
         .await
         .map_err(safe_store_error)?;
     let cleared = adaptation.clear().await.unwrap_or_default();
+    let semantic_cleared = semantic_index.clear().await.unwrap_or_default();
+    let default_privacy = AppSettings::default().privacy;
     adaptation
-        .set_enabled(AppSettings::default().privacy.local_adaptation)
+        .set_enabled(default_privacy.local_adaptation)
+        .await;
+    semantic_index
+        .set_enabled(default_privacy.local_semantic_search)
         .await;
     state.notify_offline(false);
-    Ok(affected + cleared)
+    Ok(affected + cleared + semantic_cleared)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_adaptation::{Kind, LocalAdaptation, Observation, Scope, SignalRequest};
-    use schema_model::{ConnectionSecurity, SslMode};
+    use crate::{
+        local_adaptation::{Kind, LocalAdaptation, Observation, Scope, SignalRequest},
+        local_semantic_index::{
+            LocalSemanticIndex, SemanticSearchInput, SemanticSyncInput,
+        },
+    };
+    use schema_model::{
+        ConnectionSecurity, DatabaseInfo, SchemaDefinition, SslMode, TableDefinition,
+    };
     use snapshot_store::UpsertWorkspaceRecord;
 
     fn pg_profile(
@@ -402,6 +440,7 @@ mod tests {
         store.save_data_source(&writer).await.unwrap();
 
         let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), true);
         let generation = adaptation.generation().unwrap();
         assert!(
             adaptation
@@ -431,6 +470,40 @@ mod tests {
                 .unwrap()
         );
 
+        let mut reader_snapshot = DatabaseSnapshot::new(
+            reader.id,
+            DatabaseInfo {
+                name: "shop".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "17".into(),
+            },
+            vec![SchemaDefinition {
+                name: "public".into(),
+                tables: vec![TableDefinition::empty("public", "payout_record")],
+                views: Vec::new(),
+                enums: Vec::new(),
+                programs: Vec::new(),
+                dependencies: Vec::new(),
+            }],
+        );
+        reader_snapshot.canonicalize().unwrap();
+        store.save_captured_snapshot(&reader_snapshot).await.unwrap();
+        let mut writer_snapshot = reader_snapshot.clone();
+        writer_snapshot.id = Uuid::new_v4();
+        writer_snapshot.source_id = writer.id;
+        store.save_captured_snapshot(&writer_snapshot).await.unwrap();
+        semantic_index
+            .sync(
+                &store,
+                SemanticSyncInput {
+                    source_id: reader.id,
+                    snapshot_id: reader_snapshot.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(semantic_index.status().await.indexed_tables, 1);
+
         let shared_alias_scope = local_adaptation::alias_scope(&reader).unwrap();
         assert_eq!(
             Some(shared_alias_scope.as_str()),
@@ -458,9 +531,14 @@ mod tests {
         let state = state_with_store(store);
 
         // Delete the first account; surviving writer shares both DB scope and (server, "shop").
-        delete_source_data_inner(delete_connection_input(reader.id), &state, &adaptation)
-            .await
-            .unwrap();
+        delete_source_data_inner(
+            delete_connection_input(reader.id),
+            &state,
+            &adaptation,
+            &semantic_index,
+        )
+        .await
+        .unwrap();
 
         let db_signals = adaptation
             .signals(
@@ -476,6 +554,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db_signals.len(), 1);
+
+        // Shared semantic scope must also be preserved for the surviving writer connection.
+        assert_eq!(semantic_index.status().await.indexed_tables, 1);
+        let surviving_hits = semantic_index
+            .search(
+                &state.store,
+                SemanticSearchInput {
+                    source_id: writer.id,
+                    snapshot_id: writer_snapshot.id,
+                    query: "提现".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(surviving_hits.len(), 1);
 
         let server_signals = adaptation
             .signals(
@@ -503,10 +597,16 @@ mod tests {
             1
         );
 
-        // Delete the last connection referencing that DB; now L1 DB scope, (server, "shop"), and L2 aliases must be cleaned.
-        delete_source_data_inner(delete_connection_input(writer.id), &state, &adaptation)
-            .await
-            .unwrap();
+        // Delete the last connection referencing that DB; now L1 DB scope, (server, "shop"), L2 aliases, and L3 semantic scope must be cleaned.
+        delete_source_data_inner(
+            delete_connection_input(writer.id),
+            &state,
+            &adaptation,
+            &semantic_index,
+        )
+        .await
+        .unwrap();
+        assert_eq!(semantic_index.status().await.indexed_tables, 0);
 
         assert!(
             state
@@ -562,6 +662,7 @@ mod tests {
         store.save_data_source(&source).await.unwrap();
 
         let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), true);
         let generation = adaptation.generation().unwrap();
         assert!(
             adaptation
@@ -580,6 +681,34 @@ mod tests {
                 .await
                 .unwrap()
         );
+        let mut snapshot = DatabaseSnapshot::new(
+            source.id,
+            DatabaseInfo {
+                name: "orders_db".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "17".into(),
+            },
+            vec![SchemaDefinition {
+                name: "public".into(),
+                tables: vec![TableDefinition::empty("public", "payout_record")],
+                views: Vec::new(),
+                enums: Vec::new(),
+                programs: Vec::new(),
+                dependencies: Vec::new(),
+            }],
+        );
+        snapshot.canonicalize().unwrap();
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+        semantic_index
+            .sync(
+                &store,
+                SemanticSyncInput {
+                    source_id: source.id,
+                    snapshot_id: snapshot.id,
+                },
+            )
+            .await
+            .unwrap();
 
         let mut conn = sqlx::SqliteConnection::connect_with(
             &sqlx::sqlite::SqliteConnectOptions::new().filename(&store_path),
@@ -596,11 +725,17 @@ mod tests {
         conn.close().await.unwrap();
 
         let state = state_with_store(store);
-        let result =
-            delete_source_data_inner(delete_connection_input(source.id), &state, &adaptation).await;
+        let result = delete_source_data_inner(
+            delete_connection_input(source.id),
+            &state,
+            &adaptation,
+            &semantic_index,
+        )
+        .await;
         assert!(result.is_err());
 
-        // Main store failed, so L1 adaptation data must NOT have been prematurely cleared.
+        // Main store failed, so neither L1 adaptation nor L3 semantic cache was prematurely cleared.
+        assert_eq!(semantic_index.status().await.indexed_tables, 1);
         let signals = adaptation
             .signals(
                 &state.store,

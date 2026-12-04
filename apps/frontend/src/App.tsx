@@ -63,6 +63,7 @@ import type { SchemaSearchResult, SearchContext } from "./graph/schema-search";
 import { GlobalSearch } from "./components/GlobalSearch";
 import { useCodeTableLinks } from "./platform/code-table-links";
 import { databaseAdaptation, discardPendingAdaptation, listenForSqlAdaptation, LocalAdaptationEnabled, recordAdaptation } from "./platform/local-adaptation";
+import { LocalSemanticEnabled, notifySemanticStatusChanged, resetSemanticSyncState, syncSemanticIndex } from "./platform/local-semantic";
 import { clearWorkingSet, recordWorkingTable, useWorkingSetTables, WorkingSetBridgeContext } from "./platform/working-set";
 import { normalizeSearchText, objectId as searchTableId, snapshotSearchIndex } from "./graph/snapshot-search-index";
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
@@ -591,12 +592,28 @@ export function App() {
 
   const adaptationEnabled = runtime.data?.kind === "desktop" && settings.app.privacy.localAdaptation;
   const liveAdaptation = Boolean(adaptationEnabled && !historyPreview && snapshot && recentSnapshots.data?.[0] === snapshot.id);
+  const semanticSearchEnabled = Boolean(
+    runtime.data?.kind === "desktop"
+    && settings.app.privacy.localSemanticSearch
+    && !historyPreview
+    && snapshot
+    && recentSnapshots.data?.[0] === snapshot.id,
+  );
   useEffect(() => {
     if (!adaptationEnabled) {
       discardPendingAdaptation();
       clearWorkingSet();
     } else return listenForSqlAdaptation();
   }, [adaptationEnabled]);
+  useEffect(() => {
+    if (!settings.app.privacy.localSemanticSearch) {
+      resetSemanticSyncState();
+    }
+  }, [settings.app.privacy.localSemanticSearch]);
+  useEffect(() => {
+    if (!semanticSearchEnabled || !snapshot) return;
+    void syncSemanticIndex(snapshot.sourceId, snapshot.id);
+  }, [semanticSearchEnabled, snapshot]);
   useEffect(() => {
     previousTableAccess.current = undefined;
   }, [snapshot?.sourceId, historyPreview, liveAdaptation]);
@@ -897,10 +914,12 @@ export function App() {
       queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId: removedId }) });
       clearSavedQueries(removedId);
       clearWorkingSet({ type: "database", sourceId: removedId });
+      resetSemanticSyncState(removedId);
       clearQuerySessionsForSource(removedId);
       workbenchStore.getState().removeSource(removedId);
     }
     if (removedIds.size > 0) {
+      notifySemanticStatusChanged();
       setSavedQueryCatalog((catalog) => (catalog && removedIds.has(catalog.sourceId) ? undefined : catalog));
     }
     const openedSourceId = domainWorkspace.current.snapshot?.sourceId;
@@ -2180,6 +2199,7 @@ export function App() {
   return (
     <I18nProvider value={i18n}>
     <LocalAdaptationEnabled.Provider value={adaptationEnabled}>
+    <LocalSemanticEnabled.Provider value={semanticSearchEnabled}>
     <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined} className={`app-shell${showUpdateBanner ? " has-update-banner" : ""}`} onContextMenu={globalNote.contextMenu}>
@@ -3137,6 +3157,8 @@ export function App() {
           onUpdateSource={updateSourceSettings}
           onResetApp={async () => {
             await platform.resetAppSettings();
+            resetSemanticSyncState();
+            notifySemanticStatusChanged();
             resizeRowPanel(DEFAULT_ROW_PANEL_WIDTH);
             setSettings(await platform.getSettings(snapshot?.sourceId));
           }}
@@ -3164,6 +3186,8 @@ export function App() {
           onDataSourcesChanged={refreshDataSources}
           onFactoryReset={() => {
             discardPendingAdaptation();
+            resetSemanticSyncState();
+            notifySemanticStatusChanged();
             clearWorkingSet();
             queryClient.removeQueries({ queryKey: ["personal-search-aliases"] });
             clearQuerySessions();
@@ -3196,6 +3220,7 @@ export function App() {
       includeComments={Boolean(settings.source?.ai.includeComments)} onSave={saveAlias} onClose={() => setAliasDialog(undefined)} />}
     </SearchAliasesContext.Provider>
     </WorkingSetBridgeContext.Provider>
+    </LocalSemanticEnabled.Provider>
     </LocalAdaptationEnabled.Provider>
     </I18nProvider>
   );

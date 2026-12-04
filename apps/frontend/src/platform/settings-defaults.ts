@@ -13,7 +13,7 @@ export function defaultAppSettings(): AppSettings {
     canvas: { showSchema: true, showTableComments: true, showColumnTypes: true, showColumnNullable: true, showColumnDefaults: false, showColumnComments: true, showKeyBadges: true, indexes: "expanded", maxInitialColumns: 60, showDeclaredRelationships: true, showInferredRelationships: true, fieldLevelEdges: true, showRelationNames: false, showCardinality: false, showReferentialActions: false, relationshipHighlightDepth: 1, edgeStyle: "orthogonal", layoutDirection: "leftToRight", nodeSpacing: 70, layerSpacing: 110, edgeSpacing: 24, restorePersonalLayout: true, largeModelThreshold: 500 },
     connectionDefaults: { databaseEngine: "postgreSql", sslMode: "disable" },
     history: { capturePolicy: "onChange", retention: "forever", retentionValue: 100, preserveHighRisk: true, storageWarningMegabytes: 1024 },
-    privacy: { offlineMode: false, localAdaptation: true, diagnosticsEnabled: false, crashReportsEnabled: false, logLevel: "warn", logRetentionDays: 14 },
+    privacy: { offlineMode: false, localAdaptation: true, localSemanticSearch: false, diagnosticsEnabled: false, crashReportsEnabled: false, logLevel: "warn", logRetentionDays: 14 },
     notifications: { schemaChanges: "highRisk", gitConflicts: true, cloudFailures: true, storageWarnings: true, updateAvailable: true, systemNotifications: false, quietHoursEnabled: false, quietHoursStart: "22:00", quietHoursEnd: "08:00" },
     shortcuts: { bindings: { openSettings: "Mod+,", focusSearch: "Mod+F", refreshSchema: "Mod+R", toggleLeftSidebar: "Mod+Shift+L", toggleRightInspector: "Mod+Shift+I", fitCanvas: "F", focusSelectedTable: "Enter", relayoutCanvas: "Mod+Shift+R" } },
     updates: { automaticChecks: true, channel: "stable", customFeedUrl: null },

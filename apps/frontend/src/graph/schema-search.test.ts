@@ -228,6 +228,111 @@ it("orders same-tier ties as aliasScores > workingSetScores > tableScores and fu
   }).map(({ table }) => table.key.name)).toEqual(["alias_target_a", "sales_b", "alias_target_b", "sales_a"]);
 });
 
+it("enforces strict 6-tier ranking so semantic recall stays in tier 5, never overrides tiers 0-4, and skips when limit is full", () => {
+  const exact = table("sales", []);
+  const aliasTarget = table("purchases", []);
+  const prefix = table("sales_summary", []);
+  const contains = table("all_sales", []);
+  const assetTarget = table("influencer_sale_goods", []);
+  const columnOnly = table("metrics", ["sales"]);
+  const semanticHigh = table("kol_goods", []);
+  const semanticWorking = table("creator_sku", []);
+  const semanticFrecency = table("merchant_item", []);
+  const semanticTieLow = table("merchant_item_archive", []);
+  const fixture = {
+    ...snapshot,
+    schemas: [{
+      ...snapshot.schemas[0],
+      tables: [
+        semanticTieLow,
+        semanticFrecency,
+        semanticWorking,
+        semanticHigh,
+        columnOnly,
+        assetTarget,
+        contains,
+        prefix,
+        aliasTarget,
+        exact,
+      ],
+    }],
+  };
+  const aliases = [{ alias: "sales", normalizedAlias: "sales", tableKey: objectId(aliasTarget.key), enabled: true }];
+  const assetLinks: SearchAssetLink[] = [
+    {
+      kind: "savedQuery",
+      tableKey: objectId(assetTarget.key),
+      label: "sales report",
+      normalizedTerms: ["sales report", "sales"],
+    },
+  ];
+  const semanticHits = [
+    // Duplicate of tier-0/tier-4 tables and non-existent ghost table must not pollute tier 5.
+    { tableKey: objectId(exact.key), score: 0.99 },
+    { tableKey: objectId(assetTarget.key), score: 0.98 },
+    { tableKey: JSON.stringify(["public", "ghost_table"]), score: 0.99 },
+    { tableKey: objectId(semanticHigh.key), score: 0.92 },
+    { tableKey: objectId(semanticWorking.key), score: 0.65 },
+    { tableKey: objectId(semanticTieLow.key), score: 0.7 },
+    { tableKey: objectId(semanticFrecency.key), score: 0.7 },
+  ];
+  const workingSetScores = new Map([[objectId(semanticWorking.key), 1.0]]);
+  const tableScores = new Map([
+    [objectId(semanticHigh.key), 100],
+    [objectId(semanticFrecency.key), 40],
+    [objectId(semanticTieLow.key), 5],
+  ]);
+
+  const results = searchSchema(fixture, "sales", 10, {
+    includeComments: false,
+    aliases,
+    assetLinks,
+    semanticHits,
+    workingSetScores,
+    tableScores,
+  });
+
+  // Tiers 0-4 come strictly before Tier 5; inside Tier 5 order is workingSet > semantic score > frecency.
+  expect(results.map(({ table }) => table.key.name)).toEqual([
+    "sales",
+    "purchases",
+    "sales_summary",
+    "all_sales",
+    "influencer_sale_goods",
+    "metrics",
+    "creator_sku",
+    "kol_goods",
+    "merchant_item",
+    "merchant_item_archive",
+  ]);
+  expect(results[0].semanticMatch).toBeUndefined();
+  expect(results[4].assetMatch).toEqual({ kind: "savedQuery", label: "sales report" });
+  expect(results[4].semanticMatch).toBeUndefined();
+  expect(results[6].semanticMatch).toEqual({ score: 0.65 });
+  expect(results[7].semanticMatch).toEqual({ score: 0.92 });
+  expect(results[8].semanticMatch).toEqual({ score: 0.7 });
+  expect(results[9].semanticMatch).toEqual({ score: 0.7 });
+
+  // When tiers 0-4 already fill `limit`, semantic hits are never added.
+  const capped = searchSchema(fixture, "sales", 6, {
+    includeComments: false,
+    aliases,
+    assetLinks,
+    semanticHits,
+    workingSetScores,
+    tableScores,
+  });
+  expect(capped.map(({ table }) => table.key.name)).toEqual([
+    "sales",
+    "purchases",
+    "sales_summary",
+    "all_sales",
+    "influencer_sale_goods",
+    "metrics",
+  ]);
+  expect(capped.every((entry) => entry.semanticMatch === undefined)).toBe(true);
+});
+
 it.skipIf(process.env.NODAL_SEARCH_BENCH !== "1")("measures warm personalization overhead on 1,200 tables and 14,400 columns", () => {
   const tables = Array.from({ length: 1200 }, (_, i) => {
     const entry = table(`commerce_${i}_orders`, Array.from({ length: 12 }, (_, j) => `field_${j}_customer_${i}`));

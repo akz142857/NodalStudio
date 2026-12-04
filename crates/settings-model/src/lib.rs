@@ -314,6 +314,8 @@ impl Default for HistorySettings {
 pub struct PrivacySettings {
     #[serde(default = "local_adaptation_default")]
     pub local_adaptation: bool,
+    #[serde(default)]
+    pub local_semantic_search: bool,
     pub offline_mode: bool,
     pub diagnostics_enabled: bool,
     pub crash_reports_enabled: bool,
@@ -329,6 +331,7 @@ impl Default for PrivacySettings {
     fn default() -> Self {
         Self {
             local_adaptation: local_adaptation_default(),
+            local_semantic_search: false,
             offline_mode: false,
             diagnostics_enabled: false,
             crash_reports_enabled: false,
@@ -1310,6 +1313,27 @@ mod tests {
         assert!(!effective.source.as_ref().unwrap().cloud.sync_snapshots);
         assert!(!effective.source.unwrap().ai.enabled);
         assert!(effective.managed.iter().any(|item| item.path == "canvas"));
+    }
+
+    #[test]
+    fn local_semantic_search_defaults_off_for_legacy_settings_and_round_trips() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        let privacy = legacy["privacy"].as_object_mut().unwrap();
+        assert_eq!(
+            privacy.get("localSemanticSearch"),
+            Some(&serde_json::json!(false))
+        );
+        privacy.remove("localSemanticSearch");
+
+        let mut restored: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.privacy.local_semantic_search);
+        assert!(restored.privacy.local_adaptation);
+
+        restored.privacy.local_semantic_search = true;
+        let round_tripped: AppSettings =
+            serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+        assert!(round_tripped.privacy.local_semantic_search);
+        assert!(round_tripped.validate().is_ok());
     }
 }
 

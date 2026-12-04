@@ -1,10 +1,22 @@
 import { createRef, useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+
+const tauriMocks = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: tauriMocks.isTauri,
+  invoke: tauriMocks.invoke,
+}));
+
 import { createTranslator } from "../i18n";
 import type { SearchAssetLink } from "../graph/asset-links";
 import { objectId } from "../graph/snapshot-search-index";
 import { LocalAdaptationEnabled } from "../platform/local-adaptation";
+import { LocalSemanticEnabled, SEMANTIC_RECALL_DEBOUNCE_MS } from "../platform/local-semantic";
 import { SearchAliasesContext, type PersonalAlias } from "../platform/search-aliases";
 import { clearWorkingSet, recordWorkingTable } from "../platform/working-set";
 import { reportSnapshot } from "../test/schema-report-fixture";
@@ -14,6 +26,10 @@ import { createSchemaSearchStore } from "./schema-search-store";
 afterEach(() => {
   cleanup();
   clearWorkingSet();
+  tauriMocks.isTauri.mockReset();
+  tauriMocks.isTauri.mockReturnValue(false);
+  tauriMocks.invoke.mockReset();
+  vi.useRealTimers();
 });
 
 const [customers, orders] = reportSnapshot.schemas[0].tables;
@@ -254,4 +270,99 @@ it("short-circuits working set tables when LocalAdaptationEnabled is false", () 
     </LocalAdaptationEnabled.Provider>,
   );
   expect(screen.getByRole("option", { name: label("orders") })).toBeVisible();
+});
+
+it("renders soft semantic recall labels in zh-CN and en, appends tier-5 results via IPC, and skips IPC when tiers 0-4 already have 10 matches", async () => {
+  vi.useFakeTimers();
+  tauriMocks.isTauri.mockReturnValue(true);
+  tauriMocks.invoke.mockImplementation((command: string) => {
+    if (command === "semantic_index_search") {
+      return Promise.resolve([{ tableKey: objectId(orders.key), score: 0.87 }]);
+    }
+    return Promise.resolve([]);
+  });
+
+  // 1. Fewer than 10 matches in tiers 0-4 -> invokes semantic_index_search and shows soft labels in zh-CN.
+  const zhRender = render(
+    <LocalSemanticEnabled.Provider value={true}>
+      <GlobalSearch
+        store={createSchemaSearchStore()}
+        inputRef={createRef<HTMLInputElement>()}
+        snapshot={reportSnapshot}
+        context={{ includeComments: false }}
+        showActions={false}
+        canOpenInQuery={false}
+        t={createTranslator("zh-CN")}
+        onLocate={vi.fn()}
+        onShowRelated={vi.fn()}
+        onOpenInQuery={vi.fn()}
+      />
+    </LocalSemanticEnabled.Provider>,
+  );
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "达人商品" } });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(SEMANTIC_RECALL_DEBOUNCE_MS);
+    await Promise.resolve();
+  });
+  expect(tauriMocks.invoke).toHaveBeenCalledWith("semantic_index_search", {
+    input: { sourceId: reportSnapshot.sourceId, snapshotId: reportSnapshot.id, query: "达人商品", limit: 10 },
+  });
+  expect(screen.getByRole("option", { name: /orders.*语义相近/i })).toBeVisible();
+  expect(screen.getAllByText("语义相近")).toHaveLength(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+  zhRender.unmount();
+
+  // 2. English soft label ("Semantically related") via semanticHits context.
+  const enRender = render(
+    <GlobalSearch
+      store={createSchemaSearchStore()}
+      inputRef={createRef<HTMLInputElement>()}
+      snapshot={reportSnapshot}
+      context={{ includeComments: false, semanticHits: [{ tableKey: objectId(orders.key), score: 0.81 }] }}
+      showActions={false}
+      canOpenInQuery={false}
+      t={createTranslator("en")}
+      onLocate={vi.fn()}
+      onShowRelated={vi.fn()}
+      onOpenInQuery={vi.fn()}
+    />,
+  );
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "creator goods" } });
+  expect(screen.getByRole("option", { name: /orders.*Semantically related/i })).toBeVisible();
+  expect(screen.getAllByText("Semantically related")).toHaveLength(2);
+  enRender.unmount();
+
+  // 3. When tiers 0-4 already fill all 10 slots, semantic_index_search must NOT be called.
+  tauriMocks.invoke.mockClear();
+  const tenTables = Array.from({ length: 10 }, (_, index) => ({
+    ...orders,
+    key: { ...orders.key, name: `order_batch_${index}` },
+  }));
+  const fullSnapshot = {
+    ...reportSnapshot,
+    schemas: [{ ...reportSnapshot.schemas[0], tables: tenTables }],
+  };
+  render(
+    <LocalSemanticEnabled.Provider value={true}>
+      <GlobalSearch
+        store={createSchemaSearchStore()}
+        inputRef={createRef<HTMLInputElement>()}
+        snapshot={fullSnapshot}
+        context={{ includeComments: false }}
+        showActions={false}
+        canOpenInQuery={false}
+        t={createTranslator("en")}
+        onLocate={vi.fn()}
+        onShowRelated={vi.fn()}
+        onOpenInQuery={vi.fn()}
+      />
+    </LocalSemanticEnabled.Provider>,
+  );
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "order_batch" } });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(SEMANTIC_RECALL_DEBOUNCE_MS + 50);
+    await Promise.resolve();
+  });
+  expect(screen.getAllByRole("option")).toHaveLength(10);
+  expect(tauriMocks.invoke).not.toHaveBeenCalledWith("semantic_index_search", expect.anything());
 });

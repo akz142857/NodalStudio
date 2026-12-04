@@ -1,14 +1,23 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { objectId, objectLabel } from "../../graph/snapshot-search-index";
 import { useI18n } from "../../i18n";
 import type { DataSourceProfile, NodalStudioPlatform } from "../../platform";
 import {
+  clearSemanticIndex,
+  DEFAULT_SEMANTIC_STATUS,
+  getSemanticIndexStatus,
+  notifySemanticStatusChanged,
+  resetSemanticSyncState,
+  subscribeSemanticStatus,
+  type SemanticIndexStatus,
+} from "../../platform/local-semantic";
+import {
   copyPersonalAliases, deletePersonalAlias, savePersonalAlias, usePersonalAliases, type PersonalAlias,
 } from "../../platform/search-aliases";
 import { PersonalAliasDialog } from "../PersonalAliasDialog";
-import { SelectRow } from "./SettingsControls";
+import { SelectRow, ToggleRow } from "./SettingsControls";
 
 function displayKey(key: string): string {
   try { return (JSON.parse(key) as string[]).join("."); }
@@ -193,5 +202,90 @@ function AliasList({ sourceId, sources, profiles, platform }: { sourceId: string
     </>}
     {add && snapshot.data && <PersonalAliasDialog snapshot={snapshot.data} includeComments onClose={() => setAdd(false)}
       onSave={async (input) => { await savePersonalAlias(input); await client.invalidateQueries({ queryKey: ["personal-search-aliases"] }); }} />}
+  </>;
+}
+
+function formatSemanticBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function LocalSemanticSettings({
+  enabled,
+  onToggle,
+  onClearMessage,
+  onError,
+}: {
+  enabled: boolean;
+  onToggle: (next: boolean) => Promise<unknown> | void;
+  onClearMessage?: (message: string) => void;
+  onError?: (error: string) => void;
+}) {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<SemanticIndexStatus>(DEFAULT_SEMANTIC_STATUS);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void getSemanticIndexStatus().then((next) => {
+        if (active) setStatus(next);
+      });
+    };
+    refresh();
+    const unsubscribe = subscribeSemanticStatus(refresh);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [enabled]);
+
+  return <>
+    <ToggleRow
+      label={t("settings.localSemanticSearchEnabled")}
+      description={t("settings.localSemanticSearchDescription")}
+      checked={enabled}
+      onChange={(next) => {
+        void Promise.resolve(onToggle(next)).then(() => {
+          if (!next) resetSemanticSyncState();
+          notifySemanticStatusChanged();
+        });
+      }}
+    />
+    <div className="external-capabilities">
+      <div>
+        <span>{t("settings.localSemanticModel")}</span>
+        <b>{status.modelId || t(status.installed ? "settings.localSemanticModelReady" : "settings.localSemanticModelNotInstalled")}</b>
+      </div>
+      <div>
+        <span>{t("settings.localSemanticIndexedTables")}</span>
+        <b>{status.indexedTables}</b>
+      </div>
+      <div>
+        <span>{t("settings.localSemanticCacheSize")}</span>
+        <b>{formatSemanticBytes(status.storageBytes)}</b>
+      </div>
+    </div>
+    <div className="setting-row search-setting-action">
+      <Button
+        size="small"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void clearSemanticIndex()
+            .then((next) => {
+              setStatus(next);
+              onClearMessage?.(t("settings.localSemanticCleared"));
+            })
+            .catch((reason) => {
+              onError?.(reason instanceof Error ? reason.message : String(reason));
+            })
+            .finally(() => { setBusy(false); });
+        }}
+      >
+        {t("settings.clearLocalSemanticCache")}
+      </Button>
+    </div>
   </>;
 }

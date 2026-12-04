@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { databaseAdaptation, forgetAdaptation, recordAdaptation, useAdaptation } from "../platform/local-adaptation";
+import { useSemanticRecall } from "../platform/local-semantic";
 import { useWorkingSetTables } from "../platform/working-set";
 import { normalizeSearchText, objectId, objectLabel } from "../graph/snapshot-search-index";
 import { useAliasesFor, type PersonalAlias, type SavePersonalAlias } from "../platform/search-aliases";
@@ -88,14 +89,39 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   const workingSetScores = context.workingSetScores ?? contextWorkingSet;
   const scoredAlias = preferredAlias(aliases, needle);
   const { scores: aliasScores } = useAdaptation(scope, "aliasChoice", scoredAlias, Boolean(scoredAlias));
-  const schemaSearchResults = useMemo(() => searchSchema(snapshot, query, 10, {
+  const baseSearchContext = useMemo<SearchContext>(() => ({
     ...context,
     aliases,
     tableScores: scores,
     workingSetScores,
     aliasScores,
     scoredAlias: preferredAlias(aliases, normalizeSearchText(query)),
-  }), [aliasScores, aliases, context, query, scores, snapshot, workingSetScores]);
+  }), [aliasScores, aliases, context, query, scores, workingSetScores]);
+  const baseSearchResults = useMemo(
+    () => searchSchema(snapshot, query, 10, baseSearchContext),
+    [baseSearchContext, query, snapshot],
+  );
+  const shouldQuerySemantic = Boolean(
+    open
+    && snapshot
+    && query.trim().length >= 2
+    && baseSearchResults.length < 10
+    && context.semanticHits === undefined,
+  );
+  const recalledSemanticHits = useSemanticRecall(
+    snapshot?.sourceId,
+    snapshot?.id,
+    query,
+    shouldQuerySemantic,
+    10,
+  );
+  const semanticHits = context.semanticHits ?? recalledSemanticHits;
+  const schemaSearchResults = useMemo(
+    () => (context.semanticHits === undefined && semanticHits.length
+      ? searchSchema(snapshot, query, 10, { ...baseSearchContext, semanticHits })
+      : baseSearchResults),
+    [baseSearchContext, baseSearchResults, context.semanticHits, query, semanticHits, snapshot],
+  );
   const hasSchemaQualifier = needle.includes(".");
   const hasNamePrefix = schemaSearchResults.some((result) => result.nameMatch
     && (normalizeSearchText(result.table.key.name).startsWith(needle)
@@ -264,6 +290,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
               <strong>{result.table.key.name}</strong>
               <span>{result.alias ? t("searchAlias.match", { value0: result.alias })
                 : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
+                : result.semanticMatch ? t("navigation.searchSemanticMatch")
                 : <>{result.schema}{result.matchingColumns.length ? ` · ${result.matchingColumns.slice(0, 3).join(", ")}` : ""}</>}</span>
             </button>
             {canRemember && !remembered && <button type="button" className="global-search-alias-action" disabled={busy}
@@ -288,6 +315,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         {selectedSearchResult ? <div className="global-search-context">
           {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias })
             : selectedSearchResult.assetMatch ? formatAssetMatch(selectedSearchResult.assetMatch, t)
+            : selectedSearchResult.semanticMatch ? t("navigation.searchSemanticMatch")
             : searchMatch
               ? t(searchMatch.expanded ? "navigation.searchExpansionMatch" : "navigation.searchMetadataMatch", {
                 value0: [t(`navigation.searchEvidence.${searchMatch.basis}`), searchMatch.column].filter(Boolean).join(" "),
