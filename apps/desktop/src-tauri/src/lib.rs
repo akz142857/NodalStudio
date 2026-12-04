@@ -2809,6 +2809,7 @@ pub fn run() {
                 updates::install_update,
                 get_semantics,
                 change_review::get_change_review,
+                change_review::get_change_review_summary,
                 ontology::list_ontology,
                 ontology::confirm_ontology,
                 ontology::draft_ontology_last_month,

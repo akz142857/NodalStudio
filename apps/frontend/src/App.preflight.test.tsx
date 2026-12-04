@@ -1,3 +1,4 @@
+import { chooseStructureTool } from "./test/structure-tools";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -33,7 +34,7 @@ describe("App structure preflight integration", () => {
   it("checks the entire loaded snapshot independent of diagram search and comparison ghosts, locating a table returns to Model", async () => {
     await mount();
     fireEvent.change(screen.getByRole("combobox", { name: "Search schema" }), { target: { value: "no-tables-match" } });
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     const panel = screen.getByRole("region", { name: "Structure preflight" });
     await waitFor(() => expect(within(panel).getByRole("status")).toHaveTextContent("3 tables"));
     expect(screen.getByRole("article", { name: "table-primary-key: public.orders" })).toBeVisible();
@@ -47,14 +48,14 @@ describe("App structure preflight integration", () => {
 
   it("updates the checked source while open and provides an explicit way back to the diagram", async () => {
     await mount();
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     await waitFor(() => expect(within(screen.getByRole("region", { name: "Structure preflight" })).getByRole("status")).toHaveTextContent("Completed"));
     fireEvent.click(screen.getByRole("button", { name: "Capture other source" }));
     expect(within(screen.getByRole("region", { name: "Structure preflight" })).getByText(/Other source database/)).toBeVisible();
     await waitFor(() => expect(within(screen.getByRole("region", { name: "Structure preflight" })).getByRole("status")).toHaveTextContent("Completed"));
     fireEvent.click(screen.getByRole("button", { name: "Back to diagram" }));
     expect(screen.getByTestId("preflight-canvas")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
     expect(screen.queryByRole("region", { name: "Structure preflight" })).not.toBeInTheDocument();
   });
@@ -64,7 +65,7 @@ describe("App structure preflight integration", () => {
     const refresh = vi.spyOn(platform, "capturePostgresSnapshot");
     const query = vi.spyOn(platform, "executeReadonlyQuery");
     const save = vi.spyOn(platform, "saveAnnotation");
-    fireEvent.click(screen.getByRole("button", { name: "Structure preflight" }));
+    chooseStructureTool("Structure preflight");
     await waitFor(() => expect(within(screen.getByRole("region", { name: "Structure preflight" })).getByRole("status")).toHaveTextContent("Completed"));
     fireEvent.click(screen.getByRole("button", { name: "Run checks again" }));
     await waitFor(() => expect(within(screen.getByRole("region", { name: "Structure preflight" })).getByRole("status")).toHaveTextContent("Completed"));

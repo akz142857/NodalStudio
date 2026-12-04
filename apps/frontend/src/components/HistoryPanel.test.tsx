@@ -75,6 +75,7 @@ function platformMock(compareSnapshots: NodalStudioPlatform["compareSnapshots"])
     exportDatabaseFile: vi.fn(),
     cancelDatabaseExport: vi.fn(),
     getChangeReview: vi.fn(),
+    getChangeReviewSummary: vi.fn(),
     applyChangeReview: vi.fn(),
     listOntology: vi.fn(),
     confirmOntology: vi.fn(),

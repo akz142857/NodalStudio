@@ -7,7 +7,7 @@ import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-rev
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { I18nProvider, useI18n, useEventTranslator } from "./i18n";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ModelViewNavigation } from "./components/ModelViewNavigation";
 import { ConnectionPanel } from "./components/ConnectionPanel";
@@ -46,7 +46,7 @@ import { buildRoutineDdlInput, deriveRoutineIdentityArguments } from "./componen
 import { ViewConfirmDialog } from "./components/database/ViewDesigner";
 import { buildViewDdlInput } from "./components/database/view-sql";
 import { createDatabaseWorkbenchStore, useDatabaseWorkbenchStore } from "./components/database/database-workbench-store";
-import { SchemaReportExportAction } from "./components/SchemaReportExportAction";
+import { StructureTools } from "./components/StructureTools";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
 import { useResolvedTheme } from "./design-system/theme";
@@ -196,6 +196,7 @@ export function App() {
     return () => observer.disconnect();
   }, [ddlMounted]);
   const [reviewView, setReviewView] = useState<"review" | "history">("review");
+  const [reviewEntryView, setReviewEntryView] = useState<"impact" | "structure">("impact");
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const [ontologySelection, setOntologySelection] = useState<{ sourceId: string; id: string }>();
   const [ontologyReviewSelection, setOntologyReviewSelection] = useState<{ sourceId: string; id: string }>();
@@ -238,6 +239,7 @@ export function App() {
     if (snapshot) { try { if (view && !view.id.startsWith("domain:")) localStorage.setItem(`nodalstudio:last-view:${snapshot.sourceId}`, view.id); else localStorage.removeItem(`nodalstudio:last-view:${snapshot.sourceId}`); } catch { /* Optional navigation preference; layout persistence is authoritative. */ } }
   }, [semanticSession, setQuery, snapshot]);
   const refreshOperation = useOperation(snapshot?.sourceId ?? "no-source");
+  const [refreshReviewTarget, setRefreshReviewTarget] = useState<string>();
   const runRefresh = refreshOperation.run;
   const refreshState = refreshOperation.busy ? "refreshing" : refreshOperation.state?.phase === "error" ? "error" : "idle";
   const [leftPanel, setLeftPanel] = useState(LEFT_PANEL_DEFAULT);
@@ -294,8 +296,6 @@ export function App() {
     setNoticesOpen(false);
     setCommandPaletteOpen(true);
   }, [setSearchOpen]);
-  const workspaceTools = useRef<HTMLDivElement>(null);
-  const workspaceToolsId = useId();
   const [queryDraftSeed, setQueryDraftSeed] = useState<QueryDraftSeed>();
   const [savedQueryCatalog, setSavedQueryCatalog] = useState<{ sourceId: string; queries: SavedQuery[] }>();
   const [rowPanelWidth, setRowPanelWidth] = useState(readRowPanelWidth);
@@ -386,11 +386,21 @@ export function App() {
   const modelChangeSet = mode === "explore" && !historyPreview ? capturedModelChanges ?? storedModelChanges.data : undefined;
   const modelTableChanges = useMemo(() => snapshot && modelChangeSet
     ? collectModelTableChanges(snapshot, modelChangeSet) : undefined, [modelChangeSet, snapshot]);
+  const openChangeReview = useCallback((view: "impact" | "structure" = "impact") => {
+    setOntologyReviewSelection(undefined);
+    setReviewView("review");
+    setReviewEntryView(view);
+    setMode("changes");
+    setPreflightOpen(false);
+    setRelationshipSearch(undefined);
+    setToolsOpen(false);
+    setRefreshReviewTarget(undefined);
+  }, [setPreflightOpen]);
   useEffect(() => {
-    const openReview = () => { setOntologyReviewSelection(undefined); setReviewView("review"); setMode("changes"); setPreflightOpen(false); setRelationshipSearch(undefined); };
+    const openReview = () => openChangeReview();
     window.addEventListener("nodalstudio:change-review", openReview);
     return () => window.removeEventListener("nodalstudio:change-review", openReview);
-  }, [setPreflightOpen]);
+  }, [openChangeReview]);
   const queryCapability = resolveCapability("read-only-query", runtime.data?.kind, snapshot?.database.databaseType);
   const querySupported = Boolean(snapshot) && queryCapability.status === "supported";
   const sourceId = snapshot?.sourceId;
@@ -513,6 +523,19 @@ export function App() {
     setTableDdlTarget(undefined);
   }
   const ontologySnapshot = runtime.data?.kind === "desktop" && !historyPreview ? snapshot : undefined;
+  const showStructureTools = mode === "database" || mode === "explore" || mode === "changes";
+  const reviewSummary = useQuery({
+    queryKey: ["change-review-summary", ontologySnapshot?.sourceId, ontologySnapshot?.id],
+    queryFn: ontologySnapshot ? () => platform.getChangeReviewSummary(ontologySnapshot.sourceId) : skipToken,
+    enabled: showStructureTools,
+    networkMode: "always",
+    staleTime: 30_000,
+    retry: false,
+  });
+  const summary = reviewSummary.data;
+  const pendingReviewCount = !reviewSummary.isError && summary && summary.target === ontologySnapshot?.id ? summary.pendingCount : 0;
+  const showRefreshReview = (mode === "explore" || mode === "database") && Boolean(refreshReviewTarget)
+    && refreshReviewTarget === ontologySnapshot?.id && pendingReviewCount > 0;
   const ontologyRequiresNewerMySql = ontologySnapshot && requiresNewerMySqlForOntology(ontologySnapshot.database);
   const showingModelOntology = mode === "explore" && modelSubView === "ontology" && Boolean(ontologySnapshot);
   const modelInspectorVisible = mode !== "database" && mode !== "code" && mode !== "terminal" && mode !== "agents" && !showingModelOntology;
@@ -587,14 +610,6 @@ export function App() {
       ? { domainGroups: semantics.domainGroups, knowledge: settings.source?.ai.includeConfirmedSemantics ? semantics.knowledge : undefined }
       : undefined,
   }), [snapshot, semantics, semanticsSettledSnapshot, settings.source]);
-  useEffect(() => {
-    if (!toolsOpen) return;
-    const closeOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !workspaceTools.current?.contains(event.target)) setToolsOpen(false);
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    return () => document.removeEventListener("pointerdown", closeOutside);
-  }, [toolsOpen]);
   const WorkspaceCanvas = mode === "changes" && changeSet ? SchemaChangesDiagram : SchemaCanvas;
   const historicalSelection = Boolean(snapshot && selectedTable && !currentTable);
 
@@ -755,18 +770,21 @@ export function App() {
     return () => { currentSemanticLoader.current = undefined; };
   }, [snapshot, loadSemantics]);
   const refreshSemantics = useCallback(async () => {
+    if (snapshot) void queryClient.invalidateQueries({ queryKey: ["change-review-summary", snapshot.sourceId] });
     // A committed write belongs to its source, even if its editor/session has gone.
     // Load through the current session; never apply an old session's read result.
     const current = currentSemanticLoader.current;
     if (!snapshot || current?.sourceId !== snapshot.sourceId) return;
     setSemantics((value) => ({ ...value, knowledge: [] }));
     await current.load();
-  }, [snapshot]);
+  }, [snapshot, queryClient]);
   const healthCheckFailing = useRef(false);
 
   const handleCapture = useCallback((result: CaptureSnapshotResult, preserveMode = false) => {
     startupRevision.current += 1;
     const sameSource = snapshot?.sourceId === result.snapshot.sourceId;
+    setToolsOpen(false);
+    setRefreshReviewTarget(undefined);
     setHistoryPreview(false);
     setSnapshot(result.snapshot);
     workbenchStore.getState().ensureSource(result.snapshot.sourceId);
@@ -892,6 +910,7 @@ export function App() {
   const refreshActive = useCallback(async (trigger: "manual" | "background" = "manual") => {
     if (!snapshot) return;
     await runRefresh(async (isCurrent) => {
+      if (trigger === "manual") setRefreshReviewTarget(undefined);
       const result = await platform.capturePostgresSnapshot(snapshot.sourceId, trigger);
       const visible = domainWorkspace.current;
       const currentReview = visible.mode === "changes" && visible.reviewView === "review" && !visible.historyPreview;
@@ -901,6 +920,9 @@ export function App() {
       }
       if (isCurrent() && result.stored && visible.snapshot === snapshot) {
         handleCapture(result, currentReview || visible.mode === "database" || visible.mode === "explore");
+        if (trigger === "manual" && !visible.historyPreview && (visible.mode === "database" || visible.mode === "explore") && result.changeSet?.operations.length) {
+          setRefreshReviewTarget(result.snapshot.id);
+        }
         if (trigger === "manual") void queryClient.invalidateQueries({ queryKey: ["table-row-estimates", snapshot.sourceId] });
         if (sqliteBinding) void queryClient.invalidateQueries({ queryKey: sqliteTableSourceKey(snapshot.sourceId, sqliteBinding) });
       }
@@ -1667,6 +1689,8 @@ export function App() {
   ];
 
   function switchWorkspace(next: Exclude<ViewMode, "changes">) {
+    setToolsOpen(false);
+    setRefreshReviewTarget(undefined);
     writeSavedWorkspaceMode(next);
     if (next === "database" && snapshot) {
       const stack = workbenchStore.getState().ensureSource(snapshot.sourceId);
@@ -1735,7 +1759,7 @@ export function App() {
         if (mode === "code") { window.dispatchEvent(new Event("nodalstudio:code-refresh")); return; }
         void refreshActive(); return;
       case "preflight": return setPreflightOpen(true);
-      case "review": window.dispatchEvent(new Event("nodalstudio:change-review")); return;
+      case "review": return openChangeReview();
       case "settings": return openSettings();
       case "settings-git": return openSettings("git");
       case "settings-ai": return openSettings("ai");
@@ -2113,29 +2137,17 @@ export function App() {
               />
             </div>
           ) : null}
-          {mode !== "code" && mode !== "terminal" && mode !== "agents" && <div className="workspace-tools" ref={workspaceTools} data-open={toolsOpen || undefined}
-            onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setToolsOpen(false); }}
-            onKeyDown={(event) => {
-              if (event.key !== "Escape" || !toolsOpen) return;
-              event.preventDefault();
-              setToolsOpen(false);
-              event.currentTarget.querySelector<HTMLButtonElement>(".workspace-tools-toggle button")?.focus();
-            }}>
-          <div className="workspace-tools-toggle"><IconButton icon="more" label={t("navigation.moreWorkspaceTools")} aria-expanded={toolsOpen}
-            aria-controls={workspaceToolsId} onClick={(event) => {
-              event.currentTarget.focus({ preventScroll: true });
-              setToolsOpen((open) => !open);
-            }} /></div>
-          <div id={workspaceToolsId} className="workspace-tools-panel" role="group" aria-label={t("navigation.workspaceActions")}>
-          {ontologySnapshot ? <IconButton menuLabel icon="list" className="review-entry" label={t("navigation.reviewChanges")}
-            description={t("navigation.reviewChangesHelp")} aria-pressed={mode === "changes" && reviewView === "review"}
-            onClick={() => { setToolsOpen(false); window.dispatchEvent(new Event("nodalstudio:change-review")); }} /> : null}
-          <IconButton menuLabel icon="import" label={t("navigation.importDDL")} onClick={() => setDdlPreviewOpen(true)} description={t("navigation.openATemporaryPostgreSQLMySQLFileOrClipboard")} />
-          {snapshot ? <IconButton menuLabel icon="preflight" label={t("navigation.structurePreflight")} aria-pressed={preflightOpen} onClick={() => setPreflightOpen(true)} description={t("navigation.checkTheEntireLoadedSnapshotWithDialectAware")} /> : null}
-          {snapshot ? <SchemaReportExportAction key={snapshot.id} snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform} /> : null}
-          </div>
+          {showStructureTools && <div className="workspace-tools" role="group" aria-label={t("navigation.workspaceActions")}>
+            {ontologySnapshot && <IconButton icon="list" className="review-entry" label={pendingReviewCount
+              ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges")}
+              description={t("navigation.reviewChangesHelp")} aria-pressed={mode === "changes" && reviewView === "review"}
+              onClick={() => openChangeReview()}>
+              <span className="review-entry-label" aria-hidden="true">{t("navigation.reviewChanges")}</span>
+              {pendingReviewCount > 0 && <span className="review-entry-count" aria-hidden="true">{i18n.formatNumber(pendingReviewCount)}</span>}
+            </IconButton>}
+            <StructureTools snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
+              open={toolsOpen} onOpenChange={setToolsOpen} onPreviewDdl={(trigger) => setDdlPreviewOpen(true, trigger)} onPreflight={() => setPreflightOpen(true)} />
           </div>}
-          {mode !== "code" && mode !== "terminal" && refreshOperation.state?.phase === "error" ? <div className="refresh-operation-result"><OperationFeedback label={t("navigation.snapshotRefresh")} state={refreshOperation.state} onRetry={() => void refreshActive()} retryLabel={t("navigation.retrySnapshotRefresh")} onDismiss={refreshOperation.dismiss} /></div> : null}
           {mode !== "code" && mode !== "terminal" && snapshot && runtime.data?.kind === "desktop" ? (
             <div className="refresh-tool">
               <IconButton
@@ -2151,6 +2163,15 @@ export function App() {
                     ? t("navigation.retrySchemaRefresh")
                     : t("navigation.refreshSchema")}
               />
+              {refreshOperation.state?.phase === "error" ? <div className="refresh-operation-result">
+                <OperationFeedback label={t("navigation.snapshotRefresh")} state={refreshOperation.state} onRetry={() => void refreshActive()}
+                  retryLabel={t("navigation.retrySnapshotRefresh")} onDismiss={refreshOperation.dismiss} />
+              </div> : showRefreshReview && <div className="refresh-operation-result">
+                <OperationFeedback label={t("navigation.snapshotRefresh")}
+                  state={{ phase: "success", summary: t("navigation.refreshPendingReview", { count: pendingReviewCount }) }}
+                  action={{ label: t("navigation.viewChangesAfterRefresh"), onClick: () => openChangeReview("structure") }}
+                  onDismiss={() => setRefreshReviewTarget(undefined)} />
+              </div>}
             </div>
           ) : null}
           <div className="app-tools">
@@ -2712,7 +2733,8 @@ export function App() {
           {mode === "changes" && reviewView === "review" && snapshot ? (
             runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
               onOntologyClosed={() => void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) })}
-              snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
+              snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialView={reviewEntryView}
+              initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
               onOpenOntology={ontologySnapshot ? (id) => {
                 setOntologySelection({ sourceId: ontologySnapshot.sourceId, id });
                 setObjectDocument(undefined);

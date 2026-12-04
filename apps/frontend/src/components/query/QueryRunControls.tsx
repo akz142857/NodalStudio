@@ -1,8 +1,8 @@
 import { useI18n } from "../../i18n";
 import { useEffect, useId, useRef, useState } from "react";
-import { queryKeys, queryMenuKeys } from "./query-shortcuts";
+import { queryKeys } from "./query-shortcuts";
 import { ActionIcon } from "../ActionIcon";
-import { focusMenuItem } from "../popup-layout";
+import { focusMenuItem, handleMenuNavigation } from "../popup-layout";
 
 const actionLabels = {
   query: "queryExecution.runQuery",
@@ -64,7 +64,7 @@ export function QueryRunControls(props: Actions) {
           <ActionIcon name={actionIcons[props.action]} />{bt(actionLabels[props.action])}{props.blockedReason ? null : <> <kbd>{queryKeys.run}</kbd></>}
         </button>}
       <button ref={trigger} type="button" className="query-execution-disclosure" aria-label={bt("business.queryExecutionOptions")} aria-haspopup="menu" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}><ActionIcon name="chevronDown" /></button>
-      {open ? <div ref={menu} id={id} role="menu" aria-label={bt("business.queryExecution")} className="query-execution-menu" onKeyDown={queryMenuKeys}><QueryExecutionItems {...props} onRun={() => perform(props.onRun)} onRunCurrent={() => perform(props.onRunCurrent)} onReview={onReview ? () => perform(onReview) : undefined} onStop={() => perform(props.onStop)} /></div> : null}
+      {open ? <div ref={menu} id={id} role="menu" aria-label={bt("business.queryExecution")} className="query-execution-menu" onKeyDown={handleMenuNavigation}><QueryExecutionItems {...props} onRun={() => perform(props.onRun)} onRunCurrent={() => perform(props.onRunCurrent)} onReview={onReview ? () => perform(onReview) : undefined} onStop={() => perform(props.onStop)} /></div> : null}
     </div>
   </>;
 }

@@ -1,3 +1,4 @@
+import { chooseStructureTool } from "./test/structure-tools";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -53,7 +54,7 @@ it("keeps the shell mounted and selection visible while each first-use page load
   await act(async () => { gates.settings.resolve(); await gates.settings.promise; });
   fireEvent.click(await screen.findByRole("button", { name: "Close loaded settings" }));
   expect(modes.closest("main")).toBe(shell);
-  fireEvent.click(screen.getByRole("button", { name: "Import DDL" }));
+  chooseStructureTool("Preview DDL…");
   expect(shell).toBeInTheDocument();
   expect(shell).toHaveAttribute("inert");
   await act(async () => { gates.ddl.resolve(); await gates.ddl.promise; });

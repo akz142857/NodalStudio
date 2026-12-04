@@ -44,7 +44,7 @@ it("keeps static business-page copy in the shared catalog", () => {
   "components/SchemaChangesDiagram.tsx",
   "components/ChangesEmptyState.tsx",
   "components/SchemaPreflightPanel.tsx",
-  "components/SchemaReportExportAction.tsx",
+  "components/StructureTools.tsx",
   "components/OperationFeedback.tsx",
   "components/BusinessExplorer.tsx",
   "components/relationships/ComparisonEdge.tsx",

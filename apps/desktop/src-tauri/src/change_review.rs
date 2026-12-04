@@ -1,8 +1,22 @@
 //! Current-round review commands operate only on the local store.
 use crate::{AppState, safe_store_error};
-use snapshot_store::change_review::{ReviewPage, ReviewQuery, ReviewRequest, page_workspace};
+use snapshot_store::change_review::{
+    ReviewPage, ReviewQuery, ReviewRequest, ReviewSummary, page_workspace,
+};
 use tauri::State;
 use uuid::Uuid;
+
+#[tauri::command]
+pub async fn get_change_review_summary(
+    source_id: Uuid,
+    state: State<'_, AppState>,
+) -> Result<ReviewSummary, String> {
+    state
+        .store
+        .change_review_summary(source_id)
+        .await
+        .map_err(safe_store_error)
+}
 
 #[tauri::command]
 pub async fn get_change_review(

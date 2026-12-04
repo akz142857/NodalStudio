@@ -151,6 +151,7 @@ export class WebPlatform implements NodalStudioPlatform {
   pickConnectionFile(): Promise<string | null> { return Promise.reject(new Error("Local certificate files require the desktop app.")); }
   exportQueryResult(): Promise<string | null> { return Promise.reject(new Error("Query result export requires the desktop app.")); }
   getChangeReview(): Promise<never> { return Promise.reject(new Error("Change review requires a connected desktop source.")); }
+  getChangeReviewSummary(): Promise<never> { return Promise.reject(new Error("Change review requires a connected desktop source.")); }
   applyChangeReview(): Promise<never> { return Promise.reject(new Error("Change review requires a connected desktop source.")); }
   prepareKnowledgeDraft(): Promise<never> { return Promise.reject(new Error("Knowledge confirmation requires the desktop app.")); }
   confirmKnowledgeDraft(): Promise<never> { return Promise.reject(new Error("Knowledge confirmation requires the desktop app.")); }

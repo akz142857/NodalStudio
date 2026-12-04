@@ -1,5 +1,4 @@
 /* Later rules that refine earlier sections; must stay imported last. */
-.schema-report-export { position: relative; display: flex; align-items: center; gap: 0; }
 .schema-report-result { position: absolute; z-index: 50; top: calc(100% + 8px); right: 0; display: flex; align-items: flex-start; gap: 10px; width: min(420px, 80vw); padding: 12px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-menu); color: var(--ds-text); background: var(--ds-control); box-shadow: var(--ds-shadow-popover); }
 .schema-report-result p { margin: 0; font-size: var(--ds-text-control); overflow-wrap: anywhere; }
 .schema-report-result [role="alert"] { color: var(--ds-danger); }
@@ -41,7 +40,7 @@
 .diagram-export-actions { bottom: 64px; pointer-events: none; }
 .diagram-export-actions > div { pointer-events: auto; }
 .diagram-export-actions > .operation-feedback { display: block; margin-top: auto; max-width: min(420px, 75vw); max-height: 180px; overflow: auto; }
-.refresh-operation-result { position: absolute; z-index: 100; right: 16px; top: calc(100% + 8px); width: min(420px, calc(var(--ds-viewport-width) - 32px)); max-height: 55vh; overflow: auto; box-shadow: var(--ds-shadow-popover); }
+.refresh-operation-result { position: absolute; z-index: var(--ds-layer-popover); inset-inline-end: 0; top: calc(100% + 8px); width: min(330px, calc(var(--ds-viewport-width) - 32px)); max-height: 55vh; overflow: auto; border-radius: var(--ds-radius-control); box-shadow: var(--ds-shadow-popover); }
 .refresh-operation-result .operation-feedback { margin: 0; }
 
 /* Align navigation, search, and action groups to the header's control height. */

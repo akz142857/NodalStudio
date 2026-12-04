@@ -1,3 +1,5 @@
+import type { KeyboardEvent } from "react";
+
 /** Body zoom converts layout CSS pixels to viewport coordinates. */
 export function appUiScale() {
   return Number.parseFloat(getComputedStyle(document.body).zoom) || 1;
@@ -49,4 +51,17 @@ export function focusMenuItem(list: HTMLElement | null, item: HTMLElement | unde
   if (!item) return;
   item.focus({ preventScroll: true });
   if (list !== item && list?.contains(item)) revealListItem(list, item);
+}
+
+export function handleMenuNavigation(event: KeyboardEvent<HTMLElement>) {
+  const { currentTarget, key } = event;
+  if (event.nativeEvent.isComposing || !["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return;
+  event.preventDefault();
+  const items = Array.from(currentTarget.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'));
+  if (!items.length) return;
+  const index = items.findIndex((item) => item === document.activeElement);
+  const next = key === "Home" || (index < 0 && key === "ArrowDown") ? 0
+    : key === "End" || index < 0 ? items.length - 1
+      : (index + (key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+  focusMenuItem(currentTarget, items[next]);
 }

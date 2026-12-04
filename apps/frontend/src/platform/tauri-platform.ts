@@ -271,6 +271,7 @@ export class TauriPlatform implements NodalStudioPlatform {
 
   exportQueryResult(input: import("./types").QueryExportInput): Promise<string | null> { const { locale, ...exportInput } = input; return invoke("export_query_result", { ...(locale ? { locale } : {}), input: { ...exportInput, result: { ...input.result, rows: input.result.rows.map((row) => row.map((cell) => cell.kind === "json" && cell.raw !== undefined ? { ...cell, value: null } : cell)) } } }); }
   getChangeReview(sourceId: string, query?: import("./change-review-types").ChangeReviewQuery): Promise<import("./change-review-types").ChangeReviewWorkspace> { return invoke("get_change_review", { sourceId, query }); }
+  getChangeReviewSummary(sourceId: string): Promise<import("./change-review-types").ChangeReviewSummary> { return invoke("get_change_review_summary", { sourceId }); }
   applyChangeReview(input: import("./change-review-types").ChangeReviewRequest, query?: import("./change-review-types").ChangeReviewQuery): Promise<import("./change-review-types").ChangeReviewWorkspace> { return invoke("apply_change_review", { input, query }); }
   prepareKnowledgeDraft(input: import("./knowledge-types").KnowledgeDraftInput): Promise<import("./knowledge-types").KnowledgeDraft> { return invoke("prepare_knowledge_draft", { input }); }
   confirmKnowledgeDraft(id: string, text: string): Promise<ObjectAnnotation> { return invoke("confirm_knowledge_draft", { id, text }); }

@@ -3,8 +3,10 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { getPlatform } from "./platform";
-import type { CaptureSnapshotResult } from "./platform";
-import { reportSnapshot } from "./test/schema-report-fixture";
+import type { CaptureSnapshotResult, DatabaseSnapshot } from "./platform";
+import type { ChangeReviewWorkspace } from "./platform/change-review-types";
+import { diagramChangeSet } from "./test/diagram-comparison-fixture";
+import { reportSemantics, reportSnapshot } from "./test/schema-report-fixture";
 import { DatabaseSnapshotHeader } from "./components/DatabaseSnapshotHeader";
 import type { SchemaCanvasProps } from "./components/SchemaCanvas";
 const other = { ...reportSnapshot, sourceId: "other-source", id: "other-snapshot", database: { ...reportSnapshot.database, name: "Other Commerce" } };
@@ -26,21 +28,75 @@ async function mount() {
   return platform;
 }
 const refresh = () => screen.getAllByRole("button", { name: "Refresh schema" })[0];
+function reviewFor(snapshot: DatabaseSnapshot, pendingCount: number): ChangeReviewWorkspace {
+  return { sourceId: snapshot.sourceId, roundId: "round", baseline: "baseline", target: snapshot.id,
+    baselineAt: snapshot.capturedAt, targetAt: snapshot.capturedAt, revision: snapshot.id, initialized: true,
+    pendingCount, impactCount: pendingCount, structureCount: 0, total: pendingCount, nextCursor: null,
+    completed: false, identityChanged: false, items: [], events: [], coverage: "observedMetadataOnly" };
+}
 describe("App snapshot operation feedback", () => {
   beforeEach(() => localStorage.clear()); afterEach(() => vi.restoreAllMocks());
-  it("presents header functions as named icons with contextual help and working actions", async () => {
+  it("keeps review visible and groups structure actions in a keyboard-operated menu in both workspaces", async () => {
+    vi.spyOn(getPlatform(), "getSemantics").mockResolvedValue(reportSemantics);
     await mount();
     const tools = within(screen.getByRole("group", { name: "Application tools" }));
-    for (const name of ["Import DDL", "Structure preflight", "Export structure document", "Export interactive viewer", "Refresh schema", "Open Settings", "Open Cloud Sync", "Open notifications"]) {
+    for (const name of ["Review changes", "Structure tools", "Refresh schema", "Open Settings", "Open Cloud Sync", "Open notifications"]) {
       const button = tools.getByRole("button", { name });
       for (const child of button.children) expect(child).toHaveAttribute("aria-hidden", "true");
     }
-    const preflight = tools.getByRole("button", { name: "Structure preflight" });
-    fireEvent.focus(preflight);
-    expect(tools.getByRole("tooltip")).toHaveTextContent("Check the entire loaded snapshot");
-    fireEvent.click(preflight);
-    expect(preflight).toHaveAttribute("aria-pressed", "true");
+    const trigger = tools.getByRole("button", { name: "Structure tools" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const menu = within(tools.getByRole("menu", { name: "Structure tools" }));
+    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "Preview DDL…", "Structure preflight", "Export structure document…", "Export interactive viewer…",
+    ]);
+    expect(menu.getByRole("separator")).toBeInTheDocument();
+    const ddl = menu.getByRole("menuitem", { name: "Preview DDL…" });
+    expect(ddl).toHaveFocus();
+    fireEvent.keyDown(ddl, { key: "ArrowDown" });
+    const preflight = menu.getByRole("menuitem", { name: "Structure preflight" });
+    expect(preflight).toHaveFocus();
+    fireEvent.keyDown(preflight, { key: "End" });
+    const viewer = menu.getByRole("menuitem", { name: "Export interactive viewer…" });
+    expect(viewer).toHaveFocus();
+    fireEvent.keyDown(viewer, { key: "Escape" });
+    expect(trigger).toHaveFocus();
+    expect(tools.queryByRole("menu")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    expect(tools.getByRole("button", { name: "Review changes" })).toBeVisible();
+    fireEvent.click(trigger);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open Settings" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
+    fireEvent.click(tools.getByRole("menuitem", { name: "Structure preflight" }));
+    expect(tools.queryByRole("menu")).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Structure preflight" })).toBeVisible();
+  });
+  it("offers direct review after a manual schema change and scopes pending counts to the current source", async () => {
+    const updated = { ...reportSnapshot, id: "updated-model" };
+    const platform = getPlatform();
+    let currentReview = reviewFor(reportSnapshot, 0);
+    const loadReview = vi.spyOn(platform, "getChangeReviewSummary").mockImplementation((sourceId) =>
+      Promise.resolve(sourceId === other.sourceId ? reviewFor(other, 0) : currentReview));
+    const loadQueue = vi.spyOn(platform, "getChangeReview").mockImplementation(() => Promise.resolve(currentReview));
+    await mount();
+    await waitFor(() => expect(loadReview).toHaveBeenCalledWith(reportSnapshot.sourceId));
+    expect(screen.getByRole("button", { name: "Review changes" })).toBeVisible();
+    vi.spyOn(platform, "capturePostgresSnapshot").mockImplementation(() => {
+      currentReview = reviewFor(updated, 3);
+      return Promise.resolve({ snapshot: updated, stored: true, changeSet: diagramChangeSet });
+    });
+    fireEvent.click(refresh());
+    const viewChanges = await screen.findByRole("button", { name: "View changes" });
+    expect(screen.getByRole("button", { name: "Review changes (3 pending)" })).toBeVisible();
+    fireEvent.click(viewChanges);
+    expect(screen.getByRole("button", { name: "Current review" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(loadQueue).toHaveBeenCalledWith(updated.sourceId, expect.objectContaining({ view: "structure" })));
+    expect(screen.queryByRole("button", { name: "View changes" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load other source" }));
+    expect(screen.getByRole("button", { name: "Review changes" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Review changes (3 pending)" })).not.toBeInTheDocument();
   });
   it("keeps the source sidebar for navigation and opens History from the Database title", async () => {
     await mount();

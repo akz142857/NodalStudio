@@ -1,3 +1,4 @@
+import { chooseStructureTool } from "./test/structure-tools";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,18 +15,18 @@ describe("DDL preview workspace isolation", () => {
   it.each(["desktop", "web"] as const)("opens without a connection and returns to the existing workspace on %s", async (kind) => {
     const platform = getPlatform(); vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind, label: `${kind} fixture`, version: "test" }); vi.spyOn(platform, "loadSharedBundle").mockResolvedValue(null);
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>); await screen.findByText(`${kind} fixture`);
-    fireEvent.click(screen.getByRole("button", { name: "Import DDL" })); expect(await screen.findByRole("region", { name: "Read-only DDL import preview" })).toBeVisible(); fireEvent.click(screen.getByRole("button", { name: "Close DDL preview" }));
+    chooseStructureTool("Preview DDL…"); expect(await screen.findByRole("region", { name: "Read-only DDL import preview" })).toBeVisible(); fireEvent.click(screen.getByRole("button", { name: "Close DDL preview" }));
     fireEvent.click(screen.getByRole("button", { name: "Load live workspace" })); expect(screen.getByText(`Live workspace ${reportSnapshot.id}`)).toBeVisible();
     const liveCanvas = screen.getByText(`Live workspace ${reportSnapshot.id}`);
     const capture = vi.spyOn(platform, "capturePostgresSnapshot"); const query = vi.spyOn(platform, "executeReadonlyQuery"); const save = vi.spyOn(platform, "saveLayout");
-    fireEvent.click(screen.getByRole("button", { name: "Import DDL" })); await screen.findByRole("region", { name: "Read-only DDL import preview" });
+    chooseStructureTool("Preview DDL…"); await screen.findByRole("region", { name: "Read-only DDL import preview" });
     fireEvent.keyDown(window, { key: "r", metaKey: true });
     expect(capture).not.toHaveBeenCalled(); expect(query).not.toHaveBeenCalled(); expect(save).not.toHaveBeenCalled();
     const preview = screen.getByRole("region", {name:"Read-only DDL import preview"});
     fireEvent.click(screen.getByRole("button", {name:"Return to database"}));
     expect(screen.getByText(`Live workspace ${reportSnapshot.id}`)).toBe(liveCanvas);
     expect(preview).toBeInTheDocument(); expect(preview).not.toBeVisible();
-    fireEvent.click(screen.getByRole("button", {name:"Import DDL"}));
+    chooseStructureTool("Preview DDL…");
     expect(screen.getByRole("region", {name:"Read-only DDL import preview"})).toBe(preview);
     fireEvent.click(screen.getByRole("button", { name: "Close DDL preview" })); expect(screen.getByText(`Live workspace ${reportSnapshot.id}`)).toBeVisible();
   });
