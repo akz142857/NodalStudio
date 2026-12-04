@@ -2508,36 +2508,7 @@
   pointer-events: none;
 }
 
-.agent-badge-strap {
-  width: 22px;
-  height: 9px;
-  background:
-    repeating-linear-gradient(
-      90deg,
-      color-mix(in srgb, var(--ds-text) 24%, var(--ds-sidebar)) 0,
-      color-mix(in srgb, var(--ds-text) 24%, var(--ds-sidebar)) 2px,
-      color-mix(in srgb, var(--ds-text) 14%, var(--ds-sidebar)) 2px,
-      color-mix(in srgb, var(--ds-text) 14%, var(--ds-sidebar)) 4px
-    );
-  box-shadow: inset 0 2px 3px hsl(0deg 0% 0% / 22%);
-}
-
-.agent-badge-clasp {
-  width: 30px;
-  height: 11px;
-  border-radius: var(--ds-radius-small);
-  border: 1px solid color-mix(in srgb, var(--ds-text) 24%, transparent);
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ds-text) 22%, var(--ds-surface)) 0%,
-    color-mix(in srgb, var(--ds-text) 8%, var(--ds-surface)) 55%,
-    color-mix(in srgb, var(--ds-text) 20%, var(--ds-surface)) 100%
-  );
-  box-shadow: 0 2px 4px hsl(0deg 0% 0% / 20%);
-  transition: border-color var(--ds-motion-fast), background var(--ds-motion-fast);
-}
-
-.agent-badge-assembly[data-legend="true"] .agent-badge-clasp {
+.agent-badge-assembly[data-legend="true"] .pass-card-clasp {
   border-color: hsl(42deg 76% 52% / 75%);
   background: linear-gradient(
     180deg,
@@ -2554,12 +2525,6 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--ds-glass-edge);
-  border-radius: var(--ds-radius-dialog);
-  background: var(--ds-surface);
-  box-shadow:
-    var(--ds-shadow-dialog),
-    inset 0 1px 0 color-mix(in srgb, var(--ds-text) 8%, transparent);
   outline: none;
   transition: border-color 220ms ease, box-shadow 220ms ease;
 }
@@ -2663,15 +2628,6 @@
   flex: none;
 }
 
-.agent-badge-slot-punch {
-  width: 44px;
-  height: 7px;
-  border-radius: var(--ds-radius-pill);
-  border: 1px solid color-mix(in srgb, var(--ds-text) 14%, transparent);
-  background: color-mix(in srgb, var(--ds-window) 68%, var(--ds-field));
-  box-shadow: inset 0 1px 2px hsl(0deg 0% 0% / 32%);
-}
-
 /* Badge Top Micro-Header Strip */
 .agent-badge-header {
   display: flex;
@@ -2682,33 +2638,8 @@
   flex: none;
 }
 
-.agent-badge-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.agent-badge-brand-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--ds-radius-pill);
-  background: var(--ds-accent-fill);
-  flex: none;
-}
-
-.agent-badge-card[data-legend="true"] .agent-badge-brand-dot {
+.agent-badge-card[data-legend="true"] .pass-card-dot {
   background: hsl(42deg 88% 54%);
-}
-
-.agent-badge-brand-text {
-  margin: 0;
-  font-family: var(--ds-font-mono);
-  font-size: var(--ds-text-badge);
-  font-weight: var(--ds-weight-emphasis);
-  letter-spacing: 0.11em;
-  color: var(--ds-tertiary);
-  white-space: nowrap;
 }
 
 .agent-badge-header-right {
@@ -3007,38 +2938,6 @@
   padding: 8px 11px;
 }
 
-/* Minimalist Barcode + Badge Footer Strip */
-.agent-profile-sheet-footer.agent-badge-footer {
-  padding: 10px 16px;
-}
-
-.agent-badge-barcode {
-  display: inline-block;
-  width: 68px;
-  height: 16px;
-  opacity: 0.24;
-  background:
-    repeating-linear-gradient(
-      90deg,
-      var(--ds-text) 0,
-      var(--ds-text) 2px,
-      transparent 2px,
-      transparent 4px,
-      var(--ds-text) 4px,
-      var(--ds-text) 5px,
-      transparent 5px,
-      transparent 8px,
-      var(--ds-text) 8px,
-      var(--ds-text) 11px,
-      transparent 11px,
-      transparent 13px,
-      var(--ds-text) 13px,
-      var(--ds-text) 14px,
-      transparent 14px,
-      transparent 17px
-    );
-}
-
 /* Direct-Select Engine Cards (Apple System Settings Tile Picker) */
 .agent-profile-engine-section {
   display: flex;
@@ -3144,17 +3043,6 @@
 .agent-profile-engine-check svg {
   width: 11px;
   height: 11px;
-}
-
-.agent-profile-sheet-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--ds-space-3);
-  padding: 14px 24px;
-  border-top: 1px solid var(--ds-separator);
-  background: var(--ds-sidebar);
-  flex: none;
 }
 
 .agent-profile-sheet-footer-left,

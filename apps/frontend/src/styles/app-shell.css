@@ -1,5 +1,5 @@
 /* Application shell: topbar, global search, toolbar actions, notifications, command palette, workspace and sidebars. */
-.hold-to-quit {
+.quit-shortcut-hint {
   position: fixed;
   z-index: var(--ds-layer-tooltip);
   bottom: max(var(--ds-space-6), 12vh);

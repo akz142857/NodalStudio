@@ -2031,17 +2031,119 @@ it("exposes copy path, copy relative path, cut, rename, and delete in Files and 
 
   fireEvent.contextMenu(fileBtn);
   fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Rename…" }));
-  const renameDialog = within(await screen.findByRole("dialog", { name: "Rename" }));
-  fireEvent.change(renameDialog.getByRole("textbox"), { target: { value: "main.ts" } });
-  fireEvent.click(renameDialog.getByRole("button", { name: "Rename" }));
+  const renameInput = await filesSidebar.findByRole<HTMLInputElement>("textbox", { name: "Rename" });
+  expect(screen.queryByRole("dialog", { name: "Rename" })).not.toBeInTheDocument();
+  expect(renameInput).toHaveFocus();
+  expect(renameInput).toHaveValue("app.ts");
+  expect(renameInput.selectionStart).toBe(0);
+  expect(renameInput.selectionEnd).toBe("app.ts".length);
+  renameEntry.mockRejectedValueOnce("codeReviewEntryExists");
+  fireEvent.change(renameInput, { target: { value: "existing.ts" } });
+  fireEvent.keyDown(renameInput, { key: "Enter" });
+  expect(await filesSidebar.findByRole("alert")).toHaveTextContent("A file or folder with this name already exists.");
+  expect(renameInput).toHaveFocus();
+  fireEvent.change(renameInput, { target: { value: "main.ts" } });
+  fireEvent.keyDown(renameInput, { key: "Enter" });
   await waitFor(() => expect(renameEntry).toHaveBeenCalledWith(project.id, "src/app.ts", "main.ts"));
-  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Rename" })).not.toBeInTheDocument());
+  await waitFor(() => expect(filesSidebar.queryByRole("textbox", { name: "Rename" })).not.toBeInTheDocument());
 
   fireEvent.contextMenu(await filesSidebar.findByRole("button", { name: "app.ts" }));
   fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
   const deleteDialog = within(await screen.findByRole("dialog", { name: "Delete Item" }));
   fireEvent.click(deleteDialog.getByRole("button", { name: "Delete" }));
   await waitFor(() => expect(deleteEntry).toHaveBeenCalledWith(project.id, "src/app.ts"));
+});
+
+it("renames the chosen folder in a compact path inline and restores the row on Escape", async () => {
+  const project = { id: "rename-folder", key: "rename-folder", name: "Rename folders", git: "folder", baseline: null } as const;
+  let segment = "domain";
+  const renameEntry = vi.fn<NonNullable<CodeReviewPlatform["renameEntry"]>>().mockImplementation((_, _path, name) => {
+    segment = name;
+    return Promise.resolve(`src/${name}`);
+  });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), file: vi.fn(), renameEntry,
+    directory: (_, path) => Promise.resolve({
+      entries: path === "" ? [{ name: "src", path: "src", directory: true, compactSegments: [segment, "client"] }]
+        : path === "src" ? [{ name: segment, path: `src/${segment}`, directory: true, compactSegments: ["client"] }] : [],
+      limited: false,
+    }),
+  });
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  const findRenameInput = async () => {
+    const row = within(tree).getByRole("button", { name: "src / domain / client" });
+    fireEvent.contextMenu(row.querySelector('[data-code-folder-path="src/domain"]')!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+    return within(tree).findByRole("textbox", { name: "Rename" });
+  };
+  const input = await findRenameInput();
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("domain");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(renameEntry).not.toHaveBeenCalled();
+
+  const cancelling = await findRenameInput();
+  fireEvent.change(cancelling, { target: { value: "ignored" } });
+  fireEvent.keyDown(cancelling, { key: "Escape" });
+  expect(within(tree).getByRole("button", { name: "src / domain / client" })).toHaveFocus();
+  expect(renameEntry).not.toHaveBeenCalled();
+
+  const saving = await findRenameInput();
+  fireEvent.change(saving, { target: { value: "services" } });
+  fireEvent.keyDown(saving, { key: "Enter", isComposing: true });
+  expect(renameEntry).not.toHaveBeenCalled();
+  fireEvent.blur(saving);
+  await waitFor(() => expect(renameEntry).toHaveBeenCalledExactlyOnceWith(project.id, "src/domain", "services"));
+  expect(await within(tree).findByRole("button", { name: "src / services / client" })).toHaveFocus();
+});
+
+it("refreshes Files after a pending rename completes with the sidebar closed", async () => {
+  const project = { id: "rename-pending", key: "rename-pending", name: "Rename pending", git: "folder", baseline: null } as const;
+  let finishRename!: (path: string) => void;
+  const operation = new Promise<string>((resolve) => { finishRename = resolve; });
+  let name = "old.ts ";
+  const renameEntry = vi.fn<NonNullable<CodeReviewPlatform["renameEntry"]>>(() => operation);
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), renameEntry,
+    file: () => Promise.resolve({ before: null, after: { state: "text", text: "const value = 1;" }, evidence: null, indexOnly: false }),
+    directory: () => Promise.resolve({
+      entries: [name, "other.ts"].map((path) => ({ name: path, path, directory: false })), limited: false,
+    }),
+  });
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  const oldFile = tree.getByRole("button", { name: "old.ts" });
+  fireEvent.doubleClick(oldFile);
+  fireEvent.contextMenu(oldFile);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  const unchanged = tree.getByRole("textbox", { name: "Rename" });
+  expect(unchanged).toHaveValue("old.ts ");
+  fireEvent.blur(unchanged);
+  expect(renameEntry).not.toHaveBeenCalled();
+  fireEvent.contextMenu(tree.getByRole("button", { name: "old.ts" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  const input = tree.getByRole("textbox", { name: "Rename" });
+  fireEvent.change(input, { target: { value: "new.ts" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(renameEntry).toHaveBeenCalledExactlyOnceWith(project.id, "old.ts ", "new.ts"));
+
+  fireEvent.doubleClick(tree.getByRole("button", { name: "other.ts" }));
+  const filesToggle = projectNavigator().getByRole("button", { name: "Files" });
+  fireEvent.click(filesToggle);
+  expect(filesToggle).toHaveAttribute("aria-pressed", "false");
+  name = "new.ts";
+  await act(async () => {
+    finishRename(name);
+    await operation;
+  });
+
+  const tabs = within(screen.getByRole("navigation", { name: "Open files" }));
+  await waitFor(() => expect(tabs.queryByRole("button", { name: "old.ts" })).not.toBeInTheDocument());
+  expect(tabs.getByRole("button", { name: "other.ts" })).toHaveAttribute("aria-current", "true");
+  expect(filesToggle).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(filesToggle);
+  const reopened = within(await screen.findByRole("tree", { name: "Files" }));
+  expect(await reopened.findByRole("button", { name: "new.ts" })).toBeVisible();
+  expect(reopened.queryByRole("button", { name: "old.ts" })).not.toBeInTheDocument();
 });
 
 it("defaults Markdown preview on in Extensions and renders Preview | Source toggle when opening Markdown files", async () => {

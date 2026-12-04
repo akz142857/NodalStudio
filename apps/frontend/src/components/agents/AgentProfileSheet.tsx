@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
+import "../../design-system/pass-card.css";
 import { useI18n } from "../../i18n";
 import type { NativeAgentToolStatus } from "../../platform/agent-tools";
 import { ActionIcon } from "../ActionIcon";
@@ -261,8 +262,8 @@ export function AgentProfileSheet({
       >
         {/* Minimalist lanyard strap & brushed metallic clasp emerging from toolbar seam */}
         <div className="agent-badge-lanyard" aria-hidden="true">
-          <span className="agent-badge-strap" />
-          <span className="agent-badge-clasp" />
+          <span className="pass-card-strap" />
+          <span className="pass-card-clasp" />
         </div>
 
         <form
@@ -270,20 +271,20 @@ export function AgentProfileSheet({
           role="dialog"
           tabIndex={-1}
           aria-labelledby={titleId}
-          className="agent-profile-sheet agent-badge-card ds-surface"
+          className="agent-profile-sheet agent-badge-card pass-card ds-surface"
           data-legend={isDisplayedLegend ? "true" : "false"}
           data-landed={landedKind ?? "none"}
           onSubmit={(event) => void handleSubmit(event)}
         >
           {/* Die-cut elliptical lanyard slot punch */}
           <div className="agent-badge-punch-row" aria-hidden="true">
-            <span className="agent-badge-slot-punch" />
+            <span className="pass-card-slot" />
           </div>
 
           <header className="agent-badge-header">
-            <div className="agent-badge-brand">
-              <span className="agent-badge-brand-dot" aria-hidden="true" />
-              <h2 id={titleId} className="agent-badge-brand-text">
+            <div className="pass-card-brand">
+              <span className="pass-card-dot" aria-hidden="true" />
+              <h2 id={titleId} className="pass-card-title">
                 NODAL STUDIO · PASS
               </h2>
             </div>
@@ -379,7 +380,7 @@ export function AgentProfileSheet({
             </section>
           </div>
 
-          <footer className="agent-profile-sheet-footer agent-badge-footer">
+          <footer className="pass-card-footer">
             <div className="agent-profile-sheet-footer-left">
               {!isLead && onDelete ? (
                 <Button
@@ -392,7 +393,7 @@ export function AgentProfileSheet({
                   {t("agentsWorkspace.removeAgent")}
                 </Button>
               ) : (
-                <span className="agent-badge-barcode" aria-hidden="true" />
+                <span className="pass-card-barcode" aria-hidden="true" />
               )}
             </div>
             <div className="agent-profile-sheet-footer-right">

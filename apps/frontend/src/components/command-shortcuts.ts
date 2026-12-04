@@ -14,9 +14,8 @@ export function shortcutBindingId(binding: string) {
 
 export function matchesGlobalNoteShortcut(event: KeyboardEvent, apple: boolean) {
   if (event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph")) return false;
-  // Option-N is a dead key on several Mac layouts.
-  const optionKeyCode = apple && (event.key === "Dead" || event.key === "Unidentified") ? "KeyN" : undefined;
-  return matchesCodeShortcut(event, GLOBAL_NOTE_SHORTCUT, apple, optionKeyCode);
+  // Option-N can produce a dead key or a layout-specific character on macOS.
+  return matchesCodeShortcut(event, GLOBAL_NOTE_SHORTCUT, apple, apple ? "KeyN" : undefined);
 }
 
 export const QUERY_SAVE_SHORTCUT = "Mod+S";

@@ -41,7 +41,7 @@ import {
   listProjectReviewNotes,
   REVIEW_NOTES_CHANGED_EVENT,
 } from "./code-review-notes";
-import { DirectoryTree, FileViewOptions } from "./CodeDirectoryTree";
+import { DirectoryTree, FileViewOptions, type InlineEntryEdit } from "./CodeDirectoryTree";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
 import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
 import { normalizeReviewText, type CheckFinding, type EslintAvailability, type ReadingMode } from "./code-review-checks";
@@ -1054,9 +1054,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [selected, setSelected] = useState(remembered?.selected);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
   const draftCount = useRef(remembered?.draftCount ?? 0);
-  const [newEntry, setNewEntry] = useState<{ id: number; directory: string; kind: CodeNewEntryKind }>();
-  const newEntryIdRef = useRef(0);
-  const newEntryReturnFocus = useRef<HTMLElement | null>(null);
+  const [inlineEntry, setInlineEntry] = useState<{ id: number; directory: string; kind: CodeNewEntryKind; renamePath?: string }>();
+  const inlineEntryIdRef = useRef(0);
+  const inlineEntryReturnFocus = useRef<HTMLElement | null>(null);
+  const clearInlineEntry = useCallback(() => {
+    inlineEntryIdRef.current += 1;
+    inlineEntryReturnFocus.current = null;
+    setInlineEntry(undefined);
+  }, []);
   const [cutEntry, setCutEntry] = useState<string>();
   const [renameEntry, setRenameEntry] = useState<string>();
   const [deleteEntry, setDeleteEntry] = useState<string>();
@@ -1454,8 +1459,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending;
   const watchGit = !hasNativeWatcher && canCompare && view === "changes" && sidebarOpen && !worktreeBusy && !gitBusy;
   const gitRevision = api.gitRevision;
-  const compactFoldersRef = useRef(compactFolders);
-  useLayoutEffect(() => { compactFoldersRef.current = compactFolders; }, [compactFolders]);
   const changesCoalesceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const changesRescheduleRef = useRef(false);
   const deferredChangesRefreshRef = useRef(false);
@@ -1470,17 +1473,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       return;
     }
     const targets = new Set<string>();
-    const compact = compactFoldersRef.current;
+    const compactAncestors = new Set<string>();
     for (const raw of dirs) {
       const dir = raw.replace(/^\/+|\/+$/g, "");
       targets.add(dir);
       if (dir) {
         targets.add(folderName(dir));
-        if (compact) {
-          const parts = dir.split("/");
-          targets.add("");
-          for (let i = 1; i < parts.length; i += 1) targets.add(parts.slice(0, i).join("/"));
-        }
+        const parts = dir.split("/");
+        for (let i = 0; i < parts.length; i += 1) compactAncestors.add(parts.slice(0, i).join("/"));
       }
     }
     const prefixes = (options?.subtreePrefixes ?? []).map((item) => item.replace(/^\/+|\/+$/g, "")).filter(Boolean);
@@ -1491,6 +1491,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         const cached = query.queryKey[3];
         if (typeof cached !== "string") return false;
         if (targets.has(cached)) return true;
+        const compact = query.queryKey[4];
+        if ((compact === "visible" || compact === "all") && compactAncestors.has(cached)) return true;
         return prefixes.some((prefix) => cached === prefix || cached.startsWith(`${prefix}/`));
       },
     });
@@ -1626,10 +1628,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
 
   const refreshAfterLocalMutation = useCallback((dirs: readonly string[], files: readonly string[], subtreePrefixes?: readonly string[]) => {
     invalidateDirectories(dirs, { subtreePrefixes });
-    invalidateFiles(files);
+    invalidateFiles(files, { dirPrefixes: subtreePrefixes });
+    if (workspaceDisposedRef.current) {
+      void client.invalidateQueries({ queryKey: codeReviewKeys.changes(projectId) });
+      return;
+    }
     setSearchVersion((v) => v + 1);
     scheduleBackgroundChangesRefresh(true);
-  }, [invalidateDirectories, invalidateFiles, scheduleBackgroundChangesRefresh]);
+  }, [client, invalidateDirectories, invalidateFiles, projectId, scheduleBackgroundChangesRefresh]);
 
   useEffect(() => {
     workspaceDisposedRef.current = false;
@@ -2008,7 +2014,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       if (version === definitionVersion.current) setNotice(t("codeReview.definitionUnavailable"));
     }
   };
-  const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean }) => {
+  const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean; focus?: boolean }) => {
     const { nextState, closedPaths } = closeTabsInState(currentTabState, paths, options);
     if (!closedPaths.length) return;
     if (!discard && closedPaths.some((path) => drafts.get(path)?.text)) {
@@ -2029,8 +2035,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const remaining = visualTabOrder(nextState);
     const next = closingActive && active !== undefined ? remaining[Math.min(openTabs.indexOf(active), remaining.length - 1)] : active;
     const finalState = closingActive && next ? openTabInState(nextState, next) : nextState;
-    pendingFocus.current = next ? "tab" : sidebarOpen ? "list" : undefined;
-    if (!next && !sidebarOpen) toolbar.current?.focus();
+    if (options?.focus !== false) {
+      pendingFocus.current = next ? "tab" : sidebarOpen ? "list" : undefined;
+      if (!next && !sidebarOpen) toolbar.current?.focus();
+    }
     setTabState(finalState);
     setSelected(next);
   };
@@ -2078,7 +2086,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     };
     const showProjectView = (next: NavigatorView, available: boolean) => {
       if (!available) return false;
-      if (next !== "files") setNewEntry(undefined);
+      if (next !== "files") clearInlineEntry();
       setView(next);
       setSidebarOpen(true);
       return true;
@@ -2289,7 +2297,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         setNotice(t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"));
       });
   };
-  const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean): SchemaObjectMenuAction[] => {
+  const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean, treeTrigger?: HTMLElement): SchemaObjectMenuAction[] => {
     const canCut = Boolean(api.moveEntry && targetPath);
     const canPasteCut = Boolean(cutEntry && api.moveEntry && cutEntry !== targetPath && !pasteDirectory.startsWith(`${cutEntry}/`));
     const canRename = Boolean(api.renameEntry && targetPath);
@@ -2313,14 +2321,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       }] : []),
     ];
     const renameDeleteActions: SchemaObjectMenuAction[] = [
-      ...(canRename ? [{ label: t("codeReview.files.renameItem"), separatorBefore: true, run: () => setRenameEntry(targetPath) }] : []),
+      ...(canRename ? [{ label: t("codeReview.files.renameItem"), separatorBefore: true, run: () => {
+        if (treeTrigger) startInlineEntry(folderName(targetPath), isFolder ? "folder" : "file", treeTrigger, targetPath);
+        else setRenameEntry(targetPath);
+      } }] : []),
       ...(canDelete ? [{ label: t("codeReview.files.deleteItem"), separatorBefore: !canRename, run: () => { setDeleteError(false); setDeleteEntry(targetPath); } }] : []),
     ];
     return [...pathActions, ...cutPasteActions, ...renameDeleteActions];
   };
-  const startNewEntry = (directory: string, kind: CodeNewEntryKind, trigger?: HTMLElement | null) => {
+  const startInlineEntry = (directory: string, kind: CodeNewEntryKind, trigger?: HTMLElement | null, renamePath?: string) => {
     const fallbackActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    newEntryReturnFocus.current = trigger ?? fallbackActive;
+    inlineEntryReturnFocus.current = trigger ?? fallbackActive;
     if (directory) {
       const segments = directory.split("/");
       if (segments.some((part) => part.startsWith("."))) setShowHidden(true);
@@ -2331,14 +2342,18 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
     setSidebarOpen(true);
     setView("files");
-    newEntryIdRef.current += 1;
-    setNewEntry({ id: newEntryIdRef.current, directory, kind });
+    inlineEntryIdRef.current += 1;
+    setInlineEntry({ id: inlineEntryIdRef.current, directory, kind, renamePath });
   };
-  const dismissNewEntry = (entryId: number, restoreFocus = false) => {
-    setNewEntry((current) => (current?.id === entryId ? undefined : current));
-    const target = newEntryReturnFocus.current;
-    newEntryReturnFocus.current = null;
+  const dismissInlineEntry = (entryId: number, restoreFocus = false) => {
+    if (!inlineEntry || inlineEntry.id !== entryId || inlineEntryIdRef.current !== entryId) return;
+    const target = inlineEntryReturnFocus.current;
+    clearInlineEntry();
     if (!restoreFocus) return;
+    if (inlineEntry.renamePath) {
+      setReveal({ path: inlineEntry.renamePath });
+      return;
+    }
     if (target?.isConnected && target.tabIndex >= 0) {
       target.focus({ preventScroll: true });
       return;
@@ -2348,15 +2363,49 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     fallbackRow?.focus({ preventScroll: true });
   };
   const createActions = (directory: string, trigger?: HTMLElement | null): SchemaObjectMenuAction[] => api.createEntry ? [
-    { label: t("codeReview.files.newFile"), run: () => startNewEntry(directory, "file", trigger) },
-    { label: t("codeReview.files.newFolder"), run: () => startNewEntry(directory, "folder", trigger) },
+    { label: t("codeReview.files.newFile"), run: () => startInlineEntry(directory, "file", trigger) },
+    { label: t("codeReview.files.newFolder"), run: () => startInlineEntry(directory, "folder", trigger) },
   ] : [];
+  const finishRename = (oldPath: string, nextPath: string, reveal = true) => {
+    refreshAfterLocalMutation([folderName(oldPath), folderName(nextPath)], [oldPath, nextPath], [oldPath, nextPath]);
+    if (workspaceDisposedRef.current) return;
+    setCutEntry((current) => current && (current === oldPath || current.startsWith(`${oldPath}/`)) ? undefined : current);
+    if (nextPath !== oldPath) {
+      closeTabs(openTabs.filter((tabPath) => tabPath === oldPath || tabPath.startsWith(`${oldPath}/`)), true, { focus: reveal });
+    }
+    if (reveal) revealFile(nextPath);
+  };
+  const finishInlineEntryRef = useRef<(entry: NonNullable<typeof inlineEntry>, path: string) => void>(null);
+  useLayoutEffect(() => {
+    finishInlineEntryRef.current = (entry, path) => {
+      const isCurrent = !workspaceDisposedRef.current && inlineEntryIdRef.current === entry.id;
+      const reveal = isCurrent && sidebarOpen && view === "files";
+      if (isCurrent) dismissInlineEntry(entry.id);
+      if (entry.renamePath) {
+        finishRename(entry.renamePath, path, reveal);
+        return;
+      }
+      refreshAfterLocalMutation([entry.directory], entry.kind === "file" ? [path] : []);
+      if (!reveal) return;
+      revealFile(path);
+      if (entry.kind === "file") open(path, "source");
+    };
+  });
+  const inlineEdit: InlineEntryEdit | undefined = inlineEntry ? {
+    ...inlineEntry,
+    rename: inlineEntry.renamePath ? { path: inlineEntry.renamePath, name: basename(inlineEntry.renamePath) } : undefined,
+    save: (name) => inlineEntry.renamePath
+      ? api.renameEntry!(project.id, inlineEntry.renamePath, name)
+      : api.createEntry!(project.id, inlineEntry.directory, name, inlineEntry.kind),
+    onDismiss: (restoreFocus) => dismissInlineEntry(inlineEntry.id, restoreFocus),
+    onSaved: (path) => finishInlineEntryRef.current?.(inlineEntry, path),
+  } : undefined;
   const folderMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => {
     const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const actions = [
       ...createActions(path, trigger),
       ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? []),
-      ...entryEditActions(path, path, true),
+      ...entryEditActions(path, path, true, event.currentTarget),
     ];
     if (actions.length) contextMenu.show(event, path ? basename(path) : project.name, actions);
   };
@@ -2462,7 +2511,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       ...(!draft && !external && source !== "tree" ? [{ label: t("codeReview.menu.reveal"), run: () => revealFile(key) }] : []),
       ...diskActions,
       ...(useEntryEditActions
-        ? entryEditActions(key, folderName(key), false)
+        ? entryEditActions(key, folderName(key), false, source === "tree" ? event.currentTarget : undefined)
         : !draft && !external
           ? [
               ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(key) }] : []),
@@ -2683,7 +2732,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               label={buttonLabel}
               description={shortcut ? formatCommandShortcut(shortcut) : undefined}
               aria-pressed={isActive} aria-controls={sidebarId} onClick={() => {
-                if (target !== "files" || isActive) setNewEntry(undefined);
+                if (target !== "files" || isActive) clearInlineEntry();
                 setView(target);
                 setSidebarOpen(!isActive);
               }}>
@@ -2746,9 +2795,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   disabled={filesRefreshing || (canCompare && changesBusy)} onClick={refreshFiles} />
                 {api.createEntry && <>
                   <IconButton icon="documentAdd" className="code-review-tool" label={t("codeReview.files.newFile")}
-                    onClick={(event) => startNewEntry("", "file", event.currentTarget)} />
+                    onClick={(event) => startInlineEntry("", "file", event.currentTarget)} />
                   <IconButton icon="folderAdd" className="code-review-tool" label={t("codeReview.files.newFolder")}
-                    onClick={(event) => startNewEntry("", "folder", event.currentTarget)} />
+                    onClick={(event) => startInlineEntry("", "folder", event.currentTarget)} />
                 </>}
                 {sidebarOpen && <FileViewOptions compactFolders={compactFolders} showHidden={showHidden}
                   toggleCompactFolders={toggleCompactFolders} toggleHidden={() => setShowHidden((visible) => !visible)} />}
@@ -2807,23 +2856,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   if (next.has(paths[0])) next.delete(paths[0]);
                   else paths.forEach((path) => next.add(path));
                   return next;
-                })} newEntry={newEntry && api.createEntry ? {
-                  id: newEntry.id,
-                  directory: newEntry.directory,
-                  kind: newEntry.kind,
-                  create: (name) => api.createEntry!(project.id, newEntry.directory, name, newEntry.kind),
-                  onDismiss: (restoreFocus) => dismissNewEntry(newEntry.id, restoreFocus),
-                  onCreated: (path) => {
-                    if (newEntryIdRef.current !== newEntry.id) return;
-                    const createdKind = newEntry.kind;
-                    const targetDir = newEntry.directory;
-                    setNewEntry(undefined);
-                    newEntryReturnFocus.current = null;
-                    refreshAfterLocalMutation([targetDir], createdKind === "file" ? [path] : []);
-                    revealFile(path);
-                    if (createdKind === "file") open(path, "source");
-                  },
-                } : undefined} />
+                })} inlineEdit={inlineEdit} />
             </>
               : changes.isPending ? <p role="status">{t("codeReview.loadingChanges")}</p>
               : <>
@@ -2987,14 +3020,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       rename={(nextName) => api.renameEntry!(project.id, renameEntry, nextName)}
       onDismiss={() => setRenameEntry(undefined)}
       onRenamed={(nextPath) => {
-        const oldPath = renameEntry;
         setRenameEntry(undefined);
-        if (cutEntry && (cutEntry === oldPath || cutEntry.startsWith(`${oldPath}/`))) setCutEntry(undefined);
-        refreshAfterLocalMutation([folderName(oldPath), folderName(nextPath)], [oldPath, nextPath], [oldPath]);
-        if (nextPath !== oldPath) {
-          closeTabs(openTabs.filter((tabPath) => tabPath === oldPath || tabPath.startsWith(`${oldPath}/`)), true);
-        }
-        revealFile(nextPath);
+        finishRename(renameEntry, nextPath);
       }} />}
     {deleteEntry && api.deleteEntry && <ModalSurface label={t("codeReview.files.deleteTitle")} onDismiss={() => { if (!deleteBusy) setDeleteEntry(undefined); }}>
       <div className="code-definition-dialog ds-surface">

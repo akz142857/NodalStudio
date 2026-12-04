@@ -27,33 +27,30 @@ const folderStatusMarker: Partial<Record<CodeReviewChange["kind"], string>> = {
   added: "+", modified: "•", renamed: "•", deleted: "−", conflict: "!",
 };
 
-export interface InlineNewEntry {
+export interface InlineEntryEdit {
   id: number;
   directory: string;
   kind: CodeNewEntryKind;
-  create: (name: string) => Promise<string>;
-  onCreated: (path: string) => void;
+  rename?: { path: string; name: string };
+  save: (name: string) => Promise<string>;
+  onSaved: (path: string) => void;
   onDismiss: (restoreFocus?: boolean) => void;
 }
 
-function InlineNewEntryRow({ entry }: { entry: InlineNewEntry }) {
+function InlineEntryField({ entry, expanded = false }: { entry: InlineEntryEdit; expanded?: boolean }) {
   const { t } = useI18n();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(entry.rename?.name ?? "");
   const inputRef = useRef<HTMLInputElement>(null);
   const closedRef = useRef(false);
-  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
   const errorId = useId();
-  useLayoutEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
   const mutation = useMutation({
-    mutationFn: entry.create,
-    onSuccess: (createdPath) => {
-      if (!mountedRef.current) return;
+    mutationFn: entry.save,
+    onSuccess: (savedPath) => {
       closedRef.current = true;
-      entry.onCreated(createdPath);
+      entry.onSaved(savedPath);
     },
+    onError: () => { submittingRef.current = false; },
     networkMode: "always",
   });
   useLayoutEffect(() => {
@@ -61,34 +58,37 @@ function InlineNewEntryRow({ entry }: { entry: InlineNewEntry }) {
     if (!input) return;
     input.scrollIntoView?.({ block: "nearest" });
     input.focus({ preventScroll: true });
+    input.select();
   }, []);
   useLayoutEffect(() => {
     if (mutation.isError) inputRef.current?.focus({ preventScroll: true });
   }, [mutation.isError]);
-  const error = String(mutation.error);
+  const error = mutation.error instanceof Error ? mutation.error.message : String(mutation.error);
   const errorMessage = error === "codeReviewEntryInvalidName" ? "codeReview.files.invalidName"
-    : error === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.createFailed";
+    : error === "codeReviewEntryExists" ? "codeReview.files.alreadyExists"
+    : entry.rename ? "codeReview.files.renameFailed" : "codeReview.files.createFailed";
   const cancel = (restoreFocus: boolean) => {
-    if (closedRef.current || mutation.isPending) return;
+    if (closedRef.current || submittingRef.current) return;
     closedRef.current = true;
     entry.onDismiss(restoreFocus);
   };
-  const submit = () => {
-    if (closedRef.current || mutation.isPending) return;
-    const trimmed = name.trim();
-    if (!trimmed) {
-      cancel(false);
+  const trimmed = name.trim();
+  const submit = (restoreFocus: boolean) => {
+    if (closedRef.current || submittingRef.current) return;
+    if (!trimmed || name === entry.rename?.name || trimmed === entry.rename?.name) {
+      cancel(restoreFocus && Boolean(entry.rename));
       return;
     }
+    submittingRef.current = true;
     mutation.mutate(trimmed);
   };
-  return <li className="code-review-tree-inline-create" role="treeitem">
+  return <>
     <div className="code-review-tree-inline-row">
       <span className="code-review-disclosure">
-        {entry.kind === "folder" && <ActionIcon name="chevronRight" />}
+        {entry.kind === "folder" && <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />}
       </span>
       {entry.kind === "folder"
-        ? <CodeFolderIcon open={false} className="code-review-folder-icon" />
+        ? <CodeFolderIcon open={expanded} className="code-review-folder-icon" />
         : <CodeFileIcon path={name} />}
       <input
         ref={inputRef}
@@ -98,7 +98,7 @@ function InlineNewEntryRow({ entry }: { entry: InlineNewEntry }) {
         maxLength={255}
         readOnly={mutation.isPending}
         aria-busy={mutation.isPending || undefined}
-        aria-label={t(entry.kind === "file" ? "codeReview.files.newFile" : "codeReview.files.newFolder")}
+        aria-label={t(entry.rename ? "codeReview.files.renameTitle" : entry.kind === "file" ? "codeReview.files.newFile" : "codeReview.files.newFolder")}
         aria-invalid={mutation.isError || undefined}
         aria-describedby={mutation.isError ? errorId : undefined}
         aria-errormessage={mutation.isError ? errorId : undefined}
@@ -110,7 +110,7 @@ function InlineNewEntryRow({ entry }: { entry: InlineNewEntry }) {
           if (mutation.isError) mutation.reset();
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
@@ -118,29 +118,28 @@ function InlineNewEntryRow({ entry }: { entry: InlineNewEntry }) {
           } else if (event.key === "Enter") {
             event.preventDefault();
             event.stopPropagation();
-            submit();
+            submit(true);
           }
         }}
         onBlur={(event) => {
-          if (closedRef.current || mutation.isPending) return;
           const movingToToolbar = event.relatedTarget instanceof Element
             && Boolean(event.relatedTarget.closest(".code-review-header-actions, .code-review-activity"));
-          if (movingToToolbar || mutation.isError || !name.trim()) cancel(false);
-          else submit();
+          if (movingToToolbar || mutation.isError) cancel(false);
+          else submit(false);
         }}
       />
     </div>
     {mutation.isError && <div id={errorId} className="code-review-tree-inline-error" role="alert">{t(errorMessage)}</div>}
-  </li>;
+  </>;
 }
 
-function folderRow(entry: TreeEntry, changedPaths: ChangedPaths, showHidden: boolean, compact: boolean, newEntryDirectory?: string) {
+function folderRow(entry: TreeEntry, changedPaths: ChangedPaths, showHidden: boolean, compact: boolean, edit?: InlineEntryEdit) {
   const names = [entry.name];
   const paths = [entry.path];
   let path = entry.path;
   if (compact && entry.directory) {
     for (const name of entry.compactSegments ?? []) {
-      if (newEntryDirectory === path) break;
+      if (edit?.directory === path || edit?.rename?.path === path) break;
       const child = `${path}/${name}`;
       const changed = changedPaths.get(path);
       if ((!showHidden && name.startsWith(".")) || (changed && [...changed.values()].some((sibling) =>
@@ -181,7 +180,7 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
   </>;
 }
 
-export function DirectoryTree({ api, project, path, active, focusedKey, onFocusRow, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths, expanded, onToggle, newEntry, readDirectory = true }: {
+export function DirectoryTree({ api, project, path, active, focusedKey, onFocusRow, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths, expanded, onToggle, inlineEdit, readDirectory = true }: {
   api: CodeReviewPlatform;
   project: CodeReviewProject;
   path: string;
@@ -197,7 +196,7 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
   changedPaths: ChangedPaths;
   expanded: ReadonlySet<string>;
   onToggle: (paths: string[]) => void;
-  newEntry?: InlineNewEntry;
+  inlineEdit?: InlineEntryEdit;
   readDirectory?: boolean;
 }) {
   const { t } = useI18n();
@@ -220,7 +219,8 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
   }, [reveal, directory.data, changedPaths]);
   if (readDirectory && directory.isPending) return <p role="status">{t("navigation.loadingWorkspace")}</p>;
   const changed = changedPaths.get(path);
-  const isCreatingHere = newEntry?.directory === path;
+  const newEntry = inlineEdit?.directory === path && !inlineEdit.rename ? inlineEdit : undefined;
+  const isCreatingHere = Boolean(newEntry);
   if (readDirectory && directory.isError && !changed && !isCreatingHere) return <p role="alert">{t("codeReview.folderFailed")}</p>;
   const workingEntries = readDirectory ? directory.data?.entries ?? [] : [];
   const present = new Set(workingEntries.map(treeEntryKey));
@@ -231,7 +231,7 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
   const visible = entries.filter((entry) => showHidden || !entry.name.startsWith("."));
   const isRoot = path === "";
   const firstFileIndex = visible.findIndex((entry) => !entry.directory);
-  const inlineInsertIndex = !isCreatingHere ? -1
+  const inlineInsertIndex = !newEntry ? -1
     : newEntry.kind === "folder" ? 0
     : firstFileIndex === -1 ? visible.length : firstFileIndex;
   const hasVisibleFocused = focusedKey !== undefined && visible.some((entry) => treeEntryKey(entry) === focusedKey);
@@ -241,8 +241,9 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
       const status = kind ? t(entry.directory ? folderStatusMessage[kind] : `codeReview.kind.${kind}`) : undefined;
       const onDisk = present.has(key);
       const isOpen = expanded.has(entry.path);
+      const rename = inlineEdit?.rename?.path === entry.path && onDisk ? inlineEdit : undefined;
       const { names, paths, tail } = folderRow(entry, changedPaths, showHidden,
-        Boolean(compact && onDisk && !directory.isPlaceholderData && !directory.isError), newEntry?.directory);
+        Boolean(compact && onDisk && !directory.isPlaceholderData && !directory.isError), inlineEdit);
       const compacted = names.length > 1;
       const menu = entry.directory
         ? onDisk && onFolderMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => {
@@ -254,12 +255,13 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
       const tabbable = focusedKey ? key === focusedKey : isRoot && !hasVisibleFocused && (active ? entry.path === active : index === 0)
         ? true : isRoot && index === 0 && !visible.some((item) => !item.directory && item.path === active);
       return <li key={key} role="treeitem" aria-expanded={entry.directory ? isOpen : undefined}
+        className={rename ? "code-review-tree-inline-edit" : undefined}
         aria-selected={!entry.directory && entry.path === active ? true : undefined}>
-        <button type="button" data-code-row="" tabIndex={tabbable ? 0 : -1}
+        {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <button type="button" data-code-row="" tabIndex={tabbable ? 0 : -1}
           aria-current={!entry.directory && entry.path === active ? "true" : undefined}
           data-folder-change={entry.directory ? kind : undefined}
           data-has-status={status ? "true" : undefined}
-          ref={reveal && (entry.path === reveal.path || tail === reveal.path) ? revealRow : undefined}
+          ref={reveal && paths.includes(reveal.path) ? revealRow : undefined}
           aria-haspopup={menu ? "menu" : undefined} aria-keyshortcuts={menu ? "Shift+F10" : undefined}
           onFocus={() => onFocusRow?.(key)}
           onContextMenu={menu || undefined}
@@ -282,12 +284,12 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
           </span> : <span className="code-review-filename">{entry.name}</span>}
           {kind && (entry.directory ? <span className="code-review-tree-folder-status" aria-hidden="true">{folderStatusMarker[kind]}</span>
             : <span className="code-review-kind code-review-tree-file-status" data-kind={kind} aria-hidden="true">{fileStatusMarker[kind]}</span>)}
-        </button>
+        </button>}
         {entry.directory && isOpen && <DirectoryTree api={api} project={project} path={tail} active={active}
           focusedKey={focusedKey} onFocusRow={onFocusRow} onOpen={onOpen}
           onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
           showHidden={showHidden} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
-          newEntry={newEntry} readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} />}
+          inlineEdit={inlineEdit} readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} />}
       </li>;
   };
   return <>
@@ -295,9 +297,11 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
     {readDirectory && directory.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
     {(visible.length > 0 || isCreatingHere) && <ul className="code-review-tree" role={isRoot ? "tree" : "group"}
       aria-label={isRoot ? t("codeReview.files") : undefined}>
-      {isCreatingHere ? <>
+      {newEntry ? <>
         {visible.slice(0, inlineInsertIndex).map((entry, index) => renderEntry(entry, index))}
-        <InlineNewEntryRow key={`${newEntry.id}:${newEntry.directory}:${newEntry.kind}`} entry={newEntry} />
+        <li key={`edit:${newEntry.id}`} className="code-review-tree-inline-edit" role="treeitem">
+          <InlineEntryField entry={newEntry} />
+        </li>
         {visible.slice(inlineInsertIndex).map((entry, index) => renderEntry(entry, index + inlineInsertIndex))}
       </> : visible.map((entry, index) => renderEntry(entry, index))}
     </ul>}

@@ -32,6 +32,7 @@ export function useGlobalNote(enabled: boolean) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
   const [draft, setDraft] = useState<GlobalNoteDocument>();
   const [conflict, setConflict] = useState<GlobalNoteDocument>();
   const [saving, setSaving] = useState(false);
@@ -39,7 +40,8 @@ export function useGlobalNote(enabled: boolean) {
   const [appendFailed, setAppendFailed] = useState(false);
   const [appendCount, setAppendCount] = useState(0);
   const [selection, setSelection] = useState<NoteSelection>();
-  const writing = useRef(false);
+  const writing = useRef<Promise<GlobalNoteDocument | undefined> | null>(null);
+  const editRevision = useRef(0);
   const queuedAppend = useRef("");
   const loadingForAppend = useRef(false);
   const { data, isError, refetch } = useQuery({ ...noteQuery, enabled: enabled && open, refetchOnWindowFocus: true });
@@ -52,32 +54,52 @@ export function useGlobalNote(enabled: boolean) {
     return () => window.removeEventListener("nodalstudio:ops-sync-updated", refresh);
   }, [client, enabled]);
 
-  const persist = useCallback(async () => {
-    if (!draft || conflict || writing.current) return;
-    writing.current = true;
+  const writeDraft = useCallback((draft: GlobalNoteDocument) => {
+    if (writing.current) return writing.current;
     setSaving(true);
     setSaveFailed(false);
-    try {
-      const result = await saveGlobalNote(draft.markdown, draft.version);
-      client.setQueryData<GlobalNoteDocument>(noteQuery.queryKey, (previous) =>
-        previous && previous.version > result.note.version ? previous : result.note);
-      if (result.conflict) {
-        setConflict(result.note);
-      } else {
+    const pending = Promise.resolve().then(() => saveGlobalNote(draft.markdown, draft.version))
+      .then((result) => {
+        client.setQueryData<GlobalNoteDocument>(noteQuery.queryKey, (previous) =>
+          previous && previous.version > result.note.version ? previous : result.note);
+        if (result.conflict) {
+          setConflict(result.note);
+          return undefined;
+        }
         setDraft((current) => current && current.markdown !== draft.markdown
           ? { ...current, version: result.note.version }
           : undefined);
-      }
-    } catch {
-      setSaveFailed(true);
-    } finally {
-      writing.current = false;
-      setSaving(false);
-    }
-  }, [client, conflict, draft]);
+        return result.note;
+      })
+      .catch(() => {
+        setSaveFailed(true);
+        return undefined;
+      })
+      .finally(() => {
+        writing.current = null;
+        setSaving(false);
+      });
+    writing.current = pending;
+    return pending;
+  }, [client]);
+
+  const persist = useCallback(() => draft && !conflict ? writeDraft(draft) : Promise.resolve(undefined), [conflict, draft, writeDraft]);
+
+  async function prepareToQuit() {
+    if (conflict || queuedAppend.current || loadingForAppend.current) return false;
+    if (!draft) return true;
+    const revision = editRevision.current;
+    const saved = await writeDraft(draft);
+    if (!saved || editRevision.current !== revision) return false;
+    if (saved.markdown === draft.markdown) return true;
+    // An earlier autosave was already in flight. Flush the latest text against its committed version.
+    const latest = await writeDraft({ markdown: draft.markdown, version: saved.version });
+    return latest?.markdown === draft.markdown && editRevision.current === revision;
+  }
 
   function dismiss() {
     setFullscreen(false);
+    setPreviewing(false);
     setOpen(false);
     void persist();
   }
@@ -90,6 +112,7 @@ export function useGlobalNote(enabled: boolean) {
 
   function change(markdown: string) {
     if (!data) return;
+    editRevision.current += 1;
     setSaveFailed(false);
     setDraft((current) => ({ markdown, version: current?.version ?? data.version }));
   }
@@ -117,6 +140,7 @@ export function useGlobalNote(enabled: boolean) {
   }
 
   function append(text: string) {
+    editRevision.current += 1;
     queuedAppend.current = appendMarkdown(queuedAppend.current, text);
     void flushAppend();
   }
@@ -136,6 +160,7 @@ export function useGlobalNote(enabled: boolean) {
 
   function resolveConflict(keepBoth: boolean) {
     if (!conflict) return;
+    editRevision.current += 1;
     setDraft((current) => keepBoth && current ? {
       markdown: current.markdown.trim() && conflict.markdown.trim() && current.markdown !== conflict.markdown
         ? appendMarkdown(appendMarkdown(current.markdown, "---"), conflict.markdown)
@@ -146,7 +171,7 @@ export function useGlobalNote(enabled: boolean) {
   }
 
   return {
-    open, setOpen, fullscreen, setFullscreen, markdown: draft?.markdown ?? data?.markdown, saving, saveFailed, isError, appendFailed, appendCount,
-    conflict, selection, setSelection, contextMenu, change, append, dismiss, flushAppend, persist, refetch, resolveConflict,
+    open, setOpen, fullscreen, setFullscreen, previewing, setPreviewing, markdown: draft?.markdown ?? data?.markdown, saving, saveFailed, isError, appendFailed, appendCount,
+    conflict, selection, setSelection, contextMenu, change, append, dismiss, flushAppend, persist, prepareToQuit, refetch, resolveConflict,
   };
 }

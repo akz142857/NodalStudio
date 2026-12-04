@@ -74,6 +74,7 @@ describe("command-shortcuts", () => {
     expect(shortcutBindingId("Alt+Mod+N")).toBe(shortcutBindingId(GLOBAL_NOTE_SHORTCUT));
     const mac = { code: "KeyN", key: "Dead", metaKey: true, altKey: true };
     expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", mac), true)).toBe(true);
+    expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { ...mac, key: "˜" }), true)).toBe(true);
     expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { ...mac, isComposing: true }), true)).toBe(false);
     expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { key: "n", metaKey: true }), true)).toBe(false);
     const windows = { code: "KeyN", key: "n", ctrlKey: true, altKey: true };
