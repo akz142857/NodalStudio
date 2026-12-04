@@ -1,11 +1,12 @@
-//! Silent background downloader and integrity verifier for offline semantic concept packs.
+//! Silent background downloader and integrity verifier for offline neural & concept semantic packs.
 //!
 //! Security & privacy invariants:
 //! - Never initiates network requests when `local_semantic_search` is disabled or `offline_mode` is active.
 //! - Production requests strictly require HTTPS (`https_only(true)`); plaintext HTTP is allowed only
 //!   for explicit loopback (`127.0.0.1` / `localhost` / `[::1]`) test overrides.
 //! - Never attaches credentials, cookies, or database/query data; rejects URLs containing userinfo.
-//! - Streams into a staging directory with a 16 MiB hard cap, verifies SHA-256 and JSON schema bounds,
+//! - Streams into a staging directory with a 128 MiB per-file hard cap (`16 MiB` for legacy JSON packs),
+//!   verifies cryptographic SHA-256 digests and model structure (`validate_neural_pack_dir` / JSON bounds),
 //!   and atomically swaps into `semantic-packs/active/` so half-written files are never exposed.
 //! - On any failure (offline, 404, timeout, invalid payload), silently falls back to the built-in
 //!   48-cluster `bilingual-hybrid-v1` embedder without surfacing errors to the user.
@@ -24,11 +25,52 @@ use uuid::Uuid;
 use crate::{
     AppState,
     local_semantic_index::{LocalSemanticIndex, SemanticIndexStatus},
+    local_semantic_neural::{
+        MAX_NEURAL_WEIGHTS_BYTES, NEURAL_CONFIG_FILENAME, NEURAL_VOCAB_FILENAME,
+        NEURAL_WEIGHTS_FILENAME, validate_neural_pack_dir,
+    },
 };
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DEFAULT_MANIFEST_URL: &str = "https://github.com/akz142857/NodalStudio/releases/latest/download/nodalstudio-semantic-pack.json";
 pub(crate) const MANIFEST_URL_ENV: &str = "NODALSTUDIO_SEMANTIC_PACK_URL";
 pub(crate) const STATUS_CHANGED_EVENT: &str = "local-semantic-status-changed";
+
+pub(crate) const NEURAL_MODEL_ID: &str = "bge-small-zh-v1.5";
+pub(crate) const NEURAL_MODEL_VERSION: &str = "1.5.0";
+pub(crate) const NEURAL_MODEL_DIMENSIONS: usize = 512;
+pub(crate) const NEURAL_FORMAT_VERSION: u32 = 2;
+
+pub(crate) const OFFICIAL_NEURAL_MIRRORS: &[&str] = &[
+    "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main",
+    "https://hf-mirror.com/BAAI/bge-small-zh-v1.5/resolve/main",
+];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PinnedPackFile {
+    pub(crate) name: &'static str,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: &'static str,
+}
+
+/// Official `BAAI/bge-small-zh-v1.5` (MIT license) pinned files & SHA-256 digests.
+pub(crate) const OFFICIAL_BGE_FILES: &[PinnedPackFile] = &[
+    PinnedPackFile {
+        name: NEURAL_CONFIG_FILENAME,
+        bytes: 776,
+        sha256: "3853a7979202c348751b753e36f579c41d8da7d36af617d3d907e1fc9b441f2a",
+    },
+    PinnedPackFile {
+        name: NEURAL_VOCAB_FILENAME,
+        bytes: 109_540,
+        sha256: "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c",
+    },
+    PinnedPackFile {
+        name: NEURAL_WEIGHTS_FILENAME,
+        bytes: 95_827_648,
+        sha256: "354763b9b1357bc9c44f62c6be2276321081ed2567773608c0d0785b61d5a026",
+    },
+];
 
 pub(crate) const PACKS_DIR_NAME: &str = "semantic-packs";
 pub(crate) const ACTIVE_DIR_NAME: &str = "active";
@@ -38,8 +80,11 @@ pub(crate) const UNINSTALLED_MARKER: &str = ".uninstalled";
 
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const MAX_PACK_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_NEURAL_FILE_BYTES: u64 = MAX_NEURAL_WEIGHTS_BYTES;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PROGRESS_STEP_PERCENT: u8 = 5;
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
 const MAX_REDIRECTS: usize = 5;
 
@@ -50,6 +95,7 @@ const MAX_MODEL_ID_LEN: usize = 128;
 const MAX_VERSION_LEN: usize = 64;
 const MAX_CLUSTER_ID_LEN: usize = 64;
 const MAX_TERM_LEN: usize = 128;
+const MAX_NEURAL_DIMENSIONS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +121,46 @@ pub(crate) enum PackDownloadState {
         progress: u8,
     },
     Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SemanticPackKind {
+    NeuralBert,
+    ConceptClusters,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NeuralPackFileEntry {
+    pub(crate) name: String,
+    pub(crate) sha256: String,
+    pub(crate) bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NeuralPackManifest {
+    pub(crate) format_version: u32,
+    pub(crate) kind: SemanticPackKind,
+    pub(crate) model_id: String,
+    pub(crate) version: String,
+    pub(crate) dimensions: usize,
+    #[serde(default)]
+    pub(crate) files: Vec<NeuralPackFileEntry>,
+}
+
+/// Active installed semantic pack loaded from `semantic-packs/active/`.
+#[derive(Debug, Clone)]
+pub(crate) enum InstalledPack {
+    NeuralBert {
+        model_id: String,
+        dimensions: usize,
+        dir: PathBuf,
+    },
+    ConceptClusters(SemanticPackBundle),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -295,16 +381,93 @@ pub(crate) fn validate_bundle(bundle: &SemanticPackBundle) -> Result<(), &'stati
     Ok(())
 }
 
-/// Loads and validates an installed semantic pack from `semantic-packs/active/pack.json`.
-pub(crate) fn load_installed_pack(packs_dir: &Path) -> Option<SemanticPackBundle> {
+pub(crate) fn validate_neural_manifest(
+    manifest: &NeuralPackManifest,
+    require_files: bool,
+) -> Result<(), &'static str> {
+    if manifest.format_version != NEURAL_FORMAT_VERSION {
+        return Err("Unsupported neural semantic pack format version.");
+    }
+    if manifest.kind != SemanticPackKind::NeuralBert {
+        return Err("Unsupported neural semantic pack kind.");
+    }
+    if !is_valid_id(&manifest.model_id, MAX_MODEL_ID_LEN) {
+        return Err("Neural semantic pack manifest has an invalid modelId.");
+    }
+    if !is_valid_id(&manifest.version, MAX_VERSION_LEN) {
+        return Err("Neural semantic pack manifest has an invalid version.");
+    }
+    if manifest.dimensions == 0 || manifest.dimensions > MAX_NEURAL_DIMENSIONS {
+        return Err("Neural semantic pack manifest has invalid dimensions.");
+    }
+    if require_files || !manifest.files.is_empty() {
+        if manifest.files.len() != 3 {
+            return Err(
+                "Neural semantic pack manifest must specify config.json, vocab.txt, and model.safetensors.",
+            );
+        }
+        let mut has_config = false;
+        let mut has_vocab = false;
+        let mut has_weights = false;
+        for file in &manifest.files {
+            if !is_safe_relative_filename(&file.name) {
+                return Err("Neural semantic pack manifest contains an unsafe filename.");
+            }
+            if file.bytes == 0 || file.bytes > MAX_NEURAL_FILE_BYTES {
+                return Err("Neural semantic pack file exceeds 128 MiB limit.");
+            }
+            if !is_valid_sha256_hex(&file.sha256) {
+                return Err("Neural semantic pack file is missing a valid SHA-256 digest.");
+            }
+            match file.name.trim() {
+                NEURAL_CONFIG_FILENAME => has_config = true,
+                NEURAL_VOCAB_FILENAME => has_vocab = true,
+                NEURAL_WEIGHTS_FILENAME => has_weights = true,
+                _ => return Err("Neural semantic pack manifest contains an unexpected file."),
+            }
+        }
+        if !(has_config && has_vocab && has_weights) {
+            return Err("Neural semantic pack manifest is missing required model files.");
+        }
+    }
+    Ok(())
+}
+
+/// Loads and validates an installed semantic pack from `semantic-packs/active/`
+/// (either a v2 `neuralBert` model directory or a legacy v1 `pack.json` concept bundle).
+pub(crate) fn load_installed_pack(packs_dir: &Path) -> Option<InstalledPack> {
     let active_dir = active_pack_dir(packs_dir);
+    let manifest_path = active_dir.join(MANIFEST_FILENAME);
+    if manifest_path.is_file()
+        && let Ok(manifest_meta) = std::fs::metadata(&manifest_path)
+        && manifest_meta.len() <= MAX_MANIFEST_BYTES
+        && let Ok(manifest_raw) = std::fs::read_to_string(&manifest_path)
+        && let Ok(neural_manifest) = serde_json::from_str::<NeuralPackManifest>(&manifest_raw)
+        && validate_neural_manifest(&neural_manifest, false).is_ok()
+    {
+        for file in &neural_manifest.files {
+            let file_meta = std::fs::metadata(active_dir.join(file.name.trim())).ok()?;
+            if !file_meta.is_file() || file_meta.len() != file.bytes {
+                return None;
+            }
+        }
+        let cfg = validate_neural_pack_dir(&active_dir).ok()?;
+        if cfg.hidden_size != neural_manifest.dimensions {
+            return None;
+        }
+        return Some(InstalledPack::NeuralBert {
+            model_id: neural_manifest.model_id.trim().to_owned(),
+            dimensions: neural_manifest.dimensions,
+            dir: active_dir,
+        });
+    }
+
     let pack_path = active_dir.join(PACK_FILENAME);
     let meta = std::fs::metadata(&pack_path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PACK_BYTES {
         return None;
     }
     let pack_bytes = std::fs::read(&pack_path).ok()?;
-    let manifest_path = active_dir.join(MANIFEST_FILENAME);
     if manifest_path.is_file() {
         let manifest_meta = std::fs::metadata(&manifest_path).ok()?;
         if manifest_meta.len() > MAX_MANIFEST_BYTES {
@@ -326,15 +489,17 @@ pub(crate) fn load_installed_pack(packs_dir: &Path) -> Option<SemanticPackBundle
     }
     let bundle: SemanticPackBundle = serde_json::from_slice(&pack_bytes).ok()?;
     validate_bundle(&bundle).ok()?;
-    Some(bundle)
+    Some(InstalledPack::ConceptClusters(bundle))
 }
 
+/// Resolves an optional `NODALSTUDIO_SEMANTIC_PACK_URL` override; empty string selects the
+/// built-in dual-mirror `BAAI/bge-small-zh-v1.5` neural pack downloader.
 pub(crate) fn resolve_manifest_url() -> String {
     std::env::var(MANIFEST_URL_ENV)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_owned())
+        .unwrap_or_default()
 }
 
 fn is_loopback_host(host: Option<&str>) -> bool {
@@ -379,6 +544,7 @@ fn build_http_client(allow_loopback_http: bool) -> Result<reqwest::Client, &'sta
     });
 
     let mut builder = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT)
         .redirect(redirect_policy)
         .user_agent(concat!("NodalStudio/", env!("CARGO_PKG_VERSION")));
@@ -456,16 +622,24 @@ async fn fetch_bounded_bytes(
     Ok(out)
 }
 
-async fn stream_pack_to_file(
+#[allow(clippy::too_many_arguments)]
+async fn stream_file_to_path(
     client: &reqwest::Client,
     url: reqwest::Url,
     target_path: &Path,
     expected_bytes: u64,
-    mut on_progress: impl FnMut(u8),
+    max_file_bytes: u64,
+    accept_header: Option<&str>,
+    cumulative_downloaded: &mut u64,
+    cumulative_total: Option<u64>,
+    last_reported: &mut u8,
+    on_progress: &mut impl FnMut(u8),
 ) -> Result<(u64, String), &'static str> {
-    let mut response = client
-        .get(url)
-        .header("Accept", "application/json")
+    let mut request = client.get(url);
+    if let Some(accept) = accept_header {
+        request = request.header("Accept", accept);
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|_| "Unable to reach semantic pack payload URL.")?;
@@ -474,21 +648,19 @@ async fn stream_pack_to_file(
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_PACK_BYTES)
+        .is_some_and(|len| len > max_file_bytes)
     {
-        return Err("Semantic pack payload exceeds 16 MiB limit.");
+        return Err("Semantic pack payload exceeds maximum file size limit.");
     }
-    let total_hint = response
-        .content_length()
-        .filter(|&len| len > 0)
+    let total_hint = cumulative_total
+        .or_else(|| response.content_length().filter(|&len| len > 0))
         .or_else(|| (expected_bytes > 0).then_some(expected_bytes));
 
     let mut file = tokio::fs::File::create(target_path)
         .await
         .map_err(|_| "Unable to create semantic pack staging file.")?;
     let mut hasher = Sha256::new();
-    let mut downloaded = 0_u64;
-    let mut last_reported = 0_u8;
+    let mut file_downloaded = 0_u64;
 
     while let Some(chunk) = response
         .chunk()
@@ -497,19 +669,23 @@ async fn stream_pack_to_file(
     {
         let chunk_len =
             u64::try_from(chunk.len()).map_err(|_| "Semantic pack chunk size overflow.")?;
-        downloaded = downloaded.saturating_add(chunk_len);
-        if downloaded > MAX_PACK_BYTES {
-            return Err("Semantic pack payload exceeded 16 MiB limit.");
+        file_downloaded = file_downloaded.saturating_add(chunk_len);
+        if file_downloaded > max_file_bytes {
+            return Err("Semantic pack payload exceeded maximum file size limit.");
         }
+        *cumulative_downloaded = cumulative_downloaded.saturating_add(chunk_len);
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
             .map_err(|_| "Unable to write semantic pack staging file.")?;
 
-        if let Some(total) = total_hint {
-            let pct = u8::try_from((downloaded.saturating_mul(100) / total).min(99)).unwrap_or(99);
-            if pct >= last_reported.saturating_add(10) {
-                last_reported = pct;
+        if let Some(total) = total_hint
+            && total > 0
+        {
+            let pct = u8::try_from((cumulative_downloaded.saturating_mul(100) / total).min(99))
+                .unwrap_or(99);
+            if pct >= last_reported.saturating_add(PROGRESS_STEP_PERCENT) {
+                *last_reported = pct;
                 on_progress(pct);
             }
         }
@@ -522,14 +698,215 @@ async fn stream_pack_to_file(
         .await
         .map_err(|_| "Unable to sync semantic pack staging file.")?;
 
-    if downloaded == 0 {
+    if file_downloaded == 0 {
         return Err("Semantic pack payload was empty.");
     }
-    if expected_bytes > 0 && downloaded != expected_bytes {
+    if expected_bytes > 0 && file_downloaded != expected_bytes {
         return Err("Semantic pack payload byte length mismatch.");
     }
 
-    Ok((downloaded, hex::encode(hasher.finalize())))
+    Ok((file_downloaded, hex::encode(hasher.finalize())))
+}
+
+fn official_neural_file_entries() -> Vec<NeuralPackFileEntry> {
+    OFFICIAL_BGE_FILES
+        .iter()
+        .map(|spec| NeuralPackFileEntry {
+            name: spec.name.to_owned(),
+            sha256: spec.sha256.to_owned(),
+            bytes: spec.bytes,
+            download_url: None,
+        })
+        .collect()
+}
+
+fn resolve_neural_file_url(
+    base_url: &reqwest::Url,
+    base_is_loopback: bool,
+    file: &NeuralPackFileEntry,
+    treat_base_as_dir: bool,
+) -> Result<(reqwest::Url, bool), &'static str> {
+    if let Some(raw_download) = file
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (parsed, target_is_loopback) = validate_download_url(raw_download, base_is_loopback)?;
+        if !base_is_loopback && target_is_loopback {
+            return Err("Remote neural pack manifest may not point to loopback addresses.");
+        }
+        return Ok((parsed, target_is_loopback));
+    }
+    if !is_safe_relative_filename(&file.name) {
+        return Err("Neural pack file entry has an unsafe filename.");
+    }
+    let joined = if treat_base_as_dir {
+        let mut dir_base = base_url.as_str().to_owned();
+        if !dir_base.ends_with('/') {
+            dir_base.push('/');
+        }
+        reqwest::Url::parse(&dir_base)
+            .and_then(|u| u.join(file.name.trim()))
+            .map_err(|_| "Unable to resolve neural pack file URL.")?
+    } else {
+        base_url
+            .join(file.name.trim())
+            .map_err(|_| "Unable to resolve neural pack file URL.")?
+    };
+    let (parsed, target_is_loopback) = validate_download_url(joined.as_str(), base_is_loopback)?;
+    if !base_is_loopback && target_is_loopback {
+        return Err("Remote neural pack manifest may not point to loopback addresses.");
+    }
+    Ok((parsed, target_is_loopback))
+}
+
+async fn download_and_stage_neural_single_source(
+    packs_dir: &Path,
+    base_url: &reqwest::Url,
+    base_is_loopback: bool,
+    treat_base_as_dir: bool,
+    manifest: &NeuralPackManifest,
+    on_progress: &mut impl FnMut(u8),
+) -> Result<StagingDirGuard, &'static str> {
+    validate_neural_manifest(manifest, true)?;
+
+    tokio::fs::create_dir_all(packs_dir)
+        .await
+        .map_err(|_| "Unable to create semantic packs cache directory.")?;
+    let staging_path = packs_dir.join(format!(".tmp-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&staging_path)
+        .await
+        .map_err(|_| "Unable to create semantic pack staging directory.")?;
+    let guard = StagingDirGuard::new(staging_path.clone());
+
+    let primary_client = build_http_client(base_is_loopback)?;
+    let total_bytes: u64 = manifest
+        .files
+        .iter()
+        .fold(0_u64, |acc, file| acc.saturating_add(file.bytes));
+    let mut cumulative_downloaded = 0_u64;
+    let mut last_reported = 0_u8;
+    let mut verified_files = Vec::with_capacity(manifest.files.len());
+
+    for file in &manifest.files {
+        let (file_url, file_is_loopback) =
+            resolve_neural_file_url(base_url, base_is_loopback, file, treat_base_as_dir)?;
+        let client = if file_is_loopback == base_is_loopback {
+            primary_client.clone()
+        } else {
+            build_http_client(file_is_loopback)?
+        };
+        let target_path = staging_path.join(file.name.trim());
+        let (actual_bytes, actual_sha) = stream_file_to_path(
+            &client,
+            file_url,
+            &target_path,
+            file.bytes,
+            MAX_NEURAL_FILE_BYTES,
+            None,
+            &mut cumulative_downloaded,
+            Some(total_bytes),
+            &mut last_reported,
+            on_progress,
+        )
+        .await?;
+        if !actual_sha.eq_ignore_ascii_case(file.sha256.trim()) {
+            return Err("Neural semantic pack SHA-256 verification failed.");
+        }
+        verified_files.push(NeuralPackFileEntry {
+            name: file.name.trim().to_owned(),
+            sha256: actual_sha,
+            bytes: actual_bytes,
+            download_url: None,
+        });
+    }
+
+    let staging_for_validate = staging_path.clone();
+    let expected_dims = manifest.dimensions;
+    let validated_cfg =
+        tokio::task::spawn_blocking(move || validate_neural_pack_dir(&staging_for_validate))
+            .await
+            .map_err(|_| "Neural pack validation task aborted.")?
+            .map_err(|_| "Downloaded neural pack failed structural validation.")?;
+    if validated_cfg.hidden_size != expected_dims {
+        return Err("Downloaded neural pack hidden_size does not match manifest.");
+    }
+
+    let normalized_manifest = NeuralPackManifest {
+        format_version: NEURAL_FORMAT_VERSION,
+        kind: SemanticPackKind::NeuralBert,
+        model_id: manifest.model_id.trim().to_owned(),
+        version: manifest.version.trim().to_owned(),
+        dimensions: manifest.dimensions,
+        files: verified_files,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&normalized_manifest)
+        .map_err(|_| "Unable to serialize neural pack manifest.")?;
+    tokio::fs::write(staging_path.join(MANIFEST_FILENAME), manifest_bytes)
+        .await
+        .map_err(|_| "Unable to write neural pack manifest.")?;
+    if last_reported < 100 {
+        on_progress(100);
+    }
+
+    Ok(guard)
+}
+
+async fn download_neural_from_mirrors(
+    packs_dir: &Path,
+    mirrors: &[&str],
+    manifest: &NeuralPackManifest,
+    on_progress: &mut impl FnMut(u8),
+) -> Result<StagingDirGuard, &'static str> {
+    let mut last_err = "No neural pack mirror URLs configured.";
+    for &mirror_raw in mirrors {
+        let Ok((mirror_url, is_loopback)) = validate_download_url(mirror_raw, true) else {
+            last_err = "Invalid neural pack mirror URL.";
+            continue;
+        };
+        match download_and_stage_neural_single_source(
+            packs_dir,
+            &mirror_url,
+            is_loopback,
+            true,
+            manifest,
+            on_progress,
+        )
+        .await
+        {
+            Ok(guard) => return Ok(guard),
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn official_neural_manifest() -> NeuralPackManifest {
+    NeuralPackManifest {
+        format_version: NEURAL_FORMAT_VERSION,
+        kind: SemanticPackKind::NeuralBert,
+        model_id: NEURAL_MODEL_ID.to_owned(),
+        version: NEURAL_MODEL_VERSION.to_owned(),
+        dimensions: NEURAL_MODEL_DIMENSIONS,
+        files: official_neural_file_entries(),
+    }
+}
+
+fn is_neural_manifest_json(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind == "neuralBert")
+        || value
+            .get("formatVersion")
+            .and_then(serde_json::Value::as_u64)
+            == Some(u64::from(NEURAL_FORMAT_VERSION))
 }
 
 fn resolve_payload_url(
@@ -595,15 +972,14 @@ fn atomic_swap_dir(
     Ok(())
 }
 
-async fn download_and_stage(
+async fn download_and_stage_concept_pack(
     packs_dir: &Path,
-    manifest_url_raw: &str,
-    mut on_progress: impl FnMut(u8),
-) -> Result<(StagingDirGuard, SemanticPackBundle), &'static str> {
-    let (manifest_url, manifest_is_loopback) = validate_download_url(manifest_url_raw, true)?;
-    let client = build_http_client(manifest_is_loopback)?;
-    let manifest_bytes =
-        fetch_bounded_bytes(&client, manifest_url.clone(), MAX_MANIFEST_BYTES).await?;
+    manifest_url: &reqwest::Url,
+    manifest_is_loopback: bool,
+    client: reqwest::Client,
+    manifest_bytes: Vec<u8>,
+    on_progress: &mut impl FnMut(u8),
+) -> Result<StagingDirGuard, &'static str> {
     let mut manifest: SemanticPackManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|_| "Invalid semantic pack manifest JSON.")?;
     validate_manifest(&manifest)?;
@@ -620,19 +996,26 @@ async fn download_and_stage(
     let staged_manifest_path = staging_path.join(MANIFEST_FILENAME);
 
     let (actual_bytes, actual_sha256) = if let Some((payload_url, payload_is_loopback)) =
-        resolve_payload_url(&manifest_url, manifest_is_loopback, &manifest)?
+        resolve_payload_url(manifest_url, manifest_is_loopback, &manifest)?
     {
         let payload_client = if payload_is_loopback == manifest_is_loopback {
             client
         } else {
             build_http_client(payload_is_loopback)?
         };
-        stream_pack_to_file(
+        let mut cumulative_downloaded = 0_u64;
+        let mut last_reported = 0_u8;
+        stream_file_to_path(
             &payload_client,
             payload_url,
             &staged_pack_path,
             manifest.bytes,
-            &mut on_progress,
+            MAX_PACK_BYTES,
+            Some("application/json"),
+            &mut cumulative_downloaded,
+            (manifest.bytes > 0).then_some(manifest.bytes),
+            &mut last_reported,
+            on_progress,
         )
         .await?
     } else {
@@ -678,7 +1061,67 @@ async fn download_and_stage(
         .await
         .map_err(|_| "Unable to write semantic pack manifest.")?;
 
-    Ok((guard, bundle))
+    Ok(guard)
+}
+
+async fn download_and_stage(
+    packs_dir: &Path,
+    manifest_url_raw: &str,
+    mut on_progress: impl FnMut(u8),
+) -> Result<StagingDirGuard, &'static str> {
+    let trimmed = manifest_url_raw.trim();
+    if trimmed.is_empty() {
+        let official = official_neural_manifest();
+        return download_neural_from_mirrors(
+            packs_dir,
+            OFFICIAL_NEURAL_MIRRORS,
+            &official,
+            &mut on_progress,
+        )
+        .await;
+    }
+
+    let (parsed_url, is_loopback) = validate_download_url(trimmed, true)?;
+    if parsed_url.path().to_ascii_lowercase().ends_with(".json") {
+        let client = build_http_client(is_loopback)?;
+        let manifest_bytes =
+            fetch_bounded_bytes(&client, parsed_url.clone(), MAX_MANIFEST_BYTES).await?;
+        if is_neural_manifest_json(&manifest_bytes) {
+            let neural_manifest: NeuralPackManifest = serde_json::from_slice(&manifest_bytes)
+                .map_err(|_| "Invalid neural semantic pack manifest JSON.")?;
+            return download_and_stage_neural_single_source(
+                packs_dir,
+                &parsed_url,
+                is_loopback,
+                false,
+                &neural_manifest,
+                &mut on_progress,
+            )
+            .await;
+        }
+        return download_and_stage_concept_pack(
+            packs_dir,
+            &parsed_url,
+            is_loopback,
+            client,
+            manifest_bytes,
+            &mut on_progress,
+        )
+        .await;
+    }
+
+    // Base directory override: download the 3 official BGE files from `{base}/{file}`
+    // and strictly verify against the pinned official SHA-256 hashes.
+    let official = official_neural_manifest();
+    download_and_stage_neural_single_source(
+        packs_dir,
+        &parsed_url,
+        is_loopback,
+        true,
+        &official,
+        &mut on_progress,
+    )
+    .await
 }
 
 /// Core single-flight download + verify + atomic install + hot-reload pipeline.
@@ -744,7 +1187,7 @@ async fn run_download_holding_flight(
     })
     .await;
 
-    let Ok((mut guard, _bundle)) = staged else {
+    let Ok(mut guard) = staged else {
         restore_non_downloading_state(semantic_index, true);
         on_status_change(semantic_index.status().await);
         return DownloadOutcome::Fallback;
@@ -1630,5 +2073,308 @@ mod tests {
         assert!(validate_manifest(&huge_manifest).is_err());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn downloads_neural_bert_pack_hot_switches_searches_and_uninstalls_back_to_builtin() {
+        use crate::local_semantic_neural::test_fixtures::{
+            SYNTHETIC_HIDDEN_SIZE, build_synthetic_bert_files,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let profile = make_profile("neural_e2e");
+        store.save_data_source(&profile).await.unwrap();
+        let snapshot = make_snapshot(
+            profile.id,
+            vec![
+                make_table("influencer_sale_goods", &["id", "influencer", "goods"]),
+                make_table("customer_ticket", &["id", "ticket", "user"]),
+                make_table("payout_record", &["id", "payout", "record"]),
+            ],
+        );
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+
+        let files = build_synthetic_bert_files();
+        let config_bytes = Arc::new(files.config_bytes);
+        let vocab_bytes = Arc::new(files.vocab_bytes);
+        let weights_bytes = Arc::new(files.weights_bytes);
+
+        let manifest = NeuralPackManifest {
+            format_version: NEURAL_FORMAT_VERSION,
+            kind: SemanticPackKind::NeuralBert,
+            model_id: "synthetic-bge-small-zh-v1.5".to_owned(),
+            version: "1.5.0".to_owned(),
+            dimensions: SYNTHETIC_HIDDEN_SIZE,
+            files: vec![
+                NeuralPackFileEntry {
+                    name: NEURAL_CONFIG_FILENAME.to_owned(),
+                    sha256: hex::encode(Sha256::digest(config_bytes.as_slice())),
+                    bytes: u64::try_from(config_bytes.len()).unwrap(),
+                    download_url: None,
+                },
+                NeuralPackFileEntry {
+                    name: NEURAL_VOCAB_FILENAME.to_owned(),
+                    sha256: hex::encode(Sha256::digest(vocab_bytes.as_slice())),
+                    bytes: u64::try_from(vocab_bytes.len()).unwrap(),
+                    download_url: None,
+                },
+                NeuralPackFileEntry {
+                    name: NEURAL_WEIGHTS_FILENAME.to_owned(),
+                    sha256: hex::encode(Sha256::digest(weights_bytes.as_slice())),
+                    bytes: u64::try_from(weights_bytes.len()).unwrap(),
+                    download_url: None,
+                },
+            ],
+        };
+        let manifest_body = Arc::new(serde_json::to_string(&manifest).unwrap());
+
+        let m = Arc::clone(&manifest_body);
+        let c = Arc::clone(&config_bytes);
+        let v = Arc::clone(&vocab_bytes);
+        let w = Arc::clone(&weights_bytes);
+        let app = Router::new()
+            .route(
+                "/neural-manifest.json",
+                get(move || {
+                    let body = Arc::clone(&m);
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            (*body).clone(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/config.json",
+                get(move || {
+                    let body = Arc::clone(&c);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            )
+            .route(
+                "/vocab.txt",
+                get(move || {
+                    let body = Arc::clone(&v);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            )
+            .route(
+                "/model.safetensors",
+                get(move || {
+                    let body = Arc::clone(&w);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let index = LocalSemanticIndex::new(dir.path(), true);
+        assert!(!index.is_neural_active());
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = Arc::clone(&observed);
+        let outcome = run_download_once(
+            &index,
+            &format!("{base_url}/neural-manifest.json"),
+            true,
+            false,
+            false,
+            move |status| {
+                observed_clone.lock().unwrap().push(status);
+            },
+        )
+        .await;
+        assert_eq!(outcome, DownloadOutcome::Installed);
+        assert!(index.is_neural_active());
+
+        let status = index.status().await;
+        assert_eq!(status.pack_state, SemanticPackState::Ready);
+        assert_eq!(status.pack_source, SemanticPackSource::Downloaded);
+        assert_eq!(status.model_id, "synthetic-bge-small-zh-v1.5");
+
+        // Sync indexes all 3 tables with the neural embedder via spawn_blocking.
+        let sync = index
+            .sync(
+                &store,
+                SemanticSyncInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync.indexed_tables, 3);
+        assert!(index.is_neural_model_loaded());
+
+        // Search recalls the bilingual matching table through the neural embedder.
+        let hits = index
+            .search(
+                &store,
+                SemanticSearchInput {
+                    source_id: profile.id,
+                    snapshot_id: snapshot.id,
+                    query: "达人商品".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!hits.is_empty(), "expected neural recall hits");
+        assert_eq!(hits[0].table_key, r#"["public","influencer_sale_goods"]"#);
+
+        // Idle unload drops neural tensors to 0 MB and transparently reloads on next query.
+        assert!(index.unload_neural_if_idle(Duration::ZERO));
+        assert!(!index.is_neural_model_loaded());
+
+        // Restarting LocalSemanticIndex picks up the installed neural pack automatically.
+        let restarted = LocalSemanticIndex::new(dir.path(), true);
+        assert!(restarted.is_neural_active());
+        assert_eq!(
+            restarted.status().await.model_id,
+            "synthetic-bge-small-zh-v1.5"
+        );
+
+        // Uninstall releases neural memory and reverts cleanly to builtin fallback.
+        let uninstalled = index.uninstall_pack().await.unwrap();
+        assert!(!index.is_neural_active());
+        assert!(!index.is_neural_model_loaded());
+        assert_eq!(uninstalled.pack_state, SemanticPackState::NotInstalled);
+        assert_eq!(uninstalled.pack_source, SemanticPackSource::Builtin);
+        assert_eq!(uninstalled.model_id, BUILTIN_MODEL_ID);
+        assert_eq!(uninstalled.storage_bytes, 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn neural_dual_mirror_failover_and_sha256_tamper_rejection() {
+        use crate::local_semantic_neural::test_fixtures::{
+            SYNTHETIC_HIDDEN_SIZE, build_synthetic_bert_files,
+        };
+
+        let files = build_synthetic_bert_files();
+        let config_bytes = Arc::new(files.config_bytes);
+        let vocab_bytes = Arc::new(files.vocab_bytes);
+        let weights_bytes = Arc::new(files.weights_bytes);
+
+        let manifest = NeuralPackManifest {
+            format_version: NEURAL_FORMAT_VERSION,
+            kind: SemanticPackKind::NeuralBert,
+            model_id: "mirror-test-bge".to_owned(),
+            version: "1.5.0".to_owned(),
+            dimensions: SYNTHETIC_HIDDEN_SIZE,
+            files: vec![
+                NeuralPackFileEntry {
+                    name: NEURAL_CONFIG_FILENAME.to_owned(),
+                    sha256: hex::encode(Sha256::digest(config_bytes.as_slice())),
+                    bytes: u64::try_from(config_bytes.len()).unwrap(),
+                    download_url: None,
+                },
+                NeuralPackFileEntry {
+                    name: NEURAL_VOCAB_FILENAME.to_owned(),
+                    sha256: hex::encode(Sha256::digest(vocab_bytes.as_slice())),
+                    bytes: u64::try_from(vocab_bytes.len()).unwrap(),
+                    download_url: None,
+                },
+                NeuralPackFileEntry {
+                    name: NEURAL_WEIGHTS_FILENAME.to_owned(),
+                    sha256: hex::encode(Sha256::digest(weights_bytes.as_slice())),
+                    bytes: u64::try_from(weights_bytes.len()).unwrap(),
+                    download_url: None,
+                },
+            ],
+        };
+
+        // Primary mirror returns 503 for everything; secondary mirror serves valid files.
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}/bge", primary_listener.local_addr().unwrap());
+        let primary_app = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+        let primary_server = tokio::spawn(async move {
+            let _ = axum::serve(primary_listener, primary_app).await;
+        });
+
+        let c = Arc::clone(&config_bytes);
+        let v = Arc::clone(&vocab_bytes);
+        let w = Arc::clone(&weights_bytes);
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_url = format!("http://{}/bge", mirror_listener.local_addr().unwrap());
+        let mirror_app = Router::new()
+            .route(
+                "/bge/config.json",
+                get(move || {
+                    let body = Arc::clone(&c);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            )
+            .route(
+                "/bge/vocab.txt",
+                get(move || {
+                    let body = Arc::clone(&v);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            )
+            .route(
+                "/bge/model.safetensors",
+                get(move || {
+                    let body = Arc::clone(&w);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            );
+        let mirror_server = tokio::spawn(async move {
+            let _ = axum::serve(mirror_listener, mirror_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join(PACKS_DIR_NAME);
+        let mut progress_events = Vec::new();
+        let guard = download_neural_from_mirrors(
+            &packs_dir,
+            &[primary_url.as_str(), mirror_url.as_str()],
+            &manifest,
+            &mut |pct| progress_events.push(pct),
+        )
+        .await
+        .expect("mirror failover should succeed");
+        assert!(guard.path.join(MANIFEST_FILENAME).is_file());
+        assert!(guard.path.join(NEURAL_WEIGHTS_FILENAME).is_file());
+        assert!(!progress_events.is_empty());
+        drop(guard);
+
+        // Tampered SHA-256 on weights must fail both mirrors and leave no active files.
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.files[2].sha256 = "f".repeat(64);
+        assert!(
+            download_neural_from_mirrors(
+                &packs_dir,
+                &[primary_url.as_str(), mirror_url.as_str()],
+                &bad_manifest,
+                &mut |_| {},
+            )
+            .await
+            .is_err()
+        );
+        assert!(!active_pack_dir(&packs_dir).exists());
+
+        // Official BGE manifest validates cleanly and pins all 3 HTTPS mirrors/files.
+        let official = official_neural_manifest();
+        assert!(validate_neural_manifest(&official, true).is_ok());
+        assert_eq!(official.model_id, NEURAL_MODEL_ID);
+        assert_eq!(official.dimensions, NEURAL_MODEL_DIMENSIONS);
+        assert_eq!(OFFICIAL_NEURAL_MIRRORS.len(), 2);
+        for &mirror in OFFICIAL_NEURAL_MIRRORS {
+            assert!(validate_download_url(mirror, false).is_ok());
+        }
+
+        primary_server.abort();
+        mirror_server.abort();
     }
 }

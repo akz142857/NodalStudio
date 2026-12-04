@@ -480,6 +480,7 @@ impl ReviewState {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn activate_for_test(&self, root: PathBuf) -> Result<Uuid, String> {
         let project = Project::open(root)?;
         let id = project.info.id;

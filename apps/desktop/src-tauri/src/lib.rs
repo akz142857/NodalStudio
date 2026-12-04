@@ -94,6 +94,7 @@ mod github_releases;
 mod knowledge;
 mod local_adaptation;
 mod local_semantic_index;
+mod local_semantic_neural;
 mod local_semantic_pack;
 mod ontology;
 mod postgres_export;
@@ -2532,6 +2533,22 @@ pub fn run() {
             connection_sync::folder::start(app.handle().clone());
             ops::start_autoconnect_tunnels(app.handle());
             local_semantic_pack::start_background_download(app.handle().clone());
+            let idle_reaper_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_mins(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if let Some(semantic_index) =
+                        idle_reaper_app.try_state::<local_semantic_index::LocalSemanticIndex>()
+                    {
+                        semantic_index.unload_neural_if_idle(
+                            local_semantic_neural::DEFAULT_IDLE_UNLOAD_DURATION,
+                        );
+                    }
+                }
+            });
             #[cfg(not(mobile))]
             startup_window::show_main_window(app)?;
             Ok(())

@@ -28,8 +28,9 @@ use uuid::Uuid;
 use crate::{
     AppState,
     local_adaptation::{database_scope, sha256},
+    local_semantic_neural::LazyNeuralEmbedder,
     local_semantic_pack::{
-        PACKS_DIR_NAME, PackDownloadState, STATUS_CHANGED_EVENT, SemanticPackBundle,
+        InstalledPack, PACKS_DIR_NAME, PackDownloadState, STATUS_CHANGED_EVENT, SemanticPackBundle,
         SemanticPackSource, SemanticPackState, is_uninstalled_marked, load_installed_pack,
         packs_storage_bytes, remove_active_pack_files, remove_all_pack_storage,
         remove_uninstalled_marker, write_uninstalled_marker,
@@ -46,8 +47,10 @@ const MAX_QUERY_CHARS: usize = 256;
 const DEFAULT_SEARCH_LIMIT: usize = 12;
 const MAX_SEARCH_LIMIT: usize = 100;
 const SEARCH_TIMEOUT: Duration = Duration::from_millis(15);
+const NEURAL_SEARCH_TIMEOUT: Duration = Duration::from_millis(35);
 const RRF_K: f64 = 60.0;
 const COSINE_THRESHOLD: f32 = 0.22;
+const NEURAL_COSINE_THRESHOLD: f32 = 0.42;
 const CONCEPT_OVERLAP_MIN_COSINE: f32 = 0.05;
 const BM25_FALLBACK_THRESHOLD: f64 = 2.0;
 const BM25_FALLBACK_MIN_COSINE: f32 = 0.12;
@@ -2083,6 +2086,15 @@ pub(crate) struct SemanticRecallHit {
     pub(crate) score: f64,
 }
 
+struct EncodedTableRow {
+    table_key: String,
+    fingerprint: String,
+    dims: i64,
+    vector_blob: Vec<u8>,
+    terms_json: String,
+    concepts_json: String,
+}
+
 struct CachedTableEntry {
     table_key: String,
     vector: Vec<f32>,
@@ -2133,6 +2145,7 @@ pub(crate) struct LocalSemanticIndex {
     mutation: Mutex<()>,
     scopes: RwLock<HashMap<String, Arc<CachedScope>>>,
     custom_embedder: Option<Arc<dyn SemanticEmbedder>>,
+    neural_embedder: std::sync::RwLock<Option<Arc<LazyNeuralEmbedder>>>,
     lexicon: std::sync::RwLock<Arc<ConceptLexicon>>,
     download_flight: Arc<Mutex<()>>,
     download_state: std::sync::Mutex<PackDownloadState>,
@@ -2144,10 +2157,20 @@ pub(crate) struct LocalSemanticIndex {
 impl LocalSemanticIndex {
     pub(crate) fn new(cache_dir: &Path, enabled: bool) -> Self {
         let packs_dir = cache_dir.join(PACKS_DIR_NAME);
-        let lexicon = load_installed_pack(&packs_dir)
-            .map_or_else(ConceptLexicon::builtin, |bundle| {
-                ConceptLexicon::with_pack(&bundle)
-            });
+        let (lexicon, neural_embedder) = match load_installed_pack(&packs_dir) {
+            Some(InstalledPack::NeuralBert {
+                model_id,
+                dimensions,
+                dir,
+            }) => (
+                ConceptLexicon::builtin(),
+                Some(Arc::new(LazyNeuralEmbedder::new(model_id, dimensions, dir))),
+            ),
+            Some(InstalledPack::ConceptClusters(bundle)) => {
+                (ConceptLexicon::with_pack(&bundle), None)
+            }
+            None => (ConceptLexicon::builtin(), None),
+        };
         Self {
             path: cache_dir.join(DB_FILENAME),
             packs_dir,
@@ -2155,6 +2178,7 @@ impl LocalSemanticIndex {
             mutation: Mutex::new(()),
             scopes: RwLock::new(HashMap::new()),
             custom_embedder: None,
+            neural_embedder: std::sync::RwLock::new(neural_embedder),
             lexicon: std::sync::RwLock::new(lexicon),
             download_flight: Arc::new(Mutex::new(())),
             download_state: std::sync::Mutex::new(PackDownloadState::Idle),
@@ -2176,6 +2200,7 @@ impl LocalSemanticIndex {
             mutation: Mutex::new(()),
             scopes: RwLock::new(HashMap::new()),
             custom_embedder: Some(embedder),
+            neural_embedder: std::sync::RwLock::new(None),
             lexicon: std::sync::RwLock::new(ConceptLexicon::builtin()),
             download_flight: Arc::new(Mutex::new(())),
             download_state: std::sync::Mutex::new(PackDownloadState::Idle),
@@ -2193,13 +2218,61 @@ impl LocalSemanticIndex {
         )
     }
 
-    fn embedder_dimensions(&self) -> usize {
-        self.custom_embedder
-            .as_ref()
-            .map_or(BUILTIN_DIMENSIONS, |embedder| embedder.dimensions())
+    fn active_neural(&self) -> Option<Arc<LazyNeuralEmbedder>> {
+        self.neural_embedder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    fn embed_text(&self, text: &str, lexicon: &ConceptLexicon) -> Vec<f32> {
+    fn swap_neural_embedder(&self, next: Option<Arc<LazyNeuralEmbedder>>) {
+        let previous = {
+            let mut slot = self
+                .neural_embedder
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *slot, next)
+        };
+        if let Some(old) = previous {
+            old.unload();
+        }
+    }
+
+    fn unload_active_neural(&self) {
+        if let Some(neural) = self.active_neural() {
+            neural.unload();
+        }
+    }
+
+    /// Unloads the lazy neural model if it has been idle for at least `max_idle`,
+    /// returning resident neural tensor memory to 0 MB.
+    pub(crate) fn unload_neural_if_idle(&self, max_idle: Duration) -> bool {
+        self.active_neural()
+            .is_some_and(|neural| neural.unload_if_idle(max_idle))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_neural_active(&self) -> bool {
+        self.custom_embedder.is_none() && self.active_neural().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_neural_model_loaded(&self) -> bool {
+        self.active_neural()
+            .is_some_and(|neural| neural.is_loaded())
+    }
+
+    fn embedder_dimensions_for(&self, neural: Option<&LazyNeuralEmbedder>) -> usize {
+        if let Some(embedder) = &self.custom_embedder {
+            embedder.dimensions()
+        } else if let Some(neural) = neural {
+            neural.dimensions()
+        } else {
+            BUILTIN_DIMENSIONS
+        }
+    }
+
+    fn embed_text_non_neural(&self, text: &str, lexicon: &ConceptLexicon) -> Vec<f32> {
         if let Some(embedder) = &self.custom_embedder {
             embedder.embed(text)
         } else {
@@ -2207,7 +2280,16 @@ impl LocalSemanticIndex {
         }
     }
 
-    fn effective_model_id_with_lexicon(&self, lexicon: &ConceptLexicon) -> String {
+    fn effective_model_id(
+        &self,
+        lexicon: &ConceptLexicon,
+        neural: Option<&LazyNeuralEmbedder>,
+    ) -> String {
+        if self.custom_embedder.is_none()
+            && let Some(neural) = neural
+        {
+            return neural.model_id().to_owned();
+        }
         if lexicon.is_downloaded_pack {
             return lexicon.model_id.clone();
         }
@@ -2223,7 +2305,7 @@ impl LocalSemanticIndex {
     }
 
     pub(crate) fn has_downloaded_pack(&self) -> bool {
-        self.active_lexicon().is_downloaded_pack
+        self.active_neural().is_some() || self.active_lexicon().is_downloaded_pack
     }
 
     pub(crate) fn is_uninstalled_marked(&self) -> bool {
@@ -2245,19 +2327,31 @@ impl LocalSemanticIndex {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
-    /// Hot-reloads the installed semantic pack from `semantic-packs/active/pack.json`.
-    /// Clears in-memory scope caches and increments generation so subsequent sync/search
-    /// operations immediately use the new concept clusters and `model_id`.
+    /// Hot-reloads the installed semantic pack from `semantic-packs/active/`
+    /// (either a v2 `neuralBert` model or a v1 `pack.json` concept bundle).
+    /// Immediately unloads any previous neural model, clears in-memory scope caches,
+    /// and increments generation so subsequent sync/search operations use the new engine.
     pub(crate) async fn reload_pack(&self) -> bool {
         let _guard = self.lock().await;
-        let Some(bundle) = load_installed_pack(&self.packs_dir) else {
+        let Some(installed) = load_installed_pack(&self.packs_dir) else {
             return false;
         };
-        let next = ConceptLexicon::with_pack(&bundle);
+        let (next_lexicon, next_neural) = match installed {
+            InstalledPack::NeuralBert {
+                model_id,
+                dimensions,
+                dir,
+            } => (
+                ConceptLexicon::builtin(),
+                Some(Arc::new(LazyNeuralEmbedder::new(model_id, dimensions, dir))),
+            ),
+            InstalledPack::ConceptClusters(bundle) => (ConceptLexicon::with_pack(&bundle), None),
+        };
         *self
             .lexicon
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_lexicon;
+        self.swap_neural_embedder(next_neural);
         self.scopes.write().await.clear();
         self.bump_generation();
         true
@@ -2268,15 +2362,16 @@ impl LocalSemanticIndex {
         remove_uninstalled_marker(&self.packs_dir);
     }
 
-    /// Physically removes downloaded semantic packs and vector cache, writes the local
-    /// uninstall marker so startup does not re-download against user intent, and reverts
-    /// the runtime embedder to the built-in 48-cluster fallback.
+    /// Physically removes downloaded semantic packs and vector cache, immediately unloads
+    /// any loaded neural model, writes the local uninstall marker so startup does not
+    /// re-download against user intent, and reverts the runtime embedder to builtin fallback.
     pub(crate) async fn uninstall_pack(&self) -> Result<SemanticIndexStatus, sqlx::Error> {
         {
             let _guard = self.lock().await;
             self.pack_epoch.fetch_add(1, Ordering::AcqRel);
             self.bump_generation();
             self.scopes.write().await.clear();
+            self.swap_neural_embedder(None);
             *self
                 .lexicon
                 .write()
@@ -2299,6 +2394,7 @@ impl LocalSemanticIndex {
         self.pack_epoch.fetch_add(1, Ordering::AcqRel);
         self.bump_generation();
         self.scopes.write().await.clear();
+        self.swap_neural_embedder(None);
         *self
             .lexicon
             .write()
@@ -2429,6 +2525,7 @@ impl LocalSemanticIndex {
             .is_ok();
         if changed && !enabled {
             self.scopes.write().await.clear();
+            self.unload_active_neural();
         }
     }
 
@@ -2477,8 +2574,9 @@ impl LocalSemanticIndex {
     pub(crate) async fn status(&self) -> SemanticIndexStatus {
         let enabled = self.generation().is_some();
         let lexicon = self.active_lexicon();
-        let model_id = self.effective_model_id_with_lexicon(&lexicon);
-        let has_downloaded = lexicon.is_downloaded_pack;
+        let neural = self.active_neural();
+        let model_id = self.effective_model_id(&lexicon, neural.as_deref());
+        let has_downloaded = neural.is_some() || lexicon.is_downloaded_pack;
         let download_state = *self
             .download_state
             .lock()
@@ -2537,6 +2635,7 @@ impl LocalSemanticIndex {
         &self,
         scope_key: &str,
         model_id: &str,
+        expected_dims: usize,
         generation: u64,
     ) -> Result<Option<Arc<CachedScope>>, sqlx::Error> {
         if !self.has_pool().await && !self.path.exists() {
@@ -2553,7 +2652,6 @@ impl LocalSemanticIndex {
         .fetch_all(&pool)
         .await?;
 
-        let expected_dims = self.embedder_dimensions();
         let mut entries = Vec::with_capacity(rows.len());
         for (table_key, dims, blob, terms_json, concepts_json) in rows {
             let Ok(dims) = usize::try_from(dims) else {
@@ -2611,7 +2709,13 @@ impl LocalSemanticIndex {
             return Ok(SemanticSyncResult::default());
         }
         let lexicon = self.active_lexicon();
-        let model_id = self.effective_model_id_with_lexicon(&lexicon);
+        let neural = if self.custom_embedder.is_none() {
+            self.active_neural()
+        } else {
+            None
+        };
+        let model_id = self.effective_model_id(&lexicon, neural.as_deref());
+        let expected_dims = self.embedder_dimensions_for(neural.as_deref());
         if table_docs.is_empty() && !self.has_pool().await && !self.path.exists() {
             return Ok(SemanticSyncResult::default());
         }
@@ -2621,12 +2725,20 @@ impl LocalSemanticIndex {
             .await
             .map_err(|_| "Unable to open the local semantic index cache.".to_owned())?;
         let result = self
-            .apply_sync_transaction(&pool, &scope_key, &model_id, &lexicon, table_docs)
+            .apply_sync_transaction(
+                &pool,
+                &scope_key,
+                &model_id,
+                expected_dims,
+                &lexicon,
+                neural,
+                table_docs,
+            )
             .await?;
 
         if result.indexed_tables > 0 || result.removed_tables > 0 {
             if let Ok(Some(cached)) = self
-                .load_scope_from_db(&scope_key, &model_id, generation)
+                .load_scope_from_db(&scope_key, &model_id, expected_dims, generation)
                 .await
             {
                 self.scopes.write().await.insert(scope_key, cached);
@@ -2637,12 +2749,87 @@ impl LocalSemanticIndex {
         Ok(result)
     }
 
+    fn build_encoded_row(
+        table_key: String,
+        doc_text: &str,
+        fingerprint: String,
+        vector: &[f32],
+        expected_dims: usize,
+        lexicon: &ConceptLexicon,
+    ) -> Result<EncodedTableRow, String> {
+        if vector.len() != expected_dims {
+            return Err("Semantic embedder returned an unexpected vector dimension.".to_owned());
+        }
+        let dims = i64::try_from(vector.len())
+            .map_err(|_| "Semantic vector dimension overflow.".to_owned())?;
+        let vector_blob = encode_vector(vector);
+        let features = extract_features_with_lexicon(doc_text, lexicon);
+        let terms_json = serde_json::to_string(&features.bm25_terms())
+            .map_err(|_| "Unable to encode semantic terms.".to_owned())?;
+        let concepts_json = serde_json::to_string(&features.sorted_concepts())
+            .map_err(|_| "Unable to encode semantic concepts.".to_owned())?;
+        Ok(EncodedTableRow {
+            table_key,
+            fingerprint,
+            dims,
+            vector_blob,
+            terms_json,
+            concepts_json,
+        })
+    }
+
+    async fn encode_pending_docs(
+        &self,
+        pending_docs: Vec<(String, String, String)>,
+        expected_dims: usize,
+        lexicon: &Arc<ConceptLexicon>,
+        neural: Option<Arc<LazyNeuralEmbedder>>,
+    ) -> Result<Vec<EncodedTableRow>, String> {
+        if let Some(neural_embedder) = neural {
+            let lexicon_clone = Arc::clone(lexicon);
+            tokio::task::spawn_blocking(move || {
+                let mut rows = Vec::with_capacity(pending_docs.len());
+                for (table_key, doc_text, fingerprint) in pending_docs {
+                    let vector = neural_embedder.embed_document(&doc_text)?;
+                    rows.push(Self::build_encoded_row(
+                        table_key,
+                        &doc_text,
+                        fingerprint,
+                        &vector,
+                        expected_dims,
+                        &lexicon_clone,
+                    )?);
+                }
+                Ok::<_, String>(rows)
+            })
+            .await
+            .map_err(|_| "Local neural indexing task aborted.".to_owned())?
+        } else {
+            let mut rows = Vec::with_capacity(pending_docs.len());
+            for (table_key, doc_text, fingerprint) in pending_docs {
+                let vector = self.embed_text_non_neural(&doc_text, lexicon);
+                rows.push(Self::build_encoded_row(
+                    table_key,
+                    &doc_text,
+                    fingerprint,
+                    &vector,
+                    expected_dims,
+                    lexicon,
+                )?);
+            }
+            Ok(rows)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn apply_sync_transaction(
         &self,
         pool: &SqlitePool,
         scope_key: &str,
         model_id: &str,
-        lexicon: &ConceptLexicon,
+        expected_dims: usize,
+        lexicon: &Arc<ConceptLexicon>,
+        neural: Option<Arc<LazyNeuralEmbedder>>,
         table_docs: Vec<(String, String)>,
     ) -> Result<SemanticSyncResult, String> {
         let existing_rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -2658,17 +2845,9 @@ impl LocalSemanticIndex {
             .map(|(table_key, existing_model, fp)| (table_key, (existing_model, fp)))
             .collect();
 
-        let expected_dims = self.embedder_dimensions();
-        let now = chrono::Utc::now().timestamp_millis();
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|_| "Unable to begin semantic index update.".to_owned())?;
-
         let mut current_keys = HashSet::with_capacity(table_docs.len());
-        let mut indexed_tables = 0_u64;
         let mut skipped_tables = 0_u64;
-        let mut removed_tables = 0_u64;
+        let mut pending_docs: Vec<(String, String, String)> = Vec::new();
 
         for (table_key, doc_text) in table_docs {
             let fingerprint = sha256(format!("{model_id}:{expected_dims}\0{doc_text}"));
@@ -2681,20 +2860,32 @@ impl LocalSemanticIndex {
                 skipped_tables += 1;
                 continue;
             }
+            pending_docs.push((table_key, doc_text, fingerprint));
+        }
 
-            let vector = self.embed_text(&doc_text, lexicon);
-            if vector.len() != expected_dims {
-                return Err("Semantic embedder returned an unexpected vector dimension.".into());
-            }
-            let dims = i64::try_from(vector.len())
-                .map_err(|_| "Semantic vector dimension overflow.".to_owned())?;
-            let vector_blob = encode_vector(&vector);
-            let features = extract_features_with_lexicon(&doc_text, lexicon);
-            let terms_json = serde_json::to_string(&features.bm25_terms())
-                .map_err(|_| "Unable to encode semantic terms.".to_owned())?;
-            let concepts_json = serde_json::to_string(&features.sorted_concepts())
-                .map_err(|_| "Unable to encode semantic concepts.".to_owned())?;
+        // Compute embeddings off Tokio async worker threads when using the neural model.
+        let encoded_rows = self
+            .encode_pending_docs(pending_docs, expected_dims, lexicon, neural)
+            .await?;
 
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| "Unable to begin semantic index update.".to_owned())?;
+
+        let mut indexed_tables = 0_u64;
+        let mut removed_tables = 0_u64;
+
+        for EncodedTableRow {
+            table_key,
+            fingerprint,
+            dims,
+            vector_blob,
+            terms_json,
+            concepts_json,
+        } in encoded_rows
+        {
             sqlx::query(
                 "INSERT INTO semantic_table_vectors
                  (scope_key, table_key, model_id, fingerprint, dimensions, vector_blob, terms_json, concepts_json, updated_at_ms)
@@ -2754,7 +2945,70 @@ impl LocalSemanticIndex {
         store: &LocalSnapshotStore,
         input: SemanticSearchInput,
     ) -> Result<Vec<SemanticRecallHit>, sqlx::Error> {
-        self.search_with_timeout(store, input, SEARCH_TIMEOUT).await
+        let timeout = if self.custom_embedder.is_none() && self.active_neural().is_some() {
+            NEURAL_SEARCH_TIMEOUT
+        } else {
+            SEARCH_TIMEOUT
+        };
+        self.search_with_timeout(store, input, timeout).await
+    }
+
+    async fn embed_query_with_budget(
+        &self,
+        query: &str,
+        lexicon: &ConceptLexicon,
+        neural: Option<Arc<LazyNeuralEmbedder>>,
+        started: Instant,
+        timeout: Duration,
+    ) -> Option<Vec<f32>> {
+        if let Some(neural_embedder) = neural {
+            let remaining = timeout.checked_sub(started.elapsed())?;
+            let query_owned = query.to_owned();
+            let handle =
+                tokio::task::spawn_blocking(move || neural_embedder.embed_query(&query_owned));
+            match tokio::time::timeout(remaining, handle).await {
+                Ok(Ok(Ok(vec))) => Some(vec),
+                _ => None,
+            }
+        } else {
+            Some(self.embed_text_non_neural(query, lexicon))
+        }
+    }
+
+    async fn resolve_cached_scope(
+        &self,
+        scope_key: &str,
+        model_id: &str,
+        expected_dims: usize,
+        generation: u64,
+        started: Instant,
+        timeout: Duration,
+    ) -> Option<Arc<CachedScope>> {
+        if let Some(scope) = self
+            .scopes
+            .read()
+            .await
+            .get(scope_key)
+            .filter(|scope| scope.model_id == model_id && scope.generation == generation)
+            .cloned()
+        {
+            return Some(scope);
+        }
+        let remaining = timeout.checked_sub(started.elapsed())?;
+        let loaded = tokio::time::timeout(
+            remaining,
+            self.load_scope_from_db(scope_key, model_id, expected_dims, generation),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        if self.generation() == Some(generation) {
+            self.scopes
+                .write()
+                .await
+                .insert(scope_key.to_owned(), Arc::clone(&loaded));
+        }
+        Some(loaded)
     }
 
     async fn search_with_timeout(
@@ -2770,11 +3024,8 @@ impl LocalSemanticIndex {
             .limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .min(MAX_SEARCH_LIMIT);
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
         let trimmed = input.query.trim();
-        if trimmed.chars().count() < 2 {
+        if limit == 0 || trimmed.chars().count() < 2 {
             return Ok(Vec::new());
         }
         let query: String = trimmed.chars().take(MAX_QUERY_CHARS).collect();
@@ -2783,8 +3034,6 @@ impl LocalSemanticIndex {
         let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
             return Ok(Vec::new());
         };
-
-        // Fast snapshot & scope validation bounded by the 15 ms hard timeout.
         let latest_id =
             match tokio::time::timeout(remaining, store.list_recent_snapshot_ids(input.source_id))
                 .await
@@ -2806,46 +3055,38 @@ impl LocalSemanticIndex {
         };
 
         let lexicon = self.active_lexicon();
-        let model_id = self.effective_model_id_with_lexicon(&lexicon);
+        let neural = self
+            .custom_embedder
+            .is_none()
+            .then(|| self.active_neural())
+            .flatten();
+        let is_neural = neural.is_some();
+        let model_id = self.effective_model_id(&lexicon, neural.as_deref());
+        let expected_dims = self.embedder_dimensions_for(neural.as_deref());
 
-        let cached_scope = {
-            let guard = self.scopes.read().await;
-            guard
-                .get(&scope_key)
-                .filter(|scope| scope.model_id == model_id && scope.generation == generation)
-                .cloned()
-        };
-
-        let scope = if let Some(scope) = cached_scope {
-            scope
-        } else {
-            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
-                return Ok(Vec::new());
-            };
-            match tokio::time::timeout(
-                remaining,
-                self.load_scope_from_db(&scope_key, &model_id, generation),
+        let Some(scope) = self
+            .resolve_cached_scope(
+                &scope_key,
+                &model_id,
+                expected_dims,
+                generation,
+                started,
+                timeout,
             )
             .await
-            {
-                Ok(Ok(Some(loaded))) => {
-                    if self.generation() == Some(generation) {
-                        self.scopes
-                            .write()
-                            .await
-                            .insert(scope_key, Arc::clone(&loaded));
-                    }
-                    loaded
-                }
-                _ => return Ok(Vec::new()),
-            }
+        else {
+            return Ok(Vec::new());
         };
-
         if scope.entries.is_empty() || started.elapsed() > timeout {
             return Ok(Vec::new());
         }
 
-        let query_vec = self.embed_text(&query, &lexicon);
+        let Some(query_vec) = self
+            .embed_query_with_budget(&query, &lexicon, neural, started, timeout)
+            .await
+        else {
+            return Ok(Vec::new());
+        };
         if started.elapsed() > timeout {
             return Ok(Vec::new());
         }
@@ -2853,12 +3094,18 @@ impl LocalSemanticIndex {
         let query_terms = query_features.bm25_terms();
         let query_concepts: HashSet<&str> =
             query_features.concepts.keys().map(String::as_str).collect();
+        let cosine_threshold = if is_neural {
+            NEURAL_COSINE_THRESHOLD
+        } else {
+            COSINE_THRESHOLD
+        };
 
         Ok(rank_hybrid_candidates(
             &scope,
             &query_vec,
             &query_terms,
             &query_concepts,
+            cosine_threshold,
             limit,
             started,
             timeout,
@@ -2897,11 +3144,13 @@ fn assign_ranks(
     ranks
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rank_hybrid_candidates(
     scope: &CachedScope,
     query_vec: &[f32],
     query_terms: &HashMap<String, u16>,
     query_concepts: &HashSet<&str>,
+    cosine_threshold: f32,
     limit: usize,
     started: Instant,
     timeout: Duration,
@@ -2928,7 +3177,7 @@ fn rank_hybrid_candidates(
             &scope.doc_freq,
         );
 
-        let passes = cosine >= COSINE_THRESHOLD
+        let passes = cosine >= cosine_threshold
             || (concept_overlap > 0 && (cosine >= CONCEPT_OVERLAP_MIN_COSINE || bm25 > 0.0))
             || (bm25 >= BM25_FALLBACK_THRESHOLD && cosine >= BM25_FALLBACK_MIN_COSINE);
 
