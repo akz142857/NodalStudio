@@ -31,7 +31,8 @@
   line-height: var(--ds-leading);
   accent-color: var(--ds-accent-fill);
 }
-.ds-surface :where(button, input, select, textarea) {
+/* xterm positions its own hidden input for native IME composition. */
+.ds-surface :where(button, input, select, textarea:not(.xterm-helper-textarea)) {
   min-width: 0;
   max-width: 100%;
   min-height: var(--ds-control-height);
@@ -42,7 +43,7 @@
   font-size: var(--ds-text-control);
   line-height: var(--ds-leading);
 }
-.ds-surface :where(input, select, textarea) { padding: 5px 8px; background: var(--ds-field); }
+.ds-surface :where(input, select, textarea:not(.xterm-helper-textarea)) { padding: 5px 8px; background: var(--ds-field); }
 .ds-surface :where(input, textarea)::placeholder { color: var(--ds-tertiary); opacity: 1; }
 .ds-surface :where(button) {
   padding: var(--ds-control-padding-block) var(--ds-control-padding-inline);

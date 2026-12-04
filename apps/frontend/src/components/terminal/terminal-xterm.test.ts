@@ -1,4 +1,5 @@
 import { SearchAddon } from "@xterm/addon-search";
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode } from "./terminal-copy-mode";
@@ -64,6 +65,24 @@ afterEach(() => {
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it.each(["terminal-xterm-host", "agent-session-xterm"])("keeps xterm's input geometry outside form styles in %s", async (surface) => {
+  const { term, textarea } = await openTerminal();
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync("src/design-system/controls.css", "utf8");
+  document.head.append(styles);
+  try {
+    const host = term.element!.parentElement!;
+    host.classList.add("ds-surface", surface);
+    const search = document.createElement("textarea");
+    host.append(search);
+    expect(getComputedStyle(search).maxWidth).toBe("100%");
+    expect(getComputedStyle(textarea).maxWidth).not.toBe("100%");
+  } finally {
+    styles.remove();
+    term.dispose();
+  }
 });
 
 it.each([0.85, 1, 1.1, 1.25, 1.5])("selects and copies the exact terminal path at %s× zoom", async (scale) => {

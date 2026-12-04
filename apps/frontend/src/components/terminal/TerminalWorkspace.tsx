@@ -18,6 +18,7 @@ import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
+import { hasActiveTerminalComposition } from "./terminal-input";
 import { terminalPresetTheme } from "./terminal-theme";
 import { collectPaneIds } from "./terminal-tree";
 import type {
@@ -450,7 +451,7 @@ export function TerminalWorkspace({
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (!visible || event.defaultPrevented || event.isComposing) return;
+      if (!visible || event.defaultPrevented || event.isComposing || event.keyCode === 229 || hasActiveTerminalComposition(event.target)) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const apple = usesAppleKeyboard();

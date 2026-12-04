@@ -2,6 +2,7 @@ import { useOntologyDefinitions } from "./components/ontology/use-ontology-defin
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
+import { hasActiveTerminalComposition } from "./components/terminal/terminal-input";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
 import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
@@ -1915,9 +1916,9 @@ export function App() {
     dispatchCodeShortcut(all ? "close-all-tabs" : "close-tab");
   }
   function createWorkspaceTab() {
-    if (ddlPreviewOpen || commandPaletteOpen || document.querySelector("dialog[open], [aria-modal='true']")) return;
-    if (mode === "terminal" && hasTerminalWorkspace
-      && !document.querySelector(".xterm:focus-within .composition-view.active")) {
+    if (ddlPreviewOpen || commandPaletteOpen || document.querySelector("dialog[open], [aria-modal='true']")
+      || hasActiveTerminalComposition(document.activeElement)) return;
+    if (mode === "terminal" && hasTerminalWorkspace) {
       window.dispatchEvent(new Event("nodalstudio:terminal-new-tab"));
       return;
     }
@@ -1927,6 +1928,7 @@ export function App() {
   }
   const nativeNewTab = useEffectEvent(createWorkspaceTab);
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
+    if (hasActiveTerminalComposition(document.activeElement)) return;
     if (document.activeElement?.closest(".global-note-panel")) {
       globalNote.dismiss();
       return;
@@ -2029,7 +2031,7 @@ export function App() {
       }
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const inTerminal = (mode === "terminal" || mode === "agents") && Boolean(target?.closest(".xterm"));
-      if (inTerminal && event.keyCode === 229) return;
+      if (inTerminal && (event.keyCode === 229 || hasActiveTerminalComposition(target))) return;
       if (mode === "terminal" && event.keyCode !== 229 && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) createWorkspaceTab();
