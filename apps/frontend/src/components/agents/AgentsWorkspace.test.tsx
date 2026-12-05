@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCliTurnEvent,
@@ -233,7 +233,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     // Click toolbar identity button directly (no hunting for "..." menu)
     fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Taoist Brows/ }));
 
-    // One-click randomization remains available with the gallery closed.
+    expect(screen.queryByRole("button", { name: "Browse Avatars" })).not.toBeInTheDocument();
     expect(screen.queryByRole("radiogroup", { name: "Change Avatar" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Change Avatar" }));
 
@@ -248,7 +248,8 @@ describe("AgentsWorkspace Agent Roster", () => {
       const updatedTab = screen.getByRole("tab", { name: /Tomi/ });
       expect(updatedTab).toBeTruthy();
       expect(screen.getByRole("tab", { name: /Claude/ })).toBeTruthy();
-      expect(updatedTab.querySelector(".agent-avatar-img")).toBeTruthy();
+      const portrait = updatedTab.querySelector(".agent-avatar-img");
+      expect(portrait).toHaveAttribute("src", expect.not.stringContaining("taoist-brows.webp"));
     });
 
     // Shuffling avatar on a custom-named agent preserves the user's custom name
@@ -256,38 +257,6 @@ describe("AgentsWorkspace Agent Roster", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Shuffle Avatar" }));
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: /Tomi/ })).toBeTruthy();
-    });
-  });
-
-  it("shows all 32 public avatar choices and saves selections while preserving a custom name", async () => {
-    renderWorkspace();
-    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Taoist Brows/ }));
-    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Physics Lab" } });
-    fireEvent.click(screen.getByRole("button", { name: "Browse Avatars" }));
-
-    const picker = screen.getByRole("radiogroup", { name: "Change Avatar" });
-    expect(within(picker).getAllByRole("radio")).toHaveLength(32);
-    for (const [name, count] of [["Original Studio Portraits", 12], ["Historical Figures", 14], ["Prehistoric Life", 3], ["Mythical Creatures", 3]] as const) {
-      expect(within(within(picker).getByRole("group", { name })).getAllByRole("radio")).toHaveLength(count);
-    }
-    expect(within(picker).queryByRole("group", { name: "Secret Legends" })).toBeNull();
-    expect(picker.querySelectorAll(".agent-avatar-img")).toHaveLength(32);
-
-    fireEvent.click(within(picker).getByRole("radio", { name: "Marie Curie" }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    await waitFor(() => {
-      const tab = screen.getByRole("tab", { name: /Physics Lab/ });
-      expect(tab.querySelector(".agent-avatar-img")).toHaveAttribute("src", expect.stringContaining("marie-curie.webp"));
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Physics Lab/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Browse Avatars" }));
-    expect(screen.getByRole("radio", { name: "Marie Curie" })).toBeChecked();
-    fireEvent.click(screen.getByRole("radio", { name: "Nikola Tesla" }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    await waitFor(() => {
-      const tab = screen.getByRole("tab", { name: /Physics Lab/ });
-      expect(tab.querySelector(".agent-avatar-tone--nikola-tesla .agent-avatar-img")).toBeTruthy();
     });
   });
 

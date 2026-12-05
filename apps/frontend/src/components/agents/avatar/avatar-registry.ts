@@ -56,14 +56,14 @@ interface AvatarPortraitMetadata {
   labelKey: StaticMessageKey;
   isHidden?: boolean;
   backgroundColor: `#${string}`;
+  /** Downward offset in the work pass photo to tuck the source's transparent bottom edge under the frame. */
+  workPassOffset?: `${number}%`;
 }
 
 export type AvatarPortraitSpec = AvatarPortraitMetadata & (
   | { src: string; transparent?: true; motionSrc?: string; placeholder?: never }
   | { src?: never; transparent?: never; motionSrc?: never; placeholder: "historical" | "prehistoric" | "mythic" }
 );
-
-const HIDDEN_AVATARS_STORAGE_KEY = "nodalstudio:agents:hidden-avatars-unlocked";
 
 // This order is also the fallback for saved agents created without a portrait ID.
 const ORIGINAL_AVATAR_PORTRAITS: readonly AvatarPortraitSpec[] = [
@@ -84,46 +84,42 @@ const ORIGINAL_AVATAR_PORTRAITS: readonly AvatarPortraitSpec[] = [
 // Replace a placeholder with the approved WebP URL to make it eligible for random selection.
 export const AVATAR_PORTRAIT_GROUPS: readonly {
   id: "original" | "historical" | "prehistoric" | "mythic";
-  labelKey: StaticMessageKey;
   portraits: readonly AvatarPortraitSpec[];
 }[] = [
-  { id: "original", labelKey: "agentsWorkspace.avatar.group.original", portraits: ORIGINAL_AVATAR_PORTRAITS },
+  { id: "original", portraits: ORIGINAL_AVATAR_PORTRAITS },
   {
     id: "historical",
-    labelKey: "agentsWorkspace.avatar.group.historical",
     portraits: [
       { id: "zhang-heng", backgroundColor: "#8bb0a4", transparent: true, src: zhangHengSrc, label: "Zhang Heng", labelKey: "agentsWorkspace.avatar.zhang-heng" },
-      { id: "seki-takakazu", backgroundColor: "#c7b7d2", transparent: true, src: sekiTakakazuSrc, label: "Seki Takakazu", labelKey: "agentsWorkspace.avatar.seki-takakazu" },
+      { id: "seki-takakazu", backgroundColor: "#c7b7d2", transparent: true, workPassOffset: "2%", src: sekiTakakazuSrc, label: "Seki Takakazu", labelKey: "agentsWorkspace.avatar.seki-takakazu" },
       { id: "aryabhata", backgroundColor: "#e2bc81", transparent: true, src: aryabhataSrc, label: "Aryabhata", labelKey: "agentsWorkspace.avatar.aryabhata" },
       { id: "ibn-al-haytham", backgroundColor: "#b9cbd4", transparent: true, src: ibnAlHaythamSrc, label: "Ibn al-Haytham", labelKey: "agentsWorkspace.avatar.ibn-al-haytham" },
       { id: "al-biruni", backgroundColor: "#98b3cc", transparent: true, src: alBiruniSrc, label: "Al-Biruni", labelKey: "agentsWorkspace.avatar.al-biruni" },
       { id: "hypatia", backgroundColor: "#a4c6c4", transparent: true, src: hypatiaSrc, label: "Hypatia", labelKey: "agentsWorkspace.avatar.hypatia" },
-      { id: "galileo-galilei", backgroundColor: "#b4c4bb", transparent: true, src: galileoGalileiSrc, label: "Galileo Galilei", labelKey: "agentsWorkspace.avatar.galileo-galilei" },
+      { id: "galileo-galilei", backgroundColor: "#b4c4bb", transparent: true, workPassOffset: "1.2%", src: galileoGalileiSrc, label: "Galileo Galilei", labelKey: "agentsWorkspace.avatar.galileo-galilei" },
       { id: "marie-curie", backgroundColor: "#a8c3d6", transparent: true, src: marieCurieSrc, label: "Marie Curie", labelKey: "agentsWorkspace.avatar.marie-curie" },
-      { id: "emmy-noether", backgroundColor: "#c9aac1", transparent: true, src: emmyNoetherSrc, label: "Emmy Noether", labelKey: "agentsWorkspace.avatar.emmy-noether" },
-      { id: "caroline-herschel", backgroundColor: "#bcc7da", transparent: true, src: carolineHerschelSrc, label: "Caroline Herschel", labelKey: "agentsWorkspace.avatar.caroline-herschel" },
-      { id: "benjamin-banneker", backgroundColor: "#c4aa92", transparent: true, src: benjaminBannekerSrc, label: "Benjamin Banneker", labelKey: "agentsWorkspace.avatar.benjamin-banneker" },
-      { id: "jose-antonio-de-alzate", backgroundColor: "#aebc9c", transparent: true, src: joseAntonioDeAlzateSrc, label: "José Antonio de Alzate", labelKey: "agentsWorkspace.avatar.jose-antonio-de-alzate" },
+      { id: "emmy-noether", backgroundColor: "#c9aac1", transparent: true, workPassOffset: "1.2%", src: emmyNoetherSrc, label: "Emmy Noether", labelKey: "agentsWorkspace.avatar.emmy-noether" },
+      { id: "caroline-herschel", backgroundColor: "#bcc7da", transparent: true, workPassOffset: "1.6%", src: carolineHerschelSrc, label: "Caroline Herschel", labelKey: "agentsWorkspace.avatar.caroline-herschel" },
+      { id: "benjamin-banneker", backgroundColor: "#c4aa92", transparent: true, workPassOffset: "0.8%", src: benjaminBannekerSrc, label: "Benjamin Banneker", labelKey: "agentsWorkspace.avatar.benjamin-banneker" },
+      { id: "jose-antonio-de-alzate", backgroundColor: "#aebc9c", transparent: true, workPassOffset: "2.4%", src: joseAntonioDeAlzateSrc, label: "José Antonio de Alzate", labelKey: "agentsWorkspace.avatar.jose-antonio-de-alzate" },
       { id: "nikola-tesla", backgroundColor: "#9fc4c6", transparent: true, src: nikolaTeslaSrc, label: "Nikola Tesla", labelKey: "agentsWorkspace.avatar.nikola-tesla" },
       { id: "pablo-picasso", backgroundColor: "#cbb7d3", transparent: true, src: pabloPicassoSrc, label: "Pablo Picasso", labelKey: "agentsWorkspace.avatar.pablo-picasso" },
     ],
   },
   {
     id: "prehistoric",
-    labelKey: "agentsWorkspace.avatar.group.prehistoric",
     portraits: [
-      { id: "archaeopteryx", backgroundColor: "#c8b48d", transparent: true, src: archaeopteryxSrc, label: "Archaeopteryx", labelKey: "agentsWorkspace.avatar.archaeopteryx" },
-      { id: "woolly-mammoth", backgroundColor: "#a5bec9", transparent: true, src: woollyMammothSrc, label: "Woolly Mammoth", labelKey: "agentsWorkspace.avatar.woolly-mammoth" },
-      { id: "trilobite", backgroundColor: "#c7a68b", transparent: true, src: trilobiteSrc, label: "Trilobite", labelKey: "agentsWorkspace.avatar.trilobite" },
+      { id: "archaeopteryx", backgroundColor: "#c8b48d", transparent: true, workPassOffset: "3.2%", src: archaeopteryxSrc, label: "Archaeopteryx", labelKey: "agentsWorkspace.avatar.archaeopteryx" },
+      { id: "woolly-mammoth", backgroundColor: "#a5bec9", transparent: true, workPassOffset: "2%", src: woollyMammothSrc, label: "Woolly Mammoth", labelKey: "agentsWorkspace.avatar.woolly-mammoth" },
+      { id: "trilobite", backgroundColor: "#c7a68b", transparent: true, workPassOffset: "5.9%", src: trilobiteSrc, label: "Trilobite", labelKey: "agentsWorkspace.avatar.trilobite" },
     ],
   },
   {
     id: "mythic",
-    labelKey: "agentsWorkspace.avatar.group.mythic",
     portraits: [
-      { id: "qilin", backgroundColor: "#9dbda9", transparent: true, src: qilinSrc, label: "Qilin", labelKey: "agentsWorkspace.avatar.qilin" },
-      { id: "simurgh", backgroundColor: "#c0afd0", transparent: true, src: simurghSrc, label: "Simurgh", labelKey: "agentsWorkspace.avatar.simurgh" },
-      { id: "feathered-serpent", backgroundColor: "#a5cdbb", transparent: true, src: featheredSerpentSrc, label: "Feathered Serpent", labelKey: "agentsWorkspace.avatar.feathered-serpent" },
+      { id: "qilin", backgroundColor: "#9dbda9", transparent: true, workPassOffset: "5.9%", src: qilinSrc, label: "Qilin", labelKey: "agentsWorkspace.avatar.qilin" },
+      { id: "simurgh", backgroundColor: "#c0afd0", transparent: true, workPassOffset: "1.2%", src: simurghSrc, label: "Simurgh", labelKey: "agentsWorkspace.avatar.simurgh" },
+      { id: "feathered-serpent", backgroundColor: "#a5cdbb", transparent: true, workPassOffset: "2.4%", src: featheredSerpentSrc, label: "Feathered Serpent", labelKey: "agentsWorkspace.avatar.feathered-serpent" },
     ],
   },
 ];
@@ -168,24 +164,6 @@ export function isValidPortraitId(value: unknown): value is AgentAvatarPortraitI
 
 export function isHiddenPortraitId(value: unknown): boolean {
   return isValidPortraitId(value) && PORTRAIT_BY_ID.get(value)?.isHidden === true;
-}
-
-export function isHiddenAvatarsUnlocked(): boolean {
-  try {
-    return typeof localStorage !== "undefined" && localStorage.getItem(HIDDEN_AVATARS_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function unlockHiddenAvatars(): void {
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(HIDDEN_AVATARS_STORAGE_KEY, "1");
-    }
-  } catch {
-    // Ignore storage failures in restricted environments.
-  }
 }
 
 /**

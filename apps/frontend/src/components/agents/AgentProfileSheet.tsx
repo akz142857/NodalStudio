@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Button } from "../../design-system/Button";
 import "../../design-system/pass-card.css";
 import { useI18n } from "../../i18n";
@@ -13,13 +13,11 @@ import {
 import { AgentEnginePicker } from "./AgentEnginePicker";
 import {
   AgentAvatar,
-  AgentAvatarPicker,
   getAvatarPortraitLabel,
   getAvatarPortraitSpec,
   HIDDEN_AVATAR_PORTRAIT_IDS,
   ILLUSTRATED_AVATAR_PORTRAIT_IDS,
   isDefaultOrPortraitAgentLabel,
-  isHiddenAvatarsUnlocked,
   isHiddenPortraitId,
   randomizeAgentIdentity,
   resolveAgentIdentity,
@@ -86,7 +84,6 @@ export function AgentProfileSheet({
 }: AgentProfileSheetProps) {
   const { t } = useI18n();
   const titleId = useId();
-  const avatarPickerId = useId();
   const isLead = role.id === LEAD_AGENT_ID || role.isLead === true;
 
   const [label, setLabel] = useState(role.label);
@@ -101,7 +98,6 @@ export function AgentProfileSheet({
   const [landedKind, setLandedKind] = useState<"normal" | "hidden" | null>(null);
   const [rollCount, setRollCount] = useState(0);
   const [seenHidden, setSeenHidden] = useState<boolean>(() => isHiddenPortraitId(role.avatarId));
-  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [pinned, setPinned] = useState<boolean>(isLead ? true : Boolean(role.pinned));
   const [busy, setBusy] = useState(false);
 
@@ -110,8 +106,8 @@ export function AgentProfileSheet({
   const initialPortraitIdRef = useRef<AgentAvatarPortraitId>(identity.portraitId);
   const drawerRef = useRef<HTMLFormElement | null>(null);
 
-  const isDisplayedLegend = isHiddenPortraitId(displayPortraitId);
-  const displayedPortraitLabel = getAvatarPortraitLabel(displayPortraitId, t);
+  const displayedPortrait = getAvatarPortraitSpec(displayPortraitId);
+  const isDisplayedLegend = displayedPortrait.isHidden === true;
   const badgeSerial = useMemo(
     () => formatBadgeSerial(role.id, isLead),
     [role.id, isLead],
@@ -175,22 +171,6 @@ export function AgentProfileSheet({
       await onDelete(role.id);
     } finally {
       setBusy(false);
-    }
-  }
-
-  function handleSelectAvatar(next: AgentAvatarIdentity) {
-    clearRollTimers();
-    if (pendingAutoLabelRef.current !== null || isDefaultOrPortraitAgentLabel(label)) {
-      setLabel(getAvatarPortraitLabel(next.portraitId, t));
-    }
-    pendingAutoLabelRef.current = null;
-    setIdentity(next);
-    setDisplayPortraitId(next.portraitId);
-    setRollTick(0);
-    setIsRolling(false);
-    setLandedKind(null);
-    if (isHiddenPortraitId(next.portraitId)) {
-      setSeenHidden(true);
     }
   }
 
@@ -339,7 +319,8 @@ export function AgentProfileSheet({
                 disabled={busy}
                 onClick={handleRandomizeAvatar}
               >
-                <span className="agent-profile-hero-avatar-ring" title={displayedPortraitLabel}>
+                <span className="agent-profile-hero-avatar-ring" title={t(displayedPortrait.labelKey)}
+                  style={displayedPortrait.workPassOffset ? { "--agent-profile-portrait-offset": displayedPortrait.workPassOffset } as CSSProperties : undefined}>
                   <AgentAvatar
                     portraitId={displayPortraitId}
                     size="xxl"
@@ -353,27 +334,7 @@ export function AgentProfileSheet({
                   <span>{t("agentsWorkspace.rosterChangeAvatar")}</span>
                 </span>
               </button>
-              <Button
-                size="small"
-                variant="ghost"
-                disabled={busy}
-                aria-expanded={avatarPickerOpen}
-                aria-controls={avatarPickerOpen ? avatarPickerId : undefined}
-                onClick={() => setAvatarPickerOpen((open) => !open)}
-              >
-                <ActionIcon name="grid" />
-                {t("agentsWorkspace.avatar.browse")}
-              </Button>
             </div>
-            {avatarPickerOpen && (
-              <AgentAvatarPicker
-                id={avatarPickerId}
-                value={identity}
-                hiddenUnlocked={isHiddenAvatarsUnlocked()}
-                disabled={busy}
-                onChange={handleSelectAvatar}
-              />
-            )}
 
             {/* Printed inline-editable Name & Role Title directly on the badge face */}
             <div className="agent-badge-identity">

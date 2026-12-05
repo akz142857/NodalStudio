@@ -537,7 +537,14 @@
   cursor: pointer;
 }
 
+.notification-update-action:not(:disabled):is(:hover, :focus-visible) {
+  color: var(--ds-on-accent);
+  background: var(--ds-accent-hover);
+}
+
 .app-tools .app-update-trigger { color: var(--ds-accent); }
+.app-tools .app-update-trigger:not(:disabled):is(:hover, :focus-visible) { color: var(--ds-accent); }
+.app-tools .app-update-trigger:not(:disabled):is(:hover, :focus-visible)::before { background: var(--ds-accent-soft); }
 
 .upgrade-announcement {
   position: absolute;

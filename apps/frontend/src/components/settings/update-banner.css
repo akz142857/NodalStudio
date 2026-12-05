@@ -1,0 +1,79 @@
+.app-shell.has-update-banner { grid-template-rows: auto auto minmax(0, 1fr); }
+
+.app-update-banner {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--ds-space-2);
+  padding: 3px var(--ds-space-5);
+  border-block-end: 1px solid var(--ds-separator);
+  background: color-mix(in srgb, var(--ds-accent) 8%, var(--ds-window));
+  color: var(--ds-text);
+}
+
+.app-update-icon {
+  display: grid;
+  place-items: center;
+  inline-size: var(--ds-control-height-small);
+  block-size: var(--ds-control-height-small);
+  border-radius: var(--ds-radius-menu);
+  color: var(--ds-accent);
+  background: color-mix(in srgb, var(--ds-accent) 9%, transparent);
+}
+
+.app-update-icon svg { inline-size: var(--ds-icon-size); block-size: var(--ds-icon-size); }
+.app-update-copy { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: var(--ds-space-2); min-inline-size: 0; overflow-wrap: anywhere; line-height: var(--ds-leading); }
+.app-update-copy strong { font-size: var(--ds-text-body); font-weight: var(--ds-weight-emphasis); }
+.app-update-copy > span { color: var(--ds-secondary); font-size: var(--ds-text-control); }
+.app-update-actions { display: flex; align-items: center; gap: var(--ds-space-2); min-inline-size: 0; }
+
+.app-update-actions button {
+  min-block-size: var(--ds-control-height-small);
+  min-inline-size: 72px;
+  padding: 0 var(--ds-space-2);
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-control);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  overflow-wrap: anywhere;
+}
+
+.app-update-actions button:focus-visible {
+  outline: var(--ds-focus-width) solid var(--ds-accent);
+  outline-offset: 1px;
+}
+
+.app-update-actions .app-update-open {
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.app-update-actions .app-update-open:hover { background: var(--ds-accent-hover); }
+.app-update-actions .app-update-open:active { background: var(--ds-accent-hover-strong); }
+
+.app-update-actions .app-update-later { background: transparent; color: var(--ds-secondary); }
+.app-update-actions .app-update-later:hover { background: var(--ds-hover); color: var(--ds-text); }
+.app-update-actions .app-update-later:active { background: var(--ds-selection); color: var(--ds-text); }
+
+@container app-shell (max-width: 650px) {
+  .app-update-banner { grid-template-columns: auto minmax(0, 1fr); padding-inline: var(--ds-space-3); }
+  .app-update-icon { align-self: start; }
+  .app-update-actions { grid-column: 2; flex-wrap: wrap; }
+}
+
+@media (pointer: coarse) {
+  .app-update-actions button { min-block-size: 44px; }
+}
+
+@media (prefers-contrast: more) {
+  .app-update-banner { background: var(--ds-window); border-color: var(--ds-border); }
+  .app-update-icon { background: transparent; }
+  .app-update-copy > span { color: var(--ds-text); }
+  .app-update-actions .app-update-later { border-color: var(--ds-border); color: var(--ds-text); }
+}
+
+@media (forced-colors: active) {
+  .app-update-banner, .app-update-actions button { border-color: ButtonText; }
+  .app-update-actions button:focus-visible { outline-color: Highlight; }
+}

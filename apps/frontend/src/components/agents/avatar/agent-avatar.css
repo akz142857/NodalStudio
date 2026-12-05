@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Avatar System — macOS Squircle Studio Portraits & Gallery Picker
+   Agent Avatar System — macOS Squircle Studio Portraits
    ========================================================================== */
 
 .agent-avatar {
@@ -275,73 +275,4 @@
   .agent-avatar-img--reel {
     animation: none;
   }
-}
-
-/* Compact Unified macOS Squircle Portrait Gallery Picker */
-.agent-avatar-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--ds-radius-group);
-  border: 1px solid var(--ds-separator);
-  background: var(--ds-field);
-}
-
-.agent-avatar-picker-note,
-.agent-avatar-picker-heading {
-  margin: 0;
-  color: var(--ds-secondary);
-  font-size: var(--ds-text-caption);
-}
-
-.agent-avatar-picker-heading {
-  margin-bottom: 4px;
-  font-weight: var(--ds-weight-emphasis);
-}
-
-.agent-avatar-picker-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 70px), 1fr));
-  gap: 6px;
-}
-
-.agent-avatar-picker-tile {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  padding: 4px;
-  border: 1px solid transparent;
-  border-radius: var(--ds-radius-control);
-  color: var(--ds-text);
-  font-size: var(--ds-text-caption);
-  line-height: 1.2;
-  text-align: center;
-  overflow-wrap: anywhere;
-  cursor: pointer;
-}
-
-.agent-avatar-picker-tile:hover {
-  background: var(--ds-hover);
-}
-
-.agent-avatar-picker-tile:has(input:focus-visible) {
-  outline: var(--ds-focus-ring);
-  outline-offset: var(--ds-focus-inset);
-}
-
-.agent-avatar-picker-tile:has(input:checked) {
-  border-color: var(--ds-accent-fill);
-  background: var(--ds-accent-soft);
-}
-
-.agent-avatar-picker-tile[data-hidden="true"]:has(input:checked) {
-  border-color: hsl(42deg 88% 54%);
-}
-
-.agent-avatar-picker-tile:has(input:disabled) {
-  cursor: not-allowed;
 }

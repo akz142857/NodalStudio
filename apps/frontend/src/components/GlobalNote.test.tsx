@@ -36,6 +36,15 @@ function renderNote(client = new QueryClient({ defaultOptions: { queries: { retr
   return render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>);
 }
 
+function openNoteActions() {
+  fireEvent.click(screen.getByRole("button", { name: "Note actions" }));
+  return within(screen.getByRole("menu"));
+}
+
+function collapseNote() {
+  fireEvent.click(openNoteActions().getByRole("menuitem", { name: "Collapse Note" }));
+}
+
 describe("global Markdown note", () => {
   let saved: GlobalNoteDocument;
 
@@ -94,14 +103,19 @@ describe("global Markdown note", () => {
     fireEvent.pointerDown(remove);
     expect(remove).toBeVisible();
     fireEvent.click(remove);
-    const undo = await screen.findByRole("button", { name: "Undo" });
-    expect(undo).toHaveFocus();
+    expect(await screen.findByText("Deleted “Note 1”")).toHaveAttribute("role", "status");
+    const more = screen.getByRole("button", { name: "Note actions" });
+    expect(more).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+    expect(more.closest(".global-note-panel")?.querySelector("footer")).not.toBeInTheDocument();
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
     expect(screen.getByText("No notes yet. Click + to add one.")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    collapseNote();
     fireEvent.click(screen.getByRole("button", { name: "Note" }));
-    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    more.focus();
+    const apple = usesAppleKeyboard();
+    fireEvent.keyDown(more, { key: "z", metaKey: apple, ctrlKey: !apple });
     expect(await screen.findByRole("tab", { name: "Note 1", selected: true })).toBeVisible();
     expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue(saved.markdown);
     expect(undoGlobalNoteRemoval).toHaveBeenCalledExactlyOnceWith("first", "undo-first");
@@ -120,7 +134,7 @@ describe("global Markdown note", () => {
     const editor = await screen.findByRole("textbox", { name: "Markdown note" });
     expect(editor).toHaveFocus();
     expect(editor).toHaveValue("");
-    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    collapseNote();
     view.unmount();
 
     renderNote();
@@ -214,7 +228,7 @@ describe("global Markdown note", () => {
     expect(third.parentElement).toHaveAttribute("data-accent", "2");
     fireEvent.contextMenu(screen.getByRole("tab", { name: "Note 2" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete Note" }));
-    expect(await screen.findByRole("button", { name: "Undo" })).toBeVisible();
+    expect(await screen.findByText("Deleted “Note 2”")).toHaveAttribute("role", "status");
     expect(screen.queryByRole("tab", { name: "Note 2" })).not.toBeInTheDocument();
     expect(third.parentElement).toHaveAttribute("data-accent", "2");
     firstSession.unmount();
@@ -235,7 +249,7 @@ describe("global Markdown note", () => {
     expect(editor).toHaveValue(saved.markdown);
     const markdown = `${saved.markdown}\n\n## Later\nKeep both sections.`;
     fireEvent.change(editor, { target: { value: markdown } });
-    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    collapseNote();
     await waitFor(() => expect(saveGlobalNote).toHaveBeenCalledExactlyOnceWith(markdown, 1, "first"));
     expect(screen.queryByRole("textbox", { name: "Markdown note" })).not.toBeInTheDocument();
 
@@ -279,7 +293,7 @@ describe("global Markdown note", () => {
     fireEvent.click(firstTab);
     expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("First draft");
     fireEvent.click(secondTab);
-    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    collapseNote();
     view.unmount();
     renderNote();
     fireEvent.click(screen.getByRole("button", { name: "Note" }));
@@ -318,11 +332,13 @@ describe("global Markdown note", () => {
     fireEvent.pointerDown(workspace);
     expect(editor).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Collapse note" }));
+    collapseNote();
     expect(editor).not.toBeVisible();
     fireEvent.click(trigger);
-    expect(pin).toHaveAttribute("aria-pressed", "true");
-    fireEvent.click(pin);
+    const pinned = openNoteActions().getByRole("menuitemcheckbox", { name: "Keep Note Open" });
+    expect(pinned).toBeChecked();
+    fireEvent.click(pinned);
+    expect(pin).toHaveAttribute("aria-pressed", "false");
     fireEvent.pointerDown(workspace);
     expect(editor).not.toBeVisible();
 
@@ -333,6 +349,36 @@ describe("global Markdown note", () => {
     expect(editor).not.toBeVisible();
   });
 
+  it("groups note actions and returns keyboard focus to More after dismissing the menu", async () => {
+    renderNote();
+    fireEvent.click(screen.getByRole("button", { name: "Note" }));
+    await screen.findByRole("textbox", { name: "Markdown note" });
+    const more = screen.getByRole("button", { name: "Note actions" });
+    more.focus();
+    fireEvent.keyDown(more, { key: "ArrowDown" });
+
+    const menu = screen.getByRole("menu");
+    const keepOpen = within(menu).getByRole("menuitemcheckbox", { name: "Keep Note Open" });
+    expect(keepOpen).toHaveFocus();
+    expect(keepOpen).not.toBeChecked();
+    for (const action of [keepOpen, ...within(menu).getAllByRole("menuitem")]) {
+      expect(action.querySelector(".schema-menu-leading > svg")).toBeInTheDocument();
+    }
+    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
+    expect(within(menu).getByRole("menuitem", { name: "Rename Note…" })).toBeVisible();
+
+    fireEvent.keyDown(keepOpen, { key: "ArrowDown" });
+    const enterFullscreen = within(menu).getByRole("menuitem", { name: "Enter Full Screen" });
+    expect(enterFullscreen).toHaveFocus();
+    fireEvent.keyDown(enterFullscreen, { key: "End" });
+    const remove = within(menu).getByRole("menuitem", { name: "Delete Note" });
+    expect(remove).toHaveFocus();
+    expect(remove).toHaveAttribute("data-danger", "true");
+    fireEvent.keyDown(remove, { key: "Escape" });
+    expect(menu).not.toBeInTheDocument();
+    expect(more).toHaveFocus();
+  });
+
   it("keeps the pin preference independent of docking and exposes it in the actions menu", async () => {
     renderNote();
     const trigger = screen.getByRole("button", { name: "Note" });
@@ -340,20 +386,16 @@ describe("global Markdown note", () => {
     const editor = await screen.findByRole("textbox", { name: "Markdown note" });
     const panel = screen.getByRole("region", { name: "Note" });
     const handle = within(panel).getByLabelText("Move note with arrow keys");
-    const pin = screen.getByRole("button", { name: "Keep Note Open" });
+    const pin = () => openNoteActions().getByRole("menuitemcheckbox", { name: "Keep Note Open" });
     const workspace = screen.getByRole("button", { name: "Workspace control" });
     const bounds = vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(500, 8, 440, 500));
 
-    fireEvent.click(pin);
-    expect(pin).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(pin());
     fireEvent.keyDown(handle, { key: "ArrowDown" });
     expect(panel).not.toHaveAttribute("data-docked");
-    expect(pin).toBeEnabled();
-    expect(pin).toHaveAttribute("aria-pressed", "true");
     fireEvent.pointerDown(workspace);
     expect(editor).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Note actions" }));
-    const keepOpen = screen.getByRole("menuitemcheckbox", { name: "Keep Note Open" });
+    const keepOpen = pin();
     expect(keepOpen).toBeChecked();
     fireEvent.click(keepOpen);
     fireEvent.pointerDown(workspace);
@@ -363,9 +405,9 @@ describe("global Markdown note", () => {
     bounds.mockReturnValue(new DOMRect(500, 20, 440, 500));
     fireEvent.keyDown(handle, { key: "ArrowUp" });
     expect(panel).toHaveAttribute("data-docked");
-    expect(pin).toBeEnabled();
-    expect(pin).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(pin);
+    const unpinned = pin();
+    expect(unpinned).not.toBeChecked();
+    fireEvent.click(unpinned);
     fireEvent.pointerDown(workspace);
     expect(editor).toBeVisible();
   });
@@ -402,6 +444,10 @@ describe("global Markdown note", () => {
     expect(panel.querySelector("footer")).not.toBeInTheDocument();
     const toggle = screen.getByRole("button", { name: "Preview" });
     expect(toggle.closest(".global-note-page-bar")).toContainElement(screen.getByRole("tablist"));
+    const actions = toggle.closest<HTMLElement>(".global-note-actions");
+    expect(actions).not.toBeNull();
+    expect(within(actions!).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+      .toEqual(["Preview", "Keep Note Open", "Note actions"]);
     expect(within(panel).queryByRole("heading", { name: "Note" })).not.toBeInTheDocument();
     fireEvent.click(toggle);
     expect(screen.getByRole("region", { name: "Markdown preview" })).toBeVisible();
@@ -591,12 +637,12 @@ describe("global Markdown note", () => {
     expect(panel.style.getPropertyValue("--note-width")).toBe("500px");
     expect(panel.style.getPropertyValue("--note-height")).toBe("540px");
 
-    fireEvent.click(screen.getByRole("button", { name: "Full-screen note" }));
+    fireEvent.doubleClick(handle);
     expect(screen.getByRole("dialog", { name: "Note" })).toBe(panel);
     fireEvent.pointerDown(screen.getByRole("button", { name: "Workspace control" }));
     expect(screen.getByRole("dialog", { name: "Note" })).toBe(panel);
     expect(screen.queryByRole("button", { name: "Resize note" })).not.toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("button", { name: "Exit full-screen note" }), { key: "Escape" });
+    fireEvent.doubleClick(within(panel).getByLabelText("Exit Full Screen"));
     expect(screen.getByRole("region", { name: "Note" })).toBe(panel);
     expect(panel.style.getPropertyValue("--note-width")).toBe("500px");
     expect(screen.getByRole("textbox", { name: "Markdown note" })).toBe(editor);
@@ -621,7 +667,7 @@ describe("global Markdown note", () => {
       expect(panel).toHaveAttribute("data-docked");
       expect(strap()).toBeInTheDocument();
 
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Keep Note Open" }), { pointerId: 1, button: 0, isPrimary: true });
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Note actions" }), { pointerId: 1, button: 0, isPrimary: true });
       expect(capture).not.toHaveBeenCalled();
       fireEvent.pointerDown(header, { pointerId: 1, button: 0, isPrimary: true, clientX: 525, clientY: 32 });
       expect(capture).toHaveBeenCalledWith(1);
@@ -646,10 +692,11 @@ describe("global Markdown note", () => {
       expect(Number.parseFloat(top)).toBeCloseTo((window.innerHeight - 500) / 1.25 - 8);
       expect(Number.parseFloat(right)).toBeCloseTo((window.innerWidth - 440) / 1.25 - 8);
 
-      fireEvent.click(screen.getByRole("button", { name: "Full-screen note" }));
+      fireEvent.doubleClick(header);
+      expect(screen.getByRole("dialog", { name: "Note" })).toBe(panel);
       fireEvent.pointerDown(header, { pointerId: 3, button: 0, isPrimary: true });
       expect(capture).toHaveBeenCalledTimes(1);
-      fireEvent.click(screen.getByRole("button", { name: "Exit full-screen note" }));
+      fireEvent.click(openNoteActions().getByRole("menuitem", { name: "Exit Full Screen" }));
       fireEvent.click(trigger);
       fireEvent.click(trigger);
       expect(panel.style.getPropertyValue("--note-top")).toBe(top);

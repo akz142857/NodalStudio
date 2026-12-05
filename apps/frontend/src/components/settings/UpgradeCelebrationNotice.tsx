@@ -33,7 +33,7 @@ export function UpgradeCelebrationNotice({ celebration, obscured, reduceMotion, 
       event.stopPropagation();
       dismiss();
     }}>
-      <AgentPortraitCard key={celebration.version} portraitId={portraitId} active={!obscured} reduceMotion={reduceMotion} header={<>
+      <AgentPortraitCard key={celebration.version} portraitId={portraitId} active={!obscured} reduceMotion={reduceMotion} portraitOnly header={<>
         <span className="upgrade-celebration-status"><ActionIcon name="check" />{summary}</span>
         <IconButton icon="close" className="upgrade-celebration-close" label={t("updates.celebration.close")} onClick={dismiss} />
       </>} />

@@ -2704,13 +2704,10 @@
   flex: none;
 }
 
-/* ID Photo Portrait — Large Centered Squircle with Photo-Paper Rim */
+/* Centered work pass photo */
 .agent-profile-hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
+  display: grid;
+  justify-items: center;
 }
 
 .ds-surface .agent-profile-hero-trigger {
@@ -2733,20 +2730,19 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 4px;
   border-radius: 26%;
-  border: 1px solid var(--ds-separator);
-  background: var(--ds-field);
-  box-shadow: var(--ds-shadow-raised);
-  transition: transform var(--ds-motion-fast), border-color var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
+  transition: transform var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
 }
 
-.agent-badge-card[data-legend="true"] .agent-profile-hero-avatar-ring {
-  border-color: hsl(42deg 80% 54% / 72%);
+.agent-profile-hero-avatar-ring :is(.agent-avatar-img, .agent-avatar-video) {
+  translate: 0 var(--agent-profile-portrait-offset, 0%);
+}
+
+.agent-profile-hero-avatar-ring .agent-avatar-frame:not(.agent-avatar-frame--hidden)::after {
+  box-shadow: none;
 }
 
 .ds-surface .agent-profile-hero-trigger:hover .agent-profile-hero-avatar-ring {
-  border-color: var(--ds-accent-fill);
   box-shadow: var(--ds-shadow-floating);
   transform: scale(1.03);
 }
@@ -2777,7 +2773,6 @@
 }
 
 .ds-surface .agent-profile-hero-trigger[data-rolling="true"] .agent-profile-hero-avatar-ring {
-  border-color: var(--ds-accent-fill);
   box-shadow: 0 0 0 3px var(--ds-accent-soft);
 }
 

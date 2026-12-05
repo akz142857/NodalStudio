@@ -41,6 +41,17 @@
     linear-gradient(19deg, rgb(32 47 85) 5% 35%, rgb(87 63 62) 36% 49%, rgb(35 56 93) 50% 69%, color-mix(in srgb, var(--portrait-card-backdrop) 22%, rgb(148 76 54)) 70%);
 }
 
+.agent-portrait-card[data-theme="jade"] .agent-portrait-card-art {
+  background: radial-gradient(ellipse at 50% 39%, color-mix(in srgb, var(--portrait-card-backdrop) 70%, rgb(52 92 79)), transparent 76%),
+    linear-gradient(150deg, rgb(36 62 53), rgb(20 41 32) 88%);
+}
+
+.agent-portrait-card[data-portrait-only] .agent-portrait-card-art {
+  border: 0;
+  background: none;
+  color-scheme: inherit;
+}
+
 .agent-portrait-card-pattern,
 .agent-portrait-card-sheen,
 .agent-portrait-card-foil {
@@ -85,6 +96,23 @@
   background: repeating-radial-gradient(ellipse at 50% 55%, transparent 0 21px, rgb(246 210 151 / 28%) 22px 23px, transparent 24px 42px);
 }
 
+.agent-portrait-card[data-theme="jade"] .agent-portrait-card-pattern {
+  background: radial-gradient(circle closest-side at 50% 42%, transparent 64%, rgb(179 219 192 / 21%) 65% 66%,
+    transparent 67% 96%, rgb(190 208 154 / 24%) 97% 98%, transparent 99%);
+  mask-image: none;
+}
+
+.agent-portrait-card[data-theme="jade"] .agent-portrait-card-pattern::after {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle closest-side at 50% 42%, transparent 61%, rgb(154 233 196 / 54%) 65%,
+    transparent 69% 93%, rgb(231 218 154 / 45%) 97%, transparent);
+  opacity: var(--portrait-card-pattern-light, 0);
+  content: "";
+}
+
+.agent-portrait-card[data-theme="jade"][data-foil="true"] .agent-portrait-card-pattern::after { opacity: 0; }
+
 .agent-portrait-card-sheen { z-index: 1; opacity: var(--portrait-card-light, 0); }
 
 .agent-portrait-card-sheen::before {
@@ -96,6 +124,9 @@
 }
 
 .agent-portrait-card[data-foil="true"] .agent-portrait-card-sheen { opacity: 0; }
+.agent-portrait-card[data-theme="jade"] .agent-portrait-card-sheen::before {
+  background: linear-gradient(119deg, transparent 41%, rgb(167 209 179 / 32%) 47%, rgb(255 228 168 / 82%) 50%, transparent 55%);
+}
 .agent-portrait-card-foil { z-index: 1; }
 .agent-portrait-card-foil canvas { display: block; inline-size: 100%; block-size: 100%; }
 
@@ -111,6 +142,12 @@
 }
 
 .agent-portrait-card-art img[data-cutout] {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  padding: var(--ds-space-3) var(--ds-space-2) 0;
+  object-position: center bottom;
   mask-image: linear-gradient(to bottom, black 94%, transparent);
   mask-composite: add;
 }
@@ -156,6 +193,7 @@
   .agent-portrait-card-header { grid-area: 1 / 2; }
   .agent-portrait-card-art { grid-area: 1 / 1 / span 2; align-self: center; min-block-size: 0; block-size: 62px; }
   .agent-portrait-card-art img { inline-size: 58px; block-size: 58px; }
+  .agent-portrait-card-art img[data-cutout] { padding: var(--ds-space-1) 2px 0; }
   .agent-portrait-card-pattern::after { display: none; }
   .agent-portrait-card-caption { grid-area: 2 / 2; padding: 0; }
 }
