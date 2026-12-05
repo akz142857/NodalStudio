@@ -1,7 +1,9 @@
 import { Mesh, OrthographicCamera, PlaneGeometry, Scene, ShaderMaterial, WebGLRenderer } from "three";
 
+export type CardFoilTheme = "circuit" | "jade";
+
 export interface CardFoil {
-  draw: (tilt: number, sweep: number, intensity: number) => void;
+  draw: (tilt: number, sweep: number, intensity: number, patternLight: number) => void;
   dispose: () => void;
 }
 
@@ -13,7 +15,7 @@ const vertexShader = `
   }
 `;
 
-const fragmentShader = `
+const circuitFragmentShader = `
   varying vec2 samplePoint;
   uniform float angle;
   uniform float sweep;
@@ -49,7 +51,46 @@ const fragmentShader = `
   }
 `;
 
-export function createCardFoil(host: HTMLDivElement, onContextLost: () => void): CardFoil | undefined {
+const jadeFragmentShader = `
+  varying vec2 samplePoint;
+  uniform float angle;
+  uniform float sweep;
+  uniform float illumination;
+  uniform float patternLight;
+  uniform float aspect;
+
+  float line(float distance, float sharpness) {
+    return exp(-sharpness * distance * distance);
+  }
+
+  void main() {
+    vec2 uv = samplePoint;
+    vec2 p = (uv - vec2(.50, .58)) * vec2(aspect, 1.);
+    float radius = length(p);
+    float phase = atan(p.y, p.x);
+    float inner = line(radius - .274, 8200.);
+    float outer = line(radius - .408, 15000.);
+    float engravingBand = smoothstep(.347, .354, radius) * (1. - smoothstep(.376, .383, radius));
+    float engraving = engravingBand * pow(.5 + .5 * cos(30. * phase), 8.);
+    float pattern = .48 * inner + .74 * outer + .66 * engraving;
+
+    float scan = dot(p, normalize(vec2(.87, .49))) - .84 * sweep - .20 * sin(angle);
+    float highlight = line(scan, 610.);
+    float reflection = line(scan, 38.);
+    vec2 inset = min(uv, 1. - uv);
+    float edgeDistance = min(inset.x, inset.y);
+    float fadeAtBorder = smoothstep(0., .025, edgeDistance);
+    float rim = line(edgeDistance - .045, 2400.);
+
+    float jade = .36 * patternLight * pattern;
+    float metal = illumination * ((.49 * highlight + .19 * reflection) * pattern
+      + .30 * highlight * rim + .045 * reflection);
+    vec3 color = mix(vec3(.55, .93, .76), vec3(1., .88, .64), metal / max(.001, jade + metal));
+    gl_FragColor = vec4(color, min(.68, fadeAtBorder * (jade + metal)));
+  }
+`;
+
+export function createCardFoil(host: HTMLDivElement, onContextLost: () => void, theme: CardFoilTheme): CardFoil | undefined {
   const width = host.clientWidth;
   const height = host.clientHeight;
   if (!width || !height) return undefined;
@@ -73,10 +114,14 @@ export function createCardFoil(host: HTMLDivElement, onContextLost: () => void):
   const scene = new Scene();
   const camera = new OrthographicCamera(-1, 1, 1, -1, 0.01, 8);
   camera.position.z = 2;
-  const uniforms = { angle: { value: 0 }, sweep: { value: 0 }, illumination: { value: 0 }, aspect: { value: width / height } };
+  const uniforms = {
+    angle: { value: 0 }, sweep: { value: 0 }, illumination: { value: 0 },
+    patternLight: { value: 0 }, aspect: { value: width / height },
+  };
   const geometry = new PlaneGeometry(2, 2);
   const material = new ShaderMaterial({
-    uniforms, vertexShader, fragmentShader, transparent: true, depthWrite: false, depthTest: false, toneMapped: false,
+    uniforms, vertexShader, fragmentShader: theme === "jade" ? jadeFragmentShader : circuitFragmentShader,
+    transparent: true, depthWrite: false, depthTest: false, toneMapped: false,
   });
   scene.add(new Mesh(geometry, material));
 
@@ -102,10 +147,11 @@ export function createCardFoil(host: HTMLDivElement, onContextLost: () => void):
   host.append(canvas);
 
   return {
-    draw(tilt, scan, intensity) {
+    draw(tilt, scan, intensity, patternLight) {
       uniforms.angle.value = tilt * Math.PI / 180;
       uniforms.sweep.value = scan;
       uniforms.illumination.value = intensity;
+      uniforms.patternLight.value = patternLight;
       renderer.render(scene, camera);
     },
     dispose,

@@ -106,6 +106,7 @@ import { defaultEffectiveSettings } from "./platform";
 import { migrateLegacySettings } from "./settings-migration";
 import { hydrateWorkspaceRecordsFromSqlite, rehydrateWorkspaceRecordsFromSqlite } from "./platform/workspace-records";
 import { useAvailableUpdate } from "./components/settings/use-available-update";
+import { UpdateBanner } from "./components/settings/UpdateBanner";
 import { isQuietHours, useUpgradeCelebration } from "./components/settings/use-upgrade-celebration";
 import { UpgradeCelebrationNotice } from "./components/settings/UpgradeCelebrationNotice";
 
@@ -301,6 +302,7 @@ export function App() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [savedNotices, setNotices] = useState<AppNotice[]>([]);
   const [noticesOpen, setNoticesOpen] = useState(false);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string>();
   const notificationsButton = useRef<HTMLButtonElement>(null);
   const [toolsOpen, setToolsOpen] = useState(false);
   const commandPaletteTrigger = useRef<Element | null>(null);
@@ -363,10 +365,13 @@ export function App() {
     && runtime.data.distribution !== "macAppStore" && !settings.app.privacy.offlineMode
     && !settings.managed.some(({ path }) => path === "updates.automaticChecks" || path === "updates");
   const { availableVersion: availableUpdate, checkForUpdates } = useAvailableUpdate(platform, updateCheckAllowed, settings.app.updates);
+  const availableUpdateLabel = availableUpdate ? t("updates.toolbarAvailable", { version: availableUpdate }) : undefined;
   const updateNotificationsEnabled = settings.app.notifications.updateAvailable && !isQuietHours(settings.app.notifications);
   const celebrationObscured = settingsOpen || commandPaletteOpen || noticesOpen || toolsOpen || ddlPreviewOpen || globalNote.fullscreen;
   const { celebration, dismiss: dismissCelebration } = useUpgradeCelebration(platform, runtime.data,
     settingsAvailable && !celebrationObscured, settings.app.notifications);
+  const showUpdateBanner = Boolean(availableUpdate && updateNotificationsEnabled && dismissedUpdate !== availableUpdate
+    && !settingsOpen && !celebration);
   const recentSnapshots = useQuery({
     queryKey: ["recent-snapshot-ids", snapshot?.sourceId, snapshot?.id],
     queryFn: () => platform.listRecentSnapshotIds(snapshot!.sourceId),
@@ -2230,7 +2235,8 @@ export function App() {
     <LocalSemanticEnabled.Provider value={semanticSearchEnabled}>
     <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
-    <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined} className="app-shell" onContextMenu={globalNote.contextMenu}>
+    <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined}
+      className={showUpdateBanner ? "app-shell has-update-banner" : "app-shell"} onContextMenu={globalNote.contextMenu}>
       <header
         className="topbar"
         data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
@@ -2373,8 +2379,8 @@ export function App() {
                 />
               </>
             ) : null}
-            {availableUpdate && <IconButton icon="upgrade" label={t("updates.toolbarAvailable", { version: availableUpdate })}
-              className="app-update-trigger" onClick={() => openSettings("updates")} />}
+            {availableUpdateLabel && !showUpdateBanner && <IconButton icon="upgrade" label={availableUpdateLabel}
+              floatingTooltip={availableUpdateLabel} className="app-update-trigger" onClick={() => openSettings("updates")} />}
             <IconButton ref={notificationsButton} icon="bell" label={t("navigation.openNotifications")} description={notices.length ? t("navigation.notifications", { value0: notices.length }) : t("navigation.noNotifications")} className="notification-button" aria-expanded={noticesOpen} onClick={() => setNoticesOpen((value) => !value)}>{notices.length ? <b aria-hidden="true">{notices.length > 99 ? "99+" : notices.length}</b> : null}</IconButton>
           </div>
           {runtime.data?.kind === "desktop" && <UpgradeCelebrationNotice celebration={celebration} onDismiss={dismissCelebration}
@@ -2391,6 +2397,9 @@ export function App() {
           onToggle={toggleRightInspector}
         />}
       </header>
+
+      {showUpdateBanner && availableUpdate ? <UpdateBanner version={availableUpdate}
+        onOpen={() => openSettings("updates")} onDismiss={() => setDismissedUpdate(availableUpdate)} /> : null}
 
       <section
         className="workspace"

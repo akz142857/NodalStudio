@@ -15,6 +15,7 @@ const available: UpdateStatus = { phase: "available", currentVersion: "0.2.0", a
   downloadUrl: null, downloadedBytes: 0, totalBytes: null, checkedAt: null, error: null,
   configured: true, canCheck: true, manualOnly: false, source: "GitHub Releases", configurationMessage: null, canDownload: true, canInstall: false };
 const updateButtonName = "Nodal Studio 0.2.1 is available";
+const updateBannerName = "Application update";
 const pendingCelebration: UpgradeCelebration = { version: "0.2.0", portraitId: "nikola-tesla" };
 
 function setup(options: { automatic?: boolean; offline?: boolean; web?: boolean; store?: boolean; managed?: boolean; notifications?: boolean; quiet?: boolean } = {}) {
@@ -53,13 +54,14 @@ beforeEach(() => { localStorage.clear(); window.history.replaceState(null, "", "
 afterEach(() => vi.restoreAllMocks());
 
 describe("startup update notifications", () => {
-  it("checks by default and opens the update page from the toolbar without downloading or installing", async () => {
+  it("checks by default and opens the update page from the banner without downloading or installing", async () => {
     const { check, download, install, mount } = setup();
     mount();
-    const button = await screen.findByRole("button", { name: updateButtonName });
-    expect(button.closest(".app-tools")).toBeInTheDocument();
+    const banner = await screen.findByRole("region", { name: updateBannerName });
+    expect(banner).toHaveTextContent(updateButtonName);
+    expect(screen.queryByRole("button", { name: updateButtonName })).not.toBeInTheDocument();
     expect(check).toHaveBeenCalledOnce();
-    fireEvent.click(button);
+    fireEvent.click(within(banner).getByRole("button", { name: "View update" }));
     await vi.dynamicImportSettled();
     expect(await screen.findByRole("heading", { name: "An update is available" })).toBeVisible();
     expect(window.location.hash).toBe("#/settings/updates");
@@ -68,10 +70,18 @@ describe("startup update notifications", () => {
     expect(install).not.toHaveBeenCalled();
   });
 
-  it("keeps the toolbar entry when the notification is cleared", async () => {
+  it("keeps the toolbar entry after dismissing the banner and clearing the notification", async () => {
     const { check, download, install, mount } = setup();
     mount();
-    await screen.findByRole("button", { name: updateButtonName });
+    const banner = await screen.findByRole("region", { name: updateBannerName });
+    fireEvent.click(within(banner).getByRole("button", { name: "Later" }));
+    expect(banner).not.toBeInTheDocument();
+    const toolbar = screen.getByRole("button", { name: updateButtonName });
+    expect(toolbar.closest(".app-tools")).toBeInTheDocument();
+    fireEvent.focus(toolbar);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveTextContent(updateButtonName);
+    expect(tooltip.parentElement).toBe(document.body);
     fireEvent.click(screen.getByRole("button", { name: "Open notifications" }));
     const notifications = screen.getByRole("region", { name: "Notifications" });
     expect(notifications).toHaveTextContent("Application update available");
@@ -96,7 +106,7 @@ describe("startup update notifications", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restore model" }));
     expect(await screen.findByText("Restored model")).toBeVisible();
     await act(() => { finish(available); return Promise.resolve(); });
-    expect(await screen.findByRole("button", { name: updateButtonName })).toBeVisible();
+    expect(await screen.findByRole("region", { name: updateBannerName })).toHaveTextContent(updateButtonName);
     expect(check).toHaveBeenCalledOnce();
   });
 
@@ -106,12 +116,14 @@ describe("startup update notifications", () => {
     await act(async () => {});
     expect(check).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: updateButtonName })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: updateBannerName })).not.toBeInTheDocument();
   });
 
   it.each([{ notifications: false }, { quiet: true }])("keeps the passive toolbar entry while honoring notification preferences %j", async (options) => {
     const { check, mount } = setup(options);
     mount();
     expect(await screen.findByRole("button", { name: updateButtonName })).toBeVisible();
+    expect(screen.queryByRole("region", { name: updateBannerName })).not.toBeInTheDocument();
     expect(check).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "Open notifications" }));
     expect(screen.queryByText("Application update available")).not.toBeInTheDocument();
@@ -205,10 +217,15 @@ describe("post-upgrade celebration", () => {
     prepareCelebration.mockResolvedValue({ ...pendingCelebration, portraitId: "pablo-picasso" });
     mount();
     const notice = await screen.findByRole("complementary", { name: "Upgrade celebration" });
-    const card = notice.querySelector("[data-theme=atelier]");
-    expect(card).toHaveStyle("--portrait-card-backdrop: #cbb7d3");
+    const card = notice.querySelector(".agent-portrait-card[data-portrait-only]");
+    expect(card).toBeInTheDocument();
+    const artwork = card?.querySelector(".agent-portrait-card-art");
+    expect(artwork?.childElementCount).toBe(1);
+    expect(artwork?.firstElementChild).toBe(notice.querySelector("img"));
     expect(notice).toHaveTextContent("Pablo Picasso");
     expect(notice.querySelector("img")).toHaveAttribute("src", expect.stringContaining("pablo-picasso.webp"));
+    expect(await screen.findByRole("button", { name: updateButtonName })).toBeVisible();
+    expect(screen.queryByRole("region", { name: updateBannerName })).not.toBeInTheDocument();
     const bell = screen.getByRole("button", { name: "Open notifications" });
     fireEvent.click(bell);
     expect(screen.getByRole("region", { name: "Notifications" })).toBeVisible();
@@ -220,7 +237,8 @@ describe("post-upgrade celebration", () => {
     expect(notice.querySelector("img")).toBeNull();
     expect(notice).toHaveTextContent("Updated to 0.2.0");
     expect(notice).toHaveTextContent("Pablo Picasso");
-    expect(within(notice).getByRole("button", { name: "Dismiss upgrade celebration" })).toBeEnabled();
+    fireEvent.click(within(notice).getByRole("button", { name: "Dismiss upgrade celebration" }));
+    expect(await screen.findByRole("region", { name: updateBannerName })).toBeVisible();
   });
 
   it("does not claim an upgrade during quiet hours or for a first install", async () => {

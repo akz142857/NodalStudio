@@ -8,20 +8,23 @@ remain later phases. Startup checks are enabled by default for new settings;
 an existing saved opt-out is preserved. Failed settings reads do not trigger a
 check using fallback defaults. Offline mode and organization policy still apply.
 
-When a startup or manual check finds a newer version, the top-right toolbar shows
-an update icon with the version in its accessible label. It opens Settings >
-Updates & About directly. The notification center keeps its own View update
-action. Update-notice preferences and quiet hours control notification delivery.
-The toolbar icon is a passive status indicator. Download and Install and Restart
-remain separate user actions, including the final install confirmation.
+When a startup or manual check finds a newer version, the workspace normally shows
+an update banner below the toolbar. View update opens Settings > Updates & About;
+Later dismisses the banner for that version during the current session. The
+top-right toolbar shows the available version when the banner is hidden, including
+during quiet hours or while an upgrade card is displayed. Update-notice preferences
+and quiet hours also control notification-center delivery. Download and Install and
+Restart remain separate user actions, including the final install confirmation.
 Workspace restoration does not cancel a pending startup check.
 
 On first launch after a verified local version increase, the desktop app shows an
 upgrade card below the toolbar. It uses a randomly selected illustrated Agents
-portrait and a reusable card theme. The card renders offline and honors reduced
-motion. The optional Tesla foil runs for a single reveal; the static card remains
-available until dismissed. The actual running application version is the
-authority. A first launch without a saved version establishes a baseline.
+portrait with a transparent background. The portrait appears directly on the
+notification card, which renders offline and honors reduced motion. The card
+plays one short entrance and stays available until dismissed. The actual running
+application version is the authority. A first launch without a saved version
+establishes a baseline, including upgrades from versions that predate the local
+celebration record.
 Desktop distribution state stays in a local app-data file. The main window claims
 the card once and defers it while inactive, behind a modal, or in quiet hours.
 
