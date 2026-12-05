@@ -656,6 +656,15 @@ async fn run_network_query(
             handoff.database(),
         )
         .await
+    } else if !input.table_browse
+        && let DatabasePool::Postgres(pool) = &session.pool
+        && state
+            .store
+            .get_app_settings()
+            .await
+            .is_ok_and(|settings| settings.advanced.postgres_batch_read_setup_enabled())
+    {
+        query_engine::execute_postgres_query_with_batched_setup(pool, &request, &cancellation).await
     } else {
         execute_prepared_network_query(&session, &request, &cancellation).await
     };

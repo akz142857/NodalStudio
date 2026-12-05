@@ -749,6 +749,8 @@ export const en = {
   "settings.betaPreRelease": "Beta (pre-release)",
   "settings.experimentalFeatures": "Experimental features",
   "settings.experimentalBehaviorAndStoredRepresentationMayChange": "Experimental; behavior and stored representation may change.",
+  "settings.postgresBatchReadSetup": "Batch PostgreSQL read-only query setup",
+  "settings.postgresBatchReadSetupDescription": "Saves one round trip on PostgreSQL 13 and later. statement_timestamp() and transaction_timestamp() can report the same instant.",
   "settings.builtInExtensions": "Built-in extensions",
   "settings.onlySignedBundledCapabilitiesAreListedNodalStudio": "Only signed, bundled capabilities are listed. Nodal Studio does not execute arbitrary third-party scripts.",
   "settings.managedByProjectOrOrganization": "Managed by project or organization",

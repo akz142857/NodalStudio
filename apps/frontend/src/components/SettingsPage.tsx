@@ -1069,7 +1069,16 @@ function SettingsContent({
               <SettingsGroup title={t("settings.experiments")}>
               <ToggleRow label={t("settings.betaFeatures")} checked={app.advanced.betaFeatures} onChange={(betaFeatures) => void saveApp({ ...app, advanced: { ...app.advanced, betaFeatures } })} />
               {!isMas ? <SelectRow label={t("settings.applicationUpdateChannel")} value={app.updates.channel} onChange={(channel) => void saveApp({ ...app, updates: { ...app.updates, channel: channel as AppSettings["updates"]["channel"] } })} options={[['stable',t("settings.stable")],['beta',t("settings.betaPreRelease")]]} /> : null}
-              {app.advanced.betaFeatures ? <div className="project-policy"><h3>{t("settings.experimentalFeatures")}</h3>{Object.entries(app.advanced.experimentalFeatures).map(([feature, enabled]) => <ToggleRow key={feature} label={commandLabel(feature)} description={t("settings.experimentalBehaviorAndStoredRepresentationMayChange")} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, [feature]: value } } })} />)}</div> : null}
+              {app.advanced.betaFeatures ? <div className="project-policy">
+                <h3>{t("settings.experimentalFeatures")}</h3>
+                {Object.entries(app.advanced.experimentalFeatures).filter(([feature]) => feature !== "postgresBatchReadSetup").map(([feature, enabled]) => <ToggleRow key={feature} label={commandLabel(feature)} description={t("settings.experimentalBehaviorAndStoredRepresentationMayChange")} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, [feature]: value } } })} />)}
+                {runtime?.kind !== "web" && <ToggleRow
+                  label={t("settings.postgresBatchReadSetup")}
+                  description={t("settings.postgresBatchReadSetupDescription")}
+                  checked={app.advanced.experimentalFeatures.postgresBatchReadSetup === true}
+                  onChange={(postgresBatchReadSetup) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, postgresBatchReadSetup } } })}
+                />}
+              </div> : null}
               </SettingsGroup>
               <div className="project-policy"><h3>{t("settings.builtInExtensions")}</h3><p>{t("settings.onlySignedBundledCapabilitiesAreListedNodalStudio")}</p>{Object.entries(app.advanced.extensions).map(([extension, enabled]) => <ToggleRow key={extension} label={commandLabel(extension)} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, extensions: { ...app.advanced.extensions, [extension]: value } } })} />)}</div>
               {settings.managed.length > 0 ? <div className="external-capabilities"><h3>{t("settings.managedByProjectOrOrganization")}</h3>{settings.managed.map((item) => <div key={`${item.source}:${item.path}`}><span>{item.path}</span><b title={item.reason}>{item.source}</b></div>)}</div> : null}
