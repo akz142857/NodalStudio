@@ -197,6 +197,14 @@ async fn run_readonly_query_with_handoff(
         DatabaseType::MySql => request.validate_mysql(),
     }
     .map_err(|error| query_command_error(query_id, error))?;
+    // Keep the mode fixed after acknowledging the query, even during a slow connection.
+    let batch_postgres_setup = !input.table_browse
+        && profile.database_type == DatabaseType::PostgreSql
+        && state
+            .store
+            .get_app_settings()
+            .await
+            .is_ok_and(|settings| settings.advanced.postgres_batch_read_setup_enabled());
     let cancellation = CancellationToken::new();
     register_active_read_query(state, input.source_id, query_id, cancellation.clone())
         .await
@@ -214,6 +222,7 @@ async fn run_readonly_query_with_handoff(
             request,
             cancellation,
             project_handoff,
+            batch_postgres_setup,
         )
         .await;
         state.active_queries.lock().await.remove(&query_id);
@@ -633,6 +642,7 @@ async fn run_network_query(
     request: ExecuteQueryRequest,
     cancellation: CancellationToken,
     handoff: Option<crate::code_view::QueryHandoff>,
+    batch_postgres_setup: bool,
 ) -> Result<QueryExecutionResult, QueryCommandError> {
     let query_id = input.query_id;
     let started = std::time::Instant::now();
@@ -656,14 +666,7 @@ async fn run_network_query(
             handoff.database(),
         )
         .await
-    } else if !input.table_browse
-        && let DatabasePool::Postgres(pool) = &session.pool
-        && state
-            .store
-            .get_app_settings()
-            .await
-            .is_ok_and(|settings| settings.advanced.postgres_batch_read_setup_enabled())
-    {
+    } else if batch_postgres_setup && let DatabasePool::Postgres(pool) = &session.pool {
         query_engine::execute_postgres_query_with_batched_setup(pool, &request, &cancellation).await
     } else {
         execute_prepared_network_query(&session, &request, &cancellation).await

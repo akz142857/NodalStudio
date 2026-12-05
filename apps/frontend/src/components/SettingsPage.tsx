@@ -216,15 +216,16 @@ function SettingsContent({
   const [aiDraft, setAiDraft] = useState(settings.source?.ai);
   const [cloudDraft, setCloudDraft] = useState(settings.source?.cloud);
   const [shortcutQuery, setShortcutQuery] = useState("");
+  const postgresSetupSetting = runtime?.kind !== "web" ? t("settings.postgresBatchReadSetup") : "";
   const terminalAvailable = runtime?.kind === "desktop" && (runtime.terminalAvailable ?? !isMas) && Boolean(platform.terminal);
   const filteredCategories = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return categories.filter(([id, name, keywords]) => {
       if (id === "terminal" && !terminalAvailable) return false;
-      const searchable = `${name} ${keywords} ${t(categoryMessages[id])} ${categoryAliases[id]}`.toLowerCase();
+      const searchable = `${name} ${keywords} ${t(categoryMessages[id])} ${categoryAliases[id]} ${id === "advanced" ? postgresSetupSetting : ""}`.toLowerCase();
       return normalized.split(/\s+/).every((term) => searchable.includes(term));
     });
-  }, [query, t, terminalAvailable]);
+  }, [query, t, terminalAvailable, postgresSetupSetting]);
   const visibleCategory = filteredCategories.some(([id]) => id === category)
     ? category
     : filteredCategories[0]?.[0];
@@ -1073,7 +1074,7 @@ function SettingsContent({
                 <h3>{t("settings.experimentalFeatures")}</h3>
                 {Object.entries(app.advanced.experimentalFeatures).filter(([feature]) => feature !== "postgresBatchReadSetup").map(([feature, enabled]) => <ToggleRow key={feature} label={commandLabel(feature)} description={t("settings.experimentalBehaviorAndStoredRepresentationMayChange")} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, [feature]: value } } })} />)}
                 {runtime?.kind !== "web" && <ToggleRow
-                  label={t("settings.postgresBatchReadSetup")}
+                  label={postgresSetupSetting}
                   description={t("settings.postgresBatchReadSetupDescription")}
                   checked={app.advanced.experimentalFeatures.postgresBatchReadSetup === true}
                   onChange={(postgresBatchReadSetup) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, postgresBatchReadSetup } } })}

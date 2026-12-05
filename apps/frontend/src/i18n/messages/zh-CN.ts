@@ -752,7 +752,7 @@ export const zhCN = {
   "settings.experimentalFeatures": "实验功能",
   "settings.experimentalBehaviorAndStoredRepresentationMayChange": "实验功能；行为和存储格式可能变化。",
   "settings.postgresBatchReadSetup": "合并 PostgreSQL 只读查询初始化",
-  "settings.postgresBatchReadSetupDescription": "在 PostgreSQL 13 及以上减少一次往返。statement_timestamp() 与 transaction_timestamp() 可能返回相同的时间。",
+  "settings.postgresBatchReadSetupDescription": "在 PostgreSQL 13 及以上减少一次往返。statement_timestamp() 与 transaction_timestamp() 可能返回同一时间，current_query() 也会包含初始化语句。",
   "settings.builtInExtensions": "内置扩展",
   "settings.onlySignedBundledCapabilitiesAreListedNodalStudio": "仅列出已签名的内置功能。Nodal Studio 不执行任意第三方脚本。",
   "settings.managedByProjectOrOrganization": "由项目或组织管理",

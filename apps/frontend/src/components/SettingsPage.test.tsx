@@ -49,11 +49,13 @@ describe("SettingsPage", () => {
     legacy.app.advanced.betaFeatures = true;
     delete legacy.app.advanced.experimentalFeatures.postgresBatchReadSetup;
     const onUpdateApp = vi.fn<(settings: AppSettings) => Promise<void>>(() => Promise.resolve());
-    render(<SettingsPage {...baseProps} initialCategory="advanced" settings={legacy} onUpdateApp={onUpdateApp} />);
+    render(<SettingsPage {...baseProps} settings={legacy} onUpdateApp={onUpdateApp} />);
 
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search settings" }), { target: { value: "PostgreSQL read-only query setup" } });
     const checkbox = screen.getByRole("checkbox", { name: /Batch PostgreSQL read-only query setup/ });
     expect(checkbox).not.toBeChecked();
     expect(screen.getByText(/statement_timestamp\(\) and transaction_timestamp\(\)/)).toBeVisible();
+    expect(screen.getByText(/current_query\(\) also includes the setup statements/)).toBeVisible();
     fireEvent.click(checkbox);
 
     await waitFor(() => expect(onUpdateApp).toHaveBeenCalledOnce());

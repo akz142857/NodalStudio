@@ -126,7 +126,7 @@ async fn postgres_batched_setup_preserves_read_guards_and_cleans_the_session() {
         );
         let cancellation = CancellationToken::new();
         let clocks = request(
-            "SELECT statement_timestamp() = transaction_timestamp() AS same_clock, current_setting('transaction_read_only') AS read_only, current_setting('statement_timeout') AS timeout",
+            "SELECT statement_timestamp() = transaction_timestamp() AS same_clock, current_setting('transaction_read_only') AS read_only, current_setting('statement_timeout') AS timeout, current_query() AS query_text",
             100,
             5_000,
         );
@@ -134,6 +134,9 @@ async fn postgres_batched_setup_preserves_read_guards_and_cleans_the_session() {
             .await
             .expect("default read uses separate setup");
         assert_eq!(default.rows[0][0], QueryCell::Boolean { value: false });
+        assert!(
+            matches!(&default.rows[0][3], QueryCell::Text { value, .. } if value == &clocks.sql)
+        );
         let original_name: String = sqlx::query_scalar("SHOW application_name")
             .fetch_one(&pool)
             .await
@@ -157,6 +160,17 @@ async fn postgres_batched_setup_preserves_read_guards_and_cleans_the_session() {
         );
         assert!(matches!(&observed.rows[0][1], QueryCell::Text { value, .. } if value == "on"));
         assert!(matches!(&observed.rows[0][2], QueryCell::Text { value, .. } if value == "5s"));
+        let query_text = if expect_batch {
+            format!(
+                "BEGIN READ ONLY; SET LOCAL statement_timeout = 5000;\n{}",
+                clocks.sql
+            )
+        } else {
+            clocks.sql.clone()
+        };
+        assert!(
+            matches!(&observed.rows[0][3], QueryCell::Text { value, .. } if value == &query_text)
+        );
         let reused: (i32, String) =
             sqlx::query_as("SELECT pg_backend_pid(), current_setting('application_name')")
                 .fetch_one(&pool)
