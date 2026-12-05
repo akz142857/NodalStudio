@@ -1,0 +1,166 @@
+.agent-portrait-card {
+  display: grid;
+  grid-template-rows: auto minmax(156px, 1fr) auto;
+  gap: var(--ds-space-3);
+  min-block-size: 292px;
+  padding: var(--ds-space-3);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  color: var(--ds-text);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-popover);
+}
+
+.agent-portrait-card[data-revealing] {
+  transform: perspective(900px) translateY(var(--portrait-card-lift, 0px)) rotateY(var(--portrait-card-tilt, 0deg));
+}
+
+.agent-portrait-card-art {
+  position: relative;
+  display: grid;
+  place-items: end center;
+  isolation: isolate;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--portrait-card-backdrop, var(--ds-text)) 52%, var(--ds-border));
+  border-radius: var(--ds-radius-menu);
+  background: radial-gradient(ellipse at 50% 38%, var(--portrait-card-backdrop, var(--ds-subtle)),
+    color-mix(in srgb, var(--portrait-card-backdrop, var(--ds-subtle)) 48%, var(--ds-window)) 80%);
+}
+
+.agent-portrait-card:is([data-theme="circuit"], [data-theme="atelier"]) .agent-portrait-card-art {
+  color-scheme: dark;
+}
+
+.agent-portrait-card[data-theme="circuit"] .agent-portrait-card-art {
+  background: radial-gradient(ellipse at 48% 38%, rgb(32 81 90), transparent 70%),
+    linear-gradient(160deg, rgb(18 40 49), color-mix(in srgb, var(--portrait-card-backdrop) 24%, rgb(18 40 49)) 58%, rgb(10 27 34));
+}
+
+.agent-portrait-card[data-theme="atelier"] .agent-portrait-card-art {
+  background: linear-gradient(151deg, transparent 29%, rgb(183 110 86 / 36%) 30% 44%, transparent 45% 67%, rgb(144 79 57 / 47%) 68%),
+    linear-gradient(19deg, rgb(32 47 85) 5% 35%, rgb(87 63 62) 36% 49%, rgb(35 56 93) 50% 69%, color-mix(in srgb, var(--portrait-card-backdrop) 22%, rgb(148 76 54)) 70%);
+}
+
+.agent-portrait-card-pattern,
+.agent-portrait-card-sheen,
+.agent-portrait-card-foil {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.agent-portrait-card-pattern {
+  background: repeating-linear-gradient(0deg, transparent 0 15px, rgb(238 250 255 / 10%) 15px 16px),
+    repeating-linear-gradient(90deg, transparent 0 15px, rgb(238 250 255 / 10%) 15px 16px);
+  mask-image: radial-gradient(ellipse, transparent 10%, black 66%, transparent 98%);
+}
+
+.agent-portrait-card[data-theme="circuit"] .agent-portrait-card-pattern { mask-image: none; }
+
+.agent-portrait-card[data-theme="circuit"] .agent-portrait-card-pattern::after {
+  position: absolute;
+  inset: 7px auto auto 50%;
+  translate: -50% 0;
+  inline-size: 142px;
+  aspect-ratio: 1;
+  border: 1px solid rgb(180 130 101 / 53%);
+  border-radius: 50%;
+  background: repeating-conic-gradient(from 1deg, rgb(214 175 129 / 31%) 0deg 0.6deg, rgb(109 158 159 / 15%) 0.6deg 3deg);
+  box-shadow: 0 0 0 5px rgb(212 154 120 / 16%), 0 0 0 11px rgb(148 208 220 / 15%), inset 0 0 0 2px rgb(22 31 34 / 53%);
+  mask-image: radial-gradient(circle, transparent 59%, black 64% 75%, transparent 76%);
+  content: "";
+}
+
+.agent-portrait-card[data-theme="atelier"] .agent-portrait-card-pattern {
+  background: linear-gradient(121deg, transparent 26%, rgb(223 169 118 / 46%) 26.5% 27%, transparent 27.5%),
+    linear-gradient(51deg, transparent 60%, rgb(240 203 151 / 44%) 60.5% 61%, transparent 61.5%);
+  mask-image: none;
+}
+
+.agent-portrait-card[data-theme="fossil"] .agent-portrait-card-pattern {
+  background: repeating-linear-gradient(168deg, transparent 0 16px, rgb(255 243 219 / 13%) 16px 18px, rgb(48 27 15 / 13%) 18px 22px);
+}
+
+.agent-portrait-card[data-theme="mythic"] .agent-portrait-card-pattern {
+  background: repeating-radial-gradient(ellipse at 50% 55%, transparent 0 21px, rgb(246 210 151 / 28%) 22px 23px, transparent 24px 42px);
+}
+
+.agent-portrait-card-sheen { z-index: 1; opacity: var(--portrait-card-light, 0); }
+
+.agent-portrait-card-sheen::before {
+  position: absolute;
+  inset: -20%;
+  background: linear-gradient(114deg, transparent 39%, rgb(223 247 251 / 67%) 50%, rgb(214 233 227 / 31%) 52%, transparent 60%);
+  transform: translateX(var(--portrait-card-sweep, 0%));
+  content: "";
+}
+
+.agent-portrait-card[data-foil="true"] .agent-portrait-card-sheen { opacity: 0; }
+.agent-portrait-card-foil { z-index: 1; }
+.agent-portrait-card-foil canvas { display: block; inline-size: 100%; block-size: 100%; }
+
+.agent-portrait-card-art img {
+  position: relative;
+  z-index: 2;
+  display: block;
+  inline-size: 128px;
+  block-size: 128px;
+  object-fit: contain;
+  mask-image: linear-gradient(to right, transparent, black 8% 92%, transparent), linear-gradient(to bottom, transparent, black 4% 92%, transparent);
+  mask-composite: intersect;
+}
+
+.agent-portrait-card-art img[data-cutout] {
+  mask-image: linear-gradient(to bottom, black 94%, transparent);
+  mask-composite: add;
+}
+
+.agent-portrait-card-placeholder {
+  position: relative;
+  display: grid;
+  place-items: center;
+  align-self: center;
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-text);
+  background: var(--ds-surface);
+}
+
+.agent-portrait-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-1);
+  min-inline-size: 0;
+}
+.agent-portrait-card-caption { display: grid; gap: 2px; padding: 0 2px var(--ds-space-1); overflow-wrap: anywhere; }
+.agent-portrait-card-caption strong { font-size: var(--ds-text-body); font-weight: var(--ds-weight-emphasis); }
+.agent-portrait-card-caption span { color: var(--ds-secondary); font-size: var(--ds-text-control); }
+
+@media (max-height: 500px) {
+  .agent-portrait-card { grid-template-rows: auto 124px auto; min-block-size: 0; }
+  .agent-portrait-card-art img { inline-size: 112px; block-size: 112px; }
+}
+
+@container app-shell (max-width: 720px) {
+  .agent-portrait-card {
+    align-content: center;
+    grid-template-columns: 62px minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    gap: var(--ds-space-1) var(--ds-space-2);
+    min-block-size: 0;
+    padding: var(--ds-space-2);
+  }
+
+  .agent-portrait-card-header { grid-area: 1 / 2; }
+  .agent-portrait-card-art { grid-area: 1 / 1 / span 2; align-self: center; min-block-size: 0; block-size: 62px; }
+  .agent-portrait-card-art img { inline-size: 58px; block-size: 58px; }
+  .agent-portrait-card-pattern::after { display: none; }
+  .agent-portrait-card-caption { grid-area: 2 / 2; padding: 0; }
+}
+
+@media (forced-colors: active) {
+  .agent-portrait-card { box-shadow: none; }
+  .agent-portrait-card-pattern { display: none; }
+}

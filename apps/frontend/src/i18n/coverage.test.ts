@@ -19,7 +19,7 @@ it("keeps translated capability declarations aligned with the owning capability 
 });
 
 it("prevents new static JSX copy in the migrated settings/navigation surfaces", () => {
-  const files = ["App.tsx", "components/SettingsPage.tsx", "components/settings/UpdatePanel.tsx", "components/settings/UpdateBanner.tsx", "components/CapabilitiesMatrix.tsx", "components/CommandPalette.tsx", "components/ModelViewNavigation.tsx", "components/SidebarRail.tsx", "design-system/forms.tsx"];
+  const files = ["App.tsx", "components/SettingsPage.tsx", "components/settings/UpdatePanel.tsx", "components/settings/UpgradeCelebrationNotice.tsx", "components/CapabilitiesMatrix.tsx", "components/CommandPalette.tsx", "components/ModelViewNavigation.tsx", "components/SidebarRail.tsx", "design-system/forms.tsx"];
   // Product/technical identifiers and literal path examples are deliberately not translated.
   const identifiers = new Set(["Nodal Studio", "AI", "Git", "PostgreSQL", "MySQL", "English", "v", "s", "· SSL", ".gitattributes", "px", "ms", "%"]);
   const untranslated: string[] = [];

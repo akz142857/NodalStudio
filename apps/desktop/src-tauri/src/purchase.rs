@@ -218,6 +218,8 @@ fn allowed_without_purchase(command: &str) -> bool {
             | "open_app_store"
             | "get_update_status"
             | "cancel_update_download"
+            | "prepare_upgrade_celebration"
+            | "claim_upgrade_celebration"
             | "list_data_sources"
             | "list_snapshots"
             | "get_snapshot"
@@ -413,6 +415,8 @@ mod tests {
             "export_portable_backup",
             "save_schema_report",
             "restore_app_purchase",
+            "prepare_upgrade_celebration",
+            "claim_upgrade_celebration",
             "cancel_query",
         ] {
             assert!(command_allowed(cmd, false, true));

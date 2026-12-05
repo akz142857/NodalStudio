@@ -51,7 +51,7 @@ function configureTerminalTestEnvironment(apple: boolean) {
     fillRect() {},
     clearRect() {},
     getImageData: () => ({ data: new Uint8ClampedArray([0, 0, 0, 255]) }),
-  }) as unknown as CanvasRenderingContext2D);
+  }) as unknown as ReturnType<HTMLCanvasElement["getContext"]>);
   vi.stubGlobal("matchMedia", () => ({
     matches: false,
     addListener() {},

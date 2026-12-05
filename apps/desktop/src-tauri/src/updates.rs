@@ -204,12 +204,11 @@ pub async fn get_update_status(
         });
     }
     let selected = feed(&app, &state, false).await;
-    let mut result = updates
+    let session = updates
         .session
         .lock()
-        .map_err(|_| "Update state unavailable")?
-        .status
-        .clone();
+        .map_err(|_| "Update state unavailable")?;
+    let mut result = session.status.clone();
     if result.phase.is_empty() {
         result.phase = "idle";
     }
@@ -233,10 +232,6 @@ pub async fn get_update_status(
         Ok(feed) if feed.manual => Some("New versions are checked on GitHub. Install releases manually; this build does not support signed in-app installation.".into()),
         _ => None,
     };
-    let session = updates
-        .session
-        .lock()
-        .map_err(|_| "Update state unavailable")?;
     if session
         .feed
         .as_ref()

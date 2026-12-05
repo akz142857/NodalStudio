@@ -328,6 +328,11 @@ export interface UpdateCheckResult {
   notes: string | null;
 }
 
+export interface UpgradeCelebration {
+  version: string;
+  portraitId: string;
+}
+
 export interface DiagnosticInfo {
   appVersion: string;
   rustVersion: string;

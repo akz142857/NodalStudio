@@ -1,9 +1,9 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { appUiScale, placeViewportMenu } from "./popup-layout";
 
-interface IconButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children" | "title" | "aria-label"> {
+interface IconButtonProps extends Omit<ComponentPropsWithRef<"button">, "children" | "title" | "aria-label"> {
   label: string;
   description?: string;
   floatingTooltip?: string;
