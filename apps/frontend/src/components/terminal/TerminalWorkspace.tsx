@@ -163,6 +163,7 @@ export function TerminalWorkspace({
           && !currentPane.sshHostId
           && currentPane.sessionKind !== "ssh"
           && currentPane.status === "running"
+          && !controller?.isInputPaused?.()
           && (!openRequest.cwd || effectiveCwd === openRequest.cwd)
           && controller?.isAtShellPrompt?.() === true,
       );
@@ -218,6 +219,11 @@ export function TerminalWorkspace({
       const stillActive = currentTab?.kind === "terminal" && currentTab.activePaneId === pendingCommand.paneId;
 
       if (controller && stillActive) {
+        if (controller.isInputPaused?.()) {
+          setPendingCommand(null);
+          showToast(t("terminal.resumeBeforeSending"));
+          return;
+        }
         const delivered = controller.pasteCommand
           ? controller.pasteCommand(pendingCommand.command)
           : (!pendingCommand.command.includes("\n") && (controller.pasteText(pendingCommand.command), true));

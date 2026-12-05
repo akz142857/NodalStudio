@@ -101,6 +101,7 @@ export interface TerminalPaneController {
   clear(): void;
   copySelection(): boolean;
   pasteText(text: string): void;
+  isInputPaused?(): boolean;
   pasteCommand?(command: string): boolean;
   isBracketedPasteEnabled?(): boolean;
   isAtShellPrompt?(): boolean;

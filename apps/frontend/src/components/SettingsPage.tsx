@@ -17,7 +17,8 @@ import { isSavedConnection, isServerConnection } from "../platform/database-serv
 import { useUpdateBlocker } from "../platform/update-guard";
 import { lazy, Suspense, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
-import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, formatCommandShortcut, shortcutBindingId, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
+import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, databaseNewSqlShortcuts, formatCommandShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
+import { QUERY_RUN_CURRENT_SHORTCUT, QUERY_RUN_ENTER_SHORTCUT, QUERY_RUN_SHORTCUT, QUERY_STOP_SHORTCUT } from "./query/query-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
 import "./settings/settings.css";
 import { CapabilitiesMatrix } from "./CapabilitiesMatrix";
@@ -1016,6 +1017,21 @@ function SettingsContent({
                   ...(runtime.codeExtensions === "full" ? debugShortcutRows : []),
                 ].filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
                   .map(([label, ...keys], index) => <div className="setting-row setting-static settings-workspace-shortcut" key={`${label}-${index}`}>
+                    <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
+                  </div>)}
+              </SettingsGroup>}
+              {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.queryShortcuts")}>
+                {([
+                  ["databaseWorkbench.newSqlCommand", ...databaseNewSqlShortcuts()],
+                  ["queryExecution.runQuery", QUERY_RUN_SHORTCUT, QUERY_RUN_ENTER_SHORTCUT],
+                  ["business.runCurrentStatement", QUERY_RUN_CURRENT_SHORTCUT],
+                  ["business.stop", QUERY_STOP_SHORTCUT],
+                  ["savedQueries.save", QUERY_SAVE_SHORTCUT],
+                  ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
+                  ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
+                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"],
+                ] as const).filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
+                  .map(([label, ...keys]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
                     <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
                   </div>)}
               </SettingsGroup>}

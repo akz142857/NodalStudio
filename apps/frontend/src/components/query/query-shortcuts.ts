@@ -1,1 +1,12 @@
-export const queryKeys = /Mac|iPhone|iPad/.test(navigator.platform) ? { run: "⌘R", current: "⇧⌘R", stop: "⌘." } : { run: "Ctrl+R", current: "Ctrl+Shift+R", stop: "Ctrl+." };
+import { formatCommandShortcut } from "../command-shortcuts";
+
+export const QUERY_RUN_SHORTCUT = "Mod+R";
+export const QUERY_RUN_ENTER_SHORTCUT = "Mod+Enter";
+export const QUERY_RUN_CURRENT_SHORTCUT = "Mod+Shift+R";
+export const QUERY_STOP_SHORTCUT = "Mod+.";
+
+export const queryKeys = {
+  run: formatCommandShortcut(QUERY_RUN_SHORTCUT),
+  current: formatCommandShortcut(QUERY_RUN_CURRENT_SHORTCUT),
+  stop: formatCommandShortcut(QUERY_STOP_SHORTCUT),
+};

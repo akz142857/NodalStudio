@@ -2,7 +2,7 @@ import { useOntologyDefinitions } from "./components/ontology/use-ontology-defin
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
-import { hasActiveTerminalComposition } from "./components/terminal/terminal-input";
+import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
 import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
@@ -1948,7 +1948,7 @@ export function App() {
   }
   function createWorkspaceTab() {
     if (ddlPreviewOpen || commandPaletteOpen || document.querySelector("dialog[open], [aria-modal='true']")
-      || hasActiveTerminalComposition(document.activeElement)) return;
+      || hasActiveKeyboardComposition(document.activeElement)) return;
     if (mode === "terminal" && hasTerminalWorkspace) {
       window.dispatchEvent(new Event("nodalstudio:terminal-new-tab"));
       return;
@@ -1959,7 +1959,7 @@ export function App() {
   }
   const nativeNewTab = useEffectEvent(createWorkspaceTab);
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
-    if (hasActiveTerminalComposition(document.activeElement)) return;
+    if (hasActiveKeyboardComposition(document.activeElement)) return;
     if (document.activeElement?.closest(".global-note-panel")) {
       globalNote.dismiss();
       return;
@@ -1986,6 +1986,7 @@ export function App() {
       closeCodeTabs();
     }
   });
+  useEffect(() => observeKeyboardComposition(document), []);
   useEffect(() => {
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
     const unlistenNewTab = platform.onNativeNewTabShortcut?.(() => nativeNewTab());
@@ -2012,7 +2013,7 @@ export function App() {
       setWorkspaceShortcutBadgesVisible(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || document.querySelector("dialog[open], [aria-modal='true']")) {
+      if (isKeyboardComposing(event) || document.querySelector("dialog[open], [aria-modal='true']")) {
         hide();
         return;
       }
@@ -2031,7 +2032,7 @@ export function App() {
       if (!/^[1-5]$/.test(event.key)) hide();
     };
     const handleKeyUp = (event: KeyboardEvent) => {
-      if (event.key === modifierKey || (appleKeyboard ? !event.metaKey : !event.ctrlKey)) hide();
+      if (isKeyboardComposing(event) || event.key === modifierKey || (appleKeyboard ? !event.metaKey : !event.ctrlKey)) hide();
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState !== "visible") hide();
@@ -2039,22 +2040,24 @@ export function App() {
     window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("keyup", handleKeyUp, true);
     window.addEventListener("blur", hide);
+    document.addEventListener("compositionstart", hide, true);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       hide();
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("keyup", handleKeyUp, true);
       window.removeEventListener("blur", hide);
+      document.removeEventListener("compositionstart", hide, true);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [appleKeyboard, canShowWorkspaceShortcutBadges]);
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
-      if (ddlPreviewOpen || commandPaletteOpen || event.defaultPrevented || event.isComposing) return;
+      if (ddlPreviewOpen || commandPaletteOpen || event.defaultPrevented || isKeyboardComposing(event)) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest(".global-note-panel")) {
-        if (!appleKeyboard && event.keyCode !== 229 && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], false)) {
+        if (!appleKeyboard && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], false)) {
           event.preventDefault();
           if (!event.repeat) globalNote.dismiss();
         }
@@ -2062,8 +2065,7 @@ export function App() {
       }
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const inTerminal = (mode === "terminal" || mode === "agents") && Boolean(target?.closest(".xterm"));
-      if (inTerminal && (event.keyCode === 229 || hasActiveTerminalComposition(target))) return;
-      if (mode === "terminal" && event.keyCode !== 229 && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
+      if (mode === "terminal" && matchesCodeShortcut(event, terminalNewTabShortcut(appleKeyboard), appleKeyboard)) {
         event.preventDefault();
         if (!event.repeat) createWorkspaceTab();
         return;
@@ -2162,20 +2164,22 @@ export function App() {
         if (!event.repeat) runWorkspaceCommand("toggle-left");
         return;
       }
-      if (mode === "database" && desktopShortcuts && !event.repeat) {
+      if (mode === "database" && desktopShortcuts) {
         const dbTabDigit = tabIndexShortcutDigit(event, appleKeyboard);
         if (dbTabDigit !== null) {
           event.preventDefault();
-          window.dispatchEvent(new CustomEvent("nodalstudio:database-select-tab", {
+          if (!event.repeat) window.dispatchEvent(new CustomEvent("nodalstudio:database-select-tab", {
             detail: { index: dbTabDigit - 1, last: dbTabDigit === 9 },
           }));
           return;
         }
-        const dbBracketDir = tabCycleBracketDirection(event, appleKeyboard);
-        if (dbBracketDir !== null) {
+        const cycleWithTab = event.key === "Tab" && event.ctrlKey && !event.metaKey && !event.altKey;
+        const dbTabDirection = tabCycleBracketDirection(event, appleKeyboard)
+          ?? (cycleWithTab ? (event.shiftKey ? -1 : 1) : null);
+        if (dbTabDirection !== null) {
           event.preventDefault();
-          window.dispatchEvent(new CustomEvent("nodalstudio:database-cycle-tab", {
-            detail: { delta: dbBracketDir },
+          if (!event.repeat) window.dispatchEvent(new CustomEvent("nodalstudio:database-cycle-tab", {
+            detail: { delta: dbTabDirection },
           }));
           return;
         }

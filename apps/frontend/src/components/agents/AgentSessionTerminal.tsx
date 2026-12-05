@@ -16,7 +16,9 @@ import { usesAppleKeyboard } from "../command-shortcuts";
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
 import { buildInteractiveCliCommand, TOOL_CLI_COMMAND } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
-import { createTerminalInputWriter, listenForTerminalInput } from "../terminal/terminal-input";
+import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
+import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
+import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
 import { terminalPathAtPoint, type TerminalPath } from "../terminal/terminal-paths";
 import {
   applyTerminalSettings,
@@ -109,6 +111,7 @@ export function AgentSessionTerminal({
   const [restartToken, setRestartToken] = useState(0);
   const [status, setStatus] = useState<"starting" | "running" | "exited" | "error">("starting");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [inputPaused, setInputPaused] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -125,21 +128,14 @@ export function AgentSessionTerminal({
   const cliCommand = TOOL_CLI_COMMAND[tool];
   const terminalBlocked = offlineMode || !remoteAiAllowed;
 
-  const writeToSession = useCallback((text: string) => {
-    if (!text) return;
-    if (inputWriterRef.current) {
-      inputWriterRef.current.write(text);
-    } else if (sessionIdRef.current && terminalApi) {
-      void terminalApi.write(sessionIdRef.current, text).catch(() => undefined);
-    }
-  }, [terminalApi]);
-
   const pasteFromClipboard = useCallback(async () => {
     const term = terminalRef.current;
-    if (!term || !navigator.clipboard?.readText) return;
+    const writer = inputWriterRef.current;
+    if (!term || !writer || writer.paused || !sessionIdRef.current || !navigator.clipboard?.readText) return;
+    const revision = writer.revision;
     try {
       const text = await navigator.clipboard.readText();
-      if (text) term.paste(text);
+      if (text && inputWriterRef.current === writer && writer.revision === revision) term.paste(text);
     } catch {
       // Clipboard read may be denied.
     }
@@ -167,6 +163,7 @@ export function AgentSessionTerminal({
 
   useEffect(() => {
     if (!terminalApi || !cwd || !hostRef.current || terminalBlocked) return;
+    setInputPaused(false);
     let disposed = false;
     const container = hostRef.current;
     const apple = usesAppleKeyboard();
@@ -209,15 +206,15 @@ export function AgentSessionTerminal({
       safeFit();
     };
 
-    const inputWriter = createTerminalInputWriter(async (bytes) => {
+    const inputPerf = attachTerminalInputPerf(term);
+    const inputWriter = createTerminalInputWriter((bytes) => {
       const sid = sessionIdRef.current;
-      if (!sid) return;
-      await terminalApi.write(sid, bytes);
-    });
+      return sid ? inputPerf.measureWrite(() => terminalApi.write(sid, bytes)) : Promise.resolve();
+    }, () => setInputPaused(true));
     inputWriterRef.current = inputWriter;
 
     const inputDisposable = listenForTerminalInput(term, apple, (data) => {
-      if (sessionIdRef.current) inputWriter.write(data);
+      if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
     });
 
     const selectionDisposable = term.onSelectionChange(() => {
@@ -229,7 +226,9 @@ export function AgentSessionTerminal({
     });
 
     term.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown" || event.isComposing || event.keyCode === 229) return true;
+      const composition = terminalCompositionKeyResult(event);
+      if (composition !== undefined) return composition;
+      if (event.type !== "keydown") return true;
       const key = event.key.toLowerCase();
       const sendEditingSequence = (sequence: string) => {
         if (term.buffer.active.type !== "normal") return true;
@@ -421,6 +420,7 @@ export function AgentSessionTerminal({
       selectionDisposable.dispose();
       inputDisposable.dispose();
       inputWriter.dispose();
+      inputPerf.dispose();
       inputWriterRef.current = null;
       webglAddonRef.current?.dispose();
       webglAddonRef.current = null;
@@ -521,12 +521,12 @@ export function AgentSessionTerminal({
   // Inject context via bracketed paste so multi-line schema/markdown doesn't prematurely submit.
   useEffect(() => {
     if (!pendingInject || pendingInject.seq === lastInjectSeqRef.current) return;
-    if (!sessionIdRef.current || !terminalApi) return;
+    const writer = inputWriterRef.current;
+    if (!sessionIdRef.current || !writer) return;
     lastInjectSeqRef.current = pendingInject.seq;
     const safeText = stripTerminalControlChars(pendingInject.text);
-    writeToSession(`\x1b[200~${safeText}\x1b[201~`);
-    terminalRef.current?.focus();
-  }, [pendingInject, terminalApi, writeToSession]);
+    if (writer.write(`\x1b[200~${safeText}\x1b[201~`)) terminalRef.current?.focus();
+  }, [pendingInject]);
 
   const pathAtEvent = useCallback((event: MouseEvent<HTMLDivElement>) => {
     const term = terminalRef.current;
@@ -606,6 +606,7 @@ export function AgentSessionTerminal({
       }] : []),
       {
         label: t("terminal.paneMenu.paste"),
+        disabled: inputPaused,
         run: () => { void pasteFromClipboard(); },
       },
       ...(onInjectContext ? [{
@@ -633,7 +634,7 @@ export function AgentSessionTerminal({
         run: () => setRestartToken((n) => n + 1),
       },
     ];
-  }, [canInjectContext, clearTerminal, codeNavigation, onInjectContext, paneMenu, pasteFromClipboard, t]);
+  }, [canInjectContext, clearTerminal, codeNavigation, inputPaused, onInjectContext, paneMenu, pasteFromClipboard, t]);
 
   if (!terminalApi) {
     return (
@@ -741,6 +742,12 @@ export function AgentSessionTerminal({
         </div>
       )}
       <div ref={hostRef} className="agent-session-xterm" />
+      {inputPaused && status === "running" && !terminalBlocked && <TerminalInputPausedBanner onResume={() => {
+        if (inputWriterRef.current?.resume()) {
+          setInputPaused(false);
+          terminalRef.current?.focus();
+        }
+      }} />}
       {terminalBlocked ? (
         <div className="agent-session-overlay" role="status">
           <span>

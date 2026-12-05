@@ -839,12 +839,14 @@
   border: 1px solid transparent;
 }
 
-.terminal-pane[data-split]:not([data-active]) {
-  opacity: 0.88;
-}
-
 .terminal-pane[data-split][data-active] {
   border-color: color-mix(in srgb, var(--ds-accent) 45%, transparent);
+}
+
+.terminal-pane:has(.xterm.focus),
+.agent-session-terminal-wrap:has(.xterm.focus) {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-editor-focus-inset);
 }
 
 .terminal-xterm-host {
@@ -920,10 +922,26 @@
   left: 0;
 }
 
-.terminal-xterm-host .xterm .composition-view {
-  color: var(--ds-terminal-fg);
-  background: var(--ds-terminal-bg);
-  border-bottom: 1px solid currentColor;
+:is(.terminal-xterm-host, .agent-session-xterm) .xterm .composition-view {
+  color: var(--terminal-composition-fg, var(--ds-terminal-fg));
+  background: var(--terminal-composition-bg, var(--ds-terminal-bg));
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+.xterm[data-terminal-ime-anchor] :is(.composition-view, .xterm-helper-textarea) {
+  left: var(--terminal-ime-left) !important;
+  top: var(--terminal-ime-top) !important;
+}
+
+@media (forced-colors: active) {
+  .terminal-pane[data-split][data-active] { border-color: Highlight; }
+  .terminal-pane:has(.xterm.focus),
+  .agent-session-terminal-wrap:has(.xterm.focus) { outline-color: Highlight; }
+  :is(.terminal-xterm-host, .agent-session-xterm) .xterm .composition-view {
+    color: CanvasText;
+    background: Canvas;
+  }
 }
 
 /* Find Bar */
@@ -1048,6 +1066,12 @@
   display: flex;
   align-items: center;
   gap: var(--ds-space-1);
+}
+
+.terminal-input-paused {
+  flex-wrap: wrap;
+  border-color: var(--ds-warning);
+  color: var(--ds-text);
 }
 
 /* Toast */

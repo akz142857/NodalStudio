@@ -82,13 +82,16 @@ describe("SQL completion context", () => {
   });
 
   it("replaces common SQL keyword/type/builtin prefixes without corrupting SQL", async () => {
+    const publicTables = buildSqlCompletionCatalog({
+      ...reportSnapshot, schemas: [{ ...reportSnapshot.schemas[0], views: [] }],
+    }, t);
     const fromOrder = "SELECT * FROM order";
     expect(sqlCompletionContext(state(fromOrder), fromOrder.length, catalog)).toMatchObject({
       mode: "tables",
       from: fromOrder.indexOf("order"),
       join: false,
     });
-    const acceptedOrder = await acceptTopCompletion(fromOrder);
+    const acceptedOrder = await acceptTopCompletion(fromOrder, publicTables);
     expect(acceptedOrder.accepted).toBe(true);
     expect(acceptedOrder.doc).toBe('SELECT * FROM "orders"');
     expect(acceptedOrder.doc).not.toContain('order"orders"');
@@ -171,14 +174,14 @@ describe("SQL completion context", () => {
     const pgSchemaCtx = sqlCompletionContext(state(quotedPgSchema), quotedPgSchema.length, catalog);
     expect(pgSchemaCtx).toMatchObject({ mode: "tables", from: quotedPgSchema.length, schema: "public" });
     const pgSchemaResult = sqlCompletionSource(catalog)(new CompletionContext(state(quotedPgSchema), quotedPgSchema.length, true));
-    expect(pgSchemaResult?.options.map((option) => option.label)).toEqual(["customers", "orders"]);
+    expect(pgSchemaResult?.options.map((option) => option.label)).toEqual(["customers", "orders", "order_totals"]);
 
     const quotedMysqlSchema = "SELECT * FROM `public`.";
     const mysqlSchemaCtx = sqlCompletionContext(state(quotedMysqlSchema, "mySql"), quotedMysqlSchema.length, mysqlCatalog);
     expect(mysqlSchemaCtx).toMatchObject({ mode: "tables", from: quotedMysqlSchema.length, schema: "public" });
     const mysqlSchemaResult = sqlCompletionSource(mysqlCatalog)(new CompletionContext(state(quotedMysqlSchema, "mySql"), quotedMysqlSchema.length, true));
-    expect(mysqlSchemaResult?.options.map((option) => option.label)).toEqual(["customers", "orders"]);
-    expect((await acceptTopCompletion("SELECT * FROM `public`.ord", mysqlCatalog)).doc).toBe("SELECT * FROM `public`.`orders`");
+    expect(mysqlSchemaResult?.options.map((option) => option.label)).toEqual(["customers", "orders", "order_totals"]);
+    expect((await acceptTopCompletion("SELECT * FROM `public`.orders", mysqlCatalog)).doc).toBe("SELECT * FROM `public`.`orders`");
 
     const unclosedTable = 'SELECT * FROM "ord';
     expect(sqlCompletionContext(state(unclosedTable), unclosedTable.length, catalog)).toMatchObject({
@@ -186,7 +189,10 @@ describe("SQL completion context", () => {
       from: unclosedTable.indexOf("ord"),
       replaceFrom: unclosedTable.indexOf('"ord'),
     });
-    expect((await acceptTopCompletion(unclosedTable)).doc).toBe('SELECT * FROM "orders"');
+    const publicTables = buildSqlCompletionCatalog({
+      ...reportSnapshot, schemas: [{ ...reportSnapshot.schemas[0], views: [] }],
+    }, t);
+    expect((await acceptTopCompletion(unclosedTable, publicTables)).doc).toBe('SELECT * FROM "orders"');
 
     const unclosedCol = 'SELECT * FROM public.orders o WHERE o."tot';
     expect(sqlCompletionContext(state(unclosedCol), unclosedCol.length, catalog)).toMatchObject({
@@ -198,7 +204,7 @@ describe("SQL completion context", () => {
     expect((await acceptTopCompletion(unclosedCol)).doc).toBe('SELECT * FROM public.orders o WHERE o."total"');
 
     const unclosedSchemaTable = 'SELECT * FROM "public"."ord';
-    expect((await acceptTopCompletion(unclosedSchemaTable)).doc).toBe('SELECT * FROM "public"."orders"');
+    expect((await acceptTopCompletion(unclosedSchemaTable, publicTables)).doc).toBe('SELECT * FROM "public"."orders"');
   });
 
   it("stops comma-join detection at ORDER BY / GROUP BY and other FROM-ending clauses", () => {
@@ -218,9 +224,11 @@ describe("SQL completion context", () => {
 
     const commaJoin = "SELECT * FROM public.orders, public.customers ORDER BY id, ";
     expect(sqlCompletionContext(state(commaJoin), commaJoin.length, catalog)).toMatchObject({
-      mode: "all",
+      mode: "columns",
       from: commaJoin.length,
     });
+    const result = sqlCompletionSource(catalog)(new CompletionContext(state(commaJoin), commaJoin.length, true));
+    expect(result?.options.map((option) => option.label)).toEqual(["id", "customer_id", "total", "id", "name"]);
   });
 
   it("short-circuits token scanning on huge VALUES statements", () => {
@@ -234,6 +242,70 @@ describe("SQL completion context", () => {
 
     const hugeSingle = `INSERT INTO public.orders VALUES ${rows}`;
     const singleCtx = sqlCompletionContext(state(hugeSingle), hugeSingle.length, catalog);
-    expect(singleCtx.mode).toBe("all");
+    expect(singleCtx.mode).toBe("none");
+  });
+
+  it.each(["postgreSql", "mySql", "sqlite"] as const)("keeps literals and parameters out of %s completion", (dialect) => {
+    const activeCatalog = buildSqlCompletionCatalog({
+      ...reportSnapshot, database: { ...reportSnapshot.database, databaseType: dialect },
+    }, t);
+    const cases = [
+      "LIMIT 10", "LIMIT 10, 20", "LIMIT 10 OFFSET ", "OFFSET 1",
+      "WHERE total = 1.2e-7", "WHERE total = .5", "WHERE total = 0x10", "WHERE total = NULL", "WHERE total = TRUE",
+      "WHERE total = 10 ", "WHERE total = 0b", "WHERE total = b'100'", "WHERE total = b'tot", "WHERE total = x'tot", "WHERE total = 1. ",
+      "WHERE total = :total", "WHERE total = :tot", "WHERE total = $1", "WHERE total = ?",
+      "WHERE total = @tot", "WHERE total = 'tot", "WHERE total = 'tot'",
+      "WHERE total = 1 -- tot", "WHERE total = 1 /* tot",
+    ];
+    for (const suffix of cases) {
+      const sql = `SELECT * FROM public.orders ${suffix}`;
+      const completion = sqlCompletionSource(activeCatalog);
+      expect(completion(new CompletionContext(state(sql, dialect), sql.length, false)), sql).toBeNull();
+      expect(completion(new CompletionContext(state(sql, dialect), sql.length, true)), sql).toBeNull();
+    }
+  });
+
+  it("keeps automatic options local and requires a typed prefix for unscoped explicit completion", () => {
+    const source = sqlCompletionSource(catalog);
+    for (const sql of ["SELECT ", "SELECT total", "SELECT * FROM missing."]) {
+      expect(source(new CompletionContext(state(sql), sql.length, false)), sql).toBeNull();
+    }
+    expect(source(new CompletionContext(state(""), 0, true))).toBeNull();
+    const unscoped = "SELECT total";
+    expect(source(new CompletionContext(state(unscoped), unscoped.length, true))?.options.map((option) => option.label)).toContain("total");
+  });
+
+  it("qualifies JOIN candidates and blocks columns from unknown qualifiers and other SELECTs", async () => {
+    const join = "SELECT * FROM public.orders o JOIN public.customers c ON na";
+    expect((await acceptTopCompletion(join)).doc).toBe('SELECT * FROM public.orders o JOIN public.customers c ON "c"."name"');
+    const hidden = "SELECT * FROM public.orders o WHERE orders.";
+    expect((await acceptTopCompletion(hidden)).accepted).toBe(false);
+    const compound = "SELECT * FROM public.orders o UNION SELECT * FROM public.customers c WHERE na";
+    expect((await acceptTopCompletion(compound)).doc).toBe('SELECT * FROM public.orders o UNION SELECT * FROM public.customers c WHERE "name"');
+  });
+
+  it("derives explicit CTE and subquery projections without inventing wildcard columns", async () => {
+    const cte = "WITH report(order_total) AS (SELECT total FROM public.orders) SELECT * FROM report r WHERE r.ord";
+    expect((await acceptTopCompletion(cte)).doc).toBe('WITH report(order_total) AS (SELECT total FROM public.orders) SELECT * FROM report r WHERE r."order_total"');
+    const subquery = "SELECT * FROM (SELECT total AS projected FROM public.orders) q WHERE q.pro";
+    expect((await acceptTopCompletion(subquery)).doc).toBe('SELECT * FROM (SELECT total AS projected FROM public.orders) q WHERE q."projected"');
+    const unknownProjection = "WITH orders AS (SELECT * FROM public.customers) SELECT * FROM orders WHERE orders.";
+    expect((await acceptTopCompletion(unknownProjection)).accepted).toBe(false);
+  });
+
+  it("replaces a partial identifier including its existing suffix and closing quote", async () => {
+    const prefix = 'SELECT * FROM public.orders WHERE "tot';
+    expect((await acceptTopCompletion(prefix + 'zzz"', catalog, prefix.length)).doc).toBe('SELECT * FROM public.orders WHERE "total"');
+  });
+
+  it("bounds the candidate list before CodeMirror sorts it and keeps a specific prefix searchable", () => {
+    const large = buildSqlCompletionCatalog({
+      ...reportSnapshot, schemas: [{ ...reportSnapshot.schemas[0], tables: Array.from({ length: 500 }, (_, index) => diagramTable(`orders_${index}`)) }],
+    }, t);
+    const broad = "SELECT * FROM orders_";
+    const exact = "SELECT * FROM orders_499";
+    const options = (sql: string) => sqlCompletionSource(large)(new CompletionContext(state(sql), sql.length, false))?.options ?? [];
+    expect(options(broad).length).toBeLessThanOrEqual(120);
+    expect(options(exact).map((option) => option.label)).toContain("orders_499");
   });
 });

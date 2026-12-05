@@ -36,10 +36,12 @@ export interface QuerySession {
   resultHeight: number;
   outputCollapsed: boolean;
   outputResized?: boolean;
-  outcome?: "succeeded" | "failed";
+  outcome?: "succeeded" | "failed" | "cancelled" | "timedOut";
 }
 
 const sessions = new Map<string, QuerySession>();
+const pendingDraftWrites = new Map<string, ReturnType<typeof setTimeout>>();
+const DRAFT_SAVE_DELAY_MS = 240;
 const draftPrefix = "nodalstudio.query-draft.v1:";
 const draftKey = (workspace: string) => `${draftPrefix}${encodeURIComponent(workspace)}`;
 export const legacyQueryWorkspaceKey = "query-workspace";
@@ -96,8 +98,7 @@ export function loadQuerySession(sourceId: string): QuerySession {
   };
 }
 
-export function saveQuerySession(sourceId: string, session: QuerySession): boolean {
-  sessions.set(sourceId, session);
+function persistQueryDraft(sourceId: string, session: QuerySession): boolean {
   // Persist only the editor draft, never query results or database row contents.
   // The blocker survives QueryPage unmounting when Settings is opened.
   try {
@@ -120,6 +121,34 @@ export function saveQuerySession(sourceId: string, session: QuerySession): boole
     setUpdateBlocker(`query-draft:${sourceId}`, "save your SQL draft locally (open Query and edit it to retry, or copy and clear it)");
     return false;
   }
+}
+
+function cancelDraftWrite(workspace: string) {
+  clearTimeout(pendingDraftWrites.get(workspace));
+  pendingDraftWrites.delete(workspace);
+}
+
+export function flushQueryDraft(workspace: string) {
+  if (!pendingDraftWrites.has(workspace)) return;
+  cancelDraftWrite(workspace);
+  const session = sessions.get(workspace);
+  if (session) persistQueryDraft(workspace, session);
+}
+
+export function stageQuerySession(workspace: string, session: QuerySession) {
+  const previous = sessions.get(workspace) ?? loadQuerySession(workspace);
+  sessions.set(workspace, session);
+  if (previous.draft === session.draft && previous.previousDraft === session.previousDraft
+    && previous.savedQuery === session.savedQuery && previous.origin === session.origin) return;
+  cancelDraftWrite(workspace);
+  setUpdateBlocker(`query-draft:${workspace}`, "save your SQL draft locally");
+  pendingDraftWrites.set(workspace, setTimeout(() => flushQueryDraft(workspace), DRAFT_SAVE_DELAY_MS));
+}
+
+export function saveQuerySession(sourceId: string, session: QuerySession): boolean {
+  cancelDraftWrite(sourceId);
+  sessions.set(sourceId, session);
+  return persistQueryDraft(sourceId, session);
 }
 
 export function recoverQueryDraft(fromWorkspace: string, workspace: string, current: QuerySession): QuerySession {
@@ -154,6 +183,7 @@ export function clearQuerySessionsForSource(sourceId: string): void {
 
   for (const workspace of Array.from(sessions.keys())) {
     if (matchesSource(workspace)) {
+      cancelDraftWrite(workspace);
       setUpdateBlocker(`query-draft:${workspace}`, undefined);
       sessions.delete(workspace);
     }
@@ -165,6 +195,7 @@ export function clearQuerySessionsForSource(sourceId: string): void {
 
 /** Called after an explicitly requested factory reset. Other preferences are untouched. */
 export function clearQuerySessions(): void {
+  for (const workspace of pendingDraftWrites.keys()) cancelDraftWrite(workspace);
   const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
   keys.filter((key): key is string => Boolean(key?.startsWith(draftPrefix))).forEach((key) => localStorage.removeItem(key));
   for (const workspace of sessions.keys()) setUpdateBlocker(`query-draft:${workspace}`, undefined);

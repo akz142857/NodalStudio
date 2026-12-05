@@ -3,7 +3,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal, type ITerminalOptions } from "@xterm/xterm";
+import { Terminal, type ITerminalAddon, type ITerminalOptions, type ITheme } from "@xterm/xterm";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import { readTerminalFontFamily, readTerminalTheme } from "./terminal-theme";
@@ -55,6 +55,57 @@ export function buildTerminalOptions(
   };
 }
 
+export function terminalCompositionAnchor(): ITerminalAddon {
+  let detach: (() => void) | undefined;
+  return {
+    activate(term) {
+      const { element, textarea } = term;
+      const navigator = element?.ownerDocument.defaultView?.navigator;
+      if (!element || !textarea || !navigator?.platform.startsWith("Mac")
+        || !/AppleWebKit\//.test(navigator.userAgent) || /\b(?:Chrome|Chromium)\//.test(navigator.userAgent)) return;
+      const preedit = element.querySelector<HTMLElement>(".composition-view");
+      if (!preedit) return;
+
+      let resizePending = false;
+      const pin = () => {
+        if (!preedit.style.left || !preedit.style.top) return;
+        element.style.setProperty("--terminal-ime-left", preedit.style.left);
+        element.style.setProperty("--terminal-ime-top", preedit.style.top);
+        element.setAttribute("data-terminal-ime-anchor", "");
+      };
+      const clear = () => {
+        resizePending = false;
+        element.removeAttribute("data-terminal-ime-anchor");
+        element.style.removeProperty("--terminal-ime-left");
+        element.style.removeProperty("--terminal-ime-top");
+      };
+      // xterm positions both elements before this compositionstart listener.
+      // Pin that position so output arriving between keys cannot move the preedit
+      // away from the system candidate window.
+      textarea.addEventListener("compositionstart", pin);
+      textarea.addEventListener("compositionend", clear);
+      textarea.addEventListener("blur", clear);
+      const resize = term.onResize(() => {
+        resizePending = element.hasAttribute("data-terminal-ime-anchor");
+      });
+      const render = term.onRender(() => {
+        if (!resizePending) return;
+        resizePending = false;
+        pin();
+      });
+      detach = () => {
+        clear();
+        textarea.removeEventListener("compositionstart", pin);
+        textarea.removeEventListener("compositionend", clear);
+        textarea.removeEventListener("blur", clear);
+        resize.dispose();
+        render.dispose();
+      };
+    },
+    dispose() { detach?.(); },
+  };
+}
+
 export function createTerminalInstance(
   container: HTMLElement,
   settings: TerminalSettings,
@@ -75,6 +126,8 @@ export function createTerminalInstance(
 
   try {
     term.open(container);
+    term.loadAddon(terminalCompositionAnchor());
+    applyCompositionTheme(term, term.options.theme);
     try {
       fitAddon.fit();
     } catch {
@@ -88,10 +141,17 @@ export function createTerminalInstance(
 }
 
 export function applyTerminalTheme(term: Terminal, settings: TerminalSettings) {
-  term.options.theme = readTerminalTheme(settings.palette, {
+  const theme = readTerminalTheme(settings.palette, {
     cursorColor: settings.cursorColor,
     cursorTextColor: settings.cursorTextColor,
   });
+  term.options.theme = theme;
+  applyCompositionTheme(term, theme);
+}
+
+function applyCompositionTheme(term: Terminal, theme: ITheme | undefined) {
+  term.element?.style.setProperty("--terminal-composition-fg", theme?.foreground ?? "var(--ds-terminal-fg)");
+  term.element?.style.setProperty("--terminal-composition-bg", theme?.background ?? "var(--ds-terminal-bg)");
 }
 
 export function applyTerminalSettings(

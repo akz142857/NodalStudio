@@ -9,7 +9,7 @@ import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { MarkdownContent } from "./code-view/CodeMarkdownPreview";
 import { formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesGlobalNoteShortcut, usesAppleKeyboard } from "./command-shortcuts";
 import { appUiScale } from "./popup-layout";
-import { hasActiveTerminalComposition } from "./terminal/terminal-input";
+import { hasActiveKeyboardComposition, isKeyboardComposing } from "./keyboard-composition";
 import type { useGlobalNote } from "./use-global-note";
 import { globalNoteCreateLimit, type GlobalNoteEntry, type GlobalNoteId, type RemovedGlobalNote } from "../platform/global-note";
 import "./global-note.css";
@@ -34,7 +34,7 @@ function copyCode(text: string) {
 
 function noteShortcutBlocked() {
   return document.querySelector("dialog[open], [aria-modal='true']:not(.global-note-panel)")
-    || hasActiveTerminalComposition(document.activeElement);
+    || hasActiveKeyboardComposition(document.activeElement);
 }
 
 function DraftRecoveryActions({ canSave, disabled, onSave, onCopy }: {
@@ -322,7 +322,7 @@ export function GlobalNote({ note }: {
       const rightCommand = event.key === "Meta" &&
         (event.code === "MetaRight" || event.location === KeyboardEvent.DOM_KEY_LOCATION_RIGHT);
       if (!rightCommand || event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey
-        || event.isComposing || event.keyCode === 229) {
+        || isKeyboardComposing(event)) {
         reset();
         return;
       }
@@ -415,7 +415,7 @@ export function GlobalNote({ note }: {
         "--note-right": `${floatingPosition?.right ?? anchorPosition?.right ?? panelGap}px`,
         "--note-width": size && `${size.width}px`, "--note-height": size && `${size.height}px` } as CSSProperties}
       onKeyDown={(event) => {
-        if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
         if (note.undo && !note.removalPending && (apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
           && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "z"
           && event.target instanceof HTMLElement && !event.target.closest("input, textarea, [contenteditable]")) {
@@ -460,7 +460,7 @@ export function GlobalNote({ note }: {
         onPointerCancel={(event) => finishMove(event.pointerId)}
         onLostPointerCapture={(event) => finishMove(event.pointerId)}
         onKeyDown={(event) => {
-          if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          if (event.target !== event.currentTarget || isKeyboardComposing(event.nativeEvent)) return;
           if (event.key === "Enter") {
             event.preventDefault();
             if (!event.repeat) changeFullscreen(!fullscreen);
@@ -487,7 +487,7 @@ export function GlobalNote({ note }: {
         </Button>
         : <div className="global-note-pages" role="tablist" aria-label={t("globalNote.title")}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            if (isKeyboardComposing(event.nativeEvent)) return;
             const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("[role='tab']")];
             const current = tabs.findIndex((tab) => tab === event.target);
             if (current < 0) return;
@@ -536,7 +536,7 @@ export function GlobalNote({ note }: {
                 onChange={(event) => setRename({ id, value: event.currentTarget.value })}
                 onBlur={(event) => void commitRename(id, event.currentTarget.value)}
                 onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                  if (isKeyboardComposing(event.nativeEvent)) return;
                   if (event.key !== "Enter" && event.key !== "Escape") return;
                   event.preventDefault();
                   event.stopPropagation();

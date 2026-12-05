@@ -161,6 +161,12 @@ describe("TerminalWorkspace", () => {
       const chord = { key: "1", code: "Digit1", ctrlKey: true };
       expect(fireEvent.keyDown(input, { ...chord, keyCode: 229 })).toBe(true);
       expect(fireEvent.keyDown(input, chord)).toBe(true);
+      for (const type of ["keydown", "keypress", "keyup"]) {
+        const event = new KeyboardEvent(type, { ...chord, cancelable: true });
+        Object.defineProperty(event, "target", { value: input });
+        expect(keyboardHandlers.at(-1)?.(event)).toBe(false);
+        expect(event.defaultPrevented).toBe(false);
+      }
       expect(second).toHaveAttribute("aria-selected", "true");
       host.querySelector(".composition-view")!.classList.remove("active");
       expect(fireEvent.keyDown(input, chord)).toBe(false);
@@ -319,6 +325,44 @@ describe("TerminalWorkspace", () => {
       .toEqual([["session-1", "a"], ["session-1", "系统？！#\r"]]));
   });
 
+  it.each(["workspace", "agent"] as const)("discards queued Return and requires an explicit resume after a %s terminal write fails", async (surface) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      if (surface === "workspace") {
+        render(<Harness api={api} detailsOpen />);
+        await screen.findByText("Running");
+      } else {
+        render(<AgentSessionTerminal terminalApi={api} tool="codex" cwd="/tmp/agent-test" visible />);
+        // Wait for the initial CLI launch so the failure is associated with user input.
+        await waitFor(() => expect(mocks.write).toHaveBeenCalledOnce());
+        mocks.write.mockClear();
+      }
+      let failWrite!: (reason: unknown) => void;
+      const pendingWrite = new Promise<void>((_, reject) => { failWrite = reject; });
+      mocks.write.mockReturnValueOnce(pendingWrite);
+      const emitInput = terminalInput[0];
+      emitInput("中文");
+      emitInput("\r");
+      emitInput("later");
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual(["中文"]);
+      await act(() => {
+        failWrite(new Error("partial write"));
+        return pendingWrite.catch(() => undefined);
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("queued keys were discarded");
+      emitInput("\r");
+      expect(mocks.write).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole("button", { name: "Resume Input" }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(mocks.write).toHaveBeenCalledOnce();
+      emitInput("fresh input");
+      await waitFor(() => expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual(["中文", "fresh input"]));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("forwards macOS modified Return and CLI control bytes to the PTY", async () => {
     const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
     try {
@@ -464,6 +508,34 @@ describe("TerminalWorkspace", () => {
       });
       expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
         .toEqual([["session-2", "current clipboard text"]]);
+    } finally {
+      if (clipboard) Object.defineProperty(window.navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(window.navigator, "clipboard");
+    }
+  });
+
+  it("discards a pending clipboard read from before an input failure even after resuming the same session", async () => {
+    let resolveClipboard!: (text: string) => void;
+    const pendingClipboard = new Promise<string>((resolve) => { resolveClipboard = resolve; });
+    const readText = vi.fn(() => pendingClipboard);
+    const clipboard = Object.getOwnPropertyDescriptor(window.navigator, "clipboard");
+    Object.defineProperty(window.navigator, "clipboard", { configurable: true, value: { readText } });
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      const { container } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      fireEvent.contextMenu(container.querySelector(".terminal-xterm-host")!);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      expect(readText).toHaveBeenCalledOnce();
+
+      mocks.write.mockRejectedValueOnce(new Error("partial write"));
+      terminalInput[0]("a");
+      fireEvent.click(await screen.findByRole("button", { name: "Resume Input" }));
+      await act(async () => {
+        resolveClipboard("stale clipboard text");
+        await pendingClipboard;
+      });
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual(["a"]);
     } finally {
       if (clipboard) Object.defineProperty(window.navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(window.navigator, "clipboard");

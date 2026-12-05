@@ -48,6 +48,49 @@
 .query-editor-menu kbd { color: var(--ds-tertiary); font-size: var(--ds-text-caption); }
 .query-sql-editor .cm-lintRange-error { background-image: none; text-decoration: underline wavy var(--ds-danger) 1.5px; text-underline-offset: 3px; }
 .query-sql-editor .cm-tooltip { border: 1px solid var(--ds-border); color: var(--ds-text); background: var(--ds-surface); }
+.query-sql-editor .query-sql-completion {
+  max-width: min(34rem, calc(100vw - 24px));
+  border-radius: var(--ds-radius-menu);
+  box-shadow: var(--ds-shadow-popover);
+}
+.query-sql-editor .query-sql-completion > ul {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px;
+  overscroll-behavior: contain;
+}
+.query-sql-editor .query-sql-completion > ul > li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 25px;
+  padding: 3px 6px;
+  border-radius: var(--ds-radius-control);
+}
+.query-sql-completion .cm-completionIcon { flex: 0 0 1em; padding: 0; }
+.query-sql-completion .cm-completionLabel, .query-sql-completion .cm-completionDetail {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.query-sql-editor .query-sql-completion .cm-completionDetail {
+  max-width: 55%;
+  margin: 0 0 0 auto;
+  color: var(--ds-secondary);
+  font-family: var(--ds-font-ui);
+  font-size: var(--ds-text-caption);
+  font-style: normal;
+}
+.query-sql-editor .query-sql-completion > ul > li[aria-selected] {
+  color: var(--ds-selection-text);
+  background: var(--ds-selection);
+}
+.query-sql-editor .query-sql-completion li[aria-selected] .cm-completionDetail { color: inherit; }
+@media (forced-colors: active) {
+  .query-sql-editor .query-sql-completion > ul > li[aria-selected] { outline: 1px solid Highlight; outline-offset: -1px; }
+}
 .query-sql-editor .cm-lint-marker-error { content: "●"; }
 .query-result-resizer { position: relative; z-index: 5; flex: 0 0 10px; cursor: row-resize; background: var(--ds-surface); touch-action: none; }
 .query-result-resizer span { position: absolute; top: 4px; right: 0; left: 0; height: 2px; background: var(--ds-border); }

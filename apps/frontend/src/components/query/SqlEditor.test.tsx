@@ -158,12 +158,49 @@ it("keeps explicit autocompletion active without reconfiguring across clause swi
     startCompletion(editor);
   });
   await waitFor(() => expect(completionStatus(editor.state)).toBe("active"));
-  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("orders");
+  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("public.orders");
 
   const callsBeforeRerender = dispatchSpy.mock.calls.length;
   panel.rerender(<SqlEditor {...props} snapshot={{ ...reportSnapshot, id: "refreshed-same-dialect" }} />);
   // Snapshot refresh reconfigures dropConfig only, keeping active completion intact without dropping to pending/null.
   expect(completionStatus(editor.state)).toBe("active");
-  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("orders");
+  expect(currentCompletions(editor.state).map((option) => option.label)).toContain("public.orders");
   expect(dispatchSpy.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeRerender);
+});
+
+it("allows ordinary Enter to insert a line after LIMIT and closes completion on IME preedit", async () => {
+  const mysql = { ...reportSnapshot, database: { ...reportSnapshot.database, databaseType: "mySql" as const } };
+  const onRun = vi.fn();
+  const initial = "SELECT * FROM `public`.`orders` WHERE tot";
+  const onStop = vi.fn();
+  function Harness() {
+    const [value, setValue] = useState(initial);
+    return <SqlEditor value={value} onChange={setValue} onRun={onRun} onStop={onStop} executing={false} disabled={false} snapshot={mysql} />;
+  }
+  const panel = render(<Harness />);
+  const view = EditorView.findFromDOM(panel.container.querySelector<HTMLElement>(".cm-editor")!)!;
+  act(() => {
+    view.focus();
+    view.dispatch({ selection: { anchor: initial.length } });
+    startCompletion(view);
+  });
+  await waitFor(() => expect(completionStatus(view.state)).toBe("active"));
+  expect(currentCompletions(view.state).map((option) => option.label)).toContain("total");
+  fireEvent.compositionStart(view.contentDOM);
+  await waitFor(() => expect(completionStatus(view.state)).toBeNull());
+  fireEvent.compositionEnd(view.contentDOM);
+
+  const prefix = "SELECT * FROM `public`.`orders` LIMIT ";
+  await act(async () => {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: prefix }, selection: { anchor: prefix.length } });
+    for (const digit of ["1", "0"]) {
+      const pos = view.state.doc.length;
+      view.dispatch({ changes: { from: pos, insert: digit }, selection: { anchor: pos + 1 }, userEvent: "input.type" });
+    }
+    await new Promise(resolve => setTimeout(resolve, 140));
+  });
+  expect(completionStatus(view.state)).toBeNull();
+  fireEvent.keyDown(view.contentDOM, { key: "Enter", keyCode: 13 });
+  expect(view.state.doc.toString()).toBe(prefix + "10\n");
+  expect(onRun).not.toHaveBeenCalled();
 });

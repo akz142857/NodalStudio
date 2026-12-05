@@ -508,12 +508,28 @@
 
 .db-workbench-body > .table-data-workspace,
 .db-workbench-body > .query-page,
+.db-workbench-body > .db-sql-tab-panel,
 .db-workbench-body > .object-document,
 .db-workbench-body > .obj-designer,
 .db-workbench-body > .mysql-event-designer {
   flex: 1 1 auto;
   min-height: 0;
 }
+
+.db-sql-tab-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.db-sql-tab-panel[hidden] { display: none; }
+.db-sql-tab-panel > .query-page { flex: 1 1 auto; min-height: 0; }
+
+.db-tab-query-activity { display: flex; flex: none; color: var(--ds-secondary); }
+.db-tab-query-activity svg { width: 13px; height: 13px; }
+.db-tab-query-activity:is([data-activity="running"], [data-activity="writing"]) { color: var(--ds-accent); }
+.db-tab-query-activity[data-activity="succeeded"] { color: var(--ds-positive); }
+.db-tab-query-activity:is([data-activity="failed"], [data-activity="timedOut"]) { color: var(--ds-danger); }
 
 .db-workbench-empty-actions {
   display: inline-flex;

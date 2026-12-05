@@ -7,7 +7,7 @@
 .query-source-title-row { display: flex; align-items: center; gap: var(--ds-space-2); min-width: 0; }
 .query-source strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ds-text-body); font-weight: 600; }
 .query-page .query-source > div > span { overflow: hidden; text-overflow: ellipsis; font-size: var(--ds-text-caption); color: var(--ds-secondary); white-space: nowrap; }
-.query-toolbar-actions { display: flex; align-items: center; flex-shrink: 0; gap: 12px; }
+.query-toolbar-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .query-execution-status { max-inline-size: 34ch; color: var(--ds-secondary); font-size: var(--ds-text-caption); }
 .query-execution-status:empty { position: absolute; }
 .query-page .query-limit { color: var(--ds-secondary); gap: 8px; }
@@ -25,6 +25,10 @@
 .query-editor-action:disabled, .query-document-name:disabled { opacity: .5; }
 .query-editor-action > svg, .query-document-name > svg { flex: none; width: 14px; height: 14px; }
 .query-editor-action kbd { margin-inline-start: 3px; color: var(--ds-secondary); font: inherit; font-weight: var(--ds-weight-normal); white-space: nowrap; }
+.query-page .query-toolbar .query-editor-action, .query-page .query-toolbar .query-document-name { min-width: 0; min-height: var(--ds-toolbar-height); padding-inline: 8px; }
+.query-page .query-toolbar .query-assistant-action { border-color: transparent; background: transparent; }
+.query-page .query-toolbar .query-assistant-action:hover { background: var(--ds-hover); }
+.query-page .query-toolbar .query-save-action kbd { margin-inline: 0; }
 .query-save-action { border-color: var(--ds-border); color: var(--ds-text); background: var(--ds-control); }
 .query-document-name { min-width: 0; max-width: 180px; }
 .query-document-name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -103,6 +107,9 @@
   .query-page .query-toolbar .query-source { flex-basis: 100%; }
   .query-toolbar-actions { flex: 1; flex-wrap: wrap; gap: 8px; }
   .query-toolbar-actions > .query-execution-controls { margin-inline-start: auto; }
+  .query-toolbar-actions .query-assistant-action > span,
+  .query-toolbar-actions .query-save-action > span,
+  .query-toolbar-actions .query-save-action > kbd { display: none; }
 }
 @container (max-width: 680px) {
   .query-output-toolbar { flex-wrap: wrap; height: auto; gap: 6px; }
@@ -182,6 +189,7 @@
 }
 
 .query-execution-controls .query-cancel > svg { color: var(--ds-danger); }
+.query-execution-controls .query-cancel[aria-disabled="true"] { cursor: wait; }
 
 .query-page .query-toolbar .query-execution-controls > .query-execution-disclosure {
   position: relative;
