@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use snapshot_store::{LocalSnapshotStore, SyncTransactionBatch, WorkspaceRecord};
 use sync_engine::{
-    EntityKind, FieldDiff, HlcTimestamp, ReviewReason, SecurityAssessment, SecurityWarning,
-    canonicalize_json, extract_agent_endpoint, normalized_url_origin,
-    sanitize_workspace_payload_inbound, sanitize_workspace_payload_outbound,
-    strip_sensitive_json_fields,
+    EntityChange, EntityKind, EntityOp, FieldDiff, HlcTimestamp, MergeOutcome, ReviewReason,
+    SecurityAssessment, SecurityWarning, canonicalize_json, extract_agent_endpoint,
+    normalized_url_origin, sanitize_workspace_payload_inbound, sanitize_workspace_payload_outbound,
+    select_entity_heads, strip_sensitive_json_fields,
 };
 use tauri::AppHandle;
 use uuid::Uuid;
@@ -46,11 +46,156 @@ const ALLOWED_USER_PREF_KEYS: &[&str] = &[
 // Use the existing Markdown note wire type so older folder clients retain this record when compacting.
 pub(crate) const GLOBAL_NOTE_ENTITY_TYPE: &str = "code_review_note";
 pub(crate) const GLOBAL_NOTE_SCOPE_KEY: &str = "nodalstudio:personal-note";
-pub(crate) const GLOBAL_NOTE_RECORD_KEY: &str = "markdown";
-const GLOBAL_NOTE_ENTITY_ID: &str = "code_review_note|personal|nodalstudio:personal-note|markdown";
+pub(crate) const LEGACY_GLOBAL_NOTE_IDS: [&str; 3] = ["first", "second", "third"];
+pub(crate) const GLOBAL_NOTE_ALIAS_PREFIX: &str = "alias-";
+
+fn is_added_global_note_id(id: &str) -> bool {
+    id.strip_prefix("note-")
+        .and_then(|value| value.split_once('-'))
+        .is_some_and(|(time, uuid)| {
+            time.len() == 13
+                && time.bytes().all(|byte| byte.is_ascii_digit())
+                && uuid.len() == 32
+                && uuid
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+pub(crate) fn global_note_record_key(id: &str) -> Option<&str> {
+    match id {
+        "first" => Some("markdown"),
+        "second" => Some("markdown-2"),
+        "third" => Some("markdown-3"),
+        _ => is_added_global_note_id(id).then_some(id),
+    }
+}
+
+pub(crate) fn global_note_id_for_record_key(key: &str) -> Option<&str> {
+    match key {
+        "markdown" => Some("first"),
+        "markdown-2" => Some("second"),
+        "markdown-3" => Some("third"),
+        _ => is_added_global_note_id(key).then_some(key),
+    }
+}
+
+pub(crate) fn valid_global_note_alias(alias: &str) -> bool {
+    alias == alias.trim() && alias.chars().count() <= 64 && !alias.chars().any(char::is_control)
+}
+
+// Reuse the existing portable workspace record envelope so older clients retain the
+// preferences during compaction. The reserved scope never belongs to a project review.
+fn navigation_order_items(entity_id: &str) -> Option<&'static [&'static str]> {
+    match entity_id.strip_prefix("code_review_note|personal|nodalstudio:navigation-order|")? {
+        "modes" => Some(&["code", "agents", "terminal", "explore", "database"]),
+        "code" => Some(&[
+            "projects",
+            "files",
+            "search",
+            "changes",
+            "comments",
+            "extensions",
+        ]),
+        "agents" => Some(&["projects", "sessions"]),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NavigationOrder {
+    items: Vec<String>,
+    saved_at: u64,
+}
+
+fn navigation_order_rank<'a>(allowed: &[&str], payload: &'a Value) -> Option<(u64, &'a str)> {
+    if payload.get("visibility").and_then(Value::as_str) != Some("personal") {
+        return None;
+    }
+    let encoded = payload.pointer("/payload/value")?.as_str()?;
+    if encoded.len() > 512 {
+        return None;
+    }
+    let order = serde_json::from_str::<NavigationOrder>(encoded).ok()?;
+    let mut seen = BTreeSet::new();
+    (!order.items.is_empty()
+        && order.saved_at <= 9_007_199_254_740_990
+        && order
+            .items
+            .iter()
+            .all(|item| allowed.contains(&item.as_str()) && seen.insert(item)))
+    .then_some((order.saved_at, encoded))
+}
+
+/// A navigation order is one permutation. Concurrent saves choose one whole
+/// permutation and join the heads, without asking the user to merge positions.
+pub(super) fn resolve_navigation_order_conflict(
+    kind: EntityKind,
+    entity_id: &str,
+    changes: &[EntityChange],
+    outcome: MergeOutcome,
+) -> MergeOutcome {
+    if kind != EntityKind::WorkspaceRecord {
+        return outcome;
+    }
+    let Some(allowed) = navigation_order_items(entity_id) else {
+        return outcome;
+    };
+    let MergeOutcome::NeedsReview {
+        reason: ReviewReason::Conflict,
+        local,
+        remote: Some(_),
+        remote_rev,
+        remote_hlc,
+        remote_device_name,
+        merged_parents,
+        ..
+    } = &outcome
+    else {
+        return outcome;
+    };
+    let heads = select_entity_heads(changes);
+    let winner = local
+        .iter()
+        .chain(heads.iter().filter_map(|head| head.op.payload()))
+        .filter_map(|payload| navigation_order_rank(allowed, payload).map(|rank| (rank, payload)))
+        .max_by_key(|(rank, _)| *rank);
+    let Some((_, payload)) = winner else {
+        return outcome;
+    };
+    MergeOutcome::AutoApply {
+        op: EntityOp::Upsert {
+            payload: payload.clone(),
+        },
+        remote_rev: *remote_rev,
+        remote_hlc: *remote_hlc,
+        remote_device_name: remote_device_name.clone(),
+        merged_parents: merged_parents.clone(),
+        needs_merge_commit: true,
+        changed_fields: Vec::new(),
+    }
+}
 
 pub(super) fn is_global_note_entity(kind: EntityKind, entity_id: &str) -> bool {
-    kind == EntityKind::WorkspaceRecord && entity_id == GLOBAL_NOTE_ENTITY_ID
+    kind == EntityKind::WorkspaceRecord
+        && entity_id
+            .strip_prefix("code_review_note|personal|nodalstudio:personal-note|")
+            .and_then(global_note_id_for_record_key)
+            .is_some()
+}
+
+pub(super) fn is_global_note_alias_entity(kind: EntityKind, entity_id: &str) -> bool {
+    kind == EntityKind::WorkspaceRecord
+        && entity_id
+            .strip_prefix("code_review_note|personal|nodalstudio:personal-note|")
+            .and_then(|key| key.strip_prefix(GLOBAL_NOTE_ALIAS_PREFIX))
+            .and_then(global_note_id_for_record_key)
+            .is_some()
+}
+
+fn is_global_note_record(kind: EntityKind, entity_id: &str) -> bool {
+    is_global_note_entity(kind, entity_id) || is_global_note_alias_entity(kind, entity_id)
 }
 
 fn is_allowed_user_pref_key(entity_type: &str, record_key: &str) -> bool {
@@ -175,7 +320,7 @@ impl LocalSnapshot {
             .filter(|r| {
                 r.deleted_at.is_none()
                     && ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&r.entity_type.as_str())
-                    && !is_global_note_entity(EntityKind::WorkspaceRecord, &workspace_entity_id(r))
+                    && !is_global_note_record(EntityKind::WorkspaceRecord, &workspace_entity_id(r))
             })
             .count();
         SyncLocalCounts {
@@ -1009,6 +1154,9 @@ pub(super) fn summarize_entity(
     if is_global_note_entity(kind, entity_id) {
         return ("Markdown note".to_owned(), String::new());
     }
+    if is_global_note_alias_entity(kind, entity_id) {
+        return ("Note name".to_owned(), String::new());
+    }
     let sample = remote.or(local);
     match kind {
         EntityKind::Connection => {
@@ -1112,7 +1260,7 @@ pub(super) fn entity_enabled(kind: EntityKind, entity_id: &str, scope: SyncScope
         EntityKind::ModelView => scope.model_views,
         EntityKind::ModelRelationship => scope.model_relationships,
         EntityKind::WorkspaceRecord => {
-            if is_global_note_entity(kind, entity_id) {
+            if is_global_note_record(kind, entity_id) {
                 scope.global_note
             } else {
                 scope.workspace_records
@@ -1129,7 +1277,24 @@ pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload:
         return payload.get("visibility").and_then(Value::as_str) == Some("personal")
             && payload
                 .pointer("/payload/markdown")
-                .is_some_and(Value::is_string);
+                .is_some_and(Value::is_string)
+            && payload.pointer("/payload/number").is_none_or(|value| {
+                value
+                    .as_u64()
+                    .is_some_and(|number| (1..=1_000_000).contains(&number))
+            });
+    }
+    if is_global_note_alias_entity(kind, entity_id) {
+        return payload.get("visibility").and_then(Value::as_str) == Some("personal")
+            && payload
+                .pointer("/payload/alias")
+                .and_then(Value::as_str)
+                .is_some_and(valid_global_note_alias);
+    }
+    if kind == EntityKind::WorkspaceRecord
+        && let Some(allowed) = navigation_order_items(entity_id)
+    {
+        return navigation_order_rank(allowed, payload).is_some();
     }
     match kind {
         EntityKind::Connection => serde_json::from_value::<PortableConnection>(payload.clone())

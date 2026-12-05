@@ -108,6 +108,90 @@ export function deleteWorkspaceRecordInBackground(
   });
 }
 
+export const NAVIGATION_ORDER_KEYS = {
+  modes: "nodalstudio:navigation-order:modes",
+  code: "nodalstudio:navigation-order:code",
+  agents: "nodalstudio:navigation-order:agents",
+} as const;
+
+export const NAVIGATION_ORDER_SCOPE = "nodalstudio:navigation-order";
+export const NAVIGATION_ORDER_CHANGED = "nodalstudio:navigation-order-changed";
+export type NavigationOrderGroup = keyof typeof NAVIGATION_ORDER_KEYS;
+
+type NavigationOrderWrite = {
+  version: number;
+  savedVersion: number;
+  value?: string;
+  writing?: Promise<void>;
+  retry?: number;
+  failures: number;
+};
+const navigationOrderWrites = new Map<NavigationOrderGroup, NavigationOrderWrite>();
+
+function pendingOrderKey(group: NavigationOrderGroup) {
+  return `${NAVIGATION_ORDER_KEYS[group]}:pending`;
+}
+
+function flushNavigationOrder(group: NavigationOrderGroup, state: NavigationOrderWrite) {
+  const value = state.value;
+  if (value === undefined || state.writing) return;
+  const complete = (saved: boolean) => {
+    state.writing = undefined;
+    if (state.value !== value) {
+      flushNavigationOrder(group, state);
+    } else if (saved) {
+      state.value = undefined;
+      state.failures = 0;
+      state.savedVersion++;
+      try { localStorage.removeItem(pendingOrderKey(group)); } catch { /* No durable cache. */ }
+    } else {
+      const delay = Math.min(30_000, 500 * 2 ** Math.min(state.failures++, 6));
+      state.retry = window.setTimeout(() => {
+        state.retry = undefined;
+        flushNavigationOrder(group, state);
+      }, delay);
+    }
+  };
+  // Older clients preserve records in this wire format while compacting a shared folder.
+  state.writing = Promise.resolve().then(() => upsertWorkspaceRecord({
+    entityType: "code_review_note",
+    scopeKey: NAVIGATION_ORDER_SCOPE,
+    recordKey: group,
+    payloadJson: JSON.stringify({ value }),
+  })).then(() => complete(true), () => complete(false));
+}
+
+export function upsertNavigationOrder(group: NavigationOrderGroup, value: string) {
+  if (!isDesktopRecordStoreAvailable()) return;
+  const state = navigationOrderWrites.get(group) ?? { version: 0, savedVersion: 0, failures: 0 };
+  navigationOrderWrites.set(group, state);
+  window.clearTimeout(state.retry);
+  state.retry = undefined;
+  state.value = value;
+  state.version++;
+  state.failures = 0;
+  try { localStorage.setItem(pendingOrderKey(group), value); } catch { /* Keep the in-memory queue. */ }
+  flushNavigationOrder(group, state);
+}
+
+let navigationRead = 0;
+let lastNavigationRead = 0;
+
+async function listWorkspaceRecordsForHydration() {
+  const request = ++navigationRead;
+  const writes = [...navigationOrderWrites];
+  const versions = new Map(writes.map(([group, state]) => [group, { local: state.version, saved: state.savedVersion }]));
+  await Promise.all(writes.flatMap(([, state]) => state.writing ? [state.writing] : []));
+  for (const [group, state] of writes) {
+    const version = versions.get(group);
+    if (version) version.saved = state.savedVersion;
+  }
+  const records = await listWorkspaceRecords(undefined, undefined, true);
+  const current = request > lastNavigationRead;
+  if (current) lastNavigationRead = request;
+  return { records, versions: current ? versions : null };
+}
+
 const PREF_KEYS = [
   "nodalstudio.code.markdownPreview",
   "nodalstudio:code-review:compact-folders",
@@ -126,6 +210,25 @@ const NON_NOTE_CODE_REVIEW_KEYS = new Set<string>([
 
 let hydrationStarted = false;
 
+function cacheNavigationOrder(record: WorkspaceRecord, versions: ReadonlyMap<NavigationOrderGroup, { local: number; saved: number }> | null): boolean {
+  if (record.entityType !== "code_review_note" || record.scopeKey !== NAVIGATION_ORDER_SCOPE) return false;
+  if (record.workspaceId !== "personal" || record.visibility !== "personal" || !Object.hasOwn(NAVIGATION_ORDER_KEYS, record.recordKey)) return true;
+  const group = record.recordKey as NavigationOrderGroup;
+  const write = navigationOrderWrites.get(group);
+  const version = versions?.get(group);
+  if (!versions || write?.value !== undefined || version?.local !== write?.version || version?.saved !== write?.savedVersion) return true;
+  const key = NAVIGATION_ORDER_KEYS[group];
+  if (record.deletedAt) {
+    window.localStorage.removeItem(key);
+  } else {
+    try {
+      const payload = JSON.parse(record.payloadJson) as { value?: string };
+      if (typeof payload.value === "string") window.localStorage.setItem(key, payload.value);
+    } catch { /* Ignore a malformed preference. */ }
+  }
+  return true;
+}
+
 /**
  * Hydrates frontend caches from SQLite on desktop startup and migrates any
  * legacy `localStorage` records into `workspace_records` (idempotent).
@@ -134,7 +237,14 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
   if (hydrationStarted || !isDesktopRecordStoreAvailable()) return;
   hydrationStarted = true;
   try {
-    const existing = await listWorkspaceRecords(undefined, undefined, true);
+    for (const group of Object.keys(NAVIGATION_ORDER_KEYS) as NavigationOrderGroup[]) {
+      const pending = localStorage.getItem(pendingOrderKey(group));
+      if (pending === null || navigationOrderWrites.has(group)) continue;
+      localStorage.setItem(NAVIGATION_ORDER_KEYS[group], pending);
+      upsertNavigationOrder(group, pending);
+    }
+    window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
+    const { records: existing, versions } = await listWorkspaceRecordsForHydration();
     const existingKeys = new Set(existing.map((r) => `${r.entityType}\0${r.scopeKey}\0${r.recordKey}`));
 
     // 1. Hydrate localStorage from SQLite for active records missing in this WebView origin,
@@ -143,6 +253,7 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     let hasHydratedLineComments = false;
     const deletedLineCommentKeys = new Set<string>();
     for (const record of existing) {
+      if (cacheNavigationOrder(record, versions)) continue;
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
         if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
@@ -287,6 +398,7 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
       }
     }
 
+    window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
     if (toMigrate.length > 0) {
       await batchUpsertWorkspaceRecords(toMigrate);
     }
@@ -302,11 +414,12 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
 export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
   if (!isDesktopRecordStoreAvailable()) return;
   try {
-    const all = await listWorkspaceRecords(undefined, undefined, true);
+    const { records: all, versions } = await listWorkspaceRecordsForHydration();
     const syncedLineComments: Record<string, Record<string, unknown[]>> = {};
     let touchedLineComments = false;
 
     for (const record of all) {
+      if (cacheNavigationOrder(record, versions)) continue;
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
         if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
@@ -359,6 +472,7 @@ export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     window.dispatchEvent(new Event("nodalstudio:agent-records-changed"));
     window.dispatchEvent(new Event("nodalstudio:code-line-comments-changed"));
     window.dispatchEvent(new Event("nodalstudio:code-review-notes-changed"));
+    window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
   } catch {
     // Non-fatal: keep UI responsive.
   }

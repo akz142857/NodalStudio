@@ -57,13 +57,17 @@ const sampleReviews: PendingSyncReviewItem[] = [
 ];
 
 describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
-  it("enables workspace records and the Markdown note by default before setup", () => {
+  it("selects all six sync categories by default before setup without saving the scope", () => {
     const setConnectionFolderScope = vi.fn();
     render(<ConnectionFolderSettings platform={{ setConnectionFolderScope } as unknown as NodalStudioPlatform}
       offline={false} onStatus={vi.fn()} onDataSourcesChanged={vi.fn()} />);
 
+    expect(screen.getByRole("checkbox", { name: "Model database connections" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Terminal SSH hosts & tunnels" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Model views" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Model table relationships" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Workspace preferences, queries, reviews & agents" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Sync Markdown note" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Sync Markdown notes" })).toBeChecked();
     expect(setConnectionFolderScope).not.toHaveBeenCalled();
   });
 
@@ -74,7 +78,7 @@ describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
       status={{ ...baseStatus, scope }} offline={false} onStatus={vi.fn()}
       onDataSourcesChanged={vi.fn().mockResolvedValue(undefined)} />);
 
-    const toggle = screen.getByRole("checkbox", { name: "Sync Markdown note" });
+    const toggle = screen.getByRole("checkbox", { name: "Sync Markdown notes" });
     expect(screen.getByRole("checkbox", { name: "Workspace preferences, queries, reviews & agents" })).not.toBeChecked();
     expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);

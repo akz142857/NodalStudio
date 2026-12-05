@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 
 const documentOutline = <path d="M13.5 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10A1.5 1.5 0 0 0 18.5 19V8.5Zm0 0v5h5" />;
 const sidebarOutline = <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />;
+const frontNote = "M9 9h8a2 2 0 0 1 2 2v7l-3.5 3.5H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2Z";
+const frontNoteDetails = "M10.5 13h5m-5 3.5H13m2.5 5V20a2 2 0 0 1 2-2H19";
 
 const paths = {
   extensions: <><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="3.5" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /><path d="m17.5 2.5 4.5 4.5-4.5 4.5L13 7Z" /></>,
@@ -44,7 +46,21 @@ const paths = {
   import: <path d="M12 3.5v11m-3.5-3.5 3.5 3.5 3.5-3.5M4.5 13.5V18a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4.5" />,
   preflight: <>{documentOutline}<path d="m8.75 13.25 2.25 2.25 4.25-4.25" /></>,
   report: <>{documentOutline}<path d="M9 12.5h6M9 16h4.5" /></>,
-  stickyNote: <><path d="M5.5 4h13a2 2 0 0 1 2 2v8.5L15 20H5.5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" /><path data-note-fold="" d="M15 20v-4a1.5 1.5 0 0 1 1.5-1.5h4" /><path d="M8 9h8m-8 4h4" /></>,
+  eye: <><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" /><circle cx="12" cy="12" r="2.5" /></>,
+  stickyNote: <><path d="M5.5 4h13a2 2 0 0 1 2 2v8.5L15 20H5.5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" /><path d="M15 20v-4a1.5 1.5 0 0 1 1.5-1.5h4M8 9h8m-8 4h4" /></>,
+  stickyNoteStack: <>
+    <g data-note-stack-outline="" strokeWidth="1.5">
+      <path d="M12 2.5h8a2 2 0 0 1 2 2v9a2 2 0 0 1-.5 1.3M4.5 17H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2" />
+      <path d={frontNote} />
+      <path d={frontNoteDetails} />
+    </g>
+    <g data-note-stack-colors="" strokeWidth="1">
+      <rect x="10" y="2.5" width="12" height="13" rx="2" fill="#ee9cc7" stroke="#ad477a" />
+      <rect x="2" y="5" width="11" height="12" rx="2" fill="#9acd76" stroke="#538543" />
+      <path d={frontNote} fill="#f6cf50" stroke="#996707" />
+      <path d={frontNoteDetails} stroke="#885b04" />
+    </g>
+  </>,
   folder: <path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h4l2 2h8A1.5 1.5 0 0 1 20.5 8.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18Z" />,
   folderAdd: <><path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h4l2 2h8A1.5 1.5 0 0 1 20.5 8.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18Z" /><path d="M9.5 13h5M12 10.5v5" /></>,
   folderOpen: <path d="M3.5 18V6.5A1.5 1.5 0 0 1 5 5h4l2 2h7a1.5 1.5 0 0 1 1.5 1.5V11M3.5 18l2.6-6.1a1.5 1.5 0 0 1 1.4-.9h13a1 1 0 0 1 .9 1.4l-2.6 6.2a1.5 1.5 0 0 1-1.4.9H5A1.5 1.5 0 0 1 3.5 18Z" />,

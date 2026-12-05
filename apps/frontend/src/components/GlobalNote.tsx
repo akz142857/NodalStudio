@@ -1,9 +1,8 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../design-system/Button";
 import "../design-system/pass-card.css";
 import { useI18n } from "../i18n";
-import type { ConnectionFolderStatus } from "../platform/types";
 import { IconButton } from "./IconButton";
 import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { MarkdownContent } from "./code-view/CodeMarkdownPreview";
@@ -11,6 +10,7 @@ import { formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesGlobalNoteShortcut,
 import { appUiScale } from "./popup-layout";
 import { hasActiveTerminalComposition } from "./terminal/terminal-input";
 import type { useGlobalNote } from "./use-global-note";
+import { globalNoteCreateLimit, type GlobalNoteEntry, type GlobalNoteId, type RemovedGlobalNote } from "../platform/global-note";
 import "./global-note.css";
 
 const panelGap = 8;
@@ -19,8 +19,6 @@ const dockReleaseDistance = 24;
 const dockReleaseSlack = dockReleaseDistance - dockSnapDistance;
 const minWidth = 300;
 const minHeight = 220;
-const compactWidth = 360;
-const compactHeight = 280;
 const commandTapMaxHoldMs = 240;
 const commandDoubleTapMs = 350;
 const arrowOffsets: Record<string, [number, number]> = {
@@ -38,39 +36,97 @@ function noteShortcutBlocked() {
     || hasActiveTerminalComposition(document.activeElement);
 }
 
-export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
+function DraftRecoveryActions({ canSave, disabled, onSave, onCopy }: {
+  canSave: boolean;
+  disabled: boolean;
+  onSave: () => void;
+  onCopy: () => void;
+}) {
+  const { t } = useI18n();
+  return <>
+    {canSave && <Button size="small" disabled={disabled} onClick={onSave}>{t("globalNote.saveDraftAsNote")}</Button>}
+    <Button size="small" variant="ghost" onClick={onCopy}>{t("globalNote.copyDraft")}</Button>
+  </>;
+}
+
+export function GlobalNote({ note }: {
   note: ReturnType<typeof useGlobalNote>;
-  syncStatus?: ConnectionFolderStatus;
-  offline: boolean;
-  onOpenSync: () => void;
 }) {
   const { t } = useI18n();
   const panelId = useId();
-  const titleId = useId();
   const triggerId = `${panelId}-toggle`;
+  const moreId = `${panelId}-actions`;
   const panel = useRef<HTMLElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const preview = useRef<HTMLDivElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const resizeDrag = useRef<{ x: number; y: number; width: number; height: number; scale: number }>(null);
   const moveDrag = useRef<NoteDrag>(null);
-  const lastAppendCount = useRef(0);
+  const lastAppendCount = useRef(new Map<GlobalNoteId, number>());
+  const aliasInput = useRef<HTMLInputElement>(null);
+  const undoButton = useRef<HTMLButtonElement>(null);
+  const trashTitle = useRef<HTMLHeadingElement>(null);
+  const focusUndo = useRef(false);
+  const finishingAlias = useRef(false);
+  const editorPositions = useRef(new Map<GlobalNoteId, { top: number; start: number; end: number; direction: HTMLTextAreaElement["selectionDirection"] }>());
+  const previewPositions = useRef(new Map<GlobalNoteId, number>());
   const { fullscreen, setFullscreen, previewing, setPreviewing } = note;
-  const [floatingOnTop, setFloatingOnTop] = useState(false);
+  const [pinned, setPinned] = useState(false);
   const [anchorPosition, setAnchorPosition] = useState<{ top: number; right: number }>();
   const [floatingPosition, setFloatingPosition] = useState<{ top: number | null; right: number }>();
   const [moving, setMoving] = useState(false);
   const [size, setSize] = useState<{ width: number; height: number }>();
-  const [compact, setCompact] = useState(false);
+  const [rename, setRename] = useState<{ id: GlobalNoteId; value: string; failed?: boolean }>();
+  const [tabMenu, setTabMenu] = useState<{ id: GlobalNoteId; name: string; origin: HTMLButtonElement }>();
+  const [actionsAnchor, setActionsAnchor] = useState<HTMLButtonElement>();
+  const [showTrash, setShowTrash] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"copied" | "failed">();
+  const renamingId = note.open ? rename?.id : undefined;
   const ready = note.markdown !== undefined;
-  const loadFailed = note.isError && !ready;
-  const hasFeedback = note.conflict || note.saveFailed || note.appendFailed || loadFailed;
+  const loadFailed = note.notes.length > 0 && note.isError && !ready;
+  const aliasFailed = Boolean(renamingId && rename?.failed);
+  const tabActionsReady = note.listReady && !note.addPending && !note.aliasPending && !note.removalPending;
+  const showTabMenu = Boolean(note.open && tabMenu && tabActionsReady && note.notes.some((entry) => entry.id === tabMenu.id));
+  const otherTroubledNotes = note.notes.filter(({ id }) => id !== note.slot && note.troubledSlots.has(id));
+  const hasFeedback = note.conflict || note.saveFailed || note.draftBackupFailed || note.appendFailed || loadFailed || note.listFailed
+    || note.addFailed || aliasFailed || note.removalError || note.orphanDrafts.length > 0 || otherTroubledNotes.length > 0;
   const apple = usesAppleKeyboard();
   const dockTop = anchorPosition?.top ?? panelGap;
   const detachedTop = dockTop + dockSnapDistance + 1;
   const docked = floatingPosition?.top == null;
   const previewLabel = t(previewing ? "globalNote.edit" : "globalNote.preview");
   const shortcut = formatCommandShortcut(GLOBAL_NOTE_SHORTCUT, apple);
+  const canSaveDraft = note.notes.length < globalNoteCreateLimit;
+  const recoveryPending = note.addPending || note.removalPending;
+
+  function nameFor(entry?: GlobalNoteEntry, fallback = 1) {
+    return entry?.alias ?? (entry ? t("globalNote.page", { number: entry.number ?? fallback }) : t("globalNote.title"));
+  }
+
+  async function saveDraft(id: GlobalNoteId) {
+    if (await note.recoverDraft(id)) {
+      setShowTrash(false);
+      panel.current?.focus({ preventScroll: true });
+    }
+  }
+
+  async function copyDraft(markdown: string) {
+    try { await navigator.clipboard.writeText(markdown); setCopyStatus("copied"); }
+    catch { setCopyStatus("failed"); }
+  }
+
+  useLayoutEffect(() => {
+    if (!renamingId) return;
+    aliasInput.current?.focus({ preventScroll: true });
+    aliasInput.current?.select();
+  }, [renamingId]);
+
+  useLayoutEffect(() => {
+    if (note.open && note.undo && focusUndo.current) {
+      focusUndo.current = false;
+      undoButton.current?.focus({ preventScroll: true });
+    }
+  }, [note.open, note.undo]);
 
   useLayoutEffect(() => {
     if (note.open) {
@@ -83,20 +139,6 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
       if (document.activeElement === document.body) document.getElementById(triggerId)?.focus({ preventScroll: true });
     }
   }, [note.open, triggerId]);
-
-  useLayoutEffect(() => {
-    const surface = panel.current;
-    if (!note.open || !surface) return;
-    const update = () => {
-      const { clientWidth, clientHeight } = surface;
-      setCompact(clientWidth > 0 && clientHeight > 0 && (clientWidth < compactWidth || clientHeight < compactHeight));
-    };
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
-    observer.observe(surface);
-    return () => observer.disconnect();
-  }, [note.open, fullscreen]);
 
   useLayoutEffect(() => {
     if (!note.open) return;
@@ -123,48 +165,128 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
   }, [note.open, triggerId]);
 
   useEffect(() => {
-    if (!note.open || !ready || previewing) return;
+    if (!note.open || !ready || previewing || showTrash) return;
     const textarea = editor.current;
     if (!textarea) return;
-    const appended = lastAppendCount.current !== note.appendCount;
-    if (!appended && !panel.current?.contains(document.activeElement)) return;
+    const appended = (lastAppendCount.current.get(note.slot) ?? 0) !== note.appendCount;
+    if (!appended && (!panel.current?.contains(document.activeElement)
+      || document.activeElement?.closest("[role='tablist'], .global-note-undo"))) return;
     textarea.focus({ preventScroll: true });
     if (appended) {
-      lastAppendCount.current = note.appendCount;
+      lastAppendCount.current.set(note.slot, note.appendCount);
       const end = textarea.value.length;
       textarea.setSelectionRange(end, end);
       textarea.scrollTop = textarea.scrollHeight;
     }
-  }, [note.appendCount, note.open, previewing, ready]);
+  }, [note.appendCount, note.open, note.slot, previewing, ready, showTrash]);
 
   useEffect(() => {
-    if (note.open && previewing) preview.current?.focus({ preventScroll: true });
-  }, [note.open, previewing]);
+    if (note.open && previewing && !showTrash && !document.activeElement?.closest("[role='tablist']")) {
+      preview.current?.focus({ preventScroll: true });
+    }
+  }, [note.open, note.slot, previewing, showTrash]);
+
+  useLayoutEffect(() => {
+    if (!note.open || !ready || showTrash) return;
+    if (previewing) {
+      if (preview.current) preview.current.scrollTop = previewPositions.current.get(note.slot) ?? 0;
+      return;
+    }
+    const position = editorPositions.current.get(note.slot);
+    if (editor.current && position) {
+      editor.current.setSelectionRange(position.start, position.end, position.direction);
+      editor.current.scrollTop = position.top;
+    }
+  }, [note.open, note.slot, previewing, ready, showTrash]);
+
+  useLayoutEffect(() => {
+    if (showTrash) trashTitle.current?.focus({ preventScroll: true });
+  }, [showTrash]);
+
+  function rememberEditor(element: HTMLTextAreaElement) {
+    editorPositions.current.set(note.slot, { top: element.scrollTop, start: element.selectionStart,
+      end: element.selectionEnd, direction: element.selectionDirection });
+  }
 
   function close(restoreFocus = true) {
     const active = document.activeElement;
     if (!restoreFocus) returnFocus.current = null;
     else if (active instanceof HTMLElement && active !== document.body && !panel.current?.contains(active)) returnFocus.current = active;
+    if (rename && aliasInput.current) void commitRename(rename.id, aliasInput.current.value);
+    setActionsAnchor(undefined);
+    setShowTrash(false);
+    setCopyStatus(undefined);
+    setTabMenu(undefined);
     note.dismiss();
   }
 
-  function togglePreview(event: MouseEvent<HTMLButtonElement>) {
-    event.currentTarget.focus({ preventScroll: true });
-    setPreviewing((current) => !current);
+  function togglePreview() {
+    if (editor.current && !previewing) rememberEditor(editor.current);
+    setPreviewing(!previewing);
+  }
+
+  function beginRename(id: GlobalNoteId) {
+    if (!tabActionsReady) return;
+    const entry = note.notes.find((item) => item.id === id);
+    if (!entry) return;
+    note.selectSlot(id);
+    setRename({ id, value: entry.alias ?? "" });
+  }
+
+  function finishRename(id: GlobalNoteId, restore = false) {
+    if (restore && document.activeElement === aliasInput.current) {
+      document.getElementById(`${panelId}-${id}`)?.focus({ preventScroll: true });
+    }
+    setRename((current) => current?.id === id ? undefined : current);
+  }
+
+  async function commitRename(id: GlobalNoteId, value: string, restore = false) {
+    if (finishingAlias.current) return;
+    finishingAlias.current = true;
+    try {
+      const entry = note.notes.find((item) => item.id === id);
+      if (entry && (value.trim() === (entry.alias ?? "") || await note.renameNote(id, value))) finishRename(id, restore);
+      else setRename((current) => current?.id === id ? { ...current, failed: true } : current);
+    } finally {
+      finishingAlias.current = false;
+    }
+  }
+
+  async function undoRemoval(target?: RemovedGlobalNote) {
+    if (await note.undoRemoval(target) && !panel.current?.hidden) {
+      if (target) setShowTrash(false);
+      panel.current?.focus({ preventScroll: true });
+    }
+  }
+
+  function leaveTrash() {
+    setShowTrash(false);
+    document.getElementById(moreId)?.focus({ preventScroll: true });
+  }
+
+  function changeFullscreen(next: boolean) {
+    if (!next) document.getElementById(moreId)?.focus({ preventScroll: true });
+    setFullscreen(next);
+  }
+
+  function deleteTab(id: GlobalNoteId, name: string) {
+    focusUndo.current = true;
+    void note.removeNote(id, name).then((removed) => { if (!removed) focusUndo.current = false; });
   }
 
   const closeFromOutside = useEffectEvent((event: PointerEvent) => {
     const path = event.composedPath();
     const trigger = document.getElementById(triggerId);
-    if (!panel.current || path.includes(panel.current) || (trigger && path.includes(trigger))) return;
+    if (!panel.current || path.includes(panel.current) || (trigger && path.includes(trigger))
+      || path.some((entry) => entry instanceof Element && entry.classList.contains("global-note-tab-menu"))) return;
     close(false);
   });
   useEffect(() => {
-    if (!note.open || fullscreen || floatingOnTop) return;
+    if (!note.open || fullscreen || pinned) return;
     const handle = (event: PointerEvent) => closeFromOutside(event);
     document.addEventListener("pointerdown", handle, true);
     return () => document.removeEventListener("pointerdown", handle, true);
-  }, [note.open, fullscreen, floatingOnTop]);
+  }, [note.open, fullscreen, pinned]);
 
   const runShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || !matchesGlobalNoteShortcut(event, apple) || noteShortcutBlocked()) return;
@@ -267,13 +389,8 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
     setMoving(false);
   }
 
-  const syncEnabled = Boolean(syncStatus?.folder && syncStatus.scope?.globalNote);
-  const syncLabel = !syncEnabled ? "globalNote.localOnly"
-    : offline || syncStatus?.paused ? "globalNote.syncPaused"
-    : syncStatus?.problem || syncStatus?.pendingId ? "globalNote.syncNeedsAttention" : "globalNote.syncEnabled";
-
   return <>
-    <IconButton id={triggerId} icon="stickyNote" className="global-note-toggle" label={t("globalNote.title")}
+    <IconButton id={triggerId} icon="stickyNoteStack" className="global-note-toggle" label={t("globalNote.title")}
       description={apple ? `${shortcut} · ${t("globalNote.rightCommandTwice")}` : shortcut}
       aria-keyshortcuts={apple ? "Alt+Meta+N" : "Control+Alt+N"} aria-expanded={note.open} aria-controls={panelId}
       onClick={(event) => {
@@ -283,7 +400,7 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
           note.setOpen(true);
         }
       }} />
-    {createPortal(<section ref={panel} className="global-note-panel pass-card" id={panelId} aria-labelledby={titleId} hidden={!note.open} tabIndex={-1}
+    {createPortal(<section ref={panel} className="global-note-panel pass-card" id={panelId} aria-label={t("globalNote.title")} hidden={!note.open} tabIndex={-1}
       role={fullscreen ? "dialog" : undefined} aria-modal={fullscreen || undefined} data-fullscreen={fullscreen || undefined}
       data-positioned={Boolean(floatingPosition) || undefined}
       data-docked={docked || undefined}
@@ -292,14 +409,23 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
         "--note-width": size && `${size.width}px`, "--note-height": size && `${size.height}px` } as CSSProperties}
       onKeyDown={(event) => {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-        if (event.key === "Escape") {
+        if (note.undo && !note.removalPending && (apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "z"
+          && event.target instanceof HTMLElement && !event.target.closest("input, textarea, [contenteditable]")) {
           event.preventDefault();
           event.stopPropagation();
-          if (fullscreen) setFullscreen(false);
+          if (!event.repeat) void undoRemoval();
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (showTrash) leaveTrash();
+          else if (fullscreen) changeFullscreen(false);
+          else if (previewing) togglePreview();
           else close();
         } else if (event.key === "Tab" && fullscreen) {
-          const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button, textarea, a[href], [tabindex]"))
-            .filter((element) => element.tabIndex >= 0 && !element.matches(":disabled") && !element.closest("[hidden]"));
+          const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button, input, textarea, a[href], [tabindex]"))
+            .filter((element) => element.tabIndex >= 0 && !element.matches(":disabled") && !element.closest("[hidden]")
+              && element.getClientRects().length > 0);
           const edge = event.shiftKey ? controls[0] : controls.at(-1);
           if (event.target !== edge && event.target !== event.currentTarget) return;
           event.preventDefault();
@@ -309,8 +435,7 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
       <header className="global-note-header" data-moving={moving || undefined}
         tabIndex={fullscreen ? undefined : 0} aria-label={fullscreen ? undefined : t("globalNote.move")}
         onPointerDown={(event) => {
-          if (fullscreen || event.button !== 0 || event.isPrimary === false || !panel.current
-            || (event.target instanceof Element && event.target.closest(".global-note-actions"))) return;
+          if (fullscreen || event.button !== 0 || event.isPrimary === false || !panel.current) return;
           event.preventDefault();
           const { left, top } = panel.current.getBoundingClientRect();
           moveDrag.current = { pointerId: event.pointerId, offsetX: event.clientX - left, offsetY: event.clientY - top, docked };
@@ -340,49 +465,175 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
           <span className="pass-card-clasp" />
           <span className="pass-card-slot" />
         </div>}
-        <div className="pass-card-brand">
-          <span className="pass-card-dot" aria-hidden="true" />
-          <h2 id={titleId} className="pass-card-title">{t("globalNote.title")}</h2>
-        </div>
-        <div className="global-note-actions ds-surface">
-          {compact && ready && <IconButton icon={previewing ? "edit" : "report"} label={previewLabel}
-            floatingTooltip={previewLabel} onClick={togglePreview} />}
-          {!fullscreen && <IconButton icon="pin" className="global-note-pin"
-            label={t("globalNote.floatOnTop")}
-            floatingTooltip={t(floatingOnTop ? "globalNote.stopFloatingOnTop" : "globalNote.floatOnTop")}
-            aria-pressed={floatingOnTop}
-            onClick={() => setFloatingOnTop((current) => !current)} />}
+      </header>
+      <div className="global-note-page-bar ds-surface">
+        {showTrash ? <Button size="small" variant="ghost" onClick={leaveTrash}>{t("globalNote.backToNotes")}</Button>
+        : <div className="global-note-pages" role="tablist" aria-label={t("globalNote.title")}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("[role='tab']")];
+            const current = tabs.findIndex((tab) => tab === event.target);
+            if (current < 0) return;
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+              event.preventDefault();
+              if (!tabActionsReady) return;
+              const { id, alias } = note.notes[current];
+              setTabMenu({ id, name: nameFor({ id, alias, number: note.notes[current].number }, current + 1), origin: tabs[current] });
+              return;
+            }
+            if (event.key === "F2") {
+              event.preventDefault();
+              beginRename(note.notes[current].id);
+              return;
+            }
+            const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+            const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+              : step ? (current + step + tabs.length) % tabs.length : current;
+            if (!step && event.key !== "Home" && event.key !== "End") return;
+            event.preventDefault();
+            tabs[next]?.focus({ preventScroll: true });
+            note.selectSlot(note.notes[next].id);
+          }}>
+          {note.notes.map((entry, index) => {
+            const { id, number } = entry;
+            const fallback = t("globalNote.page", { number: number ?? index + 1 });
+            const name = nameFor(entry, index + 1);
+            const editing = renamingId === id && rename !== undefined;
+            const needsAttention = note.troubledSlots.has(id);
+            return <div key={id} className="global-note-tab" role="presentation" data-renaming={editing || undefined}
+              data-accent={((number ?? index + 1) - 1) % 5}>
+              <button type="button" role="tab" id={`${panelId}-${id}`} aria-controls={`${panelId}-page`}
+                aria-selected={note.slot === id} aria-keyshortcuts="F2 Shift+F10" aria-haspopup="menu" title={name}
+                aria-description={needsAttention ? t("globalNote.needsAttention") : undefined}
+                tabIndex={note.slot === id && !editing ? 0 : -1} onClick={(event) => {
+                  event.currentTarget.focus({ preventScroll: true });
+                  note.selectSlot(id);
+                }} onDoubleClick={() => beginRename(id)} onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (tabActionsReady) setTabMenu({ id, name, origin: event.currentTarget });
+                }}><span>{name}</span>{needsAttention && <i className="global-note-tab-warning" aria-hidden="true">!</i>}</button>
+              {editing && <input ref={aliasInput} className="global-note-alias" aria-label={t("globalNote.name")}
+                aria-invalid={rename.failed || undefined} aria-describedby={rename.failed ? `${panelId}-name-error` : undefined}
+                placeholder={fallback} maxLength={64} value={rename.value} readOnly={note.aliasPending} spellCheck={false}
+                onChange={(event) => setRename({ id, value: event.currentTarget.value })}
+                onBlur={(event) => void commitRename(id, event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                  if (event.key !== "Enter" && event.key !== "Escape") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.key === "Escape") {
+                    if (finishingAlias.current) return;
+                    finishingAlias.current = true;
+                    finishRename(id, true);
+                    finishingAlias.current = false;
+                  } else void commitRename(id, event.currentTarget.value, true);
+                }} />}
+            </div>;
+          })}
+        </div>}
+        {!showTrash && note.notes.length < globalNoteCreateLimit && <IconButton className="global-note-add" icon="add"
+          label={t("globalNote.add")} floatingTooltip={t("globalNote.add")} disabled={!note.listReady || note.addPending || note.removalPending}
+          onClick={() => {
+            panel.current?.focus({ preventScroll: true });
+            void note.addNote();
+          }} />}
+        <div className="global-note-actions">
+          {!showTrash && ready && <IconButton icon={previewing ? "edit" : "eye"} label={previewLabel}
+            floatingTooltip={previewLabel} onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              togglePreview();
+            }} />}
+          {!fullscreen && <span className="global-note-secondary"><IconButton icon="pin" className="global-note-pin"
+            label={t("globalNote.keepOpen")} floatingTooltip={t("globalNote.keepOpen")}
+            aria-pressed={pinned} onClick={() => setPinned((current) => !current)} /></span>}
+          <span className={fullscreen ? undefined : "global-note-secondary"}>
           <IconButton icon={fullscreen ? "collapse" : "expand"}
             label={t(fullscreen ? "globalNote.exitFullscreen" : "globalNote.enterFullscreen")}
             floatingTooltip={t(fullscreen ? "globalNote.exitFullscreen" : "globalNote.enterFullscreen")}
             onClick={(event) => {
               event.currentTarget.focus({ preventScroll: true });
-              setFullscreen(!fullscreen);
+              changeFullscreen(!fullscreen);
+            }} /></span>
+          <span className="global-note-secondary"><IconButton icon="close" label={t("globalNote.collapse")}
+            floatingTooltip={t("globalNote.collapse")} onClick={() => close()} /></span>
+          <IconButton id={moreId} icon="more" label={t("globalNote.actions")} floatingTooltip={t("globalNote.actions")}
+            aria-haspopup="menu" aria-expanded={Boolean(actionsAnchor)} onClick={(event) => {
+              setActionsAnchor(actionsAnchor ? undefined : event.currentTarget);
             }} />
-          <IconButton icon="close" label={t("globalNote.collapse")} floatingTooltip={t("globalNote.collapse")} onClick={() => close()} />
         </div>
-      </header>
-      {note.markdown !== undefined ? <textarea ref={editor} className="global-note-editor" hidden={previewing}
-        aria-label={t("globalNote.editor")} placeholder={t("globalNote.placeholder")} spellCheck={false}
-        value={note.markdown} onChange={(event) => note.change(event.currentTarget.value)} onBlur={() => void note.persist()} />
-        : <div className="global-note-loading" role="status">{t(loadFailed ? "globalNote.loadFailed" : "globalNote.loading")}</div>}
-      {previewing && note.markdown !== undefined &&
-        <div ref={preview} className="global-note-preview" role="region" aria-label={t("globalNote.markdownPreview")} tabIndex={0}>
-          {note.markdown.trim()
-            ? <MarkdownContent text={note.markdown} onCopy={copyCode} allowRemoteImages={false} headingPrefix={`${panelId}-heading-`} />
-            : <p className="global-note-loading">{t("globalNote.emptyPreview")}</p>}
-        </div>}
+      </div>
+      {showTrash ? <div className="global-note-trash" aria-labelledby={`${panelId}-trash-title`} role="region">
+        <h2 id={`${panelId}-trash-title`} ref={trashTitle} tabIndex={-1}>{t("globalNote.recentlyDeleted")}</h2>
+        {note.trashFailed ? <Button size="small" onClick={() => void note.retryTrash()}>{t("globalNote.retryTrash")}</Button>
+          : note.trashPending ? <p role="status">{t("globalNote.loading")}</p>
+          : !note.trash.length && <p>{t("globalNote.emptyTrash")}</p>}
+        {note.trash.length > 0 && <ul>
+          {note.trash.map((entry) => <li key={entry.undoToken}>
+            <span>{nameFor(entry)}</span>
+            <Button size="small" disabled={note.removalPending} aria-label={t("globalNote.restoreNamed", { name: nameFor(entry) })}
+              onClick={() => void undoRemoval(entry)}>{t("globalNote.restore")}</Button>
+          </li>)}
+        </ul>}
+      </div> : <div className="global-note-page" id={`${panelId}-page`} role={note.notes.length ? "tabpanel" : undefined}
+        aria-labelledby={note.notes.length ? `${panelId}-${note.slot}` : undefined}>
+        {note.markdown !== undefined ? <textarea key={note.slot} ref={editor} className="global-note-editor" hidden={previewing}
+          aria-label={t("globalNote.editor")} placeholder={t("globalNote.placeholder")} spellCheck={false} wrap="soft" readOnly={note.removalPending}
+          value={note.markdown} onChange={(event) => { rememberEditor(event.currentTarget); note.change(event.currentTarget.value); }}
+          onScroll={(event) => { if (!previewing) rememberEditor(event.currentTarget); }} onSelect={(event) => rememberEditor(event.currentTarget)}
+          onBlur={(event) => { rememberEditor(event.currentTarget); void note.persist(); }} />
+          : <div className="global-note-loading" role="status">
+            {t(note.notes.length === 0 ? "globalNote.emptyList" : loadFailed ? "globalNote.loadFailed" : "globalNote.loading")}
+          </div>}
+        {previewing && note.markdown !== undefined &&
+          <div key={`preview-${note.slot}`} ref={preview} className="global-note-preview" role="region" aria-label={t("globalNote.markdownPreview")} tabIndex={0}
+            onScroll={(event) => previewPositions.current.set(note.slot, event.currentTarget.scrollTop)}>
+            {note.markdown.trim()
+              ? <MarkdownContent text={note.markdown} onCopy={copyCode} allowRemoteImages={false} headingPrefix={`${panelId}-${note.slot}-heading-`} />
+              : <p className="global-note-loading">{t("globalNote.emptyPreview")}</p>}
+          </div>}
+      </div>}
       <div className="global-note-feedback-list ds-surface" hidden={!hasFeedback}>
+        {note.removalError && <div className="global-note-feedback"><span role="alert">
+          {t(note.removalError === "remove" ? "globalNote.removeFailed" : "globalNote.undoFailed")}
+        </span></div>}
+        {note.listFailed && <div className="global-note-feedback">
+          <span role="alert">{t("globalNote.listFailed")}</span>
+          <Button type="button" size="small" onClick={() => void note.retryList()}>{t("globalNote.retry")}</Button>
+        </div>}
+        {note.addFailed && <div className="global-note-feedback"><span role="alert">{t("globalNote.addFailed")}</span></div>}
+        {aliasFailed && <div className="global-note-feedback"><span role="alert" id={`${panelId}-name-error`}>{t("globalNote.renameFailed")}</span>
+          <Button size="small" onClick={() => aliasInput.current?.focus()}>{t("globalNote.retry")}</Button></div>}
+        {otherTroubledNotes.map((entry) => <div key={entry.id} className="global-note-feedback">
+          <span role="status">{t("globalNote.namedNeedsAttention", { name: nameFor(entry) })}</span>
+          <Button size="small" onClick={() => { setShowTrash(false); note.selectSlot(entry.id); }}>
+            {t("globalNote.reviewNamed", { name: nameFor(entry) })}</Button>
+        </div>)}
+        {note.orphanDrafts.map(({ id, entry, markdown, durable }) => <div key={id} className="global-note-feedback">
+          <span role="alert">{t(durable ? "globalNote.deletedDraft" : "globalNote.deletedUnstoredDraft", { name: nameFor(entry) })}</span>
+          <div className="global-note-resolve"><DraftRecoveryActions canSave={canSaveDraft} disabled={recoveryPending}
+            onSave={() => void saveDraft(id)} onCopy={() => void copyDraft(markdown)} /></div>
+        </div>)}
+        {copyStatus && hasFeedback && <div className="global-note-feedback" role="status">
+          {t(copyStatus === "copied" ? "globalNote.draftCopied" : "globalNote.draftCopyFailed")}
+        </div>}
         {note.conflict && <div className="global-note-feedback">
           <p role="status">{t("globalNote.conflict")}</p>
           <div className="global-note-resolve">
             <Button type="button" size="small" onClick={() => note.resolveConflict(true)}>{t("globalNote.keepBoth")}</Button>
             <Button type="button" variant="ghost" size="small" onClick={() => note.resolveConflict(false)}>{t("globalNote.useSynced")}</Button>
+            {note.draft && <DraftRecoveryActions canSave={canSaveDraft} disabled={recoveryPending}
+              onSave={() => void saveDraft(note.slot)} onCopy={() => void copyDraft(note.draft?.markdown ?? "")} />}
           </div>
         </div>}
-        {note.saveFailed && <div className="global-note-feedback">
-          <span role="alert">{t("globalNote.saveFailed")}</span>
-          <Button type="button" size="small" onClick={() => void note.persist()}>{t("globalNote.retry")}</Button>
+        {(note.saveFailed || note.draftBackupFailed) && <div className="global-note-feedback">
+          <span role="alert">{t(note.draftBackupFailed ? "globalNote.draftBackupFailed" : "globalNote.saveFailed")}</span>
+          <div className="global-note-resolve">
+            <Button type="button" size="small" onClick={() => void note.persist()}>{t("globalNote.retry")}</Button>
+            {note.draft && !note.conflict && <DraftRecoveryActions canSave={canSaveDraft} disabled={recoveryPending}
+              onSave={() => void saveDraft(note.slot)} onCopy={() => void copyDraft(note.draft?.markdown ?? "")} />}
+          </div>
         </div>}
         {(note.appendFailed || loadFailed) && <div className="global-note-feedback">
           {note.appendFailed && <span role="status">{t("globalNote.appendFailed")}</span>}
@@ -392,13 +643,13 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
           }}>{t("globalNote.retry")}</Button>
         </div>}
       </div>
-      {(!compact || note.saving) && <footer className="global-note-footer pass-card-footer ds-surface" data-compact={compact || undefined}>
-        {!compact && !fullscreen && <span className="pass-card-barcode" aria-hidden="true" />}
-        <div className="global-note-status">
-          {note.saving && <span role="status">{t("globalNote.saving")}</span>}
-          {!compact && <Button size="small" title={t("globalNote.openSyncSettings")} onClick={onOpenSync}>{t(syncLabel)}</Button>}
-        </div>
-        {!compact && ready && <Button size="small" variant="primary" onClick={togglePreview}>{previewLabel}</Button>}
+      {(note.saving || note.undo) && <footer className="global-note-footer pass-card-footer ds-surface">
+        {note.undo ? <div className="global-note-undo">
+          <span role="status">{t("globalNote.removed", { name: note.undo.name })}</span>
+          <Button ref={undoButton} size="small" disabled={note.removalPending} onClick={() => void undoRemoval()}>
+            {t("globalNote.undoRemoval")}
+          </Button>
+        </div> : <span role="status">{t("globalNote.saving")}</span>}
       </footer>}
       {!fullscreen && <button type="button" className="global-note-resize" aria-label={t("globalNote.resize")} title={t("globalNote.resizeHint")}
         aria-description={t("globalNote.resizeHint")}
@@ -426,6 +677,33 @@ export function GlobalNote({ note, syncStatus, offline, onOpenSync }: {
           resize(width / scale + direction[0] * 24, height / scale + direction[1] * 24, scale);
         }} />}
     </section>, document.body)}
+    {tabMenu && showTabMenu && <SchemaObjectMenu
+      className="global-note-tab-menu" anchor={tabMenu.origin} align="start" name={tabMenu.name} showName={false}
+      onClose={(restoreFocus) => {
+        if (restoreFocus) tabMenu.origin.focus({ preventScroll: true });
+        setTabMenu(undefined);
+      }} actions={[
+        { label: t("globalNote.rename"), run: () => beginRename(tabMenu.id) },
+        { label: t("globalNote.remove"), danger: true, separatorBefore: true, run: () => deleteTab(tabMenu.id, tabMenu.name) },
+      ]} />}
+    {note.open && actionsAnchor && <SchemaObjectMenu className="global-note-tab-menu"
+      anchor={actionsAnchor} name={t("globalNote.title")} showName={false}
+      onClose={(restore) => { if (restore) actionsAnchor.focus({ preventScroll: true }); setActionsAnchor(undefined); }}
+      actions={[
+        ...(!fullscreen ? [
+          { label: t("globalNote.keepOpen"), checkbox: true, checked: pinned, run: () => setPinned(!pinned) },
+          { label: t("globalNote.enterFullscreen"), run: () => changeFullscreen(true) },
+        ] : []),
+        ...(!showTrash && note.notes.length && tabActionsReady ? [
+          { label: t("globalNote.rename"), run: () => beginRename(note.slot) },
+          { label: t("globalNote.remove"), danger: true, run: () => {
+            const index = note.notes.findIndex(({ id }) => id === note.slot);
+            deleteTab(note.slot, nameFor(note.notes[index], index + 1));
+          } },
+        ] : []),
+        { label: t("globalNote.recentlyDeleted"), separatorBefore: true, run: () => setShowTrash(true) },
+        { label: t("globalNote.collapse"), run: () => close() },
+      ]} />}
     {note.selection && <SchemaObjectMenu name={t("globalNote.selectionActions")} showName={false}
       x={note.selection.x} y={note.selection.y} origin={note.selection.origin} onClose={() => note.setSelection(undefined)}
       actions={[

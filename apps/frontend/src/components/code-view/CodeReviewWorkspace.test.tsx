@@ -22,13 +22,13 @@ vi.mock("./code-review-checks", async (original) => {
   }) };
 });
 
-function renderWorkspace(api: CodeReviewPlatform, client = new QueryClient(), extensionsMode?: Parameters<typeof CodeReviewWorkspace>[0]["extensionsMode"], extensionsOffline = false, allowFinderReveal = false) {
+function renderWorkspace(api: CodeReviewPlatform, client = new QueryClient(), extensionsMode?: Parameters<typeof CodeReviewWorkspace>[0]["extensionsMode"], extensionsOffline = false, allowFinderReveal = false, allowFinder = false) {
   function Workspace({ outlineOpen }: { outlineOpen: boolean }) {
     const [sidebarOpen, setSidebarOpen] = useState(true);
     return <QueryClientProvider client={client}>
       <CodeReviewWorkspace api={api} sidebarId="project-sidebar" sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}
         outlineId="code-outline" outlineOpen={outlineOpen} extensionsMode={extensionsMode} extensionsOffline={extensionsOffline}
-        allowFinderReveal={allowFinderReveal}
+        allowFinderReveal={allowFinderReveal} allowFinder={allowFinder}
         eslintAvailability={api.eslint ? "enabled" : "eslintUnavailable"} />
     </QueryClientProvider>;
   }
@@ -1323,7 +1323,7 @@ it("reveals Code files and folders in Finder, including compact folders, search 
       ? [{ name: "total.go", path, directory: false }]
       : [{ name: "src", path: "src", directory: true, compactSegments: ["reports"] }] }),
     file: () => Promise.resolve({ before: null, after: { state: "text", text: "package total\n" }, evidence: null, indexOnly: false }),
-    finder: { act: reveal, addProjects: vi.fn() },
+    finder: { act: reveal, addProjects: vi.fn(), previewPaste: vi.fn() },
     paths: () => Promise.resolve({ limited: false, paths: [path] }),
     searchContent: () => Promise.resolve({ limited: false, files: [{ path, matches: [{ line: 0, character: 8, matched: "total", before: "package ", after: "" }] }] }),
   }, new QueryClient(), undefined, false, true);
@@ -1351,6 +1351,97 @@ it("reveals Code files and folders in Finder, including compact folders, search 
   fireEvent.contextMenu(await dialog.findByRole("option", { name: /total\.go/ }));
   fireEvent.click(dialog.getByRole("menuitem", { name: "Reveal in Finder" }));
   expect(reveal).toHaveBeenLastCalledWith({ kind: "entry", projectId: project.id, path }, "reveal");
+});
+
+it("pastes Finder items into the focused folder or Files root without intercepting inline text paste", async () => {
+  const project = { id: "finder-paste", key: "finder-paste", name: "Finder paste project", git: "folder", baseline: null } as const;
+  const native = vi.fn().mockResolvedValue({ added: 1, skipped: 0 });
+  const preview = vi.fn().mockResolvedValue({ changeCount: 42, names: ["Finder Sample.txt", "Finder Bundle"] });
+  const preference = "nodalstudio:code-review:confirm-finder-paste";
+  localStorage.removeItem(preference);
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(),
+    directory: (_, path) => Promise.resolve({ limited: false, entries: path ? [] : [
+      { name: "src", path: "src", directory: true, compactSegments: ["reports"] },
+      { name: "README.md", path: "README.md", directory: false },
+    ] }),
+    file: () => Promise.resolve({ before: null, after: { state: "text", text: "notes" }, evidence: null, indexOnly: false }),
+    createEntry: vi.fn(),
+    finder: { act: native, addProjects: vi.fn(), previewPaste: preview },
+  }, new QueryClient(), undefined, false, false, true);
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  try {
+    const sidebar = await screen.findByRole("complementary", { name: "Project files" });
+    const compact = await within(sidebar).findByRole("button", { name: "src / reports" });
+    const paste = async (element: HTMLElement, path: string) => {
+      const calls = native.mock.calls.length;
+      expect(fireEvent.keyDown(element, { key: "v", metaKey: true })).toBe(false);
+      await waitFor(() => expect(native).toHaveBeenCalledTimes(calls + 1));
+      expect(native).toHaveBeenLastCalledWith({ kind: "entry", projectId: project.id, path }, "paste");
+      expect(await screen.findByText("Items pasted: 1 · skipped: 0")).toBeVisible();
+    };
+
+    fireEvent.click(within(compact).getByText("src"));
+    expect(compact).toHaveFocus();
+    expect(fireEvent.keyDown(compact, { key: "v", metaKey: true })).toBe(false);
+    let dialog = await screen.findByRole("dialog", { name: "Paste these 2 items?" });
+    expect(within(dialog).getByText("Finder Sample.txt")).toBeVisible();
+    expect(within(dialog).getByText("Finder Bundle")).toBeVisible();
+    expect(within(dialog).getByText("Destination: Finder paste project/src")).toBeVisible();
+    expect(native).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Do not ask again" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(localStorage.getItem(preference)).toBeNull();
+    expect(native).not.toHaveBeenCalled();
+    await act(() => Promise.resolve());
+
+    fireEvent.keyDown(compact, { key: "v", metaKey: true });
+    dialog = await screen.findByRole("dialog", { name: "Paste these 2 items?" });
+    const skip = within(dialog).getByRole("checkbox", { name: "Do not ask again" });
+    expect(skip).not.toBeChecked();
+    fireEvent.click(skip);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Paste" }));
+    await waitFor(() => expect(localStorage.getItem(preference)).toBe("false"));
+    expect(native).toHaveBeenCalledExactlyOnceWith({ kind: "entry", projectId: project.id, path: "src" }, "paste", 42);
+
+    fireEvent.click(within(compact).getByText("reports"));
+    await paste(compact, "src/reports");
+
+    const list = compact.closest<HTMLElement>(".code-review-file-list")!;
+    fireEvent.click(list);
+    expect(list).toHaveFocus();
+    await paste(list, "");
+    const file = within(sidebar).getByRole("button", { name: "README.md" });
+    file.focus();
+    await paste(file, "");
+    expect(fireEvent.keyDown(file, { key: "v", metaKey: true, repeat: true })).toBe(false);
+    expect(native).toHaveBeenCalledTimes(4);
+    expect(fireEvent.paste(list)).toBe(false);
+    await waitFor(() => expect(native).toHaveBeenCalledTimes(5));
+    expect(native).toHaveBeenLastCalledWith({ kind: "entry", projectId: project.id, path: "" }, "paste");
+
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New File…" }));
+    const input = await within(sidebar).findByRole("textbox", { name: "New File…" });
+    expect(fireEvent.keyDown(input, { key: "v", metaKey: true })).toBe(true);
+    expect(fireEvent.paste(input)).toBe(true);
+    expect(native).toHaveBeenCalledTimes(5);
+    expect(preview).toHaveBeenCalledTimes(2);
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "View options" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Confirm Finder paste", checked: false }));
+    expect(localStorage.getItem(preference)).toBe("true");
+    preview.mockResolvedValueOnce({ changeCount: 43, names: ["New clipboard.txt"] });
+    native.mockRejectedValueOnce("codeReviewClipboardChanged");
+    fireEvent.keyDown(list, { key: "v", metaKey: true });
+    dialog = await screen.findByRole("dialog", { name: "Paste “New clipboard.txt”?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Paste" }));
+    expect(await screen.findByText("The clipboard changed. Paste again to review the new items.")).toBeVisible();
+    expect(native).toHaveBeenLastCalledWith({ kind: "entry", projectId: project.id, path: "" }, "paste", 43);
+  } finally {
+    localStorage.removeItem(preference);
+    vi.restoreAllMocks();
+  }
 });
 
 it("opens source from Files and Quick Open while Changes opens a diff", async () => {
@@ -2199,7 +2290,7 @@ it("defaults Markdown preview on in Extensions and renders Preview | Source togg
   window.localStorage.removeItem("nodalstudio.code.markdownPreview");
 });
 
-it("previews image and PDF files in the Code canvas when text preview reports tooLarge or binary", async () => {
+it("previews files in the Code canvas even when the source reader cannot decode them", async () => {
   const project = { id: "media-proj", key: "media-proj", name: "Assets", git: "folder", baseline: null } as const;
   const readMedia = vi.fn((_: string, path: string) => {
     if (path.endsWith(".png")) {
@@ -2210,6 +2301,9 @@ it("previews image and PDF files in the Code canvas when text preview reports to
         dataBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       });
     }
+    if (path.endsWith(".mp4")) return Promise.resolve({
+      kind: "video" as const, mime: "video/mp4", size: 4, dataBase64: "AAAAAA==",
+    });
     return Promise.resolve({
       kind: "pdf" as const,
       mime: "application/pdf",
@@ -2226,12 +2320,15 @@ it("previews image and PDF files in the Code canvas when text preview reports to
       entries: [
         { name: "amber.png", path: "amber.png", directory: false },
         { name: "spec.pdf", path: "spec.pdf", directory: false },
+        { name: "text.pdf", path: "text.pdf", directory: false },
+        { name: "wide.mp4", path: "wide.mp4", directory: false },
       ],
       limited: false,
     }),
     file: (_, path) => Promise.resolve({
       before: null,
-      after: { state: path.endsWith(".png") ? "tooLarge" : "binary" },
+      after: path === "text.pdf" ? { state: "text", text: "%PDF-1.4\n" }
+        : { state: path.endsWith(".png") ? "tooLarge" : path.endsWith(".mp4") ? "encoding" : "binary" },
       evidence: null,
       indexOnly: false,
     }),
@@ -2247,6 +2344,14 @@ it("previews image and PDF files in the Code canvas when text preview reports to
   fireEvent.click(screen.getByRole("button", { name: "spec.pdf" }));
   await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "spec.pdf"));
   await waitFor(() => expect(document.querySelector('iframe[title="spec.pdf"]')).toBeInTheDocument());
+
+  fireEvent.click(await screen.findByRole("button", { name: "text.pdf" }));
+  await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "text.pdf"));
+  await waitFor(() => expect(document.querySelector('iframe[title="text.pdf"]')).toBeInTheDocument());
+
+  fireEvent.click(await screen.findByRole("button", { name: "wide.mp4" }));
+  await waitFor(() => expect(readMedia).toHaveBeenCalledWith(project.id, "wide.mp4"));
+  await waitFor(() => expect(document.querySelector("video[controls]")).toBeInTheDocument());
 });
 
 it("auto-jumps to the first change in Source, shows inline hunk prev/next controls, and supports inline line comments", async () => {

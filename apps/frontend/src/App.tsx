@@ -20,6 +20,8 @@ import { ConfirmQuitShortcut } from "./components/ConfirmQuitShortcut";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
 import { Segmented } from "./components/Segmented";
+import { useNavigationReorder } from "./components/use-navigation-reorder";
+import { NavigationReorderToast } from "./components/NavigationReorderToast";
 import { SchemaPreflightPanel } from "./components/SchemaPreflightPanel";
 import { OperationFeedback } from "./components/OperationFeedback";
 import { ActionIcon } from "./components/ActionIcon";
@@ -53,7 +55,7 @@ import { useSystemAccent } from "./design-system/system-accent";
 import { useResolvedTheme } from "./design-system/theme";
 import type { SettingsCategory } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
-import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, DESKTOP_SHORTCUTS, formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, clearQuerySessionsForSource, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
@@ -1627,16 +1629,25 @@ export function App() {
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
   const [[codeLabel, codeKey], [agentsLabel, agentsKey], [terminalLabel, terminalKey],
     [modelLabel, modelKey], [databaseLabel, databaseKey]] = WORKSPACE_SHORTCUTS;
-  const codeWorkspaceShortcut = hasCodeWorkspace ? codeKey : undefined;
-  const agentsShortcut = desktopShortcuts ? agentsKey : undefined;
-  const terminalWorkspaceShortcut = hasTerminalWorkspace ? terminalKey : undefined;
-  const modelShortcut = desktopShortcuts ? modelKey : undefined;
-  const databaseShortcut = desktopShortcuts ? databaseKey : undefined;
-  const workspaceBindings = [
-    ["open-code", codeWorkspaceShortcut], ["open-agents", agentsShortcut], ["open-terminal", terminalWorkspaceShortcut],
-    ["open-model", modelShortcut], ["open-database", databaseShortcut],
+  const modeOptions = [
+    { value: "code", command: "open-code", label: "codeView.title", shortcutLabel: codeLabel, available: hasCodeWorkspace },
+    { value: "agents", command: "open-agents", label: "agentsWorkspace.title", shortcutLabel: agentsLabel, available: true },
+    { value: "terminal", command: "open-terminal", label: "terminal.title", shortcutLabel: terminalLabel, available: hasTerminalWorkspace },
+    { value: "explore", command: "open-model", label: "navigation.model", shortcutLabel: modelLabel, available: true },
+    { value: "database", command: "open-database", label: "navigation.database", shortcutLabel: databaseLabel, available: true },
   ] as const;
-  const workspaceShortcuts = desktopShortcuts ? DESKTOP_SHORTCUTS.map(([, shortcut]) => shortcut) : [];
+  const modeNavigation = useNavigationReorder("modes", "horizontal", modeOptions.filter((option) => option.available).map((option) => option.value), desktopShortcuts);
+  const orderedModes = modeNavigation.order.map((value, index) => ({
+    ...modeOptions.find((option) => option.value === value)!,
+    shortcut: desktopShortcuts ? [codeKey, agentsKey, terminalKey, modelKey, databaseKey][index] : undefined,
+  }));
+  const workspaceBindings = orderedModes.map(({ command, shortcut }) => [command, shortcut] as const);
+  const desktopShortcutRows = [
+    ...orderedModes.flatMap(({ shortcutLabel, shortcut }) => shortcut ? [[shortcutLabel, shortcut] as const] : []),
+    ...(desktopShortcuts ? [["globalNote.title", GLOBAL_NOTE_SHORTCUT] as const] : []),
+  ];
+  const workspaceShortcuts = desktopShortcutRows.map(([, shortcut]) => shortcut);
+  const modeShortcut = (value: ViewMode) => orderedModes.find((option) => option.value === value)?.shortcut;
   const appShortcut = (binding?: string) => activeAppShortcut(binding, inSqlEditor, workspaceShortcuts);
   const settingsShortcut = appShortcut(bindings.openSettings);
   const refreshAvailable = Boolean(snapshot && runtime.data?.kind === "desktop" && refreshState !== "refreshing");
@@ -1800,16 +1811,16 @@ export function App() {
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
       available: mode === "code" || Boolean(snapshot), shortcut: appShortcut(bindings.focusSearch) },
     { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
-      available: hasCodeWorkspace, shortcut: codeWorkspaceShortcut },
+      available: hasCodeWorkspace, shortcut: modeShortcut("code") },
     { id: "open-agents", group: "view", icon: "ai", label: t(agentsLabel), keywords: "agent ai codex claude antigravity opencode 智能体 助手",
-      shortcut: agentsShortcut },
+      shortcut: modeShortcut("agents") },
     { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
-      available: hasTerminalWorkspace, shortcut: terminalWorkspaceShortcut },
+      available: hasTerminalWorkspace, shortcut: modeShortcut("terminal") },
     { id: "open-model", group: "view", icon: "canvas", label: t(modelLabel), keywords: "ER diagram 关系图",
-      shortcut: modelShortcut },
+      shortcut: modeShortcut("explore") },
     { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
       available: Boolean(ontologySnapshot) },
-    { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows SQL query editor 浏览数据 查询 编辑器", shortcut: databaseShortcut },
+    { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows SQL query editor 浏览数据 查询 编辑器", shortcut: modeShortcut("database") },
     { id: "open-note", group: "view", icon: "stickyNote", label: t("globalNote.title"), keywords: "sticky scratchpad markdown notes 便签 临时 笔记",
       available: desktopShortcuts, shortcut: GLOBAL_NOTE_SHORTCUT },
     { id: "new-sql-tab", group: "structure", icon: "codeDocument", label: t("databaseWorkbench.newSqlCommand"), keywords: "SQL query new tab editor 新建 查询 标签页",
@@ -2252,15 +2263,15 @@ export function App() {
         <Segmented
           label={t("navigation.viewMode")}
           value={viewMode}
+          reorderProps={modeNavigation.reorderProps}
           showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
           onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
-          options={[
-            ...(hasCodeWorkspace ? [{ value: "code" as const, label: t("codeView.title"), ...workspaceShortcutHint(t(codeLabel), codeWorkspaceShortcut) }] : []),
-            { value: "agents" as const, label: t("agentsWorkspace.title"), ...workspaceShortcutHint(t(agentsLabel), agentsShortcut) },
-            ...(hasTerminalWorkspace ? [{ value: "terminal" as const, label: t("terminal.title"), ...workspaceShortcutHint(t(terminalLabel), terminalWorkspaceShortcut) }] : []),
-            { value: "explore", label: t("navigation.model"), ...workspaceShortcutHint(t(modelLabel), modelShortcut) },
-            { value: "database", label: t("navigation.database"), ...workspaceShortcutHint(t(databaseLabel), databaseShortcut) },
-          ]}
+          options={orderedModes.map(({ value, label, shortcutLabel, shortcut }) => {
+            const hint = workspaceShortcutHint(t(shortcutLabel), shortcut);
+            return { value, label: t(label), ...hint, title: hint && `${hint.title} · ${t("navigation.reorderHelp", {
+              shortcut: `${formatCommandShortcut("Alt+Shift+ArrowLeft")} / ${formatCommandShortcut("Alt+Shift+ArrowRight")}`,
+            })}` };
+          })}
         />
         {mode === "terminal" || mode === "agents" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search">
           <ActionIcon name="search" />
@@ -2348,12 +2359,7 @@ export function App() {
             />
             {runtime.data?.kind === "desktop" ? (
               <>
-                <GlobalNote
-                  note={globalNote}
-                  syncStatus={connectionFolder.data}
-                  offline={settings.app.privacy.offlineMode}
-                  onOpenSync={() => openSettings("cloud")}
-                />
+                <GlobalNote note={globalNote} />
                 <ConnectionFolderToolbarButton
                   status={connectionFolder.data}
                   statusFailed={connectionFolder.isError}
@@ -3162,6 +3168,7 @@ export function App() {
           platform={platform}
           settings={settings}
           runtime={runtime.data}
+          desktopShortcutRows={desktopShortcutRows}
           personalAliasesAvailable={runtime.data?.kind === "desktop" && !historyPreview}
           connectionFolderStatus={connectionFolder.data}
           onConnectionFolderStatus={(status) => { queryClient.setQueryData(["connection-folder-status"], status); }}
@@ -3236,6 +3243,7 @@ export function App() {
       {commandPaletteOpen ? <CommandPalette commands={commands} onRun={runWorkspaceCommand} onClose={() => setCommandPaletteOpen(false)} /> : null}
       {desktopShortcuts && appleKeyboard && platform.quitFromKeyboard &&
         <ConfirmQuitShortcut confirm={settings.app.general.confirmBeforeQuit} onQuit={quitFromKeyboard} />}
+      {desktopShortcuts && <NavigationReorderToast />}
     </main>
     {ddlMounted ? <div ref={ddlHost} className="ddl-session-host" hidden={!ddlPreviewOpen}><Suspense fallback={<div role="status">{t("navigation.loadingWorkspace")}</div>}><DdlImportPanel active={ddlPreviewOpen} canvasSettings={settings.app.canvas} runtimeKind={runtime.data?.kind} onReturn={() => setDdlPreviewOpen(false)} onClose={() => { setDdlPreviewOpen(false); setDdlMounted(false); }} /></Suspense></div> : null}
     {aliasesLatest && aliasDialog && aliasDialog.snapshot === snapshot && <PersonalAliasDialog

@@ -118,6 +118,7 @@ type SettingsPageProps = {
   connectionFolderMergeError?: ConnectionSyncErrorMessage;
   onConnectionFolderMergeError?: (error: ConnectionSyncErrorMessage | undefined) => void;
   initialCategory?: SettingsCategory;
+  desktopShortcutRows?: readonly (readonly [(typeof DESKTOP_SHORTCUTS)[number][0], string])[];
   onClose: () => void;
   onUpdateApp: (settings: AppSettings) => Promise<AppSettings | void>;
   onUpdateSource: (settings: DataSourceSettings) => Promise<void>;
@@ -150,6 +151,7 @@ function SettingsContent({
   connectionFolderMergeError,
   onConnectionFolderMergeError,
   initialCategory = "general",
+  desktopShortcutRows = DESKTOP_SHORTCUTS,
   onClose,
   onUpdateApp,
   onUpdateSource,
@@ -233,7 +235,7 @@ function SettingsContent({
   const shortcutConflicts = useMemo(() => {
     const byBinding = new Map<string, string[]>();
     if (runtime?.kind === "desktop") {
-      for (const [label, binding] of DESKTOP_SHORTCUTS) byBinding.set(shortcutBindingId(binding), [label]);
+      for (const [label, binding] of desktopShortcutRows) byBinding.set(shortcutBindingId(binding), [label]);
     }
     for (const [command, binding] of Object.entries(settings.app.shortcuts.bindings)) {
       const normalized = shortcutBindingId(binding);
@@ -241,7 +243,7 @@ function SettingsContent({
       byBinding.set(normalized, [...(byBinding.get(normalized) ?? []), command]);
     }
     return new Map([...byBinding].filter(([, commands]) => commands.length > 1));
-  }, [runtime?.kind, settings.app.shortcuts.bindings]);
+  }, [desktopShortcutRows, runtime?.kind, settings.app.shortcuts.bindings]);
 
   function saveApp(next: AppSettings | ((current: AppSettings) => AppSettings)) {
     setSaveError(undefined);
@@ -398,7 +400,7 @@ function SettingsContent({
 
   function updateShortcut(command: string, binding: string) {
     const normalized = shortcutBindingId(binding);
-    const workspace = runtime?.kind === "desktop" && DESKTOP_SHORTCUTS.find(([, key]) => shortcutBindingId(key) === normalized);
+    const workspace = runtime?.kind === "desktop" && desktopShortcutRows.find(([, key]) => shortcutBindingId(key) === normalized);
     if (workspace) {
       setOperationError(t("settings.isAlreadyAssignedTo", { value0: binding, value1: t(workspace[0]) }));
       return;
@@ -979,7 +981,7 @@ function SettingsContent({
           {visibleCategory === "shortcuts" ? (
             <SettingsSection title={t("settings.keyboardShortcuts")} description={t("settings.searchableCommandsWithConflictSafeBindings")}>
               {runtime?.kind === "desktop" ? <SettingsGroup title={t("settings.workspaceShortcuts")}>
-                {DESKTOP_SHORTCUTS.map(([label, binding]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
+                {desktopShortcutRows.map(([label, binding]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
                   <span>{t(label)}</span><span>
                     <kbd>{formatCommandShortcut(binding)}</kbd>
                     {label === "globalNote.title" && usesAppleKeyboard() && <>{" "}<kbd>{t("globalNote.rightCommandTwice")}</kbd></>}

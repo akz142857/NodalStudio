@@ -2636,6 +2636,8 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 code_view::review::code_review_finder_action,
                 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+                code_view::review::preview_code_review_finder_paste,
+                #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
                 code_view::review::paste_code_review_projects,
                 code_view::review::open_saved_code_review_project,
                 code_view::review::pin_code_review_project,
@@ -2663,6 +2665,12 @@ pub fn run() {
                 commands::workspace_records::delete_workspace_record,
                 commands::workspace_records::get_global_note,
                 commands::workspace_records::save_global_note,
+                commands::workspace_records::list_global_notes,
+                commands::workspace_records::create_global_note,
+                commands::workspace_records::set_global_note_alias,
+                commands::workspace_records::remove_global_note,
+                commands::workspace_records::list_removed_global_notes,
+                commands::workspace_records::undo_global_note_removal,
                 commands::agent_models::save_agent_connection_secret,
                 commands::agent_models::clear_agent_connection_secret,
                 commands::agent_models::get_agent_connection_secret_statuses,

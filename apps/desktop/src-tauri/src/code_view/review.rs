@@ -1921,6 +1921,7 @@ pub(crate) async fn code_review_finder_action(
     app: AppHandle,
     target: FinderTarget,
     action: FinderAction,
+    clipboard_change_count: Option<isize>,
 ) -> Result<PasteResult, String> {
     let item = match target {
         FinderTarget::Project { id } => {
@@ -1984,7 +1985,15 @@ pub(crate) async fn code_review_finder_action(
         }
         _ => return Err(UNAVAILABLE.into()),
     };
-    item.act(&app, action).await
+    item.act(&app, action, clipboard_change_count).await
+}
+
+#[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+#[tauri::command]
+pub(crate) async fn preview_code_review_finder_paste(
+    app: AppHandle,
+) -> Result<super::finder::PastePreview, String> {
+    super::finder::preview_paste(&app).await
 }
 
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]

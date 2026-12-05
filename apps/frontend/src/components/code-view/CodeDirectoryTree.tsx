@@ -152,11 +152,12 @@ function folderRow(entry: TreeEntry, changedPaths: ChangedPaths, showHidden: boo
   return { names, paths, tail: path };
 }
 
-export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolders, toggleHidden }: {
+export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolders, toggleHidden, confirmPaste }: {
   compactFolders: boolean;
   showHidden: boolean;
   toggleCompactFolders: () => void;
   toggleHidden: () => void;
+  confirmPaste?: { checked: boolean; toggle: () => void };
 }) {
   const { t } = useI18n();
   const [anchor, setAnchor] = useState<HTMLButtonElement>();
@@ -173,6 +174,7 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
       actions={[
         { label: t("codeReview.compactFolders"), checked: compactFolders, checkbox: true, run: toggleCompactFolders },
         { label: t("codeReview.showHidden"), checked: showHidden, checkbox: true, run: toggleHidden },
+        ...(confirmPaste ? [{ label: t("codeReview.files.confirmFinderPaste"), checked: confirmPaste.checked, checkbox: true, run: confirmPaste.toggle }] : []),
       ]} onClose={(restoreFocus) => {
         setAnchor(undefined);
         if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });
@@ -180,13 +182,14 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
   </>;
 }
 
-export function DirectoryTree({ api, project, path, active, focusedKey, onFocusRow, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths, expanded, onToggle, inlineEdit, readDirectory = true }: {
+export function DirectoryTree({ api, project, path, active, focusedKey, onFocusRow, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths, expanded, onToggle, inlineEdit, readDirectory = true }: {
   api: CodeReviewPlatform;
   project: CodeReviewProject;
   path: string;
   active?: string;
   focusedKey?: string;
   onFocusRow?: (key: string) => void;
+  onPickPasteFolder?: (row: HTMLButtonElement, path: string) => void;
   onOpen: (path: string, mode: ReadingMode, options?: { preview?: boolean }) => void;
   onFileMenu: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string, source: "tree") => void;
   onFolderMenu?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => void;
@@ -258,6 +261,7 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
         className={rename ? "code-review-tree-inline-edit" : undefined}
         aria-selected={!entry.directory && entry.path === active ? true : undefined}>
         {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <button type="button" data-code-row="" tabIndex={tabbable ? 0 : -1}
+          data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
           aria-current={!entry.directory && entry.path === active ? "true" : undefined}
           data-folder-change={entry.directory ? kind : undefined}
           data-has-status={status ? "true" : undefined}
@@ -269,7 +273,18 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
           aria-label={compacted ? names.join(" / ") : undefined}
           title={status ? `${tail} · ${status}` : tail} aria-description={status}
           aria-expanded={entry.directory ? isOpen : undefined}
-          onClick={() => entry.directory ? onToggle(paths) : onOpen(entry.path, onDisk ? "source" : "diff", { preview: true })}
+          onClick={(event) => {
+            if (onPickPasteFolder) event.currentTarget.focus({ preventScroll: true });
+            if (!entry.directory) {
+              onOpen(entry.path, onDisk ? "source" : "diff", { preview: true });
+              return;
+            }
+            if (onDisk && onPickPasteFolder) {
+              const segment = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-code-folder-path]") : null;
+              onPickPasteFolder(event.currentTarget, segment?.dataset.codeFolderPath ?? tail);
+            }
+            onToggle(paths);
+          }}
           onDoubleClick={entry.directory ? undefined : () => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}>
           <span className="code-review-disclosure">{entry.directory && <ActionIcon name={isOpen ? "chevronDown" : "chevronRight"} />}</span>
           {entry.directory
@@ -286,7 +301,7 @@ export function DirectoryTree({ api, project, path, active, focusedKey, onFocusR
             : <span className="code-review-kind code-review-tree-file-status" data-kind={kind} aria-hidden="true">{fileStatusMarker[kind]}</span>)}
         </button>}
         {entry.directory && isOpen && <DirectoryTree api={api} project={project} path={tail} active={active}
-          focusedKey={focusedKey} onFocusRow={onFocusRow} onOpen={onOpen}
+          focusedKey={focusedKey} onFocusRow={onFocusRow} onPickPasteFolder={onPickPasteFolder} onOpen={onOpen}
           onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
           showHidden={showHidden} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
           inlineEdit={inlineEdit} readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} />}

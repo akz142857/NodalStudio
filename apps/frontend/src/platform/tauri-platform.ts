@@ -128,7 +128,8 @@ export class TauriPlatform implements NodalStudioPlatform {
       remove: (id) => invoke("remove_code_review_project", { id }),
     },
     finder: {
-      act: (target, action) => invoke("code_review_finder_action", { target, action }),
+      act: (target, action, clipboardChangeCount) => invoke("code_review_finder_action", { target, action, clipboardChangeCount }),
+      previewPaste: () => invoke("preview_code_review_finder_paste"),
       addProjects: () => invoke("paste_code_review_projects"),
     },
     changes: (projectId) => invoke("refresh_code_review", { projectId }),

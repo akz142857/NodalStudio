@@ -8,6 +8,14 @@
   overflow-wrap: break-word;
 }
 
+:is(.code-review-markdown-frame, .terminal-markdown-reader) > .code-review-markdown-content {
+  box-sizing: border-box;
+  inline-size: 100%;
+  max-width: none;
+  padding-inline: clamp(12px, 3%, 48px);
+  overflow-wrap: anywhere;
+}
+
 .code-review-markdown-content > :first-child { margin-top: 0; }
 .code-review-markdown-content > :last-child { margin-bottom: 0; }
 
@@ -120,6 +128,11 @@
   font-size: var(--ds-text-caption);
 }
 
+.code-review-markdown-code-bar > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .code-review-markdown-code pre {
   margin: 0;
   padding: 10px 12px;
@@ -127,11 +140,12 @@
   font-family: var(--ds-font-mono);
   font-size: max(12px, var(--monospace-font-size, 12px));
   line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .code-review-markdown-code pre code {
   font-family: inherit;
-  white-space: pre;
 }
 
 .code-review-markdown-table-wrap {
@@ -149,6 +163,7 @@
 .code-review-markdown-content td {
   padding: 6px 10px;
   border: 1px solid var(--ds-separator);
+  overflow-wrap: break-word;
   text-align: start;
 }
 
