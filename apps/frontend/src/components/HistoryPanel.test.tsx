@@ -186,6 +186,7 @@ function platformMock(compareSnapshots: NodalStudioPlatform["compareSnapshots"])
     getPurchaseStatus: vi.fn(),
     restoreAppPurchase: vi.fn(),
     getUpdateStatus: vi.fn(), openUpdateReleases: vi.fn(), downloadUpdate: vi.fn(), cancelUpdateDownload: vi.fn(), installUpdate: vi.fn(),
+    prepareUpgradeCelebration: vi.fn(), claimUpgradeCelebration: vi.fn(),
     checkForUpdates: vi.fn(),
     deleteSourceData: vi.fn(),
     previewSourceDataDeletion: vi.fn(),

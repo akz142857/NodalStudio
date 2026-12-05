@@ -8,15 +8,24 @@ remain later phases. Startup checks are enabled by default for new settings;
 an existing saved opt-out is preserved. Failed settings reads do not trigger a
 check using fallback defaults. Offline mode and organization policy still apply.
 
-When a startup check finds a newer version, a persistent banner below the main
-toolbar shows the version and a View update button. It opens Settings > Updates &
-About directly, without downloading anything. Later hides the banner for this
-session; the notification center keeps its own View update action. Update-notice
-preferences and quiet hours apply to both the banner and notification. Download
-and Install and Restart remain separate user actions, including the final install
-confirmation. Workspace restoration does not cancel a pending startup reminder.
+When a startup or manual check finds a newer version, the top-right toolbar shows
+an update icon with the version in its accessible label. It opens Settings >
+Updates & About directly. The notification center keeps its own View update
+action. Update-notice preferences and quiet hours control notification delivery.
+The toolbar icon is a passive status indicator. Download and Install and Restart
+remain separate user actions, including the final install confirmation.
+Workspace restoration does not cancel a pending startup check.
 
-Startup-reminder validation (2026-10-24, delivered in v0.2.1)
+On first launch after a verified local version increase, the desktop app shows an
+upgrade card below the toolbar. It uses a randomly selected illustrated Agents
+portrait and a reusable card theme. The card renders offline and honors reduced
+motion. The optional Tesla foil runs for a single reveal; the static card remains
+available until dismissed. The actual running application version is the
+authority. A first launch without a saved version establishes a baseline.
+Desktop distribution state stays in a local app-data file. The main window claims
+the card once and defers it while inactive, behind a modal, or in quiet hours.
+
+Historical banner validation (2026-10-24, delivered in v0.2.1)
 - All 827 frontend tests, TypeScript, ESLint, six settings-model tests, Rust
   formatting and native debug builds passed. Regression coverage includes
   delayed workspace restoration, StrictMode, failed settings reads, offline and

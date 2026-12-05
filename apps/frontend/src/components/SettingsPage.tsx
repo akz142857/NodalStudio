@@ -121,6 +121,7 @@ type SettingsPageProps = {
   desktopShortcutRows?: readonly (readonly [(typeof DESKTOP_SHORTCUTS)[number][0], string])[];
   onClose: () => void;
   onUpdateApp: (settings: AppSettings) => Promise<AppSettings | void>;
+  onCheckForUpdates?: NodalStudioPlatform["checkForUpdates"];
   onUpdateSource: (settings: DataSourceSettings) => Promise<void>;
   onResetApp: () => Promise<void>;
   onResetSource: () => Promise<void>;
@@ -154,6 +155,7 @@ function SettingsContent({
   desktopShortcutRows = DESKTOP_SHORTCUTS,
   onClose,
   onUpdateApp,
+  onCheckForUpdates,
   onUpdateSource,
   onResetApp,
   onResetSource,
@@ -1045,7 +1047,7 @@ function SettingsContent({
           {visibleCategory === "updates" ? (
             <SettingsSection title={t("settings.updatesAbout")} description={t("settings.applicationVersionUpdateChannelLicensesAndDiagnosticPaths")}>
               <StatusCard status={`v${runtime?.version ?? "0.1.0"}`} label={t("settings.tauriRustDesktopAndIndependentWebViewer", { value0: runtime?.label ?? "Nodal Studio" })} />
-              <UpdatePanel platform={platform} runtime={runtime} app={app} managed={isManaged("updates.automaticChecks")} onSave={async (next) => { await saveApp(next); }} />
+              <UpdatePanel platform={platform} runtime={runtime} app={app} onCheckForUpdates={onCheckForUpdates} managed={isManaged("updates.automaticChecks")} onSave={async (next) => { await saveApp(next); }} />
               <div className="setting-action-row"><Button type="button" onClick={() => setAboutDocument("releaseNotes")}>{t("settings.releaseNotes")}</Button><Button type="button" onClick={() => setAboutDocument("license")}>{t("settings.license")}</Button><Button type="button" onClick={() => setAboutDocument("notices")}>{t("settings.thirdPartyNotices")}</Button></div>
               <SettingsGroup title={t("settings.diagnosticsFiles")}>
               <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => setDiagnosticInfo(await platform.getDiagnosticInfo()))}>{t("settings.showRuntimePaths")}</Button><Button type="button" disabled={runtime?.kind === "web"} onClick={() => void runOperation(() => platform.revealAppDirectory("logs"))}>{t("settings.openLogsDirectory")}</Button><Button type="button" disabled={runtime?.kind === "web"} onClick={() => void runOperation(() => platform.revealAppDirectory("data"))}>{t("settings.openDataDirectory")}</Button><Button type="button" onClick={() => void runOperation(async () => { const info = diagnosticInfo ?? await platform.getDiagnosticInfo(); setDiagnosticInfo(info); await navigator.clipboard.writeText(redactedDiagnosticSummary(info, app)); setOperationMessage(t("settings.redactedDiagnosticSummaryCopied")); })}>{t("settings.copyDiagnosticSummary")}</Button></div>

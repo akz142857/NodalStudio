@@ -112,6 +112,7 @@ mod table_ddl;
 mod table_row_counts;
 mod table_understanding;
 mod updates;
+mod upgrade_celebration;
 
 #[tauri::command]
 async fn save_schema_report(
@@ -2884,6 +2885,8 @@ pub fn run() {
                 updates::download_update,
                 updates::cancel_update_download,
                 updates::install_update,
+                upgrade_celebration::prepare_upgrade_celebration,
+                upgrade_celebration::claim_upgrade_celebration,
                 get_semantics,
                 change_review::get_change_review,
                 change_review::get_change_review_summary,

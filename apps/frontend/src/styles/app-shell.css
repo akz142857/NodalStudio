@@ -523,6 +523,52 @@
   font-size: var(--ds-text-control);
 }
 
+.notification-update-action {
+  display: block;
+  min-height: 32px;
+  margin-top: 8px;
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-accent);
+  background: var(--ds-hover);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  cursor: pointer;
+}
+
+.app-tools .app-update-trigger { color: var(--ds-accent); }
+
+.upgrade-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.upgrade-celebration {
+  position: absolute;
+  z-index: 79;
+  inset-block-start: calc(100% + 10px);
+  inset-inline-end: 0;
+  inline-size: min(240px, calc(var(--ds-viewport-width) - 36px));
+}
+
+.upgrade-celebration[hidden] { display: none; }
+.upgrade-celebration-status {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  min-inline-size: 0;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-control);
+  overflow-wrap: anywhere;
+}
+.upgrade-celebration-status svg { width: 14px; height: 14px; flex: none; color: var(--ds-positive); }
+.upgrade-celebration .upgrade-celebration-close { flex: none; color: var(--ds-secondary); }
+
 .command-palette-backdrop {
   position: fixed;
   inset: 0;

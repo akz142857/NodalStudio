@@ -2707,7 +2707,10 @@
 /* ID Photo Portrait — Large Centered Squircle with Photo-Paper Rim */
 .agent-profile-hero {
   display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
+  gap: 4px;
 }
 
 .ds-surface .agent-profile-hero-trigger {

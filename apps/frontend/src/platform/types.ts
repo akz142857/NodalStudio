@@ -1286,6 +1286,8 @@ export interface NodalStudioPlatform {
   getPurchaseStatus(): Promise<import("./purchase-types").PurchaseStatus>;
   restoreAppPurchase(): Promise<import("./purchase-types").PurchaseStatus>;
   getUpdateStatus(): Promise<import("./settings-types").UpdateStatus>;
+  prepareUpgradeCelebration(avatarIds: readonly string[]): Promise<import("./settings-types").UpgradeCelebration | null>;
+  claimUpgradeCelebration(celebration: import("./settings-types").UpgradeCelebration): Promise<boolean>;
   openUpdateReleases(): Promise<void>;
   downloadUpdate(): Promise<void>;
   cancelUpdateDownload(): Promise<void>;

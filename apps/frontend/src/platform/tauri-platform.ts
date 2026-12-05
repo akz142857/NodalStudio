@@ -823,6 +823,12 @@ export class TauriPlatform implements NodalStudioPlatform {
   getPurchaseStatus(): Promise<import("./purchase-types").PurchaseStatus> { return invoke("get_purchase_status"); }
   restoreAppPurchase(): Promise<import("./purchase-types").PurchaseStatus> { return invoke("restore_app_purchase"); }
   getUpdateStatus(): Promise<import("./settings-types").UpdateStatus> { return invoke("get_update_status"); }
+  prepareUpgradeCelebration(avatarIds: readonly string[]): Promise<import("./settings-types").UpgradeCelebration | null> {
+    return invoke("prepare_upgrade_celebration", { avatarIds });
+  }
+  claimUpgradeCelebration(celebration: import("./settings-types").UpgradeCelebration): Promise<boolean> {
+    return invoke("claim_upgrade_celebration", { ...celebration });
+  }
   openUpdateReleases(): Promise<void> { return invoke("open_update_releases"); }
   downloadUpdate(): Promise<void> { return invoke("download_update"); }
   cancelUpdateDownload(): Promise<void> { return invoke("cancel_update_download"); }

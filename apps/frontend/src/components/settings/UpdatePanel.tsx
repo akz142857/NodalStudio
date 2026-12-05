@@ -16,6 +16,7 @@ const megabytes = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 type UpdatePanelProps = {
   platform: NodalStudioPlatform; runtime?: RuntimeInfo; app: AppSettings;
+  onCheckForUpdates?: NodalStudioPlatform["checkForUpdates"];
   managed?: { source: string; reason: string }; onSave: (app: AppSettings) => Promise<void>;
 };
 
@@ -49,10 +50,7 @@ function AppStoreUpdatePanel({ platform, version }: { platform: NodalStudioPlatf
   </SettingsGroup>;
 }
 
-function DirectUpdatePanel({ platform, runtime, app, managed, onSave }: {
-  platform: NodalStudioPlatform; runtime?: RuntimeInfo; app: AppSettings;
-  managed?: { source: string; reason: string }; onSave: (app: AppSettings) => Promise<void>;
-}) {
+function DirectUpdatePanel({ platform, runtime, app, onCheckForUpdates, managed, onSave }: UpdatePanelProps) {
   const { t, formatDate } = useI18n();
 
   const [status, setStatus] = useState<UpdateStatus>();
@@ -130,7 +128,7 @@ function DirectUpdatePanel({ platform, runtime, app, managed, onSave }: {
       {error || status?.error ? <p className="update-error" role="alert">{error || status?.error}</p> : null}
       <div className="setting-action-row update-actions">
         {status?.canInstall ? <Button variant="primary" disabled={busy || !desktop || !status.configured} onClick={install}>{t("updates.installAndRestart")}</Button> : status?.canDownload ? <Button variant="primary" disabled={busy || blocked} onClick={() => void run(() => platform.downloadUpdate())}>{t("updates.downloadUpdate")}</Button> : null}
-        <Button disabled={busy || blocked} onClick={() => void run(() => platform.checkForUpdates())}>{t("updates.checkForUpdates")}</Button>
+        <Button disabled={busy || blocked} onClick={() => void run(() => onCheckForUpdates ? onCheckForUpdates() : platform.checkForUpdates())}>{t("updates.checkForUpdates")}</Button>
         {desktop && status?.source === "GitHub Releases" ? <Button disabled={busy || blocked} onClick={() => void run(() => platform.openUpdateReleases())}>{status.manualOnly && status.availableVersion ? t("updates.getUpdateOnGitHub") : t("updates.viewGitHubReleases")}</Button> : null}
         {phase === "downloading" ? <Button onClick={() => void platform.cancelUpdateDownload().catch((e: unknown) => setError(reason(e)))}>{t("updates.cancelDownload")}</Button> : null}
       </div>

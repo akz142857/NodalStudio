@@ -13,10 +13,13 @@ import {
 import { AgentEnginePicker } from "./AgentEnginePicker";
 import {
   AgentAvatar,
-  ALL_AVATAR_PORTRAIT_REGISTRY,
+  AgentAvatarPicker,
   getAvatarPortraitLabel,
   getAvatarPortraitSpec,
+  HIDDEN_AVATAR_PORTRAIT_IDS,
+  ILLUSTRATED_AVATAR_PORTRAIT_IDS,
   isDefaultOrPortraitAgentLabel,
+  isHiddenAvatarsUnlocked,
   isHiddenPortraitId,
   randomizeAgentIdentity,
   resolveAgentIdentity,
@@ -34,7 +37,7 @@ function buildRollSequence(
   targetId: AgentAvatarPortraitId,
   intermediateCount: number,
 ): AgentAvatarPortraitId[] {
-  const pool = ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.id).filter(
+  const pool = [...ILLUSTRATED_AVATAR_PORTRAIT_IDS, ...HIDDEN_AVATAR_PORTRAIT_IDS].filter(
     (id) => id !== startId && id !== targetId,
   );
   for (let i = pool.length - 1; i > 0; i -= 1) {
@@ -83,6 +86,7 @@ export function AgentProfileSheet({
 }: AgentProfileSheetProps) {
   const { t } = useI18n();
   const titleId = useId();
+  const avatarPickerId = useId();
   const isLead = role.id === LEAD_AGENT_ID || role.isLead === true;
 
   const [label, setLabel] = useState(role.label);
@@ -97,6 +101,7 @@ export function AgentProfileSheet({
   const [landedKind, setLandedKind] = useState<"normal" | "hidden" | null>(null);
   const [rollCount, setRollCount] = useState(0);
   const [seenHidden, setSeenHidden] = useState<boolean>(() => isHiddenPortraitId(role.avatarId));
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [pinned, setPinned] = useState<boolean>(isLead ? true : Boolean(role.pinned));
   const [busy, setBusy] = useState(false);
 
@@ -173,6 +178,22 @@ export function AgentProfileSheet({
     }
   }
 
+  function handleSelectAvatar(next: AgentAvatarIdentity) {
+    clearRollTimers();
+    if (pendingAutoLabelRef.current !== null || isDefaultOrPortraitAgentLabel(label)) {
+      setLabel(getAvatarPortraitLabel(next.portraitId, t));
+    }
+    pendingAutoLabelRef.current = null;
+    setIdentity(next);
+    setDisplayPortraitId(next.portraitId);
+    setRollTick(0);
+    setIsRolling(false);
+    setLandedKind(null);
+    if (isHiddenPortraitId(next.portraitId)) {
+      setSeenHidden(true);
+    }
+  }
+
   function handleRandomizeAvatar() {
     clearRollTimers();
     const nextRoll = rollCount + 1;
@@ -212,8 +233,11 @@ export function AgentProfileSheet({
     );
 
     for (const id of sequence) {
-      const img = new Image();
-      img.src = getAvatarPortraitSpec(id).src;
+      const { src } = getAvatarPortraitSpec(id);
+      if (src) {
+        const img = new Image();
+        img.src = src;
+      }
     }
 
     setLandedKind(null);
@@ -312,6 +336,7 @@ export function AgentProfileSheet({
                 className="agent-profile-hero-trigger"
                 data-rolling={isRolling ? "true" : "false"}
                 data-landed={landedKind ?? "none"}
+                disabled={busy}
                 onClick={handleRandomizeAvatar}
               >
                 <span className="agent-profile-hero-avatar-ring" title={displayedPortraitLabel}>
@@ -328,7 +353,27 @@ export function AgentProfileSheet({
                   <span>{t("agentsWorkspace.rosterChangeAvatar")}</span>
                 </span>
               </button>
+              <Button
+                size="small"
+                variant="ghost"
+                disabled={busy}
+                aria-expanded={avatarPickerOpen}
+                aria-controls={avatarPickerOpen ? avatarPickerId : undefined}
+                onClick={() => setAvatarPickerOpen((open) => !open)}
+              >
+                <ActionIcon name="grid" />
+                {t("agentsWorkspace.avatar.browse")}
+              </Button>
             </div>
+            {avatarPickerOpen && (
+              <AgentAvatarPicker
+                id={avatarPickerId}
+                value={identity}
+                hiddenUnlocked={isHiddenAvatarsUnlocked()}
+                disabled={busy}
+                onChange={handleSelectAvatar}
+              />
+            )}
 
             {/* Printed inline-editable Name & Role Title directly on the badge face */}
             <div className="agent-badge-identity">

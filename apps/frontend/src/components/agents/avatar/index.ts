@@ -8,6 +8,7 @@ export {
   getAvatarPortraitSpec,
   HIDDEN_AVATAR_PORTRAIT_IDS,
   HIDDEN_AVATAR_PORTRAIT_REGISTRY,
+  ILLUSTRATED_AVATAR_PORTRAIT_IDS,
   isDefaultOrPortraitAgentLabel,
   isHiddenAvatarsUnlocked,
   isHiddenPortraitId,

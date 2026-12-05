@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from "react";
+import { ActionIcon } from "../../ActionIcon";
 import type { AgentAvatarPortraitId } from "../../code-view/agents/agent-types";
 import {
   isDocumentVisible,
@@ -29,6 +30,7 @@ export interface AgentAvatarProps {
 const MOTION_ELIGIBLE_SIZES = new Set<AgentAvatarSize>(["md", "lg", "xl", "xxl"]);
 const RUNNING_INTERVAL_MS = 5_500;
 const HOVER_COOLDOWN_MS = 650;
+const PLACEHOLDER_ICONS = { historical: "badge", prehistoric: "globe", mythic: "ai" } as const;
 
 export function AgentAvatar({
   portraitId,
@@ -172,20 +174,26 @@ export function AgentAvatar({
   return (
     <span
       className={`agent-avatar agent-avatar--${size} ${isRunning ? "agent-avatar--is-running" : ""} ${isPlaying ? "agent-avatar--is-playing" : ""} ${className}`.trim()}
+      style={{ "--avatar-backdrop": portrait.backgroundColor } as CSSProperties}
       aria-hidden="true"
       onMouseEnter={handleMouseEnter}
     >
       <span
         className={`agent-avatar-frame agent-avatar-tone--${portrait.id} ${portrait.isHidden ? "agent-avatar-frame--hidden" : ""}`.trim()}
+        data-placeholder={portrait.placeholder}
       >
-        <img
-          key={rollTick ?? 0}
-          src={portrait.src}
-          alt=""
-          className={`agent-avatar-img ${rollTick ? "agent-avatar-img--reel" : ""}`.trim()}
-          decoding="async"
-          draggable={false}
-        />
+        {portrait.placeholder ? (
+          <ActionIcon name={PLACEHOLDER_ICONS[portrait.placeholder]} className="agent-avatar-placeholder-icon" />
+        ) : (
+          <img
+            key={rollTick ?? 0}
+            src={portrait.src}
+            alt=""
+            className={`agent-avatar-img ${rollTick ? "agent-avatar-img--reel" : ""}`.trim()}
+            decoding="async"
+            draggable={false}
+          />
+        )}
         {isPlaying && portrait.motionSrc && (
           <video
             ref={videoRef}

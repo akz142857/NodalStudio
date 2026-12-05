@@ -557,6 +557,8 @@ export class WebPlatform implements NodalStudioPlatform {
   getPurchaseStatus(): Promise<import("./purchase-types").PurchaseStatus> { return Promise.resolve({ distribution: "community", state: "community", reason: null, environment: null, checkedAt: null, canUsePaidFeatures: false, busy: false }); }
   restoreAppPurchase(): Promise<import("./purchase-types").PurchaseStatus> { return Promise.reject(new Error("Purchases require the Mac App Store app.")); }
   getUpdateStatus(): Promise<import("./settings-types").UpdateStatus> { return Promise.reject(new Error("Updates require the desktop app.")); }
+  prepareUpgradeCelebration(): Promise<null> { return Promise.resolve(null); }
+  claimUpgradeCelebration(): Promise<boolean> { return Promise.resolve(false); }
   openUpdateReleases(): Promise<void> { return Promise.reject(new Error("Updates require the desktop app.")); }
   downloadUpdate(): Promise<void> { return Promise.reject(new Error("Updates require the desktop app.")); }
   cancelUpdateDownload(): Promise<void> { return Promise.reject(new Error("Updates require the desktop app.")); }
