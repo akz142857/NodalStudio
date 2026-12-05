@@ -199,8 +199,25 @@ describe("QueryPage", () => {
     expect(fireEvent.keyDown(document.body, shortcut)).toBe(true);
     expect(onSaveQuery).not.toHaveBeenCalled();
     rerender(<div>{page}</div>);
+    expect(fireEvent.keyDown(document.body, { ...shortcut, keyCode: 229 })).toBe(true);
+    expect(onSaveQuery).not.toHaveBeenCalled();
     expect(fireEvent.keyDown(document.body, shortcut)).toBe(false);
     expect(onSaveQuery).toHaveBeenCalledWith("Example", "SELECT 12;", "saved");
+  });
+
+  it("leaves Query execution shortcuts to a legacy IME event and only runs a later independent key", () => {
+    const run = vi.fn<NodalStudioPlatform["executeReadonlyQuery"]>().mockResolvedValue(result);
+    const platform = { executeReadonlyQuery: run, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
+    const key = queryWorkspaceKey(snapshot.sourceId);
+    saveQuerySession(key, { ...loadQuerySession(key), draft: "SELECT 1;" });
+    render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop" workbenchTabMode="sql" />);
+    const editor = screen.getByRole("textbox", { name: "SQL editor" });
+    const modifier = { metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() };
+    fireEvent.keyDown(editor, { key: "Enter", ...modifier, keyCode: 229, isComposing: false });
+    fireEvent.keyDown(editor, { key: "Enter", ...modifier, isComposing: true });
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor, { key: "Enter", ...modifier });
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sql: "SELECT 1;" }), expect.any(Function));
   });
 
   it("keeps the current history when a clear in another database finishes late", async () => {
@@ -292,7 +309,7 @@ describe("QueryPage", () => {
     const platform = { executeReadonlyQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
     render(<QueryPage platform={platform} snapshot={mysql} runtimeKind="desktop" />);
 
-    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Run All 2 Statements/ }));
     expect(executeReadonlyQuery).toHaveBeenCalledTimes(1);
     const [first] = executeReadonlyQuery.mock.calls[0];
     expect(first).toMatchObject({ sql: firstSql, rowLimit: 500 });
@@ -347,10 +364,14 @@ describe("QueryPage", () => {
     const cancelQuery = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     const platform = { executeReadonlyQuery, cancelQuery, listQueryHistory: vi.fn().mockResolvedValue([]) } as unknown as NodalStudioPlatform;
     render(<QueryPage platform={platform} snapshot={snapshot} runtimeKind="desktop" />);
-    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Run All 3 Statements/ }));
     await waitFor(() => expect(executeReadonlyQuery).toHaveBeenCalledTimes(2));
     const [active, registered] = executeReadonlyQuery.mock.calls[1];
-    fireEvent.click(screen.getByRole("button", { name: /^Stop/ }));
+    const stop = screen.getByRole("button", { name: /^Stop/ });
+    stop.focus();
+    fireEvent.click(stop);
+    expect(screen.getByRole("button", { name: "Cancelling…" })).toBe(stop);
+    expect(stop).toHaveFocus();
     registered?.();
     expect(cancelQuery.mock.calls).toEqual([[active.queryId], [active.queryId]]);
     await act(async () => {
@@ -358,6 +379,7 @@ describe("QueryPage", () => {
       await Promise.resolve();
     });
     expect(screen.getByText(/Stopped before statement 3/)).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Query cancelled · Results available for 2 completed statements");
     expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("tab", { name: "Result 2" })).toBeVisible();
   });
@@ -472,7 +494,7 @@ describe("QueryPage", () => {
     expect(executeReadonlyQuery).toHaveBeenCalledTimes(2);
     act(() => { view.dispatch({ selection: { anchor: 0, head: sql.indexOf("\n") } }); });
     fireEvent.click(screen.getByRole("button", { name: "Query execution options" }));
-    const runItem = screen.getByRole("menuitem", { name: /^Run Query (?:⌘R|Ctrl\+R)$/ });
+    const runItem = screen.getByRole("menuitem", { name: /^Run Selection (?:⌘R|Ctrl\+R)$/ });
     expect(runItem).toHaveFocus();
     fireEvent.keyDown(runItem, { key: "ArrowDown" });
     expect(screen.getByRole("menuitem", { name: /Run Current Statement/ })).toHaveFocus();

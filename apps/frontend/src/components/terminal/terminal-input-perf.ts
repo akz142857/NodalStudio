@@ -1,5 +1,11 @@
+import type { Terminal } from "@xterm/xterm";
+import { hasActiveTerminalComposition } from "./terminal-input";
+
 const MAX_SAMPLES = 500;
+const SAMPLE_TIMEOUT = 10_000;
 const STORAGE_KEY = "nodalstudio.terminalPerf";
+const PROBE_OSC = 777;
+const PROBE_MARKER = "nodal-perf;";
 
 export interface LatencySummary {
   count: number;
@@ -8,19 +14,16 @@ export interface LatencySummary {
   max: number;
 }
 
-export interface TerminalPerfReport {
-  enabled: boolean;
-  keyToComposeMs: LatencySummary;
-  commitToIpcDoneMs: LatencySummary;
-  commitToEchoMs: LatencySummary;
-  keyToEchoMs: LatencySummary;
-}
+type TerminalPerfMetric = "keyToComposeMs" | "commitToIpcDoneMs" | "writeToIpcDoneMs" | "probeToRenderMs";
+type TerminalPerfReport = { enabled: boolean } & Record<TerminalPerfMetric, LatencySummary>;
+type SampleStart = { time: number; generation: number };
 
 interface TerminalPerfApi {
   enable: () => void;
   disable: () => void;
   reset: () => void;
   report: () => TerminalPerfReport;
+  probeLocalEcho: () => boolean;
 }
 
 declare global {
@@ -41,138 +44,155 @@ function summarize(samples: number[]): LatencySummary {
   if (!samples.length) return { count: 0, p50: 0, p95: 0, max: 0 };
   const sorted = [...samples].sort((a, b) => a - b);
   const at = (ratio: number) => Number(sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * ratio))].toFixed(2));
-  return {
-    count: sorted.length,
-    p50: at(0.5),
-    p95: at(0.95),
-    max: at(1),
-  };
+  return { count: sorted.length, p50: at(0.5), p95: at(0.95), max: at(1) };
 }
 
-class TerminalInputPerfStore {
-  enabled = readInitialEnabled();
-  private readonly keyToCompose: number[] = [];
-  private readonly commitToIpcDone: number[] = [];
-  private readonly commitToEcho: number[] = [];
-  private readonly keyToEcho: number[] = [];
+const samples: Record<TerminalPerfMetric, number[]> = {
+  keyToComposeMs: [],
+  commitToIpcDoneMs: [],
+  writeToIpcDoneMs: [],
+  probeToRenderMs: [],
+};
+const echoProbes = new WeakMap<Element, () => boolean>();
+let enabled = readInitialEnabled();
+let generation = 0;
 
-  private push(bucket: number[], value: number) {
-    if (!Number.isFinite(value) || value < 0 || value > 10_000) return;
-    bucket.push(value);
-    if (bucket.length > MAX_SAMPLES) bucket.shift();
-  }
-
-  recordKeyToCompose(ms: number) { this.push(this.keyToCompose, ms); }
-  recordCommitToIpcDone(ms: number) { this.push(this.commitToIpcDone, ms); }
-  recordCommitToEcho(ms: number) { this.push(this.commitToEcho, ms); }
-  recordKeyToEcho(ms: number) { this.push(this.keyToEcho, ms); }
-
-  reset() {
-    this.keyToCompose.length = 0;
-    this.commitToIpcDone.length = 0;
-    this.commitToEcho.length = 0;
-    this.keyToEcho.length = 0;
-  }
-
-  report(): TerminalPerfReport {
-    return {
-      enabled: this.enabled,
-      keyToComposeMs: summarize(this.keyToCompose),
-      commitToIpcDoneMs: summarize(this.commitToIpcDone),
-      commitToEchoMs: summarize(this.commitToEcho),
-      keyToEchoMs: summarize(this.keyToEcho),
-    };
-  }
+function startSample(): SampleStart {
+  return { time: performance.now(), generation };
 }
 
-const perfStore = new TerminalInputPerfStore();
+function sampleIsCurrent(sample: SampleStart) {
+  return enabled && sample.generation === generation && performance.now() - sample.time < SAMPLE_TIMEOUT;
+}
+
+function recordSample(metric: TerminalPerfMetric, sample: SampleStart) {
+  if (!sampleIsCurrent(sample)) return;
+  const bucket = samples[metric];
+  bucket.push(performance.now() - sample.time);
+  if (bucket.length > MAX_SAMPLES) bucket.shift();
+}
 
 function ensureGlobalApi() {
   if (typeof window === "undefined" || window.__nodalTerminalPerf) return;
   window.__nodalTerminalPerf = {
     enable: () => {
-      perfStore.enabled = true;
+      enabled = true;
       try { window.localStorage?.setItem(STORAGE_KEY, "1"); } catch { /* ignore */ }
     },
     disable: () => {
-      perfStore.enabled = false;
+      enabled = false;
+      generation++;
       try { window.localStorage?.removeItem(STORAGE_KEY); } catch { /* ignore */ }
     },
-    reset: () => perfStore.reset(),
-    report: () => perfStore.report(),
+    reset: () => {
+      generation++;
+      Object.values(samples).forEach((bucket) => { bucket.length = 0; });
+    },
+    report: () => ({
+      enabled,
+      keyToComposeMs: summarize(samples.keyToComposeMs),
+      commitToIpcDoneMs: summarize(samples.commitToIpcDoneMs),
+      writeToIpcDoneMs: summarize(samples.writeToIpcDoneMs),
+      probeToRenderMs: summarize(samples.probeToRenderMs),
+    }),
+    probeLocalEcho: () => Boolean(document.activeElement && echoProbes.get(document.activeElement)?.()),
   };
 }
 
-export function attachTerminalInputPerf(textarea: HTMLTextAreaElement | undefined) {
+/**
+ * The local test process advertises readiness with OSC 777 ; nodal-perf;ready and
+ * reads one 37-byte ASCII probe (no Return). It prints a visible echo followed by
+ * OSC 777 ; nodal-perf;echo;<probe>. Only the matching nonce can complete a sample.
+ */
+function bindEchoProbe(
+  term: Pick<Terminal, "parser" | "onRender">,
+  textarea: HTMLTextAreaElement,
+  writeProbe: (data: string) => boolean,
+) {
+  let ready: SampleStart | undefined;
+  let pending: { id: string; sample: SampleStart; echoed: boolean } | undefined;
+  const osc = term.parser.registerOscHandler(PROBE_OSC, (payload) => {
+    if (!payload.startsWith(PROBE_MARKER)) return false;
+    if (enabled && payload === `${PROBE_MARKER}ready`) ready = startSample();
+    if (pending && payload === `${PROBE_MARKER}echo;${pending.id}`) pending.echoed = true;
+    return true;
+  });
+  const render = term.onRender(() => {
+    if (!pending?.echoed) return;
+    if (textarea.ownerDocument.activeElement === textarea) recordSample("probeToRenderMs", pending.sample);
+    pending = undefined;
+  });
+  echoProbes.set(textarea, () => {
+    if (!ready || !sampleIsCurrent(ready) || (pending && sampleIsCurrent(pending.sample))) return false;
+    const id = `NODAL${crypto.randomUUID().replaceAll("-", "")}`;
+    pending = { id, sample: startSample(), echoed: false };
+    if (!writeProbe(id)) {
+      pending = undefined;
+      return false;
+    }
+    ready = undefined;
+    return true;
+  });
+  return {
+    dispose() {
+      echoProbes.delete(textarea);
+      render.dispose();
+      osc.dispose();
+    },
+  };
+}
+
+export function attachTerminalInputPerf(
+  term: Pick<Terminal, "textarea" | "parser" | "onRender">,
+  writeProbe?: (data: string) => boolean,
+) {
   ensureGlobalApi();
-  let lastComposeKeyAt: number | undefined;
-  let lastKeyAt: number | undefined;
-  let pendingCommitAt: number | undefined;
-  let pendingCommitEchoAt: number | undefined;
-  let pendingKeyEchoAt: number | undefined;
+  const { textarea } = term;
+  const probe = textarea && writeProbe ? bindEchoProbe(term, textarea, writeProbe) : undefined;
+  let composingKey: SampleStart | undefined;
+  let dispatchingCommit: SampleStart | undefined;
+  let disposed = false;
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (!perfStore.enabled) return;
-    const now = performance.now();
-    if (event.isComposing || event.keyCode === 229) {
-      lastComposeKeyAt = now;
-    } else if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key.length === 1) {
-      lastKeyAt = now;
-    }
+    composingKey = enabled && (event.isComposing || event.keyCode === 229 || hasActiveTerminalComposition(event.target))
+      ? startSample() : undefined;
   };
-
   const onCompositionUpdate = () => {
-    if (!perfStore.enabled || lastComposeKeyAt === undefined) return;
-    perfStore.recordKeyToCompose(performance.now() - lastComposeKeyAt);
-    lastComposeKeyAt = undefined;
+    if (composingKey) recordSample("keyToComposeMs", composingKey);
+    composingKey = undefined;
   };
-
-  const onCompositionEnd = (event: CompositionEvent) => {
-    if (!perfStore.enabled || !event.data) return;
-    const now = performance.now();
-    pendingCommitAt = now;
-    pendingCommitEchoAt = now;
-    lastComposeKeyAt = undefined;
+  const beginCommit = (event: CompositionEvent) => {
+    composingKey = undefined;
+    dispatchingCommit = enabled && event.data ? startSample() : undefined;
   };
-
+  const endCommit = () => { dispatchingCommit = undefined; };
   textarea?.addEventListener("keydown", onKeyDown, true);
   textarea?.addEventListener("compositionupdate", onCompositionUpdate, true);
-  textarea?.addEventListener("compositionend", onCompositionEnd, true);
+  textarea?.addEventListener("compositionend", beginCommit, true);
+  textarea?.addEventListener("compositionend", endCommit);
 
   return {
-    markWriteStart() {
-      if (!perfStore.enabled) return undefined;
-      if (pendingCommitAt !== undefined) {
-        const startedAt = pendingCommitAt;
-        pendingCommitAt = undefined;
-        return startedAt;
-      }
-      if (lastKeyAt !== undefined) {
-        pendingKeyEchoAt = lastKeyAt;
-        lastKeyAt = undefined;
-      }
-      return undefined;
+    synchronousCommitSample() {
+      // WebKit emits onData during compositionend. A later onData in another task
+      // cannot be distinguished safely from a protocol reply or the next key.
+      const sample = dispatchingCommit;
+      dispatchingCommit = undefined;
+      return sample ? () => { if (!disposed) recordSample("commitToIpcDoneMs", sample); } : undefined;
     },
-    markWriteDone(commitStartedAt: number | undefined) {
-      if (!perfStore.enabled || commitStartedAt === undefined) return;
-      perfStore.recordCommitToIpcDone(performance.now() - commitStartedAt);
-    },
-    markEchoRendered() {
-      if (!perfStore.enabled) return;
-      const now = performance.now();
-      if (pendingCommitEchoAt !== undefined) {
-        perfStore.recordCommitToEcho(now - pendingCommitEchoAt);
-        pendingCommitEchoAt = undefined;
-      }
-      if (pendingKeyEchoAt !== undefined) {
-        perfStore.recordKeyToEcho(now - pendingKeyEchoAt);
-        pendingKeyEchoAt = undefined;
-      }
+    measureWrite(send: () => Promise<void>) {
+      if (!enabled) return send();
+      const sample = startSample();
+      return send().then(() => {
+        if (!disposed) recordSample("writeToIpcDoneMs", sample);
+      });
     },
     dispose() {
+      disposed = true;
+      probe?.dispose();
       textarea?.removeEventListener("keydown", onKeyDown, true);
       textarea?.removeEventListener("compositionupdate", onCompositionUpdate, true);
-      textarea?.removeEventListener("compositionend", onCompositionEnd, true);
+      textarea?.removeEventListener("compositionend", beginCommit, true);
+      textarea?.removeEventListener("compositionend", endCommit);
     },
   };
 }

@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
+import { isKeyboardComposing } from "./keyboard-composition";
 
 export const QUIT_CONFIRM_MS = 1000;
 
@@ -50,9 +51,10 @@ export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQ
       event.stopImmediatePropagation();
     };
     const keydown = (event: KeyboardEvent) => {
+      if (isKeyboardComposing(event)) { cancel(); return; }
       if (event.repeat && isPressedQ(event)) { consume(event); return; }
       const chord = isQ(event) && event.metaKey && !event.altKey && !event.ctrlKey && !event.shiftKey;
-      if (!chord || event.isComposing || event.keyCode === 229) {
+      if (!chord) {
         if (event.key !== "Meta" && (confirmUntil !== undefined || confirmed)) cancel();
         return;
       }
@@ -74,9 +76,11 @@ export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQ
       dismissHint = window.setTimeout(clearPrompt, QUIT_CONFIRM_MS);
     };
     const keypress = (event: KeyboardEvent) => {
+      if (isKeyboardComposing(event)) { cancel(); return; }
       if (pressedCode !== undefined && event.metaKey && isQ(event)) consume(event);
     };
     const keyup = (event: KeyboardEvent) => {
+      if (isKeyboardComposing(event)) { cancel(); return; }
       const releasedQ = isPressedQ(event);
       const releasedCommand = event.key === "Meta" && !event.metaKey;
       if (!releasedQ && !releasedCommand) return;

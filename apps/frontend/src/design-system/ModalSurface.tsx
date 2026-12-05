@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { hasActiveKeyboardComposition, isKeyboardComposing } from "../components/keyboard-composition";
 
 const focusable = 'button, input, select, textarea, a[href], summary, [contenteditable="true"], [tabindex]';
 const nativeModal = typeof HTMLDialogElement !== "undefined" && typeof HTMLDialogElement.prototype.showModal === "function";
@@ -29,9 +30,12 @@ export function ModalSurface({ children, label, labelledBy, describedBy, onDismi
 
   return <dialog ref={ref} className="ds-modal-root" open={nativeModal ? undefined : true} tabIndex={nativeModal ? undefined : -1}
     aria-label={label} aria-labelledby={labelledBy} aria-describedby={describedBy} aria-modal="true"
-    onCancel={(event) => { event.preventDefault(); onDismiss(); }}
+    onCancel={(event) => {
+      event.preventDefault();
+      if (!hasActiveKeyboardComposition(document.activeElement)) onDismiss();
+    }}
     onKeyDown={(event) => {
-      if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+      if (event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();

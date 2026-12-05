@@ -13,8 +13,10 @@ import type { TerminalCodeNavigation } from "./TerminalPane";
 import { TerminalWorkspace, type TerminalWorkspaceProps } from "./TerminalWorkspace";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode } from "./terminal-copy-mode";
-import { listenForTerminalInput } from "./terminal-input";
+import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
+import { attachTerminalInputPerf } from "./terminal-input-perf";
 import { terminalPathAtPoint, terminalPathAtText } from "./terminal-paths";
+import { terminalCompositionAnchor } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
 
 function key(target: HTMLTextAreaElement, type: "keydown" | "keypress" | "keyup", key: string, keyCode: number, modifiers?: KeyboardEventInit) {
@@ -80,6 +82,147 @@ afterEach(() => {
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it.each([false, true])("keeps ordinary candidate keys out of the PTY during active preedit (WebKit: %s)", async (apple) => {
+  const { term, textarea, data } = await openTerminal(apple);
+  try {
+    term.attachCustomKeyEventHandler((event) => terminalCompositionKeyResult(event) ?? true);
+    composition(textarea, "compositionstart");
+    composition(textarea, "compositionupdate", "zhong wen");
+    textarea.value = "zhong wen";
+    for (const [candidateKey, keyCode] of [["1", 49], ["ArrowDown", 40], ["Enter", 13], ["Escape", 27]] as const) {
+      for (const type of ["keydown", "keypress", "keyup"] as const) {
+        key(textarea, type, candidateKey, keyCode, { isComposing: false });
+      }
+    }
+    expect(data).toEqual([]);
+    expect(term.element!.querySelector(".composition-view.active")).toHaveTextContent("zhong wen");
+    textarea.value = "中文";
+    composition(textarea, "compositionend", "中文");
+    await waitFor(() => expect(data).toEqual(["中文"]));
+    expect(term.element!.querySelector(".composition-view.active")).toBeNull();
+    key(textarea, "keydown", "Enter", 13, { shiftKey: true });
+    expect(data).toEqual(["中文", "\x1b\r"]);
+  } finally {
+    term.dispose();
+  }
+});
+
+it("keeps WebKit preedit anchored while terminal output moves the cursor", async () => {
+  const { term, textarea, data } = await openTerminal(true);
+  const root = term.element!;
+  const preedit = root.querySelector<HTMLElement>(".composition-view")!;
+  try {
+    textarea.addEventListener("compositionstart", () => {
+      preedit.style.left = "48px";
+      preedit.style.top = "120px";
+    });
+    term.loadAddon(terminalCompositionAnchor());
+    composition(textarea, "compositionstart");
+    composition(textarea, "compositionupdate", "zhong");
+    expect(root).toHaveAttribute("data-terminal-ime-anchor");
+    // xterm can update these inline coordinates when a burst moves the cursor.
+    preedit.style.left = "420px";
+    preedit.style.top = "138px";
+    composition(textarea, "compositionupdate", "zhong guo");
+    expect(root.style.getPropertyValue("--terminal-ime-left")).toBe("48px");
+    expect(root.style.getPropertyValue("--terminal-ime-top")).toBe("120px");
+
+    composition(textarea, "compositionend");
+    expect(root).not.toHaveAttribute("data-terminal-ime-anchor");
+    expect(root.style.getPropertyValue("--terminal-ime-left")).toBe("");
+    expect(data).toEqual([]);
+  } finally {
+    term.dispose();
+  }
+});
+
+it("counts only a negotiated local probe echoed with its own nonce and subsequently rendered", async () => {
+  const textarea = document.createElement("textarea");
+  document.body.append(textarea);
+  textarea.focus();
+  let handleOsc!: (data: string) => boolean;
+  let renderFrame!: () => void;
+  const terminal = {
+    textarea,
+    parser: {
+      registerOscHandler: (_: number, handler: (data: string) => boolean) => {
+        handleOsc = handler;
+        return { dispose() {} };
+      },
+    },
+    onRender: (handler: () => void) => {
+      renderFrame = handler;
+      return { dispose() {} };
+    },
+  } as WorkspaceTerminal;
+  const writeProbe = vi.fn<(data: string) => boolean>(() => true);
+  const instrumentation = attachTerminalInputPerf(terminal, writeProbe);
+  const perf = window.__nodalTerminalPerf!;
+  try {
+    perf.reset();
+    perf.enable();
+    expect(perf.probeLocalEcho()).toBe(false);
+    handleOsc("nodal-perf;ready");
+    expect(perf.probeLocalEcho()).toBe(true);
+    expect(writeProbe.mock.calls[0][0]).toMatch(/^NODAL[\da-f]{32}$/);
+
+    await instrumentation.measureWrite(() => Promise.resolve());
+    renderFrame();
+    handleOsc("nodal-perf;echo;NODALwrong");
+    renderFrame();
+    expect(perf.report().writeToIpcDoneMs.count).toBe(1);
+    expect(perf.report().probeToRenderMs.count).toBe(0);
+
+    handleOsc(`nodal-perf;echo;${writeProbe.mock.calls[0][0]}`);
+    expect(perf.report().probeToRenderMs.count).toBe(0);
+    renderFrame();
+    renderFrame();
+    expect(perf.report().probeToRenderMs.count).toBe(1);
+  } finally {
+    instrumentation.dispose();
+    perf.disable();
+    perf.reset();
+  }
+});
+
+it("measures a synchronous WebKit commit after its own queued bytes complete IPC", async () => {
+  const { term, textarea } = await openTerminal(true);
+  const perfBinding = attachTerminalInputPerf(term);
+  const perf = window.__nodalTerminalPerf!;
+  let finishFirst!: () => void;
+  let finishCommit!: () => void;
+  const first = new Promise<void>((resolve) => { finishFirst = resolve; });
+  const commit = new Promise<void>((resolve) => { finishCommit = resolve; });
+  const send = vi.fn<(bytes: Uint8Array) => Promise<void>>().mockReturnValueOnce(first).mockReturnValueOnce(commit);
+  const writer = createTerminalInputWriter(send, () => {});
+  const input = listenForTerminalInput(term, true, (data) => { writer.write(data, perfBinding.synchronousCommitSample()); });
+  try {
+    perf.reset();
+    perf.enable();
+    writer.write("a");
+    composition(textarea, "compositionstart");
+    composition(textarea, "compositionupdate", "zhong wen");
+    composition(textarea, "compositionend", "中文");
+    expect(send).toHaveBeenCalledOnce();
+
+    finishFirst();
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(new TextDecoder().decode(send.mock.calls[1][0])).toBe("中文");
+    expect(perf.report().commitToIpcDoneMs.count).toBe(0);
+
+    finishCommit();
+    await waitFor(() => expect(perf.report().commitToIpcDoneMs.count).toBe(1));
+    expect(perf.report().probeToRenderMs.count).toBe(0);
+  } finally {
+    input.dispose();
+    writer.dispose();
+    perfBinding.dispose();
+    perf.disable();
+    perf.reset();
+    term.dispose();
+  }
 });
 
 it.each(["terminal-xterm-host", "agent-session-xterm"])("keeps xterm's input geometry outside form styles in %s", async (surface) => {

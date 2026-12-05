@@ -44,6 +44,22 @@ describe("SQL draft restart preservation", () => {
     expect(assertUpdateCanRestart).not.toThrow();
   });
 
+  it("coalesces draft writes, flushes the latest edit, and skips output-only changes", async () => {
+    const state = await import("./query-state");
+    const key = "workspace";
+    const write = vi.spyOn(localStorage, "setItem");
+    const initial = state.loadQuerySession(key);
+    state.stageQuerySession(key, { ...initial, draft: "SELECT" });
+    state.stageQuerySession(key, { ...initial, draft: "SELECT 42" });
+    expect(write).not.toHaveBeenCalled();
+    expect(state.loadQuerySession(key).draft).toBe("SELECT 42");
+    state.flushQueryDraft(key);
+    expect(write).toHaveBeenCalledExactlyOnceWith("nodalstudio.query-draft.v1:workspace", JSON.stringify({ draft: "SELECT 42" }));
+    state.stageQuerySession(key, { ...state.loadQuerySession(key), activeTab: "message", message: "Simulated execution output" });
+    state.flushQueryDraft(key);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
   it("restores the original draft and its row limit after opening a table and restarting", async () => {
     const state = await import("./query-state");
     state.saveQuerySession("workspace", { ...state.loadQuerySession("workspace"),
@@ -73,10 +89,11 @@ describe("SQL draft restart preservation", () => {
     const removedTab = `${removedBase}:tab:sql_1`;
     const otherTab = `${state.queryWorkspaceKey("src-b")}:tab:sql_2`;
     state.saveQuerySession(removedBase, { ...state.loadQuerySession(removedBase), draft: "SELECT 'a';" });
-    state.saveQuerySession(removedTab, { ...state.loadQuerySession(removedTab), draft: "SELECT 'a-tab';" });
+    state.stageQuerySession(removedTab, { ...state.loadQuerySession(removedTab), draft: "SELECT 'a-tab';" });
     state.saveQuerySession(otherTab, { ...state.loadQuerySession(otherTab), draft: "SELECT 'b-tab';" });
 
     state.clearQuerySessionsForSource("src-a");
+    state.flushQueryDraft(removedTab);
     expect(state.loadQuerySession(removedBase).draft).toBe("");
     expect(state.loadQuerySession(removedTab).draft).toBe("");
     expect(state.loadQuerySession(otherTab).draft).toBe("SELECT 'b-tab';");

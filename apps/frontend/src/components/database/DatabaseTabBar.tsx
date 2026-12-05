@@ -15,7 +15,9 @@ import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { databaseNewSqlShortcut, databaseNewTabShortcut, formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { IconButton } from "../IconButton";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
+import type { QueryActivity } from "../query/QueryPage";
 import { formatDatabaseTabTitle, tabIsDirty, type DatabaseTabLabels, type DatabaseWorkbenchTab } from "./database-workbench-store";
 
 export interface DatabaseTabBarProps {
@@ -27,6 +29,7 @@ export interface DatabaseTabBarProps {
   canRunSql: boolean;
   canOpenAiCanvas: boolean;
   environment?: ConnectionEnvironment;
+  queryActivities?: Readonly<Record<string, QueryActivity | undefined>>;
   onActivateTab: (tabId: string) => void;
   onPinTab: (tabId: string) => void;
   onRequestCloseTab: (tabId: string) => void;
@@ -103,6 +106,7 @@ export function DatabaseTabBar({
   canRunSql,
   canOpenAiCanvas,
   environment,
+  queryActivities,
   onActivateTab,
   onPinTab,
   onRequestCloseTab,
@@ -263,7 +267,7 @@ export function DatabaseTabBar({
 
   function handleTabListKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (tabs.length === 0) return;
-    if (event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || isKeyboardComposing(event.nativeEvent)) return;
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const currentIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTabId));
@@ -354,6 +358,9 @@ export function DatabaseTabBar({
             const dirty = tabIsDirty(tab);
             const title = formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels);
             const tooltip = tooltipForTab(tab, aiCanvasLabel, tabLabels);
+            const activity = queryActivities?.[tab.id];
+            const activityLabel = activity ? t(`queryExecution.tabActivity.${activity}`) : undefined;
+            const activityId = `${resolvedTabIdPrefix}-${tab.id}-activity`;
             return (
               <div
                 key={tab.id}
@@ -375,12 +382,13 @@ export function DatabaseTabBar({
                   role="tab"
                   id={`${resolvedTabIdPrefix}-${tab.id}`}
                   aria-controls={panelId}
+                  aria-describedby={activityLabel ? activityId : undefined}
                   aria-keyshortcuts="Shift+F10"
                   className="db-workbench-tab-trigger"
                   data-db-tab-id={tab.id}
                   aria-selected={active}
                   tabIndex={active ? 0 : -1}
-                  title={tooltip}
+                  title={activityLabel ? `${tooltip ?? title} · ${activityLabel}` : tooltip}
                   onClick={() => onActivateTab(tab.id)}
                   onDoubleClick={() => {
                     if (tab.preview) onPinTab(tab.id);
@@ -405,6 +413,10 @@ export function DatabaseTabBar({
                   </span>
                   <span className="db-workbench-tab-title">{title}</span>
                 </button>
+                {activityLabel ? <span id={activityId} className="db-tab-query-activity" data-activity={activity} title={activityLabel}>
+                  <ActionIcon name={activity === "succeeded" ? "check" : activity === "running" || activity === "writing" || activity === "cancelling" ? "history" : "info"} />
+                  <span className="visually-hidden">{activityLabel}</span>
+                </span> : null}
                 {dirty ? (
                   <span
                     role="img"

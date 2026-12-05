@@ -14,13 +14,14 @@ import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMe
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
-import { createTerminalInputWriter, listenForTerminalInput } from "./terminal-input";
+import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
 import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
+import { TerminalInputPausedBanner } from "./TerminalInputPausedBanner";
 import type {
   FocusDirection,
   SplitSide,
@@ -112,6 +113,7 @@ export function TerminalPane({
   const copyModeRef = useRef<ReturnType<typeof createTerminalCopyMode>>(undefined);
   const copyBarRef = useRef<HTMLDivElement>(null);
   const sessionIdRef = useRef<string | undefined>(undefined);
+  const inputWriterRef = useRef<ReturnType<typeof createTerminalInputWriter> | null>(null);
   const sessionKindRef = useRef<TerminalSessionKind | undefined>(pane.sessionKind);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const fontSizeDeltaRef = useRef(0);
@@ -184,9 +186,11 @@ export function TerminalPane({
   const pasteFromClipboard = useCallback(() => {
     const term = terminalRef.current;
     const sessionId = sessionIdRef.current;
-    if (!term || !sessionId || !navigator.clipboard?.readText) return;
+    const writer = inputWriterRef.current;
+    if (!term || !sessionId || !writer || writer.paused || !navigator.clipboard?.readText) return;
+    const revision = writer.revision;
     void navigator.clipboard.readText().then((text) => {
-      if (text && terminalRef.current === term && sessionIdRef.current === sessionId) term.paste(text);
+      if (text && inputWriterRef.current === writer && writer.revision === revision) term.paste(text);
     }).catch(() => {});
   }, []);
 
@@ -206,6 +210,7 @@ export function TerminalPane({
   );
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [inputPaused, setInputPaused] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const [matchStatus, setMatchStatus] = useState<{ index: number; count: number } | null>(null);
@@ -256,6 +261,7 @@ export function TerminalPane({
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
+    setInputPaused(false);
 
     const apple = usesAppleKeyboard();
     const initialSettings = settingsRef.current;
@@ -432,19 +438,24 @@ export function TerminalPane({
       );
     }
 
-    const inputPerf = attachTerminalInputPerf(term.textarea);
+    const inputPerf = attachTerminalInputPerf(term, (data) => {
+      const kind = sessionKindRef.current;
+      const writer = inputWriterRef.current;
+      if (!sessionIdRef.current || (kind !== "local" && kind !== "sandboxLocal") || !writer?.idle) return false;
+      return writer.write(data);
+    });
     disposables.push(inputPerf);
 
     const inputWriter = createTerminalInputWriter((bytes) => {
       const sessionId = sessionIdRef.current;
       if (!sessionId) return Promise.resolve();
-      const commitStartedAt = inputPerf.markWriteStart();
-      return api.write(sessionId, bytes).finally(() => inputPerf.markWriteDone(commitStartedAt));
-    });
+      return inputPerf.measureWrite(() => api.write(sessionId, bytes));
+    }, () => setInputPaused(true));
+    inputWriterRef.current = inputWriter;
 
     disposables.push(
       listenForTerminalInput(term, apple, (data) => {
-        if (sessionIdRef.current) inputWriter.write(data);
+        if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
       }),
     );
 
@@ -495,7 +506,8 @@ export function TerminalPane({
     };
 
     term.attachCustomKeyEventHandler((event) => {
-      if (event.isComposing || event.keyCode === 229) return true;
+      const composition = terminalCompositionKeyResult(event);
+      if (composition !== undefined) return composition;
       // Block keydown, keypress, and keyup for tab shortcuts so WebKit/xterm never leaks digits to the PTY.
       const tabDigit = tabIndexShortcutDigit(event, apple);
       if (tabDigit !== null) {
@@ -658,11 +670,14 @@ export function TerminalPane({
         }
         return true;
       },
-      pasteText: (text: string) => term.paste(text),
+      pasteText: (text: string) => {
+        if (!inputWriter.paused) term.paste(text);
+      },
+      isInputPaused: () => inputWriter.paused,
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
       isAtShellPrompt: () => Boolean(commandHistoryRef.current?.isAtPrompt() && terminalRef.current?.buffer.active.type === "normal"),
       pasteCommand: (command: string) => {
-        if (term.buffer.active.type === "alternate") return false;
+        if (inputWriter.paused || term.buffer.active.type === "alternate") return false;
         const clean = stripTerminalControlChars(command).replace(/[\r\n]+$/, "").trim();
         if (!clean) return true;
         if (clean.includes("\n") && !term.modes.bracketedPasteMode) {
@@ -735,10 +750,7 @@ export function TerminalPane({
     const handleStreamEvent = (event: TerminalStreamEvent) => {
       if (event.kind === "data") {
         const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
-        term.write(bytes, () => {
-          inputPerf.markEchoRendered();
-          queueAck(bytes.length);
-        });
+        term.write(bytes, () => queueAck(bytes.length));
       } else if (event.kind === "exit") {
         onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
       } else if (event.kind === "error") {
@@ -822,6 +834,7 @@ export function TerminalPane({
         ackFlushTimer = undefined;
       }
       inputWriter.dispose();
+      inputWriterRef.current = null;
       startupEvents.length = 0;
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
       resizeObserver?.disconnect();
@@ -1205,6 +1218,7 @@ export function TerminalPane({
     }] : []),
     {
       label: t("terminal.paneMenu.paste"),
+      disabled: inputPaused,
       run: pasteFromClipboard,
     },
     {
@@ -1452,7 +1466,14 @@ export function TerminalPane({
         </div>
       )}
 
-      <div ref={hostRef} className="terminal-xterm-host" />
+      <div ref={hostRef} className="terminal-xterm-host" onFocus={() => { if (visible) onFocusPane(pane.paneId); }} />
+
+      {inputPaused && pane.status === "running" && <TerminalInputPausedBanner onResume={() => {
+        if (inputWriterRef.current?.resume()) {
+          setInputPaused(false);
+          terminalRef.current?.focus();
+        }
+      }} />}
 
       {(pane.status === "exited" || pane.status === "error") && (
         <div className="terminal-pane-status-banner" role="status">

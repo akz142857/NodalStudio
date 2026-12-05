@@ -8,6 +8,7 @@ import type { DatabaseSnapshot, TableDefinition } from "../platform";
 import { searchSchema, type SchemaSearchResult, type SearchContext } from "../graph/schema-search";
 import type { Translate } from "../i18n";
 import { ActionIcon } from "./ActionIcon";
+import { isKeyboardComposing } from "./keyboard-composition";
 import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { useSchemaSearch, type SchemaSearchStore } from "./schema-search-store";
 import { revealListItem } from "./popup-layout";
@@ -241,7 +242,7 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
           setOpen(true);
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (isKeyboardComposing(event.nativeEvent)) return;
           if (event.key === "Escape") {
             if (!showSearchResults) return;
             event.preventDefault();

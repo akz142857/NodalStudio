@@ -2,10 +2,19 @@
 
 # Nodal Studio
 
-Nodal Studio is a local-first desktop workspace for Git projects and databases.
-Open a project folder to edit files, review worktree changes, run a shell, or
-start a coding agent. Add a database connection to browse data, run SQL, and
-track changes to the schema.
+## Why Nodal Studio exists
+
+An AI agent can edit application code, write a migration, and change the
+database schema in one task. Nodal Studio is a local-first desktop workspace
+for seeing what changed and deciding what needs a closer look.
+
+Review Git diffs in **Code**, compare schema snapshots in **Model**, and check
+the data in **Database**. Use **Terminal** to run commands and tests or manage
+servers over SSH.
+
+In **Agents**, a lead agent plans and delegates work to tools such as Codex and
+Claude Code. Nodal Studio runs their installed CLIs in the selected Git worktree,
+where you can review the changes they make.
 
 ## Getting started
 
@@ -29,14 +38,15 @@ comments and stage files from the same view.
 
 ### Agents
 
-Run installed tools such as Codex or Claude Code in the selected Git worktree.
-Choose which tables to attach as schema context and follow the session in chat
-or the embedded terminal.
+A lead agent can plan a task and delegate implementation, review, or verification
+to other agents. Nodal Studio runs installed tools such as Codex and Claude Code
+through their own CLIs in the selected Git worktree. You can follow the plan and
+approve write steps according to the approval level you choose.
 
 ### Terminal
 
-Open a shell from a project folder in Code. Run commands in tabs or split panes,
-connect to saved SSH hosts, and manage port forwards.
+Run CLI tools, tests, or scripts in a local shell opened from your project. For
+server work, connect to saved SSH hosts and manage port forwards from Terminal.
 
 ### Database
 
@@ -46,8 +56,8 @@ results, and review database writes before execution where supported.
 ### Model
 
 Capture schema metadata and explore table relationships in an ER diagram. Compare
-snapshots to see what changed, and use **Review changes** to revisit descriptions
-and logical relationships affected by those changes.
+snapshots taken before and after a schema change. Use **Review changes** to see
+which saved descriptions and logical relationships need another look.
 
 Models and snapshots are available locally. To share a model, export an
 [offline HTML viewer](docs/OFFLINE_VIEWER.md) or commit descriptions and logical
@@ -63,6 +73,8 @@ an agent returns SQL, **Open in Query** opens it as an editable Database tab so
 you can check the statement and connection before running it.
 
 ## Build from source
+
+This repository is a pnpm and Cargo monorepo.
 
 Install Node.js 24, pnpm 10, Rust 1.95, and the
 [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/) for your platform.

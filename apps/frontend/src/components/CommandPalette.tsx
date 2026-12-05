@@ -4,6 +4,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { formatCommandShortcut } from "./command-shortcuts";
+import { isKeyboardComposing } from "./keyboard-composition";
 import { revealListItem } from "./popup-layout";
 import { usePopupPointerFocus } from "./use-popup-pointer-focus";
 
@@ -91,7 +92,7 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
             value={query} aria-autocomplete="list" autoComplete="off"
             aria-expanded={items.length > 0} aria-controls={items.length ? listId : undefined} aria-activedescendant={selectedId}
             onChange={(event) => { pointerSelection.current = false; setQuery(event.target.value); setSelectedKey(undefined); }} placeholder={t("navigation.typeACommand")} onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || !items.length) return;
+            if (isKeyboardComposing(event.nativeEvent) || !items.length) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               pointerSelection.current = false;

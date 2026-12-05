@@ -235,6 +235,12 @@ describe("App capability integration", () => {
       fireEvent.click(screen.getByRole("button", { name: "Database" }));
       act(() => nativeNewTab?.());
       expect(await screen.findByRole("tab", { name: "SQL 1" })).toBeVisible();
+      const editor = await screen.findByRole("textbox", { name: "SQL editor" });
+      act(() => editor.focus());
+      fireEvent.compositionStart(editor);
+      act(() => nativeNewTab?.());
+      expect(screen.queryByRole("tab", { name: "SQL 2" })).not.toBeInTheDocument();
+      fireEvent.compositionEnd(editor);
       expect(fireEvent.keyDown(document.body, { key: "t", metaKey: true })).toBe(false);
       expect(await screen.findByRole("tab", { name: "SQL 2" })).toBeVisible();
     } finally {

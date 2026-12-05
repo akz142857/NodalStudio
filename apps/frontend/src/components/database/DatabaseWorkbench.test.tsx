@@ -1,8 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { EditorView } from "@codemirror/view";
+import { undoDepth } from "@codemirror/commands";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
-import { defaultEffectiveSettings, getPlatform, type DatabaseSnapshot, type SemanticBundle } from "../../platform";
+import { defaultEffectiveSettings, getPlatform, type DatabaseSnapshot, type QueryExecutionResult, type SemanticBundle } from "../../platform";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import { reportSnapshot } from "../../test/schema-report-fixture";
 import { clearQuerySessions, loadQuerySession, queryWorkspaceKey } from "../query/query-state";
@@ -175,6 +177,45 @@ describe("DatabaseWorkbench", () => {
     const confirmDialog = within(await screen.findByRole("dialog", { name: "Close tab with unsaved changes?" }));
     fireEvent.click(confirmDialog.getByRole("button", { name: "Close Anyway" }));
     expect(within(tablist).queryByRole("tab", { name: "Draft report" })).not.toBeInTheDocument();
+  });
+
+  it("keeps SQL editing state and a running query through tab and mode switches", async () => {
+    const platform = getPlatform();
+    let finish!: (value: QueryExecutionResult) => void;
+    const run = vi.spyOn(platform, "executeReadonlyQuery").mockImplementation(({ queryId }) => new Promise(resolve => {
+      finish = (result) => resolve({ ...result, queryId });
+    }));
+    const cancel = vi.spyOn(platform, "cancelQuery").mockResolvedValue(true);
+    const { store, rerenderWith } = renderWorkbench();
+    act(() => { store.getState().openSqlTab(snapshotWithView.sourceId, { title: "First Query", sql: "SELECT 1;" }); });
+    const textbox = await screen.findByRole("textbox", { name: "SQL editor" });
+    const editor = EditorView.findFromDOM(textbox.closest<HTMLElement>(".cm-editor")!)!;
+    act(() => editor.dispatch({ changes: { from: 7, to: 8, insert: "2" }, selection: { anchor: 6 }, userEvent: "input.type" }));
+    const historyDepth = undoDepth(editor.state);
+    expect(historyDepth).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: /^Run Query/ }));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("tab", { name: "First Query" })).toHaveAccessibleDescription("Query running");
+
+    act(() => { store.getState().openSqlTab(snapshotWithView.sourceId, { title: "Second Query", sql: "SELECT 3;" }); });
+    expect(textbox).not.toBeVisible();
+    rerenderWith({ visible: false });
+    expect(cancel).not.toHaveBeenCalled();
+    await act(() => {
+      finish({ queryId: "query", columns: [{ name: "value", databaseType: "int8" }], rows: [[{ kind: "number", value: 2 }]], rowCount: 1, durationMs: 1, truncated: false, notices: [] });
+      return Promise.resolve();
+    });
+    expect(textbox.closest(".db-sql-tab-panel")?.querySelector(".query-result-table")).toBeNull();
+
+    rerenderWith({ visible: true });
+    expect(screen.getByRole("tab", { name: "First Query" })).toHaveAccessibleDescription("Execution completed");
+    fireEvent.click(screen.getByRole("tab", { name: "First Query" }));
+    expect(screen.getByRole("textbox", { name: "SQL editor" })).toBe(textbox);
+    expect(editor.state.doc.toString()).toBe("SELECT 2;");
+    expect(editor.state.selection.main.head).toBe(6);
+    expect(undoDepth(editor.state)).toBe(historyDepth);
+    expect(await screen.findByRole("cell", { name: "2" })).toBeVisible();
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it("isolates open tabs per connection source when switching snapshots", () => {

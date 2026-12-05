@@ -223,6 +223,34 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(screen.getByRole("tab", { name: "SQL 1" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("cycles Database tabs with Control+Tab and leaves composition keys to the focused input", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Load PostgreSQL object fixture" }));
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    fireEvent.click(screen.getByRole("button", { name: "New Query" }));
+    await screen.findByRole("textbox", { name: "SQL editor" });
+    fireEvent.click(screen.getByRole("button", { name: "New Query" }));
+    const second = screen.getByRole("tab", { name: "SQL 2" });
+    const first = screen.getByRole("tab", { name: "SQL 1" });
+    expect(second).toHaveAttribute("aria-selected", "true");
+
+    const input = screen.getByRole("searchbox", { name: "Search database objects" });
+    act(() => input.focus());
+    fireEvent.compositionStart(input);
+    expect(fireEvent.keyDown(input, { key: "Tab", ctrlKey: true })).toBe(true);
+    fireEvent.compositionEnd(input);
+    const apple = usesAppleKeyboard();
+    const open = { key: "n", metaKey: apple, ctrlKey: !apple };
+    expect(fireEvent.keyDown(input, { ...open, keyCode: 229 })).toBe(true);
+    expect(screen.queryByRole("tab", { name: "SQL 3" })).not.toBeInTheDocument();
+    expect(second).toHaveAttribute("aria-selected", "true");
+
+    expect(fireEvent.keyDown(input, { key: "Tab", ctrlKey: true })).toBe(false);
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(fireEvent.keyDown(input, { key: "Tab", ctrlKey: true, shiftKey: true })).toBe(false);
+    expect(second).toHaveAttribute("aria-selected", "true");
+  });
+
   it("hides the database view deletion action until global read-only is unlocked", async () => {
     const platform = await mount();
     vi.spyOn(platform, "setGlobalDatabaseReadOnly").mockResolvedValue({ enabled: false, enforcedByPolicy: false });
@@ -619,7 +647,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       act(() => editor.dispatch({ selection: { anchor: documentSql.indexOf("CREATE"), head: documentSql.length } }));
       const review = () => fireEvent.click(within(workspace).getByRole("button", { name: /^Review Write…/ }));
       const activeDialog = () => within(screen.getByRole("dialog", { name: `Confirm ${engine} schema change` }));
-      expect(within(workspace).queryByRole("combobox", { name: "Row limit" })).not.toBeInTheDocument();
+      expect(within(workspace).queryByRole("combobox", { name: "Returned row limit" })).not.toBeInTheDocument();
       fireEvent.keyDown(editor.contentDOM, { key: "r", metaKey: usesAppleKeyboard(), ctrlKey: !usesAppleKeyboard() });
       let dialog = activeDialog();
       const target = { filePath: profile.sqlite!.path };
@@ -958,7 +986,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       fireEvent.click(screen.getByRole("tab", { name: "SQL 1" }));
       const queryWorkspace = await screen.findByRole("region", { name: /Query workspace/i });
       expect(queryWorkspace.querySelector(".cm-content")).toHaveTextContent("SELECT 42;");
-      expect(within(queryWorkspace).getByRole("combobox", { name: "Row limit" })).toHaveValue("500");
+      expect(within(queryWorkspace).getByRole("combobox", { name: "Returned row limit" })).toHaveValue("500");
 
       fireEvent.contextMenu(row);
       fireEvent.click(screen.getByRole("menuitem", { name: "Export Wizard…" }));
