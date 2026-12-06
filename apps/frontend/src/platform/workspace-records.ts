@@ -201,12 +201,25 @@ const PREF_KEYS = [
 ] as const;
 
 const LINE_COMMENTS_STORAGE_KEY = "nodalstudio:code-review:line-comments:v1";
+const GLOBAL_NOTE_SCOPE = "nodalstudio:personal-note";
 const NON_NOTE_CODE_REVIEW_KEYS = new Set<string>([
   LINE_COMMENTS_STORAGE_KEY,
   "nodalstudio:code-review:compact-folders",
   "nodalstudio:code-review:last-project-id",
   "nodalstudio:code-review:preview-tab",
 ]);
+const RESERVED_CODE_REVIEW_SCOPES = new Set<string>([
+  GLOBAL_NOTE_SCOPE,
+  NAVIGATION_ORDER_SCOPE,
+]);
+
+function isGhostGlobalNoteRecord(record: WorkspaceRecord): boolean {
+  return (
+    record.entityType === "code_review_note"
+    && record.scopeKey === "nodalstudio"
+    && record.recordKey.startsWith("personal-note:")
+  );
+}
 
 let hydrationStarted = false;
 
@@ -252,8 +265,18 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     const hydratedLineComments: Record<string, Record<string, unknown[]>> = {};
     let hasHydratedLineComments = false;
     const deletedLineCommentKeys = new Set<string>();
+    const ghostGlobalNotes: WorkspaceRecord[] = [];
     for (const record of existing) {
       if (cacheNavigationOrder(record, versions)) continue;
+      if (record.entityType === "code_review_note" && RESERVED_CODE_REVIEW_SCOPES.has(record.scopeKey)) {
+        window.localStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
+        continue;
+      }
+      if (isGhostGlobalNoteRecord(record)) {
+        window.localStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
+        if (!record.deletedAt) ghostGlobalNotes.push(record);
+        continue;
+      }
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
         if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
@@ -364,6 +387,7 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
       } catch { /* ignore malformed */ }
     }
 
+    const pollutedLocalKeys: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
       if (!key) continue;
@@ -387,18 +411,36 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
         }
       } else if (key.startsWith("nodalstudio:code-review:") && !NON_NOTE_CODE_REVIEW_KEYS.has(key)) {
         const rest = key.slice("nodalstudio:code-review:".length);
+        if (rest.startsWith(`${GLOBAL_NOTE_SCOPE}:`) || rest.startsWith(`${NAVIGATION_ORDER_SCOPE}:`)) {
+          pollutedLocalKeys.push(key);
+          continue;
+        }
         const sep = rest.indexOf(":");
         if (sep > 0 && sep < rest.length - 1) {
           const scopeKey = rest.slice(0, sep);
           const recordKey = rest.slice(sep + 1);
+          if (scopeKey === "nodalstudio" && recordKey.startsWith("personal-note:")) {
+            pollutedLocalKeys.push(key);
+            continue;
+          }
           if (!existingKeys.has(`code_review_note\0${scopeKey}\0${recordKey}`)) {
             toMigrate.push({ entityType: "code_review_note", scopeKey, recordKey, payloadJson: raw });
           }
         }
       }
     }
+    for (const key of pollutedLocalKeys) {
+      window.localStorage.removeItem(key);
+    }
 
     window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
+    if (ghostGlobalNotes.length > 0) {
+      await Promise.allSettled(
+        ghostGlobalNotes.map((ghost) =>
+          deleteWorkspaceRecord("code_review_note", ghost.scopeKey, ghost.recordKey, ghost.workspaceId),
+        ),
+      );
+    }
     if (toMigrate.length > 0) {
       await batchUpsertWorkspaceRecords(toMigrate);
     }
@@ -420,6 +462,10 @@ export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
 
     for (const record of all) {
       if (cacheNavigationOrder(record, versions)) continue;
+      if (record.entityType === "code_review_note" && (RESERVED_CODE_REVIEW_SCOPES.has(record.scopeKey) || isGhostGlobalNoteRecord(record))) {
+        window.localStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
+        continue;
+      }
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
         if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;

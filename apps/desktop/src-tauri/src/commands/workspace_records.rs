@@ -512,7 +512,10 @@ async fn save_note(
 ) -> Result<GlobalNoteSave, String> {
     let key = global_note_record_key(id).ok_or_else(|| "Invalid Markdown note ID.".to_owned())?;
     let record = find_note_record(store, key).await?;
-    if record.as_ref().is_some_and(is_removed_note) {
+    if record
+        .as_ref()
+        .is_some_and(|record| record.deleted_at.is_none() && is_removed_note(record))
+    {
         return Err("The Markdown note was removed.".to_owned());
     }
     let current = decode_note_record(record.as_ref())?;
@@ -766,5 +769,28 @@ mod tests {
             .unwrap();
         assert!(!restored.conflict);
         assert_eq!(restored.note.version, deleted.version + 1);
+    }
+
+    #[tokio::test]
+    async fn first_note_can_be_saved_again_after_soft_removal_and_tombstone() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let slot = "first";
+        let _initial = save_note(&store, slot, "Initial".into(), 0).await.unwrap();
+        let _removed = remove_note(&store, slot).await.unwrap();
+        store
+            .delete_workspace_record(
+                GLOBAL_NOTE_ENTITY_TYPE,
+                GLOBAL_NOTE_SCOPE_KEY,
+                global_note_record_key(slot).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let current = read_global_note(&store, slot).await.unwrap();
+        let saved = save_note(&store, slot, "Fresh note".into(), current.version)
+            .await
+            .unwrap();
+        assert!(!saved.conflict);
+        assert_eq!(saved.note.markdown, "Fresh note");
     }
 }

@@ -33,10 +33,10 @@ use super::{
     MergeAction, PortableConnection, PreviewRow, SyncEntry, SyncError,
     entity_codec::{
         LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
-        encode_workspace_record_outbound, entity_enabled, is_global_note_alias_entity,
-        is_global_note_entity, is_valid_remote_entity, resolve_navigation_order_conflict,
-        stage_entity_delete, stage_entity_upsert, summarize_entity, target_database_type_is_sqlite,
-        workspace_entity_id,
+        encode_workspace_record_outbound, entity_enabled, escalate_global_note_removal_conflict,
+        is_global_note_alias_entity, is_global_note_entity, is_valid_remote_entity,
+        resolve_navigation_order_conflict, stage_entity_delete, stage_entity_upsert,
+        summarize_entity, target_database_type_is_sqlite, workspace_entity_id,
     },
     envelope::{
         COMPACT_DELTA_BYTES_THRESHOLD, COMPACT_DELTA_COUNT_THRESHOLD, ConflictCopyPayload,
@@ -1495,6 +1495,14 @@ async fn sync_cycle_detailed(
                 continue;
             };
             let outcome = resolve_navigation_order_conflict(kind, &entity_id, &changes, outcome);
+            let outcome = escalate_global_note_removal_conflict(
+                kind,
+                &entity_id,
+                reconcile_base,
+                local_val,
+                &changes,
+                outcome,
+            );
 
             let existing_review = existing_reviews
                 .iter()
@@ -2926,6 +2934,12 @@ fn merge_global_note_versions(
         format!("{local_text}\n\n---\n\n{remote_text}")
     };
     let mut merged = remote.clone();
+    if let Some(object) = merged.as_object_mut() {
+        object.insert(
+            "status".into(),
+            serde_json::Value::String("open".to_owned()),
+        );
+    }
     *merged.pointer_mut("/payload/markdown")? = serde_json::Value::String(markdown);
     if let Some(number) = local.and_then(|value| value.pointer("/payload/number")) {
         merged

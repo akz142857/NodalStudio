@@ -464,7 +464,11 @@ fn split_sql_segments(contents: &str) -> Vec<SqlSegment> {
                     index += 1;
                 }
             }
-            let comment_end = index.saturating_sub(2).max(start);
+            let comment_end = if depth == 0 {
+                index.saturating_sub(2).max(start)
+            } else {
+                len
+            };
             if stmt_start.is_none() && !is_conditional {
                 if blank_lines_since_comment > 1 {
                     pending_comments.clear();
@@ -537,7 +541,7 @@ fn split_sql_segments(contents: &str) -> Vec<SqlSegment> {
     segments
 }
 
-fn advance_sql_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+fn advance_sql_quoted_body(bytes: &[u8], start: usize, quote: u8) -> (usize, usize) {
     let len = bytes.len();
     let mut index = start + 1;
     while index < len {
@@ -551,11 +555,15 @@ fn advance_sql_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
                 index += 2;
                 continue;
             }
-            return index + 1;
+            return (index + 1, index);
         }
         index += 1;
     }
-    len
+    (len, len)
+}
+
+fn advance_sql_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    advance_sql_quoted_body(bytes, start, quote).0
 }
 
 fn advance_dollar_quoted(text: &str, start: usize) -> Option<usize> {
@@ -886,8 +894,12 @@ fn lex_sql_for_tables(sql: &str) -> Vec<SqlLexToken> {
             continue;
         }
         if b == b'"' || b == b'`' {
-            let end = advance_sql_quoted(bytes, index, b);
-            let inner = sql[index + 1..end.saturating_sub(1)].to_owned();
+            let (end, body_end) = advance_sql_quoted_body(bytes, index, b);
+            let inner = if index < body_end {
+                sql[index + 1..body_end].to_owned()
+            } else {
+                String::new()
+            };
             tokens.push(SqlLexToken::QuotedIdent(inner));
             index = end;
             continue;
@@ -2629,5 +2641,16 @@ export class PayoutModel {
                 .iter()
                 .all(|term| term.chars().count() <= MAX_TERM_CHARS)
         );
+    }
+
+    #[test]
+    fn handles_unterminated_utf8_comments_and_quoted_identifiers_without_panicking() {
+        let segments = split_sql_segments("SELECT * FROM orders;\n/* 订单表");
+        assert_eq!(segments.len(), 1);
+
+        let _ = lex_sql_for_tables(r#"SELECT * FROM "订单"#);
+        let _ = lex_sql_for_tables(r#"SELECT * FROM ""#);
+        let _ = lex_sql_for_tables("SELECT * FROM `订单");
+        let _ = lex_sql_for_tables("SELECT * FROM `");
     }
 }

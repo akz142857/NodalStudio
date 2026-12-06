@@ -291,6 +291,19 @@ impl LocalAdaptation {
         Ok(pool)
     }
 
+    async fn try_open_existing(&self) -> Result<Option<SqlitePool>, sqlx::Error> {
+        let mut guard = self.pool.lock().await;
+        if let Some(pool) = guard.as_ref() {
+            return Ok(Some(pool.clone()));
+        }
+        let Some(pool) = local_sqlite_cache::open_existing_pool(&self.path, CACHE_SCHEMA).await?
+        else {
+            return Ok(None);
+        };
+        *guard = Some(pool.clone());
+        Ok(Some(pool))
+    }
+
     async fn try_open_without_rebuild(&self) -> Result<SqlitePool, sqlx::Error> {
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.as_ref() {
@@ -365,6 +378,7 @@ impl LocalAdaptation {
         scope: Option<&str>,
         server_database: Option<(&str, &str)>,
     ) -> Result<u64, sqlx::Error> {
+        self.bump_generation();
         if (scope.is_none() && server_database.is_none())
             || (!self.has_pool().await && !self.path.exists())
         {
@@ -503,7 +517,9 @@ impl LocalAdaptation {
                 group,
             )
         };
-        let pool = self.pool().await?;
+        let Some(pool) = self.try_open_existing().await? else {
+            return Ok(Vec::new());
+        };
         let rows = sqlx::query_as::<_, (String, f64, i64)>(AssertSqlSafe(query))
             .bind(scope)
             .bind(param)

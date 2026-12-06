@@ -1221,17 +1221,30 @@ async fn run_download_holding_flight(
     }
 
     let start_epoch = semantic_index.pack_epoch();
+    let mut pack_epoch_rx = semantic_index.subscribe_pack_epoch();
     semantic_index.set_download_state(PackDownloadState::Downloading { progress: 0 });
     let mut progress_status = semantic_index.status().await;
     on_status_change(progress_status.clone());
 
     let packs_dir = semantic_index.packs_dir().to_path_buf();
+    let cancelled_during_download =
+        || semantic_index.pack_epoch() != start_epoch || semantic_index.generation().is_none();
+    let wait_pack_cancel = async {
+        while *pack_epoch_rx.borrow() == start_epoch {
+            if pack_epoch_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let download_fut = download_and_stage(&packs_dir, manifest_url, |progress| {
+        if cancelled_during_download() {
+            return;
+        }
+        semantic_index.set_download_state(PackDownloadState::Downloading { progress });
+        progress_status.download_progress = Some(progress);
+        on_status_change(progress_status.clone());
+    });
     let staged = if let Some(rx) = offline_rx.as_mut() {
-        let download_fut = download_and_stage(&packs_dir, manifest_url, |progress| {
-            semantic_index.set_download_state(PackDownloadState::Downloading { progress });
-            progress_status.download_progress = Some(progress);
-            on_status_change(progress_status.clone());
-        });
         tokio::select! {
             biased;
             () = wait_until_offline(rx) => {
@@ -1239,15 +1252,23 @@ async fn run_download_holding_flight(
                 on_status_change(semantic_index.status().await);
                 return DownloadOutcome::SkippedDisabledOrOffline;
             }
+            () = wait_pack_cancel => {
+                restore_non_downloading_state(semantic_index, false);
+                on_status_change(semantic_index.status().await);
+                return DownloadOutcome::SkippedUninstalled;
+            }
             result = download_fut => result,
         }
     } else {
-        download_and_stage(&packs_dir, manifest_url, |progress| {
-            semantic_index.set_download_state(PackDownloadState::Downloading { progress });
-            progress_status.download_progress = Some(progress);
-            on_status_change(progress_status.clone());
-        })
-        .await
+        tokio::select! {
+            biased;
+            () = wait_pack_cancel => {
+                restore_non_downloading_state(semantic_index, false);
+                on_status_change(semantic_index.status().await);
+                return DownloadOutcome::SkippedUninstalled;
+            }
+            result = download_fut => result,
+        }
     };
 
     if is_offline_now(offline_mode, offline_rx.as_ref()) {
@@ -1256,22 +1277,18 @@ async fn run_download_holding_flight(
         return DownloadOutcome::SkippedDisabledOrOffline;
     }
 
-    let Ok(mut guard) = staged else {
-        restore_non_downloading_state(semantic_index, true);
-        on_status_change(semantic_index.status().await);
-        return DownloadOutcome::Fallback;
-    };
-
-    // Re-check invariants right before activating so a concurrent offline toggle, uninstall,
-    // or disable wins cleanly.
-    if semantic_index.pack_epoch() != start_epoch
-        || semantic_index.generation().is_none()
-        || (!force_redownload && semantic_index.is_uninstalled_marked())
+    if cancelled_during_download() || (!force_redownload && semantic_index.is_uninstalled_marked())
     {
         restore_non_downloading_state(semantic_index, false);
         on_status_change(semantic_index.status().await);
         return DownloadOutcome::SkippedUninstalled;
     }
+
+    let Ok(mut guard) = staged else {
+        restore_non_downloading_state(semantic_index, true);
+        on_status_change(semantic_index.status().await);
+        return DownloadOutcome::Fallback;
+    };
 
     #[allow(clippy::items_after_statements)]
     enum SwapOutcome {
@@ -1320,6 +1337,11 @@ async fn run_download_holding_flight(
     }
 
     if !semantic_index.reload_pack().await {
+        if cancelled_during_download() {
+            restore_non_downloading_state(semantic_index, false);
+            on_status_change(semantic_index.status().await);
+            return DownloadOutcome::SkippedUninstalled;
+        }
         restore_non_downloading_state(semantic_index, true);
         on_status_change(semantic_index.status().await);
         return DownloadOutcome::Fallback;

@@ -515,7 +515,18 @@ export function sqlCompletionContext(state: EditorState, pos: number, catalog: S
 type Candidate = { name: string; option: SqlCompletion };
 const candidateIndices = new WeakMap<readonly SqlCompletion[], readonly Candidate[]>();
 
-function matchCandidates(options: readonly SqlCompletion[], text: string) {
+export interface SqlCompletionRanking {
+  tables: ReadonlyMap<string, number>;
+  related: ReadonlyMap<string, number>;
+  columns: ReadonlyMap<string, number>;
+}
+
+function matchCandidates(
+  options: readonly SqlCompletion[],
+  text: string,
+  ranking?: SqlCompletionRanking,
+  completion?: SqlContext,
+) {
   if (options.length <= MAX_SQL_COMPLETIONS) return options;
   let index = candidateIndices.get(options);
   if (!index) {
@@ -524,17 +535,25 @@ function matchCandidates(options: readonly SqlCompletion[], text: string) {
     candidateIndices.set(options, index);
   }
   const query = text.toLowerCase();
+  const hasRanking = Boolean(ranking && (ranking.tables.size || ranking.related.size || ranking.columns.size));
   let lo = 0, hi = index.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (index[mid].name < query) lo = mid + 1;
     else hi = mid;
   }
-  const matched: SqlCompletion[] = [];
-  while (lo < index.length && matched.length < MAX_SQL_COMPLETIONS && index[lo].name.startsWith(query)) {
-    matched.push(index[lo++].option);
+  const prefixMatches: SqlCompletion[] = [];
+  while (lo < index.length && (hasRanking || prefixMatches.length < MAX_SQL_COMPLETIONS) && index[lo].name.startsWith(query)) {
+    prefixMatches.push(index[lo++].option);
   }
-  if (query.length < 2 || matched.length === MAX_SQL_COMPLETIONS) return matched;
+  if (hasRanking && ranking && prefixMatches.length > MAX_SQL_COMPLETIONS) {
+    prefixMatches.sort((a, b) => compareSqlCompletions(a, b, ranking.tables, ranking.related, ranking.columns, completion));
+    return prefixMatches.slice(0, MAX_SQL_COMPLETIONS);
+  }
+  if (query.length < 2 || prefixMatches.length >= MAX_SQL_COMPLETIONS) {
+    return prefixMatches.slice(0, MAX_SQL_COMPLETIONS);
+  }
+  const fuzzyMatches: SqlCompletion[] = [];
   for (const { name, option } of index) {
     if (name.startsWith(query)) continue;
     let offset = 0;
@@ -542,10 +561,13 @@ function matchCandidates(options: readonly SqlCompletion[], text: string) {
       offset = name.indexOf(char, offset) + 1;
       if (!offset) break;
     }
-    if (offset) matched.push(option);
-    if (matched.length === MAX_SQL_COMPLETIONS) break;
+    if (offset) fuzzyMatches.push(option);
+    if (!hasRanking && prefixMatches.length + fuzzyMatches.length >= MAX_SQL_COMPLETIONS) break;
   }
-  return matched;
+  if (hasRanking && ranking && fuzzyMatches.length > 1) {
+    fuzzyMatches.sort((a, b) => compareSqlCompletions(a, b, ranking.tables, ranking.related, ranking.columns, completion));
+  }
+  return [...prefixMatches, ...fuzzyMatches].slice(0, MAX_SQL_COMPLETIONS);
 }
 
 function candidatesFor(completion: SqlContext, catalog: SqlCompletionCatalog) {
@@ -579,7 +601,7 @@ function sameContext(a: SqlContext, b: SqlContext) {
 }
 
 export function sqlCompletionResult(catalog: SqlCompletionCatalog, context: CompletionContext, completion: SqlContext,
-  isCurrentCatalog: () => boolean = () => true): CompletionResult | null {
+  isCurrentCatalog: () => boolean = () => true, ranking?: SqlCompletionRanking): CompletionResult | null {
   const prefix = context.state.sliceDoc(completion.from, context.pos);
   const qualifierEnd = completion.replaceFrom ?? completion.from;
   const afterDot = qualifierEnd > 0 && context.state.sliceDoc(qualifierEnd - 1, qualifierEnd) === ".";
@@ -589,9 +611,9 @@ export function sqlCompletionResult(catalog: SqlCompletionCatalog, context: Comp
   const rawOptions = candidatesFor(completion, catalog);
   const local = new Map(completion.localTables?.map((table) => [table.qualifier, table.option]));
   const limited = rawOptions.length + local.size > MAX_SQL_COMPLETIONS;
-  let matches = matchCandidates(rawOptions, prefix);
+  let matches = matchCandidates(rawOptions, prefix, ranking, completion);
   if (local.size) {
-    matches = [...matchCandidates([...local.values()], prefix), ...matches.filter((option) => !local.has(option.label))];
+    matches = [...matchCandidates([...local.values()], prefix, ranking, completion), ...matches.filter((option) => !local.has(option.label))];
   }
   const options = matches.slice(0, MAX_SQL_COMPLETIONS).map((option): SqlCompletion => ({
     ...option,

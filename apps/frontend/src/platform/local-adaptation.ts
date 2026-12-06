@@ -152,6 +152,29 @@ export function discardPendingAdaptation() {
   invalidateAdaptation();
 }
 
+export function discardAdaptationForSource(sourceIds: string | readonly string[]) {
+  const targets = new Set(typeof sourceIds === "string" ? [sourceIds] : sourceIds);
+  if (!targets.size) return;
+  for (const [key, item] of pending) {
+    if ((item.scope.type === "database" || item.scope.type === "server") && targets.has(item.scope.sourceId)) {
+      pending.delete(key);
+    }
+  }
+  if (!pending.size && timer !== undefined) {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+  let changed = false;
+  for (const key of [...states.keys()]) {
+    const input = JSON.parse(key) as SignalInput;
+    if ((input.scope.type === "database" || input.scope.type === "server") && targets.has(input.scope.sourceId)) {
+      states.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) notify();
+}
+
 export async function resetLocalAdaptation() {
   if (!isTauri()) return 0;
   let count = 0;

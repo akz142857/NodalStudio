@@ -71,16 +71,27 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   const { scores: tableScores } = useAdaptation(scope, "table", undefined, completionEnabled);
   const { scores: related } = useAdaptation(scope, "cooccurrence", rankingContext?.tableKey, completionEnabled && Boolean(rankingContext?.join && rankingContext.tableKey));
   const { scores: columnScores } = useAdaptation(scope, "sqlColumn", rankingContext?.tableKey, completionEnabled && rankingContext?.mode === "columns" && Boolean(rankingContext.tableKey));
-  const completionDataRef = useRef({ catalog, tableScores, related, columnScores, completionEnabled });
-  completionDataRef.current = { catalog, tableScores, related, columnScores, completionEnabled };
+  const emptyScores = useMemo<ReadonlyMap<string, number>>(() => new Map(), []);
+  const completionDataRef = useRef({ catalog, tableScores, related, columnScores, rankingContext, completionEnabled });
+  completionDataRef.current = { catalog, tableScores, related, columnScores, rankingContext, completionEnabled };
   const latestCompletion = useRef<SqlContext>(undefined);
   const completionExtension = useMemo(() => {
+    const scoresFor = (completion: SqlContext | undefined) => {
+      const current = completionDataRef.current;
+      const sameTable = Boolean(completion?.tableKey && current.rankingContext?.tableKey === completion.tableKey);
+      return {
+        tables: current.tableScores,
+        related: sameTable && current.rankingContext?.join ? current.related : emptyScores,
+        columns: sameTable && current.rankingContext?.mode === "columns" ? current.columnScores : emptyScores,
+      };
+    };
     const stableSource = (context: CompletionContext) => {
       if (!completionDataRef.current.completionEnabled || context.view?.compositionStarted) return null;
       const currentCatalog = completionDataRef.current.catalog;
       const completion = sqlCompletionContext(context.state, context.pos, currentCatalog);
       const result = sqlCompletionResult(currentCatalog, context, completion,
-        () => completionDataRef.current.completionEnabled && completionDataRef.current.catalog === currentCatalog);
+        () => completionDataRef.current.completionEnabled && completionDataRef.current.catalog === currentCatalog,
+        scoresFor(completion));
       if (result) {
         const previous = latestCompletion.current;
         latestCompletion.current = completion;
@@ -91,8 +102,8 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       return result;
     };
     const stableCompare = (a: Completion, b: Completion) => {
-      const current = completionDataRef.current;
-      return compareSqlCompletions(a, b, current.tableScores, current.related, current.columnScores, latestCompletion.current);
+      const scores = scoresFor(latestCompletion.current);
+      return compareSqlCompletions(a, b, scores.tables, scores.related, scores.columns, latestCompletion.current);
     };
     return autocompletion({
       override: [stableSource],
@@ -101,7 +112,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       // CodeMirror calls this comparator after its fuzzy score comparison ties.
       compareCompletions: stableCompare,
     });
-  }, []);
+  }, [emptyScores]);
   const configuredDrop = useEffectEvent(() => sqlIdentifierDrop(snapshot));
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | undefined>(undefined);

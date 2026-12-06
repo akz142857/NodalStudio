@@ -50,6 +50,46 @@ pub(crate) async fn open_pool(
         .await
 }
 
+pub(crate) async fn open_existing_pool(
+    path: &Path,
+    schema: &'static str,
+) -> Result<Option<SqlitePool>, sqlx::Error> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .busy_timeout(BUSY_TIMEOUT);
+
+    let mut connection = match options.connect().await {
+        Ok(connection) => connection,
+        Err(_) if !path.exists() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let initialized = async {
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&mut connection)
+            .await?;
+        sqlx::raw_sql(schema).execute(&mut connection).await
+    }
+    .await;
+    let closed = connection.close().await;
+    initialized?;
+    closed?;
+
+    match SqlitePoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(BUSY_TIMEOUT)
+        .connect_with(options.synchronous(SqliteSynchronous::Normal))
+        .await
+    {
+        Ok(pool) => Ok(Some(pool)),
+        Err(_) if !path.exists() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn open_or_rebuild_pool(
     path: &Path,
     schema: &'static str,

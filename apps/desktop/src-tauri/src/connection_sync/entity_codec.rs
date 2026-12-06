@@ -185,6 +185,79 @@ pub(super) fn is_global_note_entity(kind: EntityKind, entity_id: &str) -> bool {
             .is_some()
 }
 
+fn is_removed_global_note_payload(value: &Value) -> bool {
+    value
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.starts_with("note-removed/"))
+}
+
+fn global_note_markdown(value: &Value) -> Option<&str> {
+    value.pointer("/payload/markdown").and_then(Value::as_str)
+}
+
+/// Escalates concurrent Markdown edit vs. soft-removal (`status = "note-removed/..."`)
+/// on a synced global note so a 3-way field merge never silently hides active edits in Trash.
+pub(super) fn escalate_global_note_removal_conflict(
+    kind: EntityKind,
+    entity_id: &str,
+    base: Option<&sync_engine::EntityBaseState>,
+    local: Option<&Value>,
+    changes: &[EntityChange],
+    outcome: MergeOutcome,
+) -> MergeOutcome {
+    if !is_global_note_entity(kind, entity_id) {
+        return outcome;
+    }
+    let MergeOutcome::AutoApply {
+        op: EntityOp::Upsert { .. },
+        remote_rev,
+        remote_hlc,
+        ref remote_device_name,
+        ref merged_parents,
+        ref changed_fields,
+        ..
+    } = outcome
+    else {
+        return outcome;
+    };
+    let Some(local_payload) = local else {
+        return outcome;
+    };
+    let Some(remote_payload) = changes
+        .iter()
+        .find(|change| change.rev_id == remote_rev)
+        .and_then(|change| change.op.payload())
+    else {
+        return outcome;
+    };
+    let base_payload = base.and_then(|state| state.base_payload.as_ref());
+    let local_removed = is_removed_global_note_payload(local_payload);
+    let remote_removed = is_removed_global_note_payload(remote_payload);
+    let base_markdown = base_payload.and_then(global_note_markdown);
+    let local_edited_markdown = global_note_markdown(local_payload) != base_markdown;
+    let remote_edited_markdown = global_note_markdown(remote_payload) != base_markdown;
+    if (remote_removed && !local_removed && local_edited_markdown)
+        || (local_removed && !remote_removed && remote_edited_markdown)
+    {
+        return MergeOutcome::NeedsReview {
+            reason: ReviewReason::Conflict,
+            base: base_payload.cloned(),
+            local: Some(local_payload.clone()),
+            remote: Some(remote_payload.clone()),
+            local_deleted: false,
+            remote_deleted: false,
+            diffs: changed_fields.clone(),
+            remote_rev,
+            remote_hlc,
+            remote_device_name: remote_device_name.clone(),
+            local_rev: base.and_then(|state| state.head_rev_id),
+            merged_parents: merged_parents.clone(),
+        };
+    }
+    outcome
+}
+
 pub(super) fn is_global_note_alias_entity(kind: EntityKind, entity_id: &str) -> bool {
     kind == EntityKind::WorkspaceRecord
         && entity_id

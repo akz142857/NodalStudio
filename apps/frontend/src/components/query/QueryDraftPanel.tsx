@@ -1274,6 +1274,7 @@ export function QueryDraftPanel({
               });
             }}
             onConfirmSend={(turnId, rememberSession) => {
+              if (!aliasesReady) return;
               if (rememberSession) queryAgentStore.setAutoSendApproved(sourceId, true);
               void queryAgentStore.confirmAndSendPreview({ platform, snapshot, sourceId, turnId });
             }}

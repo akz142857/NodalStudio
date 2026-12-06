@@ -30,6 +30,7 @@ export const WorkingSetBridgeContext = createContext<WorkingSetBridge | undefine
 
 const emptyScores: ReadonlyMap<string, number> = new Map();
 const tableScopes = new Map<string, Map<string, WorkingEntry>>();
+const suppressedTableBridges = new Map<string, Set<string>>();
 const fileScopes = new Map<string, Map<string, WorkingEntry>>();
 const listeners = new Set<() => void>();
 let version = 0;
@@ -91,6 +92,7 @@ export function recordWorkingTable(
   neighborKeys?: readonly string[],
 ) {
   if (!sourceId || !tableKey) return;
+  suppressedTableBridges.get(sourceId)?.delete(tableKey);
   const now = Date.now();
   const scopeMap = ensureScope(tableScopes, sourceId);
   bumpEntry(scopeMap, tableKey, 1, now);
@@ -99,11 +101,27 @@ export function recordWorkingTable(
     for (const neighbor of neighborKeys) {
       if (!neighbor || seen.has(neighbor)) continue;
       seen.add(neighbor);
+      if (suppressedTableBridges.get(sourceId)?.has(neighbor)) continue;
       bumpEntry(scopeMap, neighbor, WORKING_SET_NEIGHBOR_WEIGHT, now);
     }
   }
   pruneEntries(scopeMap, now);
   notify();
+}
+
+export function forgetWorkingTable(sourceId: string | undefined, tableKey: string | undefined) {
+  if (!sourceId || !tableKey) return;
+  const scopeMap = tableScopes.get(sourceId);
+  const removed = scopeMap?.delete(tableKey) ?? false;
+  if (scopeMap?.size === 0) tableScopes.delete(sourceId);
+  let suppressed = suppressedTableBridges.get(sourceId);
+  if (!suppressed) {
+    suppressed = new Set<string>();
+    suppressedTableBridges.set(sourceId, suppressed);
+  }
+  const newlySuppressed = !suppressed.has(tableKey);
+  suppressed.add(tableKey);
+  if (removed || newlySuppressed) notify();
 }
 
 export function recordWorkingFile(projectId: string | undefined, filePath: string | undefined) {
@@ -117,16 +135,20 @@ export function recordWorkingFile(projectId: string | undefined, filePath: strin
 
 export function clearWorkingSet(scope?: WorkingSetScope) {
   if (!scope) {
-    if (!tableScopes.size && !fileScopes.size) return;
+    if (!tableScopes.size && !fileScopes.size && !suppressedTableBridges.size) return;
     tableScopes.clear();
+    suppressedTableBridges.clear();
     fileScopes.clear();
     notify();
     return;
   }
-  const removed = scope.type === "database"
-    ? tableScopes.delete(scope.sourceId)
-    : fileScopes.delete(scope.projectId);
-  if (removed) notify();
+  if (scope.type === "database") {
+    const removed = tableScopes.delete(scope.sourceId);
+    const removedSuppressed = suppressedTableBridges.delete(scope.sourceId);
+    if (removed || removedSuppressed) notify();
+    return;
+  }
+  if (fileScopes.delete(scope.projectId)) notify();
 }
 
 export function getWorkingSetTables(
@@ -148,8 +170,9 @@ export function getWorkingSetTables(
     const activeFiles = fileScopes.get(projectId);
     if (activeFiles?.size) {
       const seenBridges = new Set<string>();
+      const suppressed = suppressedTableBridges.get(sourceId);
       for (const link of codeLinks) {
-        if (!link.tableKey || !link.filePath) continue;
+        if (!link.tableKey || !link.filePath || suppressed?.has(link.tableKey)) continue;
         const pairKey = `${link.filePath}\0${link.tableKey}`;
         if (seenBridges.has(pairKey)) continue;
         const fileEntry = activeFiles.get(link.filePath);
@@ -184,8 +207,9 @@ export function getWorkingSetFiles(
     const activeTables = tableScopes.get(sourceId);
     if (activeTables?.size) {
       const seenBridges = new Set<string>();
+      const suppressed = suppressedTableBridges.get(sourceId);
       for (const link of codeLinks) {
-        if (!link.tableKey || !link.filePath) continue;
+        if (!link.tableKey || !link.filePath || suppressed?.has(link.tableKey)) continue;
         const pairKey = `${link.tableKey}\0${link.filePath}`;
         if (seenBridges.has(pairKey)) continue;
         const tableEntry = activeTables.get(link.tableKey);

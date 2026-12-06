@@ -1,5 +1,5 @@
 import { QueryClientContext } from "@tanstack/react-query";
-import { discardPendingAdaptation, LocalAdaptationEnabled, recordAdaptation, serverAdaptation, useAdaptation } from "../platform/local-adaptation";
+import { discardAdaptationForSource, LocalAdaptationEnabled, recordAdaptation, serverAdaptation, useAdaptation } from "../platform/local-adaptation";
 import { useI18n } from "../i18n";
 import type { Translate } from "../i18n/messages";
 import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -559,7 +559,11 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
         deleteSemantics: true,
         removeDatabaseCredential: false,
       });
-      discardPendingAdaptation();
+      const removedIds = [
+        profile.id,
+        ...profiles.filter((item) => item.serverSourceId === profile.id).map((item) => item.id),
+      ];
+      discardAdaptationForSource(removedIds);
       if (queryClient) await queryClient.invalidateQueries({ queryKey: ["personal-search-aliases"] });
       setProfiles((current) => current.filter((item) => item.id !== profile.id));
       setSelectedServer((current) => current?.id === profile.id ? undefined : current);

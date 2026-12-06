@@ -32,7 +32,7 @@ export function AgentPortraitCard({ portraitId, header, active, reduceMotion, po
   const label = portrait ? t(portrait.labelKey) : undefined;
   const field = theme === "circuit" ? t("agentsWorkspace.avatar.field.electricalEngineering")
     : theme === "atelier" ? t("agentsWorkspace.avatar.field.modernArt") : undefined;
-  const foilTheme = theme === "jade" || theme === "circuit" ? theme : undefined;
+  const foilTheme = !portraitOnly && (theme === "jade" || theme === "circuit") ? theme : undefined;
   useCardReveal(card, foilHost, { active, reduceMotion, foilTheme });
 
   return <div ref={card} className="agent-portrait-card" data-theme={theme} data-portrait-only={portraitOnly || undefined}

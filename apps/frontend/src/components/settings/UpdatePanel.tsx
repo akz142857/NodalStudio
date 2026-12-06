@@ -57,6 +57,7 @@ function DirectUpdatePanel({ platform, runtime, app, onCheckForUpdates, managed,
   const [error, setError] = useState("");
   const [operation, setOperation] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const [feedDraft, setFeedDraft] = useState<string>();
   const pending = useRef(false);
   const mounted = useRef(false);
   const lifecycle = useRef(0);
@@ -138,7 +139,27 @@ function DirectUpdatePanel({ platform, runtime, app, onCheckForUpdates, managed,
         <summary>{t("updates.advancedUpdateSettings")}</summary>
         <fieldset className="update-advanced-fields" aria-label={t("updates.advancedUpdateSettings")} disabled={busy || Boolean(managed)}>
           <SelectRow label={t("updates.updateChannel")} value={app.updates.channel} options={[["stable", t("settings.stable")], ["beta", t("updates.beta")]]} onChange={(channel) => void run(() => onSave({ ...app, updates: { ...app.updates, channel: channel as AppSettings["updates"]["channel"] } }))} />
-          <TextRow label={t("updates.updateFeed")} value={app.updates.customFeedUrl ?? ""} placeholder={t("updates.useGitHubReleases")} onChange={(customFeedUrl) => void onSave({ ...app, updates: { ...app.updates, customFeedUrl: customFeedUrl || null } }).catch((e: unknown) => setError(reason(e)))} />
+          <TextRow
+            label={t("updates.updateFeed")}
+            value={feedDraft ?? (app.updates.customFeedUrl ?? "")}
+            placeholder={t("updates.useGitHubReleases")}
+            onChange={setFeedDraft}
+            onBlur={() => {
+              if (feedDraft === undefined) return;
+              const next = feedDraft.trim() || null;
+              setFeedDraft(undefined);
+              if (next === (app.updates.customFeedUrl ?? null)) return;
+              void onSave({ ...app, updates: { ...app.updates, customFeedUrl: next } })
+                .catch((e: unknown) => setError(reason(e)));
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
+              if (event.key === "Escape" && feedDraft !== undefined) {
+                event.stopPropagation();
+                setFeedDraft(undefined);
+              }
+            }}
+          />
           <p className="update-advanced-help">{t("updates.customFeedsMustUseTheSigningKeyTrusted")}</p>
         </fieldset>
       </details>

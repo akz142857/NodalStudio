@@ -153,21 +153,25 @@ export function searchSchema(
   }
 
   const aliasRank = (result: SchemaSearchResult) =>
-    context?.aliasScores?.get(index.byTable.get(result.table)?.id ?? "") ?? 0;
+    context?.scoredAlias && result.alias && normalizeSearchText(result.alias) === context.scoredAlias
+      ? context.aliasScores?.get(index.byTable.get(result.table)?.id ?? "") ?? 0
+      : 0;
   const workingSetRank = (result: SchemaSearchResult) =>
     readWorkingSet(index.byTable.get(result.table)?.id ?? "");
   const rank = (result: SchemaSearchResult) => readScore(index.byTable.get(result.table)?.id ?? "");
-  const compare = (a: SchemaSearchResult, b: SchemaSearchResult) => {
-    if (context?.scoredAlias && a.alias && b.alias) {
-      const aAlias = normalizeSearchText(a.alias);
-      if (aAlias === context.scoredAlias && aAlias === normalizeSearchText(b.alias)) {
-        const aliasDiff = aliasRank(b) - aliasRank(a);
-        if (aliasDiff !== 0) return aliasDiff;
-      }
-    }
+  const compareExactAlias = (a: SchemaSearchResult, b: SchemaSearchResult) => {
+    const aliasDiff = aliasRank(b) - aliasRank(a);
+    if (aliasDiff !== 0) return aliasDiff;
     const workingDiff = workingSetRank(b) - workingSetRank(a);
     if (workingDiff !== 0) return workingDiff;
     return rank(b) - rank(a);
+  };
+  const compare = (a: SchemaSearchResult, b: SchemaSearchResult) => {
+    const workingDiff = workingSetRank(b) - workingSetRank(a);
+    if (workingDiff !== 0) return workingDiff;
+    const rankDiff = rank(b) - rank(a);
+    if (rankDiff !== 0) return rankDiff;
+    return aliasRank(b) - aliasRank(a);
   };
   const compareSemantic = (a: SchemaSearchResult, b: SchemaSearchResult) => {
     const workingDiff = workingSetRank(b) - workingSetRank(a);
@@ -179,7 +183,8 @@ export function searchSchema(
   const hasRankingSignals = Boolean(scores?.size || workingSet?.size || context?.aliasScores?.size);
   return tiers.flatMap((tier, tierIndex) => tierIndex === 5
     ? tier.sort(compareSemantic)
-    : hasRankingSignals ? tier.sort(compare) : tier)
+    : !hasRankingSignals ? tier
+      : tierIndex === 1 ? tier.sort(compareExactAlias) : tier.sort(compare))
     .slice(0, limit)
     .map((result) => result.matchingColumns.length || result.match || result.assetMatch || result.semanticMatch ? result : {
       ...result,

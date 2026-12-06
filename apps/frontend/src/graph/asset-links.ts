@@ -232,6 +232,9 @@ function tokenizeSql(sql: string, databaseType: DatabaseType): SqlToken[] {
       && sql[i] !== "`"
       && !(sql[i] === "-" && sql[i + 1] === "-")
       && !(sql[i] === "/" && sql[i + 1] === "*")
+      && !(databaseType === "postgreSql" && sql[i] === "$")
+      && !(databaseType === "mySql" && sql[i] === "#")
+      && !(databaseType === "sqlite" && sql[i] === "[")
     ) {
       i += 1;
     }

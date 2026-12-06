@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { databaseAdaptation, forgetAdaptation, recordAdaptation, useAdaptation } from "../platform/local-adaptation";
 import { useSemanticRecall } from "../platform/local-semantic";
-import { useWorkingSetTables } from "../platform/working-set";
+import { forgetWorkingTable, useWorkingSetTables } from "../platform/working-set";
 import { normalizeSearchText, objectId, objectLabel } from "../graph/snapshot-search-index";
 import { useAliasesFor, type PersonalAlias, type SavePersonalAlias } from "../platform/search-aliases";
 import type { DatabaseSnapshot, TableDefinition } from "../platform";
@@ -332,7 +332,9 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
       </div> : null}
       {menu && <SchemaObjectMenu x={menu.x} y={menu.y} name={objectLabel(menu.result.table.key)}
         actions={[menu.remove ? { label: t("navigation.removeFrequentTable"), run: () => {
-          if (scope) void forgetAdaptation(scope, objectId(menu.result.table.key)).catch(() => undefined);
+          const key = objectId(menu.result.table.key);
+          forgetWorkingTable(snapshot?.sourceId, key);
+          if (scope) void forgetAdaptation(scope, key).catch(() => undefined);
         } } : { label: t("searchAlias.rememberFor", { value0: objectLabel(menu.result.table.key) }), run: () => void remember(menu.result) }]}
         onClose={(restoreFocus) => {
           if (restoreFocus) {

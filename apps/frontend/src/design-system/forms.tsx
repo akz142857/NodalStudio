@@ -63,8 +63,16 @@ export function NumberRow({ label, value, min, max, unit, onChange }: { label: s
   </label>;
 }
 
-export function TextRow({ label, value, placeholder, readOnly, onChange }: { label: string; value: string; placeholder?: string; readOnly?: boolean; onChange: (value: string) => void }) {
-  return <label className="setting-row"><span><strong>{label}</strong></span><input readOnly={readOnly} type="text" value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} /></label>;
+export function TextRow({ label, value, placeholder, readOnly, onChange, onBlur, onKeyDown }: {
+  label: string;
+  value: string;
+  placeholder?: string;
+  readOnly?: boolean;
+  onChange: (value: string) => void;
+  onBlur?: () => void;
+  onKeyDown?: (event: React.KeyboardEvent<HTMLInputElement>) => void;
+}) {
+  return <label className="setting-row"><span><strong>{label}</strong></span><input readOnly={readOnly} type="text" value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} onBlur={onBlur} onKeyDown={onKeyDown} /></label>;
 }
 
 export function SecretRow({ label, value, configured, onChange, onSave, showSave = true }: { label: string; value: string; configured: boolean; onChange: (value: string) => void; onSave: () => void; showSave?: boolean }) {

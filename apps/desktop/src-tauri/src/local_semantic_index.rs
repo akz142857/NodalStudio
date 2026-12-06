@@ -2131,20 +2131,56 @@ impl CachedScope {
     }
 }
 
+#[derive(Default)]
+struct ScopeCache {
+    entries: HashMap<String, Arc<CachedScope>>,
+    versions: HashMap<String, u64>,
+}
+
+impl ScopeCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        for version in self.versions.values_mut() {
+            *version = version.wrapping_add(1);
+        }
+    }
+
+    fn remove(&mut self, scope: &str) {
+        self.entries.remove(scope);
+        let version = self.versions.entry(scope.to_owned()).or_default();
+        *version = version.wrapping_add(1);
+    }
+
+    fn update(&mut self, scope: String, cached: Option<Arc<CachedScope>>) {
+        let version = self.versions.entry(scope.clone()).or_default();
+        *version = version.wrapping_add(1);
+        if let Some(cached) = cached {
+            self.entries.insert(scope, cached);
+        } else {
+            self.entries.remove(&scope);
+        }
+    }
+
+    fn version(&self, scope: &str) -> u64 {
+        self.versions.get(scope).copied().unwrap_or(0)
+    }
+}
+
 pub(crate) struct LocalSemanticIndex {
     path: PathBuf,
     packs_dir: PathBuf,
     pool: Mutex<Option<SqlitePool>>,
     mutation: Mutex<()>,
-    scopes: RwLock<HashMap<String, Arc<CachedScope>>>,
+    scopes: RwLock<ScopeCache>,
     custom_embedder: Option<Arc<dyn SemanticEmbedder>>,
     neural_embedder: std::sync::RwLock<Option<Arc<LazyNeuralEmbedder>>>,
     lexicon: std::sync::RwLock<Arc<ConceptLexicon>>,
     download_flight: Arc<Mutex<()>>,
     download_state: std::sync::Mutex<PackDownloadState>,
     pack_epoch: AtomicU64,
+    pack_epoch_tx: tokio::sync::watch::Sender<u64>,
     // Bit 0 stores enabled; upper 63 bits store generation.
-    state: AtomicU64,
+    state: Arc<AtomicU64>,
 }
 
 impl LocalSemanticIndex {
@@ -2164,19 +2200,21 @@ impl LocalSemanticIndex {
             }
             None => (ConceptLexicon::builtin(), None),
         };
+        let (pack_epoch_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
             path: cache_dir.join(DB_FILENAME),
             packs_dir,
             pool: Mutex::new(None),
             mutation: Mutex::new(()),
-            scopes: RwLock::new(HashMap::new()),
+            scopes: RwLock::new(ScopeCache::default()),
             custom_embedder: None,
             neural_embedder: std::sync::RwLock::new(neural_embedder),
             lexicon: std::sync::RwLock::new(lexicon),
             download_flight: Arc::new(Mutex::new(())),
             download_state: std::sync::Mutex::new(PackDownloadState::Idle),
             pack_epoch: AtomicU64::new(0),
-            state: AtomicU64::new(pack_state(enabled, 0)),
+            pack_epoch_tx,
+            state: Arc::new(AtomicU64::new(pack_state(enabled, 0))),
         }
     }
 
@@ -2186,19 +2224,21 @@ impl LocalSemanticIndex {
         enabled: bool,
         embedder: Arc<dyn SemanticEmbedder>,
     ) -> Self {
+        let (pack_epoch_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
             path: cache_dir.join(DB_FILENAME),
             packs_dir: cache_dir.join(PACKS_DIR_NAME),
             pool: Mutex::new(None),
             mutation: Mutex::new(()),
-            scopes: RwLock::new(HashMap::new()),
+            scopes: RwLock::new(ScopeCache::default()),
             custom_embedder: Some(embedder),
             neural_embedder: std::sync::RwLock::new(None),
             lexicon: std::sync::RwLock::new(ConceptLexicon::builtin()),
             download_flight: Arc::new(Mutex::new(())),
             download_state: std::sync::Mutex::new(PackDownloadState::Idle),
             pack_epoch: AtomicU64::new(0),
-            state: AtomicU64::new(pack_state(enabled, 0)),
+            pack_epoch_tx,
+            state: Arc::new(AtomicU64::new(pack_state(enabled, 0))),
         }
     }
 
@@ -2309,6 +2349,18 @@ impl LocalSemanticIndex {
         self.pack_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn subscribe_pack_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.pack_epoch_tx.subscribe()
+    }
+
+    fn bump_pack_epoch(&self) {
+        let next = self
+            .pack_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.pack_epoch_tx.send_replace(next);
+    }
+
     pub(crate) fn try_acquire_download_flight(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         Arc::clone(&self.download_flight).try_lock_owned().ok()
     }
@@ -2369,7 +2421,7 @@ impl LocalSemanticIndex {
     pub(crate) async fn uninstall_pack(&self) -> Result<SemanticIndexStatus, sqlx::Error> {
         {
             let _guard = self.lock().await;
-            self.pack_epoch.fetch_add(1, Ordering::AcqRel);
+            self.bump_pack_epoch();
             self.bump_generation();
             self.scopes.write().await.clear();
             self.swap_neural_embedder(None);
@@ -2392,7 +2444,7 @@ impl LocalSemanticIndex {
     /// (including any uninstall marker) for factory reset.
     pub(crate) async fn factory_reset(&self) -> Result<u64, sqlx::Error> {
         let _guard = self.lock().await;
-        self.pack_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_pack_epoch();
         self.bump_generation();
         self.scopes.write().await.clear();
         self.swap_neural_embedder(None);
@@ -2422,6 +2474,19 @@ impl LocalSemanticIndex {
         let pool = local_sqlite_cache::open_or_rebuild_pool(&self.path, CACHE_SCHEMA).await?;
         *guard = Some(pool.clone());
         Ok(pool)
+    }
+
+    async fn try_open_existing(&self) -> Result<Option<SqlitePool>, sqlx::Error> {
+        let mut guard = self.pool.lock().await;
+        if let Some(pool) = guard.as_ref() {
+            return Ok(Some(pool.clone()));
+        }
+        let Some(pool) = local_sqlite_cache::open_existing_pool(&self.path, CACHE_SCHEMA).await?
+        else {
+            return Ok(None);
+        };
+        *guard = Some(pool.clone());
+        Ok(Some(pool))
     }
 
     async fn try_open_without_rebuild(&self) -> Result<SqlitePool, sqlx::Error> {
@@ -2483,6 +2548,8 @@ impl LocalSemanticIndex {
             })
             .is_ok();
         if changed && !enabled {
+            self.bump_pack_epoch();
+            self.set_download_state(PackDownloadState::Idle);
             self.scopes.write().await.clear();
             self.unload_active_neural();
         }
@@ -2546,30 +2613,30 @@ impl LocalSemanticIndex {
             SemanticPackSource::Builtin
         };
         let (pack_state, download_progress) = match download_state {
-            PackDownloadState::Downloading { progress } => {
+            PackDownloadState::Downloading { progress }
+                if enabled && !self.is_uninstalled_marked() =>
+            {
                 (SemanticPackState::Downloading, Some(progress))
             }
-            PackDownloadState::Idle if has_downloaded => (SemanticPackState::Ready, None),
-            PackDownloadState::Idle if self.is_uninstalled_marked() || !enabled => {
+            _ if has_downloaded => (SemanticPackState::Ready, None),
+            _ if !enabled || self.is_uninstalled_marked() => {
                 (SemanticPackState::NotInstalled, None)
+            }
+            PackDownloadState::Downloading { progress } => {
+                (SemanticPackState::Downloading, Some(progress))
             }
             PackDownloadState::Idle | PackDownloadState::Fallback => {
                 (SemanticPackState::BuiltinFallback, None)
             }
         };
         let storage_bytes = self.storage_bytes().await;
-        let has_store = self.has_pool().await || self.path.exists();
-        let indexed_tables = if has_store {
-            if let Ok(pool) = self.try_open_without_rebuild().await {
-                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM semantic_table_vectors")
-                    .fetch_one(&pool)
-                    .await
-                    .ok()
-                    .and_then(|count| u64::try_from(count).ok())
-                    .unwrap_or(0)
-            } else {
-                0
-            }
+        let indexed_tables = if let Ok(Some(pool)) = self.try_open_existing().await {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM semantic_table_vectors")
+                .fetch_one(&pool)
+                .await
+                .ok()
+                .and_then(|count| u64::try_from(count).ok())
+                .unwrap_or(0)
         } else {
             0
         };
@@ -2597,10 +2664,9 @@ impl LocalSemanticIndex {
         expected_dims: usize,
         generation: u64,
     ) -> Result<Option<Arc<CachedScope>>, sqlx::Error> {
-        if !self.has_pool().await && !self.path.exists() {
+        let Some(pool) = self.try_open_existing().await? else {
             return Ok(None);
-        }
-        let pool = self.pool().await?;
+        };
         let rows: Vec<(String, i64, Vec<u8>, String, String)> = sqlx::query_as(
             "SELECT table_key, dimensions, vector_blob, terms_json, concepts_json
              FROM semantic_table_vectors
@@ -2641,6 +2707,7 @@ impl LocalSemanticIndex {
         ))))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn sync(
         &self,
         store: &LocalSnapshotStore,
@@ -2663,10 +2730,6 @@ impl LocalSemanticIndex {
 
         let table_docs = collect_table_documents(store, &snapshot).await?;
 
-        let _guard = self.lock().await;
-        if self.generation() != Some(generation) {
-            return Ok(SemanticSyncResult::default());
-        }
         let lexicon = self.active_lexicon();
         let neural = if self.custom_embedder.is_none() {
             self.active_neural()
@@ -2675,7 +2738,76 @@ impl LocalSemanticIndex {
         };
         let model_id = self.effective_model_id(&lexicon, neural.as_deref());
         let expected_dims = self.embedder_dimensions_for(neural.as_deref());
-        if table_docs.is_empty() && !self.has_pool().await && !self.path.exists() {
+
+        let existing: HashMap<String, (String, String)> = if let Ok(Some(pool)) =
+            self.try_open_existing().await
+        {
+            let existing_rows: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT table_key, model_id, fingerprint FROM semantic_table_vectors WHERE scope_key = ?",
+                )
+                .bind(&scope_key)
+                .fetch_all(&pool)
+                .await
+                .map_err(|_| "Unable to read existing semantic index entries.".to_owned())?;
+            existing_rows
+                .into_iter()
+                .map(|(table_key, existing_model, fp)| (table_key, (existing_model, fp)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        if table_docs.is_empty() && existing.is_empty() {
+            return Ok(SemanticSyncResult::default());
+        }
+
+        let mut current_keys = HashSet::with_capacity(table_docs.len());
+        let mut skipped_tables = 0_u64;
+        let mut pending_docs: Vec<(String, String, String)> = Vec::new();
+
+        for (table_key, doc_text) in table_docs {
+            let fingerprint = sha256(format!("{model_id}:{expected_dims}\0{doc_text}"));
+            current_keys.insert(table_key.clone());
+
+            if existing
+                .get(&table_key)
+                .is_some_and(|(m, fp)| m == &model_id && fp == &fingerprint)
+            {
+                skipped_tables += 1;
+                continue;
+            }
+            pending_docs.push((table_key, doc_text, fingerprint));
+        }
+
+        // Compute embeddings outside `self.mutation` so settings updates, deletes, or uninstall
+        // do not stall behind CPU BERT inference.
+        let Some(encoded_rows) = self
+            .encode_pending_docs(pending_docs, expected_dims, &lexicon, neural, generation)
+            .await?
+        else {
+            return Ok(SemanticSyncResult::default());
+        };
+
+        let _guard = self.lock().await;
+        if self.generation() != Some(generation) {
+            return Ok(SemanticSyncResult::default());
+        }
+        let current_lexicon = self.active_lexicon();
+        let current_neural = if self.custom_embedder.is_none() {
+            self.active_neural()
+        } else {
+            None
+        };
+        if self.effective_model_id(&current_lexicon, current_neural.as_deref()) != model_id
+            || self.embedder_dimensions_for(current_neural.as_deref()) != expected_dims
+        {
+            return Ok(SemanticSyncResult::default());
+        }
+        if encoded_rows.is_empty()
+            && current_keys.is_empty()
+            && !self.has_pool().await
+            && !self.path.exists()
+        {
             return Ok(SemanticSyncResult::default());
         }
 
@@ -2688,22 +2820,19 @@ impl LocalSemanticIndex {
                 &pool,
                 &scope_key,
                 &model_id,
-                expected_dims,
-                &lexicon,
-                neural,
-                table_docs,
+                encoded_rows,
+                &current_keys,
+                skipped_tables,
             )
             .await?;
 
         if result.indexed_tables > 0 || result.removed_tables > 0 {
-            if let Ok(Some(cached)) = self
+            let cached = self
                 .load_scope_from_db(&scope_key, &model_id, expected_dims, generation)
                 .await
-            {
-                self.scopes.write().await.insert(scope_key, cached);
-            } else {
-                self.scopes.write().await.remove(&scope_key);
-            }
+                .ok()
+                .flatten();
+            self.scopes.write().await.update(scope_key, cached);
         }
         Ok(result)
     }
@@ -2743,12 +2872,17 @@ impl LocalSemanticIndex {
         expected_dims: usize,
         lexicon: &Arc<ConceptLexicon>,
         neural: Option<Arc<LazyNeuralEmbedder>>,
-    ) -> Result<Vec<EncodedTableRow>, String> {
+        generation: u64,
+    ) -> Result<Option<Vec<EncodedTableRow>>, String> {
         if let Some(neural_embedder) = neural {
             let lexicon_clone = Arc::clone(lexicon);
+            let state = Arc::clone(&self.state);
             tokio::task::spawn_blocking(move || {
                 let mut rows = Vec::with_capacity(pending_docs.len());
                 for (table_key, doc_text, fingerprint) in pending_docs {
+                    if unpack_generation(state.load(Ordering::Acquire)) != Some(generation) {
+                        return Ok(None);
+                    }
                     let vector = neural_embedder.embed_document(&doc_text)?;
                     rows.push(Self::build_encoded_row(
                         table_key,
@@ -2759,13 +2893,16 @@ impl LocalSemanticIndex {
                         &lexicon_clone,
                     )?);
                 }
-                Ok::<_, String>(rows)
+                Ok::<_, String>(Some(rows))
             })
             .await
             .map_err(|_| "Local neural indexing task aborted.".to_owned())?
         } else {
             let mut rows = Vec::with_capacity(pending_docs.len());
             for (table_key, doc_text, fingerprint) in pending_docs {
+                if self.generation() != Some(generation) {
+                    return Ok(None);
+                }
                 let vector = self.embed_text_non_neural(&doc_text, lexicon);
                 rows.push(Self::build_encoded_row(
                     table_key,
@@ -2776,56 +2913,25 @@ impl LocalSemanticIndex {
                     lexicon,
                 )?);
             }
-            Ok(rows)
+            Ok(Some(rows))
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn apply_sync_transaction(
         &self,
         pool: &SqlitePool,
         scope_key: &str,
         model_id: &str,
-        expected_dims: usize,
-        lexicon: &Arc<ConceptLexicon>,
-        neural: Option<Arc<LazyNeuralEmbedder>>,
-        table_docs: Vec<(String, String)>,
+        encoded_rows: Vec<EncodedTableRow>,
+        current_keys: &HashSet<String>,
+        skipped_tables: u64,
     ) -> Result<SemanticSyncResult, String> {
-        let existing_rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT table_key, model_id, fingerprint FROM semantic_table_vectors WHERE scope_key = ?",
-        )
-        .bind(scope_key)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| "Unable to read existing semantic index entries.".to_owned())?;
-
-        let existing: HashMap<String, (String, String)> = existing_rows
-            .into_iter()
-            .map(|(table_key, existing_model, fp)| (table_key, (existing_model, fp)))
-            .collect();
-
-        let mut current_keys = HashSet::with_capacity(table_docs.len());
-        let mut skipped_tables = 0_u64;
-        let mut pending_docs: Vec<(String, String, String)> = Vec::new();
-
-        for (table_key, doc_text) in table_docs {
-            let fingerprint = sha256(format!("{model_id}:{expected_dims}\0{doc_text}"));
-            current_keys.insert(table_key.clone());
-
-            if existing
-                .get(&table_key)
-                .is_some_and(|(m, fp)| m == model_id && fp == &fingerprint)
-            {
-                skipped_tables += 1;
-                continue;
-            }
-            pending_docs.push((table_key, doc_text, fingerprint));
-        }
-
-        // Compute embeddings off Tokio async worker threads when using the neural model.
-        let encoded_rows = self
-            .encode_pending_docs(pending_docs, expected_dims, lexicon, neural)
-            .await?;
+        let existing_keys: Vec<String> =
+            sqlx::query_scalar("SELECT table_key FROM semantic_table_vectors WHERE scope_key = ?")
+                .bind(scope_key)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| "Unable to read existing semantic index entries.".to_owned())?;
 
         let now = chrono::Utc::now().timestamp_millis();
         let mut tx = pool
@@ -2874,13 +2980,13 @@ impl LocalSemanticIndex {
             indexed_tables += 1;
         }
 
-        for old_key in existing.keys() {
-            if !current_keys.contains(old_key) {
+        for old_key in existing_keys {
+            if !current_keys.contains(&old_key) {
                 removed_tables += sqlx::query(
                     "DELETE FROM semantic_table_vectors WHERE scope_key = ? AND table_key = ?",
                 )
                 .bind(scope_key)
-                .bind(old_key)
+                .bind(&old_key)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| "Unable to prune removed semantic table entry.".to_owned())?
@@ -2943,16 +3049,17 @@ impl LocalSemanticIndex {
         started: Instant,
         timeout: Duration,
     ) -> Option<Arc<CachedScope>> {
-        if let Some(scope) = self
-            .scopes
-            .read()
-            .await
-            .get(scope_key)
-            .filter(|scope| scope.model_id == model_id && scope.generation == generation)
-            .cloned()
-        {
-            return Some(scope);
-        }
+        let scope_version = {
+            let cache = self.scopes.read().await;
+            if let Some(scope) = cache
+                .entries
+                .get(scope_key)
+                .filter(|scope| scope.model_id == model_id && scope.generation == generation)
+            {
+                return Some(Arc::clone(scope));
+            }
+            cache.version(scope_key)
+        };
         let remaining = timeout.checked_sub(started.elapsed())?;
         let loaded = tokio::time::timeout(
             remaining,
@@ -2961,11 +3068,13 @@ impl LocalSemanticIndex {
         .await
         .ok()?
         .ok()??;
-        if self.generation() == Some(generation) && !loaded.entries.is_empty() {
-            self.scopes
-                .write()
-                .await
-                .insert(scope_key.to_owned(), Arc::clone(&loaded));
+        if !loaded.entries.is_empty() {
+            let mut cache = self.scopes.write().await;
+            if self.generation() == Some(generation) && cache.version(scope_key) == scope_version {
+                cache
+                    .entries
+                    .insert(scope_key.to_owned(), Arc::clone(&loaded));
+            }
         }
         Some(loaded)
     }
@@ -4282,7 +4391,7 @@ mod tests {
             "expected builtin fallback recall after reload_pack before resync, got {fallback_hits:?}"
         );
         assert!(
-            index.scopes.read().await.is_empty(),
+            index.scopes.read().await.entries.is_empty(),
             "must NOT cache an empty CachedScope for the new unindexed model"
         );
 
@@ -4316,10 +4425,31 @@ mod tests {
             "expected recall hits after resync under new model, got {after_hits:?}"
         );
         let cached = index.scopes.read().await;
-        assert_eq!(cached.len(), 1);
+        assert_eq!(cached.entries.len(), 1);
         assert_eq!(
-            cached.values().next().unwrap().model_id,
+            cached.entries.values().next().unwrap().model_id,
             "downloaded-pack-v2"
         );
+    }
+
+    #[tokio::test]
+    async fn status_and_uninstall_preserve_not_installed_and_do_not_recreate_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = LocalSemanticIndex::new(dir.path(), true);
+        assert!(!index.path.exists());
+        let initial = index.status().await;
+        assert_eq!(initial.indexed_tables, 0);
+        assert!(!index.path.exists());
+
+        index.set_download_state(PackDownloadState::Fallback);
+        let after_uninstall = index.uninstall_pack().await.unwrap();
+        assert_eq!(after_uninstall.pack_state, SemanticPackState::NotInstalled);
+        assert!(!index.path.exists());
+
+        // Even if a stale fallback state were set after uninstall, status must still report NotInstalled.
+        index.set_download_state(PackDownloadState::Fallback);
+        let status = index.status().await;
+        assert_eq!(status.pack_state, SemanticPackState::NotInstalled);
+        assert!(!index.path.exists());
     }
 }

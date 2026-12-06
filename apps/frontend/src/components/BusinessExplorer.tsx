@@ -1,5 +1,5 @@
 import { databaseAdaptation, useAdaptation } from "../platform/local-adaptation";
-import { matchingPersonalAliases, redactPersonalAliasText, useAliasesFor, type PersonalAlias } from "../platform/search-aliases";
+import { matchingPersonalAliases, redactPersonalAliasText, useAliasesStateFor, type PersonalAlias } from "../platform/search-aliases";
 import { localDiscoveryOrder } from "../graph/personalized-discovery";
 import { useI18n, useEventTranslator } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -62,7 +62,7 @@ function ExplorerSession({ snapshot, semantics, settings, platform, desktop, ini
   }))), [snapshot]);
   const root = tables.find((table) => objectId(table.key) === rootId);
   const target = tables.find((table) => objectId(table.key) === targetId);
-  const aliases = useAliasesFor(snapshot.sourceId, latest);
+  const { records: aliases, ready: aliasesReady } = useAliasesStateFor(snapshot.sourceId, latest);
   const { scores } = useAdaptation(databaseAdaptation(snapshot.sourceId), "table", undefined, latest);
   const publicCandidates = useMemo(() => discoverTables(snapshot, searched ? question : "", semantics.domainGroups, !!settings.source?.ai.includeComments, localDomain, terms, settings.source?.ai.includeConfirmedSemantics ? semantics.knowledge : []), [snapshot, searched, question, semantics.domainGroups, settings.source?.ai.includeComments, localDomain, terms, settings.source?.ai.includeConfirmedSemantics, semantics.knowledge]);
   const domainKeys = localDomain ? new Set(domains.find((domain) => domain.id === localDomain)?.tableKeys.map(objectId)) : undefined;
@@ -141,7 +141,7 @@ function ExplorerSession({ snapshot, semantics, settings, platform, desktop, ini
           {latestError ? <p role="alert">{latestError}</p> : null}
           {needsScope ? <p>{bt("business.rankingAndPathExplanationNeedOneHopWithAnExplicit")} <button type="button" onClick={onOpenSettings}>{bt("business.changeAISettings")}</button></p> : null}
           {!canStep ? <p>{operation === "rank" ? bt("business.runLocalSearchBeforeRankingCandidates") : bt("business.selectTwoTablesWithAKnownPathBeforeExplaining")}</p> : null}
-          {canStep && !needsScope ? <DiscoveryAssistant platform={platform} snapshot={snapshot} settings={settings} input={input} binding={JSON.stringify([localDomain, terms, depth, rootId, targetId, semantics.domainGroups, semantics.logicalRelationships, semantics.knowledge, aliasTerms.map((a) => `${a.recordKey}:${a.normalizedAlias}:${a.enabled ? 1 : 0}`).sort()])} available={desktop && latest} onApplyTerms={(next) => { setTerms(next); setSearched(true); setLimit(5); }} onLocate={onLocate} onOpenSettings={onOpenSettings} /> : null}
+          {canStep && !needsScope ? <DiscoveryAssistant platform={platform} snapshot={snapshot} settings={settings} input={input} binding={JSON.stringify([localDomain, terms, depth, rootId, targetId, semantics.domainGroups, semantics.logicalRelationships, semantics.knowledge, aliasTerms.map((a) => `${a.recordKey}:${a.normalizedAlias}:${a.enabled ? 1 : 0}`).sort()])} available={desktop && latest && aliasesReady} onApplyTerms={(next) => { setTerms(next); setSearched(true); setLimit(5); }} onLocate={onLocate} onOpenSettings={onOpenSettings} /> : null}
           {publicCandidates.length > 100 && operation === "rank" ? <p>{bt("business.onlyTheFirst100LocalCandidatesAreSubmittedFor")}</p> : null}
         </section>
       </details>

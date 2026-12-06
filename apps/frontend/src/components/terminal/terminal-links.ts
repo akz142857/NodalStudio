@@ -106,6 +106,7 @@ export function attachTerminalLinks(
   function reset() {
     press = undefined;
     pointer = undefined;
+    explicit = undefined;
     modifierHeld = false;
     paint();
   }
@@ -149,8 +150,12 @@ export function attachTerminalLinks(
     });
   }
 
-  const updates = [term.onScroll(scheduleRefresh), term.onResize(scheduleRefresh), term.onWriteParsed(scheduleRefresh),
-    term.buffer.onBufferChange(() => { explicit = undefined; paint(); scheduleRefresh(); })];
+  const updates = [
+    term.onScroll(scheduleRefresh),
+    term.onResize(() => { explicit = undefined; paint(); scheduleRefresh(); }),
+    term.onWriteParsed(scheduleRefresh),
+    term.buffer.onBufferChange(() => { explicit = undefined; paint(); scheduleRefresh(); }),
+  ];
   host.addEventListener("mousemove", move, true);
   host.addEventListener("mousedown", down, true);
   host.addEventListener("mouseleave", reset);

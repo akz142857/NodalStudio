@@ -121,7 +121,8 @@ export function useGlobalNote(enabled: boolean) {
   const [removalError, setRemovalError] = useState<"remove" | "undo">();
   const [removed, setRemoved] = useState<RemovedNote[]>([]);
 
-  const list = useQuery({ queryKey: noteListQueryKey, queryFn: listGlobalNotes, enabled: enabled && open });
+  const hasDraft = [...pages.values()].some((page) => Boolean(page.draft));
+  const list = useQuery({ queryKey: noteListQueryKey, queryFn: listGlobalNotes, enabled: enabled && (open || hasDraft) });
   const trash = useQuery({ queryKey: removedNoteListQueryKey, queryFn: listRemovedGlobalNotes, enabled: enabled && open, retry: false });
   const notes = list.data ?? initialNotes;
   const slot = list.data?.some((note) => note.id === selectedSlot) === false ? notes[0]?.id ?? "first" : selectedSlot;

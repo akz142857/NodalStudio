@@ -2445,6 +2445,8 @@ export function App() {
               queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId }) });
               clearSavedQueries(sourceId);
               clearWorkingSet({ type: "database", sourceId });
+              resetSemanticSyncState(sourceId);
+              notifySemanticStatusChanged();
               clearQuerySessionsForSource(sourceId);
               workbenchStore.getState().removeSource(sourceId);
               setSavedQueryCatalog((catalog) => catalog?.sourceId === sourceId ? undefined : catalog);

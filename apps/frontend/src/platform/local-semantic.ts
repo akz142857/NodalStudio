@@ -245,12 +245,21 @@ export async function getSemanticIndexStatus(): Promise<SemanticIndexStatus> {
   }
 }
 
+export function invalidateSemanticIndex() {
+  resetSemanticSyncState();
+  bumpSemanticModelRevision();
+}
+
 export async function clearSemanticIndex(): Promise<SemanticIndexStatus> {
   resetSemanticSyncState();
-  if (!isTauri()) return defaultStatus();
+  if (!isTauri()) {
+    bumpSemanticModelRevision();
+    return defaultStatus();
+  }
   const status = await invoke<Partial<SemanticIndexStatus>>("semantic_index_clear");
   resetSemanticSyncState();
   const normalized = observeSemanticStatus(status);
+  bumpSemanticModelRevision();
   notifySemanticStatusChanged();
   return normalized;
 }
@@ -295,7 +304,11 @@ export function useSemanticRecall(
   useEffect(() => {
     if (!enabled || !sourceId || !snapshotId) return;
     const bump = () => setRefreshTick((tick) => tick + 1);
-    const unsubModel = subscribeSemanticModelRevision(bump);
+    const onModelChanged = () => {
+      setState({ key: "", hits: emptyHits });
+      bump();
+    };
+    const unsubModel = subscribeSemanticModelRevision(onModelChanged);
     const onSync = (syncedSourceId: string, syncedSnapshotId: string) => {
       if (syncedSourceId === sourceId && syncedSnapshotId === snapshotId) bump();
     };

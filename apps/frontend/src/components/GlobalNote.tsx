@@ -267,6 +267,25 @@ export function GlobalNote({ note }: {
     document.getElementById(moreId)?.focus({ preventScroll: true });
   }
 
+  const wasFullscreen = useRef(false);
+  useLayoutEffect(() => {
+    const entered = note.open && fullscreen && !wasFullscreen.current;
+    wasFullscreen.current = note.open && fullscreen;
+    if (!entered) return;
+    const container = panel.current;
+    if (!container || container.hidden) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && container.contains(active)) return;
+    const target = showTrash
+      ? trashTitle.current
+      : previewing
+        ? preview.current
+        : ready
+          ? editor.current
+          : null;
+    (target ?? container).focus({ preventScroll: true });
+  }, [fullscreen, note.open, previewing, ready, showTrash]);
+
   function changeFullscreen(next: boolean) {
     if (!next) document.getElementById(moreId)?.focus({ preventScroll: true });
     setFullscreen(next);

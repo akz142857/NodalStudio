@@ -11,6 +11,20 @@ pub(super) enum LocalPathKind {
     Directory,
 }
 
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 pub(super) fn resolve_path(raw: &str, cwd: Option<&Path>, home: &Path) -> Option<PathBuf> {
     if raw.is_empty() || raw.len() > 8192 || raw.chars().any(char::is_control) {
         return None;
@@ -30,7 +44,7 @@ pub(super) fn resolve_path(raw: &str, cwd: Option<&Path>, home: &Path) -> Option
     } else {
         cwd.filter(|path| path.is_absolute())?.join(path)
     };
-    absolute.canonicalize().ok()
+    absolute.canonicalize().ok().map(normalize_canonical_path)
 }
 
 pub(super) fn path_kind(path: &Path) -> Option<LocalPathKind> {
@@ -53,28 +67,54 @@ pub(super) fn path_kind(path: &Path) -> Option<LocalPathKind> {
     })
 }
 
+fn should_reveal_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "action"
+            | "app"
+            | "applescript"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "command"
+            | "cpl"
+            | "desktop"
+            | "exe"
+            | "fileloc"
+            | "hta"
+            | "inetloc"
+            | "jar"
+            | "js"
+            | "jse"
+            | "lnk"
+            | "msc"
+            | "msi"
+            | "pif"
+            | "pkg"
+            | "ps1"
+            | "reg"
+            | "scpt"
+            | "scr"
+            | "terminal"
+            | "url"
+            | "vbe"
+            | "vbs"
+            | "webloc"
+            | "workflow"
+            | "wsf"
+            | "wsh"
+    )
+}
+
 pub(super) fn open_path(path: &Path, kind: LocalPathKind) -> Result<(), String> {
+    let normalized = normalize_canonical_path(path.to_path_buf());
+    let path = normalized.as_path();
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let reveal = matches!(
-        extension.as_str(),
-        "app"
-            | "command"
-            | "desktop"
-            | "lnk"
-            | "url"
-            | "webloc"
-            | "exe"
-            | "com"
-            | "bat"
-            | "cmd"
-            | "msi"
-            | "scr"
-            | "ps1"
-    );
+    let reveal = should_reveal_extension(&extension);
     #[cfg(unix)]
     let reveal = reveal
         || (kind == LocalPathKind::File
@@ -106,8 +146,13 @@ pub(super) fn open_path(path: &Path, kind: LocalPathKind) -> Result<(), String> 
 
     #[cfg(target_os = "windows")]
     let result = if reveal {
+        use std::os::windows::process::CommandExt;
+        let display = path.to_string_lossy();
+        if display.contains('"') {
+            return Err("Invalid local path.".to_owned());
+        }
         Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format!("/select,\"{display}\""))
             .status()
     } else if kind == LocalPathKind::Directory {
         Command::new("explorer.exe").arg(path).status()
@@ -175,5 +220,11 @@ mod tests {
             resolve_path("file://remote.example/report.html", Some(&cwd), home.path()).is_none()
         );
         assert!(resolve_path("missing.md", Some(&cwd), home.path()).is_none());
+        assert!(super::should_reveal_extension("js"));
+        assert!(super::should_reveal_extension("vbs"));
+        assert!(super::should_reveal_extension("hta"));
+        assert!(super::should_reveal_extension("pkg"));
+        assert!(super::should_reveal_extension("terminal"));
+        assert!(!super::should_reveal_extension("md"));
     }
 }
