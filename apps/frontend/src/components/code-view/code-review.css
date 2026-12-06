@@ -90,9 +90,10 @@
   grid-template-columns: var(--code-activity-width) min(var(--code-sidebar-width), max(var(--code-sidebar-min-width), 44%)) 1px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
+  transition: grid-template-columns var(--ds-motion-panel) var(--ds-ease-apple);
 }
 
-.code-review-workspace[data-sidebar="closed"] { grid-template-columns: var(--code-activity-width) minmax(0, 1fr); }
+.code-review-workspace[data-sidebar="closed"] { grid-template-columns: var(--code-activity-width) 0px 0px minmax(0, 1fr); }
 
 .code-review-activity {
   position: relative;
@@ -180,7 +181,7 @@
 
 .code-review > .code-review-detail { flex: 1 1 0; }
 
-.code-review-workspace[data-sidebar="closed"] .code-review-detail { grid-column: 2; }
+.code-review-workspace[data-sidebar="closed"] .code-review-detail { grid-column: 4; }
 
 .code-review-sidebar-controls {
   flex-shrink: 0;
@@ -1850,6 +1851,7 @@
   flex: 0 0 5px;
   background: var(--ds-separator);
   touch-action: none;
+  transition: background-color var(--ds-motion-fast) var(--ds-ease-out);
 }
 .code-panel-divider[aria-orientation="vertical"] { cursor: col-resize; }
 .code-panel-divider[aria-orientation="horizontal"] { cursor: row-resize; }
@@ -2711,11 +2713,14 @@
     grid-template-rows: minmax(95px, 31%) minmax(0, 1fr);
   }
 
-  .code-review-workspace[data-sidebar="closed"] { grid-template-rows: minmax(0, 1fr); }
+  .code-review-workspace[data-sidebar="closed"] {
+    grid-template-columns: var(--code-activity-width) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
   .code-review-workspace > .sidebar-rail { display: none; }
   .code-review-sidebar { grid-row: 1; border-bottom: 1px solid var(--ds-separator); }
   .code-review-detail { grid-column: 2; grid-row: 2; }
-  .code-review-workspace[data-sidebar="closed"] .code-review-detail { grid-row: 1; }
+  .code-review-workspace[data-sidebar="closed"] .code-review-detail { grid-column: 2; grid-row: 1; }
   .code-review-sidebar-controls { padding: 5px 8px; }
   .code-review-header { padding-inline: 7px; }
   .code-review-reading-status { gap: 4px; }

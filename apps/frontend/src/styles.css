@@ -1,6 +1,7 @@
 /* Global stylesheet entry; section order is cascade order. */
 @import "./design-system/tokens.css";
 @import "./design-system/controls.css";
+@import "./design-system/motion.css";
 @import "./styles/base.css";
 @import "./styles/app-shell.css";
 @import "./styles/connections.css";

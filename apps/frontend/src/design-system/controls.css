@@ -52,10 +52,13 @@
   background: var(--ds-control);
   font-weight: var(--ds-weight-medium);
   cursor: pointer;
-  transition: background-color var(--ds-motion-fast), border-color var(--ds-motion-fast);
+  transition:
+    background-color var(--ds-motion-fast) var(--ds-ease-out),
+    border-color var(--ds-motion-fast) var(--ds-ease-out),
+    transform var(--ds-motion-fast) var(--ds-ease-out);
 }
 .ds-surface :where(button):hover:not(:disabled) { background: var(--ds-hover); }
-.ds-surface :where(button):active:not(:disabled) { background: var(--ds-selected-control); }
+.ds-surface :where(button):active:not(:disabled) { background: var(--ds-selected-control); transform: scale(0.985); }
 .ds-surface :where(button, input, select, textarea):disabled { opacity: .5; cursor: default; }
 .ds-surface .ds-primary { border-color: var(--ds-accent-fill); color: var(--ds-on-accent); background: var(--ds-accent-fill); }
 .ds-surface .ds-primary:hover:not(:disabled) { border-color: var(--ds-accent-hover); background: var(--ds-accent-hover); }
@@ -83,7 +86,9 @@
   border-radius: 50%;
   background: var(--ds-tertiary);
   box-shadow: var(--ds-shadow);
-  transition: transform var(--ds-motion-fast);
+  transition:
+    transform var(--ds-motion-ui) var(--ds-ease-spring),
+    background-color var(--ds-motion-fast) var(--ds-ease-out);
 }
 .ds-surface .ds-switch:checked { border-color: var(--ds-accent-fill); background: var(--ds-accent-fill); }
 .ds-surface .ds-switch:checked::before { transform: translateX(12px); background: var(--ds-on-accent); }

@@ -61,10 +61,10 @@
 .query-page .query-result-resizer { flex-basis: 8px; background: var(--ds-sidebar); }
 .query-page .query-result-resizer span { top: 3px; left: calc(50% - 16px); right: auto; width: 32px; height: 2px; border-radius: var(--ds-radius-small); background: var(--ds-secondary); }
 .query-page .query-result-resizer:hover span { background: var(--ds-accent); }
-.query-page .query-output { flex: 0 1 var(--query-output-height); height: var(--query-output-height); max-height: calc(100% - 205px); grid-template: 46px minmax(0, 1fr) / minmax(0, 1fr); border-top: 1px solid var(--ds-separator); }
+.query-page .query-output { flex: 0 1 var(--query-output-height); height: var(--query-output-height); max-height: calc(100% - 205px); grid-template: 46px minmax(0, 1fr) / minmax(0, 1fr); border-top: 1px solid var(--ds-separator); transition: flex-basis var(--ds-motion-panel) var(--ds-ease-apple), height var(--ds-motion-panel) var(--ds-ease-apple); }
 .query-output-toolbar { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 12px; background: var(--ds-sidebar); border-bottom: 1px solid var(--ds-separator); }
 .query-output-tabs { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; padding: 2px; overflow-x: auto; scrollbar-width: none; border-radius: var(--ds-radius-control); background: var(--ds-subtle); }
-.query-output-tabs button { display: flex; align-items: center; gap: 5px; padding: 4px 9px; border: 0; border-radius: var(--ds-radius-control); font: inherit; font-size: var(--ds-text-control); font-weight: 500; color: var(--ds-secondary); background: transparent; white-space: nowrap; }
+.query-output-tabs button { display: flex; align-items: center; gap: 5px; padding: 4px 9px; border: 0; border-radius: var(--ds-radius-control); font: inherit; font-size: var(--ds-text-control); font-weight: 500; color: var(--ds-secondary); background: transparent; white-space: nowrap; transition: background-color var(--ds-motion-fast) var(--ds-ease-out), color var(--ds-motion-fast) var(--ds-ease-out), box-shadow var(--ds-motion-fast) var(--ds-ease-out); }
 .query-output-tabs button:hover { color: var(--ds-text); }
 .query-output-tabs button[aria-selected="true"] { color: var(--ds-text); background: var(--ds-selected-control); box-shadow: var(--ds-selection-underline), var(--ds-shadow); }
 .query-tab-count { font-size: var(--ds-text-caption); font-variant-numeric: tabular-nums; opacity: .8; }
@@ -77,7 +77,7 @@
 .query-pane-actions .query-add-to-canvas:hover { background: var(--ds-hover); border-color: color-mix(in srgb, var(--ds-accent) 45%, var(--ds-border)); }
 .query-pane-actions .query-add-to-canvas:active { background: var(--ds-active); }
 .query-pane-actions .query-add-to-canvas svg { width: 14px; height: 14px; flex: none; color: var(--ds-accent); }
-.query-collapse-icon { display: flex; transform: rotate(180deg); }
+.query-collapse-icon { display: flex; transform: rotate(180deg); transition: transform var(--ds-motion-panel) var(--ds-ease-apple); }
 .query-collapse-icon[data-collapsed] { transform: none; }
 .query-page[data-focus-output] .query-input-pane, .query-page[data-focus-output] .query-editor-heading, .query-page[data-focus-output] .query-result-resizer { display: none; }
 .query-page[data-focus-output] .query-output { flex: 1 1 0; max-height: none; }
@@ -130,7 +130,7 @@
 .query-input-pane > div { height: 100%; min-height: 0; }
 .query-input-pane > [hidden] { display: none; }
 .query-input-tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--ds-radius-control); background: var(--ds-subtle); }
-.query-input-tabs button { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border: 0; border-radius: var(--ds-radius-control); font: inherit; font-size: var(--ds-text-control); font-weight: 500; background: transparent; color: var(--ds-secondary); white-space: nowrap; }
+.query-input-tabs button { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border: 0; border-radius: var(--ds-radius-control); font: inherit; font-size: var(--ds-text-control); font-weight: 500; background: transparent; color: var(--ds-secondary); white-space: nowrap; transition: background-color var(--ds-motion-fast) var(--ds-ease-out), color var(--ds-motion-fast) var(--ds-ease-out), box-shadow var(--ds-motion-fast) var(--ds-ease-out); }
 .query-input-tabs button[aria-selected="true"] { color: var(--ds-text); background: var(--ds-selected-control); box-shadow: var(--ds-selection-underline), var(--ds-shadow); }
 .query-input-tabs button:hover { color: var(--ds-text); }
 .query-input-tabs svg { width: 14px; height: 14px; }

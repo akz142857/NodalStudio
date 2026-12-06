@@ -25,10 +25,10 @@
 .canvas-command-popover, .canvas-command-popover button { box-sizing: border-box; }
 .canvas-command-bar, .canvas-command-restore { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; width: fit-content; max-width: 100%; padding: 5px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-dialog); background: var(--ds-surface); box-shadow: var(--ds-shadow-floating); pointer-events: auto; }
 .canvas-command-bar { background: var(--ds-glass-fill); border-color: var(--ds-glass-edge); -webkit-backdrop-filter: var(--ds-glass-filter); backdrop-filter: var(--ds-glass-filter); }
-.canvas-command-dock button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 6px 9px; border: 0; border-radius: var(--ds-radius-control); font: inherit; line-height: 1.3; color: var(--ds-text); background: transparent; cursor: pointer; }
+.canvas-command-dock button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 6px 9px; border: 0; border-radius: var(--ds-radius-control); font: inherit; line-height: 1.3; color: var(--ds-text); background: transparent; cursor: pointer; transition: background-color var(--ds-motion-fast) var(--ds-ease-out), color var(--ds-motion-fast) var(--ds-ease-out), transform var(--ds-motion-fast) var(--ds-ease-out); }
 .canvas-command-dock .canvas-selection-tools button { border: 0; background: transparent; padding: 6px 9px; border-radius: var(--ds-radius-control); }
 .canvas-command-dock button:hover:not(:disabled) { background: var(--ds-hover); }
-.canvas-command-dock button:active:not(:disabled) { background: var(--ds-selected-control); }
+.canvas-command-dock button:active:not(:disabled) { background: var(--ds-selected-control); transform: scale(0.96); }
 .canvas-command-dock button[aria-expanded="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
 .canvas-command-dock .canvas-command-box-select { white-space: nowrap; }
 .canvas-command-dock .canvas-command-box-select[aria-pressed="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
@@ -48,7 +48,7 @@
 .canvas-command-dock[data-panel-side="below"] .canvas-command-popover { top: calc(100% + 8px); bottom: auto; }
 .canvas-command-popover header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 0 5px 6px; border-bottom: 1px solid var(--ds-separator); margin-bottom: 4px; }
 .canvas-command-popover header strong { font-weight: 500; }
-.canvas-command-popover header button svg { transform: rotate(180deg); }
+.canvas-command-popover header button svg { transform: rotate(180deg); transition: transform var(--ds-motion-ui) var(--ds-ease-apple); }
 .canvas-command-dock[data-panel-side="below"] .canvas-command-popover header button svg { transform: none; }
 .canvas-command-section-label, .canvas-command-popover .diagram-selected-count { display: block; padding: 8px 9px 4px; color: var(--ds-secondary); font-size: var(--ds-text-caption); font-weight: 400; }
 .canvas-command-popover .canvas-command-row, .canvas-command-popover .diagram-layout-tools > button, .canvas-command-popover .diagram-ask-agent, .canvas-command-popover .workspace-clear-selection, .canvas-command-popover .diagram-toolbar-menu > button { width: 100%; justify-content: flex-start; text-align: left; }

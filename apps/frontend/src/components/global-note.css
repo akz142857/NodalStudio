@@ -15,11 +15,12 @@
 
 .global-note-panel[hidden] { display: none; }
 .global-note-panel:not([hidden]) {
-  animation: global-note-appear var(--ds-motion-fast) cubic-bezier(.2, .75, .25, 1);
+  transform-origin: top right;
+  animation: global-note-appear var(--ds-motion-ui) var(--ds-ease-apple);
 }
 
 @keyframes global-note-appear {
-  from { opacity: 0; transform: translateY(-4px); }
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
 }
 
 .global-note-panel:focus { outline: none; }

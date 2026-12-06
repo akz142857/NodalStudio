@@ -278,7 +278,7 @@
   height: 12px;
   color: var(--ds-tertiary);
   transform: rotate(0deg);
-  transition: transform 140ms ease;
+  transition: transform var(--ds-motion-ui) var(--ds-ease-apple);
 }
 
 .tree-twisty[data-open] {

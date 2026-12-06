@@ -775,6 +775,11 @@
   grid-template-columns:
     minmax(0, var(--left-sidebar-width, 322px)) 1px minmax(240px, 1fr) 1px
     minmax(0, var(--right-sidebar-width, 280px));
+  transition: grid-template-columns var(--ds-motion-panel) var(--ds-ease-apple);
+}
+
+.workspace[data-code-workspace] {
+  transition: none;
 }
 @container app-shell (max-width: 930px) {
   .workspace {
@@ -840,6 +845,7 @@
   min-width: 0;
   border: 0;
   background: var(--ds-separator);
+  transition: background-color var(--ds-motion-fast) var(--ds-ease-out);
 }
 
 .sidebar-rail-left {
@@ -882,6 +888,14 @@
   color: var(--ds-tertiary);
   background: transparent;
   cursor: pointer;
+  transition:
+    color var(--ds-motion-fast) var(--ds-ease-out),
+    background-color var(--ds-motion-fast) var(--ds-ease-out),
+    transform var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+.header-sidebar-toggle:active {
+  transform: translateY(-50%) scale(0.94);
 }
 
 .header-sidebar-toggle-left {
