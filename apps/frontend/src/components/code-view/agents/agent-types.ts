@@ -22,6 +22,43 @@ export type AgentRunMode = "model_api" | "native_agent";
 export type AgentNativeTool = "codex" | "claude_code" | "antigravity" | "opencode";
 export type AgentCreatedBy = "system" | "user" | "lead_suggestion";
 
+export type AgentReasoningEffort =
+  | "default"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export type AgentCliSandboxMode =
+  | "inherit"
+  | "plan_readonly"
+  | "workspace_write"
+  | "full_access";
+
+export interface AgentRuntimeConfig {
+  /** True when this role inherits workspace/global default tool + model + effort + fast. */
+  useWorkspaceDefault?: boolean;
+  /** Model ID or alias; null/undefined uses the engine's default model. */
+  model?: string | null;
+  /** Reasoning/thinking effort level; "default" omits the CLI flag. */
+  reasoningEffort?: AgentReasoningEffort;
+  /** Fast / priority execution mode toggle. */
+  fastMode?: boolean;
+  /** Local CLI file/command sandbox policy; "inherit" follows workspace default. */
+  cliSandbox?: AgentCliSandboxMode;
+}
+
+export interface AgentWorkspaceDefaults {
+  nativeTool: AgentNativeTool;
+  model: string | null;
+  reasoningEffort: AgentReasoningEffort;
+  fastMode: boolean;
+  cliSandbox: Exclude<AgentCliSandboxMode, "inherit">;
+  updatedAt?: string;
+}
+
 export type AgentAvatarPortraitId =
   | "taoist-brows"
   | "origami-sage"
@@ -82,6 +119,7 @@ export interface AgentRoleRecord {
   connectionId: string | null;
   model: string | null;
   nativeTool: AgentNativeTool | null;
+  runtime?: AgentRuntimeConfig;
   avatarId?: AgentAvatarPortraitId;
   presetKey?: AgentPresetKey;
   pinned?: boolean;
@@ -185,6 +223,9 @@ export interface AgentRunRecord {
   connectionName: string | null;
   provider: AgentProviderKind | null;
   model: string | null;
+  reasoningEffort?: AgentReasoningEffort | null;
+  fastMode?: boolean;
+  cliSandbox?: AgentCliSandboxMode | null;
   endpointHost: string | null;
   baseCommit: string | null;
   targetCommit: string | null;

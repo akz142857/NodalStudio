@@ -2711,6 +2711,7 @@ pub fn run() {
                 commands::agent_models::send_agent_chat_completion,
                 commands::agent_models::cancel_agent_chat_request,
                 commands::agent_tools::detect_native_agent_tools,
+                commands::agent_tools::list_native_agent_models,
                 commands::agent_tools::launch_native_agent_tool,
                 commands::agent_cli_driver::run_agent_cli_turn,
                 commands::agent_cli_driver::cancel_agent_cli_turn,

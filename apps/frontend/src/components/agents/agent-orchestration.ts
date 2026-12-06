@@ -2,6 +2,7 @@ import type { Translate } from "../../i18n";
 import type {
   AgentNativeTool,
   AgentRoleRecord,
+  AgentWorkspaceDefaults,
 } from "../code-view/agents/agent-types";
 import { LEAD_AGENT_ID } from "../code-view/agents/agent-types";
 import type {
@@ -16,6 +17,7 @@ import type {
   VerifiedCriterion,
 } from "../../platform/agent-cli-driver";
 import type { NativeAgentToolStatus } from "../../platform/agent-tools";
+import { resolveEffectiveAgentRuntime } from "./model-picker/engine-capabilities";
 
 export interface RoleCapabilitySpec {
   defaultReadOnly: boolean;
@@ -46,6 +48,7 @@ export function buildOrchestratorTurnConfig(params: {
   sessions: readonly AgentRoleRecord[];
   nativeTools: readonly NativeAgentToolStatus[];
   defaultNativeTool: AgentNativeTool;
+  workspaceDefaults?: AgentWorkspaceDefaults | null;
   providerSessionIdBySession: Record<string, string>;
   sessionScopeKey: (sessionId: string) => string;
   orchestratorMode: OrchestratorMode;
@@ -57,9 +60,17 @@ export function buildOrchestratorTurnConfig(params: {
   for (const status of params.nativeTools) {
     availabilityByTool.set(status.id, status.available);
   }
+  const effectiveDefaults: AgentWorkspaceDefaults = params.workspaceDefaults ?? {
+    nativeTool: params.defaultNativeTool,
+    model: null,
+    reasoningEffort: "default",
+    fastMode: false,
+    cliSandbox: "workspace_write",
+  };
 
   const roster: OrchestratorRosterMember[] = params.sessions.map((session) => {
-    const tool = session.nativeTool ?? params.defaultNativeTool;
+    const resolved = resolveEffectiveAgentRuntime(session, effectiveDefaults, params.defaultNativeTool);
+    const tool = resolved.tool;
     const caps = deriveRoleCapabilities(session);
     const toolInstalled = availabilityByTool.get(tool) ?? true;
     const sessionToolKey = `${params.sessionScopeKey(session.id)}:${tool}`;
@@ -70,6 +81,10 @@ export function buildOrchestratorTurnConfig(params: {
       mandate: session.mandate ?? null,
       isLead: session.id === LEAD_AGENT_ID || session.isLead === true,
       nativeTool: tool,
+      model: resolved.model,
+      reasoningEffort: resolved.reasoningEffort !== "default" ? resolved.reasoningEffort : null,
+      fastMode: resolved.fastMode,
+      cliSandbox: resolved.rawCliSandbox !== "inherit" ? resolved.rawCliSandbox : null,
       toolInstalled,
       providerSessionId: params.providerSessionIdBySession[sessionToolKey] ?? null,
       defaultReadOnly: caps.defaultReadOnly,

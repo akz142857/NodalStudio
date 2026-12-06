@@ -10,7 +10,9 @@ import {
   type AgentRoleKey,
   type AgentRoleRecord,
   type AgentRunRecord,
+  type AgentRuntimeConfig,
   type AgentTaskRecord,
+  type AgentWorkspaceDefaults,
 } from "./agent-types";
 
 export const AGENT_RECORDS_CHANGED_EVENT = "nodalstudio:agent-records-changed";
@@ -21,12 +23,95 @@ const memoryConnections = new Map<string, AgentConnectionRecord>();
 const memoryRoles = new Map<string, Map<string, AgentRoleRecord>>();
 const memoryTasks = new Map<string, Map<string, AgentTaskRecord>>();
 const memoryRuns = new Map<string, Map<string, AgentRunRecord>>();
+const memoryWorkspaceDefaults = new Map<string, AgentWorkspaceDefaults>();
 
 export function resetInMemoryAgentStoreForTests(): void {
   memoryConnections.clear();
   memoryRoles.clear();
   memoryTasks.clear();
   memoryRuns.clear();
+  memoryWorkspaceDefaults.clear();
+}
+
+function sanitizeRuntimeConfig(runtime?: AgentRuntimeConfig): AgentRuntimeConfig | undefined {
+  if (!runtime) return undefined;
+  const next: AgentRuntimeConfig = {};
+  if (runtime.useWorkspaceDefault !== undefined) {
+    next.useWorkspaceDefault = Boolean(runtime.useWorkspaceDefault);
+  }
+  if (runtime.model !== undefined) {
+    const trimmed = typeof runtime.model === "string" ? runtime.model.trim() : "";
+    next.model = trimmed || null;
+  }
+  if (runtime.reasoningEffort && runtime.reasoningEffort !== "default") {
+    next.reasoningEffort = runtime.reasoningEffort;
+  } else if (runtime.reasoningEffort === "default") {
+    next.reasoningEffort = "default";
+  }
+  if (runtime.fastMode !== undefined) {
+    next.fastMode = Boolean(runtime.fastMode);
+  }
+  if (runtime.cliSandbox) {
+    next.cliSandbox = runtime.cliSandbox;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+const WORKSPACE_DEFAULTS_RECORD_KEY = "agent.workspaceDefaults";
+
+export async function getAgentWorkspaceDefaults(
+  scopeKey = "global",
+): Promise<AgentWorkspaceDefaults | null> {
+  const key = scopeKey.trim() || "global";
+  if (!isDesktopRecordStoreAvailable()) {
+    return memoryWorkspaceDefaults.get(key) ?? null;
+  }
+  const records = await listWorkspaceRecords("user_preference", key);
+  const found = records.find((r) => r.recordKey === WORKSPACE_DEFAULTS_RECORD_KEY);
+  if (!found) return null;
+  try {
+    const parsed = JSON.parse(found.payloadJson) as AgentWorkspaceDefaults;
+    if (parsed && typeof parsed.nativeTool === "string") {
+      return {
+        nativeTool: parsed.nativeTool,
+        model: typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : null,
+        reasoningEffort: parsed.reasoningEffort ?? "default",
+        fastMode: Boolean(parsed.fastMode),
+        cliSandbox: parsed.cliSandbox ?? "workspace_write",
+        updatedAt: parsed.updatedAt,
+      };
+    }
+  } catch {
+    // Ignore malformed record.
+  }
+  return null;
+}
+
+export async function saveAgentWorkspaceDefaults(
+  defaults: AgentWorkspaceDefaults,
+  scopeKey = "global",
+): Promise<void> {
+  const key = scopeKey.trim() || "global";
+  const sanitized: AgentWorkspaceDefaults = {
+    nativeTool: defaults.nativeTool,
+    model: defaults.model?.trim() || null,
+    reasoningEffort: defaults.reasoningEffort ?? "default",
+    fastMode: Boolean(defaults.fastMode),
+    cliSandbox: defaults.cliSandbox ?? "workspace_write",
+    updatedAt: new Date().toISOString(),
+  };
+  if (!isDesktopRecordStoreAvailable()) {
+    memoryWorkspaceDefaults.set(key, sanitized);
+    notifyAgentRecordsChanged();
+    return;
+  }
+  await upsertWorkspaceRecord({
+    entityType: "user_preference",
+    scopeKey: key,
+    recordKey: WORKSPACE_DEFAULTS_RECORD_KEY,
+    payloadJson: JSON.stringify(sanitized),
+  });
+  notifyAgentRecordsChanged();
 }
 
 function notifyAgentRecordsChanged(): void {
@@ -208,6 +293,7 @@ export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
     connectionId: role.connectionId ?? null,
     model: role.model?.trim() || null,
     nativeTool: role.nativeTool ?? null,
+    ...(sanitizeRuntimeConfig(role.runtime) ? { runtime: sanitizeRuntimeConfig(role.runtime) } : {}),
     ...(role.avatarId ? { avatarId: role.avatarId } : {}),
     ...(role.presetKey ? { presetKey: role.presetKey } : {}),
     ...(role.pinned !== undefined ? { pinned: role.pinned } : isLead ? { pinned: true } : {}),

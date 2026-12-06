@@ -1,5 +1,9 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AgentNativeTool } from "../components/code-view/agents/agent-types";
+import type {
+  AgentCliSandboxMode,
+  AgentNativeTool,
+  AgentReasoningEffort,
+} from "../components/code-view/agents/agent-types";
 import { invoke } from "./desktop-invoke";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
@@ -14,6 +18,10 @@ export interface OrchestratorRosterMember {
   mandate?: string | null;
   isLead: boolean;
   nativeTool: AgentNativeTool | null;
+  model?: string | null;
+  reasoningEffort?: AgentReasoningEffort | null;
+  fastMode?: boolean;
+  cliSandbox?: AgentCliSandboxMode | null;
   toolInstalled: boolean;
   providerSessionId?: string | null;
   defaultReadOnly: boolean;
@@ -164,6 +172,10 @@ export interface RunAgentCliTurnInput {
   prompt: string;
   providerSessionId?: string | null;
   sandboxMode?: "read_only" | "workspace_write" | null;
+  model?: string | null;
+  reasoningEffort?: AgentReasoningEffort | null;
+  fastMode?: boolean;
+  cliSandbox?: AgentCliSandboxMode | null;
   orchestration?: OrchestratorTurnConfig | null;
   attachedDatabaseSourceId?: string | null;
 }

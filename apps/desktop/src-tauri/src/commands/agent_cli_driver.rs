@@ -127,6 +127,14 @@ pub(crate) struct RunAgentCliTurnInput {
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
+    #[serde(default)]
+    pub cli_sandbox: Option<String>,
+    #[serde(default)]
     pub orchestration: Option<OrchestratorTurnConfig>,
     #[serde(default)]
     pub attached_database_source_id: Option<Uuid>,
@@ -240,10 +248,75 @@ pub(crate) fn validate_provider_session_id(raw: &str) -> Result<&str, String> {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) fn validate_cli_model_id(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SESSION_ID_LEN {
+        return Err("invalid_input::Invalid model ID length.".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("invalid_input::Model ID cannot start with '-'.".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-' | '/' | '@'))
+    {
+        return Err("invalid_input::Model ID contains unsupported characters.".into());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) fn normalize_reasoning_effort(
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "default" => Ok(None),
+        "minimal" => Ok(Some("minimal")),
+        "low" => Ok(Some("low")),
+        "medium" => Ok(Some("medium")),
+        "high" => Ok(Some("high")),
+        "xhigh" => Ok(Some("xhigh")),
+        "max" => Ok(Some("max")),
+        _ => Err(format!(
+            "invalid_input::Unsupported reasoning effort: {val}"
+        )),
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) fn normalize_cli_sandbox(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "inherit" | "default" => Ok(None),
+        "plan_readonly" | "read_only" | "read-only" => Ok(Some("plan_readonly")),
+        "workspace_write" | "workspace-write" => Ok(Some("workspace_write")),
+        "full_access" | "danger-full-access" => Ok(Some("full_access")),
+        _ => Err(format!(
+            "invalid_input::Unsupported CLI sandbox mode: {val}"
+        )),
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CliRuntimeLaunchOptions {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub fast_mode: bool,
+    pub cli_sandbox: Option<String>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Debug, Default)]
 pub(crate) struct CliLaunchExtras {
     pub read_only: bool,
     pub mcp_endpoint: Option<ScopedMcpEndpoint>,
+    pub runtime: CliRuntimeLaunchOptions,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -330,6 +403,12 @@ pub(crate) fn prepare_cli_launch(
         Some(raw) if !raw.trim().is_empty() => Some(validate_provider_session_id(raw)?),
         _ => None,
     };
+    let validated_model = match extras.runtime.model.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_cli_model_id(raw)?),
+        _ => None,
+    };
+    let validated_effort = normalize_reasoning_effort(extras.runtime.reasoning_effort.as_deref())?;
+    let validated_sandbox = normalize_cli_sandbox(extras.runtime.cli_sandbox.as_deref())?;
     let mut args: Vec<String> = Vec::new();
     let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut temp_files: Vec<tempfile::NamedTempFile> = Vec::new();
@@ -345,6 +424,20 @@ pub(crate) fn prepare_cli_launch(
                 "stream-json".into(),
                 "--verbose".into(),
             ]);
+            if let Some(model) = validated_model {
+                args.extend(["--model".into(), model.into()]);
+            }
+            if let Some(effort) = validated_effort {
+                let claude_effort = match effort {
+                    "minimal" => "low",
+                    "xhigh" => "max",
+                    other => other,
+                };
+                args.extend(["--effort".into(), claude_effort.into()]);
+            }
+            if extras.runtime.fast_mode {
+                extra_env.push(("CLAUDE_CODE_FAST_MODE".into(), "1".into()));
+            }
             if extras.read_only {
                 args.extend([
                     "--permission-mode".into(),
@@ -352,6 +445,24 @@ pub(crate) fn prepare_cli_launch(
                     "--disallowedTools".into(),
                     "Edit,Write,NotebookEdit".into(),
                 ]);
+            } else if let Some(sandbox) = validated_sandbox {
+                match sandbox {
+                    "plan_readonly" => {
+                        args.extend([
+                            "--permission-mode".into(),
+                            "plan".into(),
+                            "--disallowedTools".into(),
+                            "Edit,Write,NotebookEdit".into(),
+                        ]);
+                    }
+                    "workspace_write" => {
+                        args.extend(["--permission-mode".into(), "acceptEdits".into()]);
+                    }
+                    "full_access" => {
+                        args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+                    }
+                    _ => {}
+                }
             }
             if let Some(ref mcp) = extras.mcp_endpoint {
                 let cfg = serde_json::json!({
@@ -382,8 +493,25 @@ pub(crate) fn prepare_cli_launch(
         AgentNativeToolKind::Codex => {
             args.push("exec".into());
             let mut codex_overrides: Vec<String> = Vec::new();
+            if let Some(model) = validated_model {
+                codex_overrides.push(format!("model=\"{model}\""));
+            }
+            if let Some(effort) = validated_effort {
+                let codex_effort = if effort == "max" { "xhigh" } else { effort };
+                codex_overrides.push(format!("model_reasoning_effort=\"{codex_effort}\""));
+            }
+            if extras.runtime.fast_mode {
+                codex_overrides.push("service_tier=\"fast\"".into());
+            }
             if extras.read_only {
                 codex_overrides.push("sandbox_mode=\"read-only\"".into());
+            } else if let Some(sandbox) = validated_sandbox {
+                let mapped = match sandbox {
+                    "plan_readonly" => "read-only",
+                    "full_access" => "danger-full-access",
+                    _ => "workspace-write",
+                };
+                codex_overrides.push(format!("sandbox_mode=\"{mapped}\""));
             }
             if let Some(ref mcp) = extras.mcp_endpoint {
                 codex_overrides.push(format!(
@@ -416,6 +544,12 @@ pub(crate) fn prepare_cli_launch(
         }
         AgentNativeToolKind::Opencode => {
             args.extend(["run".into(), "--format".into(), "json".into()]);
+            if let Some(model) = validated_model {
+                args.extend(["-m".into(), model.into()]);
+            }
+            if let Some(effort) = validated_effort {
+                args.extend(["--variant".into(), effort.into()]);
+            }
             if let Some(ref mcp) = extras.mcp_endpoint {
                 let cfg = serde_json::json!({
                     "mcp": {
@@ -439,6 +573,9 @@ pub(crate) fn prepare_cli_launch(
         }
         AgentNativeToolKind::Antigravity => {
             args.extend(["--output-format".into(), "stream-json".into()]);
+            if let Some(model) = validated_model {
+                args.extend(["--model".into(), model.into()]);
+            }
             if let Some(ref mcp) = extras.mcp_endpoint {
                 let cfg = serde_json::json!({
                     "mcpServers": {
@@ -940,6 +1077,7 @@ pub(crate) async fn execute_cli_turn_internal(
     prompt: String,
     provider_session_id: Option<String>,
     sandbox_mode: Option<String>,
+    runtime: CliRuntimeLaunchOptions,
     mcp_endpoint: Option<ScopedMcpEndpoint>,
     attached_database_source_id: Option<Uuid>,
 ) -> Result<AgentCliTurnResult, String> {
@@ -968,6 +1106,7 @@ pub(crate) async fn execute_cli_turn_internal(
     let extras = CliLaunchExtras {
         read_only: matches!(sandbox_mode.as_deref(), Some("read_only" | "read-only")),
         mcp_endpoint,
+        runtime,
     };
     let prepared = prepare_cli_launch(
         tool,
@@ -1160,6 +1299,10 @@ pub(crate) async fn run_agent_cli_turn(
             &input.prompt,
             &input.provider_session_id,
             &input.sandbox_mode,
+            &input.model,
+            &input.reasoning_effort,
+            &input.fast_mode,
+            &input.cli_sandbox,
             &input.orchestration,
             &input.attached_database_source_id,
         );
@@ -1203,6 +1346,12 @@ pub(crate) async fn run_agent_cli_turn(
             effective_prompt,
             input.provider_session_id,
             effective_sandbox,
+            CliRuntimeLaunchOptions {
+                model: input.model,
+                reasoning_effort: input.reasoning_effort,
+                fast_mode: input.fast_mode.unwrap_or(false),
+                cli_sandbox: input.cli_sandbox,
+            },
             mcp_endpoint,
             input.attached_database_source_id,
         )
@@ -1724,6 +1873,7 @@ mod tests {
         let readonly_extras = CliLaunchExtras {
             read_only: true,
             mcp_endpoint: Some(endpoint.clone()),
+            ..CliLaunchExtras::default()
         };
 
         let codex =
@@ -1781,6 +1931,7 @@ mod tests {
         let writable_extras = CliLaunchExtras {
             read_only: false,
             mcp_endpoint: Some(endpoint),
+            ..CliLaunchExtras::default()
         };
         let agy = prepare_cli_launch(
             AgentNativeToolKind::Antigravity,
@@ -2042,5 +2193,94 @@ mod tests {
                 read_preview_image_data_uri_in_root(dir.path(), "escape.png").unwrap_err();
             assert!(sym_err.starts_with("permission_denied::"));
         }
+    }
+
+    #[test]
+    fn runtime_options_inject_clean_flags_and_preserve_readonly_override() {
+        // Default runtime options inject zero extra flags (byte-identical to baseline).
+        let base_codex = build_cli_args(AgentNativeToolKind::Codex, "hello", None).unwrap();
+        let default_codex = prepare_cli_launch(
+            AgentNativeToolKind::Codex,
+            "hello",
+            None,
+            &CliLaunchExtras {
+                runtime: CliRuntimeLaunchOptions {
+                    model: None,
+                    reasoning_effort: Some("default".into()),
+                    fast_mode: false,
+                    cli_sandbox: Some("inherit".into()),
+                },
+                ..CliLaunchExtras::default()
+            },
+        )
+        .unwrap()
+        .args;
+        assert_eq!(base_codex, default_codex);
+
+        // Codex explicit model + xhigh + fast + workspace_write
+        let codex = prepare_cli_launch(
+            AgentNativeToolKind::Codex,
+            "fix bug",
+            None,
+            &CliLaunchExtras {
+                runtime: CliRuntimeLaunchOptions {
+                    model: Some("gpt-5.4".into()),
+                    reasoning_effort: Some("xhigh".into()),
+                    fast_mode: true,
+                    cli_sandbox: Some("workspace_write".into()),
+                },
+                ..CliLaunchExtras::default()
+            },
+        )
+        .unwrap();
+        assert!(codex.args.iter().any(|a| a == "model=\"gpt-5.4\""));
+        assert!(
+            codex
+                .args
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"xhigh\"")
+        );
+        assert!(codex.args.iter().any(|a| a == "service_tier=\"fast\""));
+        assert!(
+            codex
+                .args
+                .iter()
+                .any(|a| a == "sandbox_mode=\"workspace-write\"")
+        );
+
+        // Orchestrator read_only ALWAYS overrides full_access (Fail-Closed).
+        let claude_ro = prepare_cli_launch(
+            AgentNativeToolKind::ClaudeCode,
+            "verify",
+            None,
+            &CliLaunchExtras {
+                read_only: true,
+                runtime: CliRuntimeLaunchOptions {
+                    model: Some("opus".into()),
+                    reasoning_effort: Some("high".into()),
+                    fast_mode: true,
+                    cli_sandbox: Some("full_access".into()),
+                },
+                ..CliLaunchExtras::default()
+            },
+        )
+        .unwrap();
+        assert!(claude_ro.args.contains(&"--model".to_string()));
+        assert!(claude_ro.args.contains(&"opus".to_string()));
+        assert!(claude_ro.args.contains(&"--effort".to_string()));
+        assert!(claude_ro.args.contains(&"high".to_string()));
+        assert!(claude_ro.args.contains(&"plan".to_string()));
+        assert!(!claude_ro.args.contains(&"bypassPermissions".to_string()));
+        assert!(
+            claude_ro
+                .extra_env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_FAST_MODE" && v == "1")
+        );
+
+        // Reject unsafe model IDs starting with '-' or containing shell chars.
+        assert!(validate_cli_model_id("--malicious").is_err());
+        assert!(validate_cli_model_id("gpt-5.4;rm -rf /").is_err());
+        assert!(validate_cli_model_id("anthropic/claude-sonnet-4-6").is_ok());
     }
 }

@@ -78,6 +78,8 @@ import { normalizeSearchText, objectId as searchTableId, snapshotSearchIndex } f
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
 import { aliasQueryKey, deletePersonalAlias, savePersonalAlias, SearchAliasesContext, matchingPersonalAliases, usePersonalAliases, type PersonalAlias, type SavePersonalAlias } from "./platform/search-aliases";
 import { createSchemaSearchStore, DeferredSearchQuery } from "./components/schema-search-store";
+import { createAgentPresenceStore } from "./components/agents/agent-presence-store";
+import { TopbarAgentHub, type TopbarAgentContextChip } from "./components/agents/TopbarAgentHub";
 import { domainMembershipAddition } from "./graph/table-selection";
 import { collectModelTableChanges, modelTableKey } from "./graph/model-table-changes";
 import { getPlatform } from "./platform";
@@ -232,6 +234,7 @@ export function App() {
   const [ontologyReviewSelection, setOntologyReviewSelection] = useState<{ sourceId: string; id: string }>();
   const [changesView, setChangesView] = useState<"list" | "diagram">("list");
   const [searchStore] = useState(createSchemaSearchStore);
+  const [agentPresenceStore] = useState(createAgentPresenceStore);
   const { setQuery, setOpen: setSearchOpen } = searchStore.getState();
   const [relationshipSearch, setRelationshipSearch] = useState<{ snapshot: DatabaseSnapshot; mode: ViewMode; table: TableDefinition; question: string; privateAliases?: readonly PersonalAlias[] }>();
   const [explainRequest, setExplainRequest] = useState(0);
@@ -2348,7 +2351,7 @@ export function App() {
             })}` };
           })}
         />
-        {mode === "terminal" || mode === "agents" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search">
+        {mode === "terminal" || mode === "agents" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search" data-mode="code">
           <ActionIcon name="search" />
           <button ref={codeSearchAnchor} type="button" className="code-toolbar-search" aria-haspopup="dialog"
             aria-keyshortcuts={`${appleKeyboard ? "Meta" : "Control"}+P`}
@@ -2367,6 +2370,43 @@ export function App() {
             setAliasDialog({ snapshot, term });
           } : undefined} /></LocalAdaptationEnabled.Provider>}
         <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")}>
+          {runtime.data?.kind === "desktop" ? (
+            <>
+              <TopbarAgentHub
+                store={agentPresenceStore}
+                inAgentsMode={mode === "agents"}
+                compact={mode !== "code" && mode !== "terminal" && mode !== "agents"}
+                contextChips={((): TopbarAgentContextChip[] => {
+                  const chips: TopbarAgentContextChip[] = [];
+                  if ((mode === "explore" || mode === "database") && selectedTable) {
+                    const tableRef = `${selectedTable.key.schema}.${selectedTable.key.name}`;
+                    chips.push({
+                      id: `table:${tableRef}`,
+                      label: t("agentsWorkspace.topbarHub.quickDispatchContextTable", { name: tableRef }),
+                      promptPrefix: `[Context Table: ${tableRef}]`,
+                    });
+                  }
+                  return chips;
+                })()}
+                onOpenAgentsWorkspace={() => switchWorkspace("agents")}
+                onDispatchFallback={({ prompt, switchToAgents }) => {
+                  setAgentsMounted(true);
+                  const source = mode === "database"
+                    ? "database"
+                    : mode === "code"
+                      ? "code-comments"
+                      : mode === "terminal"
+                        ? "terminal-output"
+                        : "model";
+                  setAgentPromptRequest({ id: Date.now(), source, prompt });
+                  if (switchToAgents) {
+                    switchWorkspace("agents");
+                  }
+                }}
+              />
+              <span className="topbar-agent-hub-divider" aria-hidden="true" />
+            </>
+          ) : null}
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && hasGlobalReadOnlyApi ? (
             <GlobalReadOnlyControl
               status={globalReadOnlyStatus}
@@ -2908,6 +2948,8 @@ export function App() {
                 onConsumePromptRequest={(id) =>
                   setAgentPromptRequest((current) => (current?.id === id ? undefined : current))
                 }
+                presenceStore={agentPresenceStore}
+                onSwitchToAgentsMode={() => switchWorkspace("agents")}
               />
             </Suspense>
             </LocalAdaptationEnabled.Provider>

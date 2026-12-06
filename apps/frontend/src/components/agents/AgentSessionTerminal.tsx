@@ -14,7 +14,11 @@ import { stripTerminalControlChars } from "./renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
-import { buildInteractiveCliCommand, TOOL_CLI_COMMAND } from "./agent-cli-command";
+import {
+  buildInteractiveCliCommand,
+  TOOL_CLI_COMMAND,
+  type InteractiveCliRuntimeOptions,
+} from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
@@ -64,6 +68,7 @@ export function AgentSessionTerminal({
   codeNavigation,
   pendingInject,
   providerSessionId = null,
+  runtime = null,
   canInjectContext = false,
   onInjectContext,
   onStatusChange,
@@ -80,6 +85,7 @@ export function AgentSessionTerminal({
   codeNavigation?: TerminalCodeNavigation;
   pendingInject?: PendingTerminalInject | null;
   providerSessionId?: string | null;
+  runtime?: InteractiveCliRuntimeOptions | null;
   canInjectContext?: boolean;
   onInjectContext?: () => void;
   onStatusChange?: (status: "starting" | "running" | "exited" | "error") => void;
@@ -97,6 +103,10 @@ export function AgentSessionTerminal({
   const settingsRef = useRef(settings);
   const fontSizeDeltaRef = useRef(0);
   const lastInjectSeqRef = useRef<number>(0);
+  const runtimeRef = useRef(runtime);
+  useEffect(() => {
+    runtimeRef.current = runtime;
+  }, [runtime]);
   const codeNavRef = useRef(codeNavigation);
   const statusCallbackRef = useRef(onStatusChange);
   const providerSessionIdRef = useRef(providerSessionId);
@@ -393,7 +403,11 @@ export function AgentSessionTerminal({
         statusCallbackRef.current?.("running");
         safeFit();
         // Auto-launch the selected CLI coding agent inside the session (resuming the shared chat session when available).
-        const launchCommand = buildInteractiveCliCommand(tool, providerSessionIdRef.current);
+        const launchCommand = buildInteractiveCliCommand(
+          tool,
+          providerSessionIdRef.current,
+          runtimeRef.current,
+        );
         window.setTimeout(() => {
           if (disposed || sessionIdRef.current !== result.sessionId) return;
           inputWriter.write(`${launchCommand}\r`);

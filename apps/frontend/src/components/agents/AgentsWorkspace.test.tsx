@@ -167,11 +167,15 @@ describe("AgentsWorkspace Agent Roster", () => {
     // Top toolbar no longer has the clunky Handoff button
     expect(screen.queryByRole("button", { name: "Handoff" })).toBeNull();
 
-    // Clicking the toolbar engine pill opens the 2x2 engine card popover directly
+    // Clicking the composer capability trigger opens the five-zone model & capability popover
     fireEvent.click(screen.getByRole("button", { name: /Engine: Codex/ }));
-    fireEvent.click(screen.getByRole("radio", { name: /Google Antigravity/ }));
+    // Clicking an engine icon on the left rail previews its models without closing the popover
+    fireEvent.click(screen.getByRole("tab", { name: /Google Antigravity/ }));
+    expect(screen.getByRole("dialog", { name: "Engine" })).toBeTruthy();
+    // Selecting a model commits Engine + Model and closes the popover
+    fireEvent.click(screen.getByRole("option", { name: "Gemini 4 Neon" }));
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Engine: Google Antigravity/ })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Engine: Google Antigravity · Gemini 4 Neon/ })).toBeTruthy();
     });
 
     // 1-click "+" immediately creates a specialist agent named after its rolled portrait

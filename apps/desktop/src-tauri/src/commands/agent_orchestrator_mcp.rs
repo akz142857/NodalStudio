@@ -45,10 +45,10 @@ use tokio::sync::{OnceCell, RwLock, oneshot};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use uuid::Uuid;
 
-#[cfg(not(feature = "mac-app-store"))]
-use super::agent_cli_driver::execute_cli_turn_internal;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use super::agent_cli_driver::supports_enforced_read_only;
+#[cfg(not(feature = "mac-app-store"))]
+use super::agent_cli_driver::{CliRuntimeLaunchOptions, execute_cli_turn_internal};
 use super::agent_tools::AgentNativeToolKind;
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -105,6 +105,14 @@ pub(crate) struct OrchestratorRosterMember {
     #[serde(default)]
     pub is_lead: bool,
     pub native_tool: Option<AgentNativeToolKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub fast_mode: bool,
+    #[serde(default)]
+    pub cli_sandbox: Option<String>,
     #[serde(default)]
     pub tool_installed: bool,
     #[serde(default)]
@@ -2401,6 +2409,12 @@ async fn handle_tool_step_dispatch(
             specialist_prompt,
             member.provider_session_id.clone(),
             sandbox_mode,
+            CliRuntimeLaunchOptions {
+                model: member.model.clone(),
+                reasoning_effort: member.reasoning_effort.clone(),
+                fast_mode: member.fast_mode,
+                cli_sandbox: member.cli_sandbox.clone(),
+            },
             None, // Specialists NEVER receive Lead's orchestrator MCP server.
             ctx.attached_database_source_id,
         )
@@ -3224,6 +3238,10 @@ mod tests {
                 mandate: Some("Orchestrate work".into()),
                 is_lead: true,
                 native_tool: Some(AgentNativeToolKind::Codex),
+                model: None,
+                reasoning_effort: None,
+                fast_mode: false,
+                cli_sandbox: None,
                 tool_installed: true,
                 provider_session_id: None,
                 default_read_only: true,
@@ -3236,6 +3254,10 @@ mod tests {
                 mandate: Some("Implement features".into()),
                 is_lead: false,
                 native_tool: Some(AgentNativeToolKind::ClaudeCode),
+                model: None,
+                reasoning_effort: None,
+                fast_mode: false,
+                cli_sandbox: None,
                 tool_installed: true,
                 provider_session_id: None,
                 default_read_only: false,
@@ -3248,6 +3270,10 @@ mod tests {
                 mandate: Some("Workspace edits".into()),
                 is_lead: false,
                 native_tool: Some(AgentNativeToolKind::Antigravity),
+                model: None,
+                reasoning_effort: None,
+                fast_mode: false,
+                cli_sandbox: None,
                 tool_installed: true,
                 provider_session_id: None,
                 default_read_only: false,
@@ -3763,6 +3789,7 @@ mod tests {
                 &CliLaunchExtras {
                     read_only: true,
                     mcp_endpoint: Some(endpoint.clone()),
+                    ..CliLaunchExtras::default()
                 },
             )
             .unwrap();
@@ -3794,6 +3821,7 @@ mod tests {
                 &CliLaunchExtras {
                     read_only: true,
                     mcp_endpoint: None,
+                    ..CliLaunchExtras::default()
                 },
             )
             .is_err()

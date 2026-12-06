@@ -4,15 +4,17 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "mac-app-store"))]
+use std::collections::HashMap;
+#[cfg(not(feature = "mac-app-store"))]
 use std::path::{Path, PathBuf};
 #[cfg(all(unix, not(feature = "mac-app-store")))]
 use std::process::Stdio;
 #[cfg(not(feature = "mac-app-store"))]
-use std::sync::OnceLock;
-#[cfg(all(unix, not(feature = "mac-app-store")))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(feature = "mac-app-store"))]
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AgentNativeToolKind {
     Codex,
@@ -31,6 +33,35 @@ pub(crate) struct NativeAgentToolStatus {
     pub launch_supported: bool,
     pub resolved_path: Option<String>,
     pub launch_mode: String, // "terminal" | "app" | "copy_only"
+    pub supports_dynamic_models: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeAgentModelDescriptor {
+    pub id: String,
+    pub display_name: String,
+    pub tier: String, // "primary" | "more"
+    pub effort_levels: Vec<String>,
+    pub supports_fast: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeAgentModelCatalog {
+    pub tool: AgentNativeToolKind,
+    pub models: Vec<NativeAgentModelDescriptor>,
+    pub supports_refresh: bool,
+    pub source: String, // "curated" | "local_config" | "cli_probe"
+    pub refreshed_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListNativeAgentModelsInput {
+    pub tool: AgentNativeToolKind,
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,6 +223,13 @@ fn find_antigravity_app() -> Option<PathBuf> {
     find_binary_on_system("agy")
 }
 
+fn tool_supports_dynamic_models(tool: AgentNativeToolKind) -> bool {
+    matches!(
+        tool,
+        AgentNativeToolKind::Antigravity | AgentNativeToolKind::Opencode
+    )
+}
+
 #[tauri::command]
 pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
     let tools = [
@@ -215,6 +253,7 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
                     launch_supported: false,
                     resolved_path: None,
                     launch_mode: "copy_only".into(),
+                    supports_dynamic_models: tool_supports_dynamic_models(id),
                 }
             })
             .collect()
@@ -244,9 +283,437 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
                     } else {
                         "copy_only".into()
                     },
+                    supports_dynamic_models: tool_supports_dynamic_models(id),
                 }
             })
             .collect()
+    }
+}
+
+fn make_model_descriptor(
+    id: &str,
+    display_name: &str,
+    tier: &str,
+    efforts: &[&str],
+    supports_fast: bool,
+) -> NativeAgentModelDescriptor {
+    NativeAgentModelDescriptor {
+        id: id.into(),
+        display_name: display_name.into(),
+        tier: tier.into(),
+        effort_levels: efforts.iter().map(|s| (*s).into()).collect(),
+        supports_fast,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn curated_models_for_tool(
+    tool: AgentNativeToolKind,
+) -> Vec<NativeAgentModelDescriptor> {
+    match tool {
+        AgentNativeToolKind::Codex => vec![
+            make_model_descriptor(
+                "gpt-5.4",
+                "GPT-5.4",
+                "primary",
+                &["minimal", "low", "medium", "high", "xhigh"],
+                true,
+            ),
+            make_model_descriptor(
+                "gpt-5.4-mini",
+                "GPT-5.4 Mini",
+                "primary",
+                &["low", "medium", "high"],
+                true,
+            ),
+            make_model_descriptor(
+                "o4-mini",
+                "o4-mini",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor("o3", "o3", "primary", &["low", "medium", "high"], false),
+            make_model_descriptor(
+                "gpt-5.3-codex",
+                "GPT-5.3 Codex",
+                "more",
+                &["minimal", "low", "medium", "high", "xhigh"],
+                true,
+            ),
+            make_model_descriptor(
+                "gpt-5.2-codex",
+                "GPT-5.2 Codex",
+                "more",
+                &["low", "medium", "high", "xhigh"],
+                false,
+            ),
+            make_model_descriptor("gpt-4.1", "GPT-4.1", "more", &[], false),
+            make_model_descriptor(
+                "codex-mini-latest",
+                "Codex Mini",
+                "more",
+                &["low", "medium", "high"],
+                false,
+            ),
+        ],
+        AgentNativeToolKind::ClaudeCode => vec![
+            make_model_descriptor(
+                "opus",
+                "Opus",
+                "primary",
+                &["low", "medium", "high", "max"],
+                true,
+            ),
+            make_model_descriptor(
+                "sonnet",
+                "Sonnet",
+                "primary",
+                &["low", "medium", "high", "max"],
+                true,
+            ),
+            make_model_descriptor(
+                "haiku",
+                "Haiku",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+                "more",
+                &["low", "medium", "high", "max"],
+                true,
+            ),
+            make_model_descriptor(
+                "claude-sonnet-4-6",
+                "Claude Sonnet 4.6",
+                "more",
+                &["low", "medium", "high", "max"],
+                true,
+            ),
+            make_model_descriptor(
+                "claude-haiku-4-5",
+                "Claude Haiku 4.5",
+                "more",
+                &["low", "medium", "high"],
+                false,
+            ),
+        ],
+        AgentNativeToolKind::Antigravity => vec![
+            make_model_descriptor(
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "gemini-3.1-pro",
+                "Gemini 3.1 Pro",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "gemini-3-flash",
+                "Gemini 3 Flash",
+                "primary",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+                "more",
+                &["low", "medium", "high"],
+                false,
+            ),
+            make_model_descriptor(
+                "claude-sonnet-4-6",
+                "Claude Sonnet 4.6",
+                "more",
+                &["low", "medium", "high"],
+                false,
+            ),
+        ],
+        AgentNativeToolKind::Opencode => vec![
+            make_model_descriptor(
+                "anthropic/claude-sonnet-4-6",
+                "anthropic/claude-sonnet-4-6",
+                "primary",
+                &[],
+                false,
+            ),
+            make_model_descriptor("openai/gpt-5.4", "openai/gpt-5.4", "primary", &[], false),
+            make_model_descriptor(
+                "google/gemini-3.1-pro",
+                "google/gemini-3.1-pro",
+                "primary",
+                &[],
+                false,
+            ),
+            make_model_descriptor(
+                "anthropic/claude-opus-4-6",
+                "anthropic/claude-opus-4-6",
+                "primary",
+                &[],
+                false,
+            ),
+        ],
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+const MODEL_CATALOG_CACHE_TTL: Duration = Duration::from_mins(5);
+
+#[cfg(not(feature = "mac-app-store"))]
+static MODEL_CATALOG_CACHE: OnceLock<
+    Mutex<HashMap<AgentNativeToolKind, (Instant, NativeAgentModelCatalog)>>,
+> = OnceLock::new();
+
+#[cfg(not(feature = "mac-app-store"))]
+fn is_safe_discovered_model_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.starts_with('-')
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-' | '/' | '@'))
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn read_codex_configured_model() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = PathBuf::from(home).join(".codex/config.toml");
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let candidate = val
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if is_safe_discovered_model_id(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn read_claude_configured_model() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = PathBuf::from(home).join(".claude/settings.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let candidate = json.get("model")?.as_str()?.trim();
+    is_safe_discovered_model_id(candidate).then(|| candidate.to_string())
+}
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+fn run_bounded_cli_stdout(binary: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut cmd = std::process::Command::new(binary);
+    crate::terminal::shell::strip_leaked_launcher_env_std(&mut cmd);
+    if let Some(path_env) = resolved_shell_path_env() {
+        cmd.env("PATH", path_env);
+    }
+    let mut child = cmd
+        .args(args)
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut buf);
+                }
+                return Some(buf);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn probe_opencode_models() -> Option<Vec<NativeAgentModelDescriptor>> {
+    #[cfg(unix)]
+    {
+        let bin = find_binary_on_system("opencode")?;
+        let output = run_bounded_cli_stdout(&bin, &["models"], Duration::from_secs(3))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut parsed = Vec::new();
+        for line in output.lines() {
+            let token = line.split_whitespace().next().unwrap_or("").trim();
+            if token.contains('/')
+                && is_safe_discovered_model_id(token)
+                && seen.insert(token.to_string())
+            {
+                let tier = if parsed.len() < 5 { "primary" } else { "more" };
+                parsed.push(make_model_descriptor(token, token, tier, &[], false));
+                if parsed.len() >= 120 {
+                    break;
+                }
+            }
+        }
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentModelCatalog {
+    let mut models = curated_models_for_tool(tool);
+    let mut source = "curated";
+
+    match tool {
+        AgentNativeToolKind::Codex => {
+            if let Some(configured) = read_codex_configured_model() {
+                source = "local_config";
+                if !models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(&configured))
+                {
+                    models.insert(
+                        0,
+                        make_model_descriptor(
+                            &configured,
+                            &configured,
+                            "primary",
+                            &["minimal", "low", "medium", "high", "xhigh"],
+                            true,
+                        ),
+                    );
+                }
+            }
+        }
+        AgentNativeToolKind::ClaudeCode => {
+            if let Some(configured) = read_claude_configured_model() {
+                source = "local_config";
+                if !models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(&configured))
+                {
+                    models.insert(
+                        0,
+                        make_model_descriptor(
+                            &configured,
+                            &configured,
+                            "primary",
+                            &["low", "medium", "high", "max"],
+                            true,
+                        ),
+                    );
+                }
+            }
+        }
+        AgentNativeToolKind::Opencode => {
+            if let Some(probed) = probe_opencode_models() {
+                models = probed;
+                source = "cli_probe";
+            }
+        }
+        AgentNativeToolKind::Antigravity => {
+            // Antigravity currently exposes curated models; refresh invalidates cache cleanly.
+        }
+    }
+
+    NativeAgentModelCatalog {
+        tool,
+        models,
+        supports_refresh: tool_supports_dynamic_models(tool),
+        source: source.into(),
+        refreshed_at: Utc::now().to_rfc3339(),
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn list_native_agent_models(
+    input: ListNativeAgentModelsInput,
+) -> NativeAgentModelCatalog {
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = input.force_refresh;
+        NativeAgentModelCatalog {
+            tool: input.tool,
+            models: curated_models_for_tool(input.tool),
+            supports_refresh: tool_supports_dynamic_models(input.tool),
+            source: "curated".into(),
+            refreshed_at: String::new(),
+        }
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let cache = MODEL_CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if !input.force_refresh
+            && let Ok(guard) = cache.lock()
+            && let Some((cached_at, catalog)) = guard.get(&input.tool)
+            && cached_at.elapsed() < MODEL_CATALOG_CACHE_TTL
+        {
+            return catalog.clone();
+        }
+        let fresh = build_fresh_model_catalog(input.tool);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(input.tool, (Instant::now(), fresh.clone()));
+        }
+        fresh
     }
 }
 
@@ -377,5 +844,22 @@ mod tests {
         assert_eq!(list[1].id, AgentNativeToolKind::ClaudeCode);
         assert_eq!(list[2].id, AgentNativeToolKind::Antigravity);
         assert_eq!(list[3].id, AgentNativeToolKind::Opencode);
+    }
+
+    #[test]
+    fn curated_model_catalog_covers_all_four_engines() {
+        for tool in [
+            AgentNativeToolKind::Codex,
+            AgentNativeToolKind::ClaudeCode,
+            AgentNativeToolKind::Antigravity,
+            AgentNativeToolKind::Opencode,
+        ] {
+            let models = curated_models_for_tool(tool);
+            assert!(!models.is_empty(), "expected curated models for {tool:?}");
+            assert!(
+                models.iter().any(|m| m.tier == "primary"),
+                "expected primary models for {tool:?}"
+            );
+        }
     }
 }

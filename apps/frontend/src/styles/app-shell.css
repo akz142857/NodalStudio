@@ -146,6 +146,22 @@
 .global-search {
   position: relative;
   min-width: 0;
+  width: clamp(210px, 22vw, 300px);
+  max-width: 100%;
+  justify-self: start;
+  transition: width var(--ds-motion-fast);
+}
+
+.global-search:focus-within {
+  width: clamp(260px, 30vw, 380px);
+}
+
+.global-search[data-mode="code"] {
+  width: clamp(180px, 18vw, 240px);
+}
+
+.global-search[data-mode="code"]:focus-within {
+  width: clamp(180px, 18vw, 240px);
 }
 
 .global-search > svg {
@@ -484,6 +500,7 @@
 }
 @container app-shell (max-width: 1050px) {
   .review-entry-label { display: none; }
+  .global-search[data-mode="code"] { width: 156px; }
 }
 @container app-shell (max-width: 940px) {
   .topbar .segmented button { padding-inline: 8px; }
@@ -492,7 +509,7 @@
   .topbar { grid-template-columns: auto max-content; gap: 6px 12px; padding-block: 6px; }
   .topbar > .segmented { grid-column: 1; grid-row: 1; justify-self: start; }
   .runtime-actions { grid-column: 2; grid-row: 1; }
-  .global-search { grid-column: 1 / -1; grid-row: 2; }
+  .global-search, .global-search[data-mode="code"] { grid-column: 1 / -1; grid-row: 2; width: 100%; }
   .header-sidebar-toggle { top: calc(6px + var(--ds-toolbar-height) / 2); }
 }
 @container app-shell (max-width: 500px) {
