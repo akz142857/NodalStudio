@@ -75,7 +75,7 @@
 .query-pane-actions button:not(.query-add-to-canvas) svg { width: 16px; height: 16px; flex: none; }
 .query-pane-actions .query-add-to-canvas { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: 0 0 auto; width: auto; height: 26px; min-height: 0; padding: 0 10px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-control); background: var(--ds-control); color: var(--ds-text); font: inherit; font-size: var(--ds-text-caption); font-weight: var(--ds-weight-medium); line-height: 1; white-space: nowrap; cursor: pointer; box-shadow: var(--ds-shadow); transition: background-color var(--ds-motion-fast), border-color var(--ds-motion-fast); }
 .query-pane-actions .query-add-to-canvas:hover { background: var(--ds-hover); border-color: color-mix(in srgb, var(--ds-accent) 45%, var(--ds-border)); }
-.query-pane-actions .query-add-to-canvas:active { background: var(--ds-active); }
+.query-pane-actions .query-add-to-canvas:active { background: var(--ds-selected-control); }
 .query-pane-actions .query-add-to-canvas svg { width: 14px; height: 14px; flex: none; color: var(--ds-accent); }
 .query-collapse-icon { display: flex; transform: rotate(180deg); transition: transform var(--ds-motion-panel) var(--ds-ease-apple); }
 .query-collapse-icon[data-collapsed] { transform: none; }

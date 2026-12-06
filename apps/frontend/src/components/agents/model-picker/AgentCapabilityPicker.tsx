@@ -120,12 +120,18 @@ export function AgentCapabilityPicker({
     normalizeEffectiveCliSandbox(workspaceDefaults.cliSandbox),
   );
 
+  const prevOpenRef = useRef(open);
+  useEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
+    setFilterQuery("");
+    setSandboxExpanded(false);
+    const activeInMore = Boolean(resolved.model && moreModels.some((m) => m.id === resolved.model));
+    setShowMore(activeInMore);
+  }, [moreModels, open, resolved.model]);
+
   function handleOpenChange(nextOpen: boolean) {
-    if (nextOpen) {
-      setFilterQuery("");
-      setShowMore(false);
-      setSandboxExpanded(false);
-    }
     onOpenChange(nextOpen);
   }
 

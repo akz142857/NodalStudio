@@ -94,6 +94,7 @@ fn navigation_order_items(entity_id: &str) -> Option<&'static [&'static str]> {
             "files",
             "search",
             "changes",
+            "tasks",
             "comments",
             "extensions",
         ]),
@@ -370,20 +371,22 @@ pub(super) fn is_github_linked_agent_task(rec: &WorkspaceRecord) -> bool {
     false
 }
 
-/// Collects `(workspace_id, record_key)` keys for all GitHub-linked `agent_task` records
-/// (including tombstoned ones) so associated `agent_run` records — even across managed worktrees
-/// with different `scope_key`s — cannot leak private GitHub prompts.
+/// Collects `(workspace_id, record_key)` keys for all GitHub-linked `agent_task` and
+/// `agent_role` records (including tombstoned ones) so associated `agent_run` records —
+/// even across managed worktrees with different `scope_key`s or without a `taskId` —
+/// cannot leak private GitHub titles or prompts.
 pub(super) fn collect_github_task_keys(records: &[WorkspaceRecord]) -> BTreeSet<(String, String)> {
     records
         .iter()
-        .filter(|rec| is_github_linked_agent_task(rec))
+        .filter(|rec| is_github_linked_agent_task(rec) || is_github_linked_agent_role(rec))
         .map(|rec| (rec.workspace_id.clone(), rec.record_key.clone()))
         .collect()
 }
 
 /// Fail-closed guard keeping GitHub-linked `agent_run` records device-local (via direct
 /// `external_ref_json`, embedded `externalRef`, parent `taskId` pointing to a GitHub-linked
-/// `agent_task`, or embedded `<untrusted_github_content` brief boundary).
+/// `agent_task`, `roleId` pointing to a GitHub-dedicated `agent_role`, or embedded
+/// `<untrusted_github_content` brief boundary).
 pub(super) fn is_github_linked_agent_run(
     rec: &WorkspaceRecord,
     github_task_keys: &BTreeSet<(String, String)>,
@@ -407,6 +410,15 @@ pub(super) fn is_github_linked_agent_run(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             && github_task_keys.contains(&(rec.workspace_id.clone(), task_id.to_owned()))
+        {
+            return true;
+        }
+        if let Some(role_id) = val
+            .get("roleId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && github_task_keys.contains(&(rec.workspace_id.clone(), role_id.to_owned()))
         {
             return true;
         }

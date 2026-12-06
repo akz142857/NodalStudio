@@ -14,12 +14,12 @@
 | `packages/agent-renderer/src/mermaid-parser.ts` | 857 |
 | `packages/agent-renderer/src/message-blocks.ts` | 115 |
 | `packages/agent-renderer/src/shell-utils.ts` | 107 |
-| `packages/agent-renderer/src/host-adapter.tsx` | 319 |
+| `packages/agent-renderer/src/host-adapter.tsx` | 323 |
 | `packages/agent-renderer/src/ModalSurface.tsx` | 87 |
 | `packages/agent-renderer/src/CodeBlockCard.tsx` | 217 |
 | `packages/agent-renderer/src/DiagramBlockCard.tsx` | 777 |
 | `packages/agent-renderer/src/ImageBlockCard.tsx` | 150 |
-| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 870 |
+| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 890 |
 | `packages/agent-renderer/src/AgentTurnRenderer.tsx` | 133 |
 | `packages/agent-renderer/src/agent-renderer.css` | 1084 |
 | `packages/agent-renderer/src/tokens-default.css` | 105 |
@@ -958,6 +958,8 @@ export interface AgentRendererHostAdapter {
   resolveLocalImage?: (worktreePath: string | null, src: string) => Promise<string>;
   /** Override the default tool activity bar inside `AgentTurnRenderer`. */
   renderToolTrace?: (tools: readonly string[], running: boolean) => ReactNode;
+  /** Open external http(s) links via the host OS (required in desktop webviews where `target="_blank"` is blocked). */
+  openExternalUrl?: (url: string) => void;
 }
 
 export interface ResolvedAgentRendererHost {
@@ -966,6 +968,7 @@ export interface ResolvedAgentRendererHost {
   highlighter?: CodeHighlighterAdapter;
   resolveLocalImage?: (worktreePath: string | null, src: string) => Promise<string>;
   renderToolTrace: (tools: readonly string[], running: boolean) => ReactNode;
+  openExternalUrl?: (url: string) => void;
 }
 
 const DEFAULT_RESOLVED_HOST: ResolvedAgentRendererHost = {
@@ -1003,6 +1006,7 @@ export function AgentRendererProvider({
       renderIcon: adapter?.renderIcon ?? DEFAULT_RESOLVED_HOST.renderIcon,
       highlighter: adapter?.highlighter,
       resolveLocalImage: adapter?.resolveLocalImage,
+      openExternalUrl: adapter?.openExternalUrl,
       renderToolTrace:
         adapter?.renderToolTrace
         ?? ((tools, running) => (

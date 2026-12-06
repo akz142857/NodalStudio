@@ -33,6 +33,7 @@ import {
   type GitRemoteInfo,
   type ParsedGitHubError,
 } from "../../../platform/github";
+import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import { githubExternalKey, parseGitHubUrl, type ParsedGitHubUrl } from "../../github/github-url";
 import { AGENT_RECORDS_CHANGED_EVENT, listAgentTasks } from "../agents/agent-storage";
@@ -245,10 +246,12 @@ export function CodeTasksPanel({
 
   const openExternal = useCallback(
     (url: string) => {
+      const safeUrl = sanitizeExternalHttpUrl(url);
+      if (!safeUrl) return;
       if (onOpenExternalUrl) {
-        onOpenExternalUrl(url);
-      } else if (typeof window !== "undefined") {
-        window.open(url, "_blank", "noopener,noreferrer");
+        onOpenExternalUrl(safeUrl);
+      } else {
+        openPlatformExternalUrl(safeUrl);
       }
     },
     [onOpenExternalUrl],
@@ -803,7 +806,7 @@ export function CodeTasksPanel({
 
   const copyPlainText = useCallback((value: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(value);
+      void navigator.clipboard.writeText(value).catch(() => undefined);
     }
   }, []);
 

@@ -213,9 +213,23 @@ impl GitHubState {
             return Ok(Some(pool.clone()));
         }
         let Some(pool) =
-            local_sqlite_cache::open_existing_pool(&self.cache_path, GITHUB_CACHE_SCHEMA)
+            (match local_sqlite_cache::open_existing_pool(&self.cache_path, GITHUB_CACHE_SCHEMA)
                 .await
-                .map_err(|_| "Unable to open the local GitHub cache database.".to_owned())?
+            {
+                Ok(pool) => pool,
+                Err(sqlx::Error::Database(ref error))
+                    if error
+                        .code()
+                        .and_then(|code| code.parse::<u32>().ok())
+                        .is_some_and(|code| matches!(code & 0xff, 11 | 26)) =>
+                {
+                    let _ = local_sqlite_cache::remove_files(&self.cache_path).await;
+                    return Ok(None);
+                }
+                Err(_) => {
+                    return Err("Unable to open the local GitHub cache database.".to_owned());
+                }
+            })
         else {
             return Ok(None);
         };
@@ -1015,6 +1029,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deleted_count, 1);
+        assert!(!state.cache_path().exists());
+    }
+
+    #[tokio::test]
+    async fn try_open_existing_recovers_from_corrupt_sqlite_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GitHubState::new(dir.path());
+        std::fs::write(state.cache_path(), b"this is not a valid sqlite database").unwrap();
+        assert!(state.cache_path().exists());
+
+        // Read commands, clear cache, and factory reset must self-heal instead of wedging
+        assert!(state.list_accounts().await.unwrap().is_empty());
+        assert!(!state.cache_path().exists());
+
+        std::fs::write(state.cache_path(), b"corrupt again").unwrap();
+        let purged = state
+            .purge_all_for_reset_with(|_id| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(purged, 0);
         assert!(!state.cache_path().exists());
     }
 }

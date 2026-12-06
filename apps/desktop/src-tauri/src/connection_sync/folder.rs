@@ -4598,6 +4598,7 @@ mod tests {
             "code",
             &[
                 "changes",
+                "tasks",
                 "projects",
                 "files",
                 "search",

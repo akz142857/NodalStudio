@@ -53,11 +53,21 @@ function unescapeUntrustedBoundaryForDisplay(text: string): string {
 }
 
 function escapeAttrValue(raw: string): string {
-  return raw.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/[\r\n]+/g, " ").trim();
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
 }
 
 function unescapeAttrValue(raw: string): string {
-  return raw.replace(/&quot;/g, "\"").replace(/&amp;/g, "&");
+  return raw
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&quot;/g, "\"")
+    .replace(/&amp;/g, "&");
 }
 
 function escapeForwardedBoundary(text: string): string {
@@ -289,6 +299,34 @@ export function buildForwardedQuotePrompt(params: {
   return cleanInstruction ? `${cleanInstruction}\n\n${block}` : block;
 }
 
+function findForwardedOpenOutsideFences(text: string): { match: RegExpExecArray; index: number } | null {
+  const lines = text.split("\n");
+  let inFence = false;
+  let fenceChar = "";
+  let offset = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    if (!inFence) {
+      if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+        inFence = true;
+        fenceChar = trimmed.slice(0, 3);
+      } else if (line.includes("<forwarded_agent_reply")) {
+        const match = FORWARDED_OPEN_RE.exec(text.slice(offset));
+        if (match && match.index < line.length) {
+          return { match, index: offset + match.index };
+        }
+      }
+    } else if (trimmed.startsWith(fenceChar)) {
+      inFence = false;
+      fenceChar = "";
+    }
+    offset += line.length + 1;
+  }
+  return null;
+}
+
 /**
  * Parses prompts composed by `buildForwardedQuotePrompt` into the user's
  * instruction and a structured quoted-reply card.
@@ -297,10 +335,11 @@ export function parseForwardedQuotePrompt(rawPrompt: string): ParsedForwardedQuo
   const text = normalizeNewlines(rawPrompt).trim();
   if (!text.includes("<forwarded_agent_reply")) return null;
 
-  const openMatch = FORWARDED_OPEN_RE.exec(text);
-  if (!openMatch) return null;
+  const found = findForwardedOpenOutsideFences(text);
+  if (!found) return null;
 
-  const openStart = openMatch.index;
+  const openStart = found.index;
+  const openMatch = found.match;
   const bodyStart = openStart + openMatch[0].length;
   const closeIdx = text.indexOf(FORWARDED_CLOSE_TAG, bodyStart);
   if (closeIdx === -1) return null;

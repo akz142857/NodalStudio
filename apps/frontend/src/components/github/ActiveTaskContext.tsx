@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   listAgentTasks,
@@ -316,10 +317,12 @@ export function ActiveTaskProvider({
 
   const openExternalUrl = useCallback(
     (url: string) => {
+      const safeUrl = sanitizeExternalHttpUrl(url);
+      if (!safeUrl) return;
       if (onOpenExternalUrl) {
-        onOpenExternalUrl(url);
+        onOpenExternalUrl(safeUrl);
       } else {
-        window.open(url, "_blank", "noopener,noreferrer");
+        openPlatformExternalUrl(safeUrl);
       }
     },
     [onOpenExternalUrl],

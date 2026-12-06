@@ -208,6 +208,7 @@ pub(crate) struct ProjectInfo {
     id: Uuid,
     saved_project_id: Option<Uuid>,
     key: String,
+    repo_key: String,
     name: String,
     baseline: Option<String>,
     git: GitState,
@@ -544,6 +545,7 @@ impl ReviewSession {
             (current.info.key.clone(), baseline),
         );
         next.info.saved_project_id = current.info.saved_project_id;
+        next.info.repo_key.clone_from(&current.info.repo_key);
         if let Some((key, baseline)) = self
             .worktree_baselines
             .remove(&(next.root.clone(), next.folder.stable_key()))
@@ -646,10 +648,12 @@ impl Project {
         } else {
             root.canonicalize().ok().map(normalize_local_path)
         };
+        let key = format!("{:x}", Sha256::digest(key_data));
         let info = ProjectInfo {
             id: Uuid::new_v4(),
             saved_project_id: None,
-            key: format!("{:x}", Sha256::digest(key_data)),
+            repo_key: key.clone(),
+            key,
             name: root
                 .file_name()
                 .ok_or(UNAVAILABLE)?
@@ -685,6 +689,7 @@ impl Project {
 
     fn registered(mut self, saved: SavedProject) -> Self {
         self.info.saved_project_id = Some(saved.id);
+        self.info.repo_key.clone_from(&saved.review_key);
         self.info.key = saved.review_key;
         self
     }

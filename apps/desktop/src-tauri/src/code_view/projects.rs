@@ -43,7 +43,8 @@ impl From<RawProjectCatalog> for ProjectCatalog {
         let is_legacy_v1 = raw.format_version == 1;
         let mut projects = raw.projects;
         for project in &mut projects {
-            project.legacy_identity = is_legacy_v1 && project.folder.volume_uuid.is_none();
+            project.legacy_identity =
+                project.folder.volume_uuid.is_none() && (is_legacy_v1 || project.legacy_identity);
         }
         Self {
             format_version: CATALOG_FORMAT_VERSION,
@@ -73,7 +74,7 @@ pub(super) struct SavedProject {
     pinned: bool,
     #[serde(default)]
     group_id: Option<Uuid>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_identity: bool,
 }
 
@@ -160,6 +161,7 @@ pub(crate) struct SavedProjectInfo {
     id: Uuid,
     name: String,
     path: String,
+    review_key: String,
     pinned: bool,
     group_id: Option<Uuid>,
 }
@@ -255,6 +257,7 @@ impl ProjectCatalog {
                     .to_string_lossy()
                     .into_owned(),
                 path: entry.root.to_string_lossy().into_owned(),
+                review_key: entry.review_key.clone(),
                 pinned: entry.pinned,
                 group_id: entry.group_id,
             })
@@ -735,5 +738,47 @@ mod tests {
                 .open_directory(root.path())
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_multi_project_v1_migration_preserves_unupgraded_siblings_after_save() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let catalog_dir = tempfile::tempdir().unwrap();
+        let catalog_file = catalog_dir.path().join("code-review-projects.json");
+
+        let folder_a = folder_at(dir_a.path());
+        let folder_b = folder_at(dir_b.path());
+        let mut catalog = ProjectCatalog::default();
+        let saved_a = catalog
+            .register(dir_a.path(), &folder_a, "review-a", None)
+            .unwrap();
+        let saved_b = catalog
+            .register(dir_b.path(), &folder_b, "review-b", None)
+            .unwrap();
+
+        // Simulate a v1 catalog on disk with two projects that both lack volume_uuid and have stale st_dev
+        let mut serialized = serde_json::to_value(&catalog).unwrap();
+        serialized["format_version"] = serde_json::json!(1);
+        for item in serialized["projects"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("volume_uuid");
+            let dev = item["identity"][0].as_u64().unwrap();
+            item["identity"][0] = serde_json::json!(dev ^ 1);
+        }
+        std::fs::write(&catalog_file, serde_json::to_vec(&serialized).unwrap()).unwrap();
+
+        // Load v1 catalog, open & upgrade ONLY project A, then save (bumping disk file to format_version 2)
+        let mut loaded = ProjectCatalog::load(&catalog_file).unwrap();
+        let (_, reopened_a) = loaded.get(saved_a.id).unwrap().open_directory().unwrap();
+        loaded.select(saved_a.id, &reopened_a).unwrap();
+        loaded.save(&catalog_file).unwrap();
+
+        // Reload v2 catalog from disk and open project B — it must still recover and keep review-b
+        let mut reloaded = ProjectCatalog::load(&catalog_file).unwrap();
+        let (_, reopened_b) = reloaded.get(saved_b.id).unwrap().open_directory().unwrap();
+        let upgraded_b = reloaded.select(saved_b.id, &reopened_b).unwrap();
+        assert_eq!(upgraded_b.review_key, "review-b");
+        assert_eq!(upgraded_b.folder.volume_uuid, folder_b.volume_uuid);
     }
 }

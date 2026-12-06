@@ -8,7 +8,7 @@ import { objectId } from "../../graph/snapshot-search-index";
 import { diagramColumn, diagramTable } from "../../test/diagram-comparison-fixture";
 import { reportSnapshot } from "../../test/schema-report-fixture";
 import { sqlLanguage } from "./sql-validation";
-import { buildSqlCompletionCatalog, compareSqlCompletions, sqlCompletionContext, sqlCompletionSource } from "./sql-completion";
+import { buildSqlCompletionCatalog, compareSqlCompletions, sqlCompletionContext, sqlCompletionResult, sqlCompletionSource } from "./sql-completion";
 
 const t = createTranslator("en");
 const catalog = buildSqlCompletionCatalog(reportSnapshot, t);
@@ -307,5 +307,22 @@ describe("SQL completion context", () => {
     const options = (sql: string) => sqlCompletionSource(large)(new CompletionContext(state(sql), sql.length, false))?.options ?? [];
     expect(options(broad).length).toBeLessThanOrEqual(120);
     expect(options(exact).map((option) => option.label)).toContain("orders_499");
+
+    const targetTableKey = large.namespaceAndTables.find((option) => option.label === "orders_499")?.tableKey;
+    expect(targetTableKey).toBeTruthy();
+    const ranking = {
+      tables: new Map([[targetTableKey!, 50]]),
+      related: new Map<string, number>(),
+      columns: new Map<string, number>(),
+    };
+    const rankedResult = sqlCompletionResult(
+      large,
+      new CompletionContext(state(broad), broad.length, false),
+      sqlCompletionContext(state(broad), broad.length, large),
+      () => true,
+      ranking,
+    );
+    expect(rankedResult?.options.length).toBeLessThanOrEqual(120);
+    expect(rankedResult?.options[0]?.label).toBe("orders_499");
   });
 });

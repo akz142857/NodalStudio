@@ -255,8 +255,14 @@ pub async fn github_remove_account(
     if trimmed.is_empty() {
         return Err(github_err(ERR_VALIDATION, "GitHub account ID is required."));
     }
+    let existing = state.get_account(trimmed).await?;
+    let needs_keychain_delete = existing
+        .as_ref()
+        .is_none_or(|acc| acc.source != GitHubAccountSource::GhCli);
+    if needs_keychain_delete {
+        credentials::delete_token(trimmed).await?;
+    }
     let _ = state.remove_account(trimmed).await?;
-    credentials::delete_token(trimmed).await?;
     Ok(())
 }
 

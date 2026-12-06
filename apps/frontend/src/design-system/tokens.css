@@ -382,8 +382,20 @@
     --ds-glass-filter: none;
   }
 }
-:root[data-reduce-motion="true"] { --ds-motion-fast: 0ms; }
-@media (prefers-reduced-motion: reduce) { :root { --ds-motion-fast: 0ms; } }
+:root[data-reduce-motion="true"] {
+  --ds-motion-fast: 0ms;
+  --ds-motion-ui: 0ms;
+  --ds-motion-panel: 0ms;
+  --ds-motion-window: 0ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ds-motion-fast: 0ms;
+    --ds-motion-ui: 0ms;
+    --ds-motion-panel: 0ms;
+    --ds-motion-window: 0ms;
+  }
+}
 @media (prefers-contrast: more) {
   :root {
     --ds-focus-width: 3px;

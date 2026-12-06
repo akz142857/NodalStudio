@@ -200,7 +200,7 @@ mod tests {
         let html = cwd.join("build report.HTML");
         std::fs::write(&html, "<h1>Build report</h1>").unwrap();
         let native = reqwest::Url::from_file_path(&html).unwrap();
-        let expected = html.canonicalize().unwrap();
+        let expected = super::normalize_canonical_path(html.canonicalize().unwrap());
         assert_eq!(
             resolve_path("build report.HTML", Some(&cwd), home.path()),
             Some(expected.clone())

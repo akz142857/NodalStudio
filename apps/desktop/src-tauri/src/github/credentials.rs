@@ -266,6 +266,7 @@ fn configure_isolated_gh_command(cmd: &mut tokio::process::Command) {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
         .env_remove("GH_TOKEN")
@@ -276,6 +277,8 @@ fn configure_isolated_gh_command(cmd: &mut tokio::process::Command) {
     if let Some(path_env) = crate::commands::agent_tools::resolved_shell_path_env() {
         cmd.env("PATH", path_env);
     }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 }
 
 #[cfg(not(feature = "mac-app-store"))]

@@ -538,57 +538,57 @@ fn read_claude_configured_model() -> Option<String> {
 }
 
 #[cfg(all(unix, not(feature = "mac-app-store")))]
-fn run_bounded_cli_stdout(binary: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut cmd = std::process::Command::new(binary);
-    crate::terminal::shell::strip_leaked_launcher_env_std(&mut cmd);
+const MAX_CLI_MODEL_STDOUT_BYTES: u64 = 1_048_576;
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+async fn run_bounded_cli_stdout(binary: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut std_cmd = std::process::Command::new(binary);
+    crate::terminal::shell::strip_leaked_launcher_env_std(&mut std_cmd);
     if let Some(path_env) = resolved_shell_path_env() {
-        cmd.env("PATH", path_env);
+        std_cmd.env("PATH", path_env);
     }
-    let mut child = cmd
+    std_cmd
         .args(args)
         .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut buf = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = out.read_to_string(&mut buf);
-                }
-                return Some(buf);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+        .stderr(Stdio::null());
+
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+
+    let read_future = async {
+        let mut reader = stdout.take(MAX_CLI_MODEL_STDOUT_BYTES);
+        let mut bytes = Vec::new();
+        let read_res = reader.read_to_end(&mut bytes).await;
+        let status = child.wait().await;
+        match (read_res, status) {
+            (Ok(_), Ok(s)) if s.success() => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
         }
+    };
+
+    if let Ok(result) = tokio::time::timeout(timeout, read_future).await {
+        result
+    } else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        None
     }
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn probe_opencode_models() -> Option<Vec<NativeAgentModelDescriptor>> {
+async fn probe_opencode_models() -> Option<Vec<NativeAgentModelDescriptor>> {
     #[cfg(unix)]
     {
-        let bin = find_binary_on_system("opencode")?;
-        let output = run_bounded_cli_stdout(&bin, &["models"], Duration::from_secs(3))?;
+        let bin = tokio::task::spawn_blocking(|| find_binary_on_system("opencode"))
+            .await
+            .ok()??;
+        let output = run_bounded_cli_stdout(&bin, &["models"], Duration::from_secs(3)).await?;
         let mut seen = std::collections::HashSet::new();
         let mut parsed = Vec::new();
         for line in output.lines() {
@@ -617,13 +617,17 @@ fn probe_opencode_models() -> Option<Vec<NativeAgentModelDescriptor>> {
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentModelCatalog {
+async fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentModelCatalog {
     let mut models = curated_models_for_tool(tool);
     let mut source = "curated";
 
     match tool {
         AgentNativeToolKind::Codex => {
-            if let Some(configured) = read_codex_configured_model() {
+            if let Some(configured) = tokio::task::spawn_blocking(read_codex_configured_model)
+                .await
+                .ok()
+                .flatten()
+            {
                 source = "local_config";
                 if !models
                     .iter()
@@ -643,7 +647,11 @@ fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentModelCatal
             }
         }
         AgentNativeToolKind::ClaudeCode => {
-            if let Some(configured) = read_claude_configured_model() {
+            if let Some(configured) = tokio::task::spawn_blocking(read_claude_configured_model)
+                .await
+                .ok()
+                .flatten()
+            {
                 source = "local_config";
                 if !models
                     .iter()
@@ -663,7 +671,7 @@ fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentModelCatal
             }
         }
         AgentNativeToolKind::Opencode => {
-            if let Some(probed) = probe_opencode_models() {
+            if let Some(probed) = probe_opencode_models().await {
                 models = probed;
                 source = "cli_probe";
             }
@@ -684,7 +692,7 @@ fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentModelCatal
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn list_native_agent_models(
+pub(crate) async fn list_native_agent_models(
     input: ListNativeAgentModelsInput,
 ) -> NativeAgentModelCatalog {
     #[cfg(feature = "mac-app-store")]
@@ -709,7 +717,7 @@ pub(crate) fn list_native_agent_models(
         {
             return catalog.clone();
         }
-        let fresh = build_fresh_model_catalog(input.tool);
+        let fresh = build_fresh_model_catalog(input.tool).await;
         if let Ok(mut guard) = cache.lock() {
             guard.insert(input.tool, (Instant::now(), fresh.clone()));
         }

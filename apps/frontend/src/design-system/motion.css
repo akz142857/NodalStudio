@@ -160,7 +160,7 @@
 
 /* ── 4. Top Contextual Banners & Inline Toolbars ────────────────────────── */
 .active-task-bar,
-.update-banner,
+.app-update-banner,
 .query-save-feedback,
 .code-pr-diff-banner,
 .terminal-find-bar {
@@ -226,7 +226,6 @@
 }
 
 .command-palette,
-.agent-profile-sheet,
 .query-name-dialog,
 .query-ddl-dialog[open],
 .ddl-import-dialog[open],
@@ -268,7 +267,9 @@
   .ops-ssh-sidebar,
   .terminal-session-details,
   .active-task-bar,
-  .update-banner,
+  .app-update-banner,
+  .global-note-panel,
+  .relationship-more > div,
   .query-save-feedback,
   .code-pr-diff-banner,
   .terminal-find-bar,

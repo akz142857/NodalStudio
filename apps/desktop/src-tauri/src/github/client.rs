@@ -2015,6 +2015,18 @@ fn parse_comment_item(entry: &Value, is_review_comment: bool) -> Option<GitHubCo
     })
 }
 
+fn sanitize_external_check_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(parsed.into()),
+        _ => None,
+    }
+}
+
 fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
     let Some(runs) = value.get("check_runs").and_then(Value::as_array) else {
         return Vec::new();
@@ -2052,7 +2064,7 @@ fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
                 .get("details_url")
                 .or_else(|| run.get("html_url"))
                 .and_then(Value::as_str)
-                .map(str::to_owned),
+                .and_then(sanitize_external_check_url),
         };
         match latest_by_name.get(name) {
             Some((existing_rank, _)) if existing_rank >= &rank => {}
@@ -2090,7 +2102,7 @@ fn parse_commit_statuses(value: &Value) -> Vec<GitHubCheckItem> {
             details_url: st
                 .get("target_url")
                 .and_then(Value::as_str)
-                .map(str::to_owned),
+                .and_then(sanitize_external_check_url),
         });
     }
     out

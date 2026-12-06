@@ -1013,12 +1013,14 @@ fn create_detached_worktree(
         .branch(&tmp_branch_name, target_commit, false)
         .map_err(|err| format!("worktree_create_failed::{err}"))?;
 
+    let mut created_worktree = false;
     let create_result = (|| -> Result<(), String> {
         let mut opts = WorktreeAddOptions::new();
         opts.reference(Some(tmp_branch.get()));
         primary_repo
             .worktree(safe_name, target_path, Some(&opts))
             .map_err(|err| format!("worktree_create_failed::{err}"))?;
+        created_worktree = true;
 
         let wt_repo = git2::Repository::open_ext(
             target_path,
@@ -1035,9 +1037,11 @@ fn create_detached_worktree(
         Ok(())
     })();
 
-    let _ = tmp_branch.delete();
-    if create_result.is_err() {
-        if let Ok(wt) = primary_repo.find_worktree(safe_name) {
+    if create_result.is_err() && created_worktree {
+        let expected_target = canonicalize_or_normalize(target_path);
+        if let Ok(wt) = primary_repo.find_worktree(safe_name)
+            && canonicalize_or_normalize(wt.path()) == expected_target
+        {
             let mut prune = WorktreePruneOptions::new();
             prune.working_tree(true).valid(true).locked(true);
             let _ = wt.prune(Some(&mut prune));
@@ -1046,6 +1050,7 @@ fn create_detached_worktree(
             let _ = std::fs::remove_dir_all(target_path);
         }
     }
+    let _ = tmp_branch.delete();
     create_result
 }
 
@@ -1143,6 +1148,12 @@ fn create_managed_worktree_in_repo(
 
     prune_invalid_worktree_entry(&primary_repo, &primary_root, &safe_name);
 
+    if primary_repo.find_worktree(&safe_name).is_ok() {
+        return Err(format!(
+            "worktree_name_conflict::Worktree name '{safe_name}' is already used by an existing worktree"
+        ));
+    }
+
     let managed_root = ensure_managed_worktrees_root(&primary_root)?;
     let target_path = managed_root.join(&safe_name);
     if std::fs::symlink_metadata(&target_path).is_ok() {
@@ -1198,14 +1209,22 @@ pub(crate) async fn code_review_create_managed_worktree(
     state: State<'_, ReviewState>,
 ) -> Result<ManagedWorktreeResult, String> {
     drop(app);
-    let project = resolve_active_project(&state, &project_id)?;
-    tokio::task::spawn_blocking(move || {
-        let directory = project.directory()?;
-        let repo = open_git(&directory, &project.root)?;
-        create_managed_worktree_in_repo(&repo, &input)
-    })
-    .await
-    .map_err(|_| UNAVAILABLE.to_owned())?
+    #[cfg(feature = "mac-app-store")]
+    {
+        drop((project_id, input, state));
+        Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let project = resolve_active_project(&state, &project_id)?;
+        tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            create_managed_worktree_in_repo(&repo, &input)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())?
+    }
 }
 
 fn find_registered_worktree_name(
@@ -1229,26 +1248,35 @@ fn count_unpushed_commits(
     primary_repo: &git2::Repository,
     branch_name: Option<&str>,
 ) -> usize {
-    let Some(branch_name) = branch_name else {
-        return 0;
+    let local_oid = if let Some(name) = branch_name {
+        let Ok(local_branch) = repo.find_branch(name, BranchType::Local) else {
+            return 0;
+        };
+        let Ok(oid) = local_branch
+            .get()
+            .peel_to_commit()
+            .map(|commit| commit.id())
+        else {
+            return 0;
+        };
+        if let Ok(upstream) = local_branch.upstream()
+            && let Ok(upstream_oid) = upstream.get().peel_to_commit().map(|commit| commit.id())
+        {
+            return repo
+                .graph_ahead_behind(oid, upstream_oid)
+                .map_or(0, |(ahead, _behind)| ahead);
+        }
+        oid
+    } else {
+        let Ok(oid) = repo
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .map(|commit| commit.id())
+        else {
+            return 0;
+        };
+        oid
     };
-    let Ok(local_branch) = repo.find_branch(branch_name, BranchType::Local) else {
-        return 0;
-    };
-    let Ok(local_oid) = local_branch
-        .get()
-        .peel_to_commit()
-        .map(|commit| commit.id())
-    else {
-        return 0;
-    };
-    if let Ok(upstream) = local_branch.upstream()
-        && let Ok(upstream_oid) = upstream.get().peel_to_commit().map(|commit| commit.id())
-    {
-        return repo
-            .graph_ahead_behind(local_oid, upstream_oid)
-            .map_or(0, |(ahead, _behind)| ahead);
-    }
 
     let Ok(mut revwalk) = repo.revwalk() else {
         return 1;
@@ -1267,9 +1295,19 @@ fn count_unpushed_commits(
         }
     }
 
+    if branch_name.is_none()
+        && let Ok(references) = repo.references_glob("refs/heads/*")
+    {
+        for reference in references.flatten() {
+            if let Ok(commit) = reference.peel_to_commit() {
+                let _ = revwalk.hide(commit.id());
+            }
+        }
+    }
+
     if !hid_remote_ref {
         let (primary_branch, _) = read_head_branch_and_sha(primary_repo);
-        if primary_branch.as_deref() != Some(branch_name)
+        if (branch_name.is_none() || primary_branch.as_deref() != branch_name)
             && let Ok(primary_head_oid) = primary_repo
                 .head()
                 .and_then(|head| head.peel_to_commit())
@@ -1443,6 +1481,14 @@ fn remove_managed_worktree_in_repo(
             "worktree_is_primary::Cannot remove the primary repository worktree".to_owned(),
         );
     }
+    if repo
+        .workdir()
+        .is_some_and(|active_dir| canonicalize_or_normalize(active_dir) == target_path)
+    {
+        return Err(
+            "worktree_is_active::Switch away from this worktree before removing it".to_owned(),
+        );
+    }
 
     if !report.safe_to_remove && !force {
         return Err(
@@ -1498,14 +1544,22 @@ pub(crate) async fn code_review_remove_managed_worktree(
     state: State<'_, ReviewState>,
 ) -> Result<(), String> {
     drop(app);
-    let project = resolve_active_project(&state, &project_id)?;
-    tokio::task::spawn_blocking(move || {
-        let directory = project.directory()?;
-        let repo = open_git(&directory, &project.root)?;
-        remove_managed_worktree_in_repo(&repo, Path::new(&worktree_path), force)
-    })
-    .await
-    .map_err(|_| UNAVAILABLE.to_owned())?
+    #[cfg(feature = "mac-app-store")]
+    {
+        drop((project_id, worktree_path, force, state));
+        Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let project = resolve_active_project(&state, &project_id)?;
+        tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            remove_managed_worktree_in_repo(&repo, Path::new(&worktree_path), force)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())?
+    }
 }
 
 fn pr_diff_files_in_repo(
@@ -1527,7 +1581,9 @@ fn pr_diff_files_in_repo(
         .map_err(|err| format!("pr_diff_tree_failed::{err}"))?;
 
     let mut diff_opts = DiffOptions::new();
-    diff_opts.ignore_submodules(true);
+    diff_opts
+        .ignore_submodules(true)
+        .max_size(i64::try_from(MAX_PR_BLOB_BYTES).unwrap_or(i64::MAX));
     let mut diff = repo
         .diff_tree_to_tree(
             Some(&merge_base_tree),
@@ -1749,8 +1805,35 @@ pub(crate) async fn code_review_pr_diff_file_content(
 }
 
 #[cfg(not(feature = "mac-app-store"))]
+fn scrub_embedded_url_credentials(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        let prefix = &rest[..after_scheme];
+        result.push_str(prefix);
+        rest = &rest[after_scheme..];
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let is_http = lower_prefix.ends_with("http://") || lower_prefix.ends_with("https://");
+        let authority_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if is_http && let Some(at_idx) = authority.rfind('@') {
+            result.push_str(&authority[at_idx + 1..]);
+        } else {
+            result.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    result.push_str(rest);
+    result
+}
+
+#[cfg(not(feature = "mac-app-store"))]
 fn truncate_git_output(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let sanitized = scrub_embedded_url_credentials(raw);
+    let trimmed = sanitized.trim();
     if trimmed.chars().count() <= MAX_GIT_OUTPUT_CHARS {
         return trimmed.to_owned();
     }
@@ -1765,11 +1848,19 @@ async fn run_git_network_command(
     args: &[&str],
     error_prefix: &str,
 ) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("git");
+    let git_bin = crate::commands::agent_tools::find_binary_on_system("git")
+        .unwrap_or_else(|| PathBuf::from("git"));
+    let mut cmd = tokio::process::Command::new(git_bin);
     cmd.current_dir(repo_root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
+        .env("GCM_INTERACTIVE", "never")
+        .kill_on_drop(true);
+    if let Some(path_env) = crate::commands::agent_tools::resolved_shell_path_env() {
+        cmd.env("PATH", path_env);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     let output = tokio::time::timeout(GIT_NETWORK_TIMEOUT, cmd.output())
         .await
@@ -3018,5 +3109,90 @@ mod tests {
         // Removing via canonical path succeeds cleanly
         remove_managed_worktree_in_repo(&repo, Path::new(&created.path), false).unwrap();
         assert!(!Path::new(&created.path).exists());
+    }
+
+    #[test]
+    fn detached_worktree_name_collision_preserves_non_managed_worktree_and_cleans_temp_branch() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, head_oid) = init_repo_with_commit(&repo_root, &[("a.txt", "1\n")], "init");
+
+        // User creates their own non-managed worktree named "pr-42-review" outside .nodalstudio-worktrees
+        let user_wt_path = sandbox.path().join("user-pr-42");
+        let head_commit = repo.find_commit(head_oid).unwrap();
+        let user_branch = repo.branch("user-work", &head_commit, false).unwrap();
+        let mut opts = WorktreeAddOptions::new();
+        opts.reference(Some(user_branch.get()));
+        repo.worktree("pr-42-review", &user_wt_path, Some(&opts))
+            .unwrap();
+        let dirty_file = user_wt_path.join("important-unsaved.txt");
+        fs::write(&dirty_file, "do not delete me\n").unwrap();
+
+        let err = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: None,
+                base_ref: None,
+                target_sha: Some(head_oid.to_string()),
+                detached: true,
+                worktree_name: "pr-42-review".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("worktree_name_conflict::"),
+            "expected worktree_name_conflict error, got: {err}"
+        );
+        // User's non-managed dirty worktree MUST still exist untouched
+        assert!(dirty_file.exists());
+        assert_eq!(
+            fs::read_to_string(&dirty_file).unwrap(),
+            "do not delete me\n"
+        );
+        // No leaked temporary init branches
+        let leaked = repo
+            .branches(Some(BranchType::Local))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|(branch, _)| branch.name().ok().flatten().map(str::to_owned))
+            .any(|name| name.starts_with("__nodal-wt-init-"));
+        assert!(!leaked);
+    }
+
+    #[test]
+    fn refuses_removing_active_worktree_and_scrubs_pat_in_git_output() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("active-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, _) = init_repo_with_commit(&repo_root, &[("a.txt", "1\n")], "init");
+
+        let created = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/active-check".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "wt-active".to_owned(),
+            },
+        )
+        .unwrap();
+        let active_wt_repo = git2::Repository::open(&created.path).unwrap();
+        let err = remove_managed_worktree_in_repo(&active_wt_repo, Path::new(&created.path), true)
+            .unwrap_err();
+        assert!(
+            err.starts_with("worktree_is_active::"),
+            "expected worktree_is_active error, got: {err}"
+        );
+
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let scrubbed = truncate_git_output(
+                "fatal: unable to access 'https://ghp_secret12345@github.com/org/repo.git/': 403",
+            );
+            assert!(!scrubbed.contains("ghp_secret12345"));
+            assert!(scrubbed.contains("https://github.com/org/repo.git/"));
+        }
     }
 }

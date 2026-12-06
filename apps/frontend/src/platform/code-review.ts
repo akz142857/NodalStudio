@@ -2,15 +2,23 @@ export interface CodeReviewProject {
   id: string;
   savedProjectId?: string | null;
   key: string;
+  /** Stable repository-level key preserved across worktree switches of the same Git repo. */
+  repoKey?: string;
   name: string;
   baseline: string | null;
   git: "folder" | "ready" | "noBaseline" | "unavailable";
+}
+
+export function resolveCodeProjectRepoKey(project: Pick<CodeReviewProject, "key" | "repoKey"> | null | undefined): string | null {
+  if (!project) return null;
+  return project.repoKey || project.key || null;
 }
 
 export interface CodeSavedProject {
   id: string;
   name: string;
   path: string;
+  reviewKey?: string;
   pinned: boolean;
   groupId?: string | null;
 }

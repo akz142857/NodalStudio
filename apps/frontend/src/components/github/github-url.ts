@@ -27,8 +27,18 @@ export function parseGitHubUrl(raw: string): ParsedGitHubUrl | null {
     return null;
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === "localhost" || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return null;
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname
+    || hostname === "localhost"
+    || hostname.endsWith(".localhost")
+    || hostname.startsWith("[")
+    || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)
+  ) {
+    return null;
+  }
+  const port = parsed.port && parsed.port !== "443" && parsed.port !== "80" ? `:${parsed.port}` : "";
+  const host = `${hostname}${port}`;
 
   const segments = parsed.pathname.split("/").filter(Boolean);
   if (segments.length < 4) return null;
@@ -47,7 +57,7 @@ export function parseGitHubUrl(raw: string): ParsedGitHubUrl | null {
   if (!Number.isSafeInteger(number) || number <= 0) return null;
 
   const canonicalKind = kind === "issue" ? "issues" : "pull";
-  const url = `${parsed.protocol}//${host}/${owner}/${repo}/${canonicalKind}/${number}`;
+  const url = `https://${host}/${owner}/${repo}/${canonicalKind}/${number}`;
   return { host, owner, repo, kind, number, url };
 }
 

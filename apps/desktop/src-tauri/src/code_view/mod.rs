@@ -12,9 +12,12 @@ mod file_index;
 mod files;
 #[cfg(target_os = "macos")]
 mod finder;
-#[allow(
-    dead_code,
-    reason = "Commands and DTOs are wired into lib.rs during Phase 1C integration"
+#[cfg_attr(
+    feature = "mac-app-store",
+    allow(
+        dead_code,
+        reason = "Git network/worktree helpers are gated in MAS builds"
+    )
 )]
 pub(crate) mod github_git;
 mod language_server;

@@ -792,7 +792,7 @@
   background: transparent;
   color: var(--ds-text);
   font-size: var(--ds-text-control);
-  font-weight: var(--ds-weight-regular);
+  font-weight: var(--ds-weight-normal);
   text-align: start;
   white-space: nowrap;
   cursor: pointer;

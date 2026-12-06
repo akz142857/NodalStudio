@@ -9,6 +9,7 @@ import {
   type GitHubTaskDetail,
   type ParsedGitHubError,
 } from "../../../platform/github";
+import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import {
   composePrReviewSummaryMarkdown,
@@ -106,10 +107,12 @@ export function CodeReviewSummaryModal({
 
   const openExternal = useCallback(
     (url: string) => {
+      const safeUrl = sanitizeExternalHttpUrl(url);
+      if (!safeUrl) return;
       if (onOpenExternalUrl) {
-        onOpenExternalUrl(url);
-      } else if (typeof window !== "undefined") {
-        window.open(url, "_blank", "noopener,noreferrer");
+        onOpenExternalUrl(safeUrl);
+      } else {
+        openPlatformExternalUrl(safeUrl);
       }
     },
     [onOpenExternalUrl],

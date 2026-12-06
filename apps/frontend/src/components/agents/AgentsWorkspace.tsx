@@ -19,11 +19,12 @@ import {
   type NativeAgentModelCatalog,
   type NativeAgentToolStatus,
 } from "../../platform/agent-tools";
-import type {
-  CodeFinderAction,
-  CodeFinderTarget,
-  CodeReviewPlatform,
-  CodeReviewProject,
+import {
+  resolveCodeProjectRepoKey,
+  type CodeFinderAction,
+  type CodeFinderTarget,
+  type CodeReviewPlatform,
+  type CodeReviewProject,
 } from "../../platform/code-review";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
@@ -62,6 +63,7 @@ import {
 import {
   AGENT_NATIVE_TOOLS,
   LEAD_AGENT_ID,
+  type AgentAvatarPortraitId,
   type AgentNativeTool,
   type AgentRoleRecord,
   type AgentRunRecord,
@@ -85,9 +87,12 @@ import {
 import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import {
   buildDefaultWorkspaceConfig,
+  clampEffortForSelection,
   formatModelDisplayName,
   getEffortLabel,
+  getEffortStopsForSelection,
   resolveEffectiveAgentRuntime,
+  supportsFastForSelection,
 } from "./model-picker/engine-capabilities";
 import {
   sortPresenceMembers,
@@ -359,8 +364,13 @@ export function AgentsWorkspace({
   const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(LEAD_AGENT_ID);
   const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
+  const [loadedRolesRepoKey, setLoadedRolesRepoKey] = useState<string | null>(null);
   const [runs, setRuns] = useState<AgentRunRecord[]>([]);
   const [nativeTools, setNativeTools] = useState<NativeAgentToolStatus[]>([]);
+  const [nativeToolsLoaded, setNativeToolsLoaded] = useState(false);
+  const [workspaceDefaultsLoaded, setWorkspaceDefaultsLoaded] = useState(false);
+  const [sessionWorktreePathByKey, setSessionWorktreePathByKey] = useState<Record<string, string>>({});
+  const fetchedModelToolsRef = useRef<Set<AgentNativeTool>>(new Set());
   const [viewMode, setViewMode] = useState<"chat" | "terminal">("chat");
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
@@ -450,7 +460,7 @@ export function AgentsWorkspace({
   // Contextual Apple HIG menus & single-engine capability picker
   const [forwardMenu, setForwardMenu] = useState<{ replyText: string; anchor: HTMLElement } | null>(null);
   const [forwardedQuoteBySession, setForwardedQuoteBySession] = useState<
-    Record<string, { sourceLabel: string; sourcePortraitId?: string; branchNote: string; replyText: string }>
+    Record<string, { sourceLabel: string; sourcePortraitId?: AgentAvatarPortraitId; branchNote: string; replyText: string }>
   >({});
   const [quotePreviewSessionKey, setQuotePreviewSessionKey] = useState<string | null>(null);
   const [createAgentMenuAnchor, setCreateAgentMenuAnchor] = useState<HTMLElement | null>(null);
@@ -564,7 +574,7 @@ export function AgentsWorkspace({
     [changesQuery.data?.files],
   );
 
-  const repoKey = activeProject?.key ?? "global-workspace";
+  const repoKey = resolveCodeProjectRepoKey(activeProject) ?? "global-workspace";
   const missionReader = missionReaderEntry?.repoKey === repoKey ? missionReaderEntry.target : null;
   const setMissionReader = useCallback(
     (target: MissionReaderTarget | null) => {
@@ -578,39 +588,34 @@ export function AgentsWorkspace({
 
   useEffect(() => {
     let active = true;
-    void detectNativeAgentTools().then((detectedTools) => {
-      if (active) setNativeTools(detectedTools);
-    });
+    void detectNativeAgentTools()
+      .then((detectedTools) => {
+        if (active) setNativeTools(detectedTools);
+      })
+      .catch(() => {
+        // Keep default fallback tool list when detection fails.
+      })
+      .finally(() => {
+        if (active) setNativeToolsLoaded(true);
+      });
     return () => {
       active = false;
     };
   }, []);
 
   useEffect(() => {
-    if (!capabilityPickerOpen && !editingRole) return;
-    let active = true;
-    for (const toolId of AGENT_NATIVE_TOOLS) {
-      if (modelCatalogs[toolId]) continue;
-      void listNativeAgentModels(toolId, false)
-        .then((catalog) => {
-          if (!active) return;
-          setModelCatalogs((prev) => (prev[toolId] ? prev : { ...prev, [toolId]: catalog }));
-        })
-        .catch(() => {
-          // Keep curated fallback catalog on error.
-        });
-    }
-    return () => {
-      active = false;
-    };
-  }, [capabilityPickerOpen, editingRole, modelCatalogs]);
-
-  useEffect(() => {
     let active = true;
     const loadDefaults = () => {
-      void getAgentWorkspaceDefaults("global").then((saved) => {
-        if (active) setWorkspaceDefaultsRaw(saved);
-      });
+      void getAgentWorkspaceDefaults("global")
+        .then((saved) => {
+          if (active) setWorkspaceDefaultsRaw(saved);
+        })
+        .catch(() => {
+          // Keep default workspace config on load error.
+        })
+        .finally(() => {
+          if (active) setWorkspaceDefaultsLoaded(true);
+        });
     };
     loadDefaults();
     window.addEventListener(AGENT_RECORDS_CHANGED_EVENT, loadDefaults);
@@ -624,13 +629,21 @@ export function AgentsWorkspace({
     let active = true;
     const load = async () => {
       const seq = ++loadSeqRef.current;
-      const [roleList, runList] = await Promise.all([
-        listAgentRoles(repoKey),
-        listAgentRuns(repoKey),
-      ]);
-      if (!active || seq !== loadSeqRef.current) return;
-      setSessions(roleList);
-      setRuns(runList);
+      try {
+        const [roleList, runList] = await Promise.all([
+          listAgentRoles(repoKey),
+          listAgentRuns(repoKey),
+        ]);
+        if (!active || seq !== loadSeqRef.current) return;
+        setSessions(roleList);
+        setRuns(runList);
+      } catch {
+        // Keep existing in-memory sessions/runs if storage read fails.
+      } finally {
+        if (active && seq === loadSeqRef.current) {
+          setLoadedRolesRepoKey(repoKey);
+        }
+      }
     };
     void load();
     const onChange = () => {
@@ -983,6 +996,47 @@ export function AgentsWorkspace({
   const workspaceScopeKey = `${repoKey}:${activeWorktreePath ?? ""}`;
   const sessionScopeKey = (sessionId: string) => `${workspaceScopeKey}:${sessionId}`;
   const activeTool: AgentNativeTool = activeRuntime.tool;
+
+  useEffect(() => {
+    if (!capabilityPickerOpen) return;
+    if (fetchedModelToolsRef.current.has(activeTool)) return;
+    fetchedModelToolsRef.current.add(activeTool);
+    let active = true;
+    void listNativeAgentModels(activeTool, false)
+      .then((catalog) => {
+        if (!active) return;
+        setModelCatalogs((prev) => (prev[activeTool] ? prev : { ...prev, [activeTool]: catalog }));
+      })
+      .catch(() => {
+        fetchedModelToolsRef.current.delete(activeTool);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeTool, capabilityPickerOpen]);
+
+  const resolveSessionWorktreePath = useCallback(
+    (session: AgentRoleRecord): string | null => {
+      const bound = sessionWorktreePathByKey[`${repoKey}:${session.id}`];
+      if (bound) return bound;
+      if (session.externalRef) {
+        const matchedTask = activeRepoTasks.find(
+          (item) =>
+            item.deviceWorktreePath
+            && item.externalRef?.provider === "github"
+            && item.externalRef.host.toLowerCase() === session.externalRef!.host.toLowerCase()
+            && item.externalRef.owner.toLowerCase() === session.externalRef!.owner.toLowerCase()
+            && item.externalRef.repo.toLowerCase() === session.externalRef!.repo.toLowerCase()
+            && item.externalRef.kind === session.externalRef!.kind
+            && item.externalRef.number === session.externalRef!.number,
+        );
+        if (matchedTask?.deviceWorktreePath) return matchedTask.deviceWorktreePath;
+      }
+      return activeWorktreePath ?? null;
+    },
+    [activeRepoTasks, activeWorktreePath, repoKey, sessionWorktreePathByKey],
+  );
+  const activeSessionWorktreePath = resolveSessionWorktreePath(activeSession);
   const activeSessionKey = sessionScopeKey(activeSession.id);
   const rawSessionGitHubTaskMeta = githubTaskMetaBySession[activeSessionKey] ?? null;
   const activeSessionGitHubTaskMeta = rawSessionGitHubTaskMeta?.repoKey === repoKey
@@ -990,17 +1044,17 @@ export function AgentsWorkspace({
     : null;
   const activeDraft = draftBySession[activeSessionKey] ?? "";
   const activeTerminalEntry = useMemo<MountedTerminalEntry | null>(() => {
-    if (!activeWorktreePath) return null;
+    if (!activeSessionWorktreePath) return null;
     const sessionToolKey = `${activeSessionKey}:${activeTool}`;
     return {
-      key: `${sessionToolKey}:${activeWorktreePath}`,
+      key: `${sessionToolKey}:${activeSessionWorktreePath}`,
       sessionId: activeSession.id,
       sessionKey: activeSessionKey,
       sessionToolKey,
       tool: activeTool,
-      cwd: activeWorktreePath,
+      cwd: activeSessionWorktreePath,
     };
-  }, [activeSession.id, activeSessionKey, activeTool, activeWorktreePath]);
+  }, [activeSession.id, activeSessionKey, activeSessionWorktreePath, activeTool]);
 
   const rememberTerminal = useCallback((entry: MountedTerminalEntry | null) => {
     if (!entry) return;
@@ -1015,6 +1069,7 @@ export function AgentsWorkspace({
     if (viewMode === "terminal" || nextMode === "terminal") {
       rememberTerminal(activeTerminalEntry);
     }
+    setCapabilityPickerOpen(false);
     setViewMode(nextMode);
   }, [activeTerminalEntry, rememberTerminal, viewMode]);
 
@@ -1041,13 +1096,13 @@ export function AgentsWorkspace({
   const liveTurnForSession = useCallback(
     (sessionId: string): LiveTurnStream | null => {
       for (const turn of Object.values(liveTurnsByRequestId)) {
-        if (turn.workspaceScopeKey === workspaceScopeKey && turn.sessionId === sessionId) {
+        if (turn.repoKey === repoKey && turn.sessionId === sessionId) {
           return turn;
         }
       }
       return null;
     },
-    [liveTurnsByRequestId, workspaceScopeKey],
+    [liveTurnsByRequestId, repoKey],
   );
 
   const isLiveForSession = useCallback(
@@ -1285,7 +1340,10 @@ export function AgentsWorkspace({
   }, [showToast, t]);
 
   const waitingForProjectScope = Boolean(
-    codeReview && (currentProjectQuery.isPending || waitingForWorktree),
+    (codeReview && (currentProjectQuery.isPending || waitingForWorktree))
+      || !nativeToolsLoaded
+      || !workspaceDefaultsLoaded
+      || loadedRolesRepoKey !== repoKey,
   );
   const executeStreamingTurnRef = useRef<
     ((params: {
@@ -1363,6 +1421,14 @@ export function AgentsWorkspace({
           setSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
         }
         setSelectedSessionId(targetSession.id);
+      }
+
+      if (worktreePath) {
+        setSessionWorktreePathByKey((prev) => (
+          prev[`${targetRepoKey}:${targetSession.id}`] === worktreePath
+            ? prev
+            : { ...prev, [`${targetRepoKey}:${targetSession.id}`]: worktreePath }
+        ));
       }
 
       const targetSessionKey = `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
@@ -1644,6 +1710,12 @@ export function AgentsWorkspace({
   async function handleSwitchEmptySessionEngine(nextTool: AgentNativeTool) {
     if (sessionRuns.length > 0 || activeSessionLiveTurn) return;
     if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
+    const nextEffortStops = getEffortStopsForSelection(modelCatalogs, nextTool, null);
+    const nextSupportsFast = supportsFastForSelection(modelCatalogs, nextTool, null);
+    const clampedEffort = clampEffortForSelection(
+      activeSession.runtime?.reasoningEffort ?? "default",
+      nextEffortStops,
+    );
     await saveAgentRole({
       ...activeSession,
       mode: "native_agent",
@@ -1653,6 +1725,8 @@ export function AgentsWorkspace({
         ...(activeSession.runtime ?? {}),
         useWorkspaceDefault: false,
         model: null,
+        reasoningEffort: clampedEffort,
+        fastMode: nextSupportsFast ? Boolean(activeSession.runtime?.fastMode) : false,
       },
     });
   }
@@ -1792,7 +1866,7 @@ export function AgentsWorkspace({
     worktreePathOverride?: string | null;
     forceReadOnlySandbox?: boolean;
   }) {
-    const effectiveWorktreePath = params.worktreePathOverride ?? activeWorktreePath;
+    const effectiveWorktreePath = params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
     if (!effectiveWorktreePath) return;
     if (remoteAiBlocked) {
       showToast(remoteAiBlockMessage, "error");
@@ -1838,6 +1912,9 @@ export function AgentsWorkspace({
     const turnGitHubMeta = rawTurnGitHubMeta?.repoKey === repoKey ? rawTurnGitHubMeta : null;
     const turnRuntime = resolveEffectiveAgentRuntime(activeRole, workspaceDefaults, defaultNativeTool);
     const effectiveTurnTool = turnRuntime.tool;
+    const turnEffortStops = getEffortStopsForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model);
+    const effectiveReasoningEffort = clampEffortForSelection(turnRuntime.reasoningEffort, turnEffortStops);
+    const effectiveFastMode = supportsFastForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model) && turnRuntime.fastMode;
     const effectiveCliSandbox = params.forceReadOnlySandbox || turnGitHubMeta?.interactionMode === "review"
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
@@ -1858,8 +1935,8 @@ export function AgentsWorkspace({
       connectionName: NATIVE_TOOL_LABELS[effectiveTurnTool],
       provider: null,
       model: turnRuntime.model,
-      reasoningEffort: turnRuntime.reasoningEffort !== "default" ? turnRuntime.reasoningEffort : null,
-      fastMode: turnRuntime.fastMode || undefined,
+      reasoningEffort: effectiveReasoningEffort !== "default" ? effectiveReasoningEffort : null,
+      fastMode: effectiveFastMode || undefined,
       cliSandbox: effectiveCliSandbox,
       endpointHost: null,
       baseCommit,
@@ -1950,8 +2027,8 @@ export function AgentsWorkspace({
         prompt: fullPrompt,
         providerSessionId: providerSessionIdBySession[sessionToolKey] ?? null,
         model: turnRuntime.model,
-        reasoningEffort: turnRuntime.reasoningEffort !== "default" ? turnRuntime.reasoningEffort : null,
-        fastMode: turnRuntime.fastMode,
+        reasoningEffort: effectiveReasoningEffort !== "default" ? effectiveReasoningEffort : null,
+        fastMode: effectiveFastMode,
         cliSandbox: effectiveCliSandbox,
         orchestration: orchestrationConfig,
         attachedDatabaseSourceId,
@@ -1986,7 +2063,11 @@ export function AgentsWorkspace({
           errorMessage: message,
           completedAt: result.completedAt,
         });
-        setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
+        setDraftBySession((prev) => ({
+          ...prev,
+          [scopedSessionKey]: cleanPrompt,
+          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
+        }));
         showToast(message, "error");
         return;
       }
@@ -2023,7 +2104,11 @@ export function AgentsWorkspace({
         // Persistence errors must not prevent finally cleanup or draft recovery.
       }
       // Restore draft on failure/cancel so user never loses their prompt.
-      setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
+      setDraftBySession((prev) => ({
+        ...prev,
+        [scopedSessionKey]: cleanPrompt,
+        ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
+      }));
       showToast(parsed.message, "error");
     } finally {
       activeLeadRunsRef.current.delete(runId);
@@ -2039,7 +2124,10 @@ export function AgentsWorkspace({
       window.clearTimeout(scrollTimerRef.current);
       scrollTimerRef.current = window.setTimeout(() => {
         if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
-          streamEndRef.current?.scrollIntoView({ behavior: "smooth" });
+          const target = streamEndRef.current;
+          if (target && typeof target.scrollIntoView === "function") {
+            target.scrollIntoView({ behavior: "smooth" });
+          }
         }
       }, 60);
     }
@@ -2108,7 +2196,7 @@ export function AgentsWorkspace({
   const runningBySessionKey = useMemo(() => {
     const entries: Array<{ sessionId: string; requestId: string; prompt: string }> = [];
     for (const turn of Object.values(liveTurnsByRequestId)) {
-      if (turn.workspaceScopeKey === workspaceScopeKey) {
+      if (turn.repoKey === repoKey) {
         entries.push({
           sessionId: turn.sessionId,
           requestId: turn.requestId,
@@ -2117,7 +2205,7 @@ export function AgentsWorkspace({
       }
     }
     return entries.map((e) => `${e.sessionId}:${e.requestId}`).sort().join("|");
-  }, [liveTurnsByRequestId, workspaceScopeKey]);
+  }, [liveTurnsByRequestId, repoKey]);
 
   const liveTurnsRef = useRef(liveTurnsByRequestId);
   useEffect(() => {
@@ -2191,7 +2279,7 @@ export function AgentsWorkspace({
     const unresolvedDecisions = repoOrchestration.decisions.filter((d) => !d.resolved);
     const activeTurnMap = new Map<string, { requestId: string; prompt: string }>();
     for (const turn of Object.values(liveTurnsRef.current)) {
-      if (turn.workspaceScopeKey === workspaceScopeKey) {
+      if (turn.repoKey === repoKey) {
         activeTurnMap.set(turn.sessionId, { requestId: turn.requestId, prompt: turn.prompt });
       }
     }
@@ -2252,10 +2340,14 @@ export function AgentsWorkspace({
         tool: resolved.tool,
         toolLabel: NATIVE_TOOL_SHORT_LABELS[resolved.tool],
         modelLabel: formatModelDisplayName(modelCatalogs, resolved.tool, resolved.model),
-        effortLabel: resolved.reasoningEffort !== "default"
-          ? getEffortLabel(resolved.reasoningEffort, t)
-          : null,
-        fastMode: resolved.fastMode,
+        effortLabel: (() => {
+          const clamped = clampEffortForSelection(
+            resolved.reasoningEffort,
+            getEffortStopsForSelection(modelCatalogs, resolved.tool, resolved.model),
+          );
+          return clamped !== "default" ? getEffortLabel(clamped, t) : null;
+        })(),
+        fastMode: supportsFastForSelection(modelCatalogs, resolved.tool, resolved.model) && resolved.fastMode,
         status,
         statusSnippet,
         activeRequestId: live?.requestId ?? null,
@@ -2278,6 +2370,7 @@ export function AgentsWorkspace({
     effectiveSessions,
     modelCatalogs,
     presenceStore,
+    repoKey,
     repoOrchestration.decisions,
     runningBySessionKey,
     runs,
@@ -2676,7 +2769,7 @@ export function AgentsWorkspace({
           <div className="agents-workspace-toolbar-actions">
             {(!activeWorktreePath || viewMode === "terminal") && (
               <AgentCapabilityPicker
-                open={capabilityPickerOpen}
+                open={(!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
                 onOpenChange={(nextOpen) => {
                   if (nextOpen) setEditingRole(null);
                   setCapabilityPickerOpen(nextOpen);
@@ -3169,7 +3262,7 @@ export function AgentsWorkspace({
                       <div className="agents-chat-composer-footer">
                         <div className="agents-chat-composer-left">
                           <AgentCapabilityPicker
-                            open={capabilityPickerOpen}
+                            open={Boolean(activeWorktreePath) && viewMode === "chat" && capabilityPickerOpen}
                             onOpenChange={(nextOpen) => {
                               if (nextOpen) setEditingRole(null);
                               setCapabilityPickerOpen(nextOpen);

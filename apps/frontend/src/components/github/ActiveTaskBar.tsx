@@ -1,5 +1,6 @@
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
+import { sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import { ActionIcon } from "../ActionIcon";
 import { useActiveTask } from "./ActiveTaskContext";
 import "./github.css";
@@ -102,20 +103,26 @@ export function ActiveTaskBar() {
             {t("codeReview.tasks.cleanWorktree")}
           </Button>
         )}
-        <a
-          className="active-task-bar-ext-link"
-          href={ref.url}
-          target="_blank"
-          rel="noreferrer"
-          title={t("codeReview.tasks.openOnGitHub")}
-          aria-label={t("codeReview.tasks.openOnGitHub")}
-          onClick={(event) => {
-            event.preventDefault();
-            openExternalUrl(ref.url);
-          }}
-        >
-          <ActionIcon name="externalLink" />
-        </a>
+        {(() => {
+          const safeRefUrl = sanitizeExternalHttpUrl(ref.url);
+          if (!safeRefUrl) return null;
+          return (
+            <a
+              className="active-task-bar-ext-link"
+              href={safeRefUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={t("codeReview.tasks.openOnGitHub")}
+              aria-label={t("codeReview.tasks.openOnGitHub")}
+              onClick={(event) => {
+                event.preventDefault();
+                openExternalUrl(safeRefUrl);
+              }}
+            >
+              <ActionIcon name="externalLink" />
+            </a>
+          );
+        })()}
         <Button
           size="small"
           variant="ghost"

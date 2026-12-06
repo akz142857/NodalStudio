@@ -49,7 +49,7 @@
 .query-sql-editor .cm-lintRange-error { background-image: none; text-decoration: underline wavy var(--ds-danger) 1.5px; text-underline-offset: 3px; }
 .query-sql-editor .cm-tooltip { border: 1px solid var(--ds-border); color: var(--ds-text); background: var(--ds-surface); }
 .query-sql-editor .query-sql-completion {
-  max-width: min(34rem, calc(100vw - 24px));
+  max-width: min(34rem, calc(var(--ds-viewport-width) - 24px));
   border-radius: var(--ds-radius-menu);
   box-shadow: var(--ds-shadow-popover);
 }

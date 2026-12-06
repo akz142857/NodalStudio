@@ -394,11 +394,6 @@ pub(crate) fn prepare_cli_launch(
     provider_session_id: Option<&str>,
     extras: &CliLaunchExtras,
 ) -> Result<PreparedCliLaunch, String> {
-    if extras.read_only && !supports_enforced_read_only(tool) {
-        return Err(format!(
-            "unsupported_sandbox::Engine {tool:?} does not support enforced read-only/verify execution mode."
-        ));
-    }
     let validated_sid = match provider_session_id {
         Some(raw) if !raw.trim().is_empty() => Some(validate_provider_session_id(raw)?),
         _ => None,
@@ -409,6 +404,12 @@ pub(crate) fn prepare_cli_launch(
     };
     let validated_effort = normalize_reasoning_effort(extras.runtime.reasoning_effort.as_deref())?;
     let validated_sandbox = normalize_cli_sandbox(extras.runtime.cli_sandbox.as_deref())?;
+    let effective_read_only = extras.read_only || validated_sandbox == Some("plan_readonly");
+    if effective_read_only && !supports_enforced_read_only(tool) {
+        return Err(format!(
+            "unsupported_sandbox::Engine {tool:?} does not support enforced read-only/verify execution mode."
+        ));
+    }
     let mut args: Vec<String> = Vec::new();
     let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut temp_files: Vec<tempfile::NamedTempFile> = Vec::new();
@@ -2282,5 +2283,33 @@ mod tests {
         assert!(validate_cli_model_id("--malicious").is_err());
         assert!(validate_cli_model_id("gpt-5.4;rm -rf /").is_err());
         assert!(validate_cli_model_id("anthropic/claude-sonnet-4-6").is_ok());
+    }
+
+    #[test]
+    fn cli_sandbox_plan_readonly_fails_closed_on_unsupported_engines() {
+        for unsupported in [
+            AgentNativeToolKind::Opencode,
+            AgentNativeToolKind::Antigravity,
+        ] {
+            let err = prepare_cli_launch(
+                unsupported,
+                "audit untrusted PR",
+                None,
+                &CliLaunchExtras {
+                    read_only: false,
+                    runtime: CliRuntimeLaunchOptions {
+                        cli_sandbox: Some("plan_readonly".into()),
+                        ..CliRuntimeLaunchOptions::default()
+                    },
+                    ..CliLaunchExtras::default()
+                },
+            )
+            .err()
+            .expect("expected plan_readonly to fail closed");
+            assert!(
+                err.starts_with("unsupported_sandbox::"),
+                "expected unsupported_sandbox for {unsupported:?}, got: {err}"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@ import {
   type GitHubTaskItem,
   type ParsedGitHubError,
 } from "../../../platform/github";
+import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import {
   buildTaskBriefPrompt,
@@ -135,10 +136,8 @@ export function CodeTaskDetail({
   }, []);
 
   const copyPlainText = useCallback((value: string, target?: "link" | "branch" | "brief") => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(value);
-    }
-    if (target) {
+    const showCopied = () => {
+      if (!target || !mountedRef.current) return;
       setCopiedTarget(target);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -146,15 +145,20 @@ export function CodeTaskDetail({
       copyTimerRef.current = window.setTimeout(() => {
         if (mountedRef.current) setCopiedTarget(null);
       }, 1500);
+    };
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(value).then(showCopied).catch(() => undefined);
     }
   }, []);
 
   const openExternal = useCallback(
     (url: string) => {
+      const safeUrl = sanitizeExternalHttpUrl(url);
+      if (!safeUrl) return;
       if (onOpenExternalUrl) {
-        onOpenExternalUrl(url);
-      } else if (typeof window !== "undefined") {
-        window.open(url, "_blank", "noopener,noreferrer");
+        onOpenExternalUrl(safeUrl);
+      } else {
+        openPlatformExternalUrl(safeUrl);
       }
     },
     [onOpenExternalUrl],
@@ -267,9 +271,13 @@ export function CodeTaskDetail({
 
   const handlePullLatest = async () => {
     if (!currentDetail || !isRepoMatched || reviewPrBusy) return;
-    await Promise.resolve(onReviewPrInCode(currentDetail));
-    if (mountedRef.current) {
-      void loadDetail(true);
+    try {
+      await Promise.resolve(onReviewPrInCode(currentDetail));
+      if (mountedRef.current) {
+        void loadDetail(true);
+      }
+    } catch {
+      // Errors are surfaced by onReviewPrInCode.
     }
   };
 

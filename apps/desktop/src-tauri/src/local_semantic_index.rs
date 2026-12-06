@@ -2739,6 +2739,7 @@ impl LocalSemanticIndex {
         let model_id = self.effective_model_id(&lexicon, neural.as_deref());
         let expected_dims = self.embedder_dimensions_for(neural.as_deref());
 
+        let before_scope_version = self.scopes.read().await.version(&scope_key);
         let existing: HashMap<String, (String, String)> = if let Ok(Some(pool)) =
             self.try_open_existing().await
         {
@@ -2790,6 +2791,17 @@ impl LocalSemanticIndex {
 
         let _guard = self.lock().await;
         if self.generation() != Some(generation) {
+            return Ok(SemanticSyncResult::default());
+        }
+        if self.scopes.read().await.version(&scope_key) != before_scope_version {
+            return Ok(SemanticSyncResult::default());
+        }
+        let still_latest = store
+            .latest_snapshot(input.source_id)
+            .await
+            .map_err(|_| "Unable to read the latest snapshot for semantic indexing.".to_owned())?
+            .is_some_and(|latest| latest.id == input.snapshot_id);
+        if !still_latest {
             return Ok(SemanticSyncResult::default());
         }
         let current_lexicon = self.active_lexicon();

@@ -23,16 +23,21 @@ describe("user-prompt-parser & AgentUserPromptContent", () => {
           isDraft: false,
           author: "ethankowal",
           authorAssociation: "MEMBER",
+          assignees: [],
+          requestedReviewers: [],
+          checkState: "success",
+          linkedPrNumbers: [],
           url: "https://github.com/wahool/flow-global/pull/42",
           host: "github.com",
           owner: "wahool",
           repo: "flow-global",
+          repoId: "github.com/wahool/flow-global",
+          isFork: false,
           baseRef: "master",
           headRef: "feature/codex-erp-admin-sync",
+          baseSha: "1111111111",
           headSha: "4d7b1cb999",
           updatedAt: "2026-12-06T00:00:00Z",
-          labels: [],
-          commentCount: 1,
         },
         body: [
           "Adds `POST /api/auth/internal/admin-account/create` endpoint.",
@@ -43,13 +48,16 @@ describe("user-prompt-parser & AgentUserPromptContent", () => {
           "### Verification",
           "Run `./gradlew --offline build`.",
         ].join("\n"),
+        hasHiddenHtmlComments: false,
         comments: [
           {
             id: 101,
             author: "reviewer1",
             authorAssociation: "MEMBER",
             body: "Check `V6__admin_account_erp_provisioning.sql` rollback safety.",
+            hasHiddenHtmlComments: false,
             createdAt: "2026-12-06T01:00:00Z",
+            updatedAt: "2026-12-06T01:00:00Z",
             url: "https://github.com/wahool/flow-global/pull/42#discussion_r101",
             isReviewComment: true,
             path: "src/main/resources/db/migration/V6.sql",
@@ -57,9 +65,11 @@ describe("user-prompt-parser & AgentUserPromptContent", () => {
           },
         ],
         checks: [
-          { name: "CI / gradle-build", status: "completed", conclusion: "success", url: null },
+          { name: "CI / gradle-build", status: "completed", conclusion: "success", detailsUrl: null },
         ],
-        linkedIssues: [],
+        linkedPrs: [],
+        fetchedAt: "2026-12-06T01:00:00Z",
+        fromCache: false,
       },
     });
 
@@ -196,5 +206,28 @@ describe("user-prompt-parser & AgentUserPromptContent", () => {
     const link = screen.getByRole("link", { name: "PR #194" });
     fireEvent.click(link);
     expect(onOpenExternalUrl).toHaveBeenCalledWith("https://github.com/wahool/flow-sdk/pull/194");
+  });
+
+  it("preserves '>' and '<' in forwarded quote labels and ignores fenced code tags", () => {
+    const prompt = buildForwardedQuotePrompt({
+      instruction: "Please check this.",
+      sourceLabel: "#42 Migrate auth -> v2 <T>",
+      branchNote: "feat/a->b",
+      replyText: "Looks solid.",
+    });
+    const parsed = parseForwardedQuotePrompt(prompt);
+    expect(parsed?.sourceLabel).toBe("#42 Migrate auth -> v2 <T>");
+    expect(parsed?.branchNote).toBe("feat/a->b");
+    expect(parsed?.quotedMarkdown).toBe("Looks solid.");
+
+    const fenced = [
+      "Here is an example tag:",
+      "```xml",
+      '<forwarded_agent_reply source="example">',
+      "Not a real quote",
+      "</forwarded_agent_reply>",
+      "```",
+    ].join("\n");
+    expect(parseForwardedQuotePrompt(fenced)).toBeNull();
   });
 });

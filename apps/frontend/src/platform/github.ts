@@ -1,4 +1,5 @@
 import { invoke } from "./desktop-invoke";
+import { sanitizeExternalHttpUrl } from "./open-external-url";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
 export type GitHubAccountSource = "ghCli" | "pat" | "oauth";
@@ -301,10 +302,13 @@ export function parseGitHubError(error: unknown): ParsedGitHubError {
         return {
           code: candidate,
           message: message || raw,
-          ssoUrl: /^https?:\/\//i.test(maybeUrl) ? maybeUrl : undefined,
+          ssoUrl: sanitizeExternalHttpUrl(maybeUrl) ?? undefined,
         };
       }
       return { code: candidate, message: detail || raw };
+    }
+    if (/^[a-z][a-z0-9_]*$/.test(candidate) && detail) {
+      return { code: "unknown", message: detail };
     }
   }
   return { code: "unknown", message: raw.trim() };

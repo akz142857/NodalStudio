@@ -4,7 +4,8 @@ import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane"
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
-import type { CodeFileOpenRequest, CodeReviewProject } from "./platform/code-review";
+import { openPlatformExternalUrl } from "./platform/open-external-url";
+import { resolveCodeProjectRepoKey, type CodeFileOpenRequest, type CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { I18nProvider, useI18n, useEventTranslator } from "./i18n";
@@ -1746,13 +1747,7 @@ export function App() {
     openCodeReview();
   }
   const openExternalUrl = useCallback((url: string) => {
-    if (platform.terminal?.openUrl) {
-      void platform.terminal.openUrl(url).catch(() => {
-        window.open(url, "_blank", "noopener,noreferrer");
-      });
-    } else {
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
+    openPlatformExternalUrl(url);
   }, []);
   function requestExternalTaskModal(
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree",
@@ -2295,7 +2290,7 @@ export function App() {
     <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
     <ActiveTaskProvider
-      repoKey={activeCodeProject.data?.key}
+      repoKey={resolveCodeProjectRepoKey(activeCodeProject.data) ?? undefined}
       onOpenTaskBrief={(task) => requestExternalTaskModal("brief", task)}
       onOpenCodeChanges={handleOpenActiveTaskChanges}
       onOpenDraftPr={(task) => requestExternalTaskModal("draftPr", task)}

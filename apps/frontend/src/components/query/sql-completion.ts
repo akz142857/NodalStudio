@@ -514,11 +514,33 @@ export function sqlCompletionContext(state: EditorState, pos: number, catalog: S
 
 type Candidate = { name: string; option: SqlCompletion };
 const candidateIndices = new WeakMap<readonly SqlCompletion[], readonly Candidate[]>();
+const multiRelationColumnCache = new WeakMap<SqlCompletionCatalog, Map<string, readonly SqlCompletion[]>>();
 
 export interface SqlCompletionRanking {
   tables: ReadonlyMap<string, number>;
   related: ReadonlyMap<string, number>;
   columns: ReadonlyMap<string, number>;
+}
+
+function sqlCompletionScore(
+  entry: SqlCompletion,
+  tables: ReadonlyMap<string, number>,
+  related: ReadonlyMap<string, number>,
+  columns: ReadonlyMap<string, number>,
+  context: SqlContext | undefined,
+): number {
+  if (!entry.tableKey) return 0;
+  if (entry.column) return context?.tableKey === entry.tableKey ? columns.get(entry.column) ?? 0 : 0;
+  return (context?.join ? related.get(entry.tableKey) ?? 0 : 0) * 65 + (tables.get(entry.tableKey) ?? 0);
+}
+
+function hasActiveRanking(ranking: SqlCompletionRanking | undefined, completion: SqlContext | undefined): boolean {
+  if (!ranking) return false;
+  if (completion?.mode === "columns") return ranking.columns.size > 0;
+  if (completion?.mode === "tables") {
+    return ranking.tables.size > 0 || (Boolean(completion.join) && ranking.related.size > 0);
+  }
+  return ranking.tables.size > 0 || (Boolean(completion?.join) && ranking.related.size > 0) || ranking.columns.size > 0;
 }
 
 function matchCandidates(
@@ -535,25 +557,35 @@ function matchCandidates(
     candidateIndices.set(options, index);
   }
   const query = text.toLowerCase();
-  const hasRanking = Boolean(ranking && (ranking.tables.size || ranking.related.size || ranking.columns.size));
+  const hasRanking = hasActiveRanking(ranking, completion);
   let lo = 0, hi = index.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (index[mid].name < query) lo = mid + 1;
     else hi = mid;
   }
-  const prefixMatches: SqlCompletion[] = [];
-  while (lo < index.length && (hasRanking || prefixMatches.length < MAX_SQL_COMPLETIONS) && index[lo].name.startsWith(query)) {
-    prefixMatches.push(index[lo++].option);
+  const scoredPrefix: SqlCompletion[] = [];
+  const unscoredPrefix: SqlCompletion[] = [];
+  while (lo < index.length && (hasRanking || unscoredPrefix.length < MAX_SQL_COMPLETIONS) && index[lo].name.startsWith(query)) {
+    const option = index[lo++].option;
+    if (hasRanking && ranking && sqlCompletionScore(option, ranking.tables, ranking.related, ranking.columns, completion) > 0) {
+      scoredPrefix.push(option);
+    } else if (unscoredPrefix.length < MAX_SQL_COMPLETIONS) {
+      unscoredPrefix.push(option);
+    }
   }
-  if (hasRanking && ranking && prefixMatches.length > MAX_SQL_COMPLETIONS) {
-    prefixMatches.sort((a, b) => compareSqlCompletions(a, b, ranking.tables, ranking.related, ranking.columns, completion));
-    return prefixMatches.slice(0, MAX_SQL_COMPLETIONS);
+  if (hasRanking && ranking && scoredPrefix.length > 1) {
+    scoredPrefix.sort((a, b) => compareSqlCompletions(a, b, ranking.tables, ranking.related, ranking.columns, completion));
   }
+  const prefixMatches = scoredPrefix.length >= MAX_SQL_COMPLETIONS
+    ? scoredPrefix.slice(0, MAX_SQL_COMPLETIONS)
+    : [...scoredPrefix, ...unscoredPrefix.slice(0, MAX_SQL_COMPLETIONS - scoredPrefix.length)];
   if (query.length < 2 || prefixMatches.length >= MAX_SQL_COMPLETIONS) {
-    return prefixMatches.slice(0, MAX_SQL_COMPLETIONS);
+    return prefixMatches;
   }
-  const fuzzyMatches: SqlCompletion[] = [];
+  const remaining = MAX_SQL_COMPLETIONS - prefixMatches.length;
+  const scoredFuzzy: SqlCompletion[] = [];
+  const unscoredFuzzy: SqlCompletion[] = [];
   for (const { name, option } of index) {
     if (name.startsWith(query)) continue;
     let offset = 0;
@@ -561,24 +593,46 @@ function matchCandidates(
       offset = name.indexOf(char, offset) + 1;
       if (!offset) break;
     }
-    if (offset) fuzzyMatches.push(option);
-    if (!hasRanking && prefixMatches.length + fuzzyMatches.length >= MAX_SQL_COMPLETIONS) break;
+    if (offset) {
+      if (hasRanking && ranking && sqlCompletionScore(option, ranking.tables, ranking.related, ranking.columns, completion) > 0) {
+        scoredFuzzy.push(option);
+      } else if (unscoredFuzzy.length < remaining) {
+        unscoredFuzzy.push(option);
+      }
+    }
+    if (!hasRanking && unscoredFuzzy.length >= remaining) break;
   }
-  if (hasRanking && ranking && fuzzyMatches.length > 1) {
-    fuzzyMatches.sort((a, b) => compareSqlCompletions(a, b, ranking.tables, ranking.related, ranking.columns, completion));
+  if (hasRanking && ranking && scoredFuzzy.length > 1) {
+    scoredFuzzy.sort((a, b) => compareSqlCompletions(a, b, ranking.tables, ranking.related, ranking.columns, completion));
   }
-  return [...prefixMatches, ...fuzzyMatches].slice(0, MAX_SQL_COMPLETIONS);
+  const fuzzyMatches = scoredFuzzy.length >= remaining
+    ? scoredFuzzy.slice(0, remaining)
+    : [...scoredFuzzy, ...unscoredFuzzy.slice(0, remaining - scoredFuzzy.length)];
+  return [...prefixMatches, ...fuzzyMatches];
 }
 
 function candidatesFor(completion: SqlContext, catalog: SqlCompletionCatalog) {
   if (completion.mode === "columns") {
     const relations = completion.relations ?? [];
     if (relations.length === 1) return relations[0].columns;
-    return relations.flatMap((relation) => relation.columns.map((column) => ({
+    const cacheKey = relations
+      .map((r) => `${r.tableKey ?? ""}:${r.qualifier}:${r.explicitAlias ? 1 : 0}:${r.columns.length}`)
+      .join("|");
+    let catalogCache = multiRelationColumnCache.get(catalog);
+    if (!catalogCache) {
+      catalogCache = new Map();
+      multiRelationColumnCache.set(catalog, catalogCache);
+    }
+    const cached = catalogCache.get(cacheKey);
+    if (cached) return cached;
+    const combined = relations.flatMap((relation) => relation.columns.map((column) => ({
       ...column,
       apply: `${quoteIdentifier(relation.qualifier, catalog.dialect)}.${quoteIdentifier(column.label, catalog.dialect)}`,
       detail: relation.explicitAlias ? `${relation.qualifier} · ${column.detail}` : column.detail,
     })));
+    if (catalogCache.size >= 32) catalogCache.clear();
+    catalogCache.set(cacheKey, combined);
+    return combined;
   }
   if (completion.mode === "tables") {
     if (completion.schema) return catalog.schemaTables.get(completion.schema) ?? [];
@@ -651,10 +705,8 @@ export function compareSqlCompletions(
   tables: ReadonlyMap<string, number>, related: ReadonlyMap<string, number>, columns: ReadonlyMap<string, number>,
   context: SqlContext | undefined,
 ) {
-  const score = (entry: SqlCompletion) => {
-    if (!entry.tableKey) return 0;
-    if (entry.column) return context?.tableKey === entry.tableKey ? columns.get(entry.column) ?? 0 : 0;
-    return (context?.join ? related.get(entry.tableKey) ?? 0 : 0) * 65 + (tables.get(entry.tableKey) ?? 0);
-  };
-  return score(b) - score(a) || a.label.localeCompare(b.label);
+  const diff = sqlCompletionScore(b, tables, related, columns, context)
+    - sqlCompletionScore(a, tables, related, columns, context);
+  if (diff !== 0) return diff;
+  return a.label < b.label ? -1 : a.label > b.label ? 1 : 0;
 }

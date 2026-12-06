@@ -238,8 +238,8 @@
   top: calc(100% + 8px);
   right: 0;
   z-index: var(--ds-layer-popover);
-  width: min(368px, calc(100vw - 24px));
-  max-height: min(520px, calc(100vh - 84px));
+  width: min(368px, calc(var(--ds-viewport-width) - 24px));
+  max-height: min(520px, calc(var(--ds-viewport-height) - 84px));
   display: flex;
   flex-direction: column;
   border-radius: var(--ds-radius-dialog);
