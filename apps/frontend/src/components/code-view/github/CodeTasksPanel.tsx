@@ -30,6 +30,7 @@ import {
   type GitHubTaskFilter,
   type GitHubTaskItem,
   type GitHubTaskKind,
+  type GitHubTaskListResponse,
   type GitRemoteInfo,
   type ParsedGitHubError,
 } from "../../../platform/github";
@@ -40,9 +41,16 @@ import { AGENT_RECORDS_CHANGED_EVENT, listAgentTasks } from "../agents/agent-sto
 import type { AgentTaskRecord } from "../agents/agent-types";
 import "./code-tasks.css";
 
+export interface CodeTasksLiveStatus {
+  actionableCount: number;
+  unreadUpdatesCount: number;
+  syncing: boolean;
+}
+
 export interface CodeTasksPanelProps {
   projectId?: string;
   repoKey?: string;
+  visible?: boolean;
   offlineMode?: boolean;
   isMasBuild?: boolean;
   selectedTaskRef?: { kind: GitHubTaskKind; number: number; host: string; owner: string; repo: string } | null;
@@ -53,12 +61,75 @@ export interface CodeTasksPanelProps {
   onOpenSettings: () => void;
   onCleanWorktree?: (worktreePath: string, label: string) => void;
   onOpenExternalUrl?: (url: string) => void;
+  onTasksStatusChange?: (status: CodeTasksLiveStatus) => void;
+  onTaskItemUpdated?: (item: GitHubTaskItem, binding: GitHubRepoBinding | null) => void;
 }
 
 type PrimaryTab = "needs_action" | "issues" | "pulls";
 type IssuesSubFilter = "assigned" | "issues";
 type PullsSubFilter = "review_requested" | "my_prs" | "pulls";
 type TaskStateFilter = "open" | "closed" | "all";
+type TaskDeltaKind =
+  | "new"
+  | "ci_pass"
+  | "ci_fail"
+  | "ci_pending"
+  | "commits"
+  | "merged"
+  | "closed"
+  | "reopened"
+  | "ready"
+  | "updated";
+
+const AUTO_REFRESH_VISIBLE_MS = 45_000;
+const AUTO_REFRESH_BACKGROUND_MS = 90_000;
+const FOCUS_REFRESH_THROTTLE_MS = 15_000;
+const MAX_SWR_CACHE_ENTRIES = 24;
+
+function taskItemMapKey(item: Pick<GitHubTaskItem, "host" | "owner" | "repo" | "kind" | "number">): string {
+  return githubExternalKey(item.host, item.owner, item.repo, item.kind, item.number).toLowerCase();
+}
+
+function classifyTaskDelta(prev: GitHubTaskItem | undefined, next: GitHubTaskItem): TaskDeltaKind | null {
+  if (!prev) return "new";
+  if (next.state !== prev.state) {
+    if (next.state === "merged") return "merged";
+    if (next.state === "open") return "reopened";
+    return "closed";
+  }
+  if (prev.isDraft && !next.isDraft) return "ready";
+  const prevCheck = normalizeCheckTone(prev.checkState);
+  const nextCheck = normalizeCheckTone(next.checkState);
+  if (nextCheck && nextCheck !== "unknown" && nextCheck !== prevCheck) {
+    if (nextCheck === "success") return "ci_pass";
+    if (nextCheck === "failure") return "ci_fail";
+    if (nextCheck === "pending") return "ci_pending";
+  }
+  if (next.headSha && prev.headSha && next.headSha !== prev.headSha) return "commits";
+  if (
+    next.updatedAt !== prev.updatedAt ||
+    next.linkedPrNumbers.length !== prev.linkedPrNumbers.length ||
+    next.title !== prev.title
+  ) {
+    return "updated";
+  }
+  return null;
+}
+
+function deltaLabelForKind(kind: TaskDeltaKind, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (kind) {
+    case "new": return t("codeReview.tasks.deltaNew");
+    case "ci_pass": return t("codeReview.tasks.deltaCiPass");
+    case "ci_fail": return t("codeReview.tasks.deltaCiFail");
+    case "ci_pending": return t("codeReview.tasks.deltaCiPending");
+    case "commits": return t("codeReview.tasks.deltaCommits");
+    case "merged": return t("codeReview.tasks.deltaMerged");
+    case "closed": return t("codeReview.tasks.deltaClosed");
+    case "reopened": return t("codeReview.tasks.deltaReopened");
+    case "ready": return t("codeReview.tasks.deltaReady");
+    case "updated": return t("codeReview.tasks.deltaUpdated");
+  }
+}
 
 function isValidTaskFilter(value: string | null | undefined): value is GitHubTaskFilter {
   return (
@@ -161,6 +232,7 @@ interface RowContextMenuState {
 export function CodeTasksPanel({
   projectId,
   repoKey,
+  visible = true,
   offlineMode = false,
   isMasBuild = false,
   selectedTaskRef,
@@ -171,6 +243,8 @@ export function CodeTasksPanel({
   onOpenSettings,
   onCleanWorktree,
   onOpenExternalUrl,
+  onTasksStatusChange,
+  onTaskItemUpdated,
 }: CodeTasksPanelProps) {
   const { t, locale } = useI18n();
   const baseId = useId();
@@ -204,8 +278,12 @@ export function CodeTasksPanel({
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
   const [fromCache, setFromCache] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [backgroundRefreshing, setBackgroundRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  const [swrCacheByKey, setSwrCacheByKey] = useState<Record<string, GitHubTaskListResponse>>({});
+  const [itemDeltas, setItemDeltas] = useState<Record<string, TaskDeltaKind>>({});
   const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<RowContextMenuState | null>(null);
   const sourcePopoverRef = useRef<HTMLDivElement | null>(null);
@@ -219,8 +297,22 @@ export function CodeTasksPanel({
   const agentEventSeqRef = useRef(0);
   const ghAutoDetectAttemptedRef = useRef(false);
   const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const lastSyncedAtMsRef = useRef(0);
+  const rateLimitRemainingRef = useRef<number | null>(null);
+  const knownSnapshotByKeyRef = useRef<Map<string, Map<string, GitHubTaskItem>>>(new Map());
+  const prevVisibleRef = useRef(visible);
+  const selectedTaskRefLatest = useRef(selectedTaskRef);
+  const bindingLatestRef = useRef(binding);
+  const onTaskItemUpdatedRef = useRef(onTaskItemUpdated);
   const lastConsumedPendingUrlRef = useRef<string | null>(null);
   const tabListRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    selectedTaskRefLatest.current = selectedTaskRef;
+    bindingLatestRef.current = binding;
+    onTaskItemUpdatedRef.current = onTaskItemUpdated;
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -235,13 +327,20 @@ export function CodeTasksPanel({
     setPrevRepoIdentityKey(repoIdentityKey);
     setRemotesLoaded(false);
     setBindingLoaded(false);
+    setSelectedRemoteName("");
     setItems([]);
     setPage(1);
     setHasNextPage(false);
     setNextPage(null);
+    setFetchedAt(null);
     setLoading(false);
+    setBackgroundRefreshing(false);
     setLoadingMore(false);
     setError(null);
+    setSyncWarning(null);
+    setItemDeltas({});
+    setRowMenu(null);
+    setSourcePopoverOpen(false);
   }
 
   const openExternal = useCallback(
@@ -442,27 +541,123 @@ export function CodeTasksPanel({
   if (prevFetchParamsKey !== fetchParamsKey) {
     setPrevFetchParamsKey(fetchParamsKey);
     if (readyToFetch) {
-      setItems([]);
+      const cached = canFetchList ? swrCacheByKey[fetchParamsKey] : undefined;
+      setItems(cached?.items ?? []);
       setPage(1);
-      setHasNextPage(false);
-      setNextPage(null);
+      setHasNextPage(cached?.hasNextPage ?? false);
+      setNextPage(cached?.nextPage ?? null);
+      setFetchedAt(cached?.fetchedAt ?? null);
+      setFromCache(cached?.fromCache ?? false);
       setLoadingMore(false);
       setError(null);
-      setLoading(canFetchList);
+      setSyncWarning(null);
+      setItemDeltas({});
+      setLoading(canFetchList && !cached);
+      setBackgroundRefreshing(Boolean(canFetchList && cached));
     }
   }
 
+  const applyListResponse = useCallback(
+    (
+      response: GitHubTaskListResponse,
+      paramsKey: string,
+      options: { pageNum: number; append: boolean; silent?: boolean },
+    ) => {
+      rateLimitRemainingRef.current = response.rateLimitRemaining;
+      lastSyncedAtMsRef.current = Date.now();
+
+      if (!options.append && options.pageNum === 1) {
+        setSwrCacheByKey((prev) => {
+          const keys = Object.keys(prev);
+          const next = keys.length >= MAX_SWR_CACHE_ENTRIES && !prev[paramsKey]
+            ? Object.fromEntries(keys.slice(1).map((k) => [k, prev[k]]))
+            : { ...prev };
+          next[paramsKey] = response;
+          return next;
+        });
+
+        const prevSnapshot = knownSnapshotByKeyRef.current.get(paramsKey);
+        const nextSnapshot = new Map<string, GitHubTaskItem>();
+        const detectedDeltas: Record<string, TaskDeltaKind> = {};
+        const selected = selectedTaskRefLatest.current;
+
+        for (const item of response.items) {
+          const key = taskItemMapKey(item);
+          nextSnapshot.set(key, item);
+          if (prevSnapshot) {
+            const delta = classifyTaskDelta(prevSnapshot.get(key), item);
+            if (delta) {
+              detectedDeltas[key] = delta;
+              if (
+                selected &&
+                selected.kind === item.kind &&
+                selected.number === item.number &&
+                selected.host.toLowerCase() === item.host.toLowerCase() &&
+                selected.owner.toLowerCase() === item.owner.toLowerCase() &&
+                selected.repo.toLowerCase() === item.repo.toLowerCase()
+              ) {
+                onTaskItemUpdatedRef.current?.(item, bindingLatestRef.current);
+              }
+            }
+          }
+        }
+        knownSnapshotByKeyRef.current.set(paramsKey, nextSnapshot);
+        if (prevSnapshot && Object.keys(detectedDeltas).length > 0) {
+          setItemDeltas((prev) => {
+            const activeKeys = new Set(response.items.map((it) => taskItemMapKey(it)));
+            const merged: Record<string, TaskDeltaKind> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (activeKeys.has(k)) merged[k] = v;
+            }
+            return { ...merged, ...detectedDeltas };
+          });
+        } else if (!options.silent) {
+          setItemDeltas({});
+        }
+      }
+
+      setItems((prev) => {
+        if (!options.append) return response.items;
+        const seen = new Set(prev.map((it) => `${it.kind}:${it.number}`));
+        const merged = [...prev];
+        for (const nextItem of response.items) {
+          const key = `${nextItem.kind}:${nextItem.number}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(nextItem);
+          }
+        }
+        return merged;
+      });
+      setPage(options.pageNum);
+      setHasNextPage(response.hasNextPage);
+      setNextPage(response.nextPage);
+      setFetchedAt(response.fetchedAt);
+      setFromCache(response.fromCache);
+      setError(null);
+      setSyncWarning(null);
+    },
+    [],
+  );
+
   const fetchTasks = useCallback(
-    async (options: { pageNum: number; append: boolean; forceRefresh?: boolean }) => {
+    async (options: { pageNum: number; append: boolean; forceRefresh?: boolean; silent?: boolean }) => {
       if (offlineMode || !activeRemote?.host || !activeRemote.owner || !activeRemote.repo || accounts.length === 0) {
         return;
       }
+      if (options.silent && inFlightRef.current) {
+        return;
+      }
       const seq = ++requestSeqRef.current;
+      inFlightRef.current = true;
       if (options.append) {
         setLoadingMore(true);
+      } else if (options.silent) {
+        setBackgroundRefreshing(true);
       } else {
         setLoading(true);
         setError(null);
+        setSyncWarning(null);
       }
       try {
         const response = await githubListTasks({
@@ -477,45 +672,50 @@ export function CodeTasksPanel({
           forceRefresh: options.forceRefresh,
         });
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
-        setItems((prev) => {
-          if (!options.append) return response.items;
-          const seen = new Set(prev.map((it) => `${it.kind}:${it.number}`));
-          const merged = [...prev];
-          for (const nextItem of response.items) {
-            const key = `${nextItem.kind}:${nextItem.number}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              merged.push(nextItem);
-            }
-          }
-          return merged;
-        });
-        setPage(options.pageNum);
-        setHasNextPage(response.hasNextPage);
-        setNextPage(response.nextPage);
-        setFetchedAt(response.fetchedAt);
-        setFromCache(response.fromCache);
-        setError(null);
+        applyListResponse(response, fetchParamsKey, options);
       } catch (err) {
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
-        setError(parseGitHubError(err));
+        const parsed = parseGitHubError(err);
+        if (options.silent) {
+          setSyncWarning(parsed.message || t("codeReview.tasks.syncWarning"));
+        } else {
+          setError(parsed);
+        }
       } finally {
+        if (seq === requestSeqRef.current) {
+          inFlightRef.current = false;
+        }
         if (mountedRef.current && seq === requestSeqRef.current) {
           setLoading(false);
+          setBackgroundRefreshing(false);
           setLoadingMore(false);
         }
       }
     },
-    [offlineMode, activeRemote, accounts.length, effectiveAccountId, activeFilter, stateFilter, debouncedQuery],
+    [
+      offlineMode,
+      activeRemote,
+      accounts.length,
+      effectiveAccountId,
+      activeFilter,
+      stateFilter,
+      debouncedQuery,
+      applyListResponse,
+      fetchParamsKey,
+      t,
+    ],
   );
 
   useEffect(() => {
     if (!readyToFetch) return;
     const seq = ++requestSeqRef.current;
     if (!canFetchList || !activeRemote?.host || !activeRemote.owner || !activeRemote.repo) {
+      inFlightRef.current = false;
       return;
     }
     let active = true;
+    inFlightRef.current = true;
+    const hasWarmCache = Boolean(knownSnapshotByKeyRef.current.has(fetchParamsKey));
     void githubListTasks({
       host: activeRemote.host,
       owner: activeRemote.owner,
@@ -529,19 +729,25 @@ export function CodeTasksPanel({
     })
       .then((response) => {
         if (!active || seq !== requestSeqRef.current) return;
-        setItems(response.items);
-        setPage(1);
-        setHasNextPage(response.hasNextPage);
-        setNextPage(response.nextPage);
-        setFetchedAt(response.fetchedAt);
-        setFromCache(response.fromCache);
-        setError(null);
+        applyListResponse(response, fetchParamsKey, { pageNum: 1, append: false, silent: hasWarmCache });
         setLoading(false);
+        setBackgroundRefreshing(false);
       })
       .catch((err: unknown) => {
         if (!active || seq !== requestSeqRef.current) return;
-        setError(parseGitHubError(err));
+        const parsed = parseGitHubError(err);
+        if (hasWarmCache) {
+          setSyncWarning(parsed.message || t("codeReview.tasks.syncWarning"));
+        } else {
+          setError(parsed);
+        }
         setLoading(false);
+        setBackgroundRefreshing(false);
+      })
+      .finally(() => {
+        if (seq === requestSeqRef.current) {
+          inFlightRef.current = false;
+        }
       });
     return () => {
       active = false;
@@ -554,6 +760,86 @@ export function CodeTasksPanel({
     activeFilter,
     stateFilter,
     debouncedQuery,
+    fetchParamsKey,
+    applyListResponse,
+    t,
+  ]);
+
+  // Automatic background refresh: periodic polling + window focus + visibility regain + panel open.
+  const canAutoRefresh = Boolean(
+    canFetchList &&
+      !offlineMode &&
+      !debouncedQuery &&
+      page === 1 &&
+      (!error ||
+        (error.code !== "rate_limited" &&
+          error.code !== "unauthenticated" &&
+          error.code !== "sso_required" &&
+          error.code !== "offline")),
+  );
+
+  const triggerSilentAutoRefresh = useCallback(
+    (forceThrottleBypass = false) => {
+      if (!canAutoRefresh) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (rateLimitRemainingRef.current !== null && rateLimitRemainingRef.current < 10) return;
+      if (!forceThrottleBypass && Date.now() - lastSyncedAtMsRef.current < FOCUS_REFRESH_THROTTLE_MS) {
+        return;
+      }
+      void fetchTasks({ pageNum: 1, append: false, forceRefresh: false, silent: true });
+    },
+    [canAutoRefresh, fetchTasks],
+  );
+
+  useEffect(() => {
+    const justBecameVisible = visible && !prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (justBecameVisible) {
+      triggerSilentAutoRefresh(false);
+    }
+  }, [visible, triggerSilentAutoRefresh]);
+
+  useEffect(() => {
+    if (!canAutoRefresh) return;
+    const intervalMs = visible ? AUTO_REFRESH_VISIBLE_MS : AUTO_REFRESH_BACKGROUND_MS;
+    const intervalId = window.setInterval(() => {
+      triggerSilentAutoRefresh(true);
+    }, intervalMs);
+
+    const onFocusOrVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      triggerSilentAutoRefresh(false);
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [canAutoRefresh, visible, triggerSilentAutoRefresh]);
+
+  const unreadUpdatesCount = Object.keys(itemDeltas).length;
+
+  useEffect(() => {
+    if (!onTasksStatusChange) return;
+    const actionableCount = canFetchList && stateFilter === "open"
+      ? items.length
+      : 0;
+    onTasksStatusChange({
+      actionableCount,
+      unreadUpdatesCount,
+      syncing: loading || backgroundRefreshing,
+    });
+  }, [
+    onTasksStatusChange,
+    canFetchList,
+    stateFilter,
+    items.length,
+    unreadUpdatesCount,
+    loading,
+    backgroundRefreshing,
   ]);
 
   const openParsedUrl = useCallback(
@@ -857,7 +1143,11 @@ export function CodeTasksPanel({
     (primaryTab === "needs_action" && activeFilter === "all");
 
   return (
-    <section className="code-tasks-panel ds-surface" aria-label={t("codeReview.tasks.title")}>
+    <section
+      className="code-tasks-panel ds-surface"
+      aria-label={t("codeReview.tasks.title")}
+      hidden={!visible}
+    >
       <header className="code-tasks-header">
         <h2 className="code-tasks-header-title" title={repoSlug}>
           <ActionIcon name="github" />
@@ -938,10 +1228,10 @@ export function CodeTasksPanel({
           <button
             type="button"
             className="code-tasks-icon-btn"
-            data-spinning={loading || undefined}
+            data-spinning={loading || backgroundRefreshing || undefined}
             aria-label={t("codeReview.tasks.refresh")}
             title={t("codeReview.tasks.refresh")}
-            disabled={loading || offlineMode || !activeRemote || accounts.length === 0}
+            disabled={loading || backgroundRefreshing || offlineMode || !activeRemote || accounts.length === 0}
             onClick={() => {
               void fetchTasks({ pageNum: 1, append: false, forceRefresh: true });
             }}
@@ -1134,6 +1424,50 @@ export function CodeTasksPanel({
         </div>
       )}
 
+      {!isNotConnected && !isNoRemote && !offlineMode && (backgroundRefreshing || syncWarning || unreadUpdatesCount > 0) && (
+        <div
+          className="code-tasks-live-strip"
+          data-tone={syncWarning && !backgroundRefreshing ? "warning" : undefined}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="code-tasks-live-strip-main">
+            <span
+              className="code-tasks-live-dot"
+              data-syncing={backgroundRefreshing || undefined}
+              data-tone={syncWarning && !backgroundRefreshing ? "warning" : undefined}
+              aria-hidden="true"
+            />
+            <span>
+              {backgroundRefreshing
+                ? t("codeReview.tasks.autoSyncing")
+                : syncWarning
+                  ? syncWarning
+                  : t("codeReview.tasks.liveUpdatesBanner", { count: unreadUpdatesCount })}
+            </span>
+          </span>
+          {!backgroundRefreshing && syncWarning ? (
+            <button
+              type="button"
+              className="code-tasks-live-strip-action"
+              onClick={() => {
+                void fetchTasks({ pageNum: 1, append: false, forceRefresh: true, silent: items.length > 0 });
+              }}
+            >
+              {t("codeReview.tasks.refresh")}
+            </button>
+          ) : !backgroundRefreshing && unreadUpdatesCount > 0 ? (
+            <button
+              type="button"
+              className="code-tasks-live-strip-action"
+              onClick={() => setItemDeltas({})}
+            >
+              {t("codeReview.tasks.liveUpdatesClear")}
+            </button>
+          ) : null}
+        </div>
+      )}
+
       <div
         id={tabPanelId}
         role="tabpanel"
@@ -1224,6 +1558,7 @@ export function CodeTasksPanel({
               <ul ref={listRef} className="code-tasks-list" onKeyDown={handleListKeyDown}>
                 {items.map((item) => {
                   const extKey = githubExternalKey(item.host, item.owner, item.repo, item.kind, item.number);
+                  const deltaKind = itemDeltas[extKey.toLowerCase()];
                   const hasLocalTask = localTaskKeys.has(extKey);
                   const worktree = worktreesByExternalKey.get(extKey.toLowerCase());
                   const checkTone = normalizeCheckTone(item.checkState);
@@ -1260,6 +1595,7 @@ export function CodeTasksPanel({
                         className="code-tasks-row"
                         data-selected={isSelected || undefined}
                         data-context-target={isContextTarget || undefined}
+                        data-has-delta={deltaKind ? "true" : undefined}
                         onContextMenu={(event) => handleRowContextMenu(event, item, worktree)}
                       >
                         <div className="code-tasks-row-head">
@@ -1267,7 +1603,16 @@ export function CodeTasksPanel({
                             type="button"
                             className="code-tasks-row-main"
                             aria-current={isSelected ? "true" : undefined}
-                            onClick={() => onSelectTask(item, binding)}
+                            onClick={() => {
+                              if (deltaKind) {
+                                setItemDeltas((prev) => {
+                                  const next = { ...prev };
+                                  delete next[extKey.toLowerCase()];
+                                  return next;
+                                });
+                              }
+                              onSelectTask(item, binding);
+                            }}
                           >
                             <span className="code-tasks-row-icon" data-state={iconStateForItem(item)}>
                               <ActionIcon name={item.kind === "pr" ? "pullRequest" : "issueOpen"} />
@@ -1276,6 +1621,11 @@ export function CodeTasksPanel({
                               <span className="code-tasks-row-title">{item.title}</span>
                               <div className="code-tasks-row-meta">
                                 <span className="code-tasks-row-number">#{item.number}</span>
+                                {deltaKind && (
+                                  <span className="code-tasks-delta-pill" data-kind={deltaKind}>
+                                    {deltaLabelForKind(deltaKind, t)}
+                                  </span>
+                                )}
                                 {item.author && (
                                   <span className="code-tasks-row-author">@{item.author}</span>
                                 )}
@@ -1476,10 +1826,19 @@ export function CodeTasksPanel({
 
       {fetchedAt && !error && !offlineMode && !isNotConnected && !isNoRemote && (
         <footer className="code-tasks-footer-meta">
-          <span>
-            {fromCache
-              ? t("codeReview.tasks.cachedAt", { time: formatShortTime(fetchedAt, locale) })
-              : t("codeReview.tasks.updatedAt", { time: formatShortTime(fetchedAt, locale) })}
+          <span className="code-tasks-footer-live">
+            <span
+              className="code-tasks-live-dot"
+              data-syncing={backgroundRefreshing || undefined}
+              aria-hidden="true"
+            />
+            <span>
+              {backgroundRefreshing
+                ? t("codeReview.tasks.autoSyncing")
+                : fromCache
+                  ? t("codeReview.tasks.cachedAt", { time: formatShortTime(fetchedAt, locale) })
+                  : t("codeReview.tasks.autoSyncIdle", { time: formatShortTime(fetchedAt, locale) })}
+            </span>
           </span>
         </footer>
       )}

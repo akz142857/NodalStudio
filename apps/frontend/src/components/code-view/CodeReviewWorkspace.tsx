@@ -126,7 +126,7 @@ import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
 import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./github/CodeStartWorkModal";
 import { CodeTaskDetail } from "./github/CodeTaskDetail";
-import { CodeTasksPanel } from "./github/CodeTasksPanel";
+import { CodeTasksPanel, type CodeTasksLiveStatus } from "./github/CodeTasksPanel";
 import "./github/code-tasks.css";
 import "./code-review.css";
 
@@ -3073,6 +3073,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   } | null>(null);
 
   const [githubMetaLoadedProjectId, setGithubMetaLoadedProjectId] = useState<string | null>(null);
+  const [tasksLiveStatus, setTasksLiveStatus] = useState<CodeTasksLiveStatus>({
+    actionableCount: 0,
+    unreadUpdatesCount: 0,
+    syncing: false,
+  });
   const [reviewPrBusy, setReviewPrBusy] = useState(false);
   const reviewPrBusyRef = useRef(false);
   const cleaningWorktreesRef = useRef<Set<string>>(new Set());
@@ -4031,7 +4036,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             const { icon } = activitiesAvailable.find(({ view: item }) => item === target)!;
             const isActive = sidebarOpen && view === target;
             const count = target === "changes" && changes.data ? allScoped.length
-              : target === "comments" && totalCommentsCount > 0 ? totalCommentsCount : undefined;
+              : target === "comments" && totalCommentsCount > 0 ? totalCommentsCount
+              : target === "tasks" && tasksLiveStatus.actionableCount > 0 ? tasksLiveStatus.actionableCount
+              : undefined;
+            const showTasksLiveDot = target === "tasks"
+              && (tasksLiveStatus.syncing || (!isActive && tasksLiveStatus.unreadUpdatesCount > 0));
             const shortcut = target === "files" ? CODE_SHORTCUTS.files : target === "search" ? CODE_SHORTCUTS["project-search"]
               : target === "changes" ? CODE_SHORTCUTS.changes : target === "extensions" ? CODE_SHORTCUTS.extensions : undefined;
             const buttonLabel = target === "changes" && count !== undefined
@@ -4043,6 +4052,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               data-navigation-item={target}
               label={buttonLabel}
               description={[
+                target === "tasks" && tasksLiveStatus.unreadUpdatesCount > 0
+                  ? t("codeReview.tasks.liveUpdatesActivityHint", { count: tasksLiveStatus.unreadUpdatesCount })
+                  : undefined,
                 shortcut && formatCommandShortcut(shortcut),
                 activitiesAvailable.length > 1 && t("navigation.reorderHelp", {
                   shortcut: `${formatCommandShortcut("Alt+Shift+ArrowUp")} / ${formatCommandShortcut("Alt+Shift+ArrowDown")}`,
@@ -4054,6 +4066,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 setSidebarOpen(!isActive);
               }}>
               {count !== undefined && count > 0 && <span className="code-review-activity-count" aria-hidden="true">{count > 99 ? "99+" : count}</span>}
+              {showTasksLiveDot && (
+                <span
+                  className="code-review-activity-live-dot"
+                  data-syncing={tasksLiveStatus.syncing || undefined}
+                  aria-hidden="true"
+                />
+              )}
             </IconButton>;
           })}
         </nav>
@@ -4061,10 +4080,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           aria-label={view === "files" ? t("codeReview.projectFiles") : viewLabels[view]} hidden={!sidebarOpen}
           aria-keyshortcuts={view === "files" && pasteFinderFiles ? "Meta+V" : undefined}
           onKeyDown={receiveFinderPaste} onPaste={receiveFinderPaste}>
-          {view === "projects" ? projectsPanel
-          : view === "tasks" ? <CodeTasksPanel
+          <CodeTasksPanel
             projectId={project.id}
             repoKey={stableRepoKey}
+            visible={sidebarOpen && view === "tasks"}
             offlineMode={offlineMode}
             isMasBuild={gitNetworkCliAvailable === false || !allowDefinitions}
             selectedTaskRef={selectedGitHubTask ? {
@@ -4080,6 +4099,22 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               setSelectedGitHubTask({ item, binding });
               if (binding) setRepoBinding(binding);
             }}
+            onTaskItemUpdated={(updatedItem, updatedBinding) => {
+              setSelectedGitHubTask((prev) => {
+                if (
+                  !prev
+                  || prev.item.kind !== updatedItem.kind
+                  || prev.item.number !== updatedItem.number
+                  || prev.item.host.toLowerCase() !== updatedItem.host.toLowerCase()
+                  || prev.item.owner.toLowerCase() !== updatedItem.owner.toLowerCase()
+                  || prev.item.repo.toLowerCase() !== updatedItem.repo.toLowerCase()
+                ) {
+                  return prev;
+                }
+                return { item: updatedItem, binding: updatedBinding ?? prev.binding };
+              });
+            }}
+            onTasksStatusChange={setTasksLiveStatus}
             onDispatchToAgent={
               onSendGitHubTaskToAgent || onSendToAgent
                 ? (item, binding) => {
@@ -4092,6 +4127,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             onCleanWorktree={(worktreePath) => {
               void handleCleanWorktree(worktreePath);
             }} />
+          {view === "projects" ? projectsPanel
+          : view === "tasks" ? null
           : view === "comments" ? <CodeReviewCommentsPanel
             reviewKey={commentsReviewKey}
             reviewNotes={projectReviewNotes}

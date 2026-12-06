@@ -1147,4 +1147,125 @@ describe("Code Tasks Apple HIG polish", () => {
       autoStart: false,
     });
   });
+
+  it("pre-warms in the background while hidden and surfaces live status deltas on auto-refresh", async () => {
+    const pr42Pending = makeTaskItem({
+      kind: "pr",
+      number: 42,
+      title: "Add async auto-refresh",
+      checkState: "pending",
+      updatedAt: "2026-12-06T01:00:00Z",
+    });
+    const pr42Passing = makeTaskItem({
+      kind: "pr",
+      number: 42,
+      title: "Add async auto-refresh",
+      checkState: "success",
+      updatedAt: "2026-12-06T01:05:00Z",
+    });
+    const issue99New = makeTaskItem({
+      kind: "issue",
+      number: 99,
+      title: "Newly opened issue",
+      updatedAt: "2026-12-06T01:05:00Z",
+    });
+
+    const makeResponse = (items: GitHubTaskItem[]) => ({
+      items,
+      hasNextPage: false,
+      nextPage: null,
+      fetchedAt: "2026-12-06T01:05:00Z",
+      fromCache: false,
+      viewerLogin: "octocat",
+      rateLimitRemaining: 4990,
+      rateLimitResetAt: null,
+    });
+    const listMock = vi.mocked(githubApi.githubListTasks);
+    listMock
+      .mockResolvedValueOnce(makeResponse([pr42Pending]))
+      .mockResolvedValueOnce(makeResponse([issue99New, pr42Passing]));
+
+    const onTasksStatusChange = vi.fn();
+    const onTaskItemUpdated = vi.fn();
+    const nowSpy = vi.spyOn(Date, "now");
+    let fakeNow = 1_700_000_000_000;
+    nowSpy.mockImplementation(() => fakeNow);
+
+    try {
+      const view = renderWithI18n(
+        <CodeTasksPanel
+          projectId="proj-1"
+          repoKey="repo-1"
+          visible={false}
+          selectedTaskRef={{
+            kind: "pr",
+            number: 42,
+            host: "github.com",
+            owner: "octocat",
+            repo: "hello-world",
+          }}
+          onSelectTask={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onTasksStatusChange={onTasksStatusChange}
+          onTaskItemUpdated={onTaskItemUpdated}
+        />,
+      );
+
+      // Pre-warms asynchronously even while hidden
+      await waitFor(() => {
+        expect(listMock).toHaveBeenCalledTimes(1);
+        expect(onTasksStatusChange).toHaveBeenLastCalledWith({
+          actionableCount: 1,
+          unreadUpdatesCount: 0,
+          syncing: false,
+        });
+      });
+
+      // Advance past focus throttle and reveal panel — cached item appears immediately while silent refresh runs
+      fakeNow += 20_000;
+      view.rerender(
+        <TestWrapper>
+          <CodeTasksPanel
+            projectId="proj-1"
+            repoKey="repo-1"
+            visible={true}
+            selectedTaskRef={{
+              kind: "pr",
+              number: 42,
+              host: "github.com",
+              owner: "octocat",
+              repo: "hello-world",
+            }}
+            onSelectTask={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onTasksStatusChange={onTasksStatusChange}
+            onTaskItemUpdated={onTaskItemUpdated}
+          />
+        </TestWrapper>,
+      );
+
+      await waitFor(() => {
+        expect(listMock).toHaveBeenCalledTimes(2);
+        expect(screen.getByText("Newly opened issue")).toBeInTheDocument();
+        expect(screen.getByText("New")).toBeInTheDocument();
+        expect(screen.getByText("CI passed")).toBeInTheDocument();
+        expect(screen.getByText("2 status update(s)")).toBeInTheDocument();
+      });
+
+      expect(onTaskItemUpdated).toHaveBeenCalledWith(pr42Passing, null);
+      expect(onTasksStatusChange).toHaveBeenLastCalledWith({
+        actionableCount: 2,
+        unreadUpdatesCount: 2,
+        syncing: false,
+      });
+
+      // Dismissing live updates clears the banner and unread count
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      await waitFor(() => {
+        expect(screen.queryByText("2 status update(s)")).not.toBeInTheDocument();
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

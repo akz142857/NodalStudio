@@ -194,7 +194,17 @@ export function CodeTaskDetail({
     [item.host, item.owner, item.repo, item.kind, item.number, accountId],
   );
 
+  const itemLiveSignature = [
+    item.updatedAt,
+    item.headSha ?? "",
+    item.checkState ?? "",
+    item.state,
+    item.isDraft ? "1" : "0",
+  ].join("|");
+  const lastLiveSignatureRef = useRef(itemLiveSignature);
+
   useEffect(() => {
+    lastLiveSignatureRef.current = itemLiveSignature;
     const seq = ++requestSeqRef.current;
     let active = true;
     void githubGetTaskDetail({
@@ -221,7 +231,43 @@ export function CodeTaskDetail({
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only reset detail on item identity or account change
   }, [item.host, item.owner, item.repo, item.kind, item.number, accountId]);
+
+  useEffect(() => {
+    if (lastLiveSignatureRef.current === itemLiveSignature) return;
+    lastLiveSignatureRef.current = itemLiveSignature;
+    const seq = ++requestSeqRef.current;
+    let active = true;
+    void githubGetTaskDetail({
+      host: item.host,
+      owner: item.owner,
+      repo: item.repo,
+      kind: item.kind,
+      number: item.number,
+      accountId,
+      forceRefresh: false,
+    })
+      .then((fetched) => {
+        if (!active || seq !== requestSeqRef.current) return;
+        setDetail((prev) => {
+          const prevCommentKeys = new Set((prev?.comments ?? []).map((c) => commentSelectionKey(c)));
+          const addedTrusted = defaultSelectedCommentKeys(
+            fetched.comments.filter((c) => !prevCommentKeys.has(commentSelectionKey(c))),
+          );
+          if (addedTrusted.length > 0) {
+            setSelectedCommentKeys((current) => new Set([...current, ...addedTrusted]));
+          }
+          return fetched;
+        });
+      })
+      .catch(() => {
+        // Keep existing detail on transient background refresh error.
+      });
+    return () => {
+      active = false;
+    };
+  }, [item.host, item.owner, item.repo, item.kind, item.number, accountId, itemLiveSignature]);
 
   const currentDetail =
     detail &&

@@ -148,6 +148,34 @@
   font-variant-numeric: tabular-nums;
 }
 
+.code-review-activity-live-dot {
+  position: absolute;
+  inset-inline-end: 4px;
+  inset-block-start: 4px;
+  inline-size: 7px;
+  block-size: 7px;
+  border: 1.5px solid var(--ds-window);
+  border-radius: 50%;
+  background: var(--ds-accent-fill);
+  pointer-events: none;
+}
+
+.code-review-activity-live-dot[data-syncing="true"] {
+  background: var(--ds-success);
+  animation: code-tasks-live-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes code-tasks-live-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .code-review-activity-live-dot[data-syncing="true"] {
+    animation: none;
+  }
+}
+
 .code-review-activity .icon-action-tooltip { inset: 0 auto auto calc(100% + 5px); }
 
 .code-review-sidebar,
