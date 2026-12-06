@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use super::files::RootIdentity;
+use super::files::{Repository, RootIdentity};
 
 const STORAGE_UNAVAILABLE: &str = "codeReviewProjectListUnavailable";
 pub(super) const PROJECT_UNAVAILABLE: &str = "codeReviewSavedProjectUnavailable";
@@ -43,11 +43,80 @@ impl Default for ProjectCatalog {
 pub(super) struct SavedProject {
     pub(super) id: Uuid,
     pub(super) root: PathBuf,
-    pub(super) identity: RootIdentity,
+    #[serde(flatten)]
+    folder: ProjectFolderIdentity,
     pub(super) review_key: String,
     pinned: bool,
     #[serde(default)]
     group_id: Option<Uuid>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct ProjectFolderIdentity {
+    identity: RootIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_uuid: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StableFolderKey {
+    VolumeInode(Uuid, u64),
+    DeviceInode(RootIdentity),
+}
+
+impl ProjectFolderIdentity {
+    pub(super) fn from_directory(directory: &Repository, identity: RootIdentity) -> Self {
+        Self {
+            identity,
+            volume_uuid: directory.volume_uuid(),
+        }
+    }
+
+    pub(super) fn stable_key(&self) -> StableFolderKey {
+        if let Some(volume_uuid) = self.volume_uuid {
+            StableFolderKey::VolumeInode(volume_uuid, self.identity.inode())
+        } else {
+            StableFolderKey::DeviceInode(self.identity.clone())
+        }
+    }
+
+    pub(super) fn open_directory(&self, root: &Path) -> Result<(Repository, Self), String> {
+        let (directory, identity) = Repository::open_directory(root, None)?;
+        let current = Self::from_directory(&directory, identity);
+        if !self.matches(&current) {
+            return Err("The repository folder changed. Choose it again.".into());
+        }
+        Ok((directory, current))
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        if let Some(volume_uuid) = self.volume_uuid {
+            current.volume_uuid == Some(volume_uuid)
+                && self.identity.has_same_inode(&current.identity)
+        } else {
+            self.identity == current.identity
+        }
+    }
+
+    fn is_legacy_same_inode(&self, current: &Self) -> bool {
+        self.volume_uuid.is_none()
+            && current.volume_uuid.is_some()
+            && self.identity.has_same_inode(&current.identity)
+    }
+}
+
+impl SavedProject {
+    pub(super) fn open_directory(&self) -> Result<(Repository, ProjectFolderIdentity), String> {
+        self.folder
+            .open_directory(&self.root)
+            .map_err(|_| PROJECT_UNAVAILABLE.into())
+    }
+
+    fn matches_confirmed_legacy(&self, root: &Path, folder: &ProjectFolderIdentity) -> bool {
+        self.folder.is_legacy_same_inode(folder)
+            && crate::file_access::normalize_path(&self.root)
+                == crate::file_access::normalize_path(root)
+    }
 }
 
 #[derive(Serialize)]
@@ -237,24 +306,29 @@ impl ProjectCatalog {
             .ok_or_else(|| PROJECT_UNAVAILABLE.into())
     }
 
-    pub(super) fn review_key(&self, identity: &RootIdentity) -> Option<&str> {
+    pub(super) fn review_key(&self, folder: &ProjectFolderIdentity) -> Option<&str> {
         self.projects
             .iter()
-            .find(|entry| &entry.identity == identity)
+            .find(|entry| entry.folder.matches(folder))
             .map(|entry| entry.review_key.as_str())
     }
 
     pub(super) fn register(
         &mut self,
         root: &Path,
-        identity: &RootIdentity,
+        folder: &ProjectFolderIdentity,
         review_key: &str,
         relocating: Option<Uuid>,
     ) -> Result<SavedProject, String> {
         let existing = self
             .projects
             .iter()
-            .position(|entry| &entry.identity == identity);
+            .position(|entry| entry.folder.matches(folder))
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .position(|entry| entry.matches_confirmed_legacy(root, folder))
+            });
         let position = if let Some(id) = relocating {
             let position = self.position(id)?;
             if existing.is_some_and(|existing| existing != position) {
@@ -268,18 +342,20 @@ impl ProjectCatalog {
             || SavedProject {
                 id: Uuid::new_v4(),
                 root: root.to_path_buf(),
-                identity: identity.clone(),
+                folder: folder.clone(),
                 review_key: review_key.to_owned(),
                 pinned: false,
                 group_id: None,
             },
             |position| {
                 let mut entry = self.projects.remove(position);
+                let same_folder =
+                    entry.folder.matches(folder) || entry.matches_confirmed_legacy(root, folder);
                 entry.root = root.to_path_buf();
-                if &entry.identity != identity {
-                    entry.identity = identity.clone();
+                if !same_folder {
                     review_key.clone_into(&mut entry.review_key);
                 }
+                entry.folder.clone_from(folder);
                 entry
             },
         );
@@ -287,10 +363,19 @@ impl ProjectCatalog {
         Ok(entry)
     }
 
-    pub(super) fn select(&mut self, id: Uuid) -> Result<(), String> {
+    pub(super) fn select(
+        &mut self,
+        id: Uuid,
+        folder: &ProjectFolderIdentity,
+    ) -> Result<SavedProject, String> {
         let position = self.position(id)?;
+        let saved = &mut self.projects[position];
+        if !saved.folder.matches(folder) {
+            return Err(PROJECT_UNAVAILABLE.into());
+        }
+        saved.folder.clone_from(folder);
         self.projects[..=position].rotate_right(1);
-        Ok(())
+        Ok(self.projects[0].clone())
     }
 
     pub(super) fn pin(&mut self, id: Uuid, pinned: bool) -> Result<(), String> {
@@ -322,8 +407,12 @@ impl ProjectCatalog {
 #[cfg(all(test, not(feature = "mac-app-store")))]
 mod tests {
     use super::*;
-    use crate::code_view::files::Repository;
     use std::fs;
+
+    fn folder_at(path: &Path) -> ProjectFolderIdentity {
+        let (directory, identity) = Repository::open_directory(path, None).unwrap();
+        ProjectFolderIdentity::from_directory(&directory, identity)
+    }
 
     #[test]
     fn persists_pins_deduplicates_folders_and_recovers_a_moved_project() {
@@ -333,14 +422,14 @@ mod tests {
         let second = workspace.path().join("second");
         fs::create_dir(&first).unwrap();
         fs::create_dir(&second).unwrap();
-        let (_, first_identity) = Repository::open_directory(&first, None).unwrap();
-        let (_, second_identity) = Repository::open_directory(&second, None).unwrap();
+        let first_folder = folder_at(&first);
+        let second_folder = folder_at(&second);
         let mut catalog = ProjectCatalog::load(&path).unwrap();
         let one = catalog
-            .register(&first, &first_identity, "first-review", None)
+            .register(&first, &first_folder, "first-review", None)
             .unwrap();
         let two = catalog
-            .register(&second, &second_identity, "second-review", None)
+            .register(&second, &second_folder, "second-review", None)
             .unwrap();
         catalog.pin(one.id, true).unwrap();
         catalog.save(&path).unwrap();
@@ -356,25 +445,25 @@ mod tests {
         );
         assert!(
             catalog
-                .register(&second, &second_identity, "second-review", Some(one.id))
+                .register(&second, &second_folder, "second-review", Some(one.id))
                 .is_err()
         );
-        catalog.select(one.id).unwrap();
+        catalog.select(one.id, &first_folder).unwrap();
         assert_eq!(catalog.list()[0].id, one.id);
 
         let moved = workspace.path().join("moved");
         fs::rename(&first, &moved).unwrap();
         fs::create_dir(&first).unwrap();
-        assert!(Repository::open_directory(&first, Some(&one.identity)).is_err());
+        assert!(one.open_directory().is_err());
         let moved_entry = catalog
-            .register(&moved, &first_identity, "key-at-new-path", Some(one.id))
+            .register(&moved, &first_folder, "key-at-new-path", Some(one.id))
             .unwrap();
         assert_eq!(moved_entry.id, one.id);
         assert_eq!(moved_entry.review_key, "first-review");
         assert!(moved_entry.pinned);
         assert_eq!(
             catalog
-                .register(&moved, &first_identity, "key-at-new-path", None)
+                .register(&moved, &first_folder, "key-at-new-path", None)
                 .unwrap()
                 .id,
             one.id
@@ -390,9 +479,9 @@ mod tests {
         let file = workspace.path().join("projects.json");
         let root = workspace.path().join("repository");
         fs::create_dir(&root).unwrap();
-        let (_, identity) = Repository::open_directory(&root, None).unwrap();
+        let folder = folder_at(&root);
         let mut catalog: ProjectCatalog = serde_json::from_str(r#"{"projects":[]}"#).unwrap();
-        let project = catalog.register(&root, &identity, "review", None).unwrap();
+        let project = catalog.register(&root, &folder, "review", None).unwrap();
         catalog.pin(project.id, true).unwrap();
         catalog
             .edit_groups(ProjectGroupAction::Create {
@@ -448,5 +537,99 @@ mod tests {
         assert_eq!(catalog.list()[0].group_id, None);
         assert!(catalog.list()[0].pinned);
         assert!(root.is_dir());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reopens_a_saved_project_when_only_the_device_number_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = folder_at(root.path());
+        assert!(folder.volume_uuid.is_some());
+        let mut catalog = ProjectCatalog::default();
+        let saved = catalog
+            .register(root.path(), &folder, "original-review", None)
+            .unwrap();
+        let mut serialized = serde_json::to_value(catalog).unwrap();
+        let original_device = serialized["projects"][0]["identity"][0].as_u64().unwrap();
+        serialized["projects"][0]["identity"][0] = serde_json::json!(original_device ^ 1);
+
+        let mut restored: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
+        let (_, reopened) = restored.get(saved.id).unwrap().open_directory().unwrap();
+        let retained = restored.select(saved.id, &reopened).unwrap();
+        assert_eq!(retained.review_key, "original-review");
+        let updated = serde_json::to_value(restored).unwrap();
+        assert_eq!(updated["projects"][0]["identity"][0], original_device);
+
+        let stale_legacy = serialized["projects"][0].as_object_mut().unwrap();
+        stale_legacy.remove("volume_uuid");
+        let legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
+        assert!(legacy.get(saved.id).unwrap().open_directory().is_err());
+
+        let mut relocated_legacy: ProjectCatalog =
+            serde_json::from_value(serialized.clone()).unwrap();
+        let relocated = relocated_legacy
+            .register(root.path(), &folder, "new-review", Some(saved.id))
+            .unwrap();
+        assert_eq!(relocated.id, saved.id);
+        assert_eq!(relocated.review_key, "original-review");
+        assert_eq!(relocated.folder.volume_uuid, folder.volume_uuid);
+        assert_eq!(relocated_legacy.list().len(), 1);
+
+        let mut readded_legacy: ProjectCatalog =
+            serde_json::from_value(serialized.clone()).unwrap();
+        let readded = readded_legacy
+            .register(root.path(), &folder, "new-review", None)
+            .unwrap();
+        assert_eq!(readded.id, saved.id);
+        assert_eq!(readded.review_key, "original-review");
+        assert_eq!(readded.folder.volume_uuid, folder.volume_uuid);
+        assert_eq!(readded_legacy.list().len(), 1);
+
+        let other = tempfile::tempdir().unwrap();
+        let other_folder = folder_at(other.path());
+        let mut switched_legacy: ProjectCatalog =
+            serde_json::from_value(serialized.clone()).unwrap();
+        let switched = switched_legacy
+            .register(other.path(), &other_folder, "other-review", Some(saved.id))
+            .unwrap();
+        assert_eq!(switched.id, saved.id);
+        assert_eq!(switched.review_key, "other-review");
+
+        serialized["projects"][0]["identity"][0] = serde_json::json!(original_device);
+        let mut legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
+        let (_, reopened) = legacy.get(saved.id).unwrap().open_directory().unwrap();
+        assert_eq!(
+            legacy.select(saved.id, &reopened).unwrap().review_key,
+            "original-review"
+        );
+        assert_eq!(
+            legacy.get(saved.id).unwrap().folder.volume_uuid,
+            folder.volume_uuid
+        );
+
+        let mut changed_device_folder = folder.clone();
+        let mut folder_json = serde_json::to_value(&changed_device_folder).unwrap();
+        folder_json["identity"][0] = serde_json::json!(original_device ^ 1);
+        changed_device_folder = serde_json::from_value(folder_json).unwrap();
+        assert_eq!(changed_device_folder.stable_key(), folder.stable_key());
+        assert!(changed_device_folder.open_directory(root.path()).is_ok());
+
+        serialized["projects"][0]["volume_uuid"] = serde_json::json!(Uuid::new_v4());
+        let other_volume: ProjectCatalog = serde_json::from_value(serialized).unwrap();
+        assert!(
+            other_volume
+                .get(saved.id)
+                .unwrap()
+                .open_directory()
+                .is_err()
+        );
+        assert!(
+            other_volume
+                .get(saved.id)
+                .unwrap()
+                .folder
+                .open_directory(root.path())
+                .is_err()
+        );
     }
 }

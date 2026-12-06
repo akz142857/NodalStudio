@@ -13,8 +13,18 @@ pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024;
 pub(super) const MAX_DIRECTORY_DEPTH: usize = 24;
 const MAX_ENTRIES: usize = 8_000;
 
-#[derive(Clone, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub(super) struct RootIdentity(u64, u64);
+
+impl RootIdentity {
+    pub(super) fn inode(&self) -> u64 {
+        self.1
+    }
+
+    pub(super) fn has_same_inode(&self, other: &Self) -> bool {
+        self.1 == other.1
+    }
+}
 
 fn root_identity(metadata: &Metadata) -> RootIdentity {
     use cap_fs_ext::MetadataExt;
@@ -104,6 +114,19 @@ impl Repository {
             },
             identity,
         ))
+    }
+
+    pub(super) fn volume_uuid(&self) -> Option<Uuid> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsFd;
+            macos_fs::volume_uuid(self.dir.as_fd()).map(Uuid::from_bytes)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = self;
+            None
+        }
     }
 
     pub(super) fn git_version(&self) -> GitVersion {
