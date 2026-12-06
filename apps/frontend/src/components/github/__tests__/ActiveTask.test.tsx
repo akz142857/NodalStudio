@@ -1,5 +1,8 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useGitHubSyncStore } from "../../../lib/github-sync";
+import * as githubApi from "../../../platform/github";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   listAgentTasks,
@@ -56,6 +59,7 @@ function ContextHarness({
 describe("ActiveTaskBar & ActiveTaskContext", () => {
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
+    useGitHubSyncStore.getState().resetAll();
     localStorage.clear();
   });
 
@@ -219,5 +223,138 @@ describe("ActiveTaskBar & ActiveTaskContext", () => {
     });
 
     expect(screen.getByText("Newly selected task")).toBeInTheDocument();
+  });
+
+  it("displays live CI status badge (pending -> passing -> failing) and refreshes on click when wrapped in QueryClientProvider", async () => {
+    const prTask = makeTask({
+      id: "task-pr-42",
+      title: "Implement global async GitHub sync",
+      interactionMode: "review",
+      externalRef: {
+        provider: "github",
+        host: "github.com",
+        repoId: "acme/nodal",
+        owner: "acme",
+        repo: "nodal",
+        kind: "pr",
+        number: 42,
+        url: "https://github.com/acme/nodal/pull/42",
+      },
+    });
+    await saveAgentTask(prTask);
+
+    vi.spyOn(githubApi, "isGitHubDesktopAvailable").mockReturnValue(true);
+    let networkCall = 0;
+    const statusSpy = vi.spyOn(githubApi, "githubGetTaskStatus").mockImplementation((input) => {
+      if (input.cacheOnly) {
+        return Promise.reject(new Error("cache_miss::cold"));
+      }
+      networkCall += 1;
+      const checkState =
+        networkCall === 1 ? "pending" : networkCall === 2 ? "success" : "failure";
+      return Promise.resolve({
+        kind: "pr",
+        number: 42,
+        title: "Implement global async GitHub sync",
+        state: "open",
+        isDraft: false,
+        assignees: [],
+        requestedReviewers: [],
+        checkState,
+        checks: [],
+        headSha: "sha-1",
+        updatedAt: `2026-12-06T01:0${networkCall}:00Z`,
+        fetchedAt: `2026-12-06T01:0${networkCall}:01Z`,
+        fromCache: false,
+        rateLimitRemaining: 4990,
+        rateLimitResetAt: null,
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ActiveTaskProvider repoKey="repo-1">
+          <ActiveTaskBar />
+        </ActiveTaskProvider>
+      </QueryClientProvider>,
+    );
+
+    const pendingBtn = await screen.findByRole("button", { name: /CI Running/i });
+    expect(pendingBtn).toHaveAttribute("data-tone", "pending");
+
+    // Clicking the live CI badge forces an immediate refresh -> Passing
+    fireEvent.click(pendingBtn);
+    const passingBtn = await screen.findByRole("button", { name: /CI Passing/i });
+    expect(passingBtn).toHaveAttribute("data-tone", "success");
+    expect(statusSpy).toHaveBeenCalledWith(expect.objectContaining({ forceRefresh: true }));
+
+    // Refresh again -> Failing
+    fireEvent.click(passingBtn);
+    const failingBtn = await screen.findByRole("button", { name: /CI Failing/i });
+    expect(failingBtn).toHaveAttribute("data-tone", "failure");
+  });
+
+  it("displays merged remote state pill from live githubGetTaskStatus", async () => {
+    const prTask = makeTask({
+      id: "task-pr-77",
+      title: "Land async cache layer",
+      interactionMode: "review",
+      externalRef: {
+        provider: "github",
+        host: "github.com",
+        repoId: "acme/nodal",
+        owner: "acme",
+        repo: "nodal",
+        kind: "pr",
+        number: 77,
+        url: "https://github.com/acme/nodal/pull/77",
+      },
+    });
+    await saveAgentTask(prTask);
+
+    vi.spyOn(githubApi, "isGitHubDesktopAvailable").mockReturnValue(true);
+    vi.spyOn(githubApi, "githubGetTaskStatus").mockImplementation((input) => {
+      if (input.cacheOnly) {
+        return Promise.reject(new Error("cache_miss::cold"));
+      }
+      return Promise.resolve({
+        kind: "pr",
+        number: 77,
+        title: "Land async cache layer",
+        state: "merged",
+        isDraft: false,
+        assignees: [],
+        requestedReviewers: [],
+        checkState: "success",
+        checks: [],
+        headSha: "sha-merged",
+        updatedAt: "2026-12-06T02:00:00Z",
+        fetchedAt: "2026-12-06T02:00:01Z",
+        fromCache: false,
+        rateLimitRemaining: 4990,
+        rateLimitResetAt: null,
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ActiveTaskProvider repoKey="repo-1">
+          <ActiveTaskBar />
+        </ActiveTaskProvider>
+      </QueryClientProvider>,
+    );
+
+    const mergedPill = await screen.findByText("Merged");
+    expect(mergedPill).toHaveClass("active-task-bar-status-pill");
+    expect(mergedPill).toHaveAttribute("data-tone", "logical");
+    expect(await screen.findByRole("button", { name: /CI Passing/i })).toBeInTheDocument();
   });
 });

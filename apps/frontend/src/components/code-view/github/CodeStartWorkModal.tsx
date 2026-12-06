@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
+import { invalidateGitHubRepoSync, useOptionalQueryClient } from "../../../lib/github-sync";
 import {
   codeReviewCreateManagedWorktree,
   githubAssignIssue,
@@ -58,6 +59,7 @@ export function CodeStartWorkModal({
   onDismiss,
 }: CodeStartWorkModalProps) {
   const { t } = useI18n();
+  const queryClient = useOptionalQueryClient();
   const { item, linkedPrs } = detail;
 
   const [baseRef, setBaseRef] = useState(defaultBaseBranch ?? item.baseRef ?? "main");
@@ -130,6 +132,11 @@ export function CodeStartWorkModal({
             number: item.number,
             assignees: [viewerLogin.trim()],
             accountId,
+          });
+          void invalidateGitHubRepoSync(queryClient, {
+            host: item.host,
+            owner: item.owner,
+            repo: item.repo,
           });
         } catch (assignErr) {
           const parsedAssign = parseGitHubError(assignErr);

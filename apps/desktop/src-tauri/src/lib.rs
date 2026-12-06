@@ -2684,6 +2684,7 @@ pub fn run() {
                 github::commands::github_set_repo_binding,
                 github::commands::github_list_tasks,
                 github::commands::github_get_task_detail,
+                github::commands::github_get_task_status,
                 github::commands::github_assign_issue,
                 github::commands::github_create_draft_pr,
                 github::commands::github_post_pr_summary_comment,

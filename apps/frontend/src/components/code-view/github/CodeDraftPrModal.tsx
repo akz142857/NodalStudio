@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
+import { invalidateGitHubRepoSync, useOptionalQueryClient } from "../../../lib/github-sync";
 import {
   codeReviewGitPushBranch,
   codeReviewReadPrTemplate,
@@ -56,6 +57,7 @@ export function CodeDraftPrModal({
   onOpenExternalUrl,
 }: CodeDraftPrModalProps) {
   const { t } = useI18n();
+  const queryClient = useOptionalQueryClient();
 
   const issueRef = useMemo<Pick<GitHubExternalRef, "kind" | "number" | "url"> | null>(() => {
     if (task?.externalRef?.kind === "issue") {
@@ -222,6 +224,7 @@ export function CodeDraftPrModal({
       if (pushBeforeCreate && !sandboxPushRequired) {
         try {
           await codeReviewGitPushBranch(projectId, remoteName || "origin", localBranch, true);
+          void invalidateGitHubRepoSync(queryClient, { host, owner, repo });
         } catch (pushErr) {
           const parsedPushErr = parseGitHubError(pushErr);
           if (mountedRef.current) {
@@ -246,6 +249,7 @@ export function CodeDraftPrModal({
         base: trimmedBase,
         accountId,
       });
+      void invalidateGitHubRepoSync(queryClient, { host, owner, repo });
 
       let updatedTask: AgentTaskRecord | null = task;
       if (task) {

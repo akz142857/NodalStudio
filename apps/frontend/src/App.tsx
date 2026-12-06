@@ -114,6 +114,7 @@ import { isQuietHours, useUpgradeCelebration } from "./components/settings/use-u
 import { UpgradeCelebrationNotice } from "./components/settings/UpgradeCelebrationNotice";
 import { ActiveTaskProvider } from "./components/github/ActiveTaskContext";
 import { ActiveTaskBar } from "./components/github/ActiveTaskBar";
+import { GitHubSyncCoordinator } from "./components/github/GitHubSyncCoordinator";
 import type { ParsedGitHubUrl } from "./components/github/github-url";
 import type { AgentTaskRecord } from "./components/code-view/agents/agent-types";
 import "./components/github/github.css";
@@ -2298,6 +2299,11 @@ export function App() {
       onCleanWorktree={(task) => requestExternalTaskModal("cleanWorktree", task)}
       onOpenExternalUrl={openExternalUrl}
     >
+    <GitHubSyncCoordinator
+      repoKey={resolveCodeProjectRepoKey(activeCodeProject.data) ?? undefined}
+      offlineMode={Boolean(settings.app.privacy.offlineMode)}
+      isCodeMode={mode === "code"}
+    />
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined}
       className="app-shell" onContextMenu={globalNote.contextMenu}>
       <header

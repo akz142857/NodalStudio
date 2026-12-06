@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react
 import { Button } from "../../../design-system/Button";
 import { useI18n } from "../../../i18n";
 import {
-  githubGetTaskDetail,
-  parseGitHubError,
+  githubKeys,
+  useGitHubTaskDetailSync,
+  useOptionalQueryClient,
+} from "../../../lib/github-sync";
+import {
+  isGitHubDesktopAvailable,
   type GitHubCheckItem,
   type GitHubManagedWorktreeRecord,
   type GitHubTaskDetail,
   type GitHubTaskItem,
-  type ParsedGitHubError,
 } from "../../../platform/github";
 import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
@@ -104,22 +107,19 @@ export function CodeTaskDetail({
   onOpenExternalUrl,
 }: CodeTaskDetailProps) {
   const { t, locale } = useI18n();
+  const optionalQueryClient = useOptionalQueryClient();
   const detailIdentityKey = `${item.host.toLowerCase()}|${item.owner.toLowerCase()}|${item.repo.toLowerCase()}|${item.kind}|${item.number}|${accountId ?? ""}`;
   const [prevIdentityKey, setPrevIdentityKey] = useState(detailIdentityKey);
-  const [detail, setDetail] = useState<GitHubTaskDetail | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<ParsedGitHubError | null>(null);
   const [selectedCommentKeys, setSelectedCommentKeys] = useState<Set<string>>(() => new Set());
   const [briefViewMode, setBriefViewMode] = useState<"preview" | "source">("preview");
   const [copiedTarget, setCopiedTarget] = useState<"link" | "branch" | "brief" | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const requestSeqRef = useRef(0);
+  const initializedCommentsForKeyRef = useRef<string | null>(null);
+  const knownCommentKeysRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
 
   if (prevIdentityKey !== detailIdentityKey) {
     setPrevIdentityKey(detailIdentityKey);
-    setLoading(true);
-    setError(null);
     setSelectedCommentKeys(new Set());
     setBriefViewMode("preview");
     setCopiedTarget(null);
@@ -134,6 +134,21 @@ export function CodeTaskDetail({
       }
     };
   }, []);
+
+  const detailSync = useGitHubTaskDetailSync({
+    host: item.host,
+    owner: item.owner,
+    repo: item.repo,
+    accountId,
+    kind: item.kind,
+    number: item.number,
+    enabled: true,
+    seedFromCache: isGitHubDesktopAvailable(),
+  });
+
+  const detail = detailSync.data ?? null;
+  const loading = detailSync.isLoading || detailSync.isFetching;
+  const error = detailSync.parsedError;
 
   const copyPlainText = useCallback((value: string, target?: "link" | "branch" | "brief") => {
     const showCopied = () => {
@@ -164,111 +179,6 @@ export function CodeTaskDetail({
     [onOpenExternalUrl],
   );
 
-  const loadDetail = useCallback(
-    async (forceRefresh = false) => {
-      const seq = ++requestSeqRef.current;
-      setLoading(true);
-      setError(null);
-      try {
-        const fetched = await githubGetTaskDetail({
-          host: item.host,
-          owner: item.owner,
-          repo: item.repo,
-          kind: item.kind,
-          number: item.number,
-          accountId,
-          forceRefresh,
-        });
-        if (seq !== requestSeqRef.current) return;
-        setDetail(fetched);
-        setSelectedCommentKeys(new Set(defaultSelectedCommentKeys(fetched.comments)));
-      } catch (err) {
-        if (seq !== requestSeqRef.current) return;
-        setError(parseGitHubError(err));
-      } finally {
-        if (seq === requestSeqRef.current) {
-          setLoading(false);
-        }
-      }
-    },
-    [item.host, item.owner, item.repo, item.kind, item.number, accountId],
-  );
-
-  const itemLiveSignature = [
-    item.updatedAt,
-    item.headSha ?? "",
-    item.checkState ?? "",
-    item.state,
-    item.isDraft ? "1" : "0",
-  ].join("|");
-  const lastLiveSignatureRef = useRef(itemLiveSignature);
-
-  useEffect(() => {
-    lastLiveSignatureRef.current = itemLiveSignature;
-    const seq = ++requestSeqRef.current;
-    let active = true;
-    void githubGetTaskDetail({
-      host: item.host,
-      owner: item.owner,
-      repo: item.repo,
-      kind: item.kind,
-      number: item.number,
-      accountId,
-      forceRefresh: false,
-    })
-      .then((fetched) => {
-        if (!active || seq !== requestSeqRef.current) return;
-        setDetail(fetched);
-        setSelectedCommentKeys(new Set(defaultSelectedCommentKeys(fetched.comments)));
-        setError(null);
-        setLoading(false);
-      })
-      .catch((err: unknown) => {
-        if (!active || seq !== requestSeqRef.current) return;
-        setError(parseGitHubError(err));
-        setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only reset detail on item identity or account change
-  }, [item.host, item.owner, item.repo, item.kind, item.number, accountId]);
-
-  useEffect(() => {
-    if (lastLiveSignatureRef.current === itemLiveSignature) return;
-    lastLiveSignatureRef.current = itemLiveSignature;
-    const seq = ++requestSeqRef.current;
-    let active = true;
-    void githubGetTaskDetail({
-      host: item.host,
-      owner: item.owner,
-      repo: item.repo,
-      kind: item.kind,
-      number: item.number,
-      accountId,
-      forceRefresh: false,
-    })
-      .then((fetched) => {
-        if (!active || seq !== requestSeqRef.current) return;
-        setDetail((prev) => {
-          const prevCommentKeys = new Set((prev?.comments ?? []).map((c) => commentSelectionKey(c)));
-          const addedTrusted = defaultSelectedCommentKeys(
-            fetched.comments.filter((c) => !prevCommentKeys.has(commentSelectionKey(c))),
-          );
-          if (addedTrusted.length > 0) {
-            setSelectedCommentKeys((current) => new Set([...current, ...addedTrusted]));
-          }
-          return fetched;
-        });
-      })
-      .catch(() => {
-        // Keep existing detail on transient background refresh error.
-      });
-    return () => {
-      active = false;
-    };
-  }, [item.host, item.owner, item.repo, item.kind, item.number, accountId, itemLiveSignature]);
-
   const currentDetail =
     detail &&
     detail.item.kind === item.kind &&
@@ -278,6 +188,68 @@ export function CodeTaskDetail({
     detail.item.repo.toLowerCase() === item.repo.toLowerCase()
       ? detail
       : null;
+
+  // Initialize selectedCommentKeys once per detailIdentityKey; on silent background refreshes
+  // preserve user toggles and only auto-select newly arrived trusted comments.
+  useEffect(() => {
+    if (!currentDetail) return;
+    if (initializedCommentsForKeyRef.current !== detailIdentityKey) {
+      initializedCommentsForKeyRef.current = detailIdentityKey;
+      knownCommentKeysRef.current = new Set(currentDetail.comments.map((c) => commentSelectionKey(c)));
+      setSelectedCommentKeys(new Set(defaultSelectedCommentKeys(currentDetail.comments)));
+      return;
+    }
+    const prevCommentKeys = knownCommentKeysRef.current;
+    const addedTrusted = defaultSelectedCommentKeys(
+      currentDetail.comments.filter((c) => !prevCommentKeys.has(commentSelectionKey(c))),
+    );
+    knownCommentKeysRef.current = new Set(currentDetail.comments.map((c) => commentSelectionKey(c)));
+    if (addedTrusted.length > 0) {
+      setSelectedCommentKeys((current) => new Set([...current, ...addedTrusted]));
+    }
+  }, [detailIdentityKey, currentDetail]);
+
+  const itemLiveSignature = [
+    item.updatedAt,
+    item.headSha ?? "",
+    item.checkState ?? "",
+    item.state,
+    item.isDraft ? "1" : "0",
+  ].join("|");
+  const lastLiveSignatureRef = useRef<{ identity: string; sig: string }>({
+    identity: detailIdentityKey,
+    sig: itemLiveSignature,
+  });
+
+  useEffect(() => {
+    if (lastLiveSignatureRef.current.identity !== detailIdentityKey) {
+      lastLiveSignatureRef.current = { identity: detailIdentityKey, sig: itemLiveSignature };
+      return;
+    }
+    if (lastLiveSignatureRef.current.sig === itemLiveSignature) return;
+    lastLiveSignatureRef.current = { identity: detailIdentityKey, sig: itemLiveSignature };
+    void optionalQueryClient?.invalidateQueries({
+      queryKey: githubKeys.taskDetail({
+        host: item.host,
+        owner: item.owner,
+        repo: item.repo,
+        accountId,
+        kind: item.kind,
+        number: item.number,
+      }),
+      exact: true,
+    });
+  }, [
+    detailIdentityKey,
+    itemLiveSignature,
+    optionalQueryClient,
+    item.host,
+    item.owner,
+    item.repo,
+    accountId,
+    item.kind,
+    item.number,
+  ]);
 
   const activeItem = currentDetail?.item ?? item;
   const localHeadSha = existingLocalTask?.externalRef?.headSha ?? null;
@@ -320,7 +292,7 @@ export function CodeTaskDetail({
     try {
       await Promise.resolve(onReviewPrInCode(currentDetail));
       if (mountedRef.current) {
-        void loadDetail(true);
+        void detailSync.refreshNow();
       }
     } catch {
       // Errors are surfaced by onReviewPrInCode.
@@ -404,7 +376,7 @@ export function CodeTaskDetail({
             aria-label={t("codeReview.tasks.refresh")}
             title={t("codeReview.tasks.refresh")}
             onClick={() => {
-              void loadDetail(true);
+              void detailSync.refreshNow();
             }}
           >
             <ActionIcon name="refresh" />
@@ -615,7 +587,7 @@ export function CodeTaskDetail({
                   <Button
                     size="small"
                     onClick={() => {
-                      void loadDetail(true);
+                      void detailSync.refreshNow();
                     }}
                   >
                     {t("codeReview.tasks.refresh")}

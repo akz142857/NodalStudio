@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { useEventTranslator, useI18n } from "../../i18n";
+import { invalidateAllGitHubSync, useOptionalQueryClient } from "../../lib/github-sync";
 import {
   GITHUB_ACCOUNTS_CHANGED_EVENT,
   codeReviewListGitRemotes,
@@ -66,6 +67,7 @@ export function GitHubIntegrationSettings({
 }: GitHubIntegrationSettingsProps) {
   const { t } = useI18n();
   const translateEvent = useEventTranslator(t);
+  const queryClient = useOptionalQueryClient();
   const patTokenInputId = useId();
 
   const [accounts, setAccounts] = useState<GitHubAccountSummary[]>([]);
@@ -247,6 +249,7 @@ export function GitHubIntegrationSettings({
               if (response.status === "authorized") {
                 setOauthSession(null);
                 await reloadAccounts();
+                void invalidateAllGitHubSync(queryClient);
                 notifyGitHubAccountsChanged();
                 if (!mountedRef.current) return;
                 setFeedback({
@@ -287,7 +290,7 @@ export function GitHubIntegrationSettings({
       };
       scheduleNext(initialIntervalSeconds);
     },
-    [clearPollTimer, formatGitHubError, reloadAccounts, translateEvent],
+    [clearPollTimer, formatGitHubError, queryClient, reloadAccounts, translateEvent],
   );
 
   async function handleDetectGh() {
@@ -297,6 +300,7 @@ export function GitHubIntegrationSettings({
     try {
       const detected = await githubDetectGhAccounts();
       await reloadAccounts();
+      void invalidateAllGitHubSync(queryClient);
       notifyGitHubAccountsChanged();
       if (!mountedRef.current) return;
       setFeedback({
@@ -339,6 +343,7 @@ export function GitHubIntegrationSettings({
           });
         }
       }
+      void invalidateAllGitHubSync(queryClient);
       notifyGitHubAccountsChanged();
     } catch (error) {
       if (!mountedRef.current) return;
@@ -360,6 +365,7 @@ export function GitHubIntegrationSettings({
       if (!mountedRef.current) return;
       setPatToken("");
       await reloadAccounts();
+      void invalidateAllGitHubSync(queryClient);
       notifyGitHubAccountsChanged();
       if (!mountedRef.current) return;
       setFeedback({
@@ -458,6 +464,7 @@ export function GitHubIntegrationSettings({
       if (mountedRef.current) {
         setLoadedBinding({ repoKey: activeRepoKey, binding: saved });
       }
+      void invalidateAllGitHubSync(queryClient);
       notifyGitHubAccountsChanged();
     } catch (error) {
       if (!mountedRef.current) return;

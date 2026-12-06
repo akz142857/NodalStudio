@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
+import { useGitHubSyncStore } from "../../../lib/github-sync";
 import type {
   GitHubAccountSummary,
   GitHubCommentItem,
@@ -44,7 +46,21 @@ vi.mock("../../../platform/github", async () => {
 });
 
 function TestWrapper({ children }: { children: ReactNode }) {
-  return <I18nProvider value={useI18n("en")}>{children}</I18nProvider>;
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            retry: false,
+          },
+        },
+      }),
+  );
+  return (
+    <QueryClientProvider client={queryClient}>
+      <I18nProvider value={useI18n("en")}>{children}</I18nProvider>
+    </QueryClientProvider>
+  );
 }
 
 function renderWithI18n(ui: ReactNode) {
@@ -115,6 +131,7 @@ function makeTaskDetail(overrides: Partial<GitHubTaskDetail> = {}): GitHubTaskDe
 beforeEach(() => {
   vi.clearAllMocks();
   resetInMemoryAgentStoreForTests();
+  useGitHubSyncStore.getState().resetAll();
 
   vi.mocked(githubApi.codeReviewListGitRemotes).mockResolvedValue([SAMPLE_REMOTE]);
   vi.mocked(githubApi.githubListAccounts).mockResolvedValue([SAMPLE_ACCOUNT]);
@@ -1267,5 +1284,104 @@ describe("Code Tasks Apple HIG polish", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it("propagates backfilled CI status from detail or ActiveTaskBar into checkState and row delta pills", async () => {
+    const pr42 = makeTaskItem({
+      kind: "pr",
+      number: 42,
+      title: "Unify GitHub async sync",
+      checkState: null,
+      headSha: "sha-initial",
+      updatedAt: "2026-12-06T01:00:00Z",
+    });
+    vi.mocked(githubApi.githubListTasks).mockResolvedValue({
+      items: [pr42],
+      hasNextPage: false,
+      nextPage: null,
+      fetchedAt: "2026-12-06T01:00:00Z",
+      fromCache: false,
+      viewerLogin: "octocat",
+      rateLimitRemaining: 4999,
+      rateLimitResetAt: null,
+    });
+
+    renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        onSelectTask={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Unify GitHub async sync")).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Checks passing" })).not.toBeInTheDocument();
+
+    // Backfill passing CI status (as triggered by CodeTaskDetail or ActiveTaskBar).
+    act(() => {
+      useGitHubSyncStore.getState().backfillTaskStatus("github.com", "octocat", "hello-world", {
+        kind: "pr",
+        number: 42,
+        title: "Unify GitHub async sync",
+        state: "open",
+        isDraft: false,
+        assignees: [],
+        requestedReviewers: [],
+        checkState: "success",
+        checks: [
+          {
+            name: "CI / test",
+            status: "completed",
+            conclusion: "success",
+            detailsUrl: null,
+          },
+        ],
+        headSha: "sha-initial",
+        updatedAt: "2026-12-06T01:02:00Z",
+        fetchedAt: "2026-12-06T01:02:01Z",
+        fromCache: false,
+        rateLimitRemaining: 4998,
+        rateLimitResetAt: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("img", { name: "Checks passing" })).toBeInTheDocument();
+      expect(screen.getByText("CI passed")).toBeInTheDocument();
+    });
+
+    // Backfill failing CI status on a subsequent update -> dot and delta pill switch to ci_fail.
+    act(() => {
+      useGitHubSyncStore.getState().backfillTaskStatus("github.com", "octocat", "hello-world", {
+        kind: "pr",
+        number: 42,
+        title: "Unify GitHub async sync",
+        state: "open",
+        isDraft: false,
+        assignees: [],
+        requestedReviewers: [],
+        checkState: "failure",
+        checks: [
+          {
+            name: "CI / test",
+            status: "completed",
+            conclusion: "failure",
+            detailsUrl: null,
+          },
+        ],
+        headSha: "sha-next",
+        updatedAt: "2026-12-06T01:04:00Z",
+        fetchedAt: "2026-12-06T01:04:01Z",
+        fromCache: false,
+        rateLimitRemaining: 4997,
+        rateLimitResetAt: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("img", { name: "Checks failing" })).toBeInTheDocument();
+      expect(screen.getByText("CI failed")).toBeInTheDocument();
+    });
   });
 });

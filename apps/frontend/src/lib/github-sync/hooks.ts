@@ -1,0 +1,827 @@
+import { useCallback, useContext, useEffect, useMemo, useRef } from "react";
+import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
+import {
+  githubGetTaskDetail,
+  githubGetTaskStatus,
+  githubListTasks,
+  parseGitHubError,
+  type GitHubErrorCode,
+  type GitHubTaskDetail,
+  type GitHubTaskItem,
+  type GitHubTaskKind,
+  type GitHubTaskListResponse,
+  type GitHubTaskStatusSnapshot,
+  type ParsedGitHubError,
+} from "../../platform/github";
+import {
+  computeAdaptiveIntervalMs,
+  getUserIdleMs,
+  GITHUB_SYNC_FOCUS_THROTTLE_MS,
+  isDocumentHidden,
+  isRateLimitStatePaused,
+  isRecentlyMutated,
+  subscribeUserActivity,
+} from "./cadence";
+import {
+  mergeLiveStatusIntoItems,
+  normalizeGitHubCheckTone,
+  useGitHubSyncStore,
+  type GitHubTaskDelta,
+} from "./delta-store";
+import {
+  githubKeys,
+  makeGitHubItemKey,
+  makeGitHubListScopeKey,
+  makeGitHubRepoKey,
+} from "./query-keys";
+
+const EMPTY_DELTAS: Record<string, GitHubTaskDelta> = {};
+const EMPTY_ITEMS: GitHubTaskItem[] = [];
+
+const FALLBACK_INERT_QUERY_CLIENT = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: false,
+      enabled: false,
+    },
+  },
+});
+
+export function useOptionalQueryClient(): QueryClient | undefined {
+  return useContext(QueryClientContext);
+}
+
+const NON_RETRYABLE_ERROR_CODES = new Set<GitHubErrorCode>([
+  "unauthenticated",
+  "sso_required",
+  "forbidden",
+  "not_found",
+  "rate_limited",
+  "validation",
+  "offline",
+  "oauth_unconfigured",
+  "cache_miss",
+]);
+
+function shouldRetryGitHubQuery(
+  queryClient: QueryClient,
+  failureCount: number,
+  error: unknown,
+): boolean {
+  const defaultRetry = queryClient.getDefaultOptions().queries?.retry;
+  if (defaultRetry === false) return false;
+  const maxRetries = typeof defaultRetry === "number" ? defaultRetry : 1;
+  if (failureCount >= maxRetries) return false;
+  const parsed = parseGitHubError(error);
+  return !NON_RETRYABLE_ERROR_CODES.has(parsed.code);
+}
+
+function detailToStatusSnapshot(detail: GitHubTaskDetail): GitHubTaskStatusSnapshot {
+  return {
+    kind: detail.item.kind,
+    number: detail.item.number,
+    title: detail.item.title,
+    state: detail.item.state,
+    isDraft: detail.item.isDraft,
+    assignees: detail.item.assignees,
+    requestedReviewers: detail.item.requestedReviewers,
+    checkState: detail.item.checkState,
+    checks: detail.checks,
+    headSha: detail.item.headSha,
+    updatedAt: detail.item.updatedAt,
+    fetchedAt: detail.fetchedAt,
+    fromCache: detail.fromCache,
+    rateLimitRemaining: null,
+    rateLimitResetAt: null,
+  };
+}
+
+function useThrottledFocusSync(
+  enabled: boolean,
+  hostKey: string,
+  throttleKey: string,
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+): void {
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") return;
+
+    const handleResume = () => {
+      if (isDocumentHidden()) return;
+      const store = useGitHubSyncStore.getState();
+      if (isRateLimitStatePaused(store.rateLimitByHost[hostKey])) return;
+
+      const now = Date.now();
+      const last = store.lastFocusedRefreshByScope[throttleKey] ?? 0;
+      if (now - last < GITHUB_SYNC_FOCUS_THROTTLE_MS) return;
+
+      store.recordFocusedRefresh(throttleKey, now);
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+    };
+
+    window.addEventListener("focus", handleResume);
+    window.addEventListener("online", handleResume);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResume);
+    }
+
+    return () => {
+      window.removeEventListener("focus", handleResume);
+      window.removeEventListener("online", handleResume);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResume);
+      }
+    };
+  }, [enabled, hostKey, throttleKey, queryClient, queryKey]);
+}
+
+// ---------------------------------------------------------------------------
+// useGitHubTaskListSync
+// ---------------------------------------------------------------------------
+
+export interface UseGitHubTaskListSyncOptions {
+  host: string | null | undefined;
+  owner: string | null | undefined;
+  repo: string | null | undefined;
+  accountId?: string | null;
+  filter: string;
+  state: "open" | "closed" | "all";
+  query?: string | null;
+  page?: number;
+  perPage?: number;
+  enabled?: boolean;
+  visible?: boolean;
+  seedFromCache?: boolean;
+}
+
+export interface UseGitHubTaskListSyncResult {
+  data: GitHubTaskListResponse | undefined;
+  items: GitHubTaskItem[];
+  isLoading: boolean;
+  isFetching: boolean;
+  error: Error | null;
+  parsedError: ParsedGitHubError | null;
+  deltas: Record<string, GitHubTaskDelta>;
+  changedCount: number;
+  isRateLimitPaused: boolean;
+  lastSyncedAt: string | null;
+  refreshNow: () => Promise<void>;
+  clearDeltas: () => void;
+  dismissDelta: (itemKey: string) => void;
+}
+
+export function useGitHubTaskListSync(
+  options: UseGitHubTaskListSyncOptions,
+): UseGitHubTaskListSyncResult {
+  const ctxClient = useOptionalQueryClient();
+  const effectiveClient = ctxClient ?? FALLBACK_INERT_QUERY_CLIENT;
+  const safeHost = options.host ?? "";
+  const safeOwner = options.owner ?? "";
+  const safeRepo = options.repo ?? "";
+  const accountId = options.accountId ?? null;
+  const queryText = options.query ?? null;
+  const page = options.page ?? 1;
+  const perPage = options.perPage ?? 30;
+  const visible = options.visible ?? true;
+  const seedFromCache = options.seedFromCache ?? true;
+  const hasRepo = Boolean(safeHost && safeOwner && safeRepo);
+  const isEnabled = Boolean(ctxClient) && Boolean(options.enabled ?? true) && hasRepo;
+
+  const hostKey = safeHost.trim().toLowerCase();
+  const repoKey = useMemo(
+    () => makeGitHubRepoKey(safeHost, safeOwner, safeRepo),
+    [safeHost, safeOwner, safeRepo],
+  );
+  const scopeKey = useMemo(
+    () =>
+      makeGitHubListScopeKey({
+        host: safeHost,
+        owner: safeOwner,
+        repo: safeRepo,
+        accountId,
+        filter: options.filter,
+        state: options.state,
+        query: queryText,
+        page,
+        perPage,
+      }),
+    [safeHost, safeOwner, safeRepo, accountId, options.filter, options.state, queryText, page, perPage],
+  );
+  const queryKey = useMemo(
+    () =>
+      githubKeys.taskList({
+        host: safeHost,
+        owner: safeOwner,
+        repo: safeRepo,
+        accountId,
+        filter: options.filter,
+        state: options.state,
+        query: queryText,
+        page,
+        perPage,
+      }),
+    [safeHost, safeOwner, safeRepo, accountId, options.filter, options.state, queryText, page, perPage],
+  );
+
+  const manualRefreshRef = useRef(false);
+
+  useEffect(() => {
+    if (!isEnabled) return;
+    return subscribeUserActivity();
+  }, [isEnabled]);
+
+  // Local-First cold seed: populate cache immediately from SQLite without network.
+  useEffect(() => {
+    if (!isEnabled || !seedFromCache) return;
+    if (effectiveClient.getQueryData<GitHubTaskListResponse>(queryKey) !== undefined) {
+      return;
+    }
+
+    let cancelled = false;
+    void githubListTasks({
+      host: safeHost,
+      owner: safeOwner,
+      repo: safeRepo,
+      accountId,
+      filter: options.filter,
+      state: options.state,
+      query: queryText,
+      page,
+      perPage,
+      cacheOnly: true,
+      background: true,
+    })
+      .then((cached) => {
+        if (cancelled) return;
+        if (effectiveClient.getQueryData<GitHubTaskListResponse>(queryKey) !== undefined) {
+          return;
+        }
+        effectiveClient.setQueryData<GitHubTaskListResponse>(queryKey, cached, { updatedAt: 1 });
+        useGitHubSyncStore.getState().recordTaskListSnapshot(scopeKey, cached.items);
+      })
+      .catch(() => {
+        // Silent fallback on cache_miss or transient local cache read issues;
+        // the primary useQuery call handles network fetch and error surfacing.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isEnabled,
+    seedFromCache,
+    effectiveClient,
+    queryKey,
+    scopeKey,
+    safeHost,
+    safeOwner,
+    safeRepo,
+    accountId,
+    options.filter,
+    options.state,
+    queryText,
+    page,
+    perPage,
+  ]);
+
+  const queryResult = useQuery<GitHubTaskListResponse, Error>(
+    {
+      queryKey,
+      enabled: isEnabled,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      retry: (failureCount, err) => shouldRetryGitHubQuery(effectiveClient, failureCount, err),
+      queryFn: async () => {
+        const isManual = manualRefreshRef.current;
+        manualRefreshRef.current = false;
+        try {
+          const response = await githubListTasks({
+            host: safeHost,
+            owner: safeOwner,
+            repo: safeRepo,
+            accountId,
+            filter: options.filter,
+            state: options.state,
+            query: queryText,
+            page,
+            perPage,
+            forceRefresh: isManual,
+            background: !isManual,
+          });
+          const store = useGitHubSyncStore.getState();
+          store.recordRateLimit(
+            safeHost,
+            response.rateLimitRemaining,
+            response.rateLimitResetAt,
+            false,
+          );
+          store.recordTaskListSnapshot(scopeKey, response.items);
+          return response;
+        } catch (err) {
+          const parsed = parseGitHubError(err);
+          if (parsed.code === "rate_limited") {
+            useGitHubSyncStore.getState().recordRateLimit(safeHost, 0, null, true);
+          }
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      },
+      refetchInterval: (query) => {
+        const store = useGitHubSyncStore.getState();
+        const rateLimit = store.rateLimitByHost[hostKey];
+        const lastMutationMs = store.recentMutationByRepo[repoKey];
+        const rawItems = query.state.data?.items ?? EMPTY_ITEMS;
+        const merged = mergeLiveStatusIntoItems(rawItems, store.liveStatusByItem);
+        const hasPendingCi = merged.some(
+          (item) => normalizeGitHubCheckTone(item.checkState) === "pending",
+        );
+
+        return computeAdaptiveIntervalMs({
+          enabled: isEnabled,
+          visible,
+          documentHidden: isDocumentHidden(),
+          hasPendingCi,
+          recentlyMutated: isRecentlyMutated(lastMutationMs),
+          idleMs: getUserIdleMs(),
+          rateLimitRemaining: rateLimit?.remaining ?? null,
+          backoffUntilMs: rateLimit?.backoffUntilMs ?? null,
+        });
+      },
+    },
+    effectiveClient,
+  );
+
+  // Silent throttled revalidation when a mounted panel transitions from hidden -> visible.
+  const prevVisibleRef = useRef(visible);
+  useEffect(() => {
+    const justBecameVisible = visible && !prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (!justBecameVisible || !isEnabled || isDocumentHidden()) return;
+    const store = useGitHubSyncStore.getState();
+    if (isRateLimitStatePaused(store.rateLimitByHost[hostKey])) return;
+    const now = Date.now();
+    const lastFocus = store.lastFocusedRefreshByScope[scopeKey] ?? 0;
+    const dataUpdatedAt = effectiveClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0;
+    const lastSync = Math.max(lastFocus, dataUpdatedAt);
+    if (now - lastSync < GITHUB_SYNC_FOCUS_THROTTLE_MS) return;
+    store.recordFocusedRefresh(scopeKey, now);
+    void effectiveClient.invalidateQueries({ queryKey, exact: true });
+  }, [visible, isEnabled, hostKey, scopeKey, effectiveClient, queryKey]);
+
+  useThrottledFocusSync(isEnabled, hostKey, scopeKey, effectiveClient, queryKey);
+
+  const liveStatusByItem = useGitHubSyncStore((s) => s.liveStatusByItem);
+  const deltas = useGitHubSyncStore((s) => s.deltasByScope[scopeKey] ?? EMPTY_DELTAS);
+  const rateLimit = useGitHubSyncStore((s) => s.rateLimitByHost[hostKey]);
+
+  const rawItems = queryResult.data?.items;
+  const items = useMemo(
+    () => (rawItems ? mergeLiveStatusIntoItems(rawItems, liveStatusByItem) : EMPTY_ITEMS),
+    [rawItems, liveStatusByItem],
+  );
+
+  const parsedError = useMemo(
+    () => (queryResult.error ? parseGitHubError(queryResult.error) : null),
+    [queryResult.error],
+  );
+
+  const changedCount = useMemo(() => Object.keys(deltas).length, [deltas]);
+  const isRateLimitPaused = isRateLimitStatePaused(rateLimit);
+  const lastSyncedAt = queryResult.data?.fetchedAt ?? null;
+
+  const { refetch } = queryResult;
+  const refreshNow = useCallback(async () => {
+    manualRefreshRef.current = true;
+    await refetch();
+  }, [refetch]);
+
+  const clearDeltas = useCallback(() => {
+    useGitHubSyncStore.getState().clearScopeDeltas(scopeKey);
+  }, [scopeKey]);
+
+  const dismissDelta = useCallback(
+    (itemKey: string) => {
+      useGitHubSyncStore.getState().dismissItemDelta(scopeKey, itemKey);
+    },
+    [scopeKey],
+  );
+
+  return {
+    data: queryResult.data,
+    items,
+    isLoading: queryResult.isLoading,
+    isFetching: queryResult.isFetching,
+    error: queryResult.error,
+    parsedError,
+    deltas,
+    changedCount,
+    isRateLimitPaused,
+    lastSyncedAt,
+    refreshNow,
+    clearDeltas,
+    dismissDelta,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// useGitHubTaskDetailSync
+// ---------------------------------------------------------------------------
+
+export interface UseGitHubTaskDetailSyncOptions {
+  host: string | null | undefined;
+  owner: string | null | undefined;
+  repo: string | null | undefined;
+  accountId?: string | null;
+  kind: GitHubTaskKind | null | undefined;
+  number: number | null | undefined;
+  enabled?: boolean;
+  seedFromCache?: boolean;
+}
+
+export interface UseGitHubTaskDetailSyncResult {
+  data: GitHubTaskDetail | undefined;
+  isLoading: boolean;
+  isFetching: boolean;
+  error: Error | null;
+  parsedError: ParsedGitHubError | null;
+  refreshNow: () => Promise<void>;
+}
+
+export function useGitHubTaskDetailSync(
+  options: UseGitHubTaskDetailSyncOptions,
+): UseGitHubTaskDetailSyncResult {
+  const ctxClient = useOptionalQueryClient();
+  const effectiveClient = ctxClient ?? FALLBACK_INERT_QUERY_CLIENT;
+  const safeHost = options.host ?? "";
+  const safeOwner = options.owner ?? "";
+  const safeRepo = options.repo ?? "";
+  const safeKind: GitHubTaskKind = options.kind ?? "issue";
+  const safeNumber = options.number ?? 0;
+  const accountId = options.accountId ?? null;
+  const seedFromCache = options.seedFromCache ?? true;
+  const hasTarget = Boolean(
+    safeHost && safeOwner && safeRepo && options.kind && options.number != null && options.number > 0,
+  );
+  const isEnabled = Boolean(ctxClient) && Boolean(options.enabled ?? true) && hasTarget;
+
+  const queryKey = useMemo(
+    () =>
+      githubKeys.taskDetail({
+        host: safeHost,
+        owner: safeOwner,
+        repo: safeRepo,
+        accountId,
+        kind: safeKind,
+        number: safeNumber,
+      }),
+    [safeHost, safeOwner, safeRepo, accountId, safeKind, safeNumber],
+  );
+
+  const manualRefreshRef = useRef(false);
+
+  // Local-First cold seed for task detail.
+  useEffect(() => {
+    if (!isEnabled || !seedFromCache) return;
+    if (effectiveClient.getQueryData<GitHubTaskDetail>(queryKey) !== undefined) {
+      return;
+    }
+
+    let cancelled = false;
+    void githubGetTaskDetail({
+      host: safeHost,
+      owner: safeOwner,
+      repo: safeRepo,
+      kind: safeKind,
+      number: safeNumber,
+      accountId,
+      cacheOnly: true,
+      background: true,
+    })
+      .then((cached) => {
+        if (cancelled) return;
+        if (effectiveClient.getQueryData<GitHubTaskDetail>(queryKey) !== undefined) {
+          return;
+        }
+        effectiveClient.setQueryData<GitHubTaskDetail>(queryKey, cached, { updatedAt: 1 });
+        useGitHubSyncStore
+          .getState()
+          .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(cached));
+      })
+      .catch(() => {
+        // Silent fallback on cache_miss.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isEnabled, seedFromCache, effectiveClient, queryKey, safeHost, safeOwner, safeRepo, safeKind, safeNumber, accountId]);
+
+  const queryResult = useQuery<GitHubTaskDetail, Error>(
+    {
+      queryKey,
+      enabled: isEnabled,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      retry: (failureCount, err) => shouldRetryGitHubQuery(effectiveClient, failureCount, err),
+      queryFn: async () => {
+        const isManual = manualRefreshRef.current;
+        manualRefreshRef.current = false;
+        try {
+          const detail = await githubGetTaskDetail({
+            host: safeHost,
+            owner: safeOwner,
+            repo: safeRepo,
+            kind: safeKind,
+            number: safeNumber,
+            accountId,
+            forceRefresh: isManual,
+            background: !isManual,
+          });
+          useGitHubSyncStore
+            .getState()
+            .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(detail));
+          return detail;
+        } catch (err) {
+          const parsed = parseGitHubError(err);
+          if (parsed.code === "rate_limited") {
+            useGitHubSyncStore.getState().recordRateLimit(safeHost, 0, null, true);
+          }
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      },
+    },
+    effectiveClient,
+  );
+
+  const parsedError = useMemo(
+    () => (queryResult.error ? parseGitHubError(queryResult.error) : null),
+    [queryResult.error],
+  );
+
+  const { refetch } = queryResult;
+  const refreshNow = useCallback(async () => {
+    manualRefreshRef.current = true;
+    await refetch();
+  }, [refetch]);
+
+  return {
+    data: queryResult.data,
+    isLoading: queryResult.isLoading,
+    isFetching: queryResult.isFetching,
+    error: queryResult.error,
+    parsedError,
+    refreshNow,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// useGitHubTaskStatusSync
+// ---------------------------------------------------------------------------
+
+export interface UseGitHubTaskStatusSyncOptions {
+  host: string | null | undefined;
+  owner: string | null | undefined;
+  repo: string | null | undefined;
+  accountId?: string | null;
+  kind: GitHubTaskKind | null | undefined;
+  number: number | null | undefined;
+  enabled?: boolean;
+  visible?: boolean;
+  seedFromCache?: boolean;
+}
+
+export interface UseGitHubTaskStatusSyncResult {
+  data: GitHubTaskStatusSnapshot | undefined;
+  isLoading: boolean;
+  isFetching: boolean;
+  error: Error | null;
+  parsedError: ParsedGitHubError | null;
+  isRateLimitPaused: boolean;
+  lastSyncedAt: string | null;
+  refreshNow: () => Promise<void>;
+}
+
+export function useGitHubTaskStatusSync(
+  options: UseGitHubTaskStatusSyncOptions,
+): UseGitHubTaskStatusSyncResult {
+  const ctxClient = useOptionalQueryClient();
+  const effectiveClient = ctxClient ?? FALLBACK_INERT_QUERY_CLIENT;
+  const safeHost = options.host ?? "";
+  const safeOwner = options.owner ?? "";
+  const safeRepo = options.repo ?? "";
+  const safeKind: GitHubTaskKind = options.kind ?? "pr";
+  const safeNumber = options.number ?? 0;
+  const accountId = options.accountId ?? null;
+  const visible = options.visible ?? true;
+  const seedFromCache = options.seedFromCache ?? true;
+  const hasTarget = Boolean(
+    safeHost && safeOwner && safeRepo && options.kind && options.number != null && options.number > 0,
+  );
+  const isEnabled = Boolean(ctxClient) && Boolean(options.enabled ?? true) && hasTarget;
+
+  const hostKey = safeHost.trim().toLowerCase();
+  const repoKey = useMemo(
+    () => makeGitHubRepoKey(safeHost, safeOwner, safeRepo),
+    [safeHost, safeOwner, safeRepo],
+  );
+  const itemKey = useMemo(
+    () => makeGitHubItemKey(safeHost, safeOwner, safeRepo, safeKind, safeNumber),
+    [safeHost, safeOwner, safeRepo, safeKind, safeNumber],
+  );
+  const queryKey = useMemo(
+    () =>
+      githubKeys.taskStatus({
+        host: safeHost,
+        owner: safeOwner,
+        repo: safeRepo,
+        accountId,
+        kind: safeKind,
+        number: safeNumber,
+      }),
+    [safeHost, safeOwner, safeRepo, accountId, safeKind, safeNumber],
+  );
+
+  const manualRefreshRef = useRef(false);
+
+  useEffect(() => {
+    if (!isEnabled) return;
+    return subscribeUserActivity();
+  }, [isEnabled]);
+
+  // Local-First cold seed for lightweight status snapshot.
+  useEffect(() => {
+    if (!isEnabled || !seedFromCache) return;
+    if (effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) !== undefined) {
+      return;
+    }
+
+    let cancelled = false;
+    void githubGetTaskStatus({
+      host: safeHost,
+      owner: safeOwner,
+      repo: safeRepo,
+      kind: safeKind,
+      number: safeNumber,
+      accountId,
+      includeChecks: safeKind === "pr",
+      cacheOnly: true,
+      background: true,
+    })
+      .then((cached) => {
+        if (cancelled) return;
+        if (effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) !== undefined) {
+          return;
+        }
+        effectiveClient.setQueryData<GitHubTaskStatusSnapshot>(queryKey, cached, { updatedAt: 1 });
+        useGitHubSyncStore
+          .getState()
+          .backfillTaskStatus(safeHost, safeOwner, safeRepo, cached);
+      })
+      .catch(() => {
+        // Silent fallback on cache_miss.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isEnabled, seedFromCache, effectiveClient, queryKey, safeHost, safeOwner, safeRepo, safeKind, safeNumber, accountId]);
+
+  const queryResult = useQuery<GitHubTaskStatusSnapshot, Error>(
+    {
+      queryKey,
+      enabled: isEnabled,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      retry: (failureCount, err) => shouldRetryGitHubQuery(effectiveClient, failureCount, err),
+      queryFn: async () => {
+        const isManual = manualRefreshRef.current;
+        manualRefreshRef.current = false;
+
+        const store = useGitHubSyncStore.getState();
+        const cached =
+          effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) ??
+          store.liveStatusByItem[itemKey];
+        const knownHeadSha = cached?.headSha ?? null;
+        const cachedTone = normalizeGitHubCheckTone(cached?.checkState ?? null);
+        const includeChecks =
+          safeKind === "pr" &&
+          (isManual || !cached || cached.checkState == null || cachedTone === "pending");
+
+        try {
+          const snapshot = await githubGetTaskStatus({
+            host: safeHost,
+            owner: safeOwner,
+            repo: safeRepo,
+            kind: safeKind,
+            number: safeNumber,
+            accountId,
+            knownHeadSha,
+            includeChecks,
+            forceRefresh: isManual,
+            background: !isManual,
+          });
+
+          // If checks were intentionally skipped for a settled headSha and the response omitted them,
+          // retain the known settled check summary so future polls stay cheap and UI doesn't flicker.
+          const sameHeadSha =
+            cached != null &&
+            cached.headSha != null &&
+            snapshot.headSha != null &&
+            cached.headSha === snapshot.headSha;
+          const effectiveSnapshot: GitHubTaskStatusSnapshot =
+            !includeChecks && snapshot.checkState == null && sameHeadSha && cached.checkState != null
+              ? {
+                  ...snapshot,
+                  checkState: cached.checkState,
+                  checks: snapshot.checks.length > 0 ? snapshot.checks : cached.checks,
+                }
+              : snapshot;
+
+          const latestStore = useGitHubSyncStore.getState();
+          latestStore.recordRateLimit(
+            safeHost,
+            effectiveSnapshot.rateLimitRemaining,
+            effectiveSnapshot.rateLimitResetAt,
+            false,
+          );
+          latestStore.backfillTaskStatus(safeHost, safeOwner, safeRepo, effectiveSnapshot);
+          return effectiveSnapshot;
+        } catch (err) {
+          const parsed = parseGitHubError(err);
+          if (parsed.code === "rate_limited") {
+            useGitHubSyncStore.getState().recordRateLimit(safeHost, 0, null, true);
+          }
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      },
+      refetchInterval: (query) => {
+        const store = useGitHubSyncStore.getState();
+        const rateLimit = store.rateLimitByHost[hostKey];
+        const lastMutationMs = store.recentMutationByRepo[repoKey];
+        const snap = query.state.data ?? store.liveStatusByItem[itemKey];
+        const hasPendingCi = normalizeGitHubCheckTone(snap?.checkState ?? null) === "pending";
+
+        return computeAdaptiveIntervalMs({
+          enabled: isEnabled,
+          visible,
+          documentHidden: isDocumentHidden(),
+          hasPendingCi,
+          recentlyMutated: isRecentlyMutated(lastMutationMs),
+          idleMs: getUserIdleMs(),
+          rateLimitRemaining: rateLimit?.remaining ?? null,
+          backoffUntilMs: rateLimit?.backoffUntilMs ?? null,
+        });
+      },
+    },
+    effectiveClient,
+  );
+
+  useThrottledFocusSync(isEnabled, hostKey, `status:${itemKey}`, effectiveClient, queryKey);
+
+  const rateLimit = useGitHubSyncStore((s) => s.rateLimitByHost[hostKey]);
+  const parsedError = useMemo(
+    () => (queryResult.error ? parseGitHubError(queryResult.error) : null),
+    [queryResult.error],
+  );
+  const isRateLimitPaused = isRateLimitStatePaused(rateLimit);
+  const lastSyncedAt = queryResult.data?.fetchedAt ?? null;
+
+  const { refetch } = queryResult;
+  const refreshNow = useCallback(async () => {
+    manualRefreshRef.current = true;
+    await refetch();
+  }, [refetch]);
+
+  return {
+    data: queryResult.data,
+    isLoading: queryResult.isLoading,
+    isFetching: queryResult.isFetching,
+    error: queryResult.error,
+    parsedError,
+    isRateLimitPaused,
+    lastSyncedAt,
+    refreshNow,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Invalidation Helpers
+// ---------------------------------------------------------------------------
+
+export function invalidateGitHubRepoSync(
+  queryClient: QueryClient | undefined,
+  params: { host: string; owner: string; repo: string },
+): Promise<void> {
+  useGitHubSyncStore.getState().markRepoMutated(params.host, params.owner, params.repo);
+  if (!queryClient) return Promise.resolve();
+  return queryClient.invalidateQueries({
+    queryKey: githubKeys.repo(params.host, params.owner, params.repo),
+  });
+}
+
+export function invalidateAllGitHubSync(queryClient: QueryClient | undefined): Promise<void> {
+  useGitHubSyncStore.getState().resetAll();
+  if (!queryClient) return Promise.resolve();
+  return queryClient.invalidateQueries({
+    queryKey: githubKeys.all,
+  });
+}

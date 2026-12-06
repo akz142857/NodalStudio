@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
+import { invalidateGitHubRepoSync, useOptionalQueryClient } from "../../../lib/github-sync";
 import {
   githubPostPrSummaryComment,
   parseGitHubError,
@@ -43,6 +44,7 @@ export function CodeReviewSummaryModal({
   onOpenExternalUrl,
 }: CodeReviewSummaryModalProps) {
   const { t } = useI18n();
+  const queryClient = useOptionalQueryClient();
   const markdownFieldId = useId();
   const hasModelEvidence = Boolean(modelEvidenceMarkdown?.trim());
   const initialOverview = initialOverviewNote ?? "";
@@ -197,6 +199,11 @@ export function CodeReviewSummaryModal({
         number: detail.item.number,
         body: markdown,
         accountId,
+      });
+      void invalidateGitHubRepoSync(queryClient, {
+        host: detail.item.host,
+        owner: detail.item.owner,
+        repo: detail.item.repo,
       });
       if (mountedRef.current) {
         setPostedComment(comment);

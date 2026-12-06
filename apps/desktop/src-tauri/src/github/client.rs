@@ -14,11 +14,11 @@ use zeroize::Zeroizing;
 use super::{
     cache::GitHubState,
     types::{
-        ERR_FORBIDDEN, ERR_NETWORK, ERR_NOT_FOUND, ERR_RATE_LIMITED, ERR_SSO_REQUIRED,
-        ERR_UNAUTHENTICATED, ERR_VALIDATION, GitHubCheckItem, GitHubCommentItem,
+        ERR_CACHE_MISS, ERR_FORBIDDEN, ERR_NETWORK, ERR_NOT_FOUND, ERR_RATE_LIMITED,
+        ERR_SSO_REQUIRED, ERR_UNAUTHENTICATED, ERR_VALIDATION, GitHubCheckItem, GitHubCommentItem,
         GitHubDraftPrResult, GitHubOAuthStartResponse, GitHubTaskDetail, GitHubTaskItem,
-        GitHubTaskKind, GitHubTaskListResponse, github_err, make_repo_id, normalize_host,
-        split_host_and_port, validate_repo_segment,
+        GitHubTaskKind, GitHubTaskListResponse, GitHubTaskStatusSnapshot, github_err, make_repo_id,
+        normalize_host, split_host_and_port, validate_repo_segment,
     },
 };
 
@@ -58,6 +58,27 @@ pub enum OAuthPollOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheFetchMode {
+    Normal,
+    ForceRefresh,
+    CacheOnly,
+}
+
+const fn resolve_cache_mode(cache_only: bool, force_refresh: bool) -> CacheFetchMode {
+    if cache_only {
+        CacheFetchMode::CacheOnly
+    } else if force_refresh {
+        CacheFetchMode::ForceRefresh
+    } else {
+        CacheFetchMode::Normal
+    }
+}
+
+fn valid_head_sha(head_sha: Option<&str>) -> Option<&str> {
+    head_sha.filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 #[derive(Debug, Clone)]
 pub struct ListTasksParams {
     pub host: String,
@@ -69,6 +90,7 @@ pub struct ListTasksParams {
     pub page: u32,
     pub per_page: u32,
     pub force_refresh: bool,
+    pub cache_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +101,20 @@ pub struct TaskDetailParams {
     pub kind: GitHubTaskKind,
     pub number: u64,
     pub force_refresh: bool,
+    pub cache_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskStatusParams {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: GitHubTaskKind,
+    pub number: u64,
+    pub known_head_sha: Option<String>,
+    pub include_checks: bool,
+    pub force_refresh: bool,
+    pub cache_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +311,7 @@ impl<'a> GitHubClient<'a> {
             .as_deref()
             .map(str::trim)
             .filter(|q| !q.is_empty());
+        let cache_mode = resolve_cache_mode(params.cache_only, params.force_refresh);
 
         let (items, has_next_page, next_page, fetched_at, from_cache, rate_limit) =
             if let Some(raw_query) = trimmed_query {
@@ -292,7 +329,7 @@ impl<'a> GitHubClient<'a> {
                     ],
                 )?;
                 let fetched = self
-                    .get_json_cached(state, account_id, token, &host, url, params.force_refresh)
+                    .get_json_cached(state, account_id, token, &host, url, cache_mode)
                     .await?;
                 let mut parsed_items =
                     parse_search_items(&fetched.value, &host, &owner, &repo, &repo_id);
@@ -362,14 +399,7 @@ impl<'a> GitHubClient<'a> {
                             &query_params,
                         )?;
                         let fetched = self
-                            .get_json_cached(
-                                state,
-                                account_id,
-                                token,
-                                &host,
-                                url,
-                                params.force_refresh,
-                            )
+                            .get_json_cached(state, account_id, token, &host, url, cache_mode)
                             .await?;
                         let mut parsed_items =
                             parse_issue_array(&fetched.value, &host, &owner, &repo, &repo_id);
@@ -405,14 +435,7 @@ impl<'a> GitHubClient<'a> {
                             ],
                         )?;
                         let fetched = self
-                            .get_json_cached(
-                                state,
-                                account_id,
-                                token,
-                                &host,
-                                url,
-                                params.force_refresh,
-                            )
+                            .get_json_cached(state, account_id, token, &host, url, cache_mode)
                             .await?;
                         let mut parsed_items =
                             parse_pr_array(&fetched.value, &host, &owner, &repo, &repo_id);
@@ -437,7 +460,7 @@ impl<'a> GitHubClient<'a> {
                         )
                     }
                     _ => {
-                        // "needs_action" or "all": fetch issues + pulls in 2 bounded calls (zero N+1).
+                        // "needs_action" or "all": fetch issues + pulls concurrently in 2 bounded calls (zero N+1).
                         let issues_url = self.build_api_url(
                             &host,
                             &format!("/repos/{owner}/{repo}/issues"),
@@ -460,26 +483,14 @@ impl<'a> GitHubClient<'a> {
                                 ("page", page.to_string()),
                             ],
                         )?;
-                        let issues_res = self
-                            .get_json_cached(
-                                state,
-                                account_id,
-                                token,
-                                &host,
-                                issues_url,
-                                params.force_refresh,
-                            )
-                            .await?;
-                        let pulls_res = self
-                            .get_json_cached(
-                                state,
-                                account_id,
-                                token,
-                                &host,
-                                pulls_url,
-                                params.force_refresh,
-                            )
-                            .await?;
+                        let (issues_res, pulls_res) = tokio::try_join!(
+                            self.get_json_cached(
+                                state, account_id, token, &host, issues_url, cache_mode
+                            ),
+                            self.get_json_cached(
+                                state, account_id, token, &host, pulls_url, cache_mode
+                            ),
+                        )?;
 
                         let issues =
                             parse_issue_array(&issues_res.value, &host, &owner, &repo, &repo_id);
@@ -538,11 +549,218 @@ impl<'a> GitHubClient<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_pr_checks(
+        &self,
+        state: &GitHubState,
+        account_id: &str,
+        token: &Zeroizing<String>,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        head_sha: &str,
+        cache_mode: CacheFetchMode,
+    ) -> Result<(Vec<GitHubCheckItem>, bool), String> {
+        let check_runs_url = self.build_api_url(
+            host,
+            &format!("/repos/{owner}/{repo}/commits/{head_sha}/check-runs"),
+            &[("per_page", "100".to_owned())],
+        )?;
+        let status_url = self.build_api_url(
+            host,
+            &format!("/repos/{owner}/{repo}/commits/{head_sha}/status"),
+            &[],
+        )?;
+        let (runs_res, status_res) = tokio::join!(
+            self.get_json_cached(state, account_id, token, host, check_runs_url, cache_mode),
+            self.get_json_cached(state, account_id, token, host, status_url, cache_mode),
+        );
+
+        let mut checks = Vec::new();
+        let mut all_from_cache = true;
+        if let Ok(runs) = runs_res {
+            all_from_cache = all_from_cache && runs.from_cache;
+            checks.extend(parse_check_runs(&runs.value));
+        } else {
+            all_from_cache = false;
+        }
+        if let Ok(status) = status_res {
+            all_from_cache = all_from_cache && status.from_cache;
+            checks.extend(parse_commit_statuses(&status.value));
+        } else {
+            all_from_cache = false;
+        }
+        Ok((checks, all_from_cache))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_pr_detail(
+        &self,
+        state: &GitHubState,
+        account_id: &str,
+        token: &Zeroizing<String>,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        repo_id: &str,
+        number: u64,
+        cache_mode: CacheFetchMode,
+    ) -> Result<GitHubTaskDetail, String> {
+        let primary_url =
+            self.build_api_url(host, &format!("/repos/{owner}/{repo}/pulls/{number}"), &[])?;
+        let comments_url = self.build_api_url(
+            host,
+            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+            &[("per_page", "100".to_owned())],
+        )?;
+        let review_url = self.build_api_url(
+            host,
+            &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
+            &[("per_page", "100".to_owned())],
+        )?;
+
+        // Stage 1: fetch PR primary payload, conversation comments, and inline review comments concurrently.
+        let (primary_res, comments_res, review_res) = tokio::join!(
+            self.get_json_cached(state, account_id, token, host, primary_url, cache_mode),
+            self.get_json_cached(state, account_id, token, host, comments_url, cache_mode),
+            self.get_json_cached(state, account_id, token, host, review_url, cache_mode),
+        );
+        let primary = primary_res?;
+        let comments_fetched = comments_res?;
+
+        let mut item =
+            parse_pr_item(&primary.value, host, owner, repo, repo_id).ok_or_else(|| {
+                github_err(
+                    ERR_NETWORK,
+                    "GitHub returned an invalid pull request payload.",
+                )
+            })?;
+        let body = primary
+            .value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let body_hidden_comments = has_hidden_html_comments(&body);
+
+        let mut comments = parse_comment_array(&comments_fetched.value, false);
+        let mut all_from_cache = primary.from_cache && comments_fetched.from_cache;
+        if let Ok(review_fetched) = review_res {
+            all_from_cache = all_from_cache && review_fetched.from_cache;
+            comments.extend(parse_comment_array(&review_fetched.value, true));
+        } else {
+            all_from_cache = false;
+        }
+
+        // Stage 2: fetch check runs + legacy commit statuses concurrently for valid head SHA.
+        let mut checks = Vec::new();
+        if let Some(head_sha) = valid_head_sha(item.head_sha.as_deref()) {
+            let (fetched_checks, checks_from_cache) = self
+                .fetch_pr_checks(
+                    state, account_id, token, host, owner, repo, head_sha, cache_mode,
+                )
+                .await?;
+            all_from_cache = all_from_cache && checks_from_cache;
+            checks = fetched_checks;
+            item.check_state = summarize_check_state(&checks);
+        }
+
+        comments.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        Ok(GitHubTaskDetail {
+            item,
+            body,
+            has_hidden_html_comments: body_hidden_comments,
+            comments,
+            checks,
+            linked_prs: Vec::new(),
+            fetched_at: primary.fetched_at,
+            from_cache: all_from_cache,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_issue_detail(
+        &self,
+        state: &GitHubState,
+        account_id: &str,
+        token: &Zeroizing<String>,
+        host: &str,
+        owner: &str,
+        repo: &str,
+        repo_id: &str,
+        number: u64,
+        cache_mode: CacheFetchMode,
+    ) -> Result<GitHubTaskDetail, String> {
+        let primary_url =
+            self.build_api_url(host, &format!("/repos/{owner}/{repo}/issues/{number}"), &[])?;
+        let comments_url = self.build_api_url(
+            host,
+            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+            &[("per_page", "100".to_owned())],
+        )?;
+        let timeline_url = self.build_api_url(
+            host,
+            &format!("/repos/{owner}/{repo}/issues/{number}/timeline"),
+            &[("per_page", "100".to_owned())],
+        )?;
+
+        let (primary_res, comments_res, timeline_res) = tokio::join!(
+            self.get_json_cached(state, account_id, token, host, primary_url, cache_mode),
+            self.get_json_cached(state, account_id, token, host, comments_url, cache_mode),
+            self.get_json_cached(state, account_id, token, host, timeline_url, cache_mode),
+        );
+        let primary = primary_res?;
+        let comments_fetched = comments_res?;
+
+        let mut item = parse_issue_item(&primary.value, host, owner, repo, repo_id)
+            .ok_or_else(|| github_err(ERR_NETWORK, "GitHub returned an invalid issue payload."))?;
+        let body = primary
+            .value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let body_hidden_comments = has_hidden_html_comments(&body);
+
+        let mut comments = parse_comment_array(&comments_fetched.value, false);
+        let mut all_from_cache = primary.from_cache && comments_fetched.from_cache;
+        let mut linked_prs = Vec::new();
+        if let Ok(timeline_fetched) = timeline_res {
+            all_from_cache = all_from_cache && timeline_fetched.from_cache;
+            linked_prs =
+                parse_linked_prs_from_timeline(&timeline_fetched.value, host, owner, repo, repo_id);
+            item.linked_pr_numbers = linked_prs.iter().map(|pr| pr.number).collect();
+        } else {
+            all_from_cache = false;
+        }
+
+        comments.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        Ok(GitHubTaskDetail {
+            item,
+            body,
+            has_hidden_html_comments: body_hidden_comments,
+            comments,
+            checks: Vec::new(),
+            linked_prs,
+            fetched_at: primary.fetched_at,
+            from_cache: all_from_cache,
+        })
+    }
+
     /// Fetches full details for a single issue or pull request, including comments, review comments, checks, and linked PRs.
     ///
     /// # Errors
     /// Returns a structured GitHub error if validation or primary API fetches fail.
-    #[allow(clippy::too_many_lines)]
     pub async fn get_task_detail(
         &self,
         state: &GitHubState,
@@ -560,7 +778,63 @@ impl<'a> GitHubClient<'a> {
             ));
         }
         let repo_id = make_repo_id(&host, &owner, &repo);
+        let cache_mode = resolve_cache_mode(params.cache_only, params.force_refresh);
+
+        match params.kind {
+            GitHubTaskKind::Pr => {
+                self.fetch_pr_detail(
+                    state,
+                    account_id,
+                    token,
+                    &host,
+                    &owner,
+                    &repo,
+                    &repo_id,
+                    params.number,
+                    cache_mode,
+                )
+                .await
+            }
+            GitHubTaskKind::Issue => {
+                self.fetch_issue_detail(
+                    state,
+                    account_id,
+                    token,
+                    &host,
+                    &owner,
+                    &repo,
+                    &repo_id,
+                    params.number,
+                    cache_mode,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Fetches a lightweight status snapshot for a single issue or pull request (primary item + optional PR checks).
+    ///
+    /// # Errors
+    /// Returns a structured GitHub error if validation or primary API/cache lookup fails.
+    pub async fn get_task_status(
+        &self,
+        state: &GitHubState,
+        account_id: &str,
+        token: &Zeroizing<String>,
+        params: &TaskStatusParams,
+    ) -> Result<GitHubTaskStatusSnapshot, String> {
+        let host = normalize_host(&params.host)?;
+        let owner = validate_repo_segment(&params.owner, "owner")?;
+        let repo = validate_repo_segment(&params.repo, "repository")?;
+        if params.number == 0 {
+            return Err(github_err(
+                ERR_VALIDATION,
+                "Issue or pull request number must be greater than zero.",
+            ));
+        }
+        let repo_id = make_repo_id(&host, &owner, &repo);
         let number = params.number;
+        let cache_mode = resolve_cache_mode(params.cache_only, params.force_refresh);
 
         let primary_path = match params.kind {
             GitHubTaskKind::Issue => format!("/repos/{owner}/{repo}/issues/{number}"),
@@ -568,14 +842,7 @@ impl<'a> GitHubClient<'a> {
         };
         let primary_url = self.build_api_url(&host, &primary_path, &[])?;
         let primary = self
-            .get_json_cached(
-                state,
-                account_id,
-                token,
-                &host,
-                primary_url,
-                params.force_refresh,
-            )
+            .get_json_cached(state, account_id, token, &host, primary_url, cache_mode)
             .await?;
 
         let mut item = match params.kind {
@@ -592,161 +859,39 @@ impl<'a> GitHubClient<'a> {
                     )
                 })?,
         };
-        let body = primary
-            .value
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let body_hidden_comments = has_hidden_html_comments(&body);
 
-        // Issue & PR conversation comments.
-        let comments_url = self.build_api_url(
-            &host,
-            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
-            &[("per_page", "100".to_owned())],
-        )?;
-        let comments_res = self
-            .get_json_cached(
-                state,
-                account_id,
-                token,
-                &host,
-                comments_url,
-                params.force_refresh,
-            )
-            .await?;
-        let mut comments = parse_comment_array(&comments_res.value, false);
-        let mut all_from_cache = primary.from_cache && comments_res.from_cache;
-
+        let mut all_from_cache = primary.from_cache;
         let mut checks = Vec::new();
-        let mut linked_prs = Vec::new();
-
-        match params.kind {
-            GitHubTaskKind::Pr => {
-                // Inline review comments (best-effort if endpoint fails for permissions).
-                let review_url = self.build_api_url(
-                    &host,
-                    &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
-                    &[("per_page", "100".to_owned())],
-                )?;
-                if let Ok(review_res) = self
-                    .get_json_cached(
-                        state,
-                        account_id,
-                        token,
-                        &host,
-                        review_url,
-                        params.force_refresh,
-                    )
-                    .await
-                {
-                    all_from_cache = all_from_cache && review_res.from_cache;
-                    comments.extend(parse_comment_array(&review_res.value, true));
-                } else {
-                    all_from_cache = false;
-                }
-
-                // Commit check runs + legacy commit statuses.
-                if let Some(head_sha) = item
-                    .head_sha
-                    .as_deref()
-                    .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
-                {
-                    let check_runs_url = self.build_api_url(
-                        &host,
-                        &format!("/repos/{owner}/{repo}/commits/{head_sha}/check-runs"),
-                        &[("per_page", "100".to_owned())],
-                    )?;
-                    if let Ok(runs_res) = self
-                        .get_json_cached(
-                            state,
-                            account_id,
-                            token,
-                            &host,
-                            check_runs_url,
-                            params.force_refresh,
-                        )
-                        .await
-                    {
-                        all_from_cache = all_from_cache && runs_res.from_cache;
-                        checks.extend(parse_check_runs(&runs_res.value));
-                    } else {
-                        all_from_cache = false;
-                    }
-
-                    let status_url = self.build_api_url(
-                        &host,
-                        &format!("/repos/{owner}/{repo}/commits/{head_sha}/status"),
-                        &[],
-                    )?;
-                    if let Ok(status_res) = self
-                        .get_json_cached(
-                            state,
-                            account_id,
-                            token,
-                            &host,
-                            status_url,
-                            params.force_refresh,
-                        )
-                        .await
-                    {
-                        all_from_cache = all_from_cache && status_res.from_cache;
-                        checks.extend(parse_commit_statuses(&status_res.value));
-                    } else {
-                        all_from_cache = false;
-                    }
-                    item.check_state = summarize_check_state(&checks);
-                }
-            }
-            GitHubTaskKind::Issue => {
-                // Discover cross-referenced linked PRs from issue timeline (best-effort).
-                let timeline_url = self.build_api_url(
-                    &host,
-                    &format!("/repos/{owner}/{repo}/issues/{number}/timeline"),
-                    &[("per_page", "100".to_owned())],
-                )?;
-                if let Ok(timeline_res) = self
-                    .get_json_cached(
-                        state,
-                        account_id,
-                        token,
-                        &host,
-                        timeline_url,
-                        params.force_refresh,
-                    )
-                    .await
-                {
-                    all_from_cache = all_from_cache && timeline_res.from_cache;
-                    linked_prs = parse_linked_prs_from_timeline(
-                        &timeline_res.value,
-                        &host,
-                        &owner,
-                        &repo,
-                        &repo_id,
-                    );
-                    item.linked_pr_numbers = linked_prs.iter().map(|pr| pr.number).collect();
-                } else {
-                    all_from_cache = false;
-                }
-            }
+        if params.kind == GitHubTaskKind::Pr
+            && let Some(head_sha) = valid_head_sha(item.head_sha.as_deref())
+            && (params.include_checks || params.known_head_sha.as_deref() != Some(head_sha))
+        {
+            let (fetched_checks, checks_from_cache) = self
+                .fetch_pr_checks(
+                    state, account_id, token, &host, &owner, &repo, head_sha, cache_mode,
+                )
+                .await?;
+            all_from_cache = all_from_cache && checks_from_cache;
+            checks = fetched_checks;
+            item.check_state = summarize_check_state(&checks);
         }
 
-        comments.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        Ok(GitHubTaskDetail {
-            item,
-            body,
-            has_hidden_html_comments: body_hidden_comments,
-            comments,
+        Ok(GitHubTaskStatusSnapshot {
+            kind: item.kind,
+            number: item.number,
+            title: item.title,
+            state: item.state,
+            is_draft: item.is_draft,
+            assignees: item.assignees,
+            requested_reviewers: item.requested_reviewers,
+            check_state: item.check_state,
             checks,
-            linked_prs,
+            head_sha: item.head_sha,
+            updated_at: item.updated_at,
             fetched_at: primary.fetched_at,
             from_cache: all_from_cache,
+            rate_limit_remaining: primary.rate_limit.remaining,
+            rate_limit_reset_at: primary.rate_limit.reset_at,
         })
     }
 
@@ -1221,13 +1366,40 @@ impl<'a> GitHubClient<'a> {
         token: &Zeroizing<String>,
         clean_host: &str,
         url: Url,
-        force_refresh: bool,
+        mode: CacheFetchMode,
     ) -> Result<CachedFetchResult, String> {
         let cache_key = format!("{account_id}|{}", url.as_str());
-        let cached = if force_refresh {
-            None
-        } else {
-            state.get_http_cache(&cache_key).await.ok().flatten()
+        if mode == CacheFetchMode::CacheOnly {
+            let entry = state
+                .get_http_cache(&cache_key)
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    github_err(
+                        ERR_CACHE_MISS,
+                        "No cached GitHub response available locally.",
+                    )
+                })?;
+            let value: Value = serde_json::from_str(&entry.body_json).map_err(|_| {
+                github_err(
+                    ERR_NETWORK,
+                    "Cached GitHub response payload was invalid JSON.",
+                )
+            })?;
+            return Ok(CachedFetchResult {
+                value,
+                fetched_at: entry.fetched_at,
+                from_cache: true,
+                rate_limit: RateLimitInfo::default(),
+                next_page: entry.next_page,
+            });
+        }
+
+        let cached = match mode {
+            CacheFetchMode::ForceRefresh => None,
+            CacheFetchMode::Normal => state.get_http_cache(&cache_key).await.ok().flatten(),
+            CacheFetchMode::CacheOnly => unreachable!(),
         };
 
         let mut req = self
@@ -2519,6 +2691,7 @@ mod tests {
                         page: 1,
                         per_page: 20,
                         force_refresh: false,
+                        cache_only: false,
                     },
                 )
                 .await
@@ -2624,6 +2797,7 @@ mod tests {
             page: 1,
             per_page: 30,
             force_refresh: false,
+            cache_only: false,
         };
 
         let first = client
@@ -2699,6 +2873,7 @@ mod tests {
                     page: 1,
                     per_page: 20,
                     force_refresh: true,
+                    cache_only: false,
                 },
             )
             .await
@@ -2722,6 +2897,7 @@ mod tests {
                     page: 1,
                     per_page: 20,
                     force_refresh: true,
+                    cache_only: false,
                 },
             )
             .await
@@ -2869,6 +3045,7 @@ mod tests {
                 page: 1,
                 per_page: 20,
                 force_refresh: true,
+                cache_only: false,
             };
             let state = &state;
             let client = &client;
@@ -2902,5 +3079,364 @@ mod tests {
             my_prs.items.iter().map(|i| i.number).collect::<Vec<_>>(),
             vec![11]
         );
+    }
+
+    async fn seed_cached_endpoint(
+        state: &GitHubState,
+        client: &GitHubClient<'_>,
+        account_id: &str,
+        path: &str,
+        query: &[(&str, String)],
+        payload: &Value,
+        next_page: Option<u32>,
+    ) {
+        let url = client.build_api_url("github.com", path, query).unwrap();
+        state
+            .put_http_cache(
+                &format!("{account_id}|{}", url.as_str()),
+                account_id,
+                Some("W/\"cached\""),
+                &payload.to_string(),
+                "2026-12-06T03:05:00Z",
+                next_page,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn sample_pr_payload() -> Value {
+        serde_json::json!({
+            "number": 42,
+            "title": "Async sync engine",
+            "body": "PR description",
+            "state": "open",
+            "draft": true,
+            "user": { "login": "alice" },
+            "author_association": "OWNER",
+            "assignees": [{ "login": "alice" }],
+            "requested_reviewers": [{ "login": "bob" }],
+            "updated_at": "2026-12-06T03:00:00Z",
+            "html_url": "https://github.com/org/app/pull/42",
+            "base": { "ref": "main", "sha": "11111111" },
+            "head": { "ref": "feat/sync", "sha": "abcdef12" }
+        })
+    }
+
+    #[tokio::test]
+    async fn cache_only_list_tasks_reads_local_sqlite_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::new(&http);
+        let dummy_token = Zeroizing::new(String::new());
+        let account_id = "pat:github.com:alice";
+
+        let params = ListTasksParams {
+            host: "github.com".into(),
+            owner: "org".into(),
+            repo: "app".into(),
+            filter: "needs_action".into(),
+            state: "open".into(),
+            query: None,
+            page: 1,
+            per_page: 30,
+            force_refresh: true,
+            cache_only: true,
+        };
+
+        let miss = client
+            .list_tasks(&state, account_id, &dummy_token, Some("alice"), &params)
+            .await
+            .unwrap_err();
+        assert!(miss.starts_with("cache_miss::"));
+
+        let list_query = [
+            ("state", "open".to_owned()),
+            ("sort", "updated".to_owned()),
+            ("direction", "desc".to_owned()),
+            ("per_page", "30".to_owned()),
+            ("page", "1".to_owned()),
+        ];
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/issues",
+            &list_query,
+            &serde_json::json!([{
+                "number": 7,
+                "title": "Assigned issue",
+                "state": "open",
+                "user": { "login": "bob" },
+                "author_association": "MEMBER",
+                "assignees": [{ "login": "alice" }],
+                "updated_at": "2026-12-06T01:00:00Z",
+                "html_url": "https://github.com/org/app/issues/7"
+            }]),
+            Some(2),
+        )
+        .await;
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/pulls",
+            &list_query,
+            &serde_json::json!([{
+                "number": 12,
+                "title": "Review requested PR",
+                "state": "open",
+                "draft": false,
+                "user": { "login": "bob" },
+                "author_association": "MEMBER",
+                "assignees": [],
+                "requested_reviewers": [{ "login": "alice" }],
+                "updated_at": "2026-12-06T01:30:00Z",
+                "html_url": "https://github.com/org/app/pull/12",
+                "base": { "ref": "main", "sha": "aaa111" },
+                "head": { "ref": "feat/x", "sha": "bbb222" }
+            }]),
+            None,
+        )
+        .await;
+
+        let hit = client
+            .list_tasks(&state, account_id, &dummy_token, Some("alice"), &params)
+            .await
+            .unwrap();
+        assert!(hit.from_cache);
+        assert!(hit.has_next_page);
+        assert_eq!(hit.next_page, Some(2));
+        assert_eq!(hit.items.len(), 2);
+        assert_eq!(hit.items[0].number, 12);
+        assert_eq!(hit.items[1].number, 7);
+        assert_eq!(hit.rate_limit_remaining, None);
+    }
+
+    #[tokio::test]
+    async fn cache_only_task_status_handles_misses_and_selective_pr_checks_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::new(&http);
+        let dummy_token = Zeroizing::new(String::new());
+        let account_id = "pat:github.com:alice";
+
+        let base_params = |known_head_sha: Option<&str>, include_checks: bool| TaskStatusParams {
+            host: "github.com".into(),
+            owner: "org".into(),
+            repo: "app".into(),
+            kind: GitHubTaskKind::Pr,
+            number: 42,
+            known_head_sha: known_head_sha.map(str::to_owned),
+            include_checks,
+            force_refresh: false,
+            cache_only: true,
+        };
+
+        let status_miss = client
+            .get_task_status(&state, account_id, &dummy_token, &base_params(None, false))
+            .await
+            .unwrap_err();
+        assert!(status_miss.starts_with("cache_miss::"));
+
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/pulls/42",
+            &[],
+            &sample_pr_payload(),
+            None,
+        )
+        .await;
+
+        // Matching known_head_sha with include_checks=false skips checks cleanly.
+        let skipped = client
+            .get_task_status(
+                &state,
+                account_id,
+                &dummy_token,
+                &base_params(Some("abcdef12"), false),
+            )
+            .await
+            .unwrap();
+        assert!(skipped.from_cache);
+        assert_eq!(skipped.number, 42);
+        assert!(skipped.is_draft);
+        assert!(skipped.checks.is_empty());
+        assert_eq!(skipped.check_state, None);
+
+        // Changed SHA with uncached checks does not fail primary snapshot.
+        let partial = client
+            .get_task_status(
+                &state,
+                account_id,
+                &dummy_token,
+                &base_params(Some("00000000"), false),
+            )
+            .await
+            .unwrap();
+        assert!(!partial.from_cache);
+        assert!(partial.checks.is_empty());
+
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/commits/abcdef12/check-runs",
+            &[("per_page", "100".to_owned())],
+            &serde_json::json!({
+                "check_runs": [{ "id": 1, "name": "clippy", "status": "completed", "conclusion": "success" }]
+            }),
+            None,
+        )
+        .await;
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/commits/abcdef12/status",
+            &[],
+            &serde_json::json!({
+                "statuses": [{ "context": "deploy/preview", "state": "pending" }]
+            }),
+            None,
+        )
+        .await;
+
+        let with_checks = client
+            .get_task_status(
+                &state,
+                account_id,
+                &dummy_token,
+                &base_params(Some("abcdef12"), true),
+            )
+            .await
+            .unwrap();
+        assert!(with_checks.from_cache);
+        assert_eq!(with_checks.checks.len(), 2);
+        assert_eq!(with_checks.check_state.as_deref(), Some("pending"));
+    }
+
+    #[tokio::test]
+    async fn cache_only_pr_detail_reads_local_sqlite_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::new(&http);
+        let dummy_token = Zeroizing::new(String::new());
+        let account_id = "pat:github.com:alice";
+        let per_100 = [("per_page", "100".to_owned())];
+
+        for (path, query, payload) in [
+            ("/repos/org/app/pulls/42", &[][..], sample_pr_payload()),
+            (
+                "/repos/org/app/issues/42/comments",
+                &per_100[..],
+                serde_json::json!([{"id": 100, "body": "Looks good", "user": {"login": "bob"}, "created_at": "2026-12-06T03:01:00Z"}]),
+            ),
+            (
+                "/repos/org/app/pulls/42/comments",
+                &per_100[..],
+                serde_json::json!([{"id": 101, "body": "Nit", "path": "src/lib.rs", "line": 12, "user": {"login": "bob"}, "created_at": "2026-12-06T03:02:00Z"}]),
+            ),
+            (
+                "/repos/org/app/commits/abcdef12/check-runs",
+                &per_100[..],
+                serde_json::json!({"check_runs": [{"id": 1, "name": "clippy", "status": "completed", "conclusion": "success"}]}),
+            ),
+            (
+                "/repos/org/app/commits/abcdef12/status",
+                &[][..],
+                serde_json::json!({"statuses": []}),
+            ),
+        ] {
+            seed_cached_endpoint(&state, &client, account_id, path, query, &payload, None).await;
+        }
+
+        let pr_detail = client
+            .get_task_detail(
+                &state,
+                account_id,
+                &dummy_token,
+                &TaskDetailParams {
+                    host: "github.com".into(),
+                    owner: "org".into(),
+                    repo: "app".into(),
+                    kind: GitHubTaskKind::Pr,
+                    number: 42,
+                    force_refresh: false,
+                    cache_only: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(pr_detail.from_cache);
+        assert_eq!(pr_detail.comments.len(), 2);
+        assert_eq!(pr_detail.checks.len(), 1);
+        assert_eq!(pr_detail.item.check_state.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn cache_only_issue_detail_tolerates_missing_timeline_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::new(&http);
+        let dummy_token = Zeroizing::new(String::new());
+        let account_id = "pat:github.com:alice";
+        let per_100 = [("per_page", "100".to_owned())];
+
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/issues/9",
+            &[],
+            &serde_json::json!({
+                "number": 9,
+                "title": "Track sync",
+                "body": "Body",
+                "state": "open",
+                "user": { "login": "alice" },
+                "assignees": [],
+                "updated_at": "2026-12-06T03:00:00Z",
+                "html_url": "https://github.com/org/app/issues/9"
+            }),
+            None,
+        )
+        .await;
+        seed_cached_endpoint(
+            &state,
+            &client,
+            account_id,
+            "/repos/org/app/issues/9/comments",
+            &per_100,
+            &serde_json::json!([]),
+            None,
+        )
+        .await;
+
+        let issue_detail = client
+            .get_task_detail(
+                &state,
+                account_id,
+                &dummy_token,
+                &TaskDetailParams {
+                    host: "github.com".into(),
+                    owner: "org".into(),
+                    repo: "app".into(),
+                    kind: GitHubTaskKind::Issue,
+                    number: 9,
+                    force_refresh: false,
+                    cache_only: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!issue_detail.from_cache);
+        assert_eq!(issue_detail.item.number, 9);
+        assert!(issue_detail.linked_prs.is_empty());
     }
 }

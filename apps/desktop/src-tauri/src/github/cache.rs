@@ -1,13 +1,15 @@
 //! L1 device-local `SQLite` cache and shared runtime state for GitHub accounts, repo bindings, `ETag` HTTP cache, and managed worktree records.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
 use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::local_sqlite_cache;
 
@@ -16,9 +18,13 @@ use super::{
     types::{
         ERR_NETWORK, ERR_VALIDATION, GitHubAccountSource, GitHubAccountSummary,
         GitHubManagedWorktreeRecord, GitHubRepoBinding, github_err, normalize_host,
-        validate_repo_segment,
+        split_host_and_port, validate_repo_segment,
     },
 };
+
+const TOKEN_TTL_GH_CLI: Duration = Duration::from_mins(5);
+const TOKEN_TTL_KEYCHAIN: Duration = Duration::from_mins(10);
+const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_mins(5);
 
 pub const GITHUB_CACHE_FILENAME: &str = "github-cache.sqlite3";
 
@@ -80,11 +86,28 @@ pub struct HttpCacheEntry {
     pub next_page: Option<u32>,
 }
 
-/// Shared Tauri-managed state for the GitHub subsystem (L1 `SQLite` cache + single HTTPS client).
+struct CachedTokenEntry {
+    token: Zeroizing<String>,
+    cached_at: Instant,
+    source: GitHubAccountSource,
+}
+
+impl CachedTokenEntry {
+    const fn ttl(&self) -> Duration {
+        match self.source {
+            GitHubAccountSource::GhCli => TOKEN_TTL_GH_CLI,
+            GitHubAccountSource::Pat | GitHubAccountSource::Oauth => TOKEN_TTL_KEYCHAIN,
+        }
+    }
+}
+
+/// Shared Tauri-managed state for the GitHub subsystem (L1 `SQLite` cache + single HTTPS client + in-memory token cache).
 pub struct GitHubState {
     cache_path: PathBuf,
     pool: Mutex<Option<SqlitePool>>,
     client: Result<reqwest::Client, String>,
+    token_cache: Mutex<HashMap<String, CachedTokenEntry>>,
+    auth_failure_cooldown: Mutex<HashMap<String, Instant>>,
 }
 
 fn is_allowed_redirect_target(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
@@ -164,6 +187,8 @@ impl GitHubState {
             cache_path: cache_dir.join(GITHUB_CACHE_FILENAME),
             pool: Mutex::new(None),
             client: build_production_http_client(),
+            token_cache: Mutex::new(HashMap::new()),
+            auth_failure_cooldown: Mutex::new(HashMap::new()),
         }
     }
 
@@ -173,7 +198,74 @@ impl GitHubState {
             cache_path: cache_dir.join(GITHUB_CACHE_FILENAME),
             pool: Mutex::new(None),
             client: Ok(client),
+            token_cache: Mutex::new(HashMap::new()),
+            auth_failure_cooldown: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns a cached in-memory zeroizing token for `account_id` if present and within TTL.
+    /// Evicts the entry immediately if expired.
+    pub async fn get_cached_token(&self, account_id: &str) -> Option<Zeroizing<String>> {
+        let mut cache = self.token_cache.lock().await;
+        if let Some(entry) = cache.get(account_id) {
+            if entry.cached_at.elapsed() < entry.ttl() {
+                return Some(entry.token.clone());
+            }
+            cache.remove(account_id);
+        }
+        None
+    }
+
+    /// Stores a zeroizing token in memory for `account_id` and clears any active auth failure cooldown.
+    pub async fn put_cached_token(
+        &self,
+        account_id: &str,
+        source: GitHubAccountSource,
+        token: &Zeroizing<String>,
+    ) {
+        {
+            let mut cache = self.token_cache.lock().await;
+            cache.insert(
+                account_id.to_owned(),
+                CachedTokenEntry {
+                    token: token.clone(),
+                    cached_at: Instant::now(),
+                    source,
+                },
+            );
+        }
+        self.clear_auth_cooldown(account_id).await;
+    }
+
+    /// Removes any cached in-memory token for `account_id`.
+    pub async fn invalidate_cached_token(&self, account_id: &str) {
+        self.token_cache.lock().await.remove(account_id);
+    }
+
+    /// Evicts any cached token and starts the background auth failure cooldown for `account_id`.
+    pub async fn record_auth_failure(&self, account_id: &str) {
+        self.token_cache.lock().await.remove(account_id);
+        self.auth_failure_cooldown
+            .lock()
+            .await
+            .insert(account_id.to_owned(), Instant::now());
+    }
+
+    /// Returns `true` if background polls for `account_id` are currently paused due to a recent auth failure.
+    pub async fn is_in_auth_cooldown(&self, account_id: &str) -> bool {
+        let mut cooldowns = self.auth_failure_cooldown.lock().await;
+        if let Some(&failed_at) = cooldowns.get(account_id) {
+            if failed_at.elapsed() < AUTH_FAILURE_COOLDOWN {
+                return true;
+            }
+            cooldowns.remove(account_id);
+        }
+        false
+    }
+
+    /// Clears any active background auth failure cooldown for `account_id`.
+    pub async fn clear_auth_cooldown(&self, account_id: &str) {
+        self.auth_failure_cooldown.lock().await.remove(account_id);
     }
 
     /// Returns the path to the L1 GitHub `SQLite` cache file.
@@ -353,6 +445,8 @@ impl GitHubState {
         tx.commit()
             .await
             .map_err(|_| "Unable to commit GitHub account removal.".to_owned())?;
+        self.invalidate_cached_token(account_id).await;
+        self.clear_auth_cooldown(account_id).await;
         Ok(existing)
     }
 
@@ -570,6 +664,74 @@ impl GitHubState {
         Ok(affected)
     }
 
+    /// Clears cached HTTP payloads for a single repository `(host, owner, repo)` under `account_id`,
+    /// preserving cached entries for other repositories and accounts.
+    ///
+    /// # Errors
+    /// Returns a validation error for invalid host/owner/repo inputs, or an error if database operations fail.
+    pub async fn clear_http_cache_for_repo(
+        &self,
+        account_id: &str,
+        host: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<u64, String> {
+        let clean_host = normalize_host(host)?;
+        let clean_owner = validate_repo_segment(owner, "owner")?;
+        let clean_repo = validate_repo_segment(repo, "repository")?;
+        let Some(pool) = self.try_open_existing().await? else {
+            return Ok(0);
+        };
+        let rows = sqlx::query("SELECT cache_key FROM github_http_cache WHERE account_id = ?")
+            .bind(account_id)
+            .fetch_all(&pool)
+            .await
+            .map_err(|_| {
+                "Unable to inspect the GitHub HTTP cache for this repository.".to_owned()
+            })?;
+
+        let matching_keys: Vec<String> = rows
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>("cache_key").ok())
+            .filter(|cache_key| {
+                cache_key_matches_repo(
+                    cache_key,
+                    account_id,
+                    &clean_host,
+                    &clean_owner,
+                    &clean_repo,
+                )
+            })
+            .collect();
+
+        if matching_keys.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| "Unable to begin repository cache invalidation.".to_owned())?;
+        let mut deleted = 0_u64;
+        for key in &matching_keys {
+            let affected =
+                sqlx::query("DELETE FROM github_http_cache WHERE account_id = ? AND cache_key = ?")
+                    .bind(account_id)
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| {
+                        "Unable to clear cached GitHub responses for this repository.".to_owned()
+                    })?
+                    .rows_affected();
+            deleted = deleted.saturating_add(affected);
+        }
+        tx.commit()
+            .await
+            .map_err(|_| "Unable to commit repository cache invalidation.".to_owned())?;
+        Ok(deleted)
+    }
+
     /// Clears all regenerable GitHub HTTP cache rows (preserving accounts, bindings, and worktree metadata).
     ///
     /// # Errors
@@ -745,6 +907,8 @@ impl GitHubState {
         if let Some(pool) = guard.take() {
             pool.close().await;
         }
+        self.token_cache.lock().await.clear();
+        self.auth_failure_cooldown.lock().await.clear();
         local_sqlite_cache::remove_files(&self.cache_path)
             .await
             .map_err(|_| "Unable to remove the local GitHub cache files.".to_owned())?;
@@ -775,6 +939,78 @@ pub async fn clear_http_cache_at_dir(cache_dir: &Path) -> Result<u64, String> {
 pub async fn purge_all_at_dir(cache_dir: &Path) -> Result<u64, String> {
     let state = GitHubState::new(cache_dir);
     state.purge_all_for_reset().await
+}
+
+fn url_matches_github_host(url: &reqwest::Url, clean_host: &str) -> bool {
+    let Some(url_host) = url.host_str() else {
+        return false;
+    };
+    let url_port = url.port_or_known_default();
+    if clean_host.eq_ignore_ascii_case("github.com") {
+        (url_host.eq_ignore_ascii_case("api.github.com")
+            || url_host.eq_ignore_ascii_case("github.com"))
+            && url_port == Some(443)
+    } else {
+        let (expected_host, expected_port) = split_host_and_port(clean_host);
+        url_host.eq_ignore_ascii_case(expected_host)
+            && url_port == Some(expected_port.unwrap_or(443))
+    }
+}
+
+fn cache_key_matches_repo(
+    cache_key: &str,
+    account_id: &str,
+    clean_host: &str,
+    clean_owner: &str,
+    clean_repo: &str,
+) -> bool {
+    let Some(raw_url) = cache_key
+        .strip_prefix(account_id)
+        .and_then(|rest| rest.strip_prefix('|'))
+    else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    if !url_matches_github_host(&url, clean_host) {
+        return false;
+    }
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segs| segs.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let api_segments = if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("api")
+        && segments[1].eq_ignore_ascii_case("v3")
+    {
+        &segments[2..]
+    } else {
+        segments.as_slice()
+    };
+
+    if api_segments.len() >= 3
+        && api_segments[0].eq_ignore_ascii_case("repos")
+        && api_segments[1].eq_ignore_ascii_case(clean_owner)
+        && api_segments[2].eq_ignore_ascii_case(clean_repo)
+    {
+        return true;
+    }
+
+    if api_segments.len() == 2
+        && api_segments[0].eq_ignore_ascii_case("search")
+        && api_segments[1].eq_ignore_ascii_case("issues")
+    {
+        let repo_qualifier = format!("repo:{clean_owner}/{clean_repo}");
+        return url.query_pairs().any(|(key, val)| {
+            key == "q"
+                && val
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case(&repo_qualifier))
+        });
+    }
+
+    false
 }
 
 fn row_to_account_summary(row: &sqlx::sqlite::SqliteRow) -> Option<GitHubAccountSummary> {
@@ -1050,5 +1286,196 @@ mod tests {
             .unwrap();
         assert_eq!(purged, 0);
         assert!(!state.cache_path().exists());
+    }
+
+    #[tokio::test]
+    async fn token_cache_ttl_invalidation_and_auth_cooldown_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GitHubState::new(dir.path());
+        let pat = Zeroizing::new("ghp_secret_pat".to_owned());
+        let gh_token = Zeroizing::new("gho_secret_cli".to_owned());
+
+        // Put & hit.
+        state
+            .put_cached_token("pat:github.com:alice", GitHubAccountSource::Pat, &pat)
+            .await;
+        assert_eq!(
+            state
+                .get_cached_token("pat:github.com:alice")
+                .await
+                .as_deref()
+                .map(String::as_str),
+            Some("ghp_secret_pat")
+        );
+
+        // Auth failure evicts token and activates cooldown.
+        state.record_auth_failure("pat:github.com:alice").await;
+        assert!(
+            state
+                .get_cached_token("pat:github.com:alice")
+                .await
+                .is_none()
+        );
+        assert!(state.is_in_auth_cooldown("pat:github.com:alice").await);
+
+        // Putting a fresh token clears auth failure cooldown.
+        state
+            .put_cached_token("pat:github.com:alice", GitHubAccountSource::Pat, &pat)
+            .await;
+        assert!(!state.is_in_auth_cooldown("pat:github.com:alice").await);
+
+        // Explicit invalidation and cooldown clearing.
+        state.invalidate_cached_token("pat:github.com:alice").await;
+        assert!(
+            state
+                .get_cached_token("pat:github.com:alice")
+                .await
+                .is_none()
+        );
+        state.record_auth_failure("pat:github.com:alice").await;
+        state.clear_auth_cooldown("pat:github.com:alice").await;
+        assert!(!state.is_in_auth_cooldown("pat:github.com:alice").await);
+
+        // Expired token is evicted on read (GhCli = 300s, Pat = 600s).
+        state
+            .put_cached_token(
+                "ghCli:github.com:bob",
+                GitHubAccountSource::GhCli,
+                &gh_token,
+            )
+            .await;
+        {
+            let mut cache = state.token_cache.lock().await;
+            let entry = cache.get_mut("ghCli:github.com:bob").unwrap();
+            entry.cached_at = Instant::now()
+                .checked_sub(TOKEN_TTL_GH_CLI + Duration::from_secs(1))
+                .unwrap();
+        }
+        assert!(
+            state
+                .get_cached_token("ghCli:github.com:bob")
+                .await
+                .is_none()
+        );
+        assert!(
+            !state
+                .token_cache
+                .lock()
+                .await
+                .contains_key("ghCli:github.com:bob")
+        );
+
+        // Expired cooldown self-clears on check.
+        {
+            let mut cooldowns = state.auth_failure_cooldown.lock().await;
+            cooldowns.insert(
+                "ghCli:github.com:bob".to_owned(),
+                Instant::now()
+                    .checked_sub(AUTH_FAILURE_COOLDOWN + Duration::from_secs(1))
+                    .unwrap(),
+            );
+        }
+        assert!(!state.is_in_auth_cooldown("ghCli:github.com:bob").await);
+        assert!(
+            !state
+                .auth_failure_cooldown
+                .lock()
+                .await
+                .contains_key("ghCli:github.com:bob")
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_http_cache_for_repo_deletes_only_matching_repo_and_search_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GitHubState::new(dir.path());
+        let acct_a = "pat:github.com:alice";
+        let acct_b = "pat:github.com:bob";
+        let acct_ghe = "pat:git.corp.internal:8443:alice";
+
+        let target_a = [
+            format!(
+                "{acct_a}|https://api.github.com/repos/ClayCosmos/NodalStudio/issues?state=open&page=1"
+            ),
+            format!("{acct_a}|https://api.github.com/repos/claycosmos/nodalstudio/pulls/42"),
+            format!(
+                "{acct_a}|https://api.github.com/repos/ClayCosmos/NodalStudio/commits/deadbeef/check-runs?per_page=100"
+            ),
+            format!(
+                "{acct_a}|https://api.github.com/search/issues?q=repo%3AClayCosmos%2FNodalStudio+is%3Aopen+bug&sort=updated"
+            ),
+        ];
+        let keep_a_and_b = [
+            (
+                format!(
+                    "{acct_a}|https://api.github.com/repos/ClayCosmos/NodalStudio-Extra/issues?state=open"
+                ),
+                acct_a,
+            ),
+            (
+                format!(
+                    "{acct_a}|https://api.github.com/search/issues?q=repo%3AClayCosmos%2FNodalStudio-Extra+is%3Aopen"
+                ),
+                acct_a,
+            ),
+            (
+                format!(
+                    "{acct_b}|https://api.github.com/repos/ClayCosmos/NodalStudio/issues?state=open"
+                ),
+                acct_b,
+            ),
+        ];
+        let ghe_target = [
+            format!(
+                "{acct_ghe}|https://git.corp.internal:8443/api/v3/repos/Org/App/pulls?state=open"
+            ),
+            format!(
+                "{acct_ghe}|https://git.corp.internal:8443/api/v3/search/issues?q=repo%3Aorg%2Fapp+is%3Aopen"
+            ),
+        ];
+        let ghe_keep = format!(
+            "{acct_ghe}|https://git.corp.internal:8443/api/v3/repos/Org/Other/pulls?state=open"
+        );
+
+        for key in &target_a {
+            state
+                .put_http_cache(key, acct_a, None, "[]", "2026-12-06T00:00:00Z", None)
+                .await
+                .unwrap();
+        }
+        for (key, acct) in &keep_a_and_b {
+            state
+                .put_http_cache(key, acct, None, "[]", "2026-12-06T00:00:00Z", None)
+                .await
+                .unwrap();
+        }
+        for key in ghe_target.iter().chain(std::iter::once(&ghe_keep)) {
+            state
+                .put_http_cache(key, acct_ghe, None, "[]", "2026-12-06T00:00:00Z", None)
+                .await
+                .unwrap();
+        }
+
+        let removed = state
+            .clear_http_cache_for_repo(acct_a, "GitHub.com", "claycosmos", "nodalstudio")
+            .await
+            .unwrap();
+        assert_eq!(removed, 4);
+        for key in &target_a {
+            assert!(state.get_http_cache(key).await.unwrap().is_none());
+        }
+        for (key, _) in &keep_a_and_b {
+            assert!(state.get_http_cache(key).await.unwrap().is_some());
+        }
+
+        let removed_ghe = state
+            .clear_http_cache_for_repo(acct_ghe, "git.corp.internal:8443", "org", "app")
+            .await
+            .unwrap();
+        assert_eq!(removed_ghe, 2);
+        for key in &ghe_target {
+            assert!(state.get_http_cache(key).await.unwrap().is_none());
+        }
+        assert!(state.get_http_cache(&ghe_keep).await.unwrap().is_some());
     }
 }

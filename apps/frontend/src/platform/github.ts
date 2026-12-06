@@ -17,6 +17,7 @@ export type GitHubErrorCode =
   | "oauth_unconfigured"
   | "sandbox_git_unavailable"
   | "worktree_not_clean"
+  | "cache_miss"
   | "unknown";
 
 export interface GitHubAccountSummary {
@@ -105,6 +106,24 @@ export interface GitHubTaskListResponse {
   fetchedAt: string;
   fromCache: boolean;
   viewerLogin: string | null;
+  rateLimitRemaining: number | null;
+  rateLimitResetAt: string | null;
+}
+
+export interface GitHubTaskStatusSnapshot {
+  kind: GitHubTaskKind;
+  number: number;
+  title: string;
+  state: string;
+  isDraft: boolean;
+  assignees: string[];
+  requestedReviewers: string[];
+  checkState: string | null;
+  checks: GitHubCheckItem[];
+  headSha: string | null;
+  updatedAt: string;
+  fetchedAt: string;
+  fromCache: boolean;
   rateLimitRemaining: number | null;
   rateLimitResetAt: string | null;
 }
@@ -223,6 +242,8 @@ export interface ListTasksInput {
   page?: number;
   perPage?: number;
   forceRefresh?: boolean;
+  cacheOnly?: boolean;
+  background?: boolean;
 }
 
 export interface TaskDetailInput {
@@ -233,6 +254,22 @@ export interface TaskDetailInput {
   number: number;
   accountId?: string | null;
   forceRefresh?: boolean;
+  cacheOnly?: boolean;
+  background?: boolean;
+}
+
+export interface TaskStatusInput {
+  host: string;
+  owner: string;
+  repo: string;
+  kind: GitHubTaskKind;
+  number: number;
+  accountId?: string | null;
+  knownHeadSha?: string | null;
+  includeChecks?: boolean;
+  forceRefresh?: boolean;
+  cacheOnly?: boolean;
+  background?: boolean;
 }
 
 export interface AssignIssueInput {
@@ -282,6 +319,7 @@ const KNOWN_ERROR_CODES = new Set<GitHubErrorCode>([
   "oauth_unconfigured",
   "sandbox_git_unavailable",
   "worktree_not_clean",
+  "cache_miss",
 ]);
 
 export function parseGitHubError(error: unknown): ParsedGitHubError {
@@ -368,6 +406,10 @@ export function githubListTasks(input: ListTasksInput): Promise<GitHubTaskListRe
 
 export function githubGetTaskDetail(input: TaskDetailInput): Promise<GitHubTaskDetail> {
   return invoke<GitHubTaskDetail>("github_get_task_detail", { input });
+}
+
+export function githubGetTaskStatus(input: TaskStatusInput): Promise<GitHubTaskStatusSnapshot> {
+  return invoke<GitHubTaskStatusSnapshot>("github_get_task_status", { input });
 }
 
 export function githubAssignIssue(input: AssignIssueInput): Promise<GitHubTaskItem> {

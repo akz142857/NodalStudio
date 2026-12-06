@@ -75,6 +75,103 @@
   color: var(--ds-logical);
 }
 
+.active-task-bar-status-pill {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 2px var(--ds-space-2);
+  border-radius: var(--ds-radius-pill);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  white-space: nowrap;
+}
+
+.active-task-bar-status-pill[data-tone="logical"] {
+  background: var(--ds-logical-soft);
+  color: var(--ds-logical);
+}
+
+.active-task-bar-status-pill[data-tone="danger"] {
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+}
+
+.active-task-bar-ci-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  flex: 0 0 auto;
+  padding: 2px var(--ds-space-2);
+  border: 0;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+  font-family: inherit;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity var(--ds-motion-fast), background-color var(--ds-motion-fast);
+}
+
+.active-task-bar-ci-pill[data-tone="success"] {
+  background: var(--ds-positive-soft);
+  color: var(--ds-positive);
+}
+
+.active-task-bar-ci-pill[data-tone="failure"] {
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+}
+
+.active-task-bar-ci-pill[data-tone="pending"] {
+  background: var(--ds-warning-soft);
+  color: var(--ds-warning);
+}
+
+.active-task-bar-ci-pill:hover {
+  opacity: 0.85;
+}
+
+.active-task-bar-ci-pill:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-offset);
+}
+
+.active-task-bar-ci-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  flex: 0 0 auto;
+  background: currentcolor;
+}
+
+.active-task-bar-ci-dot[data-tone="pending"] {
+  animation: active-task-ci-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes active-task-ci-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .active-task-bar-ci-dot[data-tone="pending"] {
+    animation: none;
+  }
+
+  .active-task-bar-ci-pill {
+    transition: none;
+  }
+}
+
 .active-task-bar-badge {
   display: inline-flex;
   align-items: center;

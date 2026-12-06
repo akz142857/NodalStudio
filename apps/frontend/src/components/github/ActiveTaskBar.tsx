@@ -1,5 +1,11 @@
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
+import {
+  normalizeGitHubCheckTone,
+  useGitHubTaskStatusSync,
+  useOptionalQueryClient,
+} from "../../lib/github-sync";
+import { isGitHubDesktopAvailable } from "../../platform/github";
 import { sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import { ActionIcon } from "../ActionIcon";
 import { useActiveTask } from "./ActiveTaskContext";
@@ -20,6 +26,21 @@ export function ActiveTaskBar() {
   } = useActiveTask();
 
   const ref = activeTask?.externalRef;
+  const optionalQueryClient = useOptionalQueryClient();
+  const {
+    data: liveStatus,
+    isFetching: statusFetching,
+    refreshNow: refreshStatusNow,
+  } = useGitHubTaskStatusSync({
+    host: ref?.host,
+    owner: ref?.owner,
+    repo: ref?.repo,
+    kind: ref?.kind,
+    number: ref?.number,
+    enabled: Boolean(ref && isGitHubDesktopAvailable() && optionalQueryClient),
+    visible: true,
+  });
+
   if (!activeTask || !ref) {
     return null;
   }
@@ -29,6 +50,20 @@ export function ActiveTaskBar() {
   const showDraftPr = ref.kind === "issue" && !ref.linkedPrNumber;
   const showReviewSummary = ref.kind === "pr";
   const showCleanWorktree = Boolean(canCleanWorktree && activeTask.deviceWorktreePath);
+  const liveRemoteState =
+    liveStatus?.state === "merged" || liveStatus?.state === "closed"
+      ? liveStatus.state
+      : null;
+  const liveCiTone =
+    ref.kind === "pr" ? normalizeGitHubCheckTone(liveStatus?.checkState ?? null) : null;
+  const liveCiLabel =
+    liveCiTone === "success"
+      ? t("activeTask.ciPassing")
+      : liveCiTone === "failure"
+        ? t("activeTask.ciFailing")
+        : liveCiTone === "pending"
+          ? t("activeTask.ciPending")
+          : null;
 
   return (
     <div
@@ -50,6 +85,34 @@ export function ActiveTaskBar() {
         >
           {t(isReviewMode ? "activeTask.reviewMode" : "activeTask.developMode")}
         </span>
+        {liveRemoteState && (
+          <span
+            className="active-task-bar-status-pill"
+            data-tone={liveRemoteState === "merged" ? "logical" : "danger"}
+          >
+            {t(
+              liveRemoteState === "merged"
+                ? "codeReview.tasks.mergedBadge"
+                : "codeReview.tasks.closedBadge",
+            )}
+          </span>
+        )}
+        {liveCiTone && liveCiTone !== "unknown" && liveCiLabel && (
+          <button
+            type="button"
+            className="active-task-bar-ci-pill"
+            data-tone={liveCiTone}
+            data-syncing={statusFetching || undefined}
+            title={t("activeTask.refreshLiveStatus")}
+            aria-label={`${liveCiLabel} · ${t("activeTask.refreshLiveStatus")}`}
+            onClick={() => {
+              void refreshStatusNow();
+            }}
+          >
+            <span className="active-task-bar-ci-dot" data-tone={liveCiTone} aria-hidden="true" />
+            <span>{liveCiLabel}</span>
+          </button>
+        )}
         {hasModelEvidence && (
           <span
             className="active-task-bar-badge"

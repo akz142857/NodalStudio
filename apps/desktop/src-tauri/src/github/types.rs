@@ -14,6 +14,7 @@ pub const ERR_NETWORK: &str = "network";
 pub const ERR_OFFLINE: &str = "offline";
 pub const ERR_VALIDATION: &str = "validation";
 pub const ERR_OAUTH_UNCONFIGURED: &str = "oauth_unconfigured";
+pub const ERR_CACHE_MISS: &str = "cache_miss";
 
 /// Formats a structured GitHub error string as `{code}::{message}` for IPC consumers.
 pub fn github_err(code: &str, message: impl AsRef<str>) -> String {
@@ -143,6 +144,26 @@ pub struct GitHubTaskDetail {
     pub linked_prs: Vec<GitHubTaskItem>,
     pub fetched_at: String,
     pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubTaskStatusSnapshot {
+    pub kind: GitHubTaskKind,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub assignees: Vec<String>,
+    pub requested_reviewers: Vec<String>,
+    pub check_state: Option<String>,
+    pub checks: Vec<GitHubCheckItem>,
+    pub head_sha: Option<String>,
+    pub updated_at: String,
+    pub fetched_at: String,
+    pub from_cache: bool,
+    pub rate_limit_remaining: Option<u32>,
+    pub rate_limit_reset_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -509,5 +530,43 @@ mod tests {
         assert_eq!(json["avatarUrl"], "https://avatars.example/1");
         assert_eq!(json["updatedAt"], "2026-12-06T00:00:00Z");
         assert_eq!(summary.id, "ghCli:github.com:octocat");
+
+        assert_eq!(github_err(ERR_CACHE_MISS, "miss"), "cache_miss::miss");
+        let snapshot = GitHubTaskStatusSnapshot {
+            kind: GitHubTaskKind::Pr,
+            number: 42,
+            title: "Sync PR".into(),
+            state: "open".into(),
+            is_draft: true,
+            assignees: vec!["octocat".into()],
+            requested_reviewers: vec!["alice".into()],
+            check_state: Some("pending".into()),
+            checks: vec![GitHubCheckItem {
+                name: "ci".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+                details_url: Some("https://github.com/org/repo/runs/1".into()),
+            }],
+            head_sha: Some("deadbeef".into()),
+            updated_at: "2026-12-06T00:01:00Z".into(),
+            fetched_at: "2026-12-06T00:02:00Z".into(),
+            from_cache: true,
+            rate_limit_remaining: Some(4998),
+            rate_limit_reset_at: Some("2026-12-06T01:00:00Z".into()),
+        };
+        let snap_json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(snap_json["kind"], "pr");
+        assert_eq!(snap_json["isDraft"], true);
+        assert_eq!(
+            snap_json["requestedReviewers"],
+            serde_json::json!(["alice"])
+        );
+        assert_eq!(snap_json["checkState"], "pending");
+        assert_eq!(snap_json["headSha"], "deadbeef");
+        assert_eq!(snap_json["updatedAt"], "2026-12-06T00:01:00Z");
+        assert_eq!(snap_json["fetchedAt"], "2026-12-06T00:02:00Z");
+        assert_eq!(snap_json["fromCache"], true);
+        assert_eq!(snap_json["rateLimitRemaining"], 4998);
+        assert_eq!(snap_json["rateLimitResetAt"], "2026-12-06T01:00:00Z");
     }
 }
