@@ -221,13 +221,24 @@ export function CodeReviewSummaryModal({
     >
       <form
         className="code-task-modal ds-surface"
+        onKeyDown={(event) => {
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            void handlePost();
+          }
+        }}
         onSubmit={(event) => {
           event.preventDefault();
           void handlePost();
         }}
       >
         <div className="code-task-modal-header">
-          <h2 className="code-task-modal-title">{modalTitle}</h2>
+          <div className="code-task-modal-title-group">
+            <h2 className="code-task-modal-title">{modalTitle}</h2>
+            <span className="code-task-modal-subtitle">
+              {detail.item.owner}/{detail.item.repo} · #{detail.item.number}
+            </span>
+          </div>
           <button
             type="button"
             className="code-tasks-icon-btn"

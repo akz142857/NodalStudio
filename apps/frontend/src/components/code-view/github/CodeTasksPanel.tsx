@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
 import { useI18n } from "../../../i18n";
@@ -120,6 +129,32 @@ function formatShortTime(iso: string | null, locale: string): string {
   return date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 }
 
+function formatRelativeTime(
+  iso: string | null,
+  locale: string,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (!iso) return "";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return "";
+  const diffMs = Date.now() - parsed.getTime();
+  if (diffMs < 60_000) return t("codeReview.tasks.relativeJustNow");
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return t("codeReview.tasks.relativeMinutes", { count: mins });
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return t("codeReview.tasks.relativeHours", { count: hours });
+  const days = Math.floor(hours / 24);
+  if (days < 14) return t("codeReview.tasks.relativeDays", { count: days });
+  return parsed.toLocaleDateString(locale, { month: "short", day: "numeric" });
+}
+
+interface RowContextMenuState {
+  item: GitHubTaskItem;
+  worktree: GitHubManagedWorktreeRecord | undefined;
+  x: number;
+  y: number;
+}
+
 export function CodeTasksPanel({
   projectId,
   repoKey,
@@ -167,6 +202,11 @@ export function CodeTasksPanel({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
+  const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
+  const [rowMenu, setRowMenu] = useState<RowContextMenuState | null>(null);
+  const sourcePopoverRef = useRef<HTMLDivElement | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
 
   const requestSeqRef = useRef(0);
   const bindingSeqRef = useRef(0);
@@ -695,17 +735,182 @@ export function CodeTasksPanel({
     return t("codeReview.tasks.checkStatusUnknown");
   };
 
+  useEffect(() => {
+    if (!sourcePopoverOpen) return;
+    const handlePointerDown = (event: globalThis.MouseEvent) => {
+      if (sourcePopoverRef.current && !sourcePopoverRef.current.contains(event.target as Node)) {
+        setSourcePopoverOpen(false);
+      }
+    };
+    const handleKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setSourcePopoverOpen(false);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [sourcePopoverOpen]);
+
+  useEffect(() => {
+    if (!rowMenu) return;
+    const handlePointerDown = (event: globalThis.MouseEvent) => {
+      if (rowMenuRef.current && !rowMenuRef.current.contains(event.target as Node)) {
+        setRowMenu(null);
+      }
+    };
+    const handleKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setRowMenu(null);
+    };
+    const handleDismiss = () => setRowMenu(null);
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    window.addEventListener("scroll", handleDismiss, true);
+    window.addEventListener("resize", handleDismiss);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+      window.removeEventListener("scroll", handleDismiss, true);
+      window.removeEventListener("resize", handleDismiss);
+    };
+  }, [rowMenu]);
+
+  const copyPlainText = useCallback((value: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(value);
+    }
+  }, []);
+
+  const handleRowContextMenu = (
+    event: MouseEvent<HTMLDivElement>,
+    item: GitHubTaskItem,
+    worktree: GitHubManagedWorktreeRecord | undefined,
+  ) => {
+    event.preventDefault();
+    const menuWidth = 200;
+    const menuHeight = 148;
+    const maxX = typeof window !== "undefined" ? Math.max(8, window.innerWidth - menuWidth - 8) : event.clientX;
+    const maxY = typeof window !== "undefined" ? Math.max(8, window.innerHeight - menuHeight - 8) : event.clientY;
+    setRowMenu({
+      item,
+      worktree,
+      x: Math.min(event.clientX, maxX),
+      y: Math.min(event.clientY, maxY),
+    });
+  };
+
+  const handleListKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const target = event.target as HTMLElement | null;
+    if (!target?.classList.contains("code-tasks-row-main")) return;
+    const buttons = listRef.current
+      ? [...listRef.current.querySelectorAll<HTMLButtonElement>("button.code-tasks-row-main")]
+      : [];
+    const index = buttons.indexOf(target as HTMLButtonElement);
+    if (index < 0) return;
+    event.preventDefault();
+    const nextIndex =
+      event.key === "ArrowDown"
+        ? Math.min(buttons.length - 1, index + 1)
+        : Math.max(0, index - 1);
+    buttons[nextIndex]?.focus();
+  };
+
+  const hasCustomSourceSelection = Boolean(
+    effectiveAccountId || (remotes.length > 1 && selectedRemoteName && selectedRemoteName !== remotes[0]?.name),
+  );
+  const showSourcePopoverTrigger = remotes.length > 1 || accounts.length > 0;
+  const repoSlug =
+    activeRemote?.owner && activeRemote?.repo ? `${activeRemote.owner}/${activeRemote.repo}` : undefined;
+  const hasScopeChips =
+    primaryTab === "issues" ||
+    primaryTab === "pulls" ||
+    (primaryTab === "needs_action" && activeFilter === "all");
+
   return (
     <section className="code-tasks-panel ds-surface" aria-label={t("codeReview.tasks.title")}>
       <header className="code-tasks-header">
-        <h2 className="code-tasks-header-title">
+        <h2 className="code-tasks-header-title" title={repoSlug}>
           <ActionIcon name="github" />
           <span>{t("codeReview.tasks.title")}</span>
         </h2>
         <div className="code-tasks-header-actions">
+          {showSourcePopoverTrigger && (
+            <div className="code-tasks-source-anchor" ref={sourcePopoverRef}>
+              <button
+                type="button"
+                className="code-tasks-icon-btn"
+                data-active={sourcePopoverOpen || undefined}
+                aria-label={t("codeReview.tasks.sourceOptions")}
+                aria-expanded={sourcePopoverOpen}
+                aria-haspopup="dialog"
+                title={t("codeReview.tasks.sourceOptions")}
+                onClick={() => setSourcePopoverOpen((prev) => !prev)}
+              >
+                <ActionIcon name="settings" />
+                {hasCustomSourceSelection && <span className="code-tasks-source-dot" aria-hidden="true" />}
+              </button>
+              {sourcePopoverOpen && (
+                <div
+                  className="code-tasks-source-popover"
+                  role="dialog"
+                  aria-label={t("codeReview.tasks.sourceOptions")}
+                >
+                  {repoSlug && <div className="code-tasks-popover-repo">{repoSlug}</div>}
+                  {remotes.length > 1 && (
+                    <label className="code-tasks-popover-field">
+                      <span>{t("codeReview.tasks.remoteLabel")}</span>
+                      <select
+                        className="ds-select"
+                        value={activeRemote?.name ?? ""}
+                        onChange={(event) => handleRemoteChange(event.target.value)}
+                      >
+                        {remotes.map((remote) => (
+                          <option key={remote.name} value={remote.name}>
+                            {remote.name} ({remote.owner}/{remote.repo})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {accounts.length > 0 && (
+                    <label className="code-tasks-popover-field">
+                      <span>{t("codeReview.tasks.accountLabel")}</span>
+                      <select
+                        className="ds-select"
+                        value={effectiveAccountId ?? ""}
+                        onChange={(event) => handleAccountChange(event.target.value)}
+                      >
+                        <option value="">{t("settings.github.defaultAccount")}</option>
+                        {accounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            @{acc.login} ({acc.host})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <div className="code-tasks-popover-sep" />
+                  <button
+                    type="button"
+                    className="code-tasks-popover-link"
+                    onClick={() => {
+                      setSourcePopoverOpen(false);
+                      onOpenSettings();
+                    }}
+                  >
+                    <span>{t("codeReview.tasks.manageGitHubSettings")}</span>
+                    <ActionIcon name="chevronRight" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <button
             type="button"
             className="code-tasks-icon-btn"
+            data-spinning={loading || undefined}
             aria-label={t("codeReview.tasks.refresh")}
             title={t("codeReview.tasks.refresh")}
             disabled={loading || offlineMode || !activeRemote || accounts.length === 0}
@@ -730,44 +935,6 @@ export function CodeTasksPanel({
       </header>
 
       <div className="code-tasks-controls">
-        {(remotes.length > 1 || accounts.length > 0) && (
-          <div className="code-tasks-selectors">
-            {remotes.length > 1 && (
-              <label className="code-tasks-selector-row">
-                <span>{t("codeReview.tasks.remoteLabel")}</span>
-                <select
-                  className="ds-select"
-                  value={activeRemote?.name ?? ""}
-                  onChange={(event) => handleRemoteChange(event.target.value)}
-                >
-                  {remotes.map((remote) => (
-                    <option key={remote.name} value={remote.name}>
-                      {remote.name} ({remote.owner}/{remote.repo})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {accounts.length > 0 && (
-              <label className="code-tasks-selector-row">
-                <span>{t("codeReview.tasks.accountLabel")}</span>
-                <select
-                  className="ds-select"
-                  value={effectiveAccountId ?? ""}
-                  onChange={(event) => handleAccountChange(event.target.value)}
-                >
-                  <option value="">{t("settings.github.defaultAccount")}</option>
-                  {accounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      @{acc.login} ({acc.host})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-        )}
-
         <div className="code-tasks-search-wrap">
           <ActionIcon name="search" className="code-tasks-search-icon" />
           <input
@@ -779,6 +946,7 @@ export function CodeTasksPanel({
             onChange={(event) => handleSearchChange(event.target.value)}
             onPaste={handleSearchPaste}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === "Enter") {
                 const parsed = parseGitHubUrl(searchText);
                 if (parsed) {
@@ -792,14 +960,26 @@ export function CodeTasksPanel({
               }
             }}
           />
+          {searchText && (
+            <button
+              type="button"
+              className="code-tasks-search-clear"
+              aria-label={t("codeReview.tasks.clearSearch")}
+              title={t("codeReview.tasks.clearSearch")}
+              onClick={() => {
+                setSearchText("");
+                setDebouncedQuery("");
+              }}
+            >
+              <ActionIcon name="close" />
+            </button>
+          )}
         </div>
-      </div>
 
-      {!isNotConnected && !isNoRemote && !offlineMode && (
-        <>
+        {!isNotConnected && !isNoRemote && !offlineMode && (
           <div
             ref={tabListRef}
-            className="code-tasks-tabs"
+            className="code-tasks-segmented"
             role="tablist"
             aria-label={t("codeReview.tasks.title")}
             onKeyDown={handleTabsKeyDown}
@@ -816,7 +996,7 @@ export function CodeTasksPanel({
                   aria-selected={selected}
                   aria-controls={tabPanelId}
                   title={label}
-                  className="code-tasks-tab"
+                  className="code-tasks-segment"
                   onClick={() => handleSelectFilter(filter, tab)}
                 >
                   {label}
@@ -824,8 +1004,87 @@ export function CodeTasksPanel({
               );
             })}
           </div>
+        )}
+      </div>
 
-          <div className="code-tasks-state-row" role="group" aria-label={t("codeReview.tasks.title")}>
+      {!isNotConnected && !isNoRemote && !offlineMode && (
+        <div className="code-tasks-filter-bar" data-has-scope={hasScopeChips || undefined}>
+          {hasScopeChips && (
+            <div className="code-tasks-scope-chips">
+              {primaryTab === "needs_action" && activeFilter === "all" && (
+                <>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={false}
+                    onClick={() => handleSelectFilter("needs_action", "needs_action")}
+                  >
+                    {t("codeReview.tasks.filterNeedsAction")}
+                  </button>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={true}
+                    onClick={() => handleSelectFilter("all", "needs_action")}
+                  >
+                    {t("codeReview.tasks.subFilterAll")}
+                  </button>
+                </>
+              )}
+
+              {primaryTab === "issues" && (
+                <>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={activeFilter === "assigned"}
+                    onClick={() => handleSelectFilter("assigned", "issues")}
+                  >
+                    {t("codeReview.tasks.subFilterAssigned")}
+                  </button>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={activeFilter === "issues"}
+                    onClick={() => handleSelectFilter("issues", "issues")}
+                  >
+                    {t("codeReview.tasks.subFilterAll")}
+                  </button>
+                </>
+              )}
+
+              {primaryTab === "pulls" && (
+                <>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={activeFilter === "review_requested"}
+                    onClick={() => handleSelectFilter("review_requested", "pulls")}
+                  >
+                    {t("codeReview.tasks.subFilterReviewRequested")}
+                  </button>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={activeFilter === "my_prs"}
+                    onClick={() => handleSelectFilter("my_prs", "pulls")}
+                  >
+                    {t("codeReview.tasks.subFilterMyPrs")}
+                  </button>
+                  <button
+                    type="button"
+                    className="code-tasks-chip"
+                    aria-pressed={activeFilter === "pulls"}
+                    onClick={() => handleSelectFilter("pulls", "pulls")}
+                  >
+                    {t("codeReview.tasks.subFilterAll")}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="code-tasks-state-group" role="group" aria-label={t("codeReview.tasks.title")}>
             {(
               [
                 ["open", t("codeReview.tasks.stateOpen")],
@@ -844,78 +1103,7 @@ export function CodeTasksPanel({
               </button>
             ))}
           </div>
-
-          {primaryTab === "needs_action" && activeFilter === "all" && (
-            <div className="code-tasks-subfilters">
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={false}
-                onClick={() => handleSelectFilter("needs_action", "needs_action")}
-              >
-                {t("codeReview.tasks.filterNeedsAction")}
-              </button>
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={true}
-                onClick={() => handleSelectFilter("all", "needs_action")}
-              >
-                {t("codeReview.tasks.subFilterAllOpen")}
-              </button>
-            </div>
-          )}
-
-          {primaryTab === "issues" && (
-            <div className="code-tasks-subfilters">
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={activeFilter === "assigned"}
-                onClick={() => handleSelectFilter("assigned", "issues")}
-              >
-                {t("codeReview.tasks.subFilterAssigned")}
-              </button>
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={activeFilter === "issues"}
-                onClick={() => handleSelectFilter("issues", "issues")}
-              >
-                {t("codeReview.tasks.subFilterAllOpen")}
-              </button>
-            </div>
-          )}
-
-          {primaryTab === "pulls" && (
-            <div className="code-tasks-subfilters">
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={activeFilter === "review_requested"}
-                onClick={() => handleSelectFilter("review_requested", "pulls")}
-              >
-                {t("codeReview.tasks.subFilterReviewRequested")}
-              </button>
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={activeFilter === "my_prs"}
-                onClick={() => handleSelectFilter("my_prs", "pulls")}
-              >
-                {t("codeReview.tasks.subFilterMyPrs")}
-              </button>
-              <button
-                type="button"
-                className="code-tasks-subfilter"
-                aria-pressed={activeFilter === "pulls"}
-                onClick={() => handleSelectFilter("pulls", "pulls")}
-              >
-                {t("codeReview.tasks.subFilterAllOpen")}
-              </button>
-            </div>
-          )}
-        </>
+        </div>
       )}
 
       <div
@@ -977,16 +1165,20 @@ export function CodeTasksPanel({
             </div>
           </div>
         ) : !readyToFetch || (loading && items.length === 0) ? (
-          <p role="status" className="code-tasks-status">
-            {t("navigation.loadingWorkspace")}
-          </p>
+          <div role="status" className="code-tasks-skeleton" aria-label={t("navigation.loadingWorkspace")}>
+            <span className="code-tasks-sr-only">{t("navigation.loadingWorkspace")}</span>
+            <div className="code-tasks-skeleton-row" aria-hidden="true" />
+            <div className="code-tasks-skeleton-row" aria-hidden="true" />
+            <div className="code-tasks-skeleton-row" aria-hidden="true" />
+          </div>
         ) : isSoloEmpty ? (
           <EmptyState
             compact
+            className="code-tasks-empty"
             icon={<ActionIcon name="taskCheck" />}
             title={t("codeReview.tasks.soloEmptyHint")}
             actions={
-              <Button variant="primary" size="small" onClick={handleShowAllOpen}>
+              <Button size="small" onClick={handleShowAllOpen}>
                 {t("codeReview.tasks.showAllOpen")}
               </Button>
             }
@@ -994,13 +1186,14 @@ export function CodeTasksPanel({
         ) : !loading && items.length === 0 && !hasNextPage ? (
           <EmptyState
             compact
+            className="code-tasks-empty"
             icon={<ActionIcon name="search" />}
             title={t("codeReview.tasks.emptyResults")}
           />
         ) : (
           <>
             {items.length > 0 && (
-              <ul className="code-tasks-list">
+              <ul ref={listRef} className="code-tasks-list" onKeyDown={handleListKeyDown}>
                 {items.map((item) => {
                   const extKey = githubExternalKey(item.host, item.owner, item.repo, item.kind, item.number);
                   const hasLocalTask = localTaskKeys.has(extKey);
@@ -1011,6 +1204,7 @@ export function CodeTasksPanel({
                     item.linkedPrNumbers.length > 0
                       ? t("codeReview.tasks.linkedPrCount", { count: item.linkedPrNumbers.length })
                       : undefined;
+                  const relativeTime = formatRelativeTime(item.updatedAt, locale, t);
                   const isSelected = Boolean(
                     selectedTaskRef &&
                       selectedTaskRef.kind === item.kind &&
@@ -1022,7 +1216,11 @@ export function CodeTasksPanel({
 
                   return (
                     <li key={`${item.kind}-${item.number}`}>
-                      <div className="code-tasks-row" data-selected={isSelected || undefined}>
+                      <div
+                        className="code-tasks-row"
+                        data-selected={isSelected || undefined}
+                        onContextMenu={(event) => handleRowContextMenu(event, item, worktree)}
+                      >
                         <button
                           type="button"
                           className="code-tasks-row-main"
@@ -1033,11 +1231,17 @@ export function CodeTasksPanel({
                             <ActionIcon name={item.kind === "pr" ? "pullRequest" : "issueOpen"} />
                           </span>
                           <div className="code-tasks-row-text">
-                            <div className="code-tasks-row-title-line">
-                              <span className="code-tasks-row-number">#{item.number}</span>
-                              <span className="code-tasks-row-title">{item.title}</span>
-                            </div>
+                            <span className="code-tasks-row-title">{item.title}</span>
                             <div className="code-tasks-row-meta">
+                              <span className="code-tasks-row-number">#{item.number}</span>
+                              {item.author && (
+                                <span className="code-tasks-row-author">@{item.author}</span>
+                              )}
+                              {relativeTime && (
+                                <span className="code-tasks-row-time" title={item.updatedAt}>
+                                  {relativeTime}
+                                </span>
+                              )}
                               {item.isDraft && (
                                 <span className="code-tasks-badge">{t("codeReview.tasks.draftBadge")}</span>
                               )}
@@ -1120,6 +1324,74 @@ export function CodeTasksPanel({
           </>
         )}
       </div>
+
+      {rowMenu && (
+        <div
+          ref={rowMenuRef}
+          className="code-tasks-context-menu"
+          role="menu"
+          aria-label={t("codeReview.tasks.rowMenuLabel")}
+          style={{ left: rowMenu.x, top: rowMenu.y }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="code-tasks-context-item"
+            onClick={() => {
+              openExternal(rowMenu.item.url);
+              setRowMenu(null);
+            }}
+          >
+            <ActionIcon name="externalLink" />
+            <span>{t("codeReview.tasks.openOnGitHub")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="code-tasks-context-item"
+            onClick={() => {
+              copyPlainText(rowMenu.item.url);
+              setRowMenu(null);
+            }}
+          >
+            <ActionIcon name="copy" />
+            <span>{t("codeReview.tasks.copyLink")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="code-tasks-context-item"
+            onClick={() => {
+              copyPlainText(`#${rowMenu.item.number}`);
+              setRowMenu(null);
+            }}
+          >
+            <ActionIcon name="codeDocument" />
+            <span>{t("codeReview.tasks.copyNumber", { number: rowMenu.item.number })}</span>
+          </button>
+          {rowMenu.item.state !== "open" && rowMenu.worktree && onCleanWorktree && (
+            <>
+              <div className="code-tasks-context-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="code-tasks-context-item"
+                data-destructive="true"
+                onClick={() => {
+                  onCleanWorktree(
+                    rowMenu.worktree!.worktreePath,
+                    `#${rowMenu.item.number} ${rowMenu.item.title}`,
+                  );
+                  setRowMenu(null);
+                }}
+              >
+                <ActionIcon name="trash" />
+                <span>{t("codeReview.tasks.cleanWorktree")}</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {fetchedAt && !error && !offlineMode && !isNotConnected && !isNoRemote && (
         <footer className="code-tasks-footer-meta">

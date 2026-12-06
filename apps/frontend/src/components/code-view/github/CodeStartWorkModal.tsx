@@ -206,13 +206,22 @@ export function CodeStartWorkModal({
     >
       <form
         className="code-task-modal ds-surface"
+        onKeyDown={(event) => {
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            void handleSubmit();
+          }
+        }}
         onSubmit={(event) => {
           event.preventDefault();
           void handleSubmit();
         }}
       >
         <div className="code-task-modal-header">
-          <h2 className="code-task-modal-title">{title}</h2>
+          <div className="code-task-modal-title-group">
+            <h2 className="code-task-modal-title">{title}</h2>
+            <span className="code-task-modal-subtitle">{targetRepo} · #{detail.item.number}</span>
+          </div>
           <button
             type="button"
             className="code-tasks-icon-btn"

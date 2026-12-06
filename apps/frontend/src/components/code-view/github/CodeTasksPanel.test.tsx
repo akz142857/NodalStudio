@@ -944,3 +944,96 @@ describe("CodeReviewSummaryModal", () => {
     expect(preview.value).not.toContain("Solid structure.");
   });
 });
+
+describe("Code Tasks Apple HIG polish", () => {
+  it("discloses account/remote selectors inside a popover and opens a right-click context menu on task rows", async () => {
+    const pr42 = makeTaskItem({
+      kind: "pr",
+      number: 42,
+      title: "feat(auth): admin account provisioning",
+      author: "ethankowal",
+      url: "https://github.com/octocat/hello-world/pull/42",
+    });
+    vi.mocked(githubApi.githubListTasks).mockResolvedValue({
+      items: [pr42],
+      hasNextPage: false,
+      nextPage: null,
+      fetchedAt: "2026-12-06T01:00:00Z",
+      fromCache: false,
+      viewerLogin: "octocat",
+      rateLimitRemaining: 4999,
+      rateLimitResetAt: null,
+    });
+
+    const onOpenSettings = vi.fn();
+    const onOpenExternalUrl = vi.fn();
+    renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        onSelectTask={vi.fn()}
+        onOpenSettings={onOpenSettings}
+        onOpenExternalUrl={onOpenExternalUrl}
+      />,
+    );
+
+    const rowTitle = await screen.findByText("feat(auth): admin account provisioning");
+    expect(screen.getByText("@ethankowal")).toBeInTheDocument();
+    // Account select is hidden inside the progressive-disclosure popover by default.
+    expect(screen.queryByRole("dialog", { name: "Repository & Account" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Repository & Account" }));
+    expect(screen.getByRole("dialog", { name: "Repository & Account" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "GitHub Settings…" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    // Right-click opens Apple HIG context menu.
+    fireEvent.contextMenu(rowTitle.closest(".code-tasks-row")!);
+    expect(screen.getByRole("menu", { name: "Task actions" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open on GitHub" }));
+    expect(onOpenExternalUrl).toHaveBeenCalledWith(pr42.url);
+  });
+
+  it("renders safe Markdown with inline code and bare URLs in CodeTaskDetail and toggles Preview/Source", async () => {
+    const pr42 = makeTaskItem({
+      kind: "pr",
+      number: 42,
+      title: "feat(auth): Global provisioning",
+      baseRef: "master",
+      headRef: "feature/codex-erp",
+      url: "https://github.com/octocat/hello-world/pull/42",
+    });
+    const detail = makeTaskDetail({
+      item: pr42,
+      body: "Use `POST /api/auth/internal/admin-account/create`.\n\n- Related PR (https://github.com/wahool/flow-sdk/pull/194)",
+    });
+    vi.mocked(githubApi.githubGetTaskDetail).mockResolvedValue(detail);
+
+    const onOpenExternalUrl = vi.fn();
+    renderWithI18n(
+      <CodeTaskDetail
+        item={pr42}
+        onBackToFiles={vi.fn()}
+        onStartWork={vi.fn()}
+        onContinueWork={vi.fn()}
+        onReviewPrInCode={vi.fn()}
+        onSendToAgent={vi.fn()}
+        onOpenDraftPr={vi.fn()}
+        onOpenReviewSummary={vi.fn()}
+        onCleanWorktree={vi.fn()}
+        onOpenExternalUrl={onOpenExternalUrl}
+      />,
+    );
+
+    const codeEl = await screen.findByText("POST /api/auth/internal/admin-account/create");
+    expect(codeEl.tagName.toLowerCase()).toBe("code");
+
+    const bareLink = screen.getByRole("link", { name: "https://github.com/wahool/flow-sdk/pull/194" });
+    fireEvent.click(bareLink);
+    expect(onOpenExternalUrl).toHaveBeenCalledWith("https://github.com/wahool/flow-sdk/pull/194");
+
+    // Switching to Source displays raw Markdown text.
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    expect(screen.getByText(/Use `POST \/api\/auth\/internal\/admin-account\/create`\./)).toBeInTheDocument();
+  });
+});

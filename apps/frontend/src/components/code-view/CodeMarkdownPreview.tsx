@@ -184,9 +184,44 @@ function renderInline(text: string, keyPrefix: string, options: MarkdownRenderOp
       }
     }
 
-    // Plain text slice up to the next special character
+    // Bare URL autolink https://... or http://...
+    if (text.startsWith("https://", cursor) || text.startsWith("http://", cursor)) {
+      let end = cursor;
+      while (end < text.length && !/[\s<>"'`]/.test(text[end])) end += 1;
+      let rawUrl = text.slice(cursor, end);
+      while (rawUrl.length > 0 && /[.,;:!?。，；：！？）】》\]]$/.test(rawUrl)) {
+        rawUrl = rawUrl.slice(0, -1);
+      }
+      while (rawUrl.endsWith(")")) {
+        const opens = (rawUrl.match(/\(/g) ?? []).length;
+        const closes = (rawUrl.match(/\)/g) ?? []).length;
+        if (closes > opens) {
+          rawUrl = rawUrl.slice(0, -1);
+        } else {
+          break;
+        }
+      }
+      const href = safeHref(rawUrl);
+      if (href && !href.startsWith("#")) {
+        nodes.push(
+          <a key={`${keyPrefix}-url-${tokenIndex++}`} href={href} target="_blank" rel="noopener noreferrer">
+            {rawUrl}
+          </a>,
+        );
+        cursor += rawUrl.length;
+        continue;
+      }
+    }
+
+    // Plain text slice up to the next special character or bare URL
     let next = cursor + 1;
-    while (next < text.length && !/[\\`![*_~<]/.test(text[next])) next += 1;
+    while (
+      next < text.length &&
+      !/[\\`![*_~<]/.test(text[next]) &&
+      !(text[next] === "h" && (text.startsWith("https://", next) || text.startsWith("http://", next)))
+    ) {
+      next += 1;
+    }
     nodes.push(text.slice(cursor, next));
     cursor = next;
   }
