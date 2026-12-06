@@ -1,0 +1,2270 @@
+//! GitHub-oriented Git operations, PR template discovery, managed worktree lifecycle,
+//! explicit three-dot PR diffs, and MAS-aware Git fetch/push wrappers.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use cap_fs_ext::DirExt;
+use cap_std::fs::Dir;
+use git2::{
+    BranchType, Delta, DiffFindOptions, DiffOptions, Oid, Patch, RepositoryOpenFlags, Status,
+    StatusOptions, WorktreeAddOptions, WorktreePruneOptions,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+
+use super::files::{open_nested_directory, read_file, review_relative_path};
+use super::review::{Project, ReviewState, STALE, UNAVAILABLE, open_git};
+
+const MAX_PR_TEMPLATE_BYTES: u64 = 128 * 1024;
+const MAX_PR_DIFF_FILES: usize = 1_000;
+const MAX_PR_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WORKTREE_NAME_LEN: usize = 128;
+const MAX_BRANCH_NAME_LEN: usize = 255;
+const MAX_REFSPEC_LEN: usize = 512;
+const WORKTREES_DIR_NAME: &str = ".nodalstudio-worktrees";
+
+#[cfg(feature = "mac-app-store")]
+const SANDBOX_GIT_UNAVAILABLE: &str = "sandbox_git_unavailable::Git network operations are unavailable in the Mac App Store sandbox. Run the command in your terminal.";
+
+#[cfg(not(feature = "mac-app-store"))]
+const GIT_NETWORK_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+
+#[cfg(not(feature = "mac-app-store"))]
+const MAX_GIT_OUTPUT_CHARS: usize = 2_000;
+
+/// Parsed metadata for a Git remote configured in the active repository.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitRemoteInfo {
+    pub name: String,
+    pub url: String,
+    pub host: Option<String>,
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    pub is_github_like: bool,
+}
+
+/// Discovered pull request template file and its UTF-8 content.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrTemplateInfo {
+    pub path: String,
+    pub content: String,
+}
+
+/// Input parameters for creating or reusing a managed Git worktree.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateManagedWorktreeInput {
+    pub branch_name: Option<String>,
+    pub base_ref: Option<String>,
+    pub target_sha: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
+    pub worktree_name: String,
+}
+
+/// Result returned when a managed worktree is created or reused.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManagedWorktreeResult {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub reused: bool,
+}
+
+/// Safety inspection summary before removing a worktree.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct WorktreeSafetyReport {
+    pub path: String,
+    pub exists: bool,
+    pub is_primary: bool,
+    pub dirty_files: usize,
+    pub untracked_files: usize,
+    pub unpushed_commits: usize,
+    pub safe_to_remove: bool,
+    pub branch: Option<String>,
+}
+
+/// Per-file diff metadata for a pull request three-dot diff (`base...head`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrDiffFileEntry {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+/// Summary of files changed in a three-dot pull request diff (`base...head`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrDiffSummary {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub merge_base_sha: String,
+    pub files: Vec<PrDiffFileEntry>,
+}
+
+/// Before/after text contents for a single file in a three-dot pull request diff.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrDiffFileContent {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+    pub binary: bool,
+}
+
+/// Output metadata from pushing a local branch to a Git remote.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitPushResult {
+    pub remote: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub output: String,
+}
+
+/// Parses a GitHub or GitHub Enterprise Server remote URL into `(host, owner, repo)`.
+///
+/// Supports:
+/// - `https://github.com/owner/repo(.git)`
+/// - `http(s)://ghes.company.com/owner/repo(.git)`
+/// - `git@github.com:owner/repo(.git)`
+/// - `ssh://git@github.com/owner/repo(.git)`
+pub fn parse_github_remote_url(url: &str) -> Option<(String, String, String)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let (authority, path) = rest.split_once('/')?;
+        let host_part = strip_userinfo(authority)?;
+        let host = match scheme.as_str() {
+            "http" => normalize_http_host(host_part, 80)?,
+            "https" => normalize_http_host(host_part, 443)?,
+            "ssh" => normalize_ssh_host(host_part)?,
+            _ => return None,
+        };
+        let (owner, repo) = parse_owner_repo_path(path)?;
+        return Some((host, owner, repo));
+    }
+
+    // SCP-like syntax: `git@github.com:owner/repo(.git)`
+    let (user_host, path) = trimmed.split_once(':')?;
+    let (user, host_raw) = user_host.split_once('@')?;
+    if user.is_empty()
+        || user.contains(['/', '\\', '@', ':'])
+        || user.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let host = normalize_hostname(host_raw)?;
+    let (owner, repo) = parse_owner_repo_path(path)?;
+    Some((host, owner, repo))
+}
+
+fn strip_userinfo(authority: &str) -> Option<&str> {
+    if authority.is_empty() {
+        return None;
+    }
+    match authority.rsplit_once('@') {
+        Some((user, host)) if !user.is_empty() && !host.is_empty() => Some(host),
+        Some(_) => None,
+        None => Some(authority),
+    }
+}
+
+fn normalize_hostname(raw: &str) -> Option<String> {
+    let lowered = raw.to_ascii_lowercase();
+    if lowered.is_empty()
+        || lowered.starts_with(['.', '-'])
+        || lowered.ends_with(['.', '-'])
+        || lowered.contains("..")
+        || !lowered
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(lowered)
+}
+
+fn normalize_http_host(raw: &str, default_port: u16) -> Option<String> {
+    if let Some((host_raw, port_raw)) = raw.split_once(':') {
+        let host = normalize_hostname(host_raw)?;
+        let port: u16 = port_raw.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        if port == default_port {
+            Some(host)
+        } else {
+            Some(format!("{host}:{port}"))
+        }
+    } else {
+        normalize_hostname(raw)
+    }
+}
+
+fn normalize_ssh_host(raw: &str) -> Option<String> {
+    if let Some((host_raw, port_raw)) = raw.split_once(':') {
+        let port: u16 = port_raw.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        normalize_hostname(host_raw)
+    } else {
+        normalize_hostname(raw)
+    }
+}
+
+fn parse_owner_repo_path(path: &str) -> Option<(String, String)> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains(['?', '#', '\\', '@', ':'])
+        || path.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let mut parts = trimmed.split('/');
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !is_valid_repo_segment(owner) || !is_valid_repo_segment(repo) {
+        return None;
+    }
+    Some((owner.to_owned(), repo.to_owned()))
+}
+
+fn is_valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn is_github_like_host(host: &str) -> bool {
+    const NON_GITHUB_HOSTS: &[&str] = &[
+        "gitlab.com",
+        "bitbucket.org",
+        "codeberg.org",
+        "sr.ht",
+        "git.sr.ht",
+        "dev.azure.com",
+        "ssh.dev.azure.com",
+        "sourceforge.net",
+        "git.code.sf.net",
+        "gitee.com",
+    ];
+    let hostname = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    if hostname == "github.com" || hostname.ends_with(".github.com") {
+        return true;
+    }
+    !NON_GITHUB_HOSTS
+        .iter()
+        .any(|&other| hostname == other || hostname.ends_with(&format!(".{other}")))
+}
+
+fn resolve_active_project(state: &ReviewState, project_id: &str) -> Result<Arc<Project>, String> {
+    let id = Uuid::parse_str(project_id.trim()).map_err(|_| STALE.to_owned())?;
+    state.project_matching(id)?.ok_or_else(|| STALE.to_owned())
+}
+
+fn list_git_remotes_in_repo(repo: &git2::Repository) -> Result<Vec<GitRemoteInfo>, String> {
+    let names = repo.remotes().map_err(|_| UNAVAILABLE.to_owned())?;
+    let mut remotes = Vec::new();
+    for name in names.iter().filter_map(|entry| entry.ok().flatten()) {
+        let Ok(remote) = repo.find_remote(name) else {
+            continue;
+        };
+        let Some(url) = remote
+            .url()
+            .ok()
+            .or_else(|| remote.pushurl().ok().flatten())
+        else {
+            continue;
+        };
+        let parsed = parse_github_remote_url(url);
+        let (host, owner, repo_name, is_github_like) = match parsed {
+            Some((host, owner, repo_name)) => {
+                let github_like = is_github_like_host(&host);
+                (Some(host), Some(owner), Some(repo_name), github_like)
+            }
+            None => (None, None, None, false),
+        };
+        remotes.push(GitRemoteInfo {
+            name: name.to_owned(),
+            url: url.to_owned(),
+            host,
+            owner,
+            repo: repo_name,
+            is_github_like,
+        });
+    }
+    remotes.sort_by(|left, right| {
+        let rank = |name: &str| match name {
+            "origin" => 0_u8,
+            "upstream" => 1_u8,
+            _ => 2_u8,
+        };
+        rank(&left.name)
+            .cmp(&rank(&right.name))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(remotes)
+}
+
+/// Lists Git remotes for the active Code Review project along with parsed GitHub coordinates.
+///
+/// # Errors
+/// Returns an error string when the project is stale, inaccessible, or not a valid Git repository.
+#[tauri::command]
+pub(crate) async fn code_review_list_git_remotes(
+    project_id: String,
+    state: State<'_, ReviewState>,
+) -> Result<Vec<GitRemoteInfo>, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        list_git_remotes_in_repo(&repo)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn has_exact_regular_file(dir: &Dir, target: &str) -> bool {
+    let Ok(entries) = dir.entries() else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str() == Some(target) {
+            return dir
+                .symlink_metadata(target)
+                .is_ok_and(|meta| meta.is_file());
+        }
+    }
+    false
+}
+
+fn try_read_exact_template(
+    dir: &Dir,
+    filename: &str,
+    display_path: String,
+) -> Option<PrTemplateInfo> {
+    if !has_exact_regular_file(dir, filename) {
+        return None;
+    }
+    let content = read_file(dir, Path::new(filename), MAX_PR_TEMPLATE_BYTES).ok()?;
+    Some(PrTemplateInfo {
+        path: display_path,
+        content,
+    })
+}
+
+fn read_pr_template_in_dir(root: &Dir) -> Option<PrTemplateInfo> {
+    if let Ok(github_dir) = root.open_dir_nofollow(".github") {
+        if let Some(info) = try_read_exact_template(
+            &github_dir,
+            "PULL_REQUEST_TEMPLATE.md",
+            ".github/PULL_REQUEST_TEMPLATE.md".to_owned(),
+        ) {
+            return Some(info);
+        }
+        if let Some(info) = try_read_exact_template(
+            &github_dir,
+            "pull_request_template.md",
+            ".github/pull_request_template.md".to_owned(),
+        ) {
+            return Some(info);
+        }
+    }
+
+    if let Some(info) = try_read_exact_template(
+        root,
+        "PULL_REQUEST_TEMPLATE.md",
+        "PULL_REQUEST_TEMPLATE.md".to_owned(),
+    ) {
+        return Some(info);
+    }
+
+    if let Ok(template_dir) =
+        open_nested_directory(root, Path::new(".github/PULL_REQUEST_TEMPLATE"))
+        && let Ok(entries) = template_dir.entries()
+    {
+        let mut candidates: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    && template_dir
+                        .symlink_metadata(name)
+                        .is_ok_and(|meta| meta.is_file())
+            })
+            .collect();
+        candidates.sort();
+        for name in candidates {
+            if let Ok(content) = read_file(&template_dir, Path::new(&name), MAX_PR_TEMPLATE_BYTES) {
+                return Some(PrTemplateInfo {
+                    path: format!(".github/PULL_REQUEST_TEMPLATE/{name}"),
+                    content,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Reads the first discovered GitHub pull request template in the active project root.
+///
+/// # Errors
+/// Returns an error string when the project is stale or the project directory cannot be opened.
+#[tauri::command]
+pub(crate) async fn code_review_read_pr_template(
+    project_id: String,
+    state: State<'_, ReviewState>,
+) -> Result<Option<PrTemplateInfo>, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        Ok(read_pr_template_in_dir(&directory.dir))
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn sanitize_worktree_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid_worktree_name::Worktree name cannot be empty".to_owned());
+    }
+    if trimmed.contains(['/', '\\', '\0'])
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(
+            "invalid_worktree_name::Worktree name must not contain path separators or traversal"
+                .to_owned(),
+        );
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = sanitized.trim_matches(['.', '-']);
+    if cleaned.is_empty()
+        || cleaned == "."
+        || cleaned == ".."
+        || cleaned.eq_ignore_ascii_case(".git")
+        || cleaned.len() > MAX_WORKTREE_NAME_LEN
+    {
+        return Err("invalid_worktree_name::Worktree name is invalid".to_owned());
+    }
+    Ok(cleaned.to_owned())
+}
+
+fn validate_git_remote_name(remote: &str) -> Result<String, String> {
+    if remote.is_empty()
+        || remote != remote.trim()
+        || remote.starts_with('-')
+        || remote.starts_with(['/', '.'])
+        || remote.ends_with(['/', '.'])
+        || remote.contains("..")
+        || remote.contains("//")
+        || remote.contains("@{")
+        || remote.contains([':', '\\', '?', '*', '[', '~', '^', '\0'])
+        || remote
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        || remote.len() > MAX_BRANCH_NAME_LEN
+    {
+        return Err("invalid_git_remote::Invalid Git remote name".to_owned());
+    }
+    Ok(remote.to_owned())
+}
+
+fn validate_git_ref_component(value: &str) -> bool {
+    if value.is_empty()
+        || value != value.trim()
+        || value == "@"
+        || value.starts_with('-')
+        || value.starts_with(['/', '.'])
+        || value.ends_with(['/', '.'])
+        || value.contains("..")
+        || value.contains("//")
+        || value.contains("@{")
+        || value.contains([':', '\\', '?', '*', '[', '~', '^', '\0'])
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    !value.split('/').any(|segment| {
+        segment.is_empty()
+            || segment.starts_with('.')
+            || Path::new(segment)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+    })
+}
+
+fn validate_git_branch_name(branch: &str) -> Result<String, String> {
+    if branch.len() > MAX_BRANCH_NAME_LEN || !validate_git_ref_component(branch) {
+        return Err("invalid_git_branch::Invalid Git branch name".to_owned());
+    }
+    Ok(branch.to_owned())
+}
+
+fn validate_git_refspec(refspec: &str) -> Result<String, String> {
+    if refspec.is_empty()
+        || refspec.len() > MAX_REFSPEC_LEN
+        || refspec != refspec.trim()
+        || refspec.starts_with('-')
+        || refspec
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("invalid_git_refspec::Invalid Git refspec".to_owned());
+    }
+    let body = refspec.strip_prefix('+').unwrap_or(refspec);
+    if body.is_empty() || body.starts_with('-') {
+        return Err("invalid_git_refspec::Invalid Git refspec".to_owned());
+    }
+    if let Some((src, dst)) = body.split_once(':') {
+        if dst.contains(':') || (src.is_empty() && dst.is_empty()) {
+            return Err("invalid_git_refspec::Invalid Git refspec".to_owned());
+        }
+        if !src.is_empty() && !validate_git_ref_component(src) {
+            return Err("invalid_git_refspec::Invalid Git refspec source".to_owned());
+        }
+        if !dst.is_empty() && !validate_git_ref_component(dst) {
+            return Err("invalid_git_refspec::Invalid Git refspec destination".to_owned());
+        }
+    } else if !validate_git_ref_component(body) {
+        return Err("invalid_git_refspec::Invalid Git refspec".to_owned());
+    }
+    Ok(refspec.to_owned())
+}
+
+fn open_primary_repo(
+    repo: &git2::Repository,
+) -> Result<(git2::Repository, PathBuf, PathBuf), String> {
+    let common = repo
+        .commondir()
+        .canonicalize()
+        .map_err(|_| UNAVAILABLE.to_owned())?;
+    let primary_repo = if repo.is_worktree() {
+        git2::Repository::open(&common).map_err(|_| UNAVAILABLE.to_owned())?
+    } else {
+        let root = repo
+            .workdir()
+            .and_then(|dir| dir.canonicalize().ok())
+            .ok_or_else(|| UNAVAILABLE.to_owned())?;
+        git2::Repository::open_ext(
+            &root,
+            RepositoryOpenFlags::NO_SEARCH,
+            &[] as &[&std::ffi::OsStr],
+        )
+        .map_err(|_| UNAVAILABLE.to_owned())?
+    };
+    let primary_root = primary_repo
+        .workdir()
+        .and_then(|dir| dir.canonicalize().ok())
+        .ok_or_else(|| UNAVAILABLE.to_owned())?;
+    Ok((primary_repo, primary_root, common))
+}
+
+fn read_head_branch_and_sha(repo: &git2::Repository) -> (Option<String>, Option<String>) {
+    let Ok(reference) = repo.find_reference("HEAD") else {
+        return (None, None);
+    };
+    let branch = reference
+        .symbolic_target()
+        .ok()
+        .flatten()
+        .and_then(|target| target.strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    let head = reference
+        .resolve()
+        .ok()
+        .and_then(|resolved| resolved.peel_to_commit().ok())
+        .map(|commit| commit.id().to_string());
+    (branch, head)
+}
+
+fn resolve_commit<'repo>(
+    repo: &'repo git2::Repository,
+    spec: &str,
+) -> Result<git2::Commit<'repo>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err("invalid_git_ref::Invalid commit or ref specification".to_owned());
+    }
+    if let Ok(oid) = Oid::from_str(trimmed)
+        && let Ok(commit) = repo.find_commit(oid)
+    {
+        return Ok(commit);
+    }
+    for candidate in [
+        format!("refs/heads/{trimmed}"),
+        format!("refs/remotes/origin/{trimmed}"),
+        format!("refs/remotes/{trimmed}"),
+        trimmed.to_owned(),
+    ] {
+        if let Ok(reference) = repo.find_reference(&candidate)
+            && let Ok(commit) = reference.peel_to_commit()
+        {
+            return Ok(commit);
+        }
+    }
+    repo.revparse_single(trimmed)
+        .and_then(|obj| obj.peel_to_commit())
+        .map_err(|err| format!("git_ref_not_found::{err}"))
+}
+
+fn find_reusable_worktree(
+    primary_repo: &git2::Repository,
+    safe_name: &str,
+    requested_branch: Option<&str>,
+) -> Option<ManagedWorktreeResult> {
+    let names = primary_repo.worktrees().ok()?;
+    for wt_name in names.iter().filter_map(|entry| entry.ok().flatten()) {
+        let Ok(worktree) = primary_repo.find_worktree(wt_name) else {
+            continue;
+        };
+        if worktree.validate().is_err() || !worktree.path().exists() {
+            continue;
+        }
+        let Ok(canonical_path) = worktree.path().canonicalize() else {
+            continue;
+        };
+        let Ok(wt_repo) = git2::Repository::open_ext(
+            &canonical_path,
+            RepositoryOpenFlags::NO_SEARCH,
+            &[] as &[&std::ffi::OsStr],
+        ) else {
+            continue;
+        };
+        let (branch, head) = read_head_branch_and_sha(&wt_repo);
+        let branch_matches =
+            requested_branch.is_some_and(|wanted| branch.as_deref() == Some(wanted));
+        if wt_name == safe_name || branch_matches {
+            let path = canonical_path.to_string_lossy().into_owned();
+            return Some(ManagedWorktreeResult {
+                path,
+                name: wt_name.to_owned(),
+                branch,
+                head,
+                reused: true,
+            });
+        }
+    }
+    None
+}
+
+fn prune_invalid_worktree_entry(primary_repo: &git2::Repository, safe_name: &str) {
+    if let Ok(worktree) = primary_repo.find_worktree(safe_name)
+        && worktree.validate().is_err()
+    {
+        let mut opts = WorktreePruneOptions::new();
+        opts.valid(false);
+        let _ = worktree.prune(Some(&mut opts));
+    }
+}
+
+fn ensure_non_symlink_dir_chain(parent: &Path, segments: &[&Path]) -> Result<PathBuf, String> {
+    let mut current = parent.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(
+                        "worktree_path_invalid::Managed worktree parent is not a regular directory"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .map_err(|create_err| format!("worktree_create_dir_failed::{create_err}"))?;
+            }
+            Err(err) => return Err(format!("worktree_create_dir_failed::{err}")),
+        }
+    }
+    Ok(current)
+}
+
+fn create_detached_worktree(
+    primary_repo: &git2::Repository,
+    safe_name: &str,
+    target_path: &Path,
+    target_commit: &git2::Commit<'_>,
+) -> Result<(), String> {
+    let tmp_branch_name = format!("__nodal-wt-init-{}", Uuid::new_v4().simple());
+    let mut tmp_branch = primary_repo
+        .branch(&tmp_branch_name, target_commit, false)
+        .map_err(|err| format!("worktree_create_failed::{err}"))?;
+
+    let create_result = (|| -> Result<(), String> {
+        let mut opts = WorktreeAddOptions::new();
+        opts.reference(Some(tmp_branch.get()));
+        primary_repo
+            .worktree(safe_name, target_path, Some(&opts))
+            .map_err(|err| format!("worktree_create_failed::{err}"))?;
+
+        let wt_repo = git2::Repository::open_ext(
+            target_path,
+            RepositoryOpenFlags::NO_SEARCH,
+            &[] as &[&std::ffi::OsStr],
+        )
+        .map_err(|err| format!("worktree_open_failed::{err}"))?;
+        wt_repo
+            .set_head_detached(target_commit.id())
+            .map_err(|err| format!("worktree_detach_failed::{err}"))?;
+        wt_repo
+            .checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .map_err(|err| format!("worktree_checkout_failed::{err}"))?;
+        Ok(())
+    })();
+
+    let _ = tmp_branch.delete();
+    if create_result.is_err() {
+        if let Ok(wt) = primary_repo.find_worktree(safe_name) {
+            let mut prune = WorktreePruneOptions::new();
+            prune.working_tree(true).valid(true).locked(true);
+            let _ = wt.prune(Some(&mut prune));
+        }
+        if std::fs::symlink_metadata(target_path).is_ok_and(|meta| meta.is_dir()) {
+            let _ = std::fs::remove_dir_all(target_path);
+        }
+    }
+    create_result
+}
+
+fn resolve_worktree_base_commit<'repo>(
+    primary_repo: &'repo git2::Repository,
+    input: &CreateManagedWorktreeInput,
+) -> Result<git2::Commit<'repo>, String> {
+    if let Some(sha) = input
+        .target_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return resolve_commit(primary_repo, sha);
+    }
+    if let Some(base_ref) = input
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return resolve_commit(primary_repo, base_ref);
+    }
+    primary_repo
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map_err(|err| format!("git_head_unavailable::{err}"))
+}
+
+fn create_branch_worktree(
+    primary_repo: &git2::Repository,
+    safe_name: &str,
+    target_path: &Path,
+    branch_name: &str,
+    base_commit: &git2::Commit<'_>,
+) -> Result<(), String> {
+    let (primary_branch, _) = read_head_branch_and_sha(primary_repo);
+    if primary_branch.as_deref() == Some(branch_name) {
+        return Err(format!(
+            "branch_already_checked_out::Branch '{branch_name}' is already checked out in the primary worktree"
+        ));
+    }
+    let (mut branch, created_branch) =
+        match primary_repo.find_branch(branch_name, BranchType::Local) {
+            Ok(existing) => (existing, false),
+            Err(_) => (
+                primary_repo
+                    .branch(branch_name, base_commit, false)
+                    .map_err(|err| format!("branch_create_failed::{err}"))?,
+                true,
+            ),
+        };
+    let mut opts = WorktreeAddOptions::new();
+    opts.reference(Some(branch.get()));
+    if let Err(err) = primary_repo.worktree(safe_name, target_path, Some(&opts)) {
+        if created_branch {
+            let _ = branch.delete();
+        }
+        return Err(format!("worktree_create_failed::{err}"));
+    }
+    Ok(())
+}
+
+fn create_managed_worktree_in_repo(
+    repo: &git2::Repository,
+    input: &CreateManagedWorktreeInput,
+) -> Result<ManagedWorktreeResult, String> {
+    let safe_name = sanitize_worktree_name(&input.worktree_name)?;
+    let requested_branch = if input.detached {
+        None
+    } else {
+        let raw = input
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                "invalid_git_branch::Branch name is required for non-detached worktrees".to_owned()
+            })?;
+        Some(validate_git_branch_name(raw)?)
+    };
+
+    let (primary_repo, primary_root, _) = open_primary_repo(repo)?;
+
+    if let Some(existing) =
+        find_reusable_worktree(&primary_repo, &safe_name, requested_branch.as_deref())
+    {
+        return Ok(existing);
+    }
+
+    prune_invalid_worktree_entry(&primary_repo, &safe_name);
+
+    let primary_parent = primary_root
+        .parent()
+        .ok_or_else(|| "worktree_parent_missing::Repository has no parent directory".to_owned())?;
+    let primary_repo_name = primary_root
+        .file_name()
+        .ok_or_else(|| "worktree_repo_name_missing::Repository has no folder name".to_owned())?;
+
+    let managed_root = ensure_non_symlink_dir_chain(
+        primary_parent,
+        &[Path::new(WORKTREES_DIR_NAME), Path::new(primary_repo_name)],
+    )?;
+    let target_path = managed_root.join(&safe_name);
+    if std::fs::symlink_metadata(&target_path).is_ok() {
+        return Err(
+            "worktree_path_exists::Managed worktree directory already exists on disk".to_owned(),
+        );
+    }
+
+    let base_commit = resolve_worktree_base_commit(&primary_repo, input)?;
+    if input.detached {
+        create_detached_worktree(&primary_repo, &safe_name, &target_path, &base_commit)?;
+    } else if let Some(branch_name) = requested_branch {
+        create_branch_worktree(
+            &primary_repo,
+            &safe_name,
+            &target_path,
+            &branch_name,
+            &base_commit,
+        )?;
+    }
+
+    let canonical_target = target_path
+        .canonicalize()
+        .unwrap_or_else(|_| crate::file_access::normalize_path(&target_path));
+    let _ = crate::file_access::remember(&canonical_target);
+
+    let wt_repo = git2::Repository::open_ext(
+        &canonical_target,
+        RepositoryOpenFlags::NO_SEARCH,
+        &[] as &[&std::ffi::OsStr],
+    )
+    .map_err(|err| format!("worktree_open_failed::{err}"))?;
+    let (branch, head) = read_head_branch_and_sha(&wt_repo);
+
+    Ok(ManagedWorktreeResult {
+        path: canonical_target.to_string_lossy().into_owned(),
+        name: safe_name,
+        branch,
+        head,
+        reused: false,
+    })
+}
+
+/// Creates (or reuses) a managed Git worktree for PR review or issue development.
+///
+/// # Errors
+/// Returns an error string when inputs are invalid, the project is stale, or Git worktree creation fails.
+#[tauri::command]
+pub(crate) async fn code_review_create_managed_worktree(
+    app: AppHandle,
+    project_id: String,
+    input: CreateManagedWorktreeInput,
+    state: State<'_, ReviewState>,
+) -> Result<ManagedWorktreeResult, String> {
+    drop(app);
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        create_managed_worktree_in_repo(&repo, &input)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn find_registered_worktree_name(
+    primary_repo: &git2::Repository,
+    normalized_target: &Path,
+) -> Option<String> {
+    let names = primary_repo.worktrees().ok()?;
+    for wt_name in names.iter().filter_map(|entry| entry.ok().flatten()) {
+        if let Ok(worktree) = primary_repo.find_worktree(wt_name)
+            && crate::file_access::normalize_path(worktree.path()) == normalized_target
+        {
+            return Some(wt_name.to_owned());
+        }
+    }
+    None
+}
+
+fn count_unpushed_commits(repo: &git2::Repository, branch_name: Option<&str>) -> usize {
+    let Some(branch_name) = branch_name else {
+        return 0;
+    };
+    let Ok(local_branch) = repo.find_branch(branch_name, BranchType::Local) else {
+        return 0;
+    };
+    let Ok(upstream) = local_branch.upstream() else {
+        return 0;
+    };
+    let Ok(local_oid) = local_branch
+        .get()
+        .peel_to_commit()
+        .map(|commit| commit.id())
+    else {
+        return 0;
+    };
+    let Ok(upstream_oid) = upstream.get().peel_to_commit().map(|commit| commit.id()) else {
+        return 0;
+    };
+    repo.graph_ahead_behind(local_oid, upstream_oid)
+        .map_or(0, |(ahead, _behind)| ahead)
+}
+
+fn count_worktree_status(target_repo: &git2::Repository) -> Result<(usize, usize), String> {
+    let mut status_opts = StatusOptions::new();
+    status_opts
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .include_unmodified(false);
+    let statuses = target_repo
+        .statuses(Some(&mut status_opts))
+        .map_err(|err| format!("worktree_status_failed::{err}"))?;
+
+    let tracked_dirty_mask = Status::INDEX_NEW
+        | Status::INDEX_MODIFIED
+        | Status::INDEX_DELETED
+        | Status::INDEX_RENAMED
+        | Status::INDEX_TYPECHANGE
+        | Status::WT_MODIFIED
+        | Status::WT_DELETED
+        | Status::WT_TYPECHANGE
+        | Status::WT_RENAMED
+        | Status::CONFLICTED;
+
+    let mut dirty_files = 0_usize;
+    let mut untracked_files = 0_usize;
+    for entry in statuses.iter() {
+        let st = entry.status();
+        if st.intersects(tracked_dirty_mask) {
+            dirty_files += 1;
+        } else if st.contains(Status::WT_NEW) {
+            untracked_files += 1;
+        }
+    }
+    Ok((dirty_files, untracked_files))
+}
+
+fn inspect_worktree_safety_in_repo(
+    repo: &git2::Repository,
+    worktree_path: &Path,
+) -> Result<WorktreeSafetyReport, String> {
+    let (primary_repo, primary_root, common) = open_primary_repo(repo)?;
+    let normalized_target = crate::file_access::normalize_path(worktree_path);
+
+    match std::fs::symlink_metadata(worktree_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if normalized_target == primary_root {
+                return Ok(WorktreeSafetyReport {
+                    path: normalized_target.to_string_lossy().into_owned(),
+                    exists: false,
+                    is_primary: true,
+                    dirty_files: 0,
+                    untracked_files: 0,
+                    unpushed_commits: 0,
+                    safe_to_remove: false,
+                    branch: None,
+                });
+            }
+            if find_registered_worktree_name(&primary_repo, &normalized_target).is_some() {
+                return Ok(WorktreeSafetyReport {
+                    path: normalized_target.to_string_lossy().into_owned(),
+                    exists: false,
+                    is_primary: false,
+                    dirty_files: 0,
+                    untracked_files: 0,
+                    unpushed_commits: 0,
+                    safe_to_remove: true,
+                    branch: None,
+                });
+            }
+            return Err(
+                "worktree_mismatch::Worktree path does not belong to this repository".to_owned(),
+            );
+        }
+        Err(err) => return Err(format!("worktree_inspect_failed::{err}")),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("worktree_invalid::Worktree path is not a regular directory".to_owned());
+            }
+        }
+    }
+
+    let canonical_target = worktree_path
+        .canonicalize()
+        .map_err(|err| format!("worktree_inspect_failed::{err}"))?;
+    let target_repo = git2::Repository::open_ext(
+        &canonical_target,
+        RepositoryOpenFlags::NO_SEARCH,
+        &[] as &[&std::ffi::OsStr],
+    )
+    .map_err(|_| "worktree_mismatch::Path is not a Git worktree".to_owned())?;
+
+    let target_common = target_repo
+        .commondir()
+        .canonicalize()
+        .map_err(|_| UNAVAILABLE.to_owned())?;
+    if target_common != common {
+        return Err(
+            "worktree_mismatch::Worktree does not belong to the active repository".to_owned(),
+        );
+    }
+
+    let is_primary = !target_repo.is_worktree() || canonical_target == primary_root;
+    let (dirty_files, untracked_files) = count_worktree_status(&target_repo)?;
+    let (branch, _) = read_head_branch_and_sha(&target_repo);
+    let unpushed_commits = count_unpushed_commits(&target_repo, branch.as_deref());
+    let safe_to_remove =
+        !is_primary && dirty_files == 0 && untracked_files == 0 && unpushed_commits == 0;
+
+    Ok(WorktreeSafetyReport {
+        path: canonical_target.to_string_lossy().into_owned(),
+        exists: true,
+        is_primary,
+        dirty_files,
+        untracked_files,
+        unpushed_commits,
+        safe_to_remove,
+        branch,
+    })
+}
+
+/// Inspects a worktree for uncommitted changes, untracked files, and unpushed commits.
+///
+/// # Errors
+/// Returns an error string when the project is stale or `worktree_path` does not belong to the same repository.
+#[tauri::command]
+pub(crate) async fn code_review_inspect_worktree_safety(
+    project_id: String,
+    worktree_path: String,
+    state: State<'_, ReviewState>,
+) -> Result<WorktreeSafetyReport, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        inspect_worktree_safety_in_repo(&repo, Path::new(&worktree_path))
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn remove_managed_worktree_in_repo(
+    repo: &git2::Repository,
+    worktree_path: &Path,
+    force: bool,
+) -> Result<(), String> {
+    let report = inspect_worktree_safety_in_repo(repo, worktree_path)?;
+    if report.is_primary {
+        return Err(
+            "worktree_is_primary::Cannot remove the primary repository worktree".to_owned(),
+        );
+    }
+    if !report.safe_to_remove && !force {
+        return Err(
+            "worktree_not_clean::Worktree has uncommitted changes or unpushed commits".to_owned(),
+        );
+    }
+
+    let (primary_repo, primary_root, _) = open_primary_repo(repo)?;
+    let target_path = PathBuf::from(&report.path);
+    if target_path == primary_root {
+        return Err(
+            "worktree_is_primary::Cannot remove the primary repository worktree".to_owned(),
+        );
+    }
+
+    let wt_name = find_registered_worktree_name(&primary_repo, &target_path).ok_or_else(|| {
+        "worktree_not_found::Worktree is not registered with this repository".to_owned()
+    })?;
+    let worktree = primary_repo
+        .find_worktree(&wt_name)
+        .map_err(|err| format!("worktree_not_found::{err}"))?;
+
+    let mut prune_opts = WorktreePruneOptions::new();
+    prune_opts.working_tree(true).valid(true);
+    if force {
+        prune_opts.locked(true);
+    }
+    worktree
+        .prune(Some(&mut prune_opts))
+        .map_err(|err| format!("worktree_prune_failed::{err}"))?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&target_path)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        std::fs::remove_dir_all(&target_path)
+            .map_err(|err| format!("worktree_remove_dir_failed::{err}"))?;
+    }
+
+    let _ = crate::file_access::forget(&target_path);
+    Ok(())
+}
+
+/// Safely prunes and removes a managed Git worktree belonging to the active repository.
+///
+/// # Errors
+/// Returns an error string when the worktree is primary, outside the repository, unclean without `force`, or removal fails.
+#[tauri::command]
+pub(crate) async fn code_review_remove_managed_worktree(
+    app: AppHandle,
+    project_id: String,
+    worktree_path: String,
+    force: bool,
+    state: State<'_, ReviewState>,
+) -> Result<(), String> {
+    drop(app);
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        remove_managed_worktree_in_repo(&repo, Path::new(&worktree_path), force)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn pr_diff_files_in_repo(
+    repo: &git2::Repository,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<PrDiffSummary, String> {
+    let base_commit = resolve_commit(repo, base_sha)?;
+    let head_commit = resolve_commit(repo, head_sha)?;
+    let merge_base_oid = repo
+        .merge_base(base_commit.id(), head_commit.id())
+        .map_err(|err| format!("pr_diff_merge_base_failed::{err}"))?;
+    let merge_base_tree = repo
+        .find_commit(merge_base_oid)
+        .and_then(|commit| commit.tree())
+        .map_err(|err| format!("pr_diff_tree_failed::{err}"))?;
+    let head_tree = head_commit
+        .tree()
+        .map_err(|err| format!("pr_diff_tree_failed::{err}"))?;
+
+    let mut diff_opts = DiffOptions::new();
+    diff_opts.ignore_submodules(true);
+    let mut diff = repo
+        .diff_tree_to_tree(
+            Some(&merge_base_tree),
+            Some(&head_tree),
+            Some(&mut diff_opts),
+        )
+        .map_err(|err| format!("pr_diff_failed::{err}"))?;
+
+    if diff.deltas().len() <= MAX_PR_DIFF_FILES {
+        diff.find_similar(Some(DiffFindOptions::new().renames(true).rename_limit(100)))
+            .map_err(|err| format!("pr_diff_failed::{err}"))?;
+    }
+
+    let delta_count = diff.deltas().len().min(MAX_PR_DIFF_FILES);
+    let mut files = Vec::with_capacity(delta_count);
+    for idx in 0..delta_count {
+        let Some(delta) = diff.get_delta(idx) else {
+            continue;
+        };
+        let status = match delta.status() {
+            Delta::Added | Delta::Copied => "added",
+            Delta::Deleted => "deleted",
+            Delta::Renamed => "renamed",
+            _ => "modified",
+        };
+        let old_path = delta
+            .old_file()
+            .path_bytes()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let new_path = delta
+            .new_file()
+            .path_bytes()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+
+        let (path, previous_path) = match delta.status() {
+            Delta::Deleted => {
+                let Some(path) = old_path else { continue };
+                (path.to_owned(), None)
+            }
+            Delta::Renamed => {
+                let Some(path) = new_path.or(old_path) else {
+                    continue;
+                };
+                let prev = old_path.filter(|old| *old != path).map(str::to_owned);
+                (path.to_owned(), prev)
+            }
+            _ => {
+                let Some(path) = new_path.or(old_path) else {
+                    continue;
+                };
+                (path.to_owned(), None)
+            }
+        };
+
+        let (additions, deletions) = match Patch::from_diff(&diff, idx) {
+            Ok(Some(file_patch)) => match file_patch.line_stats() {
+                Ok((_context, adds, dels)) => (
+                    u32::try_from(adds).unwrap_or(u32::MAX),
+                    u32::try_from(dels).unwrap_or(u32::MAX),
+                ),
+                Err(_) => (0, 0),
+            },
+            _ => (0, 0),
+        };
+
+        files.push(PrDiffFileEntry {
+            path,
+            previous_path,
+            status: status.to_owned(),
+            additions,
+            deletions,
+        });
+    }
+
+    Ok(PrDiffSummary {
+        base_sha: base_commit.id().to_string(),
+        head_sha: head_commit.id().to_string(),
+        merge_base_sha: merge_base_oid.to_string(),
+        files,
+    })
+}
+
+/// Computes an explicit three-dot diff (`base_sha...head_sha`) summary using pure `git2`.
+///
+/// # Errors
+/// Returns an error string when the project is stale, commits cannot be resolved, or merge-base/diff computation fails.
+#[tauri::command]
+pub(crate) async fn code_review_pr_diff_files(
+    project_id: String,
+    base_sha: String,
+    head_sha: String,
+    state: State<'_, ReviewState>,
+) -> Result<PrDiffSummary, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        pr_diff_files_in_repo(&repo, &base_sha, &head_sha)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+enum TreeBlobText {
+    Missing,
+    Text(String),
+    Binary,
+}
+
+fn read_tree_blob_text(
+    repo: &git2::Repository,
+    tree: &git2::Tree<'_>,
+    path: &Path,
+) -> TreeBlobText {
+    let Ok(entry) = tree.get_path(path) else {
+        return TreeBlobText::Missing;
+    };
+    let id = entry.id();
+    if id.is_zero() {
+        return TreeBlobText::Missing;
+    }
+    if let Ok(odb) = repo.odb()
+        && let Ok((size, _)) = odb.read_header(id)
+        && size as u64 > MAX_PR_BLOB_BYTES
+    {
+        return TreeBlobText::Binary;
+    }
+    let Ok(blob) = repo.find_blob(id) else {
+        return TreeBlobText::Missing;
+    };
+    let bytes = blob.content();
+    if bytes.len() as u64 > MAX_PR_BLOB_BYTES || bytes.contains(&0) {
+        return TreeBlobText::Binary;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => TreeBlobText::Text(text.to_owned()),
+        Err(_) => TreeBlobText::Binary,
+    }
+}
+
+fn pr_diff_file_content_in_repo(
+    repo: &git2::Repository,
+    base_sha: &str,
+    head_sha: &str,
+    path: &str,
+    previous_path: Option<&str>,
+) -> Result<PrDiffFileContent, String> {
+    let after_rel = review_relative_path(path, false)
+        .map_err(|_| "invalid_diff_path::Invalid file path".to_owned())?;
+    let before_rel = match previous_path {
+        Some(prev) => review_relative_path(prev, false)
+            .map_err(|_| "invalid_diff_path::Invalid previous file path".to_owned())?,
+        None => after_rel.clone(),
+    };
+
+    let base_commit = resolve_commit(repo, base_sha)?;
+    let head_commit = resolve_commit(repo, head_sha)?;
+    let merge_base_oid = repo
+        .merge_base(base_commit.id(), head_commit.id())
+        .map_err(|err| format!("pr_diff_merge_base_failed::{err}"))?;
+    let merge_base_tree = repo
+        .find_commit(merge_base_oid)
+        .and_then(|commit| commit.tree())
+        .map_err(|err| format!("pr_diff_tree_failed::{err}"))?;
+    let head_tree = head_commit
+        .tree()
+        .map_err(|err| format!("pr_diff_tree_failed::{err}"))?;
+
+    let before = read_tree_blob_text(repo, &merge_base_tree, &before_rel);
+    let after = read_tree_blob_text(repo, &head_tree, &after_rel);
+
+    match (before, after) {
+        (TreeBlobText::Binary, _) | (_, TreeBlobText::Binary) => Ok(PrDiffFileContent {
+            path: path.to_owned(),
+            before: String::new(),
+            after: String::new(),
+            binary: true,
+        }),
+        (before_val, after_val) => {
+            let before_text = match before_val {
+                TreeBlobText::Text(text) => text,
+                TreeBlobText::Missing | TreeBlobText::Binary => String::new(),
+            };
+            let after_text = match after_val {
+                TreeBlobText::Text(text) => text,
+                TreeBlobText::Missing | TreeBlobText::Binary => String::new(),
+            };
+            Ok(PrDiffFileContent {
+                path: path.to_owned(),
+                before: before_text,
+                after: after_text,
+                binary: false,
+            })
+        }
+    }
+}
+
+/// Reads before/after file contents for a path in an explicit three-dot diff (`base_sha...head_sha`).
+///
+/// # Errors
+/// Returns an error string when the project is stale, path is invalid, or Git objects cannot be resolved.
+#[tauri::command]
+pub(crate) async fn code_review_pr_diff_file_content(
+    project_id: String,
+    base_sha: String,
+    head_sha: String,
+    path: String,
+    previous_path: Option<String>,
+    state: State<'_, ReviewState>,
+) -> Result<PrDiffFileContent, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        pr_diff_file_content_in_repo(&repo, &base_sha, &head_sha, &path, previous_path.as_deref())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn truncate_git_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_GIT_OUTPUT_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(MAX_GIT_OUTPUT_CHARS).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn run_git_network_command(
+    repo_root: &Path,
+    args: &[&str],
+    error_prefix: &str,
+) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(repo_root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
+
+    let output = tokio::time::timeout(GIT_NETWORK_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("{error_prefix}::Git command timed out"))?
+        .map_err(|err| format!("{error_prefix}::Failed to spawn git: {err}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = if stderr.trim().is_empty() {
+            truncate_git_output(&stdout)
+        } else {
+            truncate_git_output(&stderr)
+        };
+        let detail = if detail.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            detail
+        };
+        return Err(format!("{error_prefix}::{detail}"));
+    }
+
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => truncate_git_output(&stdout),
+        (true, false) => truncate_git_output(&stderr),
+        (false, false) => truncate_git_output(&format!("{}\n{}", stdout.trim(), stderr.trim())),
+    };
+    Ok(combined)
+}
+
+/// Fetches a validated refspec from a configured Git remote.
+///
+/// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
+///
+/// # Errors
+/// Returns an error string under MAS, on invalid arguments, missing remote, or fetch failure.
+#[tauri::command]
+#[cfg_attr(
+    feature = "mac-app-store",
+    allow(clippy::unused_async, clippy::needless_pass_by_value)
+)]
+pub(crate) async fn code_review_git_fetch_ref(
+    project_id: String,
+    remote: String,
+    refspec: String,
+    state: State<'_, ReviewState>,
+) -> Result<String, String> {
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (project_id, remote, refspec, state);
+        Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let remote = validate_git_remote_name(&remote)?;
+        let refspec = validate_git_refspec(&refspec)?;
+        let project = resolve_active_project(&state, &project_id)?;
+        let remote_check = remote.clone();
+        let repo_root = tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            repo.find_remote(&remote_check)
+                .map_err(|_| format!("git_remote_not_found::Remote '{remote_check}' not found"))?;
+            project
+                .root
+                .canonicalize()
+                .map_err(|_| UNAVAILABLE.to_owned())
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+
+        run_git_network_command(
+            &repo_root,
+            &["fetch", "--no-tags", "--", &remote, &refspec],
+            "git_fetch_failed",
+        )
+        .await
+    }
+}
+
+/// Pushes a validated local branch to a configured Git remote.
+///
+/// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
+///
+/// # Errors
+/// Returns an error string under MAS, on invalid arguments, missing remote/branch, or push failure.
+#[tauri::command]
+#[cfg_attr(
+    feature = "mac-app-store",
+    allow(clippy::unused_async, clippy::needless_pass_by_value)
+)]
+pub(crate) async fn code_review_git_push_branch(
+    project_id: String,
+    remote: String,
+    branch: String,
+    set_upstream: bool,
+    state: State<'_, ReviewState>,
+) -> Result<GitPushResult, String> {
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (project_id, remote, branch, set_upstream, state);
+        Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let remote = validate_git_remote_name(&remote)?;
+        let branch = validate_git_branch_name(&branch)?;
+        let project = resolve_active_project(&state, &project_id)?;
+        let remote_check = remote.clone();
+        let branch_check = branch.clone();
+        let (repo_root, head_sha) = tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            repo.find_remote(&remote_check)
+                .map_err(|_| format!("git_remote_not_found::Remote '{remote_check}' not found"))?;
+            let local_branch =
+                repo.find_branch(&branch_check, BranchType::Local)
+                    .map_err(|_| {
+                        format!("git_branch_not_found::Local branch '{branch_check}' not found")
+                    })?;
+            let head_sha = local_branch
+                .get()
+                .peel_to_commit()
+                .map_err(|err| format!("git_branch_unborn::{err}"))?
+                .id()
+                .to_string();
+            let root = project
+                .root
+                .canonicalize()
+                .map_err(|_| UNAVAILABLE.to_owned())?;
+            Ok::<_, String>((root, head_sha))
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+
+        let mut args = vec!["push"];
+        if set_upstream {
+            args.push("-u");
+        }
+        args.push("--");
+        args.push(&remote);
+        args.push(&branch);
+
+        let output = run_git_network_command(&repo_root, &args, "git_push_failed").await?;
+        Ok(GitPushResult {
+            remote,
+            branch,
+            head_sha,
+            output,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn init_repo_with_commit(
+        root: &Path,
+        files: &[(&str, &str)],
+        message: &str,
+    ) -> (git2::Repository, Oid) {
+        let repo = git2::Repository::init(root).unwrap();
+        let oid = commit_files(&repo, root, files, message);
+        (repo, oid)
+    }
+
+    fn commit_files(
+        repo: &git2::Repository,
+        root: &Path,
+        files: &[(&str, &str)],
+        message: &str,
+    ) -> Oid {
+        let mut index = repo.index().unwrap();
+        for (rel, content) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, content).unwrap();
+            index.add_path(Path::new(rel)).unwrap();
+        }
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test Author", "test@example.invalid").unwrap();
+        let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+            .unwrap()
+    }
+
+    #[test]
+    fn parses_github_remote_urls_across_schemes_and_rejects_invalid() {
+        assert_eq!(
+            parse_github_remote_url("https://github.com/ClayCosmos/NodalStudio.git"),
+            Some((
+                "github.com".to_owned(),
+                "ClayCosmos".to_owned(),
+                "NodalStudio".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/ClayCosmos/NodalStudio"),
+            Some((
+                "github.com".to_owned(),
+                "ClayCosmos".to_owned(),
+                "NodalStudio".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("https://user:token@github.com/org/repo.git/"),
+            Some(("github.com".to_owned(), "org".to_owned(), "repo".to_owned()))
+        );
+        assert_eq!(
+            parse_github_remote_url("http://ghes.company.com/team/service.git"),
+            Some((
+                "ghes.company.com".to_owned(),
+                "team".to_owned(),
+                "service".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("https://GHES.Company.com:8443/team/service.git"),
+            Some((
+                "ghes.company.com:8443".to_owned(),
+                "team".to_owned(),
+                "service".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("git@github.com:ClayCosmos/NodalStudio.git"),
+            Some((
+                "github.com".to_owned(),
+                "ClayCosmos".to_owned(),
+                "NodalStudio".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("git@ghes.company.com:my_org/my.repo-1"),
+            Some((
+                "ghes.company.com".to_owned(),
+                "my_org".to_owned(),
+                "my.repo-1".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("ssh://git@github.com/ClayCosmos/NodalStudio.git"),
+            Some((
+                "github.com".to_owned(),
+                "ClayCosmos".to_owned(),
+                "NodalStudio".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote_url("ssh://git@ghes.company.com:2222/org/repo.git"),
+            Some((
+                "ghes.company.com".to_owned(),
+                "org".to_owned(),
+                "repo".to_owned()
+            ))
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "/local/path/to/repo.git",
+            "file:///tmp/repo.git",
+            "ftp://github.com/owner/repo.git",
+            "https://github.com/owner",
+            "https://github.com/owner/repo/pull/12",
+            "https://github.com/owner/.git",
+            "https://github.com/../etc/passwd",
+            "git@github.com:owner/..",
+            "git@github.com:/owner/repo.git",
+            "not-a-remote-url",
+            "https://github.com/owner/repo?foo=bar",
+        ] {
+            assert_eq!(
+                parse_github_remote_url(invalid),
+                None,
+                "expected invalid URL to return None: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn lists_git_remotes_with_parsed_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, _) = init_repo_with_commit(temp.path(), &[("README.md", "hi\n")], "init");
+        repo.remote("upstream", "https://ghes.company.com/corp/app.git")
+            .unwrap();
+        repo.remote("origin", "git@github.com:ClayCosmos/NodalStudio.git")
+            .unwrap();
+        repo.remote("mirror", "https://gitlab.com/team/mirror.git")
+            .unwrap();
+        repo.remote("local", "/tmp/other-repo").unwrap();
+
+        let remotes = list_git_remotes_in_repo(&repo).unwrap();
+        assert_eq!(remotes.len(), 4);
+        assert_eq!(remotes[0].name, "origin");
+        assert!(remotes[0].is_github_like);
+        assert_eq!(remotes[0].host.as_deref(), Some("github.com"));
+        assert_eq!(remotes[0].owner.as_deref(), Some("ClayCosmos"));
+        assert_eq!(remotes[0].repo.as_deref(), Some("NodalStudio"));
+
+        assert_eq!(remotes[1].name, "upstream");
+        assert!(remotes[1].is_github_like);
+        assert_eq!(remotes[1].host.as_deref(), Some("ghes.company.com"));
+
+        let mirror = remotes.iter().find(|r| r.name == "mirror").unwrap();
+        assert!(!mirror.is_github_like);
+        assert_eq!(mirror.host.as_deref(), Some("gitlab.com"));
+
+        let local = remotes.iter().find(|r| r.name == "local").unwrap();
+        assert!(!local.is_github_like);
+        assert_eq!(local.host, None);
+    }
+
+    #[test]
+    fn reads_pr_template_with_priority_symlink_and_size_safety() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+
+        assert_eq!(read_pr_template_in_dir(&dir), None);
+
+        // 4th priority: sorted .md in .github/PULL_REQUEST_TEMPLATE/
+        fs::create_dir_all(temp.path().join(".github/PULL_REQUEST_TEMPLATE")).unwrap();
+        fs::write(
+            temp.path()
+                .join(".github/PULL_REQUEST_TEMPLATE/z_second.md"),
+            "second",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".github/PULL_REQUEST_TEMPLATE/a_first.md"),
+            "first",
+        )
+        .unwrap();
+        let found = read_pr_template_in_dir(&dir).unwrap();
+        assert_eq!(found.path, ".github/PULL_REQUEST_TEMPLATE/a_first.md");
+        assert_eq!(found.content, "first");
+
+        // 3rd priority: root PULL_REQUEST_TEMPLATE.md
+        fs::write(temp.path().join("PULL_REQUEST_TEMPLATE.md"), "root-tmpl").unwrap();
+        let found = read_pr_template_in_dir(&dir).unwrap();
+        assert_eq!(found.path, "PULL_REQUEST_TEMPLATE.md");
+        assert_eq!(found.content, "root-tmpl");
+
+        // 2nd priority: .github/pull_request_template.md
+        fs::write(
+            temp.path().join(".github/pull_request_template.md"),
+            "lower-tmpl",
+        )
+        .unwrap();
+        let found = read_pr_template_in_dir(&dir).unwrap();
+        assert_eq!(found.path, ".github/pull_request_template.md");
+        assert_eq!(found.content, "lower-tmpl");
+
+        // Reject oversized template (> 128 KiB) and fall back safely
+        let oversized = "x".repeat(usize::try_from(MAX_PR_TEMPLATE_BYTES).unwrap() + 16);
+        fs::write(
+            temp.path().join(".github/pull_request_template.md"),
+            oversized,
+        )
+        .unwrap();
+        let found = read_pr_template_in_dir(&dir).unwrap();
+        assert_eq!(found.path, "PULL_REQUEST_TEMPLATE.md");
+
+        // Reject symlinks
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.md");
+            fs::write(&secret, "do-not-read").unwrap();
+            let link_root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(link_root.path().join(".github")).unwrap();
+            std::os::unix::fs::symlink(
+                &secret,
+                link_root.path().join(".github/PULL_REQUEST_TEMPLATE.md"),
+            )
+            .unwrap();
+            let link_dir =
+                Dir::open_ambient_dir(link_root.path(), cap_std::ambient_authority()).unwrap();
+            assert_eq!(read_pr_template_in_dir(&link_dir), None);
+        }
+    }
+
+    #[test]
+    fn managed_worktree_lifecycle_enforces_safety_and_force_removal() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("demo-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, head_oid) =
+            init_repo_with_commit(&repo_root, &[("src/main.rs", "fn main() {}\n")], "init");
+
+        // Reject traversal in worktree name
+        let bad_input = CreateManagedWorktreeInput {
+            branch_name: Some("feat/bad".to_owned()),
+            base_ref: None,
+            target_sha: None,
+            detached: false,
+            worktree_name: "../escape".to_owned(),
+        };
+        assert!(create_managed_worktree_in_repo(&repo, &bad_input).is_err());
+
+        // Create branch worktree
+        let dev_input = CreateManagedWorktreeInput {
+            branch_name: Some("issue-42".to_owned()),
+            base_ref: None,
+            target_sha: None,
+            detached: false,
+            worktree_name: "issue-42".to_owned(),
+        };
+        let created = create_managed_worktree_in_repo(&repo, &dev_input).unwrap();
+        assert!(!created.reused);
+        assert_eq!(created.name, "issue-42");
+        assert_eq!(created.branch.as_deref(), Some("issue-42"));
+        assert_eq!(created.head.as_deref(), Some(head_oid.to_string().as_str()));
+        assert!(Path::new(&created.path).exists());
+
+        // Reusing by same name returns reused = true
+        let reused = create_managed_worktree_in_repo(&repo, &dev_input).unwrap();
+        assert!(reused.reused);
+        assert_eq!(reused.path, created.path);
+
+        // Clean worktree is safe to remove
+        let clean_report =
+            inspect_worktree_safety_in_repo(&repo, Path::new(&created.path)).unwrap();
+        assert!(clean_report.exists);
+        assert!(!clean_report.is_primary);
+        assert_eq!(clean_report.dirty_files, 0);
+        assert_eq!(clean_report.untracked_files, 0);
+        assert!(clean_report.safe_to_remove);
+
+        // Dirty tracked + untracked file marks unsafe
+        fs::write(
+            Path::new(&created.path).join("src/main.rs"),
+            "fn main() { println!(\"hi\"); }\n",
+        )
+        .unwrap();
+        fs::write(Path::new(&created.path).join("scratch.txt"), "untracked\n").unwrap();
+        let dirty_report =
+            inspect_worktree_safety_in_repo(&repo, Path::new(&created.path)).unwrap();
+        assert_eq!(dirty_report.dirty_files, 1);
+        assert_eq!(dirty_report.untracked_files, 1);
+        assert!(!dirty_report.safe_to_remove);
+
+        // Refuses removal without force
+        let err =
+            remove_managed_worktree_in_repo(&repo, Path::new(&created.path), false).unwrap_err();
+        assert!(
+            err.starts_with("worktree_not_clean::"),
+            "unexpected err: {err}"
+        );
+        assert!(Path::new(&created.path).exists());
+
+        // Primary worktree cannot be removed even with force
+        let primary_err = remove_managed_worktree_in_repo(&repo, &repo_root, true).unwrap_err();
+        assert!(
+            primary_err.starts_with("worktree_is_primary::"),
+            "unexpected err: {primary_err}"
+        );
+
+        // Unrelated repo cannot be inspected or removed
+        let other = tempfile::tempdir().unwrap();
+        init_repo_with_commit(other.path(), &[("a.txt", "a\n")], "other");
+        assert!(inspect_worktree_safety_in_repo(&repo, other.path()).is_err());
+        assert!(remove_managed_worktree_in_repo(&repo, other.path(), true).is_err());
+
+        // Force removal cleans up metadata and directory
+        remove_managed_worktree_in_repo(&repo, Path::new(&created.path), true).unwrap();
+        assert!(!Path::new(&created.path).exists());
+
+        // Create detached PR review worktree
+        let pr_input = CreateManagedWorktreeInput {
+            branch_name: None,
+            base_ref: None,
+            target_sha: Some(head_oid.to_string()),
+            detached: true,
+            worktree_name: "pr-99".to_owned(),
+        };
+        let pr_wt = create_managed_worktree_in_repo(&repo, &pr_input).unwrap();
+        assert!(!pr_wt.reused);
+        assert_eq!(pr_wt.branch, None);
+        assert_eq!(pr_wt.head.as_deref(), Some(head_oid.to_string().as_str()));
+        remove_managed_worktree_in_repo(&repo, Path::new(&pr_wt.path), false).unwrap();
+        assert!(!Path::new(&pr_wt.path).exists());
+    }
+
+    fn build_three_dot_diff_fixture(root: &Path) -> (git2::Repository, Oid, Oid, Oid) {
+        let (repo, merge_base_oid) = init_repo_with_commit(
+            root,
+            &[
+                ("keep.txt", "line1\nline2\n"),
+                ("remove.txt", "gone\n"),
+                ("old_name.rs", "pub fn renamed_item() -> i32 { 42 }\n"),
+                ("base_only.txt", "initial\n"),
+            ],
+            "base commit",
+        );
+
+        let base_commit = repo.find_commit(merge_base_oid).unwrap();
+        repo.branch("feature", &base_commit, false).unwrap();
+
+        let base_tip_oid = commit_files(
+            &repo,
+            root,
+            &[("base_only.txt", "changed on main\n")],
+            "advance main",
+        );
+
+        repo.set_head("refs/heads/feature").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+
+        fs::write(root.join("keep.txt"), "line1\nline2_updated\nline3\n").unwrap();
+        fs::remove_file(root.join("remove.txt")).unwrap();
+        fs::rename(root.join("old_name.rs"), root.join("new_name.rs")).unwrap();
+        fs::write(root.join("added.rs"), "pub const X: u8 = 1;\n").unwrap();
+        fs::write(root.join("blob.bin"), [0_u8, 1, 2, 3, 255]).unwrap();
+
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("keep.txt")).unwrap();
+        index.remove_path(Path::new("remove.txt")).unwrap();
+        index.remove_path(Path::new("old_name.rs")).unwrap();
+        index.add_path(Path::new("new_name.rs")).unwrap();
+        index.add_path(Path::new("added.rs")).unwrap();
+        index.add_path(Path::new("blob.bin")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("PR Author", "pr@example.invalid").unwrap();
+        let head_oid = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "pr changes",
+                &tree,
+                &[&base_commit],
+            )
+            .unwrap();
+        drop(tree);
+        drop(base_commit);
+        (repo, merge_base_oid, base_tip_oid, head_oid)
+    }
+
+    #[test]
+    fn computes_three_dot_pr_diff_and_file_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, merge_base_oid, base_tip_oid, head_oid) =
+            build_three_dot_diff_fixture(temp.path());
+        let base_str = base_tip_oid.to_string();
+        let head_str = head_oid.to_string();
+
+        let summary = pr_diff_files_in_repo(&repo, &base_str, &head_str).unwrap();
+        assert_eq!(summary.base_sha, base_str);
+        assert_eq!(summary.head_sha, head_str);
+        assert_eq!(summary.merge_base_sha, merge_base_oid.to_string());
+        assert!(
+            !summary
+                .files
+                .iter()
+                .any(|entry| entry.path == "base_only.txt")
+        );
+
+        let added = summary.files.iter().find(|f| f.path == "added.rs").unwrap();
+        assert_eq!(
+            (added.status.as_str(), added.additions, added.deletions),
+            ("added", 1, 0)
+        );
+        let modified = summary.files.iter().find(|f| f.path == "keep.txt").unwrap();
+        assert_eq!(
+            (
+                modified.status.as_str(),
+                modified.additions,
+                modified.deletions
+            ),
+            ("modified", 2, 1)
+        );
+        let deleted = summary
+            .files
+            .iter()
+            .find(|f| f.path == "remove.txt")
+            .unwrap();
+        assert_eq!(
+            (
+                deleted.status.as_str(),
+                deleted.additions,
+                deleted.deletions
+            ),
+            ("deleted", 0, 1)
+        );
+        let renamed = summary
+            .files
+            .iter()
+            .find(|f| f.path == "new_name.rs")
+            .unwrap();
+        assert_eq!(renamed.status, "renamed");
+        assert_eq!(renamed.previous_path.as_deref(), Some("old_name.rs"));
+
+        let mod_content =
+            pr_diff_file_content_in_repo(&repo, &base_str, &head_str, "keep.txt", None).unwrap();
+        assert!(!mod_content.binary);
+        assert_eq!(mod_content.before, "line1\nline2\n");
+        assert_eq!(mod_content.after, "line1\nline2_updated\nline3\n");
+
+        let renamed_content = pr_diff_file_content_in_repo(
+            &repo,
+            &base_str,
+            &head_str,
+            "new_name.rs",
+            Some("old_name.rs"),
+        )
+        .unwrap();
+        assert!(!renamed_content.binary);
+        assert_eq!(
+            renamed_content.before,
+            "pub fn renamed_item() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            renamed_content.after,
+            "pub fn renamed_item() -> i32 { 42 }\n"
+        );
+
+        let bin_content =
+            pr_diff_file_content_in_repo(&repo, &base_str, &head_str, "blob.bin", None).unwrap();
+        assert!(bin_content.binary);
+        assert!(bin_content.before.is_empty());
+        assert!(bin_content.after.is_empty());
+
+        let added_content =
+            pr_diff_file_content_in_repo(&repo, &base_str, &head_str, "added.rs", None).unwrap();
+        assert!(!added_content.binary);
+        assert!(added_content.before.is_empty());
+        assert_eq!(added_content.after, "pub const X: u8 = 1;\n");
+
+        let deleted_content =
+            pr_diff_file_content_in_repo(&repo, &base_str, &head_str, "remove.txt", None).unwrap();
+        assert!(!deleted_content.binary);
+        assert_eq!(deleted_content.before, "gone\n");
+        assert!(deleted_content.after.is_empty());
+
+        assert!(
+            pr_diff_file_content_in_repo(&repo, &base_str, &head_str, "../escape.txt", None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn detects_unpushed_commits_and_reuses_worktree_by_branch() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("upstream-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, base_oid) = init_repo_with_commit(&repo_root, &[("app.txt", "v1\n")], "init");
+
+        // Configure remote origin and remote tracking ref refs/remotes/origin/feat-unpushed at base_oid
+        repo.remote("origin", "https://github.com/org/repo.git")
+            .unwrap();
+        repo.reference(
+            "refs/remotes/origin/feat-unpushed",
+            base_oid,
+            true,
+            "remote",
+        )
+        .unwrap();
+
+        let input = CreateManagedWorktreeInput {
+            branch_name: Some("feat-unpushed".to_owned()),
+            base_ref: None,
+            target_sha: None,
+            detached: false,
+            worktree_name: "wt-unpushed".to_owned(),
+        };
+        let created = create_managed_worktree_in_repo(&repo, &input).unwrap();
+        assert!(!created.reused);
+
+        // Reuse by matching branch_name even when a different worktree_name is requested
+        let reuse_by_branch = CreateManagedWorktreeInput {
+            branch_name: Some("feat-unpushed".to_owned()),
+            base_ref: None,
+            target_sha: None,
+            detached: false,
+            worktree_name: "wt-other-name".to_owned(),
+        };
+        let reused = create_managed_worktree_in_repo(&repo, &reuse_by_branch).unwrap();
+        assert!(reused.reused);
+        assert_eq!(reused.path, created.path);
+
+        // Configure upstream tracking on feat-unpushed and make 1 local commit ahead of upstream
+        let mut branch = repo
+            .find_branch("feat-unpushed", BranchType::Local)
+            .unwrap();
+        branch.set_upstream(Some("origin/feat-unpushed")).unwrap();
+
+        let wt_repo = git2::Repository::open(&created.path).unwrap();
+        commit_files(
+            &wt_repo,
+            Path::new(&created.path),
+            &[("app.txt", "v2\n")],
+            "unpushed commit",
+        );
+
+        let report = inspect_worktree_safety_in_repo(&repo, Path::new(&created.path)).unwrap();
+        assert_eq!(report.dirty_files, 0);
+        assert_eq!(report.untracked_files, 0);
+        assert_eq!(report.unpushed_commits, 1);
+        assert!(!report.safe_to_remove);
+
+        let refuse =
+            remove_managed_worktree_in_repo(&repo, Path::new(&created.path), false).unwrap_err();
+        assert!(refuse.starts_with("worktree_not_clean::"));
+
+        remove_managed_worktree_in_repo(&repo, Path::new(&created.path), true).unwrap();
+        assert!(!Path::new(&created.path).exists());
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[tokio::test]
+    async fn git_network_wrapper_fetches_and_pushes_against_local_bare_remote() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let bare_path = sandbox.path().join("origin.git");
+        let work_path = sandbox.path().join("work");
+        fs::create_dir(&bare_path).unwrap();
+        fs::create_dir(&work_path).unwrap();
+
+        git2::Repository::init_bare(&bare_path).unwrap();
+        let (repo, _) = init_repo_with_commit(&work_path, &[("hello.txt", "world\n")], "init");
+        let head_branch = repo.head().unwrap().shorthand().unwrap().to_owned();
+        repo.remote("origin", bare_path.to_str().unwrap()).unwrap();
+
+        // Push branch using the exact CLI argument structure used by code_review_git_push_branch
+        let push_out = run_git_network_command(
+            &work_path,
+            &["push", "-u", "--", "origin", &head_branch],
+            "git_push_failed",
+        )
+        .await
+        .unwrap();
+        assert!(push_out.contains(&head_branch) || push_out.contains("new branch"));
+
+        // Fetch refspec using the exact CLI argument structure used by code_review_git_fetch_ref
+        let refspec = format!("{head_branch}:refs/remotes/origin/{head_branch}");
+        let fetch_res = run_git_network_command(
+            &work_path,
+            &["fetch", "--no-tags", "--", "origin", &refspec],
+            "git_fetch_failed",
+        )
+        .await;
+        assert!(fetch_res.is_ok(), "unexpected fetch failure: {fetch_res:?}");
+    }
+
+    #[test]
+    fn rejects_option_injection_in_git_remote_branch_and_refspec() {
+        assert!(validate_git_remote_name("origin").is_ok());
+        assert!(validate_git_remote_name("upstream-1").is_ok());
+        for bad in [
+            "",
+            "-u",
+            "--upload-pack=evil",
+            "ext::sh -c id",
+            "origin\n--evil",
+            "origin space",
+            "../origin",
+        ] {
+            assert!(
+                validate_git_remote_name(bad).is_err(),
+                "expected invalid remote: {bad}"
+            );
+        }
+
+        assert!(validate_git_branch_name("main").is_ok());
+        assert!(validate_git_branch_name("feat/issue-42").is_ok());
+        for bad in [
+            "",
+            "-f",
+            "--delete",
+            "feat..main",
+            "feat@{0}",
+            "feat branch",
+            "feat\x00name",
+            "branch.lock",
+            "/leading",
+            "trailing/",
+            ".hidden",
+        ] {
+            assert!(
+                validate_git_branch_name(bad).is_err(),
+                "expected invalid branch: {bad}"
+            );
+        }
+
+        assert!(validate_git_refspec("main").is_ok());
+        assert!(validate_git_refspec("pull/42/head:refs/remotes/origin/pr/42").is_ok());
+        assert!(validate_git_refspec("+refs/heads/main:refs/remotes/origin/main").is_ok());
+        for bad in [
+            "",
+            "-v",
+            "--upload-pack=evil",
+            "+--exec=evil",
+            "refs/heads/a:-b",
+            "a:b:c",
+            "refs/heads/a b",
+            "refs/heads/a\nb",
+            ":",
+            "+",
+            "refs/heads/a..b",
+        ] {
+            assert!(
+                validate_git_refspec(bad).is_err(),
+                "expected invalid refspec: {bad}"
+            );
+        }
+    }
+}

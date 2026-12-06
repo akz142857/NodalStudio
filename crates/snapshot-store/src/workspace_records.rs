@@ -185,6 +185,9 @@ impl LocalSnapshotStore {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or("open");
 
+        let clear_external_ref = input.external_ref_json.as_deref() == Some("");
+        let external_ref_param = input.external_ref_json.as_deref().filter(|s| !s.is_empty());
+
         let row: WorkspaceRecordRow = sqlx::query_as(
             "INSERT INTO workspace_records (
                 id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
@@ -197,7 +200,10 @@ impl LocalSnapshotStore {
                 status = excluded.status,
                 version = workspace_records.version + 1,
                 payload_json = excluded.payload_json,
-                external_ref_json = COALESCE(excluded.external_ref_json, workspace_records.external_ref_json),
+                external_ref_json = CASE
+                    WHEN ? THEN NULL
+                    ELSE COALESCE(excluded.external_ref_json, workspace_records.external_ref_json)
+                END,
                 updated_at = excluded.updated_at,
                 deleted_at = NULL
              RETURNING id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
@@ -212,9 +218,10 @@ impl LocalSnapshotStore {
         .bind(visibility)
         .bind(status)
         .bind(&input.payload_json)
-        .bind(&input.external_ref_json)
+        .bind(external_ref_param)
         .bind(&now)
         .bind(&now)
+        .bind(clear_external_ref)
         .fetch_one(&self.pool)
         .await?;
 
@@ -281,6 +288,9 @@ impl LocalSnapshotStore {
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or("open");
 
+            let clear_external_ref = input.external_ref_json.as_deref() == Some("");
+            let external_ref_param = input.external_ref_json.as_deref().filter(|s| !s.is_empty());
+
             sqlx::query(
                 "INSERT INTO workspace_records (
                     id, entity_type, scope_key, record_key, workspace_id, owner_id, visibility,
@@ -293,7 +303,10 @@ impl LocalSnapshotStore {
                     status = excluded.status,
                     version = workspace_records.version + 1,
                     payload_json = excluded.payload_json,
-                    external_ref_json = COALESCE(excluded.external_ref_json, workspace_records.external_ref_json),
+                    external_ref_json = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(excluded.external_ref_json, workspace_records.external_ref_json)
+                    END,
                     updated_at = excluded.updated_at,
                     deleted_at = NULL",
             )
@@ -306,9 +319,10 @@ impl LocalSnapshotStore {
             .bind(visibility)
             .bind(status)
             .bind(&input.payload_json)
-            .bind(&input.external_ref_json)
+            .bind(external_ref_param)
             .bind(&now)
             .bind(&now)
+            .bind(clear_external_ref)
             .execute(&mut *tx)
             .await?;
         }

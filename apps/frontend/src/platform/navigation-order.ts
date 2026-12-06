@@ -2,7 +2,7 @@ import { NAVIGATION_ORDER_CHANGED, NAVIGATION_ORDER_KEYS, upsertNavigationOrder,
 
 const defaults: Record<NavigationOrderGroup, readonly string[]> = {
   modes: ["code", "agents", "terminal", "explore", "database"],
-  code: ["projects", "files", "search", "changes", "comments", "extensions"],
+  code: ["projects", "files", "search", "changes", "tasks", "comments", "extensions"],
   agents: ["projects", "sessions"],
 };
 

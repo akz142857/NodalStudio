@@ -1,5 +1,3 @@
-.app-shell.has-update-banner { grid-template-rows: auto auto minmax(0, 1fr); }
-
 .app-update-banner {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;

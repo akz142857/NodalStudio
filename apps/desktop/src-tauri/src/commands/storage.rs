@@ -26,6 +26,7 @@ pub(crate) async fn clear_layouts(
 pub(crate) async fn clear_regenerable_cache(
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    github: State<'_, github::GitHubState>,
 ) -> Result<u64, String> {
     let adaptation_cleared = adaptation
         .clear()
@@ -35,7 +36,11 @@ pub(crate) async fn clear_regenerable_cache(
         .clear()
         .await
         .map_err(|_| "Unable to clear local semantic index.".to_owned())?;
-    Ok(adaptation_cleared + semantic_cleared)
+    let github_cleared = github
+        .clear_all_http_cache()
+        .await
+        .map_err(|_| "Unable to clear local GitHub cache.".to_owned())?;
+    Ok(adaptation_cleared + semantic_cleared + github_cleared)
 }
 
 #[tauri::command]
@@ -314,6 +319,7 @@ pub(crate) async fn duplicate_data_source(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn factory_reset(
     app: tauri::AppHandle,
     input: FactoryResetInput,
@@ -322,6 +328,7 @@ pub(crate) async fn factory_reset(
     review: State<'_, code_view::review::ReviewState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    github: State<'_, github::GitHubState>,
 ) -> Result<u64, String> {
     if input.confirmation != "DELETE LOCAL DATA" {
         return Err("Factory reset requires the exact confirmation phrase.".into());
@@ -351,6 +358,7 @@ pub(crate) async fn factory_reset(
         .map_err(safe_store_error)?;
     let cleared = adaptation.clear().await.unwrap_or_default();
     let semantic_cleared = semantic_index.factory_reset().await.unwrap_or_default();
+    let github_cleared = github.purge_all_for_reset().await.unwrap_or_default();
     let default_privacy = AppSettings::default().privacy;
     adaptation
         .set_enabled(default_privacy.local_adaptation)
@@ -359,7 +367,7 @@ pub(crate) async fn factory_reset(
         .set_enabled(default_privacy.local_semantic_search)
         .await;
     state.notify_offline(false);
-    Ok(affected + cleared + semantic_cleared)
+    Ok(affected + cleared + semantic_cleared + github_cleared)
 }
 
 #[cfg(test)]

@@ -144,10 +144,13 @@ function normalizeNativeTool(tool: string | null | undefined, fallback: AgentNat
 
 export interface AgentPromptRequest {
   id: number;
-  source: "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database";
+  source: "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database" | "github-task";
   prompt: string;
   notice?: string;
   mountTableIds?: readonly string[];
+  taskId?: string;
+  taskRevision?: number;
+  interactionMode?: "develop" | "review";
 }
 
 interface LiveTurnStream {
@@ -342,6 +345,15 @@ export function AgentsWorkspace({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [composerFocusTick, setComposerFocusTick] = useState(0);
   const consumedPromptIdRef = useRef<number | undefined>(undefined);
+  const [activeGitHubTaskMeta, setActiveGitHubTaskMeta] = useState<{
+    taskId: string;
+    taskRevision?: number;
+    interactionMode: "develop" | "review";
+  } | null>(null);
+  const activeGitHubTaskMetaRef = useRef(activeGitHubTaskMeta);
+  useEffect(() => {
+    activeGitHubTaskMetaRef.current = activeGitHubTaskMeta;
+  }, [activeGitHubTaskMeta]);
   const toastTimerRef = useRef<number | undefined>(undefined);
   const scrollTimerRef = useRef<number | undefined>(undefined);
   const loadSeqRef = useRef(0);
@@ -699,6 +711,8 @@ export function AgentsWorkspace({
         const initialRun: AgentRunRecord = {
           id: runId,
           repoKey: ev.repoKey,
+          taskId: activeGitHubTaskMetaRef.current?.taskId ?? null,
+          taskRevision: activeGitHubTaskMetaRef.current?.taskRevision ?? null,
           roleId,
           roleLabel: ev.targetRoleLabel ?? roleId,
           mode: "native_agent",
@@ -1164,10 +1178,17 @@ export function AgentsWorkspace({
       return;
     }
     consumedPromptIdRef.current = promptRequest.id;
-    const { id, prompt, mountTableIds, notice } = promptRequest;
+    const { id, source, prompt, mountTableIds, notice, taskId, taskRevision, interactionMode } = promptRequest;
     const targetSessionKey = activeSessionKey;
     const targetSourceId = snapshotSourceId;
     queueMicrotask(() => {
+      if (source === "github-task") {
+        const nextMeta = taskId
+          ? { taskId, taskRevision, interactionMode: interactionMode ?? "develop" }
+          : null;
+        activeGitHubTaskMetaRef.current = nextMeta;
+        setActiveGitHubTaskMeta(nextMeta);
+      }
       switchViewMode("chat");
       setDraftBySession((prev) => ({ ...prev, [targetSessionKey]: prompt }));
       setComposerFocusTick((n) => n + 1);
@@ -1523,6 +1544,8 @@ export function AgentsWorkspace({
     const initialRun: AgentRunRecord = {
       id: runId,
       repoKey,
+      taskId: activeGitHubTaskMeta?.taskId ?? null,
+      taskRevision: activeGitHubTaskMeta?.taskRevision ?? null,
       roleId: activeRole.id,
       roleLabel: activeRole.label,
       mode: "native_agent",
@@ -2458,8 +2481,13 @@ export function AgentsWorkspace({
                         </div>
                       )}
                       <div className="agents-chat-composer-card">
-                      {(compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
+                      {(activeGitHubTaskMeta?.interactionMode === "review" || compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
                         <div className="agents-workspace-context-pills">
+                          {activeGitHubTaskMeta?.interactionMode === "review" && (
+                            <span className="agents-workspace-context-pill" data-mode="review">
+                              {t("activeTask.reviewMode")}
+                            </span>
+                          )}
                           {compiledDbContext.markdown.trim() && (
                             <span className="agents-workspace-context-pill">
                               {compiledDbContext.logicalDatabaseName && compiledDbContext.attachmentDetail

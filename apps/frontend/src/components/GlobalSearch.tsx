@@ -13,6 +13,7 @@ import { SchemaObjectMenu } from "./SchemaObjectMenu";
 import { useSchemaSearch, type SchemaSearchStore } from "./schema-search-store";
 import { revealListItem } from "./popup-layout";
 import { usePopupPointerFocus } from "./use-popup-pointer-focus";
+import { parseGitHubUrl, type ParsedGitHubUrl } from "./github/github-url";
 
 export interface GlobalSearchProps {
   store: SchemaSearchStore;
@@ -28,6 +29,7 @@ export interface GlobalSearchProps {
   onSaveAlias?: (input: SavePersonalAlias) => Promise<PersonalAlias>;
   onUndoAlias?: (sourceId: string, key: string) => Promise<void>;
   onChooseAliasTable?: (term: string) => void;
+  onOpenGitHubUrl?: (ref: ParsedGitHubUrl) => void;
 }
 
 function preferredAlias(aliases: readonly PersonalAlias[], needle: string) {
@@ -53,7 +55,7 @@ function formatAssetMatch(assetMatch: NonNullable<SchemaSearchResult["assetMatch
 }
 
 /** Toolbar schema search; owns its keystroke state so typing does not re-render the workspace. */
-export function GlobalSearch({ store, inputRef, snapshot, context, showActions, canOpenInQuery, t, onLocate, onShowRelated, onOpenInQuery, onSaveAlias, onUndoAlias, onChooseAliasTable }: GlobalSearchProps) {
+export function GlobalSearch({ store, inputRef, snapshot, context, showActions, canOpenInQuery, t, onLocate, onShowRelated, onOpenInQuery, onSaveAlias, onUndoAlias, onChooseAliasTable, onOpenGitHubUrl }: GlobalSearchProps) {
   const query = useSchemaSearch(store, (state) => state.query);
   const open = useSchemaSearch(store, (state) => state.open);
   const { setQuery, setOpen } = store.getState();
@@ -123,14 +125,22 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
       : baseSearchResults),
     [baseSearchContext, baseSearchResults, context.semanticHits, query, semanticHits, snapshot],
   );
+  const githubUrl = useMemo(() => (onOpenGitHubUrl ? parseGitHubUrl(query.trim()) : null), [onOpenGitHubUrl, query]);
   const hasSchemaQualifier = needle.includes(".");
   const hasNamePrefix = schemaSearchResults.some((result) => result.nameMatch
     && (normalizeSearchText(result.table.key.name).startsWith(needle)
       || (hasSchemaQualifier && normalizeSearchText(objectLabel(result.table.key)).startsWith(needle))));
   const aliasAllowed = Boolean(snapshot && onSaveAlias && needle && [...query.trim()].length <= 24 && !hasNamePrefix
     && !aliases.some((record) => record.enabled && record.normalizedAlias === needle));
-  const showSearchResults = open && Boolean(query.trim() || schemaSearchResults.length);
+  const showSearchResults = open && Boolean(githubUrl || (snapshot && (query.trim() || schemaSearchResults.length)));
   const frequent = !query.trim() && schemaSearchResults.length > 0;
+  function openGitHubReference() {
+    if (!githubUrl || !onOpenGitHubUrl) return;
+    const ref = githubUrl;
+    close();
+    setQuery("");
+    onOpenGitHubUrl(ref);
+  }
   function choose(result: SchemaSearchResult, action: () => void) {
     if (enabled) {
       recordAdaptation(scope, "table", objectId(result.table.key));
@@ -203,10 +213,15 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
   const searchIndex = activeId ? Math.max(0, schemaSearchResults.findIndex((result) => objectId(result.table.key) === activeId)) : 0;
   const selectedSearchResult = schemaSearchResults[searchIndex];
   const searchMatch = selectedSearchResult?.match;
-  const activeSearchOption = showSearchResults && selectedSearchResult ? `${searchListId}-${searchIndex}` : undefined;
+  const githubOptionSelected = Boolean(githubUrl && onOpenGitHubUrl && !activeId);
+  const activeSearchOption = showSearchResults
+    ? (githubOptionSelected
+      ? `${searchListId}-github`
+      : selectedSearchResult ? `${searchListId}-${searchIndex}` : undefined)
+    : undefined;
   useLayoutEffect(() => {
-    if (activeSearchOption && !pointerSelection.current) revealListItem(results.current, results.current?.children[searchIndex]);
-  }, [activeSearchOption, query, searchIndex]);
+    if (activeSearchOption && !githubOptionSelected && !pointerSelection.current) revealListItem(results.current, results.current?.children[searchIndex]);
+  }, [activeSearchOption, githubOptionSelected, query, searchIndex]);
 
   return (
     <div className="global-search" onBlur={(event) => {
@@ -225,8 +240,10 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
         aria-label={t("navigation.searchSchema")}
         autoComplete="off"
         aria-autocomplete="list"
-        aria-expanded={showSearchResults && schemaSearchResults.length > 0}
-        aria-controls={showSearchResults && schemaSearchResults.length > 0 ? searchListId : undefined}
+        aria-expanded={showSearchResults && (Boolean(githubUrl) || schemaSearchResults.length > 0)}
+        aria-controls={showSearchResults && (Boolean(githubUrl) || schemaSearchResults.length > 0)
+          ? (githubUrl && !schemaSearchResults.length ? `${searchListId}-github-list` : searchListId)
+          : undefined}
         aria-activedescendant={activeSearchOption}
         placeholder={t("navigation.searchTableFieldOrTerm")}
         value={query}
@@ -263,55 +280,95 @@ export function GlobalSearch({ store, inputRef, snapshot, context, showActions, 
             if (!bounds) return;
             event.preventDefault();
             openRowMenu(selectedSearchResult, bounds.left, bounds.bottom);
+          } else if (event.key === "Enter" && showSearchResults && githubOptionSelected) {
+            event.preventDefault();
+            openGitHubReference();
           } else if (event.key === "Enter" && showSearchResults && selectedSearchResult) {
             event.preventDefault();
             choose(selectedSearchResult, () => onLocate(selectedSearchResult));
           }
         }}
-        disabled={!snapshot}
+        disabled={!snapshot && !onOpenGitHubUrl}
       />
       {showSearchResults ? <div ref={panel} className="global-search-panel ds-surface">
-        {snapshot ? <div className="global-search-scope">{frequent ? t("navigation.frequentTables") : t("navigation.searchInDatabase", { value0: snapshot.database.name })}</div> : null}
-        <div ref={results} className="global-search-results" id={searchListId} role={schemaSearchResults.length ? "listbox" : "status"} aria-label={t("navigation.schemaSearchResults")}>
-        {schemaSearchResults.length ? schemaSearchResults.map((result, index) => {
-          const id = objectId(result.table.key);
-          const label = objectLabel(result.table.key);
-          const remembered = activeSaved?.record.tableKey === id;
-          const canRemember = index === searchIndex && aliasAllowed;
-          return <div key={id} className="global-search-row" role="presentation"
-            onContextMenu={(frequent && scope) || aliasAllowed ? (event) => {
-              event.preventDefault();
-              openRowMenu(result, event.clientX, event.clientY);
-            } : undefined}>
-            <button type="button" role="option" id={`${searchListId}-${index}`} tabIndex={-1}
-              aria-selected={index === searchIndex}
-              onPointerMove={() => { pointerSelection.current = true; select(result); }}
+        {githubUrl && onOpenGitHubUrl ? (
+          <div
+            id={`${searchListId}-github-list`}
+            className="global-search-results"
+            role="listbox"
+            aria-label={t("codeReview.tasks.globalOpenAction", {
+              kind: githubUrl.kind === "pr" ? "PR" : "Issue",
+              number: githubUrl.number,
+              owner: githubUrl.owner,
+              repo: githubUrl.repo,
+            })}
+          >
+            <button
+              type="button"
+              role="option"
+              id={`${searchListId}-github`}
+              tabIndex={-1}
+              aria-selected={githubOptionSelected}
+              className="global-search-github-action"
+              style={{ display: "flex", alignItems: "center", gap: "8px" }}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => choose(result, () => onLocate(result))}>
-              <strong>{result.table.key.name}</strong>
-              <span>{result.alias ? t("searchAlias.match", { value0: result.alias })
-                : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
-                : result.semanticMatch ? t("navigation.searchSemanticMatch")
-                : <>{result.schema}{result.matchingColumns.length ? ` · ${result.matchingColumns.slice(0, 3).join(", ")}` : ""}</>}</span>
+              onClick={openGitHubReference}
+            >
+              <ActionIcon name={githubUrl.kind === "pr" ? "pullRequest" : "issueOpen"} />
+              <strong>
+                {t("codeReview.tasks.globalOpenAction", {
+                  kind: githubUrl.kind === "pr" ? "PR" : "Issue",
+                  number: githubUrl.number,
+                  owner: githubUrl.owner,
+                  repo: githubUrl.repo,
+                })}
+              </strong>
             </button>
-            {canRemember && !remembered && <button type="button" className="global-search-alias-action" disabled={busy}
-              title={t("searchAlias.rememberFor", { value0: label })} aria-label={t("searchAlias.rememberFor", { value0: label })}
-              onMouseDown={(event) => event.preventDefault()} onClick={() => void remember(result)}>
-              <ActionIcon name="add" />
+          </div>
+        ) : null}
+        {snapshot && (!githubUrl || schemaSearchResults.length > 0) ? <>
+          <div className="global-search-scope">{frequent ? t("navigation.frequentTables") : t("navigation.searchInDatabase", { value0: snapshot.database.name })}</div>
+          <div ref={results} className="global-search-results" id={searchListId} role={schemaSearchResults.length ? "listbox" : "status"} aria-label={t("navigation.schemaSearchResults")}>
+          {schemaSearchResults.length ? schemaSearchResults.map((result, index) => {
+            const id = objectId(result.table.key);
+            const label = objectLabel(result.table.key);
+            const remembered = activeSaved?.record.tableKey === id;
+            const canRemember = index === searchIndex && aliasAllowed;
+            return <div key={id} className="global-search-row" role="presentation"
+              onContextMenu={(frequent && scope) || aliasAllowed ? (event) => {
+                event.preventDefault();
+                openRowMenu(result, event.clientX, event.clientY);
+              } : undefined}>
+              <button type="button" role="option" id={`${searchListId}-${index}`} tabIndex={-1}
+                aria-selected={!githubOptionSelected && index === searchIndex}
+                onPointerMove={() => { pointerSelection.current = true; select(result); }}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => choose(result, () => onLocate(result))}>
+                <strong>{result.table.key.name}</strong>
+                <span>{result.alias ? t("searchAlias.match", { value0: result.alias })
+                  : result.assetMatch ? formatAssetMatch(result.assetMatch, t)
+                  : result.semanticMatch ? t("navigation.searchSemanticMatch")
+                  : <>{result.schema}{result.matchingColumns.length ? ` · ${result.matchingColumns.slice(0, 3).join(", ")}` : ""}</>}</span>
+              </button>
+              {canRemember && !remembered && <button type="button" className="global-search-alias-action" disabled={busy}
+                title={t("searchAlias.rememberFor", { value0: label })} aria-label={t("searchAlias.rememberFor", { value0: label })}
+                onMouseDown={(event) => event.preventDefault()} onClick={() => void remember(result)}>
+                <ActionIcon name="add" />
+              </button>}
+              {remembered && <div className="global-search-alias-confirmation" role="status">
+                <span>{t("searchAlias.rememberedFor", { value0: label })}</span>
+                <button type="button" disabled={busy} onMouseDown={(event) => event.preventDefault()} onClick={() => void undo()}>{t("searchAlias.undo")}</button>
+              </div>}
+            </div>;
+          }) : <>
+            <p>{t("navigation.noMatchingTablesOrFields")}</p>
+            {aliasAllowed && onChooseAliasTable && <button type="button" className="global-search-empty-action"
+              onMouseDown={(event) => event.preventDefault()} onClick={() => onChooseAliasTable(query.trim())}>
+              {t("searchAlias.chooseTableFor", { value0: query.trim() })}
             </button>}
-            {remembered && <div className="global-search-alias-confirmation" role="status">
-              <span>{t("searchAlias.rememberedFor", { value0: label })}</span>
-              <button type="button" disabled={busy} onMouseDown={(event) => event.preventDefault()} onClick={() => void undo()}>{t("searchAlias.undo")}</button>
-            </div>}
-          </div>;
-        }) : <>
-          <p>{t("navigation.noMatchingTablesOrFields")}</p>
-          {aliasAllowed && onChooseAliasTable && <button type="button" className="global-search-empty-action"
-            onMouseDown={(event) => event.preventDefault()} onClick={() => onChooseAliasTable(query.trim())}>
-            {t("searchAlias.chooseTableFor", { value0: query.trim() })}
-          </button>}
-        </>}
-        </div>
+          </>}
+          </div>
+        </> : null}
         {error?.snapshot === snapshot && error && <div className="global-search-context" role="alert"><p>{error.message}</p></div>}
         {selectedSearchResult ? <div className="global-search-context">
           {!frequent && <p>{selectedSearchResult.alias ? t("searchAlias.match", { value0: selectedSearchResult.alias })

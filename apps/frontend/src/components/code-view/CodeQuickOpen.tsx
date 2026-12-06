@@ -18,6 +18,7 @@ import { appUiScale, revealListItem } from "../popup-layout";
 import { usePopupPointerFocus } from "../use-popup-pointer-focus";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
+import { parseGitHubUrl, type ParsedGitHubUrl } from "../github/github-url";
 
 interface IndexedCandidate {
   path: string;
@@ -613,7 +614,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   return inPopup ? body : <div className="code-content-pane">{body}</div>;
 }
 
-export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, workingSetScores, onOpen, onHit, onFind, onDismiss, onRevealInFinder, searchVersion = 0 }: {
+export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, workingSetScores, onOpen, onHit, onFind, onDismiss, onRevealInFinder, onOpenGitHubUrl, searchVersion = 0 }: {
   api: CodeReviewPlatform;
   projectId: string;
   repoKey?: string;
@@ -630,6 +631,7 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
   onFind?: () => void;
   onDismiss: () => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenGitHubUrl?: (ref: ParsedGitHubUrl) => void;
   searchVersion?: number;
 }) {
   const { t } = useI18n();
@@ -714,17 +716,24 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
 
   const scope: AdaptationScope | undefined = repoKey ? { type: "repository", repoKey } : undefined;
   const { scores } = useAdaptation(scope, "file", undefined, visible && !searchingContent);
+  const githubUrl = useMemo(
+    () => (onOpenGitHubUrl ? parseGitHubUrl(fileQuery.trim()) : null),
+    [onOpenGitHubUrl, fileQuery],
+  );
   const matches = useMemo(
     () => topFileMatches(candidates, needle, 40, scores, workingSetScores),
     [candidates, needle, scores, workingSetScores],
   );
-  const activeFile = Math.min(selectedFile, matches.length - 1);
+  const githubRowOffset = githubUrl ? 1 : 0;
+  const totalRows = matches.length + githubRowOffset;
+  const activeRow = totalRows > 0 ? Math.min(selectedFile, totalRows - 1) : -1;
+  const activeFile = activeRow - githubRowOffset;
   const fileListId = `${listId}-files`;
 
   useLayoutEffect(() => {
     const list = fileResults.current;
-    if (visible && !searchingContent && activeFile >= 0) revealListItem(list, list?.children[activeFile]);
-  }, [activeFile, matches, searchingContent, visible]);
+    if (visible && !searchingContent && activeRow >= 0) revealListItem(list, list?.children[activeRow]);
+  }, [activeRow, matches, searchingContent, visible]);
 
   const closePopup = () => {
     contextMenu.close();
@@ -738,17 +747,31 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
     closePopup();
   };
 
+  const openGitHub = () => {
+    if (!githubUrl || !onOpenGitHubUrl) return;
+    const ref = githubUrl;
+    closePopup();
+    onOpenGitHubUrl(ref);
+  };
+
   function navigateFiles(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || !matches.length) return;
+    if (event.nativeEvent.isComposing || totalRows === 0) return;
     if (onRevealInFinder && isCodeContextMenuKey(event)) {
+      if (activeFile < 0) return;
       const { path } = matches[activeFile];
       contextMenu.showFinder(event, path, () => onRevealInFinder(path));
       return;
     }
     switch (event.key) {
-      case "ArrowDown": setSelectedFile((activeFile + 1) % matches.length); break;
-      case "ArrowUp": setSelectedFile((activeFile + matches.length - 1) % matches.length); break;
-      case "Enter": open(matches[activeFile].path); break;
+      case "ArrowDown": setSelectedFile((activeRow + 1) % totalRows); break;
+      case "ArrowUp": setSelectedFile((activeRow + totalRows - 1) % totalRows); break;
+      case "Enter":
+        if (githubUrl && activeRow === 0) {
+          openGitHub();
+        } else if (activeFile >= 0 && matches[activeFile]) {
+          open(matches[activeFile].path);
+        }
+        break;
       default: return;
     }
     event.preventDefault();
@@ -768,8 +791,8 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
         </> : <>
           <div className="code-quick-open-field">
             <ActionIcon name="search" />
-            <input ref={field} data-modal-focus role="combobox" aria-expanded={matches.length > 0} aria-autocomplete="list" aria-controls={fileListId}
-              aria-activedescendant={activeFile < 0 ? undefined : `${fileListId}-${activeFile}`}
+            <input ref={field} data-modal-focus role="combobox" aria-expanded={totalRows > 0} aria-autocomplete="list" aria-controls={fileListId}
+              aria-activedescendant={activeRow < 0 ? undefined : (githubUrl && activeRow === 0 ? `${fileListId}-github` : `${fileListId}-${activeRow}`)}
               aria-label={t("codeReview.quickOpen")} placeholder={t("codeReview.quickOpenPlaceholder")} value={fileQuery}
               onChange={(event) => { setFileQuery(event.target.value); setSelectedFile(0); }} onKeyDown={navigateFiles} />
             {onFind && <Button size="small" onClick={() => { closePopup(); onFind(); }}>{t("codeReview.menu.findInFile")}</Button>}
@@ -778,11 +801,33 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
             options={[{ value: "files", label: t("codeReview.searchFilesScope") }, { value: "content", label: t("codeReview.projectContent") }]}
             onChange={setMode} />}
           <ul ref={fileResults} id={fileListId} role="listbox" aria-label={t("codeReview.searchFilesScope")}>
+            {githubUrl && onOpenGitHubUrl ? (
+              <li
+                key={`github:${githubUrl.url}`}
+                id={`${fileListId}-github`}
+                role="option"
+                aria-selected={activeRow === 0}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={openGitHub}
+              >
+                <ActionIcon name={githubUrl.kind === "pr" ? "pullRequest" : "issueOpen"} />
+                <strong>
+                  {t("codeReview.tasks.globalOpenAction", {
+                    kind: githubUrl.kind === "pr" ? "PR" : "Issue",
+                    number: githubUrl.number,
+                    owner: githubUrl.owner,
+                    repo: githubUrl.repo,
+                  })}
+                </strong>
+                <span>{githubUrl.url}</span>
+              </li>
+            ) : null}
             {matches.map(({ path, positions }, position) => {
+              const rowIndex = position + githubRowOffset;
               const slash = path.lastIndexOf("/");
               const nameStart = slash >= 0 ? slash + 1 : 0;
               const name = path.slice(nameStart);
-              return <li key={path} id={`${fileListId}-${position}`} role="option" aria-selected={position === activeFile}
+              return <li key={path} id={`${fileListId}-${rowIndex}`} role="option" aria-selected={rowIndex === activeRow}
                 tabIndex={onRevealInFinder ? -1 : undefined}
                 onContextMenu={onRevealInFinder ? (event) => contextMenu.showFinder(event, path, () => onRevealInFinder(path)) : undefined}
                 onMouseDown={(event) => event.preventDefault()} onClick={() => open(path)}>
@@ -795,7 +840,7 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
           <div className="code-quick-open-status" role="status">
             {index.isError ? t("codeReview.quickOpenUnavailable")
               : index.isPending ? t("navigation.loadingWorkspace")
-              : matches.length === 0 ? t("codeReview.quickOpenEmpty")
+              : totalRows === 0 ? t("codeReview.quickOpenEmpty")
               : index.data.limited ? t("codeReview.limited") : t("codeReview.quickOpenHint")}
           </div>
         </>}

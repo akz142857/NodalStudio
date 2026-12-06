@@ -23,6 +23,8 @@ export interface RuntimeInfo {
   codeFinderReveal?: boolean;
   terminalAvailable?: boolean;
   terminalProjectCwd?: boolean;
+  githubGhCliAvailable?: boolean;
+  gitNetworkCliAvailable?: boolean;
   opsSsh?: "full" | "sandboxed";
   distribution?: "community" | "macAppStore";
   kind: "desktop" | "web";

@@ -599,7 +599,10 @@ impl PortableWorkspaceRecord {
 pub(super) fn sanitize_portable_record(
     record: &WorkspaceRecord,
 ) -> Option<PortableWorkspaceRecord> {
-    if !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&record.entity_type.as_str()) {
+    let empty_keys = std::collections::BTreeSet::new();
+    if !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&record.entity_type.as_str())
+        || super::entity_codec::is_github_blocked_workspace_record(record, &empty_keys)
+    {
         return None;
     }
     let cleaned = sync_engine::sanitize_workspace_payload_outbound(
@@ -882,8 +885,12 @@ async fn populate_local_workspace_records(store: &LocalSnapshotStore, extras: &m
         return;
     };
     extras.workspace_records.clone_from(&records);
+    let github_task_keys = super::entity_codec::collect_github_task_keys(&records);
     let mut by_type: BTreeMap<String, Vec<PortableWorkspaceRecord>> = BTreeMap::new();
     for rec in &records {
+        if super::entity_codec::is_github_blocked_workspace_record(rec, &github_task_keys) {
+            continue;
+        }
         if let Some(portable) = sanitize_portable_record(rec) {
             by_type
                 .entry(portable.entity_type.clone())
@@ -1267,6 +1274,17 @@ mod workspace_record_sync_tests {
         );
         let portable_task = sanitize_portable_record(&task).unwrap();
         assert!(!portable_task.payload_json.contains("/Users/alice/code"));
+
+        let mut gh_task = task.clone();
+        gh_task.external_ref_json = Some(
+            r#"{"provider":"github","host":"github.com","owner":"org","repo":"app","number":5}"#
+                .into(),
+        );
+        assert!(sanitize_portable_record(&gh_task).is_none());
+
+        let mut bad_ref_task = task;
+        bad_ref_task.external_ref_json = Some("{corrupt-json".into());
+        assert!(sanitize_portable_record(&bad_ref_task).is_none());
     }
 
     #[test]

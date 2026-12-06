@@ -893,6 +893,7 @@ fn build_outbound_changes(
     entity_states: &BTreeMap<(EntityKind, String), EntityBaseState>,
     pending_keys: &BTreeSet<(EntityKind, String)>,
     capped_live_runs: &BTreeSet<String>,
+    github_blocked_tasks: &BTreeSet<String>,
 ) -> Vec<OutboundItem> {
     let mut items = Vec::new();
     let mut seen_merge_keys = BTreeSet::new();
@@ -964,15 +965,17 @@ fn build_outbound_changes(
     }
 
     // 2. Detect locally deleted entities that were previously materialized locally -> emit Tombstones!
-    // Never tombstone out-of-scope or deferred entities (`local_ref_id.is_none()`) or live `agent_run`
-    // records omitted only because of the per-repo cap.
+    // Never tombstone out-of-scope or deferred entities (`local_ref_id.is_none()`), live `agent_run`
+    // records omitted only because of the per-repo cap, or GitHub-linked `agent_task` records.
     for ((kind, entity_id), state) in entity_states {
         if !entity_enabled(*kind, entity_id, binding.scope)
             || state.base_deleted
             || state.local_ref_id.is_none()
             || pending_keys.contains(&(*kind, entity_id.clone()))
             || local_entities.contains_key(&(*kind, entity_id.clone()))
-            || (*kind == EntityKind::WorkspaceRecord && capped_live_runs.contains(entity_id))
+            || (*kind == EntityKind::WorkspaceRecord
+                && (capped_live_runs.contains(entity_id)
+                    || github_blocked_tasks.contains(entity_id)))
         {
             continue;
         }
@@ -1033,6 +1036,9 @@ fn build_outbound_changes(
         };
         if !entity_enabled(kind, entity_id, binding.scope)
             || pending_keys.contains(&(kind, entity_id.to_owned()))
+            || (kind == EntityKind::WorkspaceRecord
+                && (capped_live_runs.contains(entity_id)
+                    || github_blocked_tasks.contains(entity_id)))
         {
             continue;
         }
@@ -1474,8 +1480,13 @@ async fn sync_cycle_detailed(
             entity_states.insert((kind, entity_id), next_state);
         }
 
+        let github_blocked_local = snapshot.github_blocked_agent_tasks();
+
         // 2. RECONCILE + SECURITY MERGE GATE
         for ((_, kind, entity_id), changes) in grouped {
+            if kind == EntityKind::WorkspaceRecord && github_blocked_local.contains(&entity_id) {
+                continue;
+            }
             let raw_base_state = entity_states.get(&(kind, entity_id.clone())).cloned();
             let is_deferred_hydrate = raw_base_state
                 .as_ref()
@@ -1822,6 +1833,7 @@ async fn sync_cycle_detailed(
         let fresh_origins = origin_map_from_states(&fresh_states, &snapshot.profiles);
         let fresh_local = snapshot.canonical_entities(binding.scope, &fresh_origins);
         let capped_live_runs = snapshot.capped_live_agent_runs();
+        let github_blocked_tasks = snapshot.github_blocked_agent_tasks();
 
         let outgoing_items = build_outbound_changes(
             &binding,
@@ -1830,6 +1842,7 @@ async fn sync_cycle_detailed(
             &fresh_states,
             &pending_keys,
             &capped_live_runs,
+            &github_blocked_tasks,
         );
 
         let mut unabsorbed_delta_count = scanned.unabsorbed_delta_count;
@@ -5084,6 +5097,108 @@ mod tests {
         assert!(
             states.iter().all(|s| !s.base_deleted),
             "Live capped agent_run records must never be tombstoned"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_linked_agent_tasks_never_leak_or_emit_delete_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = create_test_library(dir.path());
+        let scope = SyncScope {
+            workspace_records: true,
+            ..SyncScope::default()
+        };
+        let (store_a, rt_a, _) = init_device(dir.path(), "Mac-A", &manifest, scope).await;
+        let (store_b, rt_b, _) = init_device(dir.path(), "Mac-B", &manifest, scope).await;
+
+        // 1. A brand-new GitHub-linked task on Device A must NEVER sync outbound to Device B.
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_task".into(),
+                scope_key: "repo-1".into(),
+                record_key: "task-gh-only".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"task-gh-only","title":"Confidential GitHub Issue"}"#.into(),
+                external_ref_json: Some(
+                    r#"{"provider":"github","host":"github.com","owner":"org","repo":"secret","number":42}"#
+                        .into(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        // 2. A normal agent_task syncs to Device B first...
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_task".into(),
+                scope_key: "repo-1".into(),
+                record_key: "task-local-then-linked".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"task-local-then-linked","title":"Initial Local Task"}"#
+                    .into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        let b_tasks = store_b
+            .list_workspace_records(Some("agent_task"), Some("repo-1"), false)
+            .await
+            .unwrap();
+        assert_eq!(b_tasks.len(), 1);
+        assert_eq!(b_tasks[0].record_key, "task-local-then-linked");
+
+        // 3. ...then Device A links `task-local-then-linked` to GitHub.
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_task".into(),
+                scope_key: "repo-1".into(),
+                record_key: "task-local-then-linked".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"task-local-then-linked","title":"Linked To GitHub Now"}"#
+                    .into(),
+                external_ref_json: Some(
+                    r#"{"provider":"github","host":"github.com","owner":"org","repo":"app","number":99}"#
+                        .into(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        // No delete tombstone emitted by Device A; Device B still keeps its prior copy without deletion or GitHub update.
+        let states_a = store_a.list_sync_entity_states().await.unwrap();
+        assert!(
+            states_a.iter().all(|s| !s.base_deleted),
+            "Linking an already-synced agent_task to GitHub must never emit delete tombstones"
+        );
+        let b_tasks_after = store_b
+            .list_workspace_records(Some("agent_task"), Some("repo-1"), false)
+            .await
+            .unwrap();
+        assert_eq!(b_tasks_after.len(), 1);
+        assert_eq!(b_tasks_after[0].record_key, "task-local-then-linked");
+        assert!(b_tasks_after[0].external_ref_json.is_none());
+        assert!(
+            b_tasks_after[0].payload_json.contains("Initial Local Task"),
+            "GitHub-linked updates must not leak to peer devices"
         );
     }
 

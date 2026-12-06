@@ -109,6 +109,11 @@ import { useAvailableUpdate } from "./components/settings/use-available-update";
 import { UpdateBanner } from "./components/settings/UpdateBanner";
 import { isQuietHours, useUpgradeCelebration } from "./components/settings/use-upgrade-celebration";
 import { UpgradeCelebrationNotice } from "./components/settings/UpgradeCelebrationNotice";
+import { ActiveTaskProvider } from "./components/github/ActiveTaskContext";
+import { ActiveTaskBar } from "./components/github/ActiveTaskBar";
+import type { ParsedGitHubUrl } from "./components/github/github-url";
+import type { AgentTaskRecord } from "./components/code-view/agents/agent-types";
+import "./components/github/github.css";
 
 const platform = getPlatform();
 const SettingsPage = lazy(() => import("./components/SettingsPage").then((module) => ({ default: module.SettingsPage })));
@@ -1689,9 +1694,16 @@ export function App() {
   const activeCodeProject = useQuery({
     queryKey: codeReviewKeys.current,
     queryFn: () => platform.codeReview!.current(),
-    enabled: hasCodeWorkspace && (mode === "terminal" || mode === "agents" || liveAdaptation),
+    enabled: hasCodeWorkspace,
     staleTime: 5_000,
   });
+  const [pendingGitHubTaskUrl, setPendingGitHubTaskUrl] = useState<ParsedGitHubUrl | null>(null);
+  const [externalTaskModalRequest, setExternalTaskModalRequest] = useState<{
+    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree";
+    task?: AgentTaskRecord;
+    nonce: number;
+  } | null>(null);
+  const externalTaskModalNonceRef = useRef(0);
   const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
     && runtime.data?.distribution !== "macAppStore";
   const terminalDetailsAvailable = mode === "terminal" && hasTerminalWorkspace;
@@ -1714,6 +1726,36 @@ export function App() {
     if (!hasCodeWorkspace) return;
     setToolsOpen(false);
     switchWorkspace("code");
+  }
+  function handleOpenGitHubUrl(ref: ParsedGitHubUrl) {
+    if (!hasCodeWorkspace) return;
+    setPendingGitHubTaskUrl(ref);
+    openCodeReview();
+  }
+  const openExternalUrl = useCallback((url: string) => {
+    if (platform.terminal?.openUrl) {
+      void platform.terminal.openUrl(url).catch(() => {
+        window.open(url, "_blank", "noopener,noreferrer");
+      });
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }, []);
+  function requestExternalTaskModal(
+    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree",
+    task?: AgentTaskRecord,
+  ) {
+    if (!hasCodeWorkspace) return;
+    externalTaskModalNonceRef.current += 1;
+    setExternalTaskModalRequest({
+      kind,
+      task,
+      nonce: externalTaskModalNonceRef.current,
+    });
+    openCodeReview();
+  }
+  function handleOpenActiveTaskChanges() {
+    requestExternalTaskModal("changes");
   }
   function openTerminal() {
     if (!hasTerminalWorkspace) return;
@@ -2239,8 +2281,17 @@ export function App() {
     <LocalSemanticEnabled.Provider value={semanticSearchEnabled}>
     <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
+    <ActiveTaskProvider
+      repoKey={activeCodeProject.data?.key}
+      onOpenTaskBrief={(task) => requestExternalTaskModal("brief", task)}
+      onOpenCodeChanges={handleOpenActiveTaskChanges}
+      onOpenDraftPr={(task) => requestExternalTaskModal("draftPr", task)}
+      onOpenReviewSummary={(task) => requestExternalTaskModal("reviewSummary", task)}
+      onCleanWorktree={(task) => requestExternalTaskModal("cleanWorktree", task)}
+      onOpenExternalUrl={openExternalUrl}
+    >
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined}
-      className={showUpdateBanner ? "app-shell has-update-banner" : "app-shell"} onContextMenu={globalNote.contextMenu}>
+      className="app-shell" onContextMenu={globalNote.contextMenu}>
       <header
         className="topbar"
         data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
@@ -2299,6 +2350,7 @@ export function App() {
           showActions={runtime.data?.kind === "desktop" && !historyPreview}
           canOpenInQuery={Boolean(querySupported && snapshot && recentSnapshots.data?.[0] === snapshot.id)}
           onLocate={locateSearchResult} onShowRelated={showRelatedTables} onOpenInQuery={openSearchResultInQuery}
+          onOpenGitHubUrl={hasCodeWorkspace ? handleOpenGitHubUrl : undefined}
           onSaveAlias={aliasesLatest ? saveAlias : undefined} onUndoAlias={aliasesLatest ? removeAlias : undefined}
           onChooseAliasTable={aliasesLatest && snapshot ? (term) => {
             setSearchOpen(false);
@@ -2402,8 +2454,11 @@ export function App() {
         />}
       </header>
 
-      {showUpdateBanner && availableUpdate ? <UpdateBanner version={availableUpdate}
-        onOpen={() => openSettings("updates")} onDismiss={() => setDismissedUpdate(availableUpdate)} /> : null}
+      <div className="app-shell-banners">
+        {showUpdateBanner && availableUpdate ? <UpdateBanner version={availableUpdate}
+          onOpen={() => openSettings("updates")} onDismiss={() => setDismissedUpdate(availableUpdate)} /> : null}
+        <ActiveTaskBar />
+      </div>
 
       <section
         className="workspace"
@@ -2965,7 +3020,16 @@ export function App() {
                 fileOpenRequest={codeFileOpenRequest}
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
-                onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "code-comments", prompt, notice }) : undefined} />
+                onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "code-comments", prompt, notice }) : undefined}
+                offlineMode={Boolean(settings.app.privacy.offlineMode)}
+                gitNetworkCliAvailable={runtime.data?.gitNetworkCliAvailable}
+                pendingTaskUrl={pendingGitHubTaskUrl}
+                onConsumePendingTaskUrl={() => setPendingGitHubTaskUrl(null)}
+                onOpenGitHubSettings={() => openSettings("integrations")}
+                onSendGitHubTaskToAgent={desktopShortcuts ? (payload) => sendPromptToAgent({ source: "github-task", ...payload }) : undefined}
+                externalModalRequest={externalTaskModalRequest}
+                onConsumeExternalModalRequest={() => setExternalTaskModalRequest(null)}
+                onOpenExternalUrl={openExternalUrl} />
             </Suspense> : null
           ) : showingModelOntology && ontologySnapshot && !preflightOpen && !documentVisible ? (
             <div className="model-ontology-host">
@@ -3200,6 +3264,10 @@ export function App() {
           activeConnectionId={activeConnectionId}
           activeSourceId={snapshot?.sourceId}
           activeDatabase={snapshot?.database}
+          activeProjectId={activeCodeProject.data?.id}
+          activeRepoKey={activeCodeProject.data?.key}
+          activeRepoName={activeCodeProject.data?.name}
+          onOpenExternalUrl={openExternalUrl}
           initialCategory={settingsCategory}
           onClose={() => {
             setSettingsOpen(false);
@@ -3268,6 +3336,7 @@ export function App() {
         <ConfirmQuitShortcut confirm={settings.app.general.confirmBeforeQuit} onQuit={quitFromKeyboard} />}
       {desktopShortcuts && <NavigationReorderToast />}
     </main>
+    </ActiveTaskProvider>
     {ddlMounted ? <div ref={ddlHost} className="ddl-session-host" hidden={!ddlPreviewOpen}><Suspense fallback={<div role="status">{t("navigation.loadingWorkspace")}</div>}><DdlImportPanel active={ddlPreviewOpen} canvasSettings={settings.app.canvas} runtimeKind={runtime.data?.kind} onReturn={() => setDdlPreviewOpen(false)} onClose={() => { setDdlPreviewOpen(false); setDdlMounted(false); }} /></Suspense></div> : null}
     {aliasesLatest && aliasDialog && aliasDialog.snapshot === snapshot && <PersonalAliasDialog
       snapshot={aliasDialog.snapshot} term={aliasDialog.term} table={aliasDialog.table}

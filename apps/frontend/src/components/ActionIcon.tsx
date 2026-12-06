@@ -133,6 +133,11 @@ const paths = {
       <path d="M8.6 17.5c.75-1.35 1.95-2 3.4-2s2.65.65 3.4 2" />
     </>
   ),
+  github: <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" />,
+  issueOpen: <><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" /></>,
+  pullRequest: <><circle cx="6.5" cy="6" r="2.2" /><circle cx="6.5" cy="18" r="2.2" /><circle cx="17.5" cy="18" r="2.2" /><path d="M6.5 8.2v7.6M13 6h2.2A2.3 2.3 0 0 1 17.5 8.3v7.5M14.5 4l-2 2 2 2" /></>,
+  externalLink: <path d="M14 4.5h5.5V10M19.5 4.5l-8 8M10.5 6.5H6a1.5 1.5 0 0 0-1.5 1.5v10A1.5 1.5 0 0 0 6 19.5h10a1.5 1.5 0 0 0 1.5-1.5v-4.5" />,
+  taskCheck: <><rect x="3.5" y="4" width="17" height="16" rx="2.5" /><path d="m7.5 10 1.5 1.5 3-3M14 10h3M7.5 15h9.5" /></>,
 } satisfies Record<string, ReactNode>;
 
 export type ActionIconName = keyof typeof paths;

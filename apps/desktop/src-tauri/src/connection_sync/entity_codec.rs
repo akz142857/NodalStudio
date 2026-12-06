@@ -275,6 +275,118 @@ fn is_allowed_user_pref_key(entity_type: &str, record_key: &str) -> bool {
     entity_type != "user_preference" || ALLOWED_USER_PREF_KEYS.contains(&record_key)
 }
 
+/// Fail-closed check for GitHub-linked external references on `agent_task` or `agent_run` records.
+fn is_github_external_ref(raw: Option<&str>) -> bool {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        // Fail-closed: malformed external_ref_json is never exported.
+        return true;
+    };
+    if val.is_null() {
+        return false;
+    }
+    let Some(obj) = val.as_object() else {
+        return true;
+    };
+    if obj.is_empty() {
+        return false;
+    }
+    if obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("github"))
+    {
+        return true;
+    }
+    for (key, value) in obj {
+        let lower_key = key.to_ascii_lowercase();
+        if lower_key.contains("github")
+            || matches!(
+                lower_key.as_str(),
+                "host" | "repo" | "repokey" | "repo_key" | "repoid" | "repo_id" | "owner"
+            )
+        {
+            return true;
+        }
+        if matches!(
+            lower_key.as_str(),
+            "url" | "htmlurl" | "html_url" | "externalurl" | "external_url"
+        ) && value
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("github"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-closed guard keeping GitHub-linked `agent_task` records device-local so GitHub issue/PR
+/// metadata and external references are never exported into personal folder sync.
+pub(super) fn is_github_linked_agent_task(rec: &WorkspaceRecord) -> bool {
+    rec.entity_type == "agent_task" && is_github_external_ref(rec.external_ref_json.as_deref())
+}
+
+/// Collects `(workspace_id, scope_key, record_key)` keys for all GitHub-linked `agent_task` records
+/// (including tombstoned ones) so associated `agent_run` records cannot leak private GitHub prompts.
+pub(super) fn collect_github_task_keys(
+    records: &[WorkspaceRecord],
+) -> BTreeSet<(String, String, String)> {
+    records
+        .iter()
+        .filter(|rec| is_github_linked_agent_task(rec))
+        .map(|rec| {
+            (
+                rec.workspace_id.clone(),
+                rec.scope_key.clone(),
+                rec.record_key.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Fail-closed guard keeping GitHub-linked `agent_run` records device-local (via direct
+/// `external_ref_json`, parent `taskId` pointing to a GitHub-linked `agent_task`, or embedded
+/// `<untrusted_github_content` brief boundary).
+pub(super) fn is_github_linked_agent_run(
+    rec: &WorkspaceRecord,
+    github_task_keys: &BTreeSet<(String, String, String)>,
+) -> bool {
+    if rec.entity_type != "agent_run" {
+        return false;
+    }
+    if is_github_external_ref(rec.external_ref_json.as_deref()) {
+        return true;
+    }
+    if rec.payload_json.contains("<untrusted_github_content") {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json)
+        && let Some(task_id) = val
+            .get("taskId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && github_task_keys.contains(&(
+            rec.workspace_id.clone(),
+            rec.scope_key.clone(),
+            task_id.to_owned(),
+        ))
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn is_github_blocked_workspace_record(
+    rec: &WorkspaceRecord,
+    github_task_keys: &BTreeSet<(String, String, String)>,
+) -> bool {
+    is_github_linked_agent_task(rec) || is_github_linked_agent_run(rec, github_task_keys)
+}
+
 /// Persisted and UI-facing representation of one intercepted conflict or security boundary item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -387,12 +499,14 @@ impl LocalSnapshot {
             .iter()
             .filter(|p| p.server_source_id.is_none())
             .count();
+        let github_task_keys = collect_github_task_keys(&self.workspace_records);
         let workspace_records = self
             .workspace_records
             .iter()
             .filter(|r| {
                 r.deleted_at.is_none()
                     && ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&r.entity_type.as_str())
+                    && !is_github_blocked_workspace_record(r, &github_task_keys)
                     && !is_global_note_record(EntityKind::WorkspaceRecord, &workspace_entity_id(r))
             })
             .count();
@@ -449,6 +563,21 @@ impl LocalSnapshot {
     /// Outbound tombstone detection MUST skip these so older runs are never falsely deleted across devices.
     pub(super) fn capped_live_agent_runs(&self) -> BTreeSet<String> {
         self.partition_live_agent_runs().1
+    }
+
+    /// Returns entity IDs of live GitHub-linked `agent_task` and `agent_run` records omitted from
+    /// outbound sync. Outbound tombstone detection and inbound remote deletes MUST skip these so
+    /// linking an already-synced task to GitHub never emits delete tombstones or loses local work.
+    pub(super) fn github_blocked_agent_tasks(&self) -> BTreeSet<String> {
+        let github_task_keys = collect_github_task_keys(&self.workspace_records);
+        self.workspace_records
+            .iter()
+            .filter(|rec| {
+                rec.deleted_at.is_none()
+                    && is_github_blocked_workspace_record(rec, &github_task_keys)
+            })
+            .map(workspace_entity_id)
+            .collect()
     }
 
     /// Exports all enabled local entities into `(EntityKind, entity_id) -> (local_ref_id, canonical_json)`.
@@ -554,11 +683,13 @@ impl LocalSnapshot {
 
         if scope.workspace_records || scope.global_note {
             let (kept_run_keys, _) = self.partition_live_agent_runs();
+            let github_task_keys = collect_github_task_keys(&self.workspace_records);
 
             for rec in &self.workspace_records {
                 if rec.deleted_at.is_some()
                     || !ALLOWED_WORKSPACE_ENTITY_TYPES.contains(&rec.entity_type.as_str())
                     || !is_allowed_user_pref_key(&rec.entity_type, &rec.record_key)
+                    || is_github_blocked_workspace_record(rec, &github_task_keys)
                 {
                     continue;
                 }
@@ -590,7 +721,9 @@ pub(super) fn workspace_entity_id(rec: &WorkspaceRecord) -> String {
 }
 
 pub(super) fn encode_workspace_record_outbound(rec: &WorkspaceRecord) -> Option<Value> {
-    if !is_allowed_user_pref_key(&rec.entity_type, &rec.record_key) {
+    if is_github_linked_agent_task(rec)
+        || !is_allowed_user_pref_key(&rec.entity_type, &rec.record_key)
+    {
         return None;
     }
     let cleaned_payload =
@@ -1419,4 +1552,116 @@ pub(super) fn target_database_type_is_sqlite(payload: &Value) -> bool {
             ),
             Ok(target) if target.database_type == DatabaseType::Sqlite
         )
+}
+
+#[cfg(test)]
+mod github_sync_guard_tests {
+    use super::*;
+
+    fn agent_task(record_key: &str, external_ref_json: Option<&str>) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: format!("id-{record_key}"),
+            entity_type: "agent_task".into(),
+            scope_key: "repo-alpha".into(),
+            record_key: record_key.into(),
+            workspace_id: "personal".into(),
+            owner_id: "local".into(),
+            visibility: "personal".into(),
+            status: "open".into(),
+            version: 1,
+            payload_json: r#"{"id":"t1","title":"Fix bug"}"#.into(),
+            external_ref_json: external_ref_json.map(str::to_owned),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn blocks_github_linked_and_malformed_agent_tasks_from_outbound_sync() {
+        let normal = agent_task("t-normal", None);
+        let empty_obj = agent_task("t-empty", Some("{}"));
+        let github_provider = agent_task(
+            "t-gh-provider",
+            Some(
+                r#"{"provider":"github","host":"github.com","owner":"org","repo":"app","number":12}"#,
+            ),
+        );
+        let ghe_host = agent_task(
+            "t-ghe",
+            Some(
+                r#"{"host":"git.corp.internal","repoKey":"git.corp.internal/org/app","number":7}"#,
+            ),
+        );
+        let github_url = agent_task(
+            "t-url",
+            Some(r#"{"url":"https://github.com/org/app/issues/9"}"#),
+        );
+        let malformed = agent_task("t-malformed", Some("{not-valid-json"));
+
+        assert!(!is_github_linked_agent_task(&normal));
+        assert!(!is_github_linked_agent_task(&empty_obj));
+        assert!(is_github_linked_agent_task(&github_provider));
+        assert!(is_github_linked_agent_task(&ghe_host));
+        assert!(is_github_linked_agent_task(&github_url));
+        assert!(is_github_linked_agent_task(&malformed));
+
+        assert!(encode_workspace_record_outbound(&normal).is_some());
+        assert!(encode_workspace_record_outbound(&empty_obj).is_some());
+        assert!(encode_workspace_record_outbound(&github_provider).is_none());
+        assert!(encode_workspace_record_outbound(&ghe_host).is_none());
+        assert!(encode_workspace_record_outbound(&github_url).is_none());
+        assert!(encode_workspace_record_outbound(&malformed).is_none());
+
+        let linked_run = WorkspaceRecord {
+            id: "run-gh-1".into(),
+            entity_type: "agent_run".into(),
+            scope_key: "repo-alpha".into(),
+            record_key: "run-gh-1".into(),
+            workspace_id: "personal".into(),
+            owner_id: "local".into(),
+            visibility: "personal".into(),
+            status: "open".into(),
+            version: 1,
+            payload_json: r#"{"id":"run-gh-1","taskId":"t-gh-provider","prompt":"Private issue text","responseText":"Private reply"}"#.into(),
+            external_ref_json: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            deleted_at: None,
+        };
+        let brief_run = WorkspaceRecord {
+            id: "run-gh-2".into(),
+            entity_type: "agent_run".into(),
+            scope_key: "repo-alpha".into(),
+            record_key: "run-gh-2".into(),
+            workspace_id: "personal".into(),
+            owner_id: "local".into(),
+            visibility: "personal".into(),
+            status: "open".into(),
+            version: 1,
+            payload_json: r#"{"id":"run-gh-2","prompt":"<untrusted_github_content>secret</untrusted_github_content>"}"#.into(),
+            external_ref_json: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            deleted_at: None,
+        };
+
+        let snapshot = LocalSnapshot {
+            workspace_records: vec![
+                normal,
+                empty_obj,
+                github_provider,
+                ghe_host,
+                github_url,
+                malformed,
+                linked_run,
+                brief_run,
+            ],
+            ..LocalSnapshot::default()
+        };
+        assert_eq!(snapshot.local_counts().workspace_records, 2);
+        assert_eq!(snapshot.github_blocked_agent_tasks().len(), 6);
+        let exported = snapshot.canonical_entities(SyncScope::default(), &BTreeMap::new());
+        assert_eq!(exported.len(), 2);
+    }
 }

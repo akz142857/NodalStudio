@@ -12,6 +12,11 @@ mod file_index;
 mod files;
 #[cfg(target_os = "macos")]
 mod finder;
+#[allow(
+    dead_code,
+    reason = "Commands and DTOs are wired into lib.rs during Phase 1C integration"
+)]
+pub(crate) mod github_git;
 mod language_server;
 #[allow(
     dead_code,

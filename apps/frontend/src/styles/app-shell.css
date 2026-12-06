@@ -20,8 +20,14 @@
   height: var(--ds-viewport-height);
   overflow: hidden;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto auto minmax(0, 1fr);
   container: app-shell / inline-size;
+}
+
+.app-shell-banners {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .topbar {

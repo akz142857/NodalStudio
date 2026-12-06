@@ -90,6 +90,7 @@ mod diagram_export;
 mod discovery;
 mod export_file;
 mod git_readiness;
+mod github;
 mod github_releases;
 mod knowledge;
 mod local_adaptation;
@@ -229,6 +230,8 @@ struct RuntimeInfo {
     code_finder_reveal: bool,
     terminal_available: bool,
     terminal_project_cwd: bool,
+    github_gh_cli_available: bool,
+    git_network_cli_available: bool,
     ops_ssh: ops::SshMode,
     distribution: &'static str,
     kind: &'static str,
@@ -880,6 +883,8 @@ fn get_runtime_info(app: tauri::AppHandle) -> RuntimeInfo {
         code_finder_reveal: cfg!(target_os = "macos"),
         terminal_available: true,
         terminal_project_cwd: !purchase::IS_MAS,
+        github_gh_cli_available: !purchase::IS_MAS,
+        git_network_cli_available: !purchase::IS_MAS,
         ops_ssh: ops::SSH_MODE,
         code_extensions: if cfg!(all(target_os = "macos", feature = "code-syntax-only")) {
             CodeExtensions::Syntax
@@ -2548,6 +2553,7 @@ pub fn run() {
                 &cache_dir,
                 semantic_enabled,
             ));
+            app.manage(github::GitHubState::new(&cache_dir));
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
             sessions.start_reaper();
@@ -2659,6 +2665,31 @@ pub fn run() {
                 code_view::review::code_review_entry_absolute_path,
                 code_view::review::read_code_review_media,
                 code_view::review::list_code_review_paths,
+                code_view::github_git::code_review_list_git_remotes,
+                code_view::github_git::code_review_read_pr_template,
+                code_view::github_git::code_review_create_managed_worktree,
+                code_view::github_git::code_review_inspect_worktree_safety,
+                code_view::github_git::code_review_remove_managed_worktree,
+                code_view::github_git::code_review_pr_diff_files,
+                code_view::github_git::code_review_pr_diff_file_content,
+                code_view::github_git::code_review_git_fetch_ref,
+                code_view::github_git::code_review_git_push_branch,
+                github::commands::github_list_accounts,
+                github::commands::github_detect_gh_accounts,
+                github::commands::github_save_pat_account,
+                github::commands::github_remove_account,
+                github::commands::github_oauth_start,
+                github::commands::github_oauth_poll,
+                github::commands::github_get_repo_binding,
+                github::commands::github_set_repo_binding,
+                github::commands::github_list_tasks,
+                github::commands::github_get_task_detail,
+                github::commands::github_assign_issue,
+                github::commands::github_create_draft_pr,
+                github::commands::github_post_pr_summary_comment,
+                github::commands::github_list_managed_worktrees,
+                github::commands::github_record_managed_worktree,
+                github::commands::github_delete_managed_worktree_record,
                 code_view::table_links::index_code_table_links,
                 commands::workspace_records::list_workspace_records,
                 commands::workspace_records::upsert_workspace_record,

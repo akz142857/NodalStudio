@@ -101,6 +101,31 @@ export interface AgentSpawnProposal {
 
 export type AgentRunStatus = "running" | "opened" | "completed" | "cancelled" | "failed";
 export type AgentTaskStage = "plan" | "develop" | "review" | "test" | "done";
+export type AgentTaskInteractionMode = "develop" | "review";
+
+export interface GitHubExternalRef {
+  provider: "github";
+  host: string;
+  repoId: string;
+  owner: string;
+  repo: string;
+  kind: "issue" | "pr";
+  number: number;
+  url: string;
+  baseSha?: string | null;
+  headSha?: string | null;
+  linkedPrNumber?: number | null;
+  linkedPrUrl?: string | null;
+}
+
+export interface AgentTaskEvidenceBundle {
+  modelMigrationMarkdown?: string | null;
+  modelSummaryLabel?: string | null;
+  modelAttachedAt?: string | null;
+  testSummary?: string | null;
+  testedCommitSha?: string | null;
+  unverifiedItems?: string[];
+}
 
 export interface AgentTaskRecord {
   id: string;
@@ -117,6 +142,9 @@ export interface AgentTaskRecord {
   isWorktreeSnapshot: boolean;
   diffFingerprint: string | null;
   contextPaths: string[];
+  externalRef?: GitHubExternalRef | null;
+  interactionMode?: AgentTaskInteractionMode;
+  attachedEvidence?: AgentTaskEvidenceBundle | null;
   createdAt: string;
   updatedAt: string;
 }

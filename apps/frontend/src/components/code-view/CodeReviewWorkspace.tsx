@@ -35,6 +35,7 @@ import {
   isLineCommentOpen,
   LINE_COMMENTS_CHANGED_EVENT,
   listProjectLineComments,
+  loadLineComments,
 } from "./code-review-line-comments";
 import {
   archiveCommittedReviewNotes,
@@ -81,6 +82,43 @@ import {
   type CodeTabState,
   type TabReviewStatusInfo,
 } from "./code-review-tabs";
+import {
+  codeReviewCreateManagedWorktree,
+  codeReviewGitFetchRef,
+  codeReviewInspectWorktreeSafety,
+  codeReviewListGitRemotes,
+  codeReviewRemoveManagedWorktree,
+  GITHUB_ACCOUNTS_CHANGED_EVENT,
+  githubDeleteManagedWorktreeRecord,
+  githubGetRepoBinding,
+  githubGetTaskDetail,
+  githubListAccounts,
+  githubListManagedWorktrees,
+  githubRecordManagedWorktree,
+  parseGitHubError,
+  type GitHubAccountSummary,
+  type GitHubManagedWorktreeRecord,
+  type GitHubRepoBinding,
+  type GitHubTaskDetail,
+  type GitHubTaskItem,
+  type GitRemoteInfo,
+} from "../../platform/github";
+import { useActiveTask } from "../github/ActiveTaskContext";
+import type { ReviewCommentExcerpt } from "../github/github-evidence";
+import { githubExternalKey, type ParsedGitHubUrl } from "../github/github-url";
+import {
+  AGENT_RECORDS_CHANGED_EVENT,
+  generateAgentRecordId,
+  listAgentTasks,
+  saveAgentTask,
+} from "./agents/agent-storage";
+import type { AgentTaskRecord, GitHubExternalRef } from "./agents/agent-types";
+import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
+import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
+import { CodeStartWorkModal } from "./github/CodeStartWorkModal";
+import { CodeTaskDetail } from "./github/CodeTaskDetail";
+import { CodeTasksPanel } from "./github/CodeTasksPanel";
+import "./github/code-tasks.css";
 import "./code-review.css";
 
 const compactFoldersKey = "nodalstudio:code-review:compact-folders";
@@ -136,7 +174,7 @@ function firstSavedProject(
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
 type CodeSearchProps = { searchAnchor?: RefObject<HTMLButtonElement | null> };
-type ProjectView = "changes" | "files" | "search" | "comments" | "extensions";
+type ProjectView = "tasks" | "changes" | "files" | "search" | "comments" | "extensions";
 type NavigatorView = "projects" | ProjectView;
 type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
@@ -226,8 +264,32 @@ interface CodeFileOpenProps {
   onConsumeFileOpenRequest?: (request: CodeFileOpenRequest) => void;
 }
 
+interface CodeGitHubTasksProps {
+  offlineMode?: boolean;
+  gitNetworkCliAvailable?: boolean;
+  pendingTaskUrl?: ParsedGitHubUrl | null;
+  onConsumePendingTaskUrl?: () => void;
+  onOpenGitHubSettings?: () => void;
+  onSendGitHubTaskToAgent?: (payload: {
+    prompt: string;
+    notice?: string;
+    taskId?: string;
+    taskRevision?: number;
+    interactionMode?: "develop" | "review";
+  }) => void;
+  externalModalRequest?: {
+    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree";
+    task?: AgentTaskRecord;
+    nonce: number;
+  } | null;
+  onConsumeExternalModalRequest?: () => void;
+  onOpenExternalUrl?: (url: string) => void;
+}
+
 export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest,
+  offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
+  externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
@@ -239,7 +301,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   codeTableLinks?: readonly CodeTableLink[];
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
-} & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps) {
+} & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
   const [layoutStore] = useState(createCodeReviewStore);
@@ -277,6 +339,16 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   if (fileOpenRequest !== prevFileOpenRequest) {
     setPrevFileOpenRequest(fileOpenRequest);
     if (fileOpenRequest) setShowProjects(false);
+  }
+  const [prevPendingTaskUrl, setPrevPendingTaskUrl] = useState(pendingTaskUrl);
+  if (pendingTaskUrl !== prevPendingTaskUrl) {
+    setPrevPendingTaskUrl(pendingTaskUrl);
+    if (pendingTaskUrl) setShowProjects(false);
+  }
+  const [prevExternalModalRequest, setPrevExternalModalRequest] = useState(externalModalRequest);
+  if (externalModalRequest !== prevExternalModalRequest) {
+    setPrevExternalModalRequest(externalModalRequest);
+    if (externalModalRequest) setShowProjects(false);
   }
   const [worktreeFocus, setWorktreeFocus] = useState<string>();
   const worktreeSwitch = useMutation({
@@ -601,6 +673,15 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
         activeDatabaseSourceId={activeDatabaseSourceId} codeTableLinks={codeTableLinks}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         onSendToAgent={onSendToAgent}
+        offlineMode={offlineMode}
+        gitNetworkCliAvailable={gitNetworkCliAvailable}
+        pendingTaskUrl={pendingTaskUrl}
+        onConsumePendingTaskUrl={onConsumePendingTaskUrl}
+        onOpenGitHubSettings={onOpenGitHubSettings}
+        onSendGitHubTaskToAgent={onSendGitHubTaskToAgent}
+        externalModalRequest={externalModalRequest}
+        onConsumeExternalModalRequest={onConsumeExternalModalRequest}
+        onOpenExternalUrl={onOpenExternalUrl}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
       : <ScratchReview api={api} panel={panel} choose={choose} hasSavedProjects={Boolean(savedProjects?.length)}
         openProjectList={openProjectList} focusProjectsFilter={focusProjectsFilter}
@@ -966,7 +1047,9 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest, onSendToAgent }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & {
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, fileOpenRequest, onConsumeFileOpenRequest, onSendToAgent,
+  offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
+  externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
   layoutStore: CodeReviewStore;
   refreshRef: RefObject<(() => void) | undefined>;
@@ -1077,10 +1160,15 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const view = projectsPanel && showProjects ? "projects" : projectView;
   const [restoreSelection, setRestoreSelection] = useState<{ paths: readonly string[]; anchor: string }>();
   const indexRowAction = useRef<HTMLButtonElement>(null);
+  const [selectedGitHubTask, setSelectedGitHubTask] = useState<{
+    item: GitHubTaskItem;
+    binding: GitHubRepoBinding | null;
+  } | null>(null);
   const setView = useCallback((next: NavigatorView) => {
     setRestoreSelection(undefined);
     setShowProjects(next === "projects");
     if (next !== "projects") setSelectedView(next);
+    if (next !== "tasks") setSelectedGitHubTask(null);
   }, [setShowProjects]);
   const [tabState, setTabState] = useState<CodeTabState | undefined>(() => {
     if (remembered?.tabState) return remembered.tabState;
@@ -1862,6 +1950,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const open = (path: string, mode?: ReadingMode, comparison?: CodeChangeComparison | null, options?: { preview?: boolean }) => {
     definitionVersion.current += 1;
     setDefinitionDialog(undefined);
+    setSelectedGitHubTask(null);
     if (mode) setReadingMode(path, mode);
     if (comparison !== undefined) selectComparison(path, comparison);
     closedTabs.current = closedTabs.current.filter((closed) => closed !== path);
@@ -2757,10 +2846,520 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     [projectLineComments, projectReviewNotes],
   );
 
+  const { activeTask, tasks: activeContextTasks, selectTask } = useActiveTask();
+  const [localPendingTaskUrl, setLocalPendingTaskUrl] = useState<ParsedGitHubUrl | null>(null);
+  const [projectAgentTasks, setProjectAgentTasks] = useState<AgentTaskRecord[]>([]);
+  const [managedWorktrees, setManagedWorktrees] = useState<GitHubManagedWorktreeRecord[]>([]);
+  const [githubAccounts, setGithubAccounts] = useState<GitHubAccountSummary[]>([]);
+  const [repoBinding, setRepoBinding] = useState<GitHubRepoBinding | null>(null);
+  const [gitRemotes, setGitRemotes] = useState<GitRemoteInfo[]>([]);
+  const [startWorkDetail, setStartWorkDetail] = useState<GitHubTaskDetail | null>(null);
+  const [draftPrModalState, setDraftPrModalState] = useState<{
+    owner: string;
+    repo: string;
+    host: string;
+    remoteName?: string;
+    accountId?: string | null;
+    accountLogin?: string | null;
+    defaultBaseBranch?: string;
+    defaultHeadBranch?: string;
+    task?: AgentTaskRecord | null;
+    detail?: GitHubTaskDetail | null;
+  } | null>(null);
+  const [reviewSummaryModalState, setReviewSummaryModalState] = useState<{
+    detail: GitHubTaskDetail;
+    localHeadSha?: string | null;
+    task?: AgentTaskRecord | null;
+    accountId?: string | null;
+  } | null>(null);
+
+  const [githubMetaLoadedProjectId, setGithubMetaLoadedProjectId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let activeLoad = true;
+    void Promise.all([
+      listAgentTasks(project.key).catch(() => [] as AgentTaskRecord[]),
+      githubListManagedWorktrees(project.key).catch(() => [] as GitHubManagedWorktreeRecord[]),
+      githubListAccounts().catch(() => [] as GitHubAccountSummary[]),
+      githubGetRepoBinding(project.key).catch(() => null),
+      codeReviewListGitRemotes(project.id).catch(() => [] as GitRemoteInfo[]),
+    ]).then(([tasks, wts, accounts, binding, remotes]) => {
+      if (!activeLoad) return;
+      setProjectAgentTasks(tasks);
+      setManagedWorktrees(wts);
+      setGithubAccounts(accounts);
+      setRepoBinding(binding);
+      setGitRemotes(remotes.filter((r) => r.isGithubLike && Boolean(r.host) && Boolean(r.owner) && Boolean(r.repo)));
+      setGithubMetaLoadedProjectId(project.id);
+    });
+    const onAgentRecordsChanged = () => {
+      void Promise.all([
+        listAgentTasks(project.key).catch(() => [] as AgentTaskRecord[]),
+        githubListManagedWorktrees(project.key).catch(() => [] as GitHubManagedWorktreeRecord[]),
+      ]).then(([tasks, wts]) => {
+        if (!activeLoad) return;
+        setProjectAgentTasks(tasks);
+        setManagedWorktrees(wts);
+      });
+    };
+    const onGitHubAccountsChanged = () => {
+      void githubListAccounts()
+        .then((accounts) => {
+          if (activeLoad) setGithubAccounts(accounts);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(AGENT_RECORDS_CHANGED_EVENT, onAgentRecordsChanged);
+    window.addEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, onGitHubAccountsChanged);
+    return () => {
+      activeLoad = false;
+      window.removeEventListener(AGENT_RECORDS_CHANGED_EVENT, onAgentRecordsChanged);
+      window.removeEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, onGitHubAccountsChanged);
+    };
+  }, [project.id, project.key]);
+
+  const currentWorktreePath = useMemo(
+    () => git?.worktrees?.find((wt) => wt.current)?.path ?? null,
+    [git?.worktrees],
+  );
+
+  const effectiveTaskAccountId = selectedGitHubTask?.binding?.accountId ?? repoBinding?.accountId ?? null;
+
+  const findLocalTaskForRef = useCallback(
+    (ref: { host: string; owner: string; repo: string; kind: GitHubTaskItem["kind"]; number: number }): AgentTaskRecord | null => {
+      const key = githubExternalKey(ref.host, ref.owner, ref.repo, ref.kind, ref.number);
+      const pool = activeContextTasks.length > 0 ? activeContextTasks : projectAgentTasks;
+      return (
+        pool.find((task) => {
+          const ext = task.externalRef;
+          if (!ext || ext.provider !== "github") return false;
+          return githubExternalKey(ext.host, ext.owner, ext.repo, ext.kind, ext.number) === key;
+        }) ?? null
+      );
+    },
+    [activeContextTasks, projectAgentTasks],
+  );
+
+  const findManagedWorktreeForRef = useCallback(
+    (ref: { host: string; owner: string; repo: string; kind: GitHubTaskItem["kind"]; number: number }): GitHubManagedWorktreeRecord | null => {
+      const key = githubExternalKey(ref.host, ref.owner, ref.repo, ref.kind, ref.number).toLowerCase();
+      return managedWorktrees.find((wt) => wt.externalKey.toLowerCase() === key) ?? null;
+    },
+    [managedWorktrees],
+  );
+
+  const resolveAccountLogin = useCallback(
+    (accountId: string | null | undefined, host: string): string | null => {
+      if (accountId) {
+        const byId = githubAccounts.find((acc) => acc.id === accountId);
+        if (byId) return byId.login;
+      }
+      const byHost = githubAccounts.find((acc) => acc.host.toLowerCase() === host.toLowerCase());
+      return byHost?.login ?? githubAccounts[0]?.login ?? null;
+    },
+    [githubAccounts],
+  );
+
+  const collectLocalLineComments = useCallback((): ReviewCommentExcerpt[] => {
+    const keys = branchReviewKey && branchReviewKey !== project.key
+      ? [branchReviewKey, project.key]
+      : [project.key];
+    const seen = new Set<string>();
+    const collected: ReviewCommentExcerpt[] = [];
+    for (const key of keys) {
+      const byPath = listProjectLineComments(key);
+      for (const filePath of Object.keys(byPath)) {
+        const openComments = loadLineComments(key, filePath, false);
+        for (const comment of openComments) {
+          if (seen.has(comment.id)) continue;
+          seen.add(comment.id);
+          collected.push({ path: filePath, line: comment.line, text: comment.text });
+        }
+      }
+    }
+    return collected;
+  }, [branchReviewKey, project.key]);
+
+  const effectivePendingTaskUrl = localPendingTaskUrl ?? pendingTaskUrl ?? null;
+  const handleConsumePendingTaskUrl = useCallback(() => {
+    if (localPendingTaskUrl) {
+      setLocalPendingTaskUrl(null);
+    } else {
+      onConsumePendingTaskUrl?.();
+    }
+  }, [localPendingTaskUrl, onConsumePendingTaskUrl]);
+
+  const activatePendingTaskUrl = useEffectEvent(() => {
+    setView("tasks");
+    setSidebarOpen(true);
+  });
+  useEffect(() => {
+    if (!pendingTaskUrl) return;
+    const frame = requestAnimationFrame(() => activatePendingTaskUrl());
+    return () => cancelAnimationFrame(frame);
+  }, [pendingTaskUrl]);
+
+  const handleCleanWorktree = useCallback(async (worktreePath: string) => {
+    if (!worktreePath) return;
+    try {
+      const report = await codeReviewInspectWorktreeSafety(project.id, worktreePath);
+      if (report.isPrimary) return;
+      let force = false;
+      if (report.exists && !report.safeToRemove) {
+        const confirmed = window.confirm(
+          t("codeReview.tasks.cleanWorktreeConfirmDirty", {
+            dirty: report.dirtyFiles,
+            untracked: report.untrackedFiles,
+            unpushed: report.unpushedCommits,
+          }),
+        );
+        if (!confirmed) return;
+        force = true;
+      }
+      if (report.exists) {
+        await codeReviewRemoveManagedWorktree(project.id, worktreePath, force);
+      }
+      await githubDeleteManagedWorktreeRecord(project.key, worktreePath);
+      setManagedWorktrees((prev) => prev.filter((wt) => wt.worktreePath !== worktreePath));
+      setNotice(t("codeReview.tasks.cleanWorktreeDone"));
+      refreshChanges();
+    } catch (err) {
+      setNotice(parseGitHubError(err).message);
+    }
+  }, [project.id, project.key, refreshChanges, t]);
+
+  const openDraftPrForDetail = useCallback((detail: GitHubTaskDetail) => {
+    const localTask = findLocalTaskForRef(detail.item);
+    const matchingRemote = gitRemotes.find(
+      (r) =>
+        r.host?.toLowerCase() === detail.item.host.toLowerCase() &&
+        r.owner?.toLowerCase() === detail.item.owner.toLowerCase() &&
+        r.repo?.toLowerCase() === detail.item.repo.toLowerCase(),
+    );
+    const accountId = selectedGitHubTask?.binding?.accountId ?? repoBinding?.accountId ?? null;
+    setDraftPrModalState({
+      owner: detail.item.owner,
+      repo: detail.item.repo,
+      host: detail.item.host,
+      remoteName: matchingRemote?.name ?? selectedGitHubTask?.binding?.remoteName ?? repoBinding?.remoteName ?? "origin",
+      accountId,
+      accountLogin: resolveAccountLogin(accountId, detail.item.host),
+      defaultBaseBranch: detail.item.baseRef ?? "main",
+      defaultHeadBranch: git?.branch ?? detail.item.headRef ?? "",
+      task: localTask ?? activeTask,
+      detail,
+    });
+  }, [activeTask, findLocalTaskForRef, git?.branch, gitRemotes, repoBinding?.accountId, repoBinding?.remoteName, resolveAccountLogin, selectedGitHubTask?.binding?.accountId, selectedGitHubTask?.binding?.remoteName]);
+
+  const openDraftPrForTask = useCallback((task: AgentTaskRecord) => {
+    const ext = task.externalRef;
+    const fallbackRemote = gitRemotes.find((r) => r.name === "origin") ?? gitRemotes[0];
+    const host = ext?.host ?? repoBinding?.host ?? fallbackRemote?.host;
+    const owner = ext?.owner ?? repoBinding?.owner ?? fallbackRemote?.owner;
+    const repo = ext?.repo ?? repoBinding?.repo ?? fallbackRemote?.repo;
+    if (!host || !owner || !repo) return;
+    const matchingRemote = gitRemotes.find(
+      (r) =>
+        r.host?.toLowerCase() === host.toLowerCase() &&
+        r.owner?.toLowerCase() === owner.toLowerCase() &&
+        r.repo?.toLowerCase() === repo.toLowerCase(),
+    );
+    const accountId = repoBinding?.accountId ?? null;
+    setDraftPrModalState({
+      owner,
+      repo,
+      host,
+      remoteName: matchingRemote?.name ?? repoBinding?.remoteName ?? "origin",
+      accountId,
+      accountLogin: resolveAccountLogin(accountId, host),
+      defaultBaseBranch: "main",
+      defaultHeadBranch: git?.branch ?? "",
+      task,
+      detail: null,
+    });
+  }, [git?.branch, gitRemotes, repoBinding?.accountId, repoBinding?.host, repoBinding?.owner, repoBinding?.remoteName, repoBinding?.repo, resolveAccountLogin]);
+
+  const openReviewSummaryForDetail = useCallback((detail: GitHubTaskDetail) => {
+    const localTask = findLocalTaskForRef(detail.item) ?? activeTask;
+    setReviewSummaryModalState({
+      detail,
+      localHeadSha: localTask?.externalRef?.headSha ?? git?.head ?? null,
+      task: localTask,
+      accountId: effectiveTaskAccountId,
+    });
+  }, [activeTask, effectiveTaskAccountId, findLocalTaskForRef, git?.head]);
+
+  const openReviewSummaryForTask = useCallback(async (task: AgentTaskRecord) => {
+    const ext = task.externalRef;
+    if (!ext) return;
+    const accountId = repoBinding?.accountId ?? null;
+    try {
+      const detail = await githubGetTaskDetail({
+        host: ext.host,
+        owner: ext.owner,
+        repo: ext.repo,
+        kind: ext.kind,
+        number: ext.number,
+        accountId,
+      });
+      setReviewSummaryModalState({
+        detail,
+        localHeadSha: ext.headSha ?? git?.head ?? null,
+        task,
+        accountId,
+      });
+    } catch {
+      const fallbackDetail: GitHubTaskDetail = {
+        item: {
+          kind: ext.kind,
+          number: ext.number,
+          title: task.title.replace(/^#\d+\s+/, "") || `#${ext.number}`,
+          state: "open",
+          isDraft: false,
+          author: "",
+          authorAssociation: "NONE",
+          assignees: [],
+          requestedReviewers: [],
+          checkState: null,
+          linkedPrNumbers: ext.linkedPrNumber ? [ext.linkedPrNumber] : [],
+          updatedAt: task.updatedAt,
+          url: ext.url,
+          baseRef: null,
+          headRef: null,
+          baseSha: ext.baseSha ?? null,
+          headSha: ext.headSha ?? null,
+          isFork: false,
+          repoId: ext.repoId,
+          host: ext.host,
+          owner: ext.owner,
+          repo: ext.repo,
+        },
+        body: task.goal,
+        hasHiddenHtmlComments: false,
+        comments: [],
+        checks: [],
+        linkedPrs: [],
+        fetchedAt: new Date().toISOString(),
+        fromCache: true,
+      };
+      setReviewSummaryModalState({
+        detail: fallbackDetail,
+        localHeadSha: ext.headSha ?? git?.head ?? null,
+        task,
+        accountId,
+      });
+    }
+  }, [git?.head, repoBinding?.accountId]);
+
+  const handleContinueTaskWork = useCallback((task: AgentTaskRecord) => {
+    selectTask(task);
+    if (task.deviceWorktreePath && onSwitchWorktree && task.deviceWorktreePath !== currentWorktreePath) {
+      onSwitchWorktree(task.deviceWorktreePath);
+    } else if (canCompare) {
+      setView("changes");
+      setSelectedGitHubTask(null);
+    }
+  }, [canCompare, currentWorktreePath, onSwitchWorktree, selectTask, setView]);
+
+  const handleReviewPrInCode = useCallback(async (detail: GitHubTaskDetail) => {
+    const { item } = detail;
+    const remoteName = selectedGitHubTask?.binding?.remoteName ?? repoBinding?.remoteName ?? "origin";
+    let targetSha = item.headSha;
+    let createdWorktreePath: string | null = null;
+    let createdHeadSha: string | null = targetSha;
+
+    try {
+      let wt: Awaited<ReturnType<typeof codeReviewCreateManagedWorktree>> | null = null;
+      try {
+        wt = await codeReviewCreateManagedWorktree(project.id, {
+          detached: true,
+          targetSha: targetSha ?? undefined,
+          baseRef: item.baseRef ?? undefined,
+          worktreeName: `pr-${item.number}-review`,
+        });
+      } catch (firstErr) {
+        if (!offlineMode && gitNetworkCliAvailable !== false) {
+          try {
+            await codeReviewGitFetchRef(project.id, remoteName, `pull/${item.number}/head`);
+            targetSha = item.headSha || "FETCH_HEAD";
+            wt = await codeReviewCreateManagedWorktree(project.id, {
+              detached: true,
+              targetSha,
+              baseRef: item.baseRef ?? undefined,
+              worktreeName: `pr-${item.number}-review`,
+            });
+          } catch {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (wt) {
+        createdWorktreePath = wt.path;
+        createdHeadSha = wt.head ?? targetSha;
+        const now = new Date().toISOString();
+        const externalKey = githubExternalKey(item.host, item.owner, item.repo, "pr", item.number);
+        await githubRecordManagedWorktree({
+          repoKey: project.key,
+          externalKey,
+          worktreePath: wt.path,
+          branch: wt.branch,
+          purpose: "review",
+          headSha: createdHeadSha,
+          updatedAt: now,
+        });
+        void githubListManagedWorktrees(project.key).then(setManagedWorktrees).catch(() => {});
+      }
+
+      const now = new Date().toISOString();
+      const existing = findLocalTaskForRef(item);
+      const externalRef: GitHubExternalRef = {
+        provider: "github",
+        host: item.host,
+        repoId: item.repoId,
+        owner: item.owner,
+        repo: item.repo,
+        kind: "pr",
+        number: item.number,
+        url: item.url,
+        baseSha: item.baseSha,
+        headSha: createdHeadSha ?? item.headSha,
+        linkedPrNumber: item.number,
+        linkedPrUrl: item.url,
+      };
+
+      const task: AgentTaskRecord = existing
+        ? {
+            ...existing,
+            deviceWorktreePath: createdWorktreePath ?? existing.deviceWorktreePath,
+            baseCommit: item.baseSha ?? existing.baseCommit,
+            targetCommit: createdHeadSha ?? item.headSha ?? existing.targetCommit,
+            externalRef,
+            interactionMode: "review",
+            stage: existing.stage === "done" ? "review" : existing.stage,
+            revision: existing.revision + 1,
+            updatedAt: now,
+          }
+        : {
+            id: generateAgentRecordId("task"),
+            repoKey: project.key,
+            title: `#${item.number} ${item.title}`,
+            goal: detail.body.trim() || item.title,
+            acceptanceCriteria: "",
+            stage: "review",
+            revision: 1,
+            deviceWorktreePath: createdWorktreePath,
+            baseCommit: item.baseSha,
+            targetCommit: createdHeadSha ?? item.headSha,
+            isWorktreeSnapshot: false,
+            diffFingerprint: null,
+            contextPaths: [],
+            externalRef,
+            interactionMode: "review",
+            attachedEvidence: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+      await saveAgentTask(task);
+      selectTask(task);
+      if (createdWorktreePath && onSwitchWorktree && createdWorktreePath !== currentWorktreePath) {
+        onSwitchWorktree(createdWorktreePath);
+      }
+      if (canCompare) {
+        setView("changes");
+      }
+      setSelectedGitHubTask(null);
+    } catch (err) {
+      setNotice(parseGitHubError(err).message);
+    }
+  }, [canCompare, currentWorktreePath, findLocalTaskForRef, gitNetworkCliAvailable, offlineMode, onSwitchWorktree, project.id, project.key, repoBinding?.remoteName, selectedGitHubTask?.binding?.remoteName, selectTask, setView]);
+
+  const handleSendTaskToAgent = useCallback((prompt: string, mode: "develop" | "review", detail: GitHubTaskDetail) => {
+    const localTask = findLocalTaskForRef(detail.item);
+    const noticeText = `#${detail.item.number} ${detail.item.title}`;
+    if (onSendGitHubTaskToAgent) {
+      onSendGitHubTaskToAgent({
+        prompt,
+        notice: noticeText,
+        taskId: localTask?.id,
+        taskRevision: localTask?.revision,
+        interactionMode: mode,
+      });
+    } else {
+      onSendToAgent?.(prompt, noticeText);
+    }
+  }, [findLocalTaskForRef, onSendGitHubTaskToAgent, onSendToAgent]);
+
+  const lastExternalModalNonceRef = useRef<number | null>(null);
+  const processExternalModalRequest = useEffectEvent((request: NonNullable<CodeGitHubTasksProps["externalModalRequest"]>) => {
+    if (lastExternalModalNonceRef.current === request.nonce) return;
+    lastExternalModalNonceRef.current = request.nonce;
+    const { kind, task } = request;
+    const ext = task?.externalRef;
+    if (kind === "changes") {
+      if (canCompare) setView("changes");
+      setSidebarOpen(true);
+      setSelectedGitHubTask(null);
+    } else if (kind === "brief" && task && ext) {
+      setView("tasks");
+      setSidebarOpen(true);
+      const synthesized: GitHubTaskItem = {
+        kind: ext.kind,
+        number: ext.number,
+        title: task.title.replace(/^#\d+\s+/, "") || `#${ext.number}`,
+        state: "open",
+        isDraft: false,
+        author: "",
+        authorAssociation: "NONE",
+        assignees: [],
+        requestedReviewers: [],
+        checkState: null,
+        linkedPrNumbers: ext.linkedPrNumber ? [ext.linkedPrNumber] : [],
+        updatedAt: task.updatedAt,
+        url: ext.url,
+        baseRef: null,
+        headRef: null,
+        baseSha: ext.baseSha ?? null,
+        headSha: ext.headSha ?? null,
+        isFork: false,
+        repoId: ext.repoId,
+        host: ext.host,
+        owner: ext.owner,
+        repo: ext.repo,
+      };
+      setSelectedGitHubTask({ item: synthesized, binding: repoBinding });
+    } else if (kind === "draftPr" && task) {
+      openDraftPrForTask(task);
+    } else if (kind === "reviewSummary" && task) {
+      void openReviewSummaryForTask(task);
+    } else if (kind === "cleanWorktree" && task) {
+      const wtPath = task.deviceWorktreePath
+        ?? (ext ? findManagedWorktreeForRef(ext)?.worktreePath : undefined);
+      if (wtPath) {
+        void handleCleanWorktree(wtPath);
+      }
+    }
+    onConsumeExternalModalRequest?.();
+  });
+
+  useEffect(() => {
+    if (!externalModalRequest) return;
+    const needsMeta = externalModalRequest.kind === "draftPr"
+      || externalModalRequest.kind === "reviewSummary"
+      || externalModalRequest.kind === "cleanWorktree";
+    if (needsMeta && (githubMetaLoadedProjectId !== project.id || changes.isPending)) return;
+    const frame = requestAnimationFrame(() => processExternalModalRequest(externalModalRequest));
+    return () => cancelAnimationFrame(frame);
+  }, [changes.isPending, externalModalRequest, githubMetaLoadedProjectId, project.id]);
+
   const refreshButton = <IconButton icon="refresh" className="code-review-tool" label={t(changesBusy ? "codeReview.refreshing" : "codeReview.refresh")}
     disabled={changesBusy} aria-busy={changesBusy || undefined} onClick={refreshProject} />;
   const viewLabels = {
     projects: t("codeReview.projects.title"),
+    tasks: t("codeReview.tasks.nav"),
     files: t("codeReview.files"), search: t("codeReview.searchResults"),
     changes: t("codeReview.changesLabel"), comments: t("codeReview.commentsPanel.title"),
     extensions: t("codeReview.extensions.title"),
@@ -2770,6 +3369,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   activitiesAvailable.push({ view: "files", icon: "documents" });
   if (canSearchContent) activitiesAvailable.push({ view: "search", icon: "search" });
   if (canCompare) activitiesAvailable.push({ view: "changes", icon: "git" });
+  activitiesAvailable.push({ view: "tasks", icon: "taskCheck" });
   activitiesAvailable.push({ view: "comments", icon: "comment" });
   if (extensionsApi) activitiesAvailable.push({ view: "extensions", icon: "extensions" });
   const activityNavigation = useNavigationReorder("code", "vertical", activitiesAvailable.map(({ view }) => view));
@@ -2837,6 +3437,28 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           aria-keyshortcuts={view === "files" && pasteFinderFiles ? "Meta+V" : undefined}
           onKeyDown={receiveFinderPaste} onPaste={receiveFinderPaste}>
           {view === "projects" ? projectsPanel
+          : view === "tasks" ? <CodeTasksPanel
+            projectId={project.id}
+            repoKey={project.key}
+            offlineMode={offlineMode}
+            selectedTaskRef={selectedGitHubTask ? {
+              kind: selectedGitHubTask.item.kind,
+              number: selectedGitHubTask.item.number,
+              host: selectedGitHubTask.item.host,
+              owner: selectedGitHubTask.item.owner,
+              repo: selectedGitHubTask.item.repo,
+            } : null}
+            pendingUrlRef={effectivePendingTaskUrl}
+            onConsumePendingUrl={handleConsumePendingTaskUrl}
+            onSelectTask={(item, binding) => {
+              setSelectedGitHubTask({ item, binding });
+              if (binding) setRepoBinding(binding);
+            }}
+            onOpenSettings={() => onOpenGitHubSettings?.()}
+            onOpenExternalUrl={onOpenExternalUrl}
+            onCleanWorktree={(worktreePath) => {
+              void handleCleanWorktree(worktreePath);
+            }} />
           : view === "comments" ? <CodeReviewCommentsPanel
             reviewKey={commentsReviewKey}
             reviewNotes={projectReviewNotes}
@@ -2899,6 +3521,28 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 disabled={changesBusy || worktreeBusy} onClick={refreshChanges} />}
             </div>
           </header>
+          {view === "changes" && activeTask?.externalRef && activeTask.repoKey === project.key && (
+            <div className="code-tasks-header" role="region" aria-label={t("activeTask.label")}>
+              <span className="code-tasks-header-title" title={activeTask.title}>
+                <ActionIcon name={activeTask.externalRef.kind === "pr" ? "pullRequest" : "issueOpen"} />
+                <span>{`#${activeTask.externalRef.number}`}</span>
+              </span>
+              <div className="code-tasks-header-actions">
+                {activeTask.externalRef.kind === "issue" && !activeTask.externalRef.linkedPrNumber && (
+                  <Button size="small" variant="ghost" onClick={() => openDraftPrForTask(activeTask)}>
+                    <ActionIcon name="pullRequest" />
+                    <span>{t("activeTask.publishPr")}</span>
+                  </Button>
+                )}
+                {activeTask.externalRef.kind === "pr" && (
+                  <Button size="small" variant="ghost" onClick={() => { void openReviewSummaryForTask(activeTask); }}>
+                    <ActionIcon name="taskCheck" />
+                    <span>{t("activeTask.reviewSummary")}</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
           {view === "changes" && modernChanges && <CodeChangesNavigation view={branchView ? "branch" : "local"} branch={branch} head={git?.head}
             localCount={allScoped.length} localLimited={Boolean(changes.data?.localLimited)} previous={historical} onView={selectChangesView}
             worktrees={worktrees} worktreeBusy={worktreeBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending}
@@ -2996,6 +3640,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </aside>
         {rail}
         <div className="code-review-detail" ref={detail}>
+          {selectedGitHubTask ? (
+            <CodeTaskDetail
+              projectId={project.id}
+              repoKey={project.key}
+              item={selectedGitHubTask.item}
+              accountId={effectiveTaskAccountId}
+              existingLocalTask={findLocalTaskForRef(selectedGitHubTask.item)}
+              managedWorktree={findManagedWorktreeForRef(selectedGitHubTask.item)}
+              onBackToFiles={() => setSelectedGitHubTask(null)}
+              onStartWork={(detailData) => setStartWorkDetail(detailData)}
+              onContinueWork={(task) => handleContinueTaskWork(task)}
+              onReviewPrInCode={(detailData) => { void handleReviewPrInCode(detailData); }}
+              onSendToAgent={handleSendTaskToAgent}
+              onOpenDraftPr={openDraftPrForDetail}
+              onOpenReviewSummary={openReviewSummaryForDetail}
+              onOpenExternalUrl={onOpenExternalUrl}
+              onCleanWorktree={(worktreePath) => { void handleCleanWorktree(worktreePath); }}
+            />
+          ) : <>
           <header className="code-review-editor-bar" ref={toolbar} tabIndex={-1}>
             {!sidebarOpen && <div className="code-review-header-actions">{refreshButton}{choose}</div>}
             {returnPoints.length > 0 && <IconButton icon="chevronLeft" className="code-review-tool" label={t("codeReview.definitionBack")} onClick={back} />}
@@ -3109,6 +3772,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 actions={view === "changes" || !sidebarOpen ? <Button onClick={browseFiles}>{t("codeReview.browseFiles")}</Button> : undefined} />
               {renderOutline()}
             </div>{renderDock()}<div className="code-review-reading-status">{renderStatus()}<span>{baseline}</span></div></>}
+          </>}
           <div className="code-review-announcement" role="status">{notice && <p>{notice}</p>}</div>
         </div>
       </>}
@@ -3160,6 +3824,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         open(path, "source");
       }}
       onHit={(path, match) => void locateSearchHit(path, match)}
+      onOpenGitHubUrl={(ref) => {
+        setQuickOpen(undefined);
+        setLocalPendingTaskUrl(ref);
+        setView("tasks");
+        setSidebarOpen(true);
+      }}
       onFind={quickOpen?.findInFile ? () => {
         requestAnimationFrame(() => {
           if (readerRef.current) readerRef.current.openFind();
@@ -3205,6 +3875,61 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     </ModalSurface>}
     {definitionDialog && definitionDialog.point.key === active && <CodeDefinitionPicker targets={definitionDialog.targets}
       onOpen={(target) => visitDefinition(target, definitionDialog.point)} onDismiss={() => setDefinitionDialog(undefined)} />}
+    {startWorkDetail && (
+      <CodeStartWorkModal
+        projectId={project.id}
+        repoKey={project.key}
+        detail={startWorkDetail}
+        accountId={effectiveTaskAccountId}
+        viewerLogin={resolveAccountLogin(effectiveTaskAccountId, startWorkDetail.item.host)}
+        branchPattern={selectedGitHubTask?.binding?.branchPattern ?? repoBinding?.branchPattern ?? null}
+        defaultBaseBranch={startWorkDetail.item.baseRef ?? git?.branch ?? "main"}
+        existingLocalTask={findLocalTaskForRef(startWorkDetail.item)}
+        onStarted={(task, worktreePath) => {
+          setStartWorkDetail(null);
+          selectTask(task);
+          void githubListManagedWorktrees(project.key).then(setManagedWorktrees).catch(() => {});
+          if (onSwitchWorktree && worktreePath && worktreePath !== currentWorktreePath) {
+            onSwitchWorktree(worktreePath);
+          }
+        }}
+        onDismiss={() => setStartWorkDetail(null)}
+      />
+    )}
+    {draftPrModalState && (
+      <CodeDraftPrModal
+        projectId={project.id}
+        repoKey={project.key}
+        owner={draftPrModalState.owner}
+        repo={draftPrModalState.repo}
+        host={draftPrModalState.host}
+        remoteName={draftPrModalState.remoteName}
+        accountId={draftPrModalState.accountId}
+        accountLogin={draftPrModalState.accountLogin}
+        defaultBaseBranch={draftPrModalState.defaultBaseBranch}
+        defaultHeadBranch={draftPrModalState.defaultHeadBranch}
+        task={draftPrModalState.task}
+        detail={draftPrModalState.detail}
+        gitNetworkCliAvailable={gitNetworkCliAvailable}
+        onOpenExternalUrl={onOpenExternalUrl}
+        onPublished={(_result, updatedTask) => {
+          if (updatedTask) selectTask(updatedTask);
+        }}
+        onDismiss={() => setDraftPrModalState(null)}
+      />
+    )}
+    {reviewSummaryModalState && (
+      <CodeReviewSummaryModal
+        detail={reviewSummaryModalState.detail}
+        localHeadSha={reviewSummaryModalState.localHeadSha}
+        localComments={collectLocalLineComments()}
+        modelEvidenceMarkdown={reviewSummaryModalState.task?.attachedEvidence?.modelMigrationMarkdown ?? null}
+        initialTestSummary={reviewSummaryModalState.task?.attachedEvidence?.testSummary ?? null}
+        accountId={reviewSummaryModalState.accountId}
+        onOpenExternalUrl={onOpenExternalUrl}
+        onDismiss={() => setReviewSummaryModalState(null)}
+      />
+    )}
   </>;
 }
 

@@ -1,9 +1,12 @@
 import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n, type Translate } from "../i18n";
+import { Button } from "../design-system/Button";
 import { OperationFeedback } from "./OperationFeedback";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { DatabaseSnapshot, NodalStudioPlatform, RuntimeInfo, SchemaChangeSet, SchemaOperation } from "../platform";
 import type { RiskLevel } from "../platform/types";
+import { useActiveTask } from "./github/ActiveTaskContext";
+import { buildModelMigrationEvidenceMarkdown } from "./github/github-evidence";
 import { changeLabel, operationProperties, propertyLabel, propertyValue } from "./schema-change-details";
 import { useComparisonSnapshot, type SnapshotState } from "./use-comparison-snapshot";
 
@@ -118,6 +121,12 @@ function OperationDetail({ operation, before, after }: { operation: SchemaOperat
 
 export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runtimeKind }: SchemaChangesPanelProps) {
   const { t: bt } = useI18n();
+  const { activeTask, attachModelEvidence } = useActiveTask();
+  const [evidenceNotice, setEvidenceNotice] = useState<string | null>(null);
+  const evidenceTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    window.clearTimeout(evidenceTimerRef.current);
+  }, []);
   const before = useComparisonSnapshot(changeSet.beforeSnapshotId, currentSnapshot, platform, runtimeKind);
   const after = useComparisonSnapshot(changeSet.afterSnapshotId, currentSnapshot, platform, runtimeKind);
   const [search, setSearch] = useState("");
@@ -140,11 +149,40 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
   const selected = visible.find(({ index }) => index === selectedIndex) ?? visible[0];
   function resetPage() { setPage(0); setSelectedIndex(undefined); }
   function goToPage(nextPage: number) { setPage(nextPage); setSelectedIndex(undefined); }
+  function handleExportMigrationEvidence() {
+    const markdown = buildModelMigrationEvidenceMarkdown({
+      dialect: currentSnapshot.database.databaseType,
+      databaseVersion: currentSnapshot.database.version,
+      changeSet,
+    });
+    void navigator.clipboard?.writeText(markdown).catch(() => undefined);
+    window.clearTimeout(evidenceTimerRef.current);
+    if (activeTask?.externalRef) {
+      const label = `${currentSnapshot.database.name} (${operations.length})`;
+      void attachModelEvidence(markdown, label);
+      setEvidenceNotice(bt("model.migrationEvidenceAttached", { number: activeTask.externalRef.number }));
+    } else {
+      setEvidenceNotice(bt("model.migrationEvidenceCopied"));
+    }
+    evidenceTimerRef.current = window.setTimeout(() => {
+      setEvidenceNotice(null);
+    }, 3000);
+  }
 
   return (
     <section className="schema-changes-panel" aria-label={bt("business.schemaComparison")}>
       <header className="diff-header">
-        <h2>{operations.length} {bt(operations.length === 1 ? "business.structuralChange" : "business.structuralChanges")}</h2>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+          <h2>{operations.length} {bt(operations.length === 1 ? "business.structuralChange" : "business.structuralChanges")}</h2>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <Button size="small" variant="ghost" onClick={handleExportMigrationEvidence}>
+              {activeTask?.externalRef
+                ? bt("model.attachMigrationEvidence", { number: activeTask.externalRef.number })
+                : bt("model.copyMigrationEvidence")}
+            </Button>
+            {evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}
+          </div>
+        </div>
         <p>{bt("business.changesAreReadFrom")} <strong>{bt("business.beforeAfterDetail")}</strong>{bt("businessExtra.addedAndRemovedObjectsFollowThisDirectionRegardlessOfCapture")}</p>
         <div className="diff-direction" aria-label={bt("business.comparisonDirection")}>
           <SnapshotContext label={bt("business.beforeDetail")} id={changeSet.beforeSnapshotId} state={before} runtimeKind={runtimeKind} />

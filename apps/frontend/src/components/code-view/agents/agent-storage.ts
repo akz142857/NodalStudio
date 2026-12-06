@@ -262,7 +262,17 @@ export async function listAgentTasks(repoKey: string): Promise<AgentTaskRecord[]
   for (const record of records) {
     try {
       const item = JSON.parse(record.payloadJson) as AgentTaskRecord;
-      if (item && typeof item.id === "string") parsed.push(item);
+      if (item && typeof item.id === "string") {
+        if (record.externalRefJson && !item.externalRef) {
+          try {
+            const ref = JSON.parse(record.externalRefJson) as AgentTaskRecord["externalRef"];
+            if (ref && ref.provider === "github") item.externalRef = ref;
+          } catch {
+            // Ignore malformed external_ref_json.
+          }
+        }
+        parsed.push(item);
+      }
     } catch {
       // Ignore malformed rows.
     }
@@ -286,12 +296,18 @@ export async function saveAgentTask(task: AgentTaskRecord): Promise<void> {
     notifyAgentRecordsChanged();
     return;
   }
+  const externalRefJson = next.externalRef === undefined
+    ? undefined
+    : next.externalRef === null
+      ? ""
+      : JSON.stringify(next.externalRef);
   await upsertWorkspaceRecord({
     entityType: "agent_task",
     scopeKey: next.repoKey,
     recordKey: next.id,
     status: next.stage === "done" ? "resolved" : "open",
     payloadJson: JSON.stringify(next),
+    externalRefJson,
   });
   notifyAgentRecordsChanged();
 }
