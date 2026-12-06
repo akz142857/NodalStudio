@@ -684,7 +684,8 @@ impl Project {
     }
 
     pub(super) fn directory(&self) -> Result<Repository, String> {
-        Repository::open_directory(&self.root, Some(&self.folder.identity))
+        self.folder
+            .open_directory(&self.root)
             .map(|(directory, _)| directory)
     }
 

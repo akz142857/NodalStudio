@@ -66,6 +66,15 @@ impl ProjectFolderIdentity {
         }
     }
 
+    pub(super) fn open_directory(&self, root: &Path) -> Result<(Repository, Self), String> {
+        let (directory, identity) = Repository::open_directory(root, None)?;
+        let current = Self::from_directory(&directory, identity);
+        if !self.matches(&current) {
+            return Err("The repository folder changed. Choose it again.".into());
+        }
+        Ok((directory, current))
+    }
+
     fn matches(&self, current: &Self) -> bool {
         if let Some(volume_uuid) = self.volume_uuid {
             current.volume_uuid == Some(volume_uuid)
@@ -74,17 +83,25 @@ impl ProjectFolderIdentity {
             self.identity == current.identity
         }
     }
+
+    fn is_legacy_same_inode(&self, current: &Self) -> bool {
+        self.volume_uuid.is_none()
+            && current.volume_uuid.is_some()
+            && self.identity.has_same_inode(&current.identity)
+    }
 }
 
 impl SavedProject {
     pub(super) fn open_directory(&self) -> Result<(Repository, ProjectFolderIdentity), String> {
-        let (directory, identity) =
-            Repository::open_directory(&self.root, None).map_err(|_| PROJECT_UNAVAILABLE)?;
-        let current = ProjectFolderIdentity::from_directory(&directory, identity);
-        if !self.folder.matches(&current) {
-            return Err(PROJECT_UNAVAILABLE.into());
-        }
-        Ok((directory, current))
+        self.folder
+            .open_directory(&self.root)
+            .map_err(|_| PROJECT_UNAVAILABLE.into())
+    }
+
+    fn matches_confirmed_legacy(&self, root: &Path, folder: &ProjectFolderIdentity) -> bool {
+        self.folder.is_legacy_same_inode(folder)
+            && crate::file_access::normalize_path(&self.root)
+                == crate::file_access::normalize_path(root)
     }
 }
 
@@ -292,7 +309,12 @@ impl ProjectCatalog {
         let existing = self
             .projects
             .iter()
-            .position(|entry| entry.folder.matches(folder));
+            .position(|entry| entry.folder.matches(folder))
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .position(|entry| entry.matches_confirmed_legacy(root, folder))
+            });
         let position = if let Some(id) = relocating {
             let position = self.position(id)?;
             if existing.is_some_and(|existing| existing != position) {
@@ -313,8 +335,10 @@ impl ProjectCatalog {
             },
             |position| {
                 let mut entry = self.projects.remove(position);
+                let same_folder =
+                    entry.folder.matches(folder) || entry.matches_confirmed_legacy(root, folder);
                 entry.root = root.to_path_buf();
-                if !entry.folder.matches(folder) {
+                if !same_folder {
                     review_key.clone_into(&mut entry.review_key);
                 }
                 entry.folder.clone_from(folder);
@@ -527,6 +551,36 @@ mod tests {
         let legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
         assert!(legacy.get(saved.id).unwrap().open_directory().is_err());
 
+        let mut relocated_legacy: ProjectCatalog =
+            serde_json::from_value(serialized.clone()).unwrap();
+        let relocated = relocated_legacy
+            .register(root.path(), &folder, "new-review", Some(saved.id))
+            .unwrap();
+        assert_eq!(relocated.id, saved.id);
+        assert_eq!(relocated.review_key, "original-review");
+        assert_eq!(relocated.folder.volume_uuid, folder.volume_uuid);
+        assert_eq!(relocated_legacy.list().len(), 1);
+
+        let mut readded_legacy: ProjectCatalog =
+            serde_json::from_value(serialized.clone()).unwrap();
+        let readded = readded_legacy
+            .register(root.path(), &folder, "new-review", None)
+            .unwrap();
+        assert_eq!(readded.id, saved.id);
+        assert_eq!(readded.review_key, "original-review");
+        assert_eq!(readded.folder.volume_uuid, folder.volume_uuid);
+        assert_eq!(readded_legacy.list().len(), 1);
+
+        let other = tempfile::tempdir().unwrap();
+        let other_folder = folder_at(other.path());
+        let mut switched_legacy: ProjectCatalog =
+            serde_json::from_value(serialized.clone()).unwrap();
+        let switched = switched_legacy
+            .register(other.path(), &other_folder, "other-review", Some(saved.id))
+            .unwrap();
+        assert_eq!(switched.id, saved.id);
+        assert_eq!(switched.review_key, "other-review");
+
         serialized["projects"][0]["identity"][0] = serde_json::json!(original_device);
         let mut legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
         let (_, reopened) = legacy.get(saved.id).unwrap().open_directory().unwrap();
@@ -539,6 +593,12 @@ mod tests {
             folder.volume_uuid
         );
 
+        let mut changed_device_folder = folder.clone();
+        let mut folder_json = serde_json::to_value(&changed_device_folder).unwrap();
+        folder_json["identity"][0] = serde_json::json!(original_device ^ 1);
+        changed_device_folder = serde_json::from_value(folder_json).unwrap();
+        assert!(changed_device_folder.open_directory(root.path()).is_ok());
+
         serialized["projects"][0]["volume_uuid"] = serde_json::json!(Uuid::new_v4());
         let other_volume: ProjectCatalog = serde_json::from_value(serialized).unwrap();
         assert!(
@@ -546,6 +606,14 @@ mod tests {
                 .get(saved.id)
                 .unwrap()
                 .open_directory()
+                .is_err()
+        );
+        assert!(
+            other_volume
+                .get(saved.id)
+                .unwrap()
+                .folder
+                .open_directory(root.path())
                 .is_err()
         );
     }
