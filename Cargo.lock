@@ -2951,6 +2951,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
+name = "macos-fs"
+version = "1.7.14"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "macro_rules_attribute"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3234,6 +3241,7 @@ dependencies = [
  "hex",
  "ignore",
  "keyring",
+ "macos-fs",
  "mysql-adapter",
  "notify",
  "objc2",

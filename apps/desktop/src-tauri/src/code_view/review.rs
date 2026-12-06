@@ -35,7 +35,8 @@ use super::finder::clipboard_paths;
 #[cfg(target_os = "macos")]
 use super::finder::{FinderAction, FinderTarget, LocatedItem, PasteResult};
 use super::projects::{
-    PROJECT_UNAVAILABLE, ProjectCatalog, ProjectCatalogInfo, ProjectGroupAction, SavedProject,
+    PROJECT_UNAVAILABLE, ProjectCatalog, ProjectCatalogInfo, ProjectFolderIdentity,
+    ProjectGroupAction, SavedProject,
 };
 use super::review_index;
 use crate::file_access::{SelectionKind, pick_workspace_path_from};
@@ -155,7 +156,7 @@ pub(super) struct Project {
     info: ProjectInfo,
     pub(super) root: PathBuf,
     language_root: Option<PathBuf>,
-    identity: RootIdentity,
+    folder: ProjectFolderIdentity,
     changes: Mutex<ReviewChanges>,
     languages: Mutex<ProjectLanguages>,
     watcher: Mutex<ProjectWatcher>,
@@ -511,8 +512,7 @@ pub(super) fn open_scannable_project(
         let catalog = ProjectCatalog::load(file)?;
         catalog.get(project_id)?.clone()
     };
-    let (directory, _) = Repository::open_directory(&saved.root, Some(&saved.identity))
-        .map_err(|_| PROJECT_UNAVAILABLE)?;
+    let (directory, _) = saved.open_directory()?;
     let paths = super::file_index::FileIndex::new(saved.root)
         .snapshot()
         .paths;
@@ -540,13 +540,13 @@ impl ReviewSession {
             .clone();
         let current_root = current.root.canonicalize().map_err(|_| UNAVAILABLE)?;
         self.worktree_baselines.insert(
-            (current_root, current.identity.clone()),
+            (current_root, current.folder.identity.clone()),
             (current.info.key.clone(), baseline),
         );
         next.info.saved_project_id = current.info.saved_project_id;
         if let Some((key, baseline)) = self
             .worktree_baselines
-            .remove(&(next.root.clone(), next.identity.clone()))
+            .remove(&(next.root.clone(), next.folder.identity.clone()))
         {
             let changes = next.changes.get_mut().map_err(|_| UNAVAILABLE)?;
             next.info.key = key;
@@ -563,7 +563,7 @@ impl ReviewSession {
                 .retain(|_, grant| grant.load(Ordering::Relaxed));
             let grant = self
                 .language_grants
-                .entry((root.clone(), project.identity.clone()))
+                .entry((root.clone(), project.folder.identity.clone()))
                 .or_default();
             project.languages = Mutex::new(ProjectLanguages {
                 definitions: Arc::new(Definitions::with_grant(Arc::clone(grant))),
@@ -614,14 +614,19 @@ impl Project {
     }
 
     pub(super) fn open(root: PathBuf) -> Result<Self, String> {
-        Self::open_directory(root, None)
+        let (directory, identity) = Repository::open_directory(&root, None)?;
+        let folder = ProjectFolderIdentity::from_directory(&directory, identity);
+        Self::from_directory(root, &directory, folder)
     }
 
-    fn open_directory(root: PathBuf, identity: Option<&RootIdentity>) -> Result<Self, String> {
-        let (directory, identity) = Repository::open_directory(&root, identity)?;
+    fn from_directory(
+        root: PathBuf,
+        directory: &Repository,
+        folder: ProjectFolderIdentity,
+    ) -> Result<Self, String> {
         let (git, baseline) = match directory.dir.symlink_metadata(".git") {
             Err(err) if err.kind() == ErrorKind::NotFound => (GitState::Folder, GitHead::default()),
-            _ => match open_git(&directory, &root)
+            _ => match open_git(directory, &root)
                 .and_then(|repo| GitHead::load(&repo).map_err(|_| UNAVAILABLE.into()))
             {
                 Ok(head) if head.commit.is_some() => (GitState::Ready, head),
@@ -629,7 +634,7 @@ impl Project {
                 Err(_) => (GitState::Unavailable, GitHead::default()),
             },
         };
-        let key_data = serde_json::to_vec(&(&root, &identity)).map_err(|_| UNAVAILABLE)?;
+        let key_data = serde_json::to_vec(&(&root, &folder.identity)).map_err(|_| UNAVAILABLE)?;
         let language_root = if cfg!(feature = "mac-app-store") {
             None
         } else {
@@ -652,7 +657,7 @@ impl Project {
             info,
             root,
             language_root,
-            identity,
+            folder,
             changes: Mutex::new(ReviewChanges {
                 baseline,
                 ..ReviewChanges::default()
@@ -679,7 +684,8 @@ impl Project {
     }
 
     pub(super) fn directory(&self) -> Result<Repository, String> {
-        Repository::open_directory(&self.root, Some(&self.identity)).map(|(directory, _)| directory)
+        Repository::open_directory(&self.root, Some(&self.folder.identity))
+            .map(|(directory, _)| directory)
     }
 
     fn stop_watcher(&self) {
@@ -1863,7 +1869,7 @@ pub(crate) async fn choose_code_review_project(
         let project = Project::open(PathBuf::from(root))?;
         let saved = catalog.register(
             &project.root,
-            &project.identity,
+            &project.folder,
             &project.info.key,
             relocate_id,
         )?;
@@ -1927,8 +1933,7 @@ pub(crate) async fn code_review_finder_action(
         FinderTarget::Project { id } => {
             with_project_catalog(app.clone(), move |_, _, catalog| {
                 let saved = catalog.get(id)?;
-                let (directory, _) = Repository::open_directory(&saved.root, Some(&saved.identity))
-                    .map_err(|_| PROJECT_UNAVAILABLE)?;
+                let (directory, _) = saved.open_directory()?;
                 LocatedItem::locate(saved.root.clone(), directory, "", action)
             })
             .await?
@@ -2004,7 +2009,7 @@ pub(crate) async fn paste_code_review_projects(app: AppHandle) -> Result<PasteRe
         let mut result = PasteResult::default();
         for path in paths {
             if let Ok(project) = Project::open(path) {
-                catalog.register(&project.root, &project.identity, &project.info.key, None)?;
+                catalog.register(&project.root, &project.folder, &project.info.key, None)?;
                 result.added += 1;
             } else {
                 result.skipped += 1;
@@ -2030,9 +2035,10 @@ pub(crate) async fn open_saved_code_review_project(
         }) {
             return Ok(current);
         }
-        let project = Project::open_directory(saved.root.clone(), Some(&saved.identity))
+        let (directory, folder) = saved.open_directory()?;
+        let project = Project::from_directory(saved.root, &directory, folder)
             .map_err(|_| PROJECT_UNAVAILABLE)?;
-        catalog.select(id)?;
+        let saved = catalog.select(id, &project.folder)?;
         catalog.save(file)?;
         let mut session = state.0.lock().map_err(|_| UNAVAILABLE)?;
         Ok(session.activate(project.registered(saved)))
@@ -2140,7 +2146,7 @@ pub(crate) async fn switch_code_review_worktree(
         {
             return Err(UNAVAILABLE.into());
         }
-        if let Some(key) = catalog.review_key(&next.identity) {
+        if let Some(key) = catalog.review_key(&next.folder) {
             key.clone_into(&mut next.info.key);
         }
         state
