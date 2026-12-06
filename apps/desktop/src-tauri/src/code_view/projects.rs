@@ -83,7 +83,7 @@ impl ProjectFolderIdentity {
     pub(super) fn open_directory(&self, root: &Path) -> Result<(Repository, Self), String> {
         let (directory, identity) = Repository::open_directory(root, None)?;
         let current = Self::from_directory(&directory, identity);
-        if !self.matches(&current) {
+        if !self.matches(&current) && !self.is_legacy_same_inode(&current) {
             return Err("The repository folder changed. Choose it again.".into());
         }
         Ok((directory, current))
@@ -370,7 +370,7 @@ impl ProjectCatalog {
     ) -> Result<SavedProject, String> {
         let position = self.position(id)?;
         let saved = &mut self.projects[position];
-        if !saved.folder.matches(folder) {
+        if !saved.folder.matches(folder) && !saved.folder.is_legacy_same_inode(folder) {
             return Err(PROJECT_UNAVAILABLE.into());
         }
         saved.folder.clone_from(folder);
@@ -562,8 +562,23 @@ mod tests {
 
         let stale_legacy = serialized["projects"][0].as_object_mut().unwrap();
         stale_legacy.remove("volume_uuid");
-        let legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
-        assert!(legacy.get(saved.id).unwrap().open_directory().is_err());
+        let mut legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
+        let (_, upgraded) = legacy.get(saved.id).unwrap().open_directory().unwrap();
+        let upgraded_entry = legacy.select(saved.id, &upgraded).unwrap();
+        assert_eq!(upgraded_entry.review_key, "original-review");
+        assert_eq!(upgraded_entry.folder.volume_uuid, folder.volume_uuid);
+        assert_eq!(
+            legacy.get(saved.id).unwrap().folder.volume_uuid,
+            folder.volume_uuid
+        );
+
+        let mut wrong_inode_legacy = serialized.clone();
+        let original_inode = wrong_inode_legacy["projects"][0]["identity"][1]
+            .as_u64()
+            .unwrap();
+        wrong_inode_legacy["projects"][0]["identity"][1] = serde_json::json!(original_inode ^ 1);
+        let wrong_inode: ProjectCatalog = serde_json::from_value(wrong_inode_legacy).unwrap();
+        assert!(wrong_inode.get(saved.id).unwrap().open_directory().is_err());
 
         let mut relocated_legacy: ProjectCatalog =
             serde_json::from_value(serialized.clone()).unwrap();
