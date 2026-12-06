@@ -5713,7 +5713,6 @@ export const zhCN = {
   "codeReview.tasks.exportReviewSummary": "导出审查摘要",
   "codeReview.tasks.cleanWorktree": "清理工作区",
   "codeReview.tasks.backToFiles": "返回文件视图",
-  "codeReview.tasks.backToList": "返回任务列表",
   "codeReview.tasks.taskBrief": "任务简报",
   "codeReview.tasks.comments": "评论（{count}）",
   "codeReview.tasks.checks": "检查（{count}）",

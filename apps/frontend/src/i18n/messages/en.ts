@@ -5711,7 +5711,6 @@ export const en = {
   "codeReview.tasks.exportReviewSummary": "Export Review Summary",
   "codeReview.tasks.cleanWorktree": "Clean Worktree",
   "codeReview.tasks.backToFiles": "Back to Files",
-  "codeReview.tasks.backToList": "Back to Tasks",
   "codeReview.tasks.taskBrief": "Task Brief",
   "codeReview.tasks.comments": "Comments ({count})",
   "codeReview.tasks.checks": "Checks ({count})",

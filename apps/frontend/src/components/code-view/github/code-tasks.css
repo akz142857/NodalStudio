@@ -13,6 +13,7 @@
 
 /* Pixel-aligned with .code-review-header and .code-review-editor-bar */
 .code-tasks-header {
+  position: relative;
   box-sizing: border-box;
   display: flex;
   flex: 0 0 auto;
@@ -99,9 +100,9 @@
   }
 }
 
-/* Source & Account Popover (Apple HIG frosted panel) */
+/* Source & Account Popover (Apple HIG frosted panel anchored to header right edge) */
 .code-tasks-source-anchor {
-  position: relative;
+  position: static;
 }
 
 .code-tasks-source-dot {
@@ -117,12 +118,12 @@
 .code-tasks-source-popover {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
+  right: 6px;
   z-index: var(--ds-layer-popover);
   display: flex;
   flex-direction: column;
   gap: var(--ds-space-2);
-  width: min(244px, calc(100vw - 24px));
+  width: min(244px, calc(100% - 12px));
   padding: 10px;
   border: 1px solid var(--ds-border);
   border-radius: var(--ds-radius-group);
@@ -830,6 +831,7 @@
   padding-inline: 8px 10px;
   border-bottom: 1px solid var(--ds-separator);
   background: var(--ds-sidebar);
+  overflow: hidden;
 }
 
 .code-task-detail-topbar-left {
@@ -1186,6 +1188,12 @@
 .code-task-markdown.code-review-markdown-content :not(pre) > code {
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.code-task-markdown.code-review-markdown-content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 /* Apple System Settings-style Inset Grouped Lists (Checks & Linked PRs) */

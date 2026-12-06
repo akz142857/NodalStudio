@@ -1,11 +1,11 @@
 /* Unified Apple macOS HIG Motion System across Code, Agents, Terminal, Model, and Database.
-   Uses critically-damped deceleration curves, GPU-composited entrances, zero-lag resize guards,
-   and strict reduced-motion accessibility compliance. */
+   Strictly GPU-composited (opacity + transform only on safe surfaces, zero grid/layout reflows),
+   zero-lag resize guards, and full OS + in-app reduced-motion compliance. */
 
 @keyframes ds-panel-slide-right {
   from {
     opacity: 0;
-    transform: translateX(-10px);
+    transform: translateX(-6px);
   }
 
   to {
@@ -17,7 +17,7 @@
 @keyframes ds-panel-slide-left {
   from {
     opacity: 0;
-    transform: translateX(10px);
+    transform: translateX(6px);
   }
 
   to {
@@ -29,7 +29,7 @@
 @keyframes ds-panel-slide-up {
   from {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(8px);
   }
 
   to {
@@ -41,12 +41,22 @@
 @keyframes ds-panel-slide-down {
   from {
     opacity: 0;
-    transform: translateY(-6px);
+    transform: translateY(-5px);
   }
 
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes ds-content-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
   }
 }
 
@@ -98,16 +108,6 @@
   }
 }
 
-@keyframes ds-sheet-backdrop-enter {
-  from {
-    opacity: 0;
-  }
-
-  to {
-    opacity: 1;
-  }
-}
-
 @keyframes ds-sheet-center-enter {
   from {
     opacity: 0;
@@ -132,46 +132,28 @@
   }
 }
 
-@keyframes ds-window-enter {
-  from {
-    opacity: 0;
-    transform: scale(0.992);
-  }
-
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes ds-mode-reveal {
-  from {
-    opacity: 0.92;
-  }
-
-  to {
-    opacity: 1;
-  }
-}
-
 /* ── 1. Left Sidebars (Model, Database, Code, Agents, Terminal) ─────────── */
 .workspace > .sidebar:not([hidden]),
 .code-review-sidebar:not([hidden]),
 .agents-workspace-sidebar:not([hidden]),
 .ops-ssh-sidebar {
-  animation: ds-panel-slide-right var(--ds-motion-panel) var(--ds-ease-apple);
+  animation: ds-panel-slide-right var(--ds-motion-ui) var(--ds-ease-apple);
 }
 
 /* ── 2. Right Inspectors, Outlines & Details Drawers ────────────────────── */
 .workspace > .inspector:not([hidden]),
 .code-outline,
 .agents-workspace-right,
-.terminal-session-details,
-.code-task-detail {
-  animation: ds-panel-slide-left var(--ds-motion-panel) var(--ds-ease-apple);
+.terminal-session-details {
+  animation: ds-panel-slide-left var(--ds-motion-ui) var(--ds-ease-apple);
 }
 
-/* ── 3. Bottom Docks & Drawers (Code Dock, Embedded Panels) ─────────────── */
+/* Calm master-detail cross-fade (no jarring slide when clicking between tasks) */
+.code-task-detail {
+  animation: ds-content-fade var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+/* ── 3. Bottom Docks & Drawers ──────────────────────────────────────────── */
 .code-review-dock {
   animation: ds-panel-slide-up var(--ds-motion-panel) var(--ds-ease-apple);
 }
@@ -236,7 +218,7 @@
 .command-palette-backdrop,
 .agent-profile-drawer-backdrop,
 .code-quick-open-overlay {
-  animation: ds-sheet-backdrop-enter var(--ds-motion-ui) var(--ds-ease-out);
+  animation: ds-content-fade var(--ds-motion-ui) var(--ds-ease-out);
 }
 
 .code-task-modal {
@@ -255,30 +237,24 @@
   animation: ds-dialog-enter var(--ds-motion-window) var(--ds-ease-apple);
 }
 
+/* Full-window overlays use opacity-only fade so fixed child dialogs never shift containing block */
 .settings-page,
 .ddl-model-workspace {
-  animation: ds-window-enter var(--ds-motion-window) var(--ds-ease-apple);
-}
-
-/* Subtle calm workspace mode reveal */
-.agents-workspace:not([hidden]),
-.terminal-workspace:not([hidden]) {
-  animation: ds-mode-reveal var(--ds-motion-fast) var(--ds-ease-out);
+  animation: ds-content-fade var(--ds-motion-ui) var(--ds-ease-out);
 }
 
 /* ── 7. Zero-Lag Guard While Actively Drag-Resizing ─────────────────────── */
-.is-resizing-sidebar .workspace,
-.is-resizing-sidebar .code-review-workspace,
-.is-resizing-sidebar .agents-workspace-sidebar,
-.is-resizing-sidebar .ops-ssh-sidebar,
 .is-resizing-query-output .query-page .query-output {
   transition: none !important;
 }
 
 /* ── 8. Accessibility: Honor OS & App Reduced-Motion Settings ───────────── */
+:root[data-reduce-motion="true"] .query-page .query-output,
+:root[data-reduce-motion="true"] .query-collapse-icon {
+  transition: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .workspace,
-  .code-review-workspace,
   .query-page .query-output,
   .query-collapse-icon,
   .workspace > .sidebar,
@@ -287,10 +263,8 @@
   .code-outline,
   .code-review-dock,
   .code-task-detail,
-  .agents-workspace,
   .agents-workspace-sidebar,
   .agents-workspace-right,
-  .terminal-workspace,
   .ops-ssh-sidebar,
   .terminal-session-details,
   .active-task-bar,

@@ -54,11 +54,10 @@
   cursor: pointer;
   transition:
     background-color var(--ds-motion-fast) var(--ds-ease-out),
-    border-color var(--ds-motion-fast) var(--ds-ease-out),
-    transform var(--ds-motion-fast) var(--ds-ease-out);
+    border-color var(--ds-motion-fast) var(--ds-ease-out);
 }
 .ds-surface :where(button):hover:not(:disabled) { background: var(--ds-hover); }
-.ds-surface :where(button):active:not(:disabled) { background: var(--ds-selected-control); transform: scale(0.985); }
+.ds-surface :where(button):active:not(:disabled) { background: var(--ds-selected-control); }
 .ds-surface :where(button, input, select, textarea):disabled { opacity: .5; cursor: default; }
 .ds-surface .ds-primary { border-color: var(--ds-accent-fill); color: var(--ds-on-accent); background: var(--ds-accent-fill); }
 .ds-surface .ds-primary:hover:not(:disabled) { border-color: var(--ds-accent-hover); background: var(--ds-accent-hover); }
@@ -100,7 +99,8 @@
 }
 
 /* Explicit variants share the same surface contract and native button semantics. */
-.ds-surface .ds-button { display: inline-flex; align-items: center; justify-content: center; gap: var(--ds-space-2); height: auto; white-space: normal; overflow-wrap: anywhere; }
+.ds-surface .ds-button { display: inline-flex; align-items: center; justify-content: center; gap: var(--ds-space-2); height: auto; white-space: normal; overflow-wrap: anywhere; transition: background-color var(--ds-motion-fast) var(--ds-ease-out), border-color var(--ds-motion-fast) var(--ds-ease-out), transform var(--ds-motion-fast) var(--ds-ease-out); }
+.ds-surface .ds-button:active:not(:disabled) { transform: scale(0.98); }
 .ds-surface .ds-button[data-size="small"] { min-height: var(--ds-control-height-small); }
 .ds-surface .ds-button[data-variant="ghost"] { border-color: transparent; background: transparent; }
 .ds-surface .ds-button[data-variant="danger"] { color: var(--ds-danger); }

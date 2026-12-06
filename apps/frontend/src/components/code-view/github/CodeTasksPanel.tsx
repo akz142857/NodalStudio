@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
 import { useI18n } from "../../../i18n";
@@ -137,7 +138,7 @@ function formatRelativeTime(
   if (!iso) return "";
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return "";
-  const diffMs = Date.now() - parsed.getTime();
+  const diffMs = Math.max(0, Date.now() - parsed.getTime());
   if (diffMs < 60_000) return t("codeReview.tasks.relativeJustNow");
   const mins = Math.floor(diffMs / 60_000);
   if (mins < 60) return t("codeReview.tasks.relativeMinutes", { count: mins });
@@ -755,6 +756,8 @@ export function CodeTasksPanel({
 
   useEffect(() => {
     if (!rowMenu) return;
+    const firstItem = rowMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    firstItem?.focus();
     const handlePointerDown = (event: globalThis.MouseEvent) => {
       if (rowMenuRef.current && !rowMenuRef.current.contains(event.target as Node)) {
         setRowMenu(null);
@@ -775,6 +778,26 @@ export function CodeTasksPanel({
       window.removeEventListener("resize", handleDismiss);
     };
   }, [rowMenu]);
+
+  const handleRowMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const { key } = event;
+    if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
+    const itemsInMenu = rowMenuRef.current
+      ? [...rowMenuRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      : [];
+    if (itemsInMenu.length === 0) return;
+    event.preventDefault();
+    const currentIndex = itemsInMenu.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIndex =
+      key === "Home"
+        ? 0
+        : key === "End"
+          ? itemsInMenu.length - 1
+          : currentIndex < 0
+            ? 0
+            : (currentIndex + (key === "ArrowDown" ? 1 : -1) + itemsInMenu.length) % itemsInMenu.length;
+    itemsInMenu[nextIndex]?.focus();
+  };
 
   const copyPlainText = useCallback((value: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -1325,73 +1348,77 @@ export function CodeTasksPanel({
         )}
       </div>
 
-      {rowMenu && (
-        <div
-          ref={rowMenuRef}
-          className="code-tasks-context-menu"
-          role="menu"
-          aria-label={t("codeReview.tasks.rowMenuLabel")}
-          style={{ left: rowMenu.x, top: rowMenu.y }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="code-tasks-context-item"
-            onClick={() => {
-              openExternal(rowMenu.item.url);
-              setRowMenu(null);
-            }}
+      {rowMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={rowMenuRef}
+            className="code-tasks-context-menu ds-surface"
+            role="menu"
+            aria-label={t("codeReview.tasks.rowMenuLabel")}
+            style={{ left: rowMenu.x, top: rowMenu.y }}
+            onKeyDown={handleRowMenuKeyDown}
           >
-            <ActionIcon name="externalLink" />
-            <span>{t("codeReview.tasks.openOnGitHub")}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="code-tasks-context-item"
-            onClick={() => {
-              copyPlainText(rowMenu.item.url);
-              setRowMenu(null);
-            }}
-          >
-            <ActionIcon name="copy" />
-            <span>{t("codeReview.tasks.copyLink")}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="code-tasks-context-item"
-            onClick={() => {
-              copyPlainText(`#${rowMenu.item.number}`);
-              setRowMenu(null);
-            }}
-          >
-            <ActionIcon name="codeDocument" />
-            <span>{t("codeReview.tasks.copyNumber", { number: rowMenu.item.number })}</span>
-          </button>
-          {rowMenu.item.state !== "open" && rowMenu.worktree && onCleanWorktree && (
-            <>
-              <div className="code-tasks-context-sep" role="separator" />
-              <button
-                type="button"
-                role="menuitem"
-                className="code-tasks-context-item"
-                data-destructive="true"
-                onClick={() => {
-                  onCleanWorktree(
-                    rowMenu.worktree!.worktreePath,
-                    `#${rowMenu.item.number} ${rowMenu.item.title}`,
-                  );
-                  setRowMenu(null);
-                }}
-              >
-                <ActionIcon name="trash" />
-                <span>{t("codeReview.tasks.cleanWorktree")}</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
+            <button
+              type="button"
+              role="menuitem"
+              className="code-tasks-context-item"
+              onClick={() => {
+                openExternal(rowMenu.item.url);
+                setRowMenu(null);
+              }}
+            >
+              <ActionIcon name="externalLink" />
+              <span>{t("codeReview.tasks.openOnGitHub")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="code-tasks-context-item"
+              onClick={() => {
+                copyPlainText(rowMenu.item.url);
+                setRowMenu(null);
+              }}
+            >
+              <ActionIcon name="copy" />
+              <span>{t("codeReview.tasks.copyLink")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="code-tasks-context-item"
+              onClick={() => {
+                copyPlainText(`#${rowMenu.item.number}`);
+                setRowMenu(null);
+              }}
+            >
+              <ActionIcon name="codeDocument" />
+              <span>{t("codeReview.tasks.copyNumber", { number: rowMenu.item.number })}</span>
+            </button>
+            {rowMenu.item.state !== "open" && rowMenu.worktree && onCleanWorktree && (
+              <>
+                <div className="code-tasks-context-sep" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-tasks-context-item"
+                  data-destructive="true"
+                  onClick={() => {
+                    onCleanWorktree(
+                      rowMenu.worktree!.worktreePath,
+                      `#${rowMenu.item.number} ${rowMenu.item.title}`,
+                    );
+                    setRowMenu(null);
+                  }}
+                >
+                  <ActionIcon name="trash" />
+                  <span>{t("codeReview.tasks.cleanWorktree")}</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
 
       {fetchedAt && !error && !offlineMode && !isNotConnected && !isNoRemote && (
         <footer className="code-tasks-footer-meta">

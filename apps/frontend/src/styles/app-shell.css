@@ -775,11 +775,6 @@
   grid-template-columns:
     minmax(0, var(--left-sidebar-width, 322px)) 1px minmax(240px, 1fr) 1px
     minmax(0, var(--right-sidebar-width, 280px));
-  transition: grid-template-columns var(--ds-motion-panel) var(--ds-ease-apple);
-}
-
-.workspace[data-code-workspace] {
-  transition: none;
 }
 @container app-shell (max-width: 930px) {
   .workspace {

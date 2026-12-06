@@ -308,8 +308,7 @@ export function CodeTaskDetail({
             size="small"
             variant="ghost"
             className="code-task-detail-back-btn"
-            aria-label={t("codeReview.tasks.backToList")}
-            title={t("codeReview.tasks.backToList")}
+            title={t("codeReview.tasks.backToFiles")}
             onClick={onBackToFiles}
           >
             <ActionIcon name="chevronLeft" />
