@@ -41,6 +41,8 @@ struct Binding {
     id: Uuid,
     root: String,
     root_identity: RootIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_uuid: Option<Uuid>,
     directories: Vec<String>,
     connection: String,
 }
@@ -318,7 +320,17 @@ fn project_summary(
 }
 
 fn open_repository(binding: &Binding) -> Result<Repository, String> {
-    Repository::open(Path::new(&binding.root), Some(&binding.root_identity)).map(|(repo, _)| repo)
+    let (repository, identity) = Repository::open(Path::new(&binding.root), None)?;
+    let matches = if let Some(volume_uuid) = binding.volume_uuid {
+        repository.volume_uuid() == Some(volume_uuid)
+            && binding.root_identity.has_same_inode(&identity)
+    } else {
+        binding.root_identity == identity
+    };
+    if !matches {
+        return Err("The repository folder changed. Choose it again.".into());
+    }
+    Ok(repository)
 }
 
 #[tauri::command]
@@ -365,10 +377,12 @@ pub(super) async fn choose_code_view_project(
         repository
             .validate_roots(&directories)
             .map_err(|_| "A selected SQL directory is missing, ignored, or inaccessible.")?;
+        let volume_uuid = repository.volume_uuid();
         Ok::<_, String>(Binding {
             id: Uuid::new_v4(),
             root,
             root_identity,
+            volume_uuid,
             directories,
             connection,
         })

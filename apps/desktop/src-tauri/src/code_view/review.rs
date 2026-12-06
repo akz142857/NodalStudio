@@ -26,9 +26,9 @@ use super::definition::{
     warmup_sources,
 };
 use super::files::{
-    MAX_FILE_BYTES, NewEntryKind, Repository, RootIdentity, create_review_entry,
-    delete_review_entry, move_review_entry, open_nested_directory, read_nested, read_review_media,
-    rename_review_entry, review_relative_path,
+    MAX_FILE_BYTES, NewEntryKind, Repository, create_review_entry, delete_review_entry,
+    move_review_entry, open_nested_directory, read_nested, read_review_media, rename_review_entry,
+    review_relative_path,
 };
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 use super::finder::clipboard_paths;
@@ -36,7 +36,7 @@ use super::finder::clipboard_paths;
 use super::finder::{FinderAction, FinderTarget, LocatedItem, PasteResult};
 use super::projects::{
     PROJECT_UNAVAILABLE, ProjectCatalog, ProjectCatalogInfo, ProjectFolderIdentity,
-    ProjectGroupAction, SavedProject,
+    ProjectGroupAction, SavedProject, StableFolderKey,
 };
 use super::review_index;
 use crate::file_access::{SelectionKind, pick_workspace_path_from};
@@ -148,8 +148,8 @@ pub(crate) async fn reset_local_data(app: &AppHandle, review: &ReviewState) {
 #[derive(Default)]
 struct ReviewSession {
     project: Option<Arc<Project>>,
-    worktree_baselines: HashMap<(PathBuf, RootIdentity), (String, GitHead)>,
-    language_grants: HashMap<(PathBuf, RootIdentity), Arc<AtomicBool>>,
+    worktree_baselines: HashMap<(PathBuf, StableFolderKey), (String, GitHead)>,
+    language_grants: HashMap<(PathBuf, StableFolderKey), Arc<AtomicBool>>,
 }
 
 pub(super) struct Project {
@@ -540,13 +540,13 @@ impl ReviewSession {
             .clone();
         let current_root = current.root.canonicalize().map_err(|_| UNAVAILABLE)?;
         self.worktree_baselines.insert(
-            (current_root, current.folder.identity.clone()),
+            (current_root, current.folder.stable_key()),
             (current.info.key.clone(), baseline),
         );
         next.info.saved_project_id = current.info.saved_project_id;
         if let Some((key, baseline)) = self
             .worktree_baselines
-            .remove(&(next.root.clone(), next.folder.identity.clone()))
+            .remove(&(next.root.clone(), next.folder.stable_key()))
         {
             let changes = next.changes.get_mut().map_err(|_| UNAVAILABLE)?;
             next.info.key = key;
@@ -563,7 +563,7 @@ impl ReviewSession {
                 .retain(|_, grant| grant.load(Ordering::Relaxed));
             let grant = self
                 .language_grants
-                .entry((root.clone(), project.folder.identity.clone()))
+                .entry((root.clone(), project.folder.stable_key()))
                 .or_default();
             project.languages = Mutex::new(ProjectLanguages {
                 definitions: Arc::new(Definitions::with_grant(Arc::clone(grant))),
@@ -634,7 +634,13 @@ impl Project {
                 Err(_) => (GitState::Unavailable, GitHead::default()),
             },
         };
-        let key_data = serde_json::to_vec(&(&root, &folder.identity)).map_err(|_| UNAVAILABLE)?;
+        let key_data = match folder.stable_key() {
+            StableFolderKey::VolumeInode(volume_uuid, inode) => {
+                serde_json::to_vec(&(&root, volume_uuid, inode))
+            }
+            StableFolderKey::DeviceInode(identity) => serde_json::to_vec(&(&root, identity)),
+        }
+        .map_err(|_| UNAVAILABLE)?;
         let language_root = if cfg!(feature = "mac-app-store") {
             None
         } else {
@@ -3959,5 +3965,22 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == "main.rs")
         );
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+    #[test]
+    fn macos_keeps_project_key_stable_when_only_device_number_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let (directory, identity) = Repository::open_directory(&root, None).unwrap();
+        let folder = ProjectFolderIdentity::from_directory(&directory, identity);
+        let mut mutated_json = serde_json::to_value(&folder).unwrap();
+        let original_device = mutated_json["identity"][0].as_u64().unwrap();
+        mutated_json["identity"][0] = serde_json::json!(original_device ^ 1);
+        let mutated_folder: ProjectFolderIdentity = serde_json::from_value(mutated_json).unwrap();
+
+        let original = Project::from_directory(root.clone(), &directory, folder).unwrap();
+        let after_reboot = Project::from_directory(root, &directory, mutated_folder).unwrap();
+        assert_eq!(original.info.key, after_reboot.info.key);
     }
 }

@@ -229,11 +229,12 @@ fn a_stable_coverage_gap_does_not_invalidate_the_index() {
     let root = repository();
     fs::write(root.path().join("sql/report.sql"), "SELECT id FROM orders").unwrap();
     fs::write(root.path().join("sql/unreadable.sql"), [0xFF]).unwrap();
-    let (_, root_identity) = Repository::open(root.path(), None).unwrap();
+    let (repository, root_identity) = Repository::open(root.path(), None).unwrap();
     let binding = Binding {
         id: Uuid::new_v4(),
         root: root.path().to_str().unwrap().into(),
         root_identity,
+        volume_uuid: repository.volume_uuid(),
         directories: vec!["sql".into()],
         connection: String::new(),
     };
@@ -264,6 +265,7 @@ async fn scans_a_local_working_tree_against_a_captured_mysql_database() {
         id: Uuid::new_v4(),
         root,
         root_identity,
+        volume_uuid: project.volume_uuid(),
         directories: vec!["queries".into(), "migrations".into()],
         connection: connection_identity(&profile),
     };

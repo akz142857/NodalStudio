@@ -53,9 +53,15 @@ pub(super) struct SavedProject {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct ProjectFolderIdentity {
-    pub(super) identity: RootIdentity,
+    identity: RootIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume_uuid: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StableFolderKey {
+    VolumeInode(Uuid, u64),
+    DeviceInode(RootIdentity),
 }
 
 impl ProjectFolderIdentity {
@@ -63,6 +69,14 @@ impl ProjectFolderIdentity {
         Self {
             identity,
             volume_uuid: directory.volume_uuid(),
+        }
+    }
+
+    pub(super) fn stable_key(&self) -> StableFolderKey {
+        if let Some(volume_uuid) = self.volume_uuid {
+            StableFolderKey::VolumeInode(volume_uuid, self.identity.inode())
+        } else {
+            StableFolderKey::DeviceInode(self.identity.clone())
         }
     }
 
@@ -597,6 +611,7 @@ mod tests {
         let mut folder_json = serde_json::to_value(&changed_device_folder).unwrap();
         folder_json["identity"][0] = serde_json::json!(original_device ^ 1);
         changed_device_folder = serde_json::from_value(folder_json).unwrap();
+        assert_eq!(changed_device_folder.stable_key(), folder.stable_key());
         assert!(changed_device_folder.open_directory(root.path()).is_ok());
 
         serialized["projects"][0]["volume_uuid"] = serde_json::json!(Uuid::new_v4());

@@ -13,10 +13,14 @@ pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024;
 pub(super) const MAX_DIRECTORY_DEPTH: usize = 24;
 const MAX_ENTRIES: usize = 8_000;
 
-#[derive(Clone, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub(super) struct RootIdentity(u64, u64);
 
 impl RootIdentity {
+    pub(super) fn inode(&self) -> u64 {
+        self.1
+    }
+
     pub(super) fn has_same_inode(&self, other: &Self) -> bool {
         self.1 == other.1
     }
