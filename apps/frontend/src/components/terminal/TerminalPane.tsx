@@ -246,6 +246,12 @@ export function TerminalPane({
     terminalRef.current?.clear();
     onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode: undefined });
   }, [stopCopyMode]);
+  const resetTerminal = useCallback(() => {
+    stopCopyMode(false);
+    commandHistoryRef.current?.clear();
+    terminalRef.current?.reset();
+    onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode: undefined });
+  }, [stopCopyMode]);
 
   useEffect(() => {
     hostActionsRef.current = hostActions;
@@ -1193,9 +1199,16 @@ export function TerminalPane({
   const menuCodeFile = paneMenu?.codeFile;
   const commandActions = paneMenu?.commandActions;
   const copyModeApple = usesAppleKeyboard();
+  const menuShortcut = (macBinding: string, otherBinding: string) => (
+    <kbd className="schema-menu-shortcut" aria-hidden="true">
+      {formatCommandShortcut(copyModeApple ? macBinding : otherBinding, copyModeApple)}
+    </kbd>
+  );
   const paneMenuActions: SchemaObjectMenuAction[] = [
     {
       label: t("terminal.paneMenu.copy"),
+      leading: <ActionIcon name="copy" />,
+      trailing: menuShortcut("Mod+C", "Ctrl+Shift+C"),
       disabled: !paneMenu?.selection,
       run: () => copyText(paneMenu?.selection),
     },
@@ -1206,29 +1219,40 @@ export function TerminalPane({
         if (paneMenu.selection) sendOutputToAgent(paneMenu.selection, "selection");
       },
     }] : []),
-    ...(menuPath ? [{ label: t("terminal.paneMenu.copyPath"), run: () => copyText(menuPath.path) }] : []),
+    ...(menuPath ? [{
+      label: t("terminal.paneMenu.copyPath"),
+      leading: <ActionIcon name="copy" />,
+      run: () => copyText(menuPath.path),
+    }] : []),
     ...(menuPath?.line === undefined ? [] : [{
       label: t("terminal.paneMenu.copyLocation"),
+      leading: <ActionIcon name="copy" />,
       run: () => copyText(`${menuPath.path}:${menuPath.line}${menuPath.column === undefined ? "" : `:${menuPath.column}`}`),
     }]),
     ...(paneMenu?.canResolveCodeFile ? [{
       label: t("terminal.paneMenu.openInCode"),
+      leading: <ActionIcon name="codeDocument" />,
       disabled: !menuCodeFile || !codeNavigation,
       run: () => { if (menuCodeFile) codeNavigation?.open(menuCodeFile); },
     }] : []),
     {
       label: t("terminal.paneMenu.paste"),
+      leading: <ActionIcon name="paste" />,
+      trailing: menuShortcut("Mod+V", "Ctrl+Shift+V"),
       disabled: inputPaused,
       run: pasteFromClipboard,
     },
     {
       label: t("terminal.paneMenu.selectAll"),
+      leading: <ActionIcon name="selectAll" />,
+      trailing: menuShortcut("Mod+A", "Ctrl+Shift+A"),
       run: () => terminalRef.current?.selectAll(),
     },
     ...(canSendOutOfBandInterrupt
       ? [
           {
             label: t("terminal.sandbox.sendInterrupt"),
+            leading: <ActionIcon name="stop" />,
             separatorBefore: true,
             run: handleSendInterrupt,
           },
@@ -1236,17 +1260,38 @@ export function TerminalPane({
       : []),
     {
       label: t("terminal.find"),
+      leading: <ActionIcon name="search" />,
+      trailing: menuShortcut("Mod+F", "Ctrl+Shift+F"),
       separatorBefore: !canSendOutOfBandInterrupt,
       run: () => onSearchOpenChange(pane.paneId, true),
     },
     ...(!paneMenu?.canStartCopyMode ? [] : [{
       label: t("terminal.copyMode.title"),
+      leading: <ActionIcon name="keyboard" />,
       run: () => startCopyMode(false),
     }]),
     ...(commandActions && (commandActions.previous || commandActions.next || commandActions.copy) ? [
-      { label: t("terminal.paneMenu.previousCommand"), disabled: !commandActions.previous, run: () => commandHistoryRef.current?.navigate(-1), separatorBefore: true },
-      { label: t("terminal.paneMenu.nextCommand"), disabled: !commandActions.next, run: () => commandHistoryRef.current?.navigate(1) },
-      { label: t("terminal.paneMenu.copyCommandOutput"), disabled: !commandActions.copy, run: () => copyText(commandHistoryRef.current?.copyLastOutput()) },
+      {
+        label: t("terminal.paneMenu.previousCommand"),
+        leading: <ActionIcon name="chevronUp" />,
+        trailing: menuShortcut("Mod+Shift+ArrowUp", "Ctrl+Shift+ArrowUp"),
+        disabled: !commandActions.previous,
+        run: () => commandHistoryRef.current?.navigate(-1),
+        separatorBefore: true,
+      },
+      {
+        label: t("terminal.paneMenu.nextCommand"),
+        leading: <ActionIcon name="chevronDown" />,
+        trailing: menuShortcut("Mod+Shift+ArrowDown", "Ctrl+Shift+ArrowDown"),
+        disabled: !commandActions.next,
+        run: () => commandHistoryRef.current?.navigate(1),
+      },
+      {
+        label: t("terminal.paneMenu.copyCommandOutput"),
+        leading: <ActionIcon name="copy" />,
+        disabled: !commandActions.copy,
+        run: () => copyText(commandHistoryRef.current?.copyLastOutput()),
+      },
       ...(onSendToAgent ? [{
         label: t("terminal.paneMenu.sendCommandOutputToAgent"),
         leading: <ActionIcon name="ai" />,
@@ -1258,28 +1303,51 @@ export function TerminalPane({
       }] : []),
     ] : []),
     {
-      label: t("terminal.paneMenu.clear"),
-      run: clearTerminal,
-    },
-    {
       label: t("terminal.menu.splitRight"),
+      leading: <ActionIcon name="splitRight" />,
+      trailing: menuShortcut("Mod+D", "Ctrl+Shift+D"),
       separatorBefore: true,
       run: () => hostActions.onSplit(pane.paneId, "right"),
     },
     {
       label: t("terminal.menu.splitDown"),
+      leading: <ActionIcon name="splitDown" />,
+      trailing: menuShortcut("Mod+Shift+D", "Ctrl+Shift+E"),
       run: () => hostActions.onSplit(pane.paneId, "down"),
     },
     ...(isSplit
       ? [
           {
             label: t(isZoomed ? "terminal.paneMenu.restorePane" : "terminal.paneMenu.maximizePane"),
+            leading: <ActionIcon name={isZoomed ? "collapse" : "expand"} />,
+            trailing: copyModeApple ? undefined : menuShortcut("Ctrl+Shift+Enter", "Ctrl+Shift+Enter"),
             run: () => hostActions.onToggleZoom(pane.paneId),
           },
         ]
       : []),
     {
+      label: t("terminal.menu.changeTitle"),
+      leading: <ActionIcon name="edit" />,
+      trailing: menuShortcut("Mod+R", "Ctrl+Shift+R"),
+      separatorBefore: true,
+      run: () => hostActions.onRenameActiveTab(),
+    },
+    {
+      label: t("terminal.paneMenu.clear"),
+      leading: <ActionIcon name="eraser" />,
+      trailing: menuShortcut("Mod+K", "Ctrl+Shift+K"),
+      run: clearTerminal,
+    },
+    {
+      label: t("terminal.paneMenu.reset"),
+      leading: <ActionIcon name="reset" />,
+      run: resetTerminal,
+    },
+    {
       label: t("terminal.paneMenu.closePane"),
+      leading: <ActionIcon name="close" />,
+      trailing: menuShortcut("Mod+W", "Ctrl+Shift+W"),
+      danger: true,
       separatorBefore: true,
       run: () => onClosePane(pane.paneId),
     },
@@ -1507,6 +1575,7 @@ export function TerminalPane({
 
       {paneMenu && visible && isActive && (
         <SchemaObjectMenu
+          className="terminal-pane-menu"
           x={paneMenu.x}
           y={paneMenu.y}
           name={t("terminal.title")}

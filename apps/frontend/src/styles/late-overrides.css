@@ -187,9 +187,25 @@
   height: 14px;
   display: block;
 }
+.schema-object-menu .schema-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.schema-object-menu .schema-menu-shortcut {
+  flex: none;
+  margin-inline-start: 16px;
+  color: var(--ds-tertiary);
+  font-family: var(--ds-font-ui);
+  font-size: var(--ds-text-caption);
+  letter-spacing: 0.02em;
+}
 .schema-object-menu > button:hover:not(:disabled) .schema-menu-leading,
 .schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-leading {
   opacity: 1;
+}
+.schema-object-menu > button:hover:not(:disabled) .schema-menu-shortcut,
+.schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-shortcut {
+  color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent);
 }
 .schema-object-menu > button[data-danger="true"] {
   color: var(--ds-danger);

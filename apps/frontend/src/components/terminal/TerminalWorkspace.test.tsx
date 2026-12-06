@@ -11,6 +11,7 @@ const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
 const terminalKey = vi.hoisted(() => [] as Array<(key: { key: string; domEvent: KeyboardEvent }) => void>);
 const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => boolean>);
+const terminalResets = vi.hoisted(() => vi.fn());
 const inputText = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
 vi.mock("@xterm/xterm", () => {
@@ -33,6 +34,7 @@ vi.mock("@xterm/xterm", () => {
     open() {}
     focus() {}
     clear() {}
+    reset() { terminalResets(); }
     selectAll() {}
     hasSelection() { return false; }
     getSelection() { return ""; }
@@ -143,6 +145,7 @@ afterEach(() => {
   terminalInput.length = 0;
   terminalKey.length = 0;
   keyboardHandlers.length = 0;
+  terminalResets.mockClear();
 });
 
 describe("TerminalWorkspace", () => {
@@ -675,5 +678,69 @@ describe("TerminalWorkspace", () => {
     // Clicking out-of-band interrupt calls api.interrupt(sessionId)
     fireEvent.click(interruptBtn);
     expect(interrupt).toHaveBeenCalledWith("sandbox-2");
+  });
+
+  it("renders icons, platform-aware shortcuts, danger styling, and reset/rename actions in the terminal pane context menu", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      const { container } = render(<Harness api={api} />);
+      await screen.findByRole("tab");
+
+      fireEvent.contextMenu(container.querySelector(".terminal-pane")!, { clientX: 120, clientY: 120 });
+      const menu = screen.getByRole("menu");
+      expect(menu).toHaveClass("terminal-pane-menu");
+
+      const items = screen.getAllByRole("menuitem");
+      expect(items.length).toBeGreaterThanOrEqual(10);
+      for (const item of items) {
+        expect(item.querySelector(".schema-menu-leading svg")).not.toBeNull();
+      }
+
+      const shortcutOf = (name: string) =>
+        screen.getByRole("menuitem", { name }).querySelector(".schema-menu-shortcut")?.textContent;
+      expect(shortcutOf("Copy")).toBe("⌘C");
+      expect(shortcutOf("Paste")).toBe("⌘V");
+      expect(shortcutOf("Select All")).toBe("⌘A");
+      expect(shortcutOf("Find in terminal")).toBe("⌘F");
+      expect(shortcutOf("Split Right")).toBe("⌘D");
+      expect(shortcutOf("Split Down")).toBe("⇧⌘D");
+      expect(shortcutOf("Change Title")).toBe("⌘R");
+      expect(shortcutOf("Clear Terminal")).toBe("⌘K");
+      expect(shortcutOf("Close Pane")).toBe("⌘W");
+      expect(screen.getByRole("menuitem", { name: "Close Pane" })).toHaveAttribute("data-danger", "true");
+
+      // Reset Terminal invokes xterm reset()
+      fireEvent.click(screen.getByRole("menuitem", { name: "Reset Terminal" }));
+      expect(terminalResets).toHaveBeenCalledOnce();
+
+      // Change Title opens the tab rename input
+      fireEvent.contextMenu(container.querySelector(".terminal-pane")!, { clientX: 120, clientY: 120 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Change Title" }));
+      const renameInput = screen.getByRole("textbox", { name: "Change Title" });
+      fireEvent.change(renameInput, { target: { value: "API Server" } });
+      fireEvent.keyDown(renameInput, { key: "Enter" });
+      expect(screen.getByRole("tab").textContent).toContain("API Server");
+
+      // Split Right -> Maximize Pane works via menu and shows Ctrl+Shift+Enter on non-Apple platforms
+      fireEvent.contextMenu(container.querySelector(".terminal-pane")!, { clientX: 120, clientY: 120 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Split Right" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+
+      const activePane = container.querySelector('.terminal-pane[data-active="true"]')!;
+      fireEvent.contextMenu(activePane, { clientX: 120, clientY: 120 });
+      expect(shortcutOf("Maximize Pane")).toBeUndefined();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Maximize Pane" }));
+
+      // Non-Apple platforms render Ctrl+Shift+* hints including Ctrl+Shift+Enter for zoom
+      platform.mockReturnValue("Win32");
+      fireEvent.contextMenu(container.querySelector('.terminal-pane[data-active="true"]')!, { clientX: 120, clientY: 120 });
+      expect(shortcutOf("Copy")).toBe("Ctrl+Shift+C");
+      expect(shortcutOf("Split Down")).toBe("Ctrl+Shift+E");
+      expect(shortcutOf("Restore Split Layout")).toBe("Ctrl+Shift+Enter");
+      expect(shortcutOf("Close Pane")).toBe("Ctrl+Shift+W");
+    } finally {
+      platform.mockRestore();
+    }
   });
 });

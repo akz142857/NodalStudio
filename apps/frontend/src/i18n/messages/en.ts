@@ -4766,6 +4766,7 @@ export const en = {
   "terminal.paneMenu.paste": "Paste",
   "terminal.paneMenu.selectAll": "Select All",
   "terminal.paneMenu.clear": "Clear Terminal",
+  "terminal.paneMenu.reset": "Reset Terminal",
   "terminal.paneMenu.maximizePane": "Maximize Pane",
   "terminal.paneMenu.restorePane": "Restore Split Layout",
   "terminal.paneMenu.closePane": "Close Pane",

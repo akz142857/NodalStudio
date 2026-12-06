@@ -246,6 +246,7 @@ export function TerminalTabMenu({
           type="button"
           className="terminal-menu-item"
           role="menuitem"
+          data-danger="true"
           onMouseEnter={scheduleCloseSubmenu}
           onClick={() => {
             onClose();

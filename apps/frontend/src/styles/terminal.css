@@ -361,6 +361,53 @@
   font-size: var(--ds-text-badge);
 }
 
+.schema-object-menu.terminal-pane-menu {
+  min-width: min(228px, calc(var(--ds-viewport-width) - 16px));
+  max-width: min(300px, calc(var(--ds-viewport-width) - 16px));
+}
+
+.schema-object-menu.terminal-pane-menu > button {
+  gap: 8px;
+  min-height: 27px;
+  padding: 4px 9px;
+}
+
+.schema-object-menu.terminal-pane-menu .schema-menu-leading {
+  width: 16px;
+  height: 16px;
+  margin-inline-end: 0;
+  color: var(--ds-secondary);
+  opacity: 1;
+}
+
+.schema-object-menu.terminal-pane-menu .schema-menu-leading svg {
+  width: 15px;
+  height: 15px;
+}
+
+.schema-object-menu.terminal-pane-menu > button[data-danger="true"] .schema-menu-leading {
+  color: var(--ds-danger);
+}
+
+.schema-object-menu.terminal-pane-menu > button[data-danger="true"] .schema-menu-shortcut {
+  color: color-mix(in srgb, var(--ds-danger) 75%, var(--ds-tertiary));
+}
+
+.schema-object-menu.terminal-pane-menu > button:hover:not(:disabled) .schema-menu-leading,
+.schema-object-menu.terminal-pane-menu > button:focus-visible:not(:disabled) .schema-menu-leading {
+  color: color-mix(in srgb, var(--ds-on-accent) 92%, transparent);
+}
+
+.schema-object-menu.terminal-pane-menu > button[data-danger="true"]:hover:not(:disabled) .schema-menu-leading,
+.schema-object-menu.terminal-pane-menu > button[data-danger="true"]:focus-visible:not(:disabled) .schema-menu-leading {
+  color: var(--ds-on-accent);
+}
+
+.schema-object-menu.terminal-pane-menu > button[data-danger="true"]:hover:not(:disabled) .schema-menu-shortcut,
+.schema-object-menu.terminal-pane-menu > button[data-danger="true"]:focus-visible:not(:disabled) .schema-menu-shortcut {
+  color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent);
+}
+
 /* Tab Context Menu (matches reference design) */
 .terminal-menu-layer {
   position: fixed;
@@ -466,6 +513,29 @@
   font-family: var(--ds-font-ui);
   font-size: var(--ds-text-caption);
   flex: none;
+}
+
+.terminal-menu-item[data-danger="true"] {
+  color: var(--ds-danger);
+}
+
+.terminal-menu-item[data-danger="true"] .terminal-menu-leading {
+  color: var(--ds-danger);
+}
+
+.terminal-menu-item[data-danger="true"] .terminal-menu-shortcut {
+  color: color-mix(in srgb, var(--ds-danger) 75%, var(--ds-tertiary));
+}
+
+.terminal-menu-item[data-danger="true"]:hover:not(:disabled),
+.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) {
+  color: var(--ds-on-accent);
+  background: var(--ds-danger-fill);
+}
+
+.terminal-menu-item[data-danger="true"]:hover:not(:disabled) :is(.terminal-menu-leading, .terminal-menu-shortcut),
+.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) :is(.terminal-menu-leading, .terminal-menu-shortcut) {
+  color: color-mix(in srgb, var(--ds-on-accent) 88%, transparent);
 }
 
 .terminal-menu-separator {

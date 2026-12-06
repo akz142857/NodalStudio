@@ -4768,6 +4768,7 @@ export const zhCN = {
   "terminal.paneMenu.paste": "粘贴",
   "terminal.paneMenu.selectAll": "全选",
   "terminal.paneMenu.clear": "清空终端",
+  "terminal.paneMenu.reset": "重置终端",
   "terminal.paneMenu.maximizePane": "最大化当前窗格",
   "terminal.paneMenu.restorePane": "恢复分屏布局",
   "terminal.paneMenu.closePane": "关闭窗格",
