@@ -54,7 +54,6 @@ import {
   listAgentRuns,
   saveAgentRole,
   saveAgentRun,
-  saveAgentWorkspaceDefaults,
 } from "../code-view/agents/agent-storage";
 import {
   AGENT_NATIVE_TOOLS,
@@ -79,6 +78,7 @@ import {
   AgentCapabilityPicker,
   type AgentCapabilityUpdate,
 } from "./model-picker/AgentCapabilityPicker";
+import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import {
   buildDefaultWorkspaceConfig,
   formatModelDisplayName,
@@ -440,8 +440,9 @@ export function AgentsWorkspace({
     return () => window.clearTimeout(timer);
   }, [composerFocusTick]);
 
-  // Contextual Apple HIG menus & five-zone capability picker
+  // Contextual Apple HIG menus & single-engine capability picker
   const [forwardMenu, setForwardMenu] = useState<{ replyText: string; anchor: HTMLElement } | null>(null);
+  const [createAgentMenuAnchor, setCreateAgentMenuAnchor] = useState<HTMLElement | null>(null);
   const [capabilityPickerOpen, setCapabilityPickerOpen] = useState(false);
   const [workspaceDefaultsRaw, setWorkspaceDefaultsRaw] = useState<AgentWorkspaceDefaults | null>(null);
   const [modelCatalogs, setModelCatalogs] = useState<Partial<Record<AgentNativeTool, NativeAgentModelCatalog>>>({});
@@ -1483,12 +1484,6 @@ export function AgentsWorkspace({
     });
   }
 
-  async function handleSetWorkspaceDefault(nextDefaults: AgentWorkspaceDefaults) {
-    await saveAgentWorkspaceDefaults(nextDefaults, "global");
-    setWorkspaceDefaultsRaw(nextDefaults);
-    showToast(t("agentsWorkspace.modelPicker.savedAsDefault"), "ok");
-  }
-
   async function handleRefreshModelCatalog(tool: AgentNativeTool) {
     setRefreshingModelTool(tool);
     try {
@@ -1522,7 +1517,7 @@ export function AgentsWorkspace({
     });
   }
 
-  async function handleQuickCreateAgent() {
+  async function handleQuickCreateAgent(toolOverride?: AgentNativeTool) {
     const usedPortraitIds = effectiveSessions.map((session) => resolveAgentIdentity(session).portraitId);
     const identity = randomizeAgentIdentity(activeAvatar, usedPortraitIds, { rareHiddenChance: 0.18 });
     const created = createSpecialistAgent({
@@ -1530,7 +1525,7 @@ export function AgentsWorkspace({
       label: getAvatarPortraitLabel(identity.portraitId, t),
       mandate: "",
       mode: "native_agent",
-      nativeTool: defaultNativeTool,
+      nativeTool: toolOverride ?? defaultNativeTool,
       avatarId: identity.portraitId,
       presetKey: "custom",
       createdBy: "user",
@@ -1540,6 +1535,22 @@ export function AgentsWorkspace({
     handleSelectSession(created.id);
     switchViewMode("chat");
     setComposerFocusTick((tick) => tick + 1);
+  }
+
+  async function handleSwitchEmptySessionEngine(nextTool: AgentNativeTool) {
+    if (sessionRuns.length > 0 || activeSessionLiveTurn) return;
+    if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
+    await saveAgentRole({
+      ...activeSession,
+      mode: "native_agent",
+      nativeTool: nextTool,
+      model: null,
+      runtime: {
+        ...(activeSession.runtime ?? {}),
+        useWorkspaceDefault: false,
+        model: null,
+      },
+    });
   }
 
   async function handleApplyRolePreset(preset: AgentRolePreset) {
@@ -1560,9 +1571,7 @@ export function AgentsWorkspace({
       label: update.label,
       mandate: update.mandate,
       mode: "native_agent",
-      nativeTool: update.nativeTool,
-      model: update.model ?? null,
-      runtime: update.runtime,
+      nativeTool: editingRole.nativeTool ?? update.nativeTool,
       avatarId: update.identity.portraitId,
       pinned: editingRole.isLead ? true : update.pinned,
     });
@@ -2343,7 +2352,13 @@ export function AgentsWorkspace({
                     className="code-review-tool"
                     icon="add"
                     label={t("agentsWorkspace.addAgent")}
-                    onClick={() => void handleQuickCreateAgent()}
+                    onClick={(event) => {
+                      if (installedTools.length >= 2) {
+                        setCreateAgentMenuAnchor((cur) => (cur ? null : event.currentTarget));
+                      } else {
+                        void handleQuickCreateAgent(installedTools[0] ?? defaultNativeTool);
+                      }
+                    }}
                   />
                 </div>
               </header>
@@ -2536,7 +2551,6 @@ export function AgentsWorkspace({
                 onRefreshModels={(toolId) => void handleRefreshModelCatalog(toolId)}
                 onRedetectTools={() => void handleRedetectTools()}
                 onChange={(update) => void handleChangeCapability(update)}
-                onSetWorkspaceDefault={(nextDefaults) => void handleSetWorkspaceDefault(nextDefaults)}
                 placement="down"
               />
             )}
@@ -2568,8 +2582,6 @@ export function AgentsWorkspace({
               key={editingRole.id}
               role={editingRole}
               defaultTool={defaultNativeTool}
-              workspaceDefaults={workspaceDefaults}
-              catalogs={modelCatalogs}
               toolLabels={NATIVE_TOOL_LABELS}
               nativeTools={nativeTools}
               onDismiss={() => setEditingRole(null)}
@@ -2657,6 +2669,32 @@ export function AgentsWorkspace({
                           </button>
                           <h3>{activeSession.label}</h3>
                           <p>{activeSession.mandate || t("agentsWorkspace.localSubHint")}</p>
+                          <div
+                            className="agents-chat-hero-engines"
+                            role="radiogroup"
+                            aria-label={t("agentsWorkspace.sheetFieldTool")}
+                          >
+                            {AGENT_NATIVE_TOOLS.map((toolId) => {
+                              const status = nativeTools.find((item) => item.id === toolId);
+                              const available = status ? status.available : true;
+                              const selected = activeTool === toolId;
+                              return (
+                                <button
+                                  key={toolId}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  className="agents-chat-hero-engine-pill"
+                                  data-selected={selected ? "true" : "false"}
+                                  data-available={available ? "true" : "false"}
+                                  onClick={() => void handleSwitchEmptySessionEngine(toolId)}
+                                >
+                                  <AgentEngineBrandIcon tool={toolId} />
+                                  <span>{NATIVE_TOOL_LABELS[toolId]}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
                           {!activeSession.isLead && activeSession.presetKey === "custom" && !activeSession.mandate && (
                             <div className="agents-chat-role-presets" aria-label={t("agentsWorkspace.agentPresets")}>
                               {AGENT_ROLE_PRESETS.map((preset) => (
@@ -2919,7 +2957,6 @@ export function AgentsWorkspace({
                             onRefreshModels={(toolId) => void handleRefreshModelCatalog(toolId)}
                             onRedetectTools={() => void handleRedetectTools()}
                             onChange={(update) => void handleChangeCapability(update)}
-                            onSetWorkspaceDefault={(nextDefaults) => void handleSetWorkspaceDefault(nextDefaults)}
                             placement="up"
                           />
                           {isLeadActiveSession && (
@@ -3095,6 +3132,37 @@ export function AgentsWorkspace({
           showName={false}
           actions={buildRosterMenuActions(rosterMenu.role)}
           onClose={() => setRosterMenu(null)}
+        />
+      )}
+
+      {createAgentMenuAnchor && (
+        <SchemaObjectMenu
+          anchor={createAgentMenuAnchor}
+          align="end"
+          name={t("agentsWorkspace.addAgent")}
+          showName={false}
+          actions={[
+            ...installedTools.map((toolId) => ({
+              label: NATIVE_TOOL_LABELS[toolId],
+              description: t("agentsWorkspace.installedBadge"),
+              leading: <AgentEngineBrandIcon tool={toolId} />,
+              run: () => {
+                setCreateAgentMenuAnchor(null);
+                void handleQuickCreateAgent(toolId);
+              },
+            })),
+            ...AGENT_NATIVE_TOOLS.filter((toolId) => !installedTools.includes(toolId)).map((toolId, idx) => ({
+              label: NATIVE_TOOL_LABELS[toolId],
+              description: t("agentsWorkspace.notDetectedBadge"),
+              leading: <AgentEngineBrandIcon tool={toolId} />,
+              separatorBefore: idx === 0 && installedTools.length > 0,
+              run: () => {
+                setCreateAgentMenuAnchor(null);
+                void handleQuickCreateAgent(toolId);
+              },
+            })),
+          ]}
+          onClose={() => setCreateAgentMenuAnchor(null)}
         />
       )}
 

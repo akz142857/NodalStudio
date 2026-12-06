@@ -471,26 +471,30 @@ export function TopbarAgentHub({
             )}
           </section>
 
-          {/* Block 3: Context-Aware Background Quick Dispatch (Hidden inside Agents Mode to Avoid Duplication) */}
+          {/* Block 3: Context-Aware Background Quick Dispatch (Apple Unified Composer Card) */}
           {!inAgentsMode && (
             <section className="topbar-agent-hub-dispatch">
               <div className="topbar-agent-hub-dispatch-head">
                 <label className="topbar-agent-hub-target-label">
                   <span>{t("agentsWorkspace.topbarHub.quickDispatchLabel")}</span>
-                  <select
-                    value={selectedTargetId}
-                    onChange={(event) => setCustomTargetId(event.currentTarget.value)}
-                  >
-                    {members.length > 0 ? (
-                      members.map((member) => (
-                        <option key={member.id} value={member.id}>
-                          {member.label}
-                        </option>
-                      ))
-                    ) : (
-                      <option value={LEAD_AGENT_ID}>{t("agentsWorkspace.leadAgent")}</option>
-                    )}
-                  </select>
+                  <span className="topbar-agent-hub-select-wrap">
+                    <select
+                      className="topbar-agent-hub-select"
+                      value={selectedTargetId}
+                      onChange={(event) => setCustomTargetId(event.currentTarget.value)}
+                    >
+                      {members.length > 0 ? (
+                        members.map((member) => (
+                          <option key={member.id} value={member.id}>
+                            {member.label}
+                          </option>
+                        ))
+                      ) : (
+                        <option value={LEAD_AGENT_ID}>{t("agentsWorkspace.leadAgent")}</option>
+                      )}
+                    </select>
+                    <ActionIcon name="chevronDown" className="topbar-agent-hub-select-caret" />
+                  </span>
                 </label>
               </div>
 
@@ -513,15 +517,13 @@ export function TopbarAgentHub({
                 </div>
               )}
 
-              <div className="topbar-agent-hub-input-row">
+              <div className="topbar-agent-hub-composer">
                 <textarea
                   ref={quickInputRef}
                   rows={2}
                   className="topbar-agent-hub-textarea"
                   value={quickPrompt}
-                  placeholder={t("agentsWorkspace.topbarHub.quickDispatchPlaceholder", {
-                    modEnter: formatCommandShortcut("Mod+Enter", appleKeyboard),
-                  })}
+                  placeholder={t("agentsWorkspace.topbarHub.quickDispatchPlaceholder")}
                   onChange={(event) => setQuickPrompt(event.currentTarget.value)}
                   onKeyDown={(event) => {
                     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -534,14 +536,19 @@ export function TopbarAgentHub({
                     }
                   }}
                 />
-                <button
-                  type="button"
-                  className="topbar-agent-hub-send-btn"
-                  disabled={!quickPrompt.trim()}
-                  onClick={() => handleSendQuickPrompt(false)}
-                >
-                  {t("agentsWorkspace.topbarHub.quickDispatchSend")}
-                </button>
+                <div className="topbar-agent-hub-composer-bar">
+                  <span className="topbar-agent-hub-shortcut-hint">
+                    ↵ · {formatCommandShortcut("Mod+Enter", appleKeyboard)}
+                  </span>
+                  <button
+                    type="button"
+                    className="topbar-agent-hub-send-btn"
+                    disabled={!quickPrompt.trim()}
+                    onClick={() => handleSendQuickPrompt(false)}
+                  >
+                    {t("agentsWorkspace.topbarHub.quickDispatchSend")}
+                  </button>
+                </div>
               </div>
             </section>
           )}

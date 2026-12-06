@@ -3,16 +3,14 @@ import {
   useMemo,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
 } from "react";
-import { useI18n, type Translate } from "../../../i18n";
+import { useI18n } from "../../../i18n";
 import type {
   NativeAgentModelCatalog,
   NativeAgentToolStatus,
 } from "../../../platform/agent-tools";
 import { ActionIcon } from "../../ActionIcon";
 import {
-  AGENT_NATIVE_TOOLS,
   type AgentCliSandboxMode,
   type AgentNativeTool,
   type AgentReasoningEffort,
@@ -27,9 +25,8 @@ import {
   getEffortLabel,
   getEffortStopsForSelection,
   getSandboxLabel,
-  resolveEffectiveAgentRuntime,
+  normalizeEffectiveCliSandbox,
   SANDBOX_DESC_KEYS,
-  searchAllEnginesAndModels,
   supportsFastForSelection,
   type ResolvedAgentRuntime,
 } from "./engine-capabilities";
@@ -53,112 +50,10 @@ export interface AgentCapabilityPickerProps {
   onRefreshModels?: (tool: AgentNativeTool) => void;
   onRedetectTools?: () => void;
   onChange: (update: AgentCapabilityUpdate) => void;
-  onSetWorkspaceDefault?: (defaults: AgentWorkspaceDefaults) => void;
   placement?: "up" | "down";
 }
 
-function ReasoningEffortSlider({
-  stops,
-  value,
-  onChange,
-  t,
-}: {
-  stops: readonly AgentReasoningEffort[];
-  value: AgentReasoningEffort;
-  onChange: (next: AgentReasoningEffort) => void;
-  t: Translate;
-}) {
-  const trackRef = useRef<HTMLDivElement>(null);
-  const draggingRef = useRef(false);
-  const clamped = clampEffortForSelection(value, stops);
-  const activeIndex = Math.max(0, stops.indexOf(clamped));
-  const maxIndex = Math.max(1, stops.length - 1);
-  const fillPercent = stops.length <= 1 ? 0 : (activeIndex / maxIndex) * 100;
-
-  function resolveStopFromClientX(clientX: number): AgentReasoningEffort {
-    const rect = trackRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || stops.length <= 1) return clamped;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const idx = Math.round(ratio * (stops.length - 1));
-    return stops[idx] ?? clamped;
-  }
-
-  function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    draggingRef.current = true;
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    onChange(resolveStopFromClientX(event.clientX));
-  }
-
-  function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!draggingRef.current) return;
-    onChange(resolveStopFromClientX(event.clientX));
-  }
-
-  function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!draggingRef.current) return;
-    draggingRef.current = false;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-  }
-
-  return (
-    <div className="agent-cap-effort-control">
-      <span className="agent-cap-effort-value" data-active={clamped !== "default" ? "true" : "false"}>
-        {getEffortLabel(clamped, t)}
-      </span>
-      <div
-        ref={trackRef}
-        className="agent-cap-effort-track"
-        role="slider"
-        tabIndex={0}
-        aria-label={t("agentsWorkspace.modelPicker.effortLabel")}
-        aria-valuemin={0}
-        aria-valuemax={stops.length - 1}
-        aria-valuenow={activeIndex}
-        aria-valuetext={getEffortLabel(clamped, t)}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowRight" || event.key === "ArrowUp") {
-            event.preventDefault();
-            const next = stops[Math.min(stops.length - 1, activeIndex + 1)];
-            if (next) onChange(next);
-          } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
-            event.preventDefault();
-            const prev = stops[Math.max(0, activeIndex - 1)];
-            if (prev) onChange(prev);
-          } else if (event.key === "Home") {
-            event.preventDefault();
-            if (stops[0]) onChange(stops[0]);
-          } else if (event.key === "End") {
-            event.preventDefault();
-            const last = stops[stops.length - 1];
-            if (last) onChange(last);
-          }
-        }}
-      >
-        <div
-          className="agent-cap-effort-fill"
-          style={{ width: `${fillPercent}%` }}
-        />
-        <span
-          className="agent-cap-effort-thumb"
-          style={{ left: `${fillPercent}%` }}
-          aria-hidden="true"
-        />
-        <div className="agent-cap-effort-dots" aria-hidden="true">
-          {stops.map((stop, idx) => (
-            <span
-              key={stop}
-              className="agent-cap-effort-dot"
-              data-passed={idx <= activeIndex ? "true" : "false"}
-            />
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
+const FILTER_THRESHOLD = 10;
 
 export function AgentCapabilityPicker({
   open,
@@ -172,43 +67,75 @@ export function AgentCapabilityPicker({
   onRefreshModels,
   onRedetectTools,
   onChange,
-  onSetWorkspaceDefault,
   placement = "up",
 }: AgentCapabilityPickerProps) {
   const { t } = useI18n();
   const anchorRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const filterInputRef = useRef<HTMLInputElement>(null);
 
-  const [previewToolOverride, setPreviewToolOverride] = useState<AgentNativeTool | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [showMoreByTool, setShowMoreByTool] = useState<Partial<Record<AgentNativeTool, boolean>>>({});
+  const [filterQuery, setFilterQuery] = useState("");
+  const [showMore, setShowMore] = useState(false);
   const [sandboxExpanded, setSandboxExpanded] = useState(false);
-  const previewTool = previewToolOverride ?? resolved.tool;
 
-  const activeToolStatus = useMemo(
-    () => nativeTools.find((item) => item.id === resolved.tool),
-    [nativeTools, resolved.tool],
+  const boundTool = resolved.tool;
+  const catalog = useMemo(
+    () => getCatalogForTool(catalogs, boundTool),
+    [boundTool, catalogs],
   );
-  const activeToolAvailable = activeToolStatus ? activeToolStatus.available : true;
+  const toolStatus = useMemo(
+    () => nativeTools.find((item) => item.id === boundTool),
+    [boundTool, nativeTools],
+  );
+  const toolAvailable = toolStatus ? toolStatus.available : true;
+  const showFilterInput = catalog.models.length > FILTER_THRESHOLD;
 
-  // Focus search input when popover opens.
-  useEffect(() => {
-    if (!open) return;
-    const frame = window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
+  const primaryModels = useMemo(
+    () => catalog.models.filter((m) => m.tier === "primary"),
+    [catalog.models],
+  );
+  const moreModels = useMemo(
+    () => catalog.models.filter((m) => m.tier !== "primary"),
+    [catalog.models],
+  );
+  const filteredModels = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return null;
+    return catalog.models.filter(
+      (m) => m.displayName.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+    );
+  }, [catalog.models, filterQuery]);
+
+  const effortStops = useMemo(
+    () => getEffortStopsForSelection(catalogs, boundTool, resolved.model),
+    [boundTool, catalogs, resolved.model],
+  );
+  const supportsFast = useMemo(
+    () => supportsFastForSelection(catalogs, boundTool, resolved.model),
+    [boundTool, catalogs, resolved.model],
+  );
+  const displayedEffort = clampEffortForSelection(resolved.reasoningEffort, effortStops);
+  const normalizedSandbox = normalizeEffectiveCliSandbox(
+    resolved.cliSandbox,
+    normalizeEffectiveCliSandbox(workspaceDefaults.cliSandbox),
+  );
 
   function handleOpenChange(nextOpen: boolean) {
     if (nextOpen) {
-      setPreviewToolOverride(null);
-      setSearchQuery("");
+      setFilterQuery("");
+      setShowMore(false);
       setSandboxExpanded(false);
     }
     onOpenChange(nextOpen);
   }
+
+  useEffect(() => {
+    if (!open || !showFilterInput) return;
+    const frame = window.requestAnimationFrame(() => {
+      filterInputRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, showFilterInput]);
 
   useEffect(() => {
     if (!open) return;
@@ -238,83 +165,28 @@ export function AgentCapabilityPicker({
     };
   }, [onOpenChange, open, sandboxExpanded]);
 
-  const previewCatalog = useMemo(
-    () => getCatalogForTool(catalogs, previewTool),
-    [catalogs, previewTool],
-  );
-  const previewToolStatus = useMemo(
-    () => nativeTools.find((item) => item.id === previewTool),
-    [nativeTools, previewTool],
-  );
-  const previewToolAvailable = previewToolStatus ? previewToolStatus.available : true;
-
-  const primaryModels = useMemo(
-    () => previewCatalog.models.filter((m) => m.tier === "primary"),
-    [previewCatalog.models],
-  );
-  const moreModels = useMemo(
-    () => previewCatalog.models.filter((m) => m.tier !== "primary"),
-    [previewCatalog.models],
-  );
-
-  const searchHits = useMemo(
-    () => searchAllEnginesAndModels(searchQuery, catalogs, toolLabels),
-    [catalogs, searchQuery, toolLabels],
-  );
-
-  // Capability strip adapts to previewed tool (using committed model when previewing active tool, else primary model).
-  const capabilityModelId = previewTool === resolved.tool
-    ? resolved.model
-    : (primaryModels[0]?.id ?? null);
-  const effortStops = useMemo(
-    () => getEffortStopsForSelection(catalogs, previewTool, capabilityModelId),
-    [capabilityModelId, catalogs, previewTool],
-  );
-  const supportsFast = useMemo(
-    () => supportsFastForSelection(catalogs, previewTool, capabilityModelId),
-    [capabilityModelId, catalogs, previewTool],
-  );
-  const displayedEffort = clampEffortForSelection(resolved.reasoningEffort, effortStops);
-
-  const defaultSummary = useMemo(() => {
-    const defToolLabel = toolLabels[workspaceDefaults.nativeTool];
-    const defModelName = formatModelDisplayName(
-      catalogs,
-      workspaceDefaults.nativeTool,
-      workspaceDefaults.model,
-    );
-    return defModelName ? `${defToolLabel} · ${defModelName}` : defToolLabel;
-  }, [catalogs, toolLabels, workspaceDefaults.model, workspaceDefaults.nativeTool]);
-
-  const activeModelName = formatModelDisplayName(catalogs, resolved.tool, resolved.model);
-
-  const triggerPrimaryText = resolved.isUsingWorkspaceDefault
-    ? t("agentsWorkspace.modelPicker.chatDefault")
-    : activeModelName
-      ? `${toolLabels[resolved.tool]} · ${activeModelName}`
-      : toolLabels[resolved.tool];
+  const activeModelName = formatModelDisplayName(catalogs, boundTool, resolved.model);
+  const triggerText = activeModelName ?? toolLabels[boundTool];
 
   const triggerTooltipParts = [
-    resolved.isUsingWorkspaceDefault
-      ? `${t("agentsWorkspace.modelPicker.chatDefault")} (${defaultSummary})`
-      : `${toolLabels[resolved.tool]}${activeModelName ? ` · ${activeModelName}` : ""}`,
+    activeModelName ? `${toolLabels[boundTool]} · ${activeModelName}` : `${toolLabels[boundTool]} · ${t("agentsWorkspace.modelPicker.engineDefaultModel")}`,
   ];
-  if (resolved.reasoningEffort !== "default") {
-    triggerTooltipParts.push(`${t("agentsWorkspace.modelPicker.effortLabel")}: ${getEffortLabel(resolved.reasoningEffort, t)}`);
+  if (displayedEffort !== "default") {
+    triggerTooltipParts.push(`${t("agentsWorkspace.modelPicker.effortLabel")}: ${getEffortLabel(displayedEffort, t)}`);
   }
-  if (resolved.fastMode) {
+  if (resolved.fastMode && supportsFast) {
     triggerTooltipParts.push(t("agentsWorkspace.modelPicker.fastMode"));
   }
-  triggerTooltipParts.push(`${t("agentsWorkspace.modelPicker.cliSandboxLabel")}: ${getSandboxLabel(resolved.cliSandbox, t)}`);
+  triggerTooltipParts.push(`${t("agentsWorkspace.modelPicker.cliSandboxLabel")}: ${getSandboxLabel(normalizedSandbox, t)}`);
 
-  function commitSelection(nextTool: AgentNativeTool, nextModel: string | null) {
-    const nextStops = getEffortStopsForSelection(catalogs, nextTool, nextModel);
+  function commitModel(nextModel: string | null) {
+    const nextStops = getEffortStopsForSelection(catalogs, boundTool, nextModel);
     const nextEffort = clampEffortForSelection(resolved.reasoningEffort, nextStops);
-    const nextFast = supportsFastForSelection(catalogs, nextTool, nextModel)
+    const nextFast = supportsFastForSelection(catalogs, boundTool, nextModel)
       ? resolved.fastMode
       : false;
     onChange({
-      nativeTool: nextTool,
+      nativeTool: boundTool,
       model: nextModel,
       runtime: {
         useWorkspaceDefault: false,
@@ -328,76 +200,48 @@ export function AgentCapabilityPicker({
     triggerRef.current?.focus();
   }
 
-  function handleSelectWorkspaceDefault() {
+  function commitEffort(nextEffort: AgentReasoningEffort) {
     onChange({
-      nativeTool: workspaceDefaults.nativeTool,
-      model: workspaceDefaults.model,
-      runtime: {
-        useWorkspaceDefault: true,
-        model: workspaceDefaults.model,
-        reasoningEffort: workspaceDefaults.reasoningEffort,
-        fastMode: workspaceDefaults.fastMode,
-        cliSandbox: resolved.rawCliSandbox,
-      },
-    });
-    onOpenChange(false);
-    triggerRef.current?.focus();
-  }
-
-  function handleEffortChange(nextEffort: AgentReasoningEffort) {
-    const targetTool = previewTool;
-    const targetModel = targetTool === resolved.tool ? resolved.model : capabilityModelId;
-    onChange({
-      nativeTool: targetTool,
-      model: targetModel,
-      runtime: {
-        useWorkspaceDefault: false,
-        model: targetModel,
-        reasoningEffort: nextEffort,
-        fastMode: supportsFastForSelection(catalogs, targetTool, targetModel)
-          ? resolved.fastMode
-          : false,
-        cliSandbox: resolved.rawCliSandbox,
-      },
-    });
-  }
-
-  function handleToggleFast() {
-    const targetTool = previewTool;
-    const targetModel = targetTool === resolved.tool ? resolved.model : capabilityModelId;
-    onChange({
-      nativeTool: targetTool,
-      model: targetModel,
-      runtime: {
-        useWorkspaceDefault: false,
-        model: targetModel,
-        reasoningEffort: displayedEffort,
-        fastMode: !resolved.fastMode,
-        cliSandbox: resolved.rawCliSandbox,
-      },
-    });
-  }
-
-  function handleSelectSandbox(nextSandbox: AgentCliSandboxMode) {
-    onChange({
-      nativeTool: resolved.tool,
+      nativeTool: boundTool,
       model: resolved.model,
       runtime: {
-        useWorkspaceDefault: resolved.isUsingWorkspaceDefault,
+        useWorkspaceDefault: false,
         model: resolved.model,
-        reasoningEffort: resolved.reasoningEffort,
-        fastMode: resolved.fastMode,
+        reasoningEffort: nextEffort,
+        fastMode: supportsFast ? resolved.fastMode : false,
+        cliSandbox: resolved.rawCliSandbox,
+      },
+    });
+  }
+
+  function commitFast(nextFast: boolean) {
+    onChange({
+      nativeTool: boundTool,
+      model: resolved.model,
+      runtime: {
+        useWorkspaceDefault: false,
+        model: resolved.model,
+        reasoningEffort: displayedEffort,
+        fastMode: nextFast,
+        cliSandbox: resolved.rawCliSandbox,
+      },
+    });
+  }
+
+  function commitSandbox(nextSandbox: AgentCliSandboxMode) {
+    onChange({
+      nativeTool: boundTool,
+      model: resolved.model,
+      runtime: {
+        useWorkspaceDefault: false,
+        model: resolved.model,
+        reasoningEffort: displayedEffort,
+        fastMode: supportsFast ? resolved.fastMode : false,
         cliSandbox: nextSandbox,
       },
     });
     setSandboxExpanded(false);
   }
-
-  const sandboxButtonText = resolved.isInheritingSandbox
-    ? `${t("agentsWorkspace.modelPicker.sandboxInheritPrefix")} · ${getSandboxLabel(resolved.cliSandbox, t)}`
-    : getSandboxLabel(resolved.cliSandbox, t);
-
-  const isMoreExpanded = Boolean(showMoreByTool[previewTool]);
 
   return (
     <div
@@ -411,31 +255,26 @@ export function AgentCapabilityPicker({
         className="agent-cap-trigger"
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`${t("agentsWorkspace.sheetFieldTool")}: ${toolLabels[resolved.tool]}${activeModelName ? ` · ${activeModelName}` : ""}`}
+        aria-label={`${t("agentsWorkspace.sheetFieldTool")}: ${toolLabels[boundTool]}${activeModelName ? ` · ${activeModelName}` : ""}`}
         title={triggerTooltipParts.join(" · ")}
         data-open={open ? "true" : "false"}
-        data-available={activeToolAvailable ? "true" : "false"}
-        data-default={resolved.isUsingWorkspaceDefault ? "true" : "false"}
-        data-sandbox={resolved.cliSandbox}
+        data-available={toolAvailable ? "true" : "false"}
+        data-sandbox={normalizedSandbox}
         onClick={() => handleOpenChange(!open)}
       >
-        {resolved.isUsingWorkspaceDefault ? (
-          <span className="agent-cap-trigger-default-dot" aria-hidden="true" />
-        ) : (
-          <AgentEngineBrandIcon tool={resolved.tool} className="agent-cap-trigger-icon" />
-        )}
-        <span className="agent-cap-trigger-label">{triggerPrimaryText}</span>
-        {resolved.reasoningEffort !== "default" && !resolved.isUsingWorkspaceDefault && (
+        <AgentEngineBrandIcon tool={boundTool} className="agent-cap-trigger-icon" />
+        <span className="agent-cap-trigger-label">{triggerText}</span>
+        {displayedEffort !== "default" && (
           <span className="agent-cap-trigger-effort-pill">
-            {getEffortLabel(resolved.reasoningEffort, t)}
+            {getEffortLabel(displayedEffort, t)}
           </span>
         )}
-        {resolved.fastMode && (
+        {resolved.fastMode && supportsFast && (
           <span className="agent-cap-trigger-fast-dot" aria-hidden="true">
             <ActionIcon name="bolt" />
           </span>
         )}
-        {resolved.cliSandbox === "full_access" && (
+        {normalizedSandbox === "full_access" && (
           <span className="agent-cap-trigger-risk-dot" aria-hidden="true">
             <ActionIcon name="warning" />
           </span>
@@ -445,375 +284,274 @@ export function AgentCapabilityPicker({
 
       {open && (
         <div
-          className="agent-cap-popover"
+          className="agent-cap-menu"
           role="dialog"
-          aria-label={t("agentsWorkspace.sheetFieldTool")}
+          aria-label={`${toolLabels[boundTool]} · ${t("agentsWorkspace.modelPicker.modelField")}`}
           data-placement={placement}
         >
-          {/* Zone 1: Workspace Default Scope Row */}
-          <div className="agent-cap-zone-default">
-            <button
-              type="button"
-              className="agent-cap-default-row"
-              data-selected={resolved.isUsingWorkspaceDefault ? "true" : "false"}
-              onClick={handleSelectWorkspaceDefault}
-            >
-              <span className="agent-cap-default-dot" aria-hidden="true" />
-              <span className="agent-cap-default-copy">
-                <span className="agent-cap-default-title">
-                  {t("agentsWorkspace.modelPicker.chatDefault")}
-                </span>
-                <span className="agent-cap-default-summary">{defaultSummary}</span>
-              </span>
-              {resolved.isUsingWorkspaceDefault && (
-                <ActionIcon name="check" className="agent-cap-check-icon" />
-              )}
-            </button>
-            {!resolved.isUsingWorkspaceDefault && onSetWorkspaceDefault && (
-              <button
-                type="button"
-                className="agent-cap-save-default-btn"
-                onClick={() => {
-                  onSetWorkspaceDefault({
-                    nativeTool: resolved.tool,
-                    model: resolved.model,
-                    reasoningEffort: resolved.reasoningEffort,
-                    fastMode: resolved.fastMode,
-                    cliSandbox: resolved.cliSandbox,
-                  });
-                }}
-              >
-                {t("agentsWorkspace.modelPicker.setAsDefault")}
-              </button>
-            )}
-          </div>
-
-          {/* Zone 2: Global Search + Conditional Dynamic Refresh */}
-          <div className="agent-cap-zone-search">
-            <div className="agent-cap-search-box">
-              <ActionIcon name="search" className="agent-cap-search-icon" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                className="agent-cap-search-input"
-                value={searchQuery}
-                placeholder={t("agentsWorkspace.modelPicker.searchPlaceholder")}
-                aria-label={t("agentsWorkspace.modelPicker.searchPlaceholder")}
-                onChange={(event) => setSearchQuery(event.currentTarget.value)}
-              />
-              {searchQuery && (
+          {/* Minimal Single-Engine Header */}
+          <div className="agent-cap-menu-header">
+            <span className="agent-cap-menu-engine">
+              <AgentEngineBrandIcon tool={boundTool} className="agent-cap-menu-engine-icon" />
+              <span>{toolLabels[boundTool]}</span>
+            </span>
+            <span className="agent-cap-menu-header-actions">
+              {catalog.supportsRefresh && onRefreshModels && (
                 <button
                   type="button"
-                  className="agent-cap-search-clear"
-                  aria-label={t("navigation.clear")}
-                  onClick={() => {
-                    setSearchQuery("");
-                    searchInputRef.current?.focus();
-                  }}
-                >
-                  <ActionIcon name="close" />
-                </button>
-              )}
-              {!searchQuery && previewCatalog.supportsRefresh && onRefreshModels && (
-                <button
-                  type="button"
-                  className="agent-cap-refresh-btn"
-                  data-spinning={refreshingTool === previewTool ? "true" : "false"}
+                  className="agent-cap-icon-action"
+                  data-spinning={refreshingTool === boundTool ? "true" : "false"}
                   aria-label={t("agentsWorkspace.modelPicker.refreshModels")}
                   title={t("agentsWorkspace.modelPicker.refreshModels")}
-                  disabled={refreshingTool === previewTool}
-                  onClick={() => onRefreshModels(previewTool)}
+                  disabled={refreshingTool === boundTool}
+                  onClick={() => onRefreshModels(boundTool)}
                 >
                   <ActionIcon name="refresh" />
                 </button>
               )}
-            </div>
+            </span>
           </div>
 
-          {/* Zone 3: Master-Detail Split (Engine Rail + Model List) */}
-          <div className="agent-cap-zone-split">
-            <div
-              className="agent-cap-engine-rail"
-              role="tablist"
-              aria-orientation="vertical"
-              aria-label={t("agentsWorkspace.sheetFieldTool")}
-            >
-              {AGENT_NATIVE_TOOLS.map((toolId) => {
-                const status = nativeTools.find((item) => item.id === toolId);
-                const available = status ? status.available : true;
-                const isActiveRail = !searchQuery.trim() && previewTool === toolId;
-                const isCommittedTool = !resolved.isUsingWorkspaceDefault && resolved.tool === toolId;
-                return (
-                  <button
-                    key={toolId}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActiveRail}
-                    aria-label={`${toolLabels[toolId]} (${available ? t("agentsWorkspace.installedBadge") : t("agentsWorkspace.notDetectedBadge")})`}
-                    title={`${toolLabels[toolId]} · ${available ? t("agentsWorkspace.installedBadge") : t("agentsWorkspace.notDetectedBadge")}`}
-                    className="agent-cap-rail-item"
-                    data-active={isActiveRail ? "true" : "false"}
-                    data-committed={isCommittedTool ? "true" : "false"}
-                    data-available={available ? "true" : "false"}
-                    onClick={() => {
-                      setSearchQuery("");
-                      setPreviewToolOverride(toolId);
-                    }}
-                  >
-                    <AgentEngineBrandIcon tool={toolId} />
-                    <span
-                      className="agent-cap-rail-status-dot"
-                      data-available={available ? "true" : "false"}
-                      aria-hidden="true"
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="agent-cap-model-panel" role="tabpanel">
-              {searchQuery.trim() ? (
-                searchHits.length > 0 ? (
-                  <div className="agent-cap-model-list" role="listbox">
-                    {searchHits.map((hit) => {
-                      const selected = !resolved.isUsingWorkspaceDefault
-                        && resolved.tool === hit.tool
-                        && resolved.model === hit.model.id;
-                      return (
-                        <button
-                          key={`${hit.tool}:${hit.model.id}`}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          className="agent-cap-model-row"
-                          data-selected={selected ? "true" : "false"}
-                          onClick={() => commitSelection(hit.tool, hit.model.id)}
-                        >
-                          <AgentEngineBrandIcon tool={hit.tool} className="agent-cap-model-hit-icon" />
-                          <span className="agent-cap-model-hit-copy">
-                            <span className="agent-cap-model-name">{hit.model.displayName}</span>
-                            <span className="agent-cap-model-engine-tag">{hit.toolLabel}</span>
-                          </span>
-                          {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="agent-cap-empty-state">
-                    {t("agentsWorkspace.modelPicker.noMatches")}
-                  </div>
-                )
-              ) : (
-                <div className="agent-cap-model-list" role="listbox" aria-label={toolLabels[previewTool]}>
-                  {!previewToolAvailable && (
-                    <div className="agent-cap-missing-banner">
-                      <div className="agent-cap-missing-copy">
-                        <strong>
-                          {t("agentsWorkspace.modelPicker.notDetectedTitle", {
-                            tool: toolLabels[previewTool],
-                          })}
-                        </strong>
-                        <span>
-                          {t("agentsWorkspace.modelPicker.notDetectedHint", {
-                            binary: previewToolStatus?.binaryName ?? previewTool,
-                          })}
-                        </span>
-                      </div>
-                      {onRedetectTools && (
-                        <button
-                          type="button"
-                          className="agent-cap-redetect-btn"
-                          onClick={onRedetectTools}
-                        >
-                          {t("agentsWorkspace.modelPicker.redetect")}
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Engine default model option (zero --model override) */}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={
-                      !resolved.isUsingWorkspaceDefault
-                      && resolved.tool === previewTool
-                      && !resolved.model
-                    }
-                    className="agent-cap-model-row agent-cap-model-row-engine-default"
-                    data-selected={
-                      !resolved.isUsingWorkspaceDefault
-                      && resolved.tool === previewTool
-                      && !resolved.model
-                        ? "true"
-                        : "false"
-                    }
-                    onClick={() => commitSelection(previewTool, null)}
-                  >
-                    <span className="agent-cap-model-name">
-                      {toolLabels[previewTool]} · {t("agentsWorkspace.modelPicker.engineDefaultModel")}
-                    </span>
-                    {!resolved.isUsingWorkspaceDefault
-                      && resolved.tool === previewTool
-                      && !resolved.model && (
-                        <ActionIcon name="check" className="agent-cap-check-icon" />
-                      )}
-                  </button>
-
-                  {primaryModels.map((model) => {
-                    const selected = !resolved.isUsingWorkspaceDefault
-                      && resolved.tool === previewTool
-                      && resolved.model === model.id;
-                    return (
-                      <button
-                        key={model.id}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        className="agent-cap-model-row"
-                        data-selected={selected ? "true" : "false"}
-                        onClick={() => commitSelection(previewTool, model.id)}
-                      >
-                        <span className="agent-cap-model-name">{model.displayName}</span>
-                        {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
-                      </button>
-                    );
-                  })}
-
-                  {moreModels.length > 0 && (
-                    <>
-                      <button
-                        type="button"
-                        className="agent-cap-more-toggle"
-                        aria-expanded={isMoreExpanded}
-                        onClick={() => {
-                          setShowMoreByTool((prev) => ({
-                            ...prev,
-                            [previewTool]: !prev[previewTool],
-                          }));
-                        }}
-                      >
-                        <span>
-                          {isMoreExpanded
-                            ? t("agentsWorkspace.modelPicker.lessModels")
-                            : t("agentsWorkspace.modelPicker.moreModels", { count: moreModels.length })}
-                        </span>
-                        <ActionIcon name={isMoreExpanded ? "chevronDown" : "chevronRight"} />
-                      </button>
-                      {isMoreExpanded && moreModels.map((model) => {
-                        const selected = !resolved.isUsingWorkspaceDefault
-                          && resolved.tool === previewTool
-                          && resolved.model === model.id;
-                        return (
-                          <button
-                            key={model.id}
-                            type="button"
-                            role="option"
-                            aria-selected={selected}
-                            className="agent-cap-model-row"
-                            data-selected={selected ? "true" : "false"}
-                            onClick={() => commitSelection(previewTool, model.id)}
-                          >
-                            <span className="agent-cap-model-name">{model.displayName}</span>
-                            {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
-                          </button>
-                        );
-                      })}
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Zone 4: Capability-Driven Reasoning Effort + Conditional Fast Mode */}
-          {(effortStops.length > 1 || supportsFast) && (
-            <div className="agent-cap-zone-capability">
-              {effortStops.length > 1 && (
-                <ReasoningEffortSlider
-                  stops={effortStops}
-                  value={displayedEffort}
-                  onChange={handleEffortChange}
-                  t={t}
-                />
-              )}
-              {supportsFast && (
+          {!toolAvailable && (
+            <div className="agent-cap-missing-inline">
+              <span>
+                {t("agentsWorkspace.modelPicker.notDetectedTitle", { tool: toolLabels[boundTool] })}
+              </span>
+              {onRedetectTools && (
                 <button
                   type="button"
-                  className="agent-cap-fast-toggle"
-                  aria-pressed={resolved.fastMode}
-                  data-active={resolved.fastMode ? "true" : "false"}
-                  onClick={handleToggleFast}
+                  className="agent-cap-link-action"
+                  onClick={onRedetectTools}
                 >
-                  <ActionIcon name="bolt" />
-                  <span>{t("agentsWorkspace.modelPicker.fastMode")}</span>
+                  {t("agentsWorkspace.modelPicker.redetect")}
                 </button>
               )}
             </div>
           )}
 
-          {/* Zone 5: CLI Sandbox Footer (Single-Layer Inline Accordion, Zero Nested Popover) */}
-          <div className="agent-cap-zone-sandbox">
-            <div className="agent-cap-sandbox-bar">
-              <span className="agent-cap-sandbox-heading">
-                {t("agentsWorkspace.modelPicker.cliSandboxLabel")}
+          {/* Conditional Lightweight Filter (only for large dynamic catalogs like OpenCode) */}
+          {showFilterInput && (
+            <div className="agent-cap-filter-row">
+              <ActionIcon name="search" className="agent-cap-filter-icon" />
+              <input
+                ref={filterInputRef}
+                type="text"
+                className="agent-cap-filter-input"
+                value={filterQuery}
+                placeholder={t("agentsWorkspace.modelPicker.filterModelsPlaceholder")}
+                aria-label={t("agentsWorkspace.modelPicker.filterModelsPlaceholder")}
+                onChange={(event) => setFilterQuery(event.currentTarget.value)}
+              />
+              {filterQuery && (
+                <button
+                  type="button"
+                  className="agent-cap-icon-action"
+                  aria-label={t("navigation.clear")}
+                  onClick={() => {
+                    setFilterQuery("");
+                    filterInputRef.current?.focus();
+                  }}
+                >
+                  <ActionIcon name="close" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Flat Single-Surface Model List */}
+          <div
+            className="agent-cap-model-list"
+            role="listbox"
+            aria-label={toolLabels[boundTool]}
+            data-scrollable={showMore || showFilterInput ? "true" : "false"}
+          >
+            {filteredModels ? (
+              filteredModels.length > 0 ? (
+                filteredModels.map((model) => {
+                  const selected = resolved.model === model.id;
+                  return (
+                    <button
+                      key={model.id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      className="agent-cap-model-row"
+                      data-selected={selected ? "true" : "false"}
+                      onClick={() => commitModel(model.id)}
+                    >
+                      <span className="agent-cap-model-name">{model.displayName}</span>
+                      {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="agent-cap-empty-state">
+                  {t("agentsWorkspace.modelPicker.noMatches")}
+                </div>
+              )
+            ) : (
+              <>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={!resolved.model}
+                  className="agent-cap-model-row agent-cap-model-row-default"
+                  data-selected={!resolved.model ? "true" : "false"}
+                  onClick={() => commitModel(null)}
+                >
+                  <span className="agent-cap-model-name">
+                    {t("agentsWorkspace.modelPicker.engineDefaultModel")}
+                  </span>
+                  {!resolved.model && <ActionIcon name="check" className="agent-cap-check-icon" />}
+                </button>
+
+                {primaryModels.map((model) => {
+                  const selected = resolved.model === model.id;
+                  return (
+                    <button
+                      key={model.id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      className="agent-cap-model-row"
+                      data-selected={selected ? "true" : "false"}
+                      onClick={() => commitModel(model.id)}
+                    >
+                      <span className="agent-cap-model-name">{model.displayName}</span>
+                      {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
+                    </button>
+                  );
+                })}
+
+                {moreModels.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="agent-cap-more-toggle"
+                      aria-expanded={showMore}
+                      onClick={() => setShowMore((prev) => !prev)}
+                    >
+                      <span>
+                        {showMore
+                          ? t("agentsWorkspace.modelPicker.lessModels")
+                          : t("agentsWorkspace.modelPicker.moreModels", { count: moreModels.length })}
+                      </span>
+                      <ActionIcon name={showMore ? "chevronDown" : "chevronRight"} />
+                    </button>
+                    {showMore && moreModels.map((model) => {
+                      const selected = resolved.model === model.id;
+                      return (
+                        <button
+                          key={model.id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className="agent-cap-model-row"
+                          data-selected={selected ? "true" : "false"}
+                          onClick={() => commitModel(model.id)}
+                        >
+                          <span className="agent-cap-model-name">{model.displayName}</span>
+                          {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Reasoning Effort — Compact Apple Segmented Control (Only When Supported) */}
+          {effortStops.length > 1 && (
+            <div className="agent-cap-section">
+              <span className="agent-cap-section-label">
+                {t("agentsWorkspace.modelPicker.effortLabel")}
               </span>
-              <button
-                type="button"
-                className="agent-cap-sandbox-trigger"
-                aria-expanded={sandboxExpanded}
-                data-sandbox={resolved.cliSandbox}
-                onClick={() => setSandboxExpanded((prev) => !prev)}
+              <div
+                className="agent-cap-effort-segmented"
+                role="radiogroup"
+                aria-label={t("agentsWorkspace.modelPicker.effortLabel")}
               >
-                <ActionIcon
-                  name={resolved.cliSandbox === "full_access" ? "warning" : "shield"}
-                  className="agent-cap-sandbox-icon"
+                {effortStops.map((stop) => {
+                  const active = stop === displayedEffort;
+                  return (
+                    <button
+                      key={stop}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className="agent-cap-effort-seg-btn"
+                      data-active={active ? "true" : "false"}
+                      onClick={() => commitEffort(stop)}
+                    >
+                      {getEffortLabel(stop, t)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Compact Runtime Options: Fast Switch + Inline CLI Sandbox */}
+          <div className="agent-cap-section agent-cap-options-section">
+            {supportsFast && (
+              <label className="agent-cap-option-row">
+                <span className="agent-cap-option-label">
+                  <ActionIcon name="bolt" className="agent-cap-option-icon" />
+                  <span>{t("agentsWorkspace.modelPicker.fastMode")}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  className="ds-switch"
+                  checked={resolved.fastMode}
+                  onChange={(event) => commitFast(event.currentTarget.checked)}
                 />
-                <span>{sandboxButtonText}</span>
+              </label>
+            )}
+
+            <button
+              type="button"
+              className="agent-cap-option-row agent-cap-sandbox-row"
+              aria-expanded={sandboxExpanded}
+              data-sandbox={normalizedSandbox}
+              onClick={() => setSandboxExpanded((prev) => !prev)}
+            >
+              <span className="agent-cap-option-label">
+                <ActionIcon
+                  name={normalizedSandbox === "full_access" ? "warning" : "shield"}
+                  className="agent-cap-option-icon"
+                />
+                <span>{t("agentsWorkspace.modelPicker.cliSandboxLabel")}</span>
+              </span>
+              <span className="agent-cap-sandbox-value">
+                <span>{getSandboxLabel(normalizedSandbox, t)}</span>
                 <ActionIcon
                   name={sandboxExpanded ? "chevronUp" : "chevronDown"}
                   className="agent-cap-sandbox-caret"
                 />
-              </button>
-            </div>
+              </span>
+            </button>
 
             {sandboxExpanded && (
               <div
-                className="agent-cap-sandbox-options"
+                className="agent-cap-sandbox-list"
                 role="radiogroup"
                 aria-label={t("agentsWorkspace.modelPicker.cliSandboxLabel")}
               >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={resolved.rawCliSandbox === "inherit"}
-                  className="agent-cap-sandbox-option"
-                  data-selected={resolved.rawCliSandbox === "inherit" ? "true" : "false"}
-                  onClick={() => handleSelectSandbox("inherit")}
-                >
-                  <span className="agent-cap-sandbox-option-copy">
-                    <strong>{t("agentsWorkspace.modelPicker.sandboxInherit")}</strong>
-                    <span>{getSandboxLabel(workspaceDefaults.cliSandbox, t)}</span>
-                  </span>
-                  {resolved.rawCliSandbox === "inherit" && (
-                    <ActionIcon name="check" className="agent-cap-check-icon" />
-                  )}
-                </button>
                 {(["plan_readonly", "workspace_write", "full_access"] as const).map((sandboxMode) => {
-                  const selected = resolved.rawCliSandbox === sandboxMode;
+                  const selected = normalizedSandbox === sandboxMode;
                   return (
                     <button
                       key={sandboxMode}
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      className="agent-cap-sandbox-option"
+                      className="agent-cap-sandbox-choice"
                       data-sandbox={sandboxMode}
                       data-selected={selected ? "true" : "false"}
-                      onClick={() => handleSelectSandbox(sandboxMode)}
+                      onClick={() => commitSandbox(sandboxMode)}
                     >
-                      <span className="agent-cap-sandbox-option-copy">
+                      <span className="agent-cap-sandbox-choice-copy">
                         <strong>{getSandboxLabel(sandboxMode, t)}</strong>
                         <span>{t(SANDBOX_DESC_KEYS[sandboxMode])}</span>
                       </span>
@@ -826,153 +564,6 @@ export function AgentCapabilityPicker({
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-/** Compact inline engine + model + effort + sandbox editor for AgentProfileSheet (zero nested popover). */
-export function AgentProfileCapabilityFields({
-  tool,
-  model,
-  runtime,
-  workspaceDefaults,
-  toolLabels,
-  nativeTools,
-  catalogs,
-  onChange,
-}: {
-  tool: AgentNativeTool;
-  model: string | null;
-  runtime: AgentRuntimeConfig;
-  workspaceDefaults: AgentWorkspaceDefaults;
-  toolLabels: Record<AgentNativeTool, string>;
-  nativeTools: readonly NativeAgentToolStatus[];
-  catalogs: Partial<Record<AgentNativeTool, NativeAgentModelCatalog>>;
-  onChange: (update: AgentCapabilityUpdate) => void;
-}) {
-  const { t } = useI18n();
-  const resolved = resolveEffectiveAgentRuntime(
-    { nativeTool: tool, model, runtime },
-    workspaceDefaults,
-    tool,
-  );
-  const catalog = getCatalogForTool(catalogs, resolved.tool);
-  const effortStops = getEffortStopsForSelection(catalogs, resolved.tool, resolved.model);
-  const supportsFast = supportsFastForSelection(catalogs, resolved.tool, resolved.model);
-  const effectiveEffort = clampEffortForSelection(resolved.reasoningEffort, effortStops);
-
-  return (
-    <div className="agent-profile-cap-fields">
-      <div className="agent-profile-cap-row">
-        <label className="agent-profile-cap-field">
-          <span>{t("agentsWorkspace.modelPicker.modelField")}</span>
-          <select
-            value={resolved.model ?? ""}
-            onChange={(event) => {
-              const nextModel = event.currentTarget.value || null;
-              const nextStops = getEffortStopsForSelection(catalogs, resolved.tool, nextModel);
-              onChange({
-                nativeTool: resolved.tool,
-                model: nextModel,
-                runtime: {
-                  ...runtime,
-                  useWorkspaceDefault: false,
-                  model: nextModel,
-                  reasoningEffort: clampEffortForSelection(effectiveEffort, nextStops),
-                  fastMode: supportsFastForSelection(catalogs, resolved.tool, nextModel)
-                    ? Boolean(runtime.fastMode)
-                    : false,
-                },
-              });
-            }}
-          >
-            <option value="">{t("agentsWorkspace.modelPicker.engineDefaultModel")}</option>
-            {catalog.models.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        {effortStops.length > 1 && (
-          <label className="agent-profile-cap-field">
-            <span>{t("agentsWorkspace.modelPicker.effortLabel")}</span>
-            <select
-              value={effectiveEffort}
-              onChange={(event) => {
-                onChange({
-                  nativeTool: resolved.tool,
-                  model: resolved.model,
-                  runtime: {
-                    ...runtime,
-                    useWorkspaceDefault: false,
-                    model: resolved.model,
-                    reasoningEffort: event.currentTarget.value as AgentReasoningEffort,
-                  },
-                });
-              }}
-            >
-              {effortStops.map((stop) => (
-                <option key={stop} value={stop}>
-                  {getEffortLabel(stop, t)}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-      </div>
-
-      <div className="agent-profile-cap-row">
-        <label className="agent-profile-cap-field">
-          <span>{t("agentsWorkspace.modelPicker.cliSandboxLabel")}</span>
-          <select
-            value={resolved.rawCliSandbox}
-            onChange={(event) => {
-              onChange({
-                nativeTool: resolved.tool,
-                model: resolved.model,
-                runtime: {
-                  ...runtime,
-                  cliSandbox: event.currentTarget.value as AgentCliSandboxMode,
-                },
-              });
-            }}
-          >
-            <option value="inherit">
-              {t("agentsWorkspace.modelPicker.sandboxInherit")} ({getSandboxLabel(workspaceDefaults.cliSandbox, t)})
-            </option>
-            <option value="plan_readonly">{getSandboxLabel("plan_readonly", t)}</option>
-            <option value="workspace_write">{getSandboxLabel("workspace_write", t)}</option>
-            <option value="full_access">{getSandboxLabel("full_access", t)}</option>
-          </select>
-        </label>
-
-        {supportsFast && (
-          <label className="agent-profile-cap-fast-toggle">
-            <input
-              type="checkbox"
-              className="ds-switch"
-              checked={Boolean(runtime.fastMode)}
-              onChange={(event) => {
-                onChange({
-                  nativeTool: resolved.tool,
-                  model: resolved.model,
-                  runtime: {
-                    ...runtime,
-                    useWorkspaceDefault: false,
-                    fastMode: event.currentTarget.checked,
-                  },
-                });
-              }}
-            />
-            <span>{t("agentsWorkspace.modelPicker.fastMode")}</span>
-          </label>
-        )}
-      </div>
-      <span className="visually-hidden">
-        {toolLabels[resolved.tool]} · {nativeTools.find((n) => n.id === resolved.tool)?.available ? "available" : "unavailable"}
-      </span>
     </div>
   );
 }

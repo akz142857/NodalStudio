@@ -42,8 +42,27 @@ export function getEffortLabel(effort: AgentReasoningEffort, t: Translate): stri
   return t(EFFORT_LABEL_KEYS[effort]);
 }
 
-export function getSandboxLabel(sandbox: EffectiveCliSandbox, t: Translate): string {
-  return t(SANDBOX_LABEL_KEYS[sandbox]);
+export function normalizeEffectiveCliSandbox(
+  raw: string | null | undefined,
+  fallback: EffectiveCliSandbox = "workspace_write",
+): EffectiveCliSandbox {
+  if (!raw) return fallback;
+  const val = raw.trim().toLowerCase();
+  if (val === "plan_readonly" || val === "read_only" || val === "read-only") {
+    return "plan_readonly";
+  }
+  if (val === "full_access" || val === "danger-full-access") {
+    return "full_access";
+  }
+  if (val === "workspace_write" || val === "workspace-write") {
+    return "workspace_write";
+  }
+  return fallback;
+}
+
+export function getSandboxLabel(sandbox: string | null | undefined, t: Translate): string {
+  const normalized = normalizeEffectiveCliSandbox(sandbox);
+  return t(SANDBOX_LABEL_KEYS[normalized]);
 }
 
 export interface ResolvedAgentRuntime {
@@ -91,13 +110,16 @@ export function resolveEffectiveAgentRuntime(
   if (isUsingWorkspaceDefault) {
     const rawSandbox = runtime.cliSandbox ?? "inherit";
     const isInheritingSandbox = rawSandbox === "inherit";
+    const resolvedDefaultSandbox = normalizeEffectiveCliSandbox(workspaceDefaults.cliSandbox);
     return {
       tool: workspaceDefaults.nativeTool ?? fallbackTool,
       model: workspaceDefaults.model ?? null,
       reasoningEffort: workspaceDefaults.reasoningEffort ?? "default",
       fastMode: Boolean(workspaceDefaults.fastMode),
-      cliSandbox: isInheritingSandbox ? workspaceDefaults.cliSandbox : rawSandbox,
-      rawCliSandbox: rawSandbox,
+      cliSandbox: isInheritingSandbox
+        ? resolvedDefaultSandbox
+        : normalizeEffectiveCliSandbox(rawSandbox, resolvedDefaultSandbox),
+      rawCliSandbox: isInheritingSandbox ? "inherit" : normalizeEffectiveCliSandbox(rawSandbox, resolvedDefaultSandbox),
       isUsingWorkspaceDefault: true,
       isInheritingSandbox,
     };
@@ -109,9 +131,10 @@ export function resolveEffectiveAgentRuntime(
   const fastMode = Boolean(runtime.fastMode);
   const rawSandbox = runtime.cliSandbox ?? "inherit";
   const isInheritingSandbox = rawSandbox === "inherit";
+  const resolvedDefaultSandbox = normalizeEffectiveCliSandbox(workspaceDefaults.cliSandbox);
   const cliSandbox: EffectiveCliSandbox = isInheritingSandbox
-    ? workspaceDefaults.cliSandbox
-    : rawSandbox;
+    ? resolvedDefaultSandbox
+    : normalizeEffectiveCliSandbox(rawSandbox, resolvedDefaultSandbox);
 
   return {
     tool,
@@ -119,7 +142,7 @@ export function resolveEffectiveAgentRuntime(
     reasoningEffort,
     fastMode,
     cliSandbox,
-    rawCliSandbox: rawSandbox,
+    rawCliSandbox: isInheritingSandbox ? "inherit" : cliSandbox,
     isUsingWorkspaceDefault: false,
     isInheritingSandbox,
   };

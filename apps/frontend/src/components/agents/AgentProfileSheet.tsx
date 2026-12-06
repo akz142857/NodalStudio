@@ -2,22 +2,15 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { Button } from "../../design-system/Button";
 import "../../design-system/pass-card.css";
 import { useI18n } from "../../i18n";
-import type {
-  NativeAgentModelCatalog,
-  NativeAgentToolStatus,
-} from "../../platform/agent-tools";
+import type { NativeAgentToolStatus } from "../../platform/agent-tools";
 import { ActionIcon } from "../ActionIcon";
 import {
   LEAD_AGENT_ID,
   type AgentAvatarPortraitId,
   type AgentNativeTool,
   type AgentRoleRecord,
-  type AgentRuntimeConfig,
-  type AgentWorkspaceDefaults,
 } from "../code-view/agents/agent-types";
-import { AgentEnginePicker } from "./AgentEnginePicker";
-import { AgentProfileCapabilityFields } from "./model-picker/AgentCapabilityPicker";
-import { buildDefaultWorkspaceConfig } from "./model-picker/engine-capabilities";
+import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import {
   AgentAvatar,
   getAvatarPortraitLabel,
@@ -66,8 +59,6 @@ export interface AgentProfileUpdate {
   label: string;
   mandate: string;
   nativeTool: AgentNativeTool;
-  model?: string | null;
-  runtime?: AgentRuntimeConfig;
   identity: AgentAvatarIdentity;
   pinned: boolean;
 }
@@ -75,8 +66,6 @@ export interface AgentProfileUpdate {
 export interface AgentProfileSheetProps {
   role: AgentRoleRecord;
   defaultTool: AgentNativeTool;
-  workspaceDefaults?: AgentWorkspaceDefaults;
-  catalogs?: Partial<Record<AgentNativeTool, NativeAgentModelCatalog>>;
   toolLabels: Record<AgentNativeTool, string>;
   nativeTools: readonly NativeAgentToolStatus[];
   onDismiss: () => void;
@@ -87,8 +76,6 @@ export interface AgentProfileSheetProps {
 export function AgentProfileSheet({
   role,
   defaultTool,
-  workspaceDefaults,
-  catalogs = {},
   toolLabels,
   nativeTools,
   onDismiss,
@@ -99,18 +86,11 @@ export function AgentProfileSheet({
   const titleId = useId();
   const isLead = role.id === LEAD_AGENT_ID || role.isLead === true;
 
-  const effectiveWorkspaceDefaults = useMemo(
-    () => buildDefaultWorkspaceConfig(defaultTool, workspaceDefaults),
-    [defaultTool, workspaceDefaults],
-  );
-
   const [label, setLabel] = useState(role.label);
   const [mandate, setMandate] = useState(role.mandate ?? "");
-  const [nativeTool, setNativeTool] = useState<AgentNativeTool>(role.nativeTool ?? defaultTool);
-  const [model, setModel] = useState<string | null>(role.runtime?.model ?? role.model ?? null);
-  const [runtime, setRuntime] = useState<AgentRuntimeConfig>(() => ({
-    ...(role.runtime ?? {}),
-  }));
+  const boundTool: AgentNativeTool = role.nativeTool ?? defaultTool;
+  const boundToolStatus = nativeTools.find((item) => item.id === boundTool);
+  const boundToolAvailable = boundToolStatus ? boundToolStatus.available : true;
   const [identity, setIdentity] = useState<AgentAvatarIdentity>(() => resolveAgentIdentity(role));
   const [displayPortraitId, setDisplayPortraitId] = useState<AgentAvatarPortraitId>(
     () => resolveAgentIdentity(role).portraitId,
@@ -176,12 +156,7 @@ export function AgentProfileSheet({
       await onSave({
         label: resolvedLabel,
         mandate: mandate.trim(),
-        nativeTool,
-        model,
-        runtime: {
-          ...runtime,
-          model,
-        },
+        nativeTool: boundTool,
         identity,
         pinned: isLead ? true : pinned,
       });
@@ -386,53 +361,36 @@ export function AgentProfileSheet({
                 placeholder={t("agentsWorkspace.sheetMandatePlaceholder")}
                 aria-label={t("agentsWorkspace.sheetFieldMandate")}
               />
+              <div
+                className="agent-badge-engine-stamp"
+                data-available={boundToolAvailable ? "true" : "false"}
+                aria-label={`${t("agentsWorkspace.sheetFieldTool")}: ${toolLabels[boundTool]}`}
+              >
+                <AgentEngineBrandIcon tool={boundTool} className="agent-badge-engine-stamp-icon" />
+                <span>{toolLabels[boundTool]}</span>
+                <span className="agent-badge-engine-stamp-dot" aria-hidden="true" />
+                <span className="agent-badge-engine-stamp-status">
+                  {boundToolAvailable
+                    ? t("agentsWorkspace.installedBadge")
+                    : t("agentsWorkspace.notDetectedBadge")}
+                </span>
+              </div>
             </div>
 
-            {/* Perforated badge divider + Engine chip clearance */}
-            <section className="agent-badge-engine-section">
-              <div className="agent-badge-section-bar">
-                <span className="agent-profile-engine-heading">{t("agentsWorkspace.sheetFieldTool")}</span>
-                {!isLead && (
-                  <label className="agent-badge-pin-inline">
-                    <span>{t("agentsWorkspace.rosterPinAgent")}</span>
-                    <input
-                      type="checkbox"
-                      className="ds-switch"
-                      checked={pinned}
-                      onChange={(event) => setPinned(event.currentTarget.checked)}
-                    />
-                  </label>
-                )}
-              </div>
-              <AgentEnginePicker
-                value={nativeTool}
-                toolLabels={toolLabels}
-                nativeTools={nativeTools}
-                onChange={(nextTool) => {
-                  setNativeTool(nextTool);
-                  setModel(null);
-                  setRuntime((prev) => ({
-                    ...prev,
-                    useWorkspaceDefault: false,
-                    model: null,
-                  }));
-                }}
-              />
-              <AgentProfileCapabilityFields
-                tool={nativeTool}
-                model={model}
-                runtime={runtime}
-                workspaceDefaults={effectiveWorkspaceDefaults}
-                toolLabels={toolLabels}
-                nativeTools={nativeTools}
-                catalogs={catalogs}
-                onChange={(update) => {
-                  setNativeTool(update.nativeTool);
-                  setModel(update.model);
-                  setRuntime(update.runtime);
-                }}
-              />
-            </section>
+            {!isLead && (
+              <section className="agent-badge-engine-section">
+                <div className="agent-badge-section-bar">
+                  <span className="agent-profile-engine-heading">{t("agentsWorkspace.rosterPinAgent")}</span>
+                  <input
+                    type="checkbox"
+                    className="ds-switch"
+                    aria-label={t("agentsWorkspace.rosterPinAgent")}
+                    checked={pinned}
+                    onChange={(event) => setPinned(event.currentTarget.checked)}
+                  />
+                </div>
+              </section>
+            )}
           </div>
 
           <footer className="pass-card-footer">

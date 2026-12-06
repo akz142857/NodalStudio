@@ -167,15 +167,13 @@ describe("AgentsWorkspace Agent Roster", () => {
     // Top toolbar no longer has the clunky Handoff button
     expect(screen.queryByRole("button", { name: "Handoff" })).toBeNull();
 
-    // Clicking the composer capability trigger opens the five-zone model & capability popover
+    // Clicking the capability trigger opens the lightweight single-engine model & capability menu
     fireEvent.click(screen.getByRole("button", { name: /Engine: Codex/ }));
-    // Clicking an engine icon on the left rail previews its models without closing the popover
-    fireEvent.click(screen.getByRole("tab", { name: /Google Antigravity/ }));
-    expect(screen.getByRole("dialog", { name: "Engine" })).toBeTruthy();
-    // Selecting a model commits Engine + Model and closes the popover
-    fireEvent.click(screen.getByRole("option", { name: "Gemini 4 Neon" }));
+    expect(screen.getByRole("dialog", { name: /Codex · Model/ })).toBeTruthy();
+    // Selecting a model within the agent's bound engine updates the trigger and closes the menu
+    fireEvent.click(screen.getByRole("option", { name: "GPT-5.4" }));
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Engine: Google Antigravity · Gemini 4 Neon/ })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Engine: Codex · GPT-5\.4/ })).toBeTruthy();
     });
 
     // 1-click "+" immediately creates a specialist agent named after its rolled portrait
@@ -241,8 +239,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.queryByRole("radiogroup", { name: "Change Avatar" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Change Avatar" }));
 
-    // Direct-select engine card grid
-    fireEvent.click(screen.getByRole("radio", { name: /Claude Code/ }));
+    // Pass card is a clean identity sheet with read-only engine stamp (no engine radio cards or model form)
+    const passDialog = screen.getByRole("dialog", { name: /NODAL STUDIO/ });
+    expect(screen.queryByRole("radio", { name: /Claude Code/ })).toBeNull();
+    expect(passDialog.querySelector('[aria-label="Engine: Codex"]')).toBeTruthy();
 
     const nameInput = screen.getByPlaceholderText(/Schema Migration Reviewer/i);
     fireEvent.change(nameInput, { target: { value: "Tomi" } });
@@ -251,7 +251,6 @@ describe("AgentsWorkspace Agent Roster", () => {
     await waitFor(() => {
       const updatedTab = screen.getByRole("tab", { name: /Tomi/ });
       expect(updatedTab).toBeTruthy();
-      expect(screen.getByRole("tab", { name: /Claude/ })).toBeTruthy();
       const portrait = updatedTab.querySelector(".agent-avatar-img");
       expect(portrait).toHaveAttribute("src", expect.not.stringContaining("taoist-brows.webp"));
     });

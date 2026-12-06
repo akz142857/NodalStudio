@@ -11,6 +11,7 @@ export interface AgentEnginePickerProps {
   value: AgentNativeTool;
   toolLabels: Record<AgentNativeTool, string>;
   nativeTools: readonly NativeAgentToolStatus[];
+  locked?: boolean;
   onChange: (toolId: AgentNativeTool) => void;
 }
 
@@ -18,6 +19,7 @@ export function AgentEnginePicker({
   value,
   toolLabels,
   nativeTools,
+  locked = false,
   onChange,
 }: AgentEnginePickerProps) {
   const { t } = useI18n();
@@ -28,6 +30,8 @@ export function AgentEnginePicker({
       className="agent-profile-engine-grid"
       role="radiogroup"
       aria-label={t("agentsWorkspace.sheetFieldTool")}
+      aria-disabled={locked || undefined}
+      data-locked={locked ? "true" : "false"}
     >
       {AGENT_NATIVE_TOOLS.map((toolId, index) => {
         const selected = value === toolId;
@@ -42,12 +46,16 @@ export function AgentEnginePicker({
             type="button"
             role="radio"
             aria-checked={selected}
+            disabled={locked && !selected}
             tabIndex={selected ? 0 : -1}
             className="agent-profile-engine-card"
             data-selected={selected ? "true" : "false"}
             data-available={available ? "true" : "false"}
-            onClick={() => onChange(toolId)}
+            onClick={() => {
+              if (!locked) onChange(toolId);
+            }}
             onKeyDown={(event) => {
+              if (locked) return;
               let nextIndex: number;
               if (event.key === "ArrowRight" || event.key === "ArrowDown") {
                 nextIndex = (index + 1) % AGENT_NATIVE_TOOLS.length;
