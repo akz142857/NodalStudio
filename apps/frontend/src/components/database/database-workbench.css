@@ -583,6 +583,10 @@
 }
 
 .model-subview-toolbar {
+  position: relative;
+  /* Stay above model-workspace-header (30), canvas-toolbar (25), and diagram-export-actions (15),
+     while remaining below dialogs (60+), Global Note (79), Settings (80), and topbar (85). */
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -591,6 +595,16 @@
   background: var(--ds-sidebar);
   border-bottom: 1px solid var(--ds-border);
   flex-shrink: 0;
+}
+
+.model-subview-toolbar .workspace-tools {
+  min-height: 28px;
+}
+
+.model-subview-toolbar .workspace-tools :is(.review-entry, .structure-tools-trigger) {
+  height: 28px;
+  min-height: 28px;
+  padding-inline: 9px;
 }
 
 .model-ontology-host {

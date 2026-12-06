@@ -312,7 +312,7 @@
   height: var(--ds-icon-size);
   flex: none;
 }
-.runtime-actions .icon-button::before { inset: 2px; border-radius: var(--ds-radius-pill); }
+:is(.runtime-actions, .model-subview-toolbar) .icon-button::before { inset: 2px; border-radius: var(--ds-radius-pill); }
 .workspace-tools, .refresh-tool, .app-tools {
   position: relative;
   display: flex;
@@ -346,6 +346,8 @@
   font-weight: var(--ds-weight-medium);
 }
 .workspace-tools .review-entry { font-weight: var(--ds-weight-emphasis); }
+.workspace-tools .review-entry[aria-pressed="true"] { color: var(--ds-accent); }
+.workspace-tools .review-entry[aria-pressed="true"]::before { background: var(--ds-accent-soft); }
 .review-entry-count {
   min-width: 1.4em;
   padding-inline: 4px;
@@ -357,7 +359,7 @@
   text-align: center;
 }
 .structure-tools, .refresh-tool { position: relative; }
-.topbar .structure-tools-trigger > .structure-tools-compact-icon { display: none; }
+:is(.topbar, .model-subview-toolbar) .structure-tools-trigger > .structure-tools-compact-icon { display: none; }
 .structure-tools-menu {
   position: absolute;
   z-index: calc(var(--ds-layer-popover) + 1);
@@ -504,8 +506,8 @@
 .connection-folder-badge[data-tone="accent"] { color: var(--ds-on-accent); background: var(--ds-accent-fill-strong); border-color: var(--ds-accent); }
 
 @container app-shell (max-width: 1240px) {
-  .structure-tools-label, .topbar .structure-tools-trigger > .structure-tools-chevron { display: none; }
-  .topbar .structure-tools-trigger > .structure-tools-compact-icon { display: block; }
+  .structure-tools-label, :is(.topbar, .model-subview-toolbar) .structure-tools-trigger > .structure-tools-chevron { display: none; }
+  :is(.topbar, .model-subview-toolbar) .structure-tools-trigger > .structure-tools-compact-icon { display: block; }
 }
 @container app-shell (max-width: 1050px) {
   .review-entry-label { display: none; }

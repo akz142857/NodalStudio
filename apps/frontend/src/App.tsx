@@ -2390,17 +2390,6 @@ export function App() {
               />
             </div>
           ) : null}
-          {showStructureTools && <div className="workspace-tools" role="group" aria-label={t("navigation.workspaceActions")}>
-            {ontologySnapshot && <IconButton icon="list" className="review-entry" label={pendingReviewCount
-              ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges")}
-              description={t("navigation.reviewChangesHelp")} aria-pressed={mode === "changes" && reviewView === "review"}
-              onClick={() => openChangeReview()}>
-              <span className="review-entry-label" aria-hidden="true">{t("navigation.reviewChanges")}</span>
-              {pendingReviewCount > 0 && <span className="review-entry-count" aria-hidden="true">{i18n.formatNumber(pendingReviewCount)}</span>}
-            </IconButton>}
-            <StructureTools snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
-              open={toolsOpen} onOpenChange={setToolsOpen} onPreviewDdl={(trigger) => setDdlPreviewOpen(true, trigger)} onPreflight={() => setPreflightOpen(true)} />
-          </div>}
           {mode !== "code" && mode !== "terminal" && snapshot && runtime.data?.kind === "desktop" ? (
             <div className="refresh-tool">
               <IconButton
@@ -2462,15 +2451,6 @@ export function App() {
             />
           ) : null}
           <div className="app-tools">
-            <IconButton
-              icon="settings"
-              label={t("navigation.openSettings")}
-              description={settingsShortcut ? formatCommandShortcut(settingsShortcut) : undefined}
-              onClick={(event) => {
-                event.currentTarget.focus({ preventScroll: true });
-                openSettings();
-              }}
-            />
             {runtime.data?.kind === "desktop" ? (
               <>
                 <GlobalNote note={globalNote} />
@@ -2486,6 +2466,15 @@ export function App() {
             {availableUpdateLabel && !showUpdateBanner && <IconButton icon="upgrade" label={availableUpdateLabel}
               floatingTooltip={availableUpdateLabel} className="app-update-trigger" onClick={() => openSettings("updates")} />}
             <IconButton ref={notificationsButton} icon="bell" label={t("navigation.openNotifications")} description={notices.length ? t("navigation.notifications", { value0: notices.length }) : t("navigation.noNotifications")} className="notification-button" aria-expanded={noticesOpen} onClick={() => setNoticesOpen((value) => !value)}>{notices.length ? <b aria-hidden="true">{notices.length > 99 ? "99+" : notices.length}</b> : null}</IconButton>
+            <IconButton
+              icon="settings"
+              label={t("navigation.openSettings")}
+              description={settingsShortcut ? formatCommandShortcut(settingsShortcut) : undefined}
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                openSettings();
+              }}
+            />
           </div>
           {runtime.data?.kind === "desktop" && <UpgradeCelebrationNotice celebration={celebration} onDismiss={dismissCelebration}
             obscured={celebrationObscured} reduceMotion={settings.app.appearance.reduceMotion}
@@ -2914,6 +2903,11 @@ export function App() {
                 codeNavigation={terminalCodeNavigation}
                 offlineMode={settings.app.privacy.offlineMode}
                 remoteAiAllowed={!settings.app.privacy.offlineMode && settings.remoteAiAllowed !== false}
+                databaseProjectRemoteAiAllowed={
+                  !settings.app.privacy.offlineMode
+                  && settings.remoteAiAllowed !== false
+                  && settings.project?.allowRemoteAi !== false
+                }
                 databaseRemoteAiAllowed={
                   !settings.app.privacy.offlineMode
                   && settings.remoteAiAllowed !== false
@@ -3001,20 +2995,35 @@ export function App() {
           />
           </LocalAdaptationEnabled.Provider>
           {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
-          {mode === "explore" && ontologySnapshot && !preflightOpen && !documentVisible ? (
+          {(mode === "explore" || mode === "changes") && !preflightOpen && !documentVisible ? (
             <div className="model-subview-toolbar">
-              <Segmented
-                label={t("navigation.modelView")}
-                value={modelSubView}
-                onChange={(next) => {
-                  if (next === "ontology") setOntologySelection(undefined);
-                  setModelSubView(next);
-                }}
-                options={[
-                  { value: "er", label: t("navigation.erModel") },
-                  { value: "ontology", label: t("ontology.title") },
-                ]}
-              />
+              {ontologySnapshot ? (
+                <Segmented<"er" | "ontology" | "changes">
+                  label={t("navigation.modelView")}
+                  value={mode === "changes" ? "changes" : modelSubView}
+                  onChange={(next) => {
+                    if (next === "changes") return;
+                    if (next === "ontology") setOntologySelection(undefined);
+                    setModelSubView(next);
+                    if (mode !== "explore") setMode("explore");
+                  }}
+                  options={[
+                    { value: "er", label: t("navigation.erModel") },
+                    { value: "ontology", label: t("ontology.title") },
+                  ]}
+                />
+              ) : <div />}
+              <div className="workspace-tools" role="group" aria-label={t("navigation.workspaceActions")}>
+                {ontologySnapshot && <IconButton icon="list" className="review-entry" label={pendingReviewCount
+                  ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges")}
+                  description={t("navigation.reviewChangesHelp")} aria-pressed={mode === "changes" && reviewView === "review"}
+                  onClick={() => openChangeReview()}>
+                  <span className="review-entry-label" aria-hidden="true">{t("navigation.reviewChanges")}</span>
+                  {pendingReviewCount > 0 && <span className="review-entry-count" aria-hidden="true">{i18n.formatNumber(pendingReviewCount)}</span>}
+                </IconButton>}
+                <StructureTools snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
+                  open={toolsOpen} onOpenChange={setToolsOpen} onPreviewDdl={(trigger) => setDdlPreviewOpen(true, trigger)} onPreflight={() => setPreflightOpen(true)} />
+              </div>
             </div>
           ) : null}
           {mode === "changes" ? <div className="changes-view-toolbar">

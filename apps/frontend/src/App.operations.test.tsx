@@ -36,18 +36,28 @@ function reviewFor(snapshot: DatabaseSnapshot, pendingCount: number): ChangeRevi
 }
 describe("App snapshot operation feedback", () => {
   beforeEach(() => localStorage.clear()); afterEach(() => vi.restoreAllMocks());
-  it("keeps review visible and groups structure actions in a keyboard-operated menu in both workspaces", async () => {
+  it("places Settings to the right of notifications in the topbar and hosts review + structure tools in the model subview bar", async () => {
     vi.spyOn(getPlatform(), "getSemantics").mockResolvedValue(reportSemantics);
     await mount();
-    const tools = within(screen.getByRole("group", { name: "Application tools" }));
-    for (const name of ["Review changes", "Structure tools", "Refresh schema", "Open Settings", "Open Cloud Sync", "Open notifications"]) {
-      const button = tools.getByRole("button", { name });
+    const appTools = within(screen.getByRole("group", { name: "Application tools" }));
+    for (const name of ["Refresh schema", "Open Cloud Sync", "Open notifications", "Open Settings"]) {
+      const button = appTools.getByRole("button", { name });
       for (const child of button.children) expect(child).toHaveAttribute("aria-hidden", "true");
     }
-    const trigger = tools.getByRole("button", { name: "Structure tools" });
+    const appButtons = appTools.getAllByRole("button").map((btn) => btn.getAttribute("aria-label"));
+    expect(appButtons.indexOf("Open Settings")).toBeGreaterThan(appButtons.indexOf("Open notifications"));
+    expect(appTools.queryByRole("button", { name: "Review changes" })).not.toBeInTheDocument();
+    expect(appTools.queryByRole("button", { name: "Structure tools" })).not.toBeInTheDocument();
+
+    const workspaceTools = within(screen.getByRole("group", { name: "Workspace actions" }));
+    for (const name of ["Review changes", "Structure tools"]) {
+      const button = workspaceTools.getByRole("button", { name });
+      for (const child of button.children) expect(child).toHaveAttribute("aria-hidden", "true");
+    }
+    const trigger = workspaceTools.getByRole("button", { name: "Structure tools" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true"));
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    const menu = within(tools.getByRole("menu", { name: "Structure tools" }));
+    const menu = within(workspaceTools.getByRole("menu", { name: "Structure tools" }));
     expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
       "Preview DDL…", "Structure preflight", "Export structure document…", "Export interactive viewer…",
     ]);
@@ -62,15 +72,28 @@ describe("App snapshot operation feedback", () => {
     expect(viewer).toHaveFocus();
     fireEvent.keyDown(viewer, { key: "Escape" });
     expect(trigger).toHaveFocus();
-    expect(tools.queryByRole("menu")).not.toBeInTheDocument();
+    expect(workspaceTools.queryByRole("menu")).not.toBeInTheDocument();
+
+    // Entering Review changes keeps the model subview bar visible so users can switch right back to ER Model.
+    fireEvent.click(workspaceTools.getByRole("button", { name: "Review changes" }));
+    expect(screen.getByRole("button", { name: "Review changes" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "ER Model" }));
+    expect(screen.getByRole("button", { name: "ER Model" })).toHaveAttribute("aria-pressed", "true");
+
+    // Database mode topbar stays clean without model-scoped structure tools.
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
-    expect(tools.getByRole("button", { name: "Review changes" })).toBeVisible();
-    fireEvent.click(trigger);
+    expect(screen.queryByRole("button", { name: "Review changes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Structure tools" })).not.toBeInTheDocument();
+
+    // Return to Model and test outside click + Structure preflight opening.
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    const modelTrigger = screen.getByRole("button", { name: "Structure tools" });
+    fireEvent.click(modelTrigger);
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open Settings" }));
-    expect(trigger).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(trigger);
-    fireEvent.click(tools.getByRole("menuitem", { name: "Structure preflight" }));
-    expect(tools.queryByRole("menu")).not.toBeInTheDocument();
+    expect(modelTrigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(modelTrigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Structure preflight" }));
+    expect(screen.queryByRole("menu", { name: "Structure tools" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Structure preflight" })).toBeVisible();
   });
   it("offers direct review after a manual schema change and scopes pending counts to the current source", async () => {

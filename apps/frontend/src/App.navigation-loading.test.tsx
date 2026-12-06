@@ -54,6 +54,7 @@ it("keeps the shell mounted and selection visible while each first-use page load
   await act(async () => { gates.settings.resolve(); await gates.settings.promise; });
   fireEvent.click(await screen.findByRole("button", { name: "Close loaded settings" }));
   expect(modes.closest("main")).toBe(shell);
+  fireEvent.click(within(modes).getByRole("button", { name: "Model" }));
   chooseStructureTool("Preview DDL…");
   expect(shell).toBeInTheDocument();
   expect(shell).toHaveAttribute("inert");
