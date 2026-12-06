@@ -33,7 +33,8 @@ use super::{
     MergeAction, PortableConnection, PreviewRow, SyncEntry, SyncError,
     entity_codec::{
         LocalSnapshot, OpsCatalogMutations, PendingSyncReviewItem, build_keep_both_copy,
-        encode_workspace_record_outbound, entity_enabled, escalate_global_note_removal_conflict,
+        collect_github_task_keys, encode_workspace_record_outbound, entity_enabled,
+        escalate_global_note_removal_conflict, is_github_blocked_workspace_record,
         is_global_note_alias_entity, is_global_note_entity, is_valid_remote_entity,
         resolve_navigation_order_conflict, stage_entity_delete, stage_entity_upsert,
         summarize_entity, target_database_type_is_sqlite, workspace_entity_id,
@@ -1393,8 +1394,10 @@ async fn sync_cycle_detailed(
                 .push(change);
         }
 
+        let github_blocked_local = snapshot.github_blocked_agent_tasks();
+
         // Hydrate any previously deferred or newly-in-scope remote entities (`local_ref_id.is_none()`)
-        // that are not already awaiting review or superseded by incoming changes.
+        // that are not already awaiting review, GitHub-blocked locally, or superseded by incoming changes.
         let open_review_keys: BTreeSet<(EntityKind, String)> = existing_reviews
             .iter()
             .map(|r| (r.entity_kind, r.entity_id.clone()))
@@ -1402,6 +1405,8 @@ async fn sync_cycle_detailed(
         for ((kind, entity_id), state) in &entity_states {
             let group_key = (entity_kind_priority(*kind), *kind, entity_id.clone());
             if !entity_enabled(*kind, entity_id, binding.scope)
+                || (*kind == EntityKind::WorkspaceRecord
+                    && github_blocked_local.contains(entity_id))
                 || state.base_deleted
                 || state.local_ref_id.is_some()
                 || open_review_keys.contains(&(*kind, entity_id.clone()))
@@ -1480,11 +1485,59 @@ async fn sync_cycle_detailed(
             entity_states.insert((kind, entity_id), next_state);
         }
 
-        let github_blocked_local = snapshot.github_blocked_agent_tasks();
-
         // 2. RECONCILE + SECURITY MERGE GATE
         for ((_, kind, entity_id), changes) in grouped {
             if kind == EntityKind::WorkspaceRecord && github_blocked_local.contains(&entity_id) {
+                if let Some(primary) = select_entity_heads(&changes).into_iter().next() {
+                    let prev = entity_states.get(&(kind, entity_id.clone()));
+                    let preserved_local_ref = prev.and_then(|s| s.local_ref_id.clone());
+                    let should_advance = prev.is_none_or(|state| {
+                        state
+                            .head_hlc
+                            .or(state.base_hlc)
+                            .is_none_or(|prev_hlc| primary.hlc >= prev_hlc)
+                    });
+                    if should_advance {
+                        let next_state = match &primary.op {
+                            EntityOp::Upsert { payload } => EntityBaseState {
+                                kind,
+                                entity_id: entity_id.clone(),
+                                local_ref_id: preserved_local_ref,
+                                base_rev_id: Some(primary.rev_id),
+                                base_hlc: Some(primary.hlc),
+                                base_payload: Some(canonicalize_json(payload)),
+                                base_deleted: false,
+                                head_rev_id: Some(primary.rev_id),
+                                head_hlc: Some(primary.hlc),
+                                tombstone_at: None,
+                            },
+                            EntityOp::Delete => EntityBaseState {
+                                kind,
+                                entity_id: entity_id.clone(),
+                                local_ref_id: preserved_local_ref,
+                                base_rev_id: Some(primary.rev_id),
+                                base_hlc: Some(primary.hlc),
+                                base_payload: None,
+                                base_deleted: true,
+                                head_rev_id: Some(primary.rev_id),
+                                head_hlc: Some(primary.hlc),
+                                tombstone_at: Some(now_str.clone()),
+                            },
+                        };
+                        tx_batch
+                            .upsert_entity_states
+                            .push(base_to_stored_state(&next_state));
+                        entity_states.insert((kind, entity_id.clone()), next_state);
+                    }
+                    for rev in existing_reviews
+                        .iter()
+                        .filter(|r| r.entity_kind == kind && r.entity_id == entity_id)
+                    {
+                        tx_batch
+                            .delete_pending_review_ids
+                            .push(rev.review_id.clone());
+                    }
+                }
                 continue;
             }
             let raw_base_state = entity_states.get(&(kind, entity_id.clone())).cloned();
@@ -2725,6 +2778,7 @@ async fn resolve_sync_pending_reviews_locked(
         .collect();
     let mut origin_map = origin_map_from_states(&entity_states, &snapshot.profiles);
     let current_local = snapshot.canonical_entities(binding.scope, &origin_map);
+    let github_blocked_local = snapshot.github_blocked_agent_tasks();
 
     // Pair and sort resolutions so parent Connections are resolved before child Views/Relationships.
     let mut ordered: Vec<(u8, SyncReviewResolution, &PendingSyncReviewItem)> = resolutions
@@ -2743,6 +2797,35 @@ async fn resolve_sync_pending_reviews_locked(
     for (_, resolution, review) in ordered {
         let key = entity_state_key(review.entity_kind, &review.entity_id);
         let prev_state = entity_states.get(&(review.entity_kind, review.entity_id.clone()));
+
+        if review.entity_kind == EntityKind::WorkspaceRecord
+            && github_blocked_local.contains(&review.entity_id)
+        {
+            let next_state = EntityBaseState {
+                kind: review.entity_kind,
+                entity_id: review.entity_id.clone(),
+                local_ref_id: prev_state.and_then(|s| s.local_ref_id.clone()),
+                base_rev_id: Some(review.remote_rev_id),
+                base_hlc: Some(review.remote_hlc),
+                base_payload: if review.remote_deleted {
+                    None
+                } else {
+                    review.remote_payload.as_ref().map(canonicalize_json)
+                },
+                base_deleted: review.remote_deleted,
+                head_rev_id: Some(review.remote_rev_id),
+                head_hlc: Some(review.remote_hlc),
+                tombstone_at: review.remote_deleted.then(|| now_str.clone()),
+            };
+            tx_batch
+                .upsert_entity_states
+                .push(base_to_stored_state(&next_state));
+            binding.pending_merge_parents.remove(&key);
+            tx_batch
+                .delete_pending_review_ids
+                .push(review.review_id.clone());
+            continue;
+        }
 
         match resolution.decision {
             ReviewDecision::KeepLocal => {
@@ -3557,11 +3640,10 @@ fn legacy_extra_payload_to_entities(
             }
         }
         LegacyExtraPayload::WorkspaceRecords { records, .. } => {
-            for rec in records {
-                if rec.deleted_at.is_some() || !rec.is_valid() {
-                    continue;
-                }
-                let ws = WorkspaceRecord {
+            let ws_records: Vec<WorkspaceRecord> = records
+                .iter()
+                .filter(|rec| rec.is_valid())
+                .map(|rec| WorkspaceRecord {
                     id: String::new(),
                     entity_type: rec.entity_type.clone(),
                     scope_key: rec.scope_key.clone(),
@@ -3575,10 +3657,18 @@ fn legacy_extra_payload_to_entities(
                     external_ref_json: rec.external_ref_json.clone(),
                     created_at: rec.created_at.clone(),
                     updated_at: rec.updated_at.clone(),
-                    deleted_at: None,
-                };
-                let entity_id = workspace_entity_id(&ws);
-                if let Some(val) = encode_workspace_record_outbound(&ws) {
+                    deleted_at: rec.deleted_at.clone(),
+                })
+                .collect();
+            let github_task_keys = collect_github_task_keys(&ws_records);
+            for ws in &ws_records {
+                if ws.deleted_at.is_some()
+                    || is_github_blocked_workspace_record(ws, &github_task_keys)
+                {
+                    continue;
+                }
+                let entity_id = workspace_entity_id(ws);
+                if let Some(val) = encode_workspace_record_outbound(ws) {
                     out.push((EntityKind::WorkspaceRecord, entity_id, val));
                 }
             }
@@ -3951,6 +4041,7 @@ async fn migrate_legacy_connection_folder_internal(
     }
 
     let local_entities = snapshot.canonical_entities(scope, &origin_map);
+    let github_blocked_local = snapshot.github_blocked_agent_tasks();
     let mut ordered_unseen = read_result.unseen_entities;
     ordered_unseen.sort_by_key(|(kind, id, _)| (entity_kind_priority(*kind), id.clone()));
     let now_str = Utc::now().to_rfc3339();
@@ -3959,6 +4050,7 @@ async fn migrate_legacy_connection_folder_internal(
     for (kind, entity_id, payload) in ordered_unseen {
         if !entity_enabled(kind, &entity_id, scope)
             || !is_valid_remote_entity(kind, &entity_id, &payload)
+            || (kind == EntityKind::WorkspaceRecord && github_blocked_local.contains(&entity_id))
         {
             continue;
         }
@@ -5101,6 +5193,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn github_linked_agent_tasks_never_leak_or_emit_delete_tombstones() {
         let dir = tempfile::tempdir().unwrap();
         let manifest = create_test_library(dir.path());
@@ -5199,6 +5292,87 @@ mod tests {
         assert!(
             b_tasks_after[0].payload_json.contains("Initial Local Task"),
             "GitHub-linked updates must not leak to peer devices"
+        );
+
+        // 4. Device B edits the non-GitHub copy and syncs; Device A must advance entity_states to B's head
+        // without overwriting A's local GitHub-linked record, and cross-worktree runs on A must stay local.
+        store_b
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: Some(b_tasks_after[0].id.clone()),
+                entity_type: "agent_task".into(),
+                scope_key: "repo-1".into(),
+                record_key: "task-local-then-linked".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json: r#"{"id":"task-local-then-linked","title":"Remote Peer Update"}"#
+                    .into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+        store_a
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: "agent_run".into(),
+                scope_key: "repo-1-managed-worktree".into(),
+                record_key: "run-worktree-gh".into(),
+                workspace_id: Some("personal".into()),
+                owner_id: Some("local".into()),
+                visibility: Some("personal".into()),
+                status: Some("open".into()),
+                payload_json:
+                    r#"{"id":"run-worktree-gh","taskId":"task-local-then-linked","prompt":"Secret"}"#
+                        .into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+        let b_head_rev = store_b
+            .list_sync_entity_states()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.entity_id == "agent_task|personal|repo-1|task-local-then-linked")
+            .and_then(|s| s.head_rev_id)
+            .unwrap();
+
+        sync_cycle(&rt_a, &store_a, None).await.unwrap();
+        sync_cycle(&rt_b, &store_b, None).await.unwrap();
+
+        let a_task_after = store_a
+            .list_workspace_records(Some("agent_task"), Some("repo-1"), false)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.record_key == "task-local-then-linked")
+            .unwrap();
+        assert!(a_task_after.payload_json.contains("Linked To GitHub Now"));
+        assert!(a_task_after.external_ref_json.is_some());
+
+        let a_state_after = store_a
+            .list_sync_entity_states()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.entity_id == "agent_task|personal|repo-1|task-local-then-linked")
+            .unwrap();
+        assert_eq!(
+            a_state_after.head_rev_id.as_deref(),
+            Some(b_head_rev.as_str())
+        );
+        assert!(a_state_after.local_ref_id.is_some());
+
+        let b_runs = store_b
+            .list_workspace_records(Some("agent_run"), None, false)
+            .await
+            .unwrap();
+        assert!(
+            b_runs.is_empty(),
+            "Worktree agent_run linked to a GitHub task must never sync to peer devices"
         );
     }
 

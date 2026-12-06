@@ -11,6 +11,7 @@ import type {
   GitRemoteInfo,
 } from "../../../platform/github";
 import * as githubApi from "../../../platform/github";
+import * as agentStorage from "../agents/agent-storage";
 import { resetInMemoryAgentStoreForTests } from "../agents/agent-storage";
 import type { AgentTaskRecord } from "../agents/agent-types";
 import { CodeDraftPrModal } from "./CodeDraftPrModal";
@@ -28,6 +29,7 @@ vi.mock("../../../platform/github", async () => {
     codeReviewCreateManagedWorktree: vi.fn(),
     codeReviewGitPushBranch: vi.fn(),
     githubListAccounts: vi.fn(),
+    githubDetectGhAccounts: vi.fn(),
     githubGetRepoBinding: vi.fn(),
     githubSetRepoBinding: vi.fn(),
     githubListTasks: vi.fn(),
@@ -115,6 +117,7 @@ beforeEach(() => {
 
   vi.mocked(githubApi.codeReviewListGitRemotes).mockResolvedValue([SAMPLE_REMOTE]);
   vi.mocked(githubApi.githubListAccounts).mockResolvedValue([SAMPLE_ACCOUNT]);
+  vi.mocked(githubApi.githubDetectGhAccounts).mockResolvedValue([]);
   vi.mocked(githubApi.githubGetRepoBinding).mockResolvedValue(null);
   vi.mocked(githubApi.githubSetRepoBinding).mockImplementation((input) => Promise.resolve(input));
   vi.mocked(githubApi.githubListManagedWorktrees).mockResolvedValue([]);
@@ -224,6 +227,130 @@ describe("CodeTasksPanel", () => {
       );
     });
   });
+
+  it("auto-detects gh CLI accounts once on non-MAS builds when no accounts exist, and skips on MAS builds", async () => {
+    vi.mocked(githubApi.githubListAccounts)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([SAMPLE_ACCOUNT]);
+    vi.mocked(githubApi.githubDetectGhAccounts).mockResolvedValueOnce([SAMPLE_ACCOUNT]);
+
+    const { unmount } = renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        isMasBuild={false}
+        onSelectTask={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(githubApi.githubDetectGhAccounts).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText("Nothing is assigned to you yet in this repository.")).toBeInTheDocument();
+    unmount();
+
+    vi.mocked(githubApi.githubDetectGhAccounts).mockClear();
+    vi.mocked(githubApi.githubListAccounts).mockResolvedValue([]);
+
+    renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        isMasBuild={true}
+        onSelectTask={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Connect GitHub to browse tasks")).toBeInTheDocument();
+    expect(githubApi.githubDetectGhAccounts).not.toHaveBeenCalled();
+  });
+
+  it("supports open/closed/all state filtering and exposes Clean Worktree on merged PRs without nested buttons", async () => {
+    const mergedPr = makeTaskItem({
+      kind: "pr",
+      number: 71,
+      title: "Ship telemetry cleanup",
+      state: "merged",
+      url: "https://github.com/octocat/hello-world/pull/71",
+    });
+    vi.mocked(githubApi.githubListManagedWorktrees).mockResolvedValue([
+      {
+        repoKey: "repo-1",
+        externalKey: "github.com/octocat/hello-world#pr:71",
+        worktreePath: "/tmp/wt/pr-71",
+        branch: null,
+        purpose: "review",
+        headSha: "abc1234",
+        updatedAt: "2026-12-06T01:00:00Z",
+      },
+    ]);
+    vi.mocked(githubApi.githubListTasks).mockImplementation((input) =>
+      Promise.resolve({
+        items: input.state === "closed" ? [mergedPr] : [],
+        hasNextPage: false,
+        nextPage: null,
+        fetchedAt: "2026-12-06T01:00:00Z",
+        fromCache: false,
+        viewerLogin: "octocat",
+        rateLimitRemaining: 4999,
+        rateLimitResetAt: null,
+      }),
+    );
+
+    const onCleanWorktree = vi.fn();
+    renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        onSelectTask={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onCleanWorktree={onCleanWorktree}
+      />,
+    );
+
+    expect(await screen.findByText("Nothing is assigned to you yet in this repository.")).toBeInTheDocument();
+    const closedBtn = screen.getByRole("button", { name: "Closed" });
+    fireEvent.click(closedBtn);
+
+    expect(await screen.findByText("Ship telemetry cleanup")).toBeInTheDocument();
+    const cleanBtn = screen.getByRole("button", { name: "Clean Worktree" });
+    expect(cleanBtn.closest("button")).toBe(cleanBtn);
+    fireEvent.click(cleanBtn);
+    expect(onCleanWorktree).toHaveBeenCalledWith("/tmp/wt/pr-71", "#71 Ship telemetry cleanup");
+  });
+
+  it("keeps Load more reachable when page 1 is post-filtered empty and supports roving tab keyboard navigation", async () => {
+    vi.mocked(githubApi.githubListTasks).mockResolvedValueOnce({
+      items: [],
+      hasNextPage: true,
+      nextPage: 2,
+      fetchedAt: "2026-12-06T01:00:00Z",
+      fromCache: false,
+      viewerLogin: "octocat",
+      rateLimitRemaining: 4999,
+      rateLimitResetAt: null,
+    });
+
+    renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        onSelectTask={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole("button", { name: "Load more" })).toBeInTheDocument();
+    expect(screen.queryByText("Nothing is assigned to you yet in this repository.")).not.toBeInTheDocument();
+
+    const tablist = screen.getByRole("tablist");
+    fireEvent.keyDown(tablist, { key: "ArrowRight" });
+    const issuesTab = screen.getByRole("tab", { name: "Issues" });
+    expect(issuesTab).toHaveAttribute("aria-selected", "true");
+    expect(issuesTab).toHaveAttribute("tabindex", "0");
+  });
 });
 
 describe("CodeTaskDetail", () => {
@@ -299,6 +426,142 @@ describe("CodeTaskDetail", () => {
     expect(prompt).toContain("@alice");
     expect(prompt).not.toContain("@stranger");
   });
+
+  it("isolates issue and review comments with identical numeric IDs, jumps to file:line, supports Pull Latest, and enforces read-only mode when repo is unmatched", async () => {
+    const issueCommentSameId: GitHubCommentItem = {
+      id: 50,
+      author: "alice",
+      authorAssociation: "MEMBER",
+      body: "Top-level issue discussion",
+      hasHiddenHtmlComments: false,
+      createdAt: "2026-12-06T02:00:00Z",
+      updatedAt: "2026-12-06T02:00:00Z",
+      url: "https://github.com/octocat/hello-world/pull/88#issuecomment-50",
+      path: null,
+      line: null,
+      isReviewComment: false,
+    };
+    const reviewCommentSameId: GitHubCommentItem = {
+      id: 50,
+      author: "bob",
+      authorAssociation: "MEMBER",
+      body: "Inline review suggestion",
+      hasHiddenHtmlComments: false,
+      createdAt: "2026-12-06T02:05:00Z",
+      updatedAt: "2026-12-06T02:05:00Z",
+      url: "https://github.com/octocat/hello-world/pull/88#discussion_r50",
+      path: "src/auth.ts",
+      line: 42,
+      isReviewComment: true,
+    };
+
+    const prItem = makeTaskItem({
+      kind: "pr",
+      number: 88,
+      title: "Harden auth middleware",
+      url: "https://github.com/octocat/hello-world/pull/88",
+      headSha: "bbbb2222cccc",
+      baseSha: "aaaa1111dddd",
+    });
+    const detail = makeTaskDetail({
+      item: prItem,
+      comments: [issueCommentSameId, reviewCommentSameId],
+    });
+    vi.mocked(githubApi.githubGetTaskDetail).mockResolvedValue(detail);
+
+    const onSendToAgent = vi.fn();
+    const onOpenFileAtLine = vi.fn();
+    const onReviewPrInCode = vi.fn();
+    const existingTask: AgentTaskRecord = {
+      id: "task_pr_88",
+      repoKey: "repo-1",
+      title: "#88 Harden auth middleware",
+      goal: "Review PR",
+      acceptanceCriteria: "",
+      stage: "review",
+      revision: 1,
+      deviceWorktreePath: "/tmp/wt/pr-88",
+      baseCommit: "aaaa1111dddd",
+      targetCommit: "111100002222",
+      isWorktreeSnapshot: false,
+      diffFingerprint: null,
+      contextPaths: [],
+      externalRef: {
+        provider: "github",
+        host: "github.com",
+        repoId: "github.com/octocat/hello-world",
+        owner: "octocat",
+        repo: "hello-world",
+        kind: "pr",
+        number: 88,
+        url: prItem.url,
+        headSha: "111100002222",
+      },
+      interactionMode: "review",
+      attachedEvidence: null,
+      createdAt: "2026-12-06T00:00:00Z",
+      updatedAt: "2026-12-06T00:00:00Z",
+    };
+
+    const { rerender } = renderWithI18n(
+      <CodeTaskDetail
+        item={prItem}
+        existingLocalTask={existingTask}
+        onBackToFiles={vi.fn()}
+        onStartWork={vi.fn()}
+        onContinueWork={vi.fn()}
+        onReviewPrInCode={onReviewPrInCode}
+        onSendToAgent={onSendToAgent}
+        onOpenDraftPr={vi.fn()}
+        onOpenReviewSummary={vi.fn()}
+        onCleanWorktree={vi.fn()}
+        onOpenFileAtLine={onOpenFileAtLine}
+      />,
+    );
+
+    const aliceCheckbox = await screen.findByRole("checkbox", { name: "@alice" });
+    const bobCheckbox = screen.getByRole("checkbox", { name: "@bob" });
+    expect(aliceCheckbox).toBeChecked();
+    expect(bobCheckbox).toBeChecked();
+
+    // Uncheck @alice (issue:50) while keeping @bob (review:50) checked.
+    fireEvent.click(aliceCheckbox);
+    expect(aliceCheckbox).not.toBeChecked();
+    expect(bobCheckbox).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Audit with Agent (Read-Only)" }));
+    const [prompt] = onSendToAgent.mock.calls[0] as [string];
+    expect(prompt).toContain("Inline review suggestion");
+    expect(prompt).not.toContain("Top-level issue discussion");
+
+    // Click file:line review comment jump button.
+    fireEvent.click(screen.getByRole("button", { name: /src\/auth\.ts/i }));
+    expect(onOpenFileAtLine).toHaveBeenCalledWith("src/auth.ts", 42);
+
+    // Click Pull Latest on head-drift banner.
+    fireEvent.click(screen.getByRole("button", { name: "Pull Latest" }));
+    expect(onReviewPrInCode).toHaveBeenCalledTimes(1);
+
+    // Unmatched repo renders read-only banner and hides local mutation actions.
+    rerender(
+      <TestWrapper>
+        <CodeTaskDetail
+          item={prItem}
+          isRepoMatched={false}
+          onBackToFiles={vi.fn()}
+          onStartWork={vi.fn()}
+          onContinueWork={vi.fn()}
+          onReviewPrInCode={onReviewPrInCode}
+          onSendToAgent={onSendToAgent}
+          onOpenDraftPr={vi.fn()}
+          onOpenReviewSummary={vi.fn()}
+          onCleanWorktree={vi.fn()}
+        />
+      </TestWrapper>,
+    );
+    expect(screen.getByText("Repository octocat/hello-world is not open locally")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review in Code" })).not.toBeInTheDocument();
+  });
 });
 
 describe("CodeStartWorkModal", () => {
@@ -351,6 +614,39 @@ describe("CodeStartWorkModal", () => {
     expect(startedTask.externalRef?.kind).toBe("issue");
     expect(startedTask.externalRef?.number).toBe(42);
     expect(githubApi.githubRecordManagedWorktree).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces non-blocking warning when githubAssignIssue fails without blocking worktree start", async () => {
+    vi.mocked(githubApi.codeReviewCreateManagedWorktree).mockResolvedValue({
+      path: "/tmp/worktrees/task-42",
+      name: "task-42",
+      branch: "feat/42-fix-login-redirect-loop",
+      head: "abcdef123456",
+      reused: false,
+    });
+    vi.mocked(githubApi.githubRecordManagedWorktree).mockImplementation((input) => Promise.resolve(input));
+    vi.mocked(githubApi.githubAssignIssue).mockRejectedValueOnce(new Error("forbidden::Missing write permission"));
+
+    const onStarted = vi.fn();
+    renderWithI18n(
+      <CodeStartWorkModal
+        projectId="proj-1"
+        repoKey="repo-1"
+        detail={makeTaskDetail()}
+        viewerLogin="octocat"
+        onStarted={onStarted}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText("Also assign this issue to me on GitHub"));
+    fireEvent.click(screen.getByRole("button", { name: "Create Task Worktree" }));
+
+    await waitFor(() => {
+      expect(onStarted).toHaveBeenCalledTimes(1);
+    });
+    const warning = onStarted.mock.calls[0][2] as string | undefined;
+    expect(warning).toContain("Missing write permission");
   });
 });
 
@@ -457,6 +753,91 @@ describe("CodeDraftPrModal", () => {
     expect(publishedPr).toEqual(reusedResult);
     expect(updatedTask?.externalRef?.linkedPrNumber).toBe(108);
     expect(updatedTask?.externalRef?.linkedPrUrl).toBe("https://github.com/octocat/hello-world/pull/108");
+    // Submit button is locked once published so duplicates cannot be created.
+    expect(screen.getByRole("button", { name: "Draft PR Ready" })).toBeDisabled();
+    // PR template is fetched once per projectId despite edits.
+    expect(githubApi.codeReviewReadPrTemplate).toHaveBeenCalledTimes(1);
+  });
+
+  it("strips fork owner prefix on push, validates detached HEAD & same-branch, and isolates saveAgentTask failure", async () => {
+    vi.mocked(githubApi.codeReviewReadPrTemplate).mockResolvedValue(null);
+    vi.mocked(githubApi.codeReviewGitPushBranch).mockResolvedValue({
+      remote: "origin",
+      branch: "fix-fork-branch",
+      headSha: "abcd1234",
+      output: "",
+    });
+    vi.mocked(githubApi.githubCreateDraftPr).mockResolvedValue({
+      number: 204,
+      url: "https://github.com/octocat/hello-world/pull/204",
+      title: "Fork fix",
+      isDraft: true,
+      reusedExisting: false,
+      headSha: "abcd1234",
+    });
+    const saveSpy = vi.spyOn(agentStorage, "saveAgentTask").mockRejectedValueOnce(new Error("SQLite busy"));
+
+    const localTask: AgentTaskRecord = {
+      id: "task_fork",
+      repoKey: "repo-1",
+      title: "Fork fix",
+      goal: "Test fork push",
+      acceptanceCriteria: "",
+      stage: "develop",
+      revision: 1,
+      deviceWorktreePath: "/tmp/wt/fork",
+      baseCommit: "1111111",
+      targetCommit: null,
+      isWorktreeSnapshot: false,
+      diffFingerprint: null,
+      contextPaths: [],
+      externalRef: null,
+      interactionMode: "develop",
+      attachedEvidence: null,
+      createdAt: "2026-12-06T00:00:00Z",
+      updatedAt: "2026-12-06T00:00:00Z",
+    };
+
+    const onPublished = vi.fn();
+    renderWithI18n(
+      <CodeDraftPrModal
+        projectId="proj-1"
+        repoKey="repo-1"
+        host="github.com"
+        owner="octocat"
+        repo="hello-world"
+        defaultBaseBranch="main"
+        defaultHeadBranch="HEAD"
+        task={localTask}
+        onPublished={onPublished}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    // Detached HEAD blocks submit and never shows "HEAD" in target banner.
+    const submitBtn = screen.getByRole("button", { name: "Publish Draft PR" });
+    expect(submitBtn).toBeDisabled();
+
+    // Same branch as base also blocks submit.
+    const headInput = screen.getByLabelText("Head Branch");
+    fireEvent.change(headInput, { target: { value: "main" } });
+    expect(submitBtn).toBeDisabled();
+
+    // Fork head branch strips owner prefix on git push while preserving full head on PR create.
+    fireEvent.change(headInput, { target: { value: "forkuser:fix-fork-branch" } });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(onPublished).toHaveBeenCalledTimes(1);
+    });
+    expect(githubApi.codeReviewGitPushBranch).toHaveBeenCalledWith("proj-1", "origin", "fix-fork-branch", true);
+    expect(githubApi.githubCreateDraftPr).toHaveBeenCalledWith(
+      expect.objectContaining({ head: "forkuser:fix-fork-branch", base: "main" }),
+    );
+    expect(screen.getByText(/Draft PR #204 created\./)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Draft PR Ready" })).toBeDisabled();
+    saveSpy.mockRestore();
   });
 });
 
@@ -514,5 +895,52 @@ describe("CodeReviewSummaryModal", () => {
     expect(postInput.body).toContain("Guard null session token");
     expect(onPosted).toHaveBeenCalledWith(posted);
     expect(onOpenExternalUrl).toHaveBeenCalledWith(posted.url);
+    expect(screen.getByRole("button", { name: "Comment Posted" })).toBeDisabled();
+  });
+
+  it("preserves manual markdown edits until Regenerate Markdown is clicked and supports per-comment & overview selection", () => {
+    const prDetail = makeTaskDetail({
+      item: makeTaskItem({
+        kind: "pr",
+        number: 56,
+        title: "Refactor parser",
+        url: "https://github.com/octocat/hello-world/pull/56",
+        headSha: "abcdef123456",
+      }),
+    });
+
+    renderWithI18n(
+      <CodeReviewSummaryModal
+        detail={prDetail}
+        localHeadSha="abcdef123456"
+        initialOverviewNote="- `src/parser.ts`: Solid structure."
+        localComments={[
+          { path: "src/parser.ts", line: 10, text: "First note" },
+          { path: "src/lexer.ts", line: 20, text: "Second note" },
+        ]}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByLabelText<HTMLTextAreaElement>("Export Review Summary");
+    expect(preview.value).toContain("Solid structure.");
+    expect(preview.value).toContain("First note");
+    expect(preview.value).toContain("Second note");
+
+    // Uncheck the second comment individually.
+    const secondCheckbox = screen.getByLabelText(/src\/lexer\.ts:20/);
+    fireEvent.click(secondCheckbox);
+    expect(preview.value).toContain("First note");
+    expect(preview.value).not.toContain("Second note");
+
+    // Manual edit is preserved even when toggling overview checkbox.
+    fireEvent.change(preview, { target: { value: "Custom hand-crafted summary" } });
+    fireEvent.click(screen.getByLabelText("Include review overview note"));
+    expect(preview.value).toBe("Custom hand-crafted summary");
+
+    // Regenerate Markdown restores generated content without overview.
+    fireEvent.click(screen.getByRole("button", { name: "Regenerate Markdown" }));
+    expect(preview.value).toContain("First note");
+    expect(preview.value).not.toContain("Solid structure.");
   });
 });

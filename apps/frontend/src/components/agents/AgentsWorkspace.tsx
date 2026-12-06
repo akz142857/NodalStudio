@@ -58,7 +58,9 @@ import {
   type AgentNativeTool,
   type AgentRoleRecord,
   type AgentRunRecord,
+  type GitHubExternalRef,
 } from "../code-view/agents/agent-types";
+import { useActiveTask } from "../github/ActiveTaskContext";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import {
   AgentAvatar,
@@ -148,10 +150,33 @@ export interface AgentPromptRequest {
   prompt: string;
   notice?: string;
   mountTableIds?: readonly string[];
-  taskId?: string;
+  taskId?: string | null;
   taskRevision?: number;
   interactionMode?: "develop" | "review";
+  externalRef?: GitHubExternalRef | null;
 }
+
+interface SessionGitHubTaskMeta {
+  repoKey: string;
+  taskId: string | null;
+  taskRevision?: number;
+  interactionMode: "develop" | "review";
+  externalRef?: GitHubExternalRef | null;
+}
+
+interface ActiveLeadRunMeta {
+  runId: string;
+  repoKey: string;
+  worktreePath: string;
+  leadSessionId: string;
+  taskId: string | null;
+  taskRevision: number | null;
+  externalRef: GitHubExternalRef | null;
+}
+
+type GitHubLinkedAgentRunRecord = AgentRunRecord & {
+  externalRef?: GitHubExternalRef | null;
+};
 
 interface LiveTurnStream {
   requestId: string;
@@ -317,7 +342,8 @@ export function AgentsWorkspace({
   const liveTurnTextByRequestIdRef = useRef<Record<string, string>>({});
   const liveTurnThinkingByRequestIdRef = useRef<Record<string, string>>({});
   const liveTurnToolsByRequestIdRef = useRef<Record<string, string[]>>({});
-  const delegatedRunByRequestIdRef = useRef<Record<string, AgentRunRecord>>({});
+  const delegatedRunByRequestIdRef = useRef<Record<string, GitHubLinkedAgentRunRecord>>({});
+  const activeLeadRunsRef = useRef<Map<string, ActiveLeadRunMeta>>(new Map());
   const liveTurnScopeByRequestIdRef = useRef<Record<string, string>>({});
   const [orchestratorMode, setOrchestratorMode] = useState<OrchestratorMode>(
     () => loadLeadOrchestratorPrefs().mode,
@@ -345,15 +371,28 @@ export function AgentsWorkspace({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [composerFocusTick, setComposerFocusTick] = useState(0);
   const consumedPromptIdRef = useRef<number | undefined>(undefined);
-  const [activeGitHubTaskMeta, setActiveGitHubTaskMeta] = useState<{
-    taskId: string;
-    taskRevision?: number;
-    interactionMode: "develop" | "review";
-  } | null>(null);
-  const activeGitHubTaskMetaRef = useRef(activeGitHubTaskMeta);
+  const { tasks: activeRepoTasks, activeTask: activeGitHubTask } = useActiveTask();
+  const [githubTaskMetaBySession, setGithubTaskMetaBySession] = useState<
+    Record<string, SessionGitHubTaskMeta>
+  >({});
+  const githubTaskMetaBySessionRef = useRef<Record<string, SessionGitHubTaskMeta>>({});
   useEffect(() => {
-    activeGitHubTaskMetaRef.current = activeGitHubTaskMeta;
-  }, [activeGitHubTaskMeta]);
+    githubTaskMetaBySessionRef.current = githubTaskMetaBySession;
+  }, [githubTaskMetaBySession]);
+  const updateSessionGitHubTaskMeta = useCallback(
+    (sessionKey: string, nextMeta: SessionGitHubTaskMeta | null) => {
+      setGithubTaskMetaBySession((prev) => {
+        if (nextMeta === null) {
+          if (!(sessionKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionKey];
+          return next;
+        }
+        return { ...prev, [sessionKey]: nextMeta };
+      });
+    },
+    [],
+  );
   const toastTimerRef = useRef<number | undefined>(undefined);
   const scrollTimerRef = useRef<number | undefined>(undefined);
   const loadSeqRef = useRef(0);
@@ -708,11 +747,19 @@ export function AgentsWorkspace({
           ? `${ev.repoKey}:${ev.worktreePath}`
           : workspaceScopeKeyRef.current;
         const sessionToolKey = `${eventScopeKey}:${roleId}:${tool}`;
-        const initialRun: AgentRunRecord = {
+        let originatingLeadMeta: ActiveLeadRunMeta | null = null;
+        for (const leadMeta of activeLeadRunsRef.current.values()) {
+          if (leadMeta.repoKey !== ev.repoKey) continue;
+          if (ev.leadSessionId && leadMeta.leadSessionId !== ev.leadSessionId) continue;
+          if (ev.worktreePath !== undefined && leadMeta.worktreePath !== ev.worktreePath) continue;
+          originatingLeadMeta = leadMeta;
+        }
+        const initialRun: GitHubLinkedAgentRunRecord = {
           id: runId,
           repoKey: ev.repoKey,
-          taskId: activeGitHubTaskMetaRef.current?.taskId ?? null,
-          taskRevision: activeGitHubTaskMetaRef.current?.taskRevision ?? null,
+          taskId: originatingLeadMeta?.taskId ?? null,
+          taskRevision: originatingLeadMeta?.taskRevision ?? null,
+          ...(originatingLeadMeta?.externalRef ? { externalRef: originatingLeadMeta.externalRef } : {}),
           roleId,
           roleLabel: ev.targetRoleLabel ?? roleId,
           mode: "native_agent",
@@ -873,6 +920,10 @@ export function AgentsWorkspace({
   const sessionScopeKey = (sessionId: string) => `${workspaceScopeKey}:${sessionId}`;
   const activeTool: AgentNativeTool = activeSession.nativeTool ?? defaultNativeTool;
   const activeSessionKey = sessionScopeKey(activeSession.id);
+  const rawSessionGitHubTaskMeta = githubTaskMetaBySession[activeSessionKey] ?? null;
+  const activeSessionGitHubTaskMeta = rawSessionGitHubTaskMeta?.repoKey === repoKey
+    ? rawSessionGitHubTaskMeta
+    : null;
   const activeDraft = draftBySession[activeSessionKey] ?? "";
   const activeTerminalEntry = useMemo<MountedTerminalEntry | null>(() => {
     if (!activeWorktreePath) return null;
@@ -1178,16 +1229,38 @@ export function AgentsWorkspace({
       return;
     }
     consumedPromptIdRef.current = promptRequest.id;
-    const { id, source, prompt, mountTableIds, notice, taskId, taskRevision, interactionMode } = promptRequest;
+    const {
+      id,
+      source,
+      prompt,
+      mountTableIds,
+      notice,
+      taskId,
+      taskRevision,
+      interactionMode,
+      externalRef,
+    } = promptRequest;
     const targetSessionKey = activeSessionKey;
+    const targetRepoKey = repoKey;
     const targetSourceId = snapshotSourceId;
+    const resolvedExternalRef = externalRef
+      ?? (taskId
+        ? (activeRepoTasks.find((item) => item.id === taskId)?.externalRef
+          ?? (activeGitHubTask?.id === taskId ? activeGitHubTask.externalRef : null))
+        : null)
+      ?? null;
     queueMicrotask(() => {
       if (source === "github-task") {
-        const nextMeta = taskId
-          ? { taskId, taskRevision, interactionMode: interactionMode ?? "develop" }
-          : null;
-        activeGitHubTaskMetaRef.current = nextMeta;
-        setActiveGitHubTaskMeta(nextMeta);
+        const nextMeta: SessionGitHubTaskMeta = {
+          repoKey: targetRepoKey,
+          taskId: taskId ?? null,
+          taskRevision,
+          interactionMode: interactionMode ?? "develop",
+          ...(resolvedExternalRef ? { externalRef: resolvedExternalRef } : {}),
+        };
+        updateSessionGitHubTaskMeta(targetSessionKey, nextMeta);
+      } else {
+        updateSessionGitHubTaskMeta(targetSessionKey, null);
       }
       switchViewMode("chat");
       setDraftBySession((prev) => ({ ...prev, [targetSessionKey]: prompt }));
@@ -1212,7 +1285,20 @@ export function AgentsWorkspace({
       }
       onConsumePromptRequest?.(id);
     });
-  }, [activeSessionKey, dbContextAllowed, onConsumePromptRequest, promptRequest, showToast, snapshotSourceId, switchViewMode, waitingForProjectScope]);
+  }, [
+    activeGitHubTask,
+    activeRepoTasks,
+    activeSessionKey,
+    dbContextAllowed,
+    onConsumePromptRequest,
+    promptRequest,
+    repoKey,
+    showToast,
+    snapshotSourceId,
+    switchViewMode,
+    updateSessionGitHubTaskMeta,
+    waitingForProjectScope,
+  ]);
 
   const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }) => {
     if (!codeNavigation) return;
@@ -1406,7 +1492,9 @@ export function AgentsWorkspace({
     if (runningForClosed && runningForClosed.repoKey === repoKey) {
       void cancelAgentCliTurn(runningForClosed.requestId);
     }
-    const closedScopePrefix = `${sessionScopeKey(sessionId)}:`;
+    const closedSessionKey = sessionScopeKey(sessionId);
+    const closedScopePrefix = `${closedSessionKey}:`;
+    updateSessionGitHubTaskMeta(closedSessionKey, null);
     setKeptTerminals((prev) => prev.filter((item) => item.sessionId !== sessionId));
     setProviderSessionIdBySession((prev) => {
       let changed = false;
@@ -1541,11 +1629,18 @@ export function AgentsWorkspace({
       databaseContextMarkdown: compiledDbContext.markdown,
     });
 
-    const initialRun: AgentRunRecord = {
+    const scopedSessionKey = sessionScopeKey(params.session.id);
+    const rawTurnGitHubMeta = githubTaskMetaBySession[scopedSessionKey]
+      ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
+      ?? null;
+    const turnGitHubMeta = rawTurnGitHubMeta?.repoKey === repoKey ? rawTurnGitHubMeta : null;
+    const isLeadRole = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID);
+    const initialRun: GitHubLinkedAgentRunRecord = {
       id: runId,
       repoKey,
-      taskId: activeGitHubTaskMeta?.taskId ?? null,
-      taskRevision: activeGitHubTaskMeta?.taskRevision ?? null,
+      taskId: turnGitHubMeta?.taskId ?? null,
+      taskRevision: turnGitHubMeta?.taskRevision ?? null,
+      ...(turnGitHubMeta?.externalRef ? { externalRef: turnGitHubMeta.externalRef } : {}),
       roleId: activeRole.id,
       roleLabel: activeRole.label,
       mode: "native_agent",
@@ -1568,9 +1663,20 @@ export function AgentsWorkspace({
       completedAt: null,
     };
 
-    const scopedSessionKey = sessionScopeKey(params.session.id);
     const sessionToolKey = `${scopedSessionKey}:${params.tool}`;
     const turnStartedAtMs = Date.now();
+    if (isLeadRole) {
+      activeLeadRunsRef.current.set(runId, {
+        runId,
+        repoKey,
+        worktreePath: activeWorktreePath,
+        leadSessionId: activeRole.id,
+        taskId: turnGitHubMeta?.taskId ?? null,
+        taskRevision: turnGitHubMeta?.taskRevision ?? null,
+        externalRef: turnGitHubMeta?.externalRef ?? null,
+      });
+    }
+    updateSessionGitHubTaskMeta(scopedSessionKey, null);
     liveTurnTextByRequestIdRef.current[requestId] = "";
     liveTurnThinkingByRequestIdRef.current[requestId] = "";
     liveTurnToolsByRequestIdRef.current[requestId] = [];
@@ -1693,6 +1799,7 @@ export function AgentsWorkspace({
       setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: cleanPrompt }));
       showToast(parsed.message, "error");
     } finally {
+      activeLeadRunsRef.current.delete(runId);
       delete liveTurnTextByRequestIdRef.current[requestId];
       delete liveTurnThinkingByRequestIdRef.current[requestId];
       delete liveTurnToolsByRequestIdRef.current[requestId];
@@ -2481,9 +2588,9 @@ export function AgentsWorkspace({
                         </div>
                       )}
                       <div className="agents-chat-composer-card">
-                      {(activeGitHubTaskMeta?.interactionMode === "review" || compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
+                      {(activeSessionGitHubTaskMeta?.interactionMode === "review" || compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
                         <div className="agents-workspace-context-pills">
-                          {activeGitHubTaskMeta?.interactionMode === "review" && (
+                          {activeSessionGitHubTaskMeta?.interactionMode === "review" && (
                             <span className="agents-workspace-context-pill" data-mode="review">
                               {t("activeTask.reviewMode")}
                             </span>

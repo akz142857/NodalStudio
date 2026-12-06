@@ -261,6 +261,106 @@ fn validate_cli_login(login: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+fn configure_isolated_gh_command(cmd: &mut tokio::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN")
+        .env_remove("GH_HOST");
+    if let Some(path_env) = crate::commands::agent_tools::resolved_shell_path_env() {
+        cmd.env("PATH", path_env);
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn parse_active_gh_login_for_host(output: &str, clean_host: &str) -> Option<String> {
+    struct ParsedEntry {
+        host: String,
+        login: String,
+        active: Option<bool>,
+    }
+
+    let mut entries: Vec<ParsedEntry> = Vec::new();
+    let mut current: Option<ParsedEntry> = None;
+
+    let flush = |slot: &mut Option<ParsedEntry>, out: &mut Vec<ParsedEntry>| {
+        if let Some(entry) = slot.take() {
+            out.push(entry);
+        }
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace)
+            && !trimmed.starts_with(['✓', 'X', '!', '-', '*', '•'])
+            && normalize_host(trimmed).is_ok()
+        {
+            flush(&mut current, &mut entries);
+            continue;
+        }
+
+        if let Some(after_logged_in) = trimmed.split_once("Logged in to ").map(|(_, rest)| rest)
+            && !trimmed.contains("Failed to log in")
+        {
+            flush(&mut current, &mut entries);
+            let mut parts = after_logged_in.split_whitespace();
+            let raw_host = parts.next().unwrap_or_default();
+            let keyword = parts.next().unwrap_or_default();
+            let raw_login = parts.next().unwrap_or_default();
+            if matches!(keyword, "account" | "as")
+                && let Ok(host) = normalize_host(raw_host)
+            {
+                let login = raw_login
+                    .trim_matches(|ch: char| matches!(ch, '\'' | '"' | '(' | ')' | ',' | ':'));
+                if validate_cli_login(login).is_ok() {
+                    current = Some(ParsedEntry {
+                        host,
+                        login: login.to_owned(),
+                        active: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if let Some(active_raw) = trimmed
+            .split_once("Active account:")
+            .map(|(_, rest)| rest.trim())
+            && let Some(entry) = current.as_mut()
+        {
+            if active_raw.eq_ignore_ascii_case("true") {
+                entry.active = Some(true);
+            } else if active_raw.eq_ignore_ascii_case("false") {
+                entry.active = Some(false);
+            }
+        }
+    }
+    flush(&mut current, &mut entries);
+
+    let host_entries: Vec<ParsedEntry> = entries
+        .into_iter()
+        .filter(|entry| entry.host.eq_ignore_ascii_case(clean_host))
+        .collect();
+
+    if let Some(active_entry) = host_entries.iter().find(|entry| entry.active == Some(true)) {
+        return Some(active_entry.login.clone());
+    }
+    if host_entries.len() == 1 && host_entries[0].active.is_none() {
+        return Some(host_entries[0].login.clone());
+    }
+    None
+}
+
 /// Detects authenticated GitHub CLI (`gh`) accounts on direct builds.
 /// Returns an empty list on Mac App Store builds or when `gh` is not installed.
 ///
@@ -272,15 +372,8 @@ pub async fn detect_gh_cli_accounts() -> Result<Vec<GitHubAccountSummary>, Strin
         return Ok(Vec::new());
     };
     let mut cmd = tokio::process::Command::new(&gh_path);
-    cmd.args(["auth", "status"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1");
-    if let Some(path_env) = crate::commands::agent_tools::resolved_shell_path_env() {
-        cmd.env("PATH", path_env);
-    }
+    cmd.args(["auth", "status"]);
+    configure_isolated_gh_command(&mut cmd);
 
     let output = tokio::time::timeout(GH_CLI_TIMEOUT, cmd.output())
         .await
@@ -327,15 +420,8 @@ pub async fn load_gh_cli_token(host: &str, login: &str) -> Result<Zeroizing<Stri
         let gh_bin = gh_path.clone();
         async move {
             let mut cmd = tokio::process::Command::new(&gh_bin);
-            cmd.args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .env("GH_NO_UPDATE_NOTIFIER", "1")
-                .env("NO_COLOR", "1");
-            if let Some(path_env) = crate::commands::agent_tools::resolved_shell_path_env() {
-                cmd.env("PATH", path_env);
-            }
+            cmd.args(&args);
+            configure_isolated_gh_command(&mut cmd);
             tokio::time::timeout(GH_CLI_TIMEOUT, cmd.output())
                 .await
                 .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Timed out reading token from `gh`."))?
@@ -343,7 +429,7 @@ pub async fn load_gh_cli_token(host: &str, login: &str) -> Result<Zeroizing<Stri
         }
     };
 
-    let output = run_gh(vec![
+    let primary_output = run_gh(vec![
         "auth".into(),
         "token".into(),
         "--hostname".into(),
@@ -352,22 +438,55 @@ pub async fn load_gh_cli_token(host: &str, login: &str) -> Result<Zeroizing<Stri
         clean_login.clone(),
     ])
     .await?;
+    let primary_stdout = Zeroizing::new(primary_output.stdout);
 
-    let output = if !output.status.success()
-        && String::from_utf8_lossy(&output.stderr).contains("unknown flag: --user")
+    let (status_ok, token_stdout) = if !primary_output.status.success()
+        && String::from_utf8_lossy(&primary_output.stderr).contains("unknown flag: --user")
     {
-        run_gh(vec![
+        drop(primary_stdout);
+        // Legacy `gh` without `--user`: verify the active logged-in user for `clean_host` matches `clean_login`.
+        let status_output = run_gh(vec![
+            "auth".into(),
+            "status".into(),
+            "--hostname".into(),
+            clean_host.clone(),
+        ])
+        .await?;
+        let mut combined_status = String::from_utf8_lossy(&status_output.stdout).into_owned();
+        if !status_output.stderr.is_empty() {
+            if !combined_status.is_empty() {
+                combined_status.push('\n');
+            }
+            combined_status.push_str(&String::from_utf8_lossy(&status_output.stderr));
+        }
+        let active_login = parse_active_gh_login_for_host(&combined_status, &clean_host);
+        if !active_login
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(&clean_login))
+        {
+            return Err(github_err(
+                ERR_UNAUTHENTICATED,
+                format!(
+                    "Active GitHub CLI account for {clean_host} does not match `{clean_login}`. Switch accounts with `gh auth switch` or upgrade `gh`."
+                ),
+            ));
+        }
+        let fallback_output = run_gh(vec![
             "auth".into(),
             "token".into(),
             "--hostname".into(),
             clean_host,
         ])
-        .await?
+        .await?;
+        (
+            fallback_output.status.success(),
+            Zeroizing::new(fallback_output.stdout),
+        )
     } else {
-        output
+        (primary_output.status.success(), primary_stdout)
     };
 
-    if !output.status.success() {
+    if !status_ok {
         return Err(github_err(
             ERR_UNAUTHENTICATED,
             format!(
@@ -376,7 +495,10 @@ pub async fn load_gh_cli_token(host: &str, login: &str) -> Result<Zeroizing<Stri
         ));
     }
 
-    let token = Zeroizing::new(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    let decoded = Zeroizing::new(String::from_utf8_lossy(&token_stdout).into_owned());
+    let token = Zeroizing::new(decoded.trim().to_owned());
+    drop(decoded);
+    drop(token_stdout);
     if token.is_empty() {
         return Err(github_err(
             ERR_UNAUTHENTICATED,
@@ -443,5 +565,29 @@ git.corp.example
         assert_eq!(accounts[2].host, "git.corp.example");
         assert_eq!(accounts[2].login, "corp-dev");
         assert_eq!(accounts[2].scopes, vec!["read:org", "repo"]);
+
+        assert_eq!(
+            parse_active_gh_login_for_host(output, "github.com").as_deref(),
+            Some("octocat")
+        );
+        assert_eq!(
+            parse_active_gh_login_for_host(output, "git.corp.example").as_deref(),
+            Some("corp-dev")
+        );
+        assert_eq!(
+            parse_active_gh_login_for_host(output, "other.example"),
+            None
+        );
+
+        // Multiple accounts without any Active account flag must fail closed.
+        let ambiguous = r"
+github.com
+  ✓ Logged in to github.com account alice (keyring)
+  ✓ Logged in to github.com account bob (keyring)
+";
+        assert_eq!(
+            parse_active_gh_login_for_host(ambiguous, "github.com"),
+            None
+        );
     }
 }

@@ -383,12 +383,18 @@ export async function saveAgentRun(run: AgentRunRecord): Promise<void> {
     notifyAgentRecordsChanged();
     return;
   }
+  const externalRefJson = sanitized.externalRef === undefined
+    ? undefined
+    : sanitized.externalRef === null
+      ? ""
+      : JSON.stringify(sanitized.externalRef);
   await upsertWorkspaceRecord({
     entityType: "agent_run",
     scopeKey: sanitized.repoKey,
     recordKey: sanitized.id,
     status: sanitized.status === "completed" ? "resolved" : "open",
     payloadJson: JSON.stringify(sanitized),
+    externalRefJson,
   });
   notifyAgentRecordsChanged();
 }

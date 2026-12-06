@@ -5,8 +5,10 @@
 
 .active-task-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--ds-space-2);
+  row-gap: var(--ds-space-1);
   min-height: var(--ds-toolbar-height);
   padding: var(--ds-space-1) var(--ds-space-3);
   border-bottom: 1px solid var(--ds-separator);
@@ -22,6 +24,7 @@
   gap: var(--ds-space-2);
   flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 .active-task-bar-icon {
@@ -88,9 +91,21 @@
 
 .active-task-bar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--ds-space-1);
   flex: 0 0 auto;
+}
+
+@container app-shell (max-width: 720px) {
+  .active-task-bar-identity {
+    flex: 1 1 100%;
+  }
+
+  .active-task-bar-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
 }
 
 .active-task-bar-ext-link {

@@ -175,6 +175,7 @@ export interface AgentRunRecord {
   repoKey: string;
   taskId?: string | null;
   taskRevision?: number | null;
+  externalRef?: GitHubExternalRef | null;
   roleId: string;
   roleLabel: string;
   mode: AgentRunMode;

@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -30,6 +31,7 @@ export interface ActiveTaskContextValue {
   openDraftPr: (task?: AgentTaskRecord) => void;
   openReviewSummary: (task?: AgentTaskRecord) => void;
   cleanWorktree: (task?: AgentTaskRecord) => void;
+  canCleanWorktree: boolean;
   openExternalUrl: (url: string) => void;
 }
 
@@ -57,6 +59,7 @@ const NOOP_CONTEXT: ActiveTaskContextValue = {
   openDraftPr: () => undefined,
   openReviewSummary: () => undefined,
   cleanWorktree: () => undefined,
+  canCleanWorktree: false,
   openExternalUrl: () => undefined,
 };
 
@@ -114,6 +117,8 @@ export function ActiveTaskProvider({
     repoKey: string | undefined;
     value: string | null;
   } | null>(null);
+  const loadSeqRef = useRef(0);
+  const taskQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
 
   useEffect(() => {
     if (!repoKey) {
@@ -121,11 +126,12 @@ export function ActiveTaskProvider({
     }
     let active = true;
     const load = async () => {
+      const seq = ++loadSeqRef.current;
       try {
         const list = await listAgentTasks(repoKey);
-        if (active) setLoadedTasks({ repoKey, items: list });
+        if (active && seq === loadSeqRef.current) setLoadedTasks({ repoKey, items: list });
       } catch {
-        if (active) setLoadedTasks({ repoKey, items: [] });
+        if (active && seq === loadSeqRef.current) setLoadedTasks({ repoKey, items: [] });
       }
     };
     void load();
@@ -152,7 +158,7 @@ export function ActiveTaskProvider({
     if (storedSelection === DISMISSED_SENTINEL) return null;
     if (storedSelection) {
       const matched = tasks.find((task) => task.id === storedSelection);
-      if (matched) return matched;
+      if (matched && matched.stage !== "done") return matched;
     }
     return findAutoSelectedTask(tasks);
   }, [storedSelection, tasks]);
@@ -169,9 +175,10 @@ export function ActiveTaskProvider({
   const selectTask = useCallback(
     (task: AgentTaskRecord) => {
       const effectiveRepoKey = repoKey ?? task.repoKey;
-      setSelectionOverride({ repoKey, value: task.id });
+      setSelectionOverride({ repoKey: effectiveRepoKey, value: task.id });
       writeStoredSelection(effectiveRepoKey, task.id);
       if (effectiveRepoKey) {
+        loadSeqRef.current += 1;
         setLoadedTasks((prev) => {
           const baseItems = prev.repoKey === effectiveRepoKey ? prev.items : [];
           const exists = baseItems.some((item) => item.id === task.id);
@@ -190,40 +197,85 @@ export function ActiveTaskProvider({
     writeStoredSelection(repoKey, null);
   }, [repoKey]);
 
+  const enqueueTaskMutation = useCallback(
+    (
+      seedTask: AgentTaskRecord,
+      buildNext: (latest: AgentTaskRecord) => AgentTaskRecord,
+    ): Promise<void> => {
+      const targetRepoKey = seedTask.repoKey;
+      const queueKey = `${targetRepoKey}:${seedTask.id}`;
+      const previous = taskQueueRef.current.get(queueKey) ?? Promise.resolve();
+      const nextPromise = previous
+        .catch(() => undefined)
+        .then(async () => {
+          const latestList = await listAgentTasks(targetRepoKey);
+          const latest = latestList.find((item) => item.id === seedTask.id) ?? seedTask;
+          const updated: AgentTaskRecord = {
+            ...buildNext(latest),
+            id: latest.id,
+            repoKey: latest.repoKey,
+            updatedAt: new Date().toISOString(),
+          };
+          loadSeqRef.current += 1;
+          await saveAgentTask(updated);
+          setLoadedTasks((prev) => {
+            if (prev.repoKey !== updated.repoKey) return prev;
+            const exists = prev.items.some((item) => item.id === updated.id);
+            return {
+              repoKey: prev.repoKey,
+              items: exists
+                ? prev.items.map((item) => (item.id === updated.id ? updated : item))
+                : [updated, ...prev.items],
+            };
+          });
+        });
+
+      const tracked = nextPromise.then(
+        () => {
+          if (taskQueueRef.current.get(queueKey) === tracked) {
+            taskQueueRef.current.delete(queueKey);
+          }
+        },
+        () => {
+          if (taskQueueRef.current.get(queueKey) === tracked) {
+            taskQueueRef.current.delete(queueKey);
+          }
+        },
+      );
+      taskQueueRef.current.set(queueKey, tracked);
+      return nextPromise;
+    },
+    [],
+  );
+
   const updateActiveTask = useCallback(
     async (patch: Partial<AgentTaskRecord>) => {
       if (!activeTask) return;
-      const updated: AgentTaskRecord = {
-        ...activeTask,
+      await enqueueTaskMutation(activeTask, (latest) => ({
+        ...latest,
         ...patch,
-        id: activeTask.id,
-        repoKey: activeTask.repoKey,
-        updatedAt: new Date().toISOString(),
-      };
-      await saveAgentTask(updated);
-      setLoadedTasks((prev) => {
-        if (prev.repoKey !== updated.repoKey) return prev;
-        return {
-          repoKey: prev.repoKey,
-          items: prev.items.map((item) => (item.id === updated.id ? updated : item)),
-        };
-      });
+      }));
     },
-    [activeTask],
+    [activeTask, enqueueTaskMutation],
   );
 
   const attachModelEvidence = useCallback(
     async (markdown: string, summaryLabel?: string) => {
       if (!activeTask) return;
-      const nextEvidence: AgentTaskEvidenceBundle = {
-        ...activeTask.attachedEvidence,
-        modelMigrationMarkdown: markdown,
-        modelSummaryLabel: summaryLabel ?? activeTask.attachedEvidence?.modelSummaryLabel ?? null,
-        modelAttachedAt: new Date().toISOString(),
-      };
-      await updateActiveTask({ attachedEvidence: nextEvidence });
+      await enqueueTaskMutation(activeTask, (latest) => {
+        const nextEvidence: AgentTaskEvidenceBundle = {
+          ...latest.attachedEvidence,
+          modelMigrationMarkdown: markdown,
+          modelSummaryLabel: summaryLabel ?? latest.attachedEvidence?.modelSummaryLabel ?? null,
+          modelAttachedAt: new Date().toISOString(),
+        };
+        return {
+          ...latest,
+          attachedEvidence: nextEvidence,
+        };
+      });
     },
-    [activeTask, updateActiveTask],
+    [activeTask, enqueueTaskMutation],
   );
 
   const openTaskBrief = useCallback(
@@ -273,6 +325,8 @@ export function ActiveTaskProvider({
     [onOpenExternalUrl],
   );
 
+  const canCleanWorktree = Boolean(onCleanWorktree);
+
   const value = useMemo<ActiveTaskContextValue>(
     () => ({
       tasks,
@@ -287,6 +341,7 @@ export function ActiveTaskProvider({
       openDraftPr,
       openReviewSummary,
       cleanWorktree,
+      canCleanWorktree,
       openExternalUrl,
     }),
     [
@@ -302,6 +357,7 @@ export function ActiveTaskProvider({
       openDraftPr,
       openReviewSummary,
       cleanWorktree,
+      canCleanWorktree,
       openExternalUrl,
     ],
   );

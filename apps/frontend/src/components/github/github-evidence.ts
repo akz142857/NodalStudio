@@ -17,6 +17,16 @@ export function isTrustedCommenter(association: string | undefined): boolean {
   return classifyAuthorAssociation(association) !== "external";
 }
 
+export function commentSelectionKey(comment: Pick<GitHubCommentItem, "id" | "isReviewComment">): string {
+  return `${comment.isReviewComment ? "review" : "issue"}:${comment.id}`;
+}
+
+export function defaultSelectedCommentKeys(comments: readonly GitHubCommentItem[]): string[] {
+  return comments
+    .filter((comment) => isTrustedCommenter(comment.authorAssociation))
+    .map((comment) => commentSelectionKey(comment));
+}
+
 export function defaultSelectedCommentIds(comments: readonly GitHubCommentItem[]): number[] {
   return comments.filter((comment) => isTrustedCommenter(comment.authorAssociation)).map((comment) => comment.id);
 }
@@ -53,7 +63,8 @@ function wrapUntrustedContent(
 
 export interface BuildTaskBriefOptions {
   detail: GitHubTaskDetail;
-  selectedCommentIds: readonly number[];
+  selectedCommentIds?: ReadonlyArray<number | string>;
+  selectedCommentKeys?: readonly string[];
   mode: "develop" | "review";
   attachedEvidence?: AgentTaskEvidenceBundle | null;
 }
@@ -61,12 +72,16 @@ export interface BuildTaskBriefOptions {
 export function buildTaskBriefPrompt({
   detail,
   selectedCommentIds,
+  selectedCommentKeys,
   mode,
   attachedEvidence,
 }: BuildTaskBriefOptions): string {
   const { item } = detail;
-  const selectedSet = new Set(selectedCommentIds);
-  const selectedComments = detail.comments.filter((c) => selectedSet.has(c.id));
+  const selectedTokens = selectedCommentKeys ?? selectedCommentIds ?? [];
+  const selectedSet = new Set<number | string>(selectedTokens);
+  const selectedComments = detail.comments.filter(
+    (c) => selectedSet.has(commentSelectionKey(c)) || selectedSet.has(c.id),
+  );
   const kindLabel = item.kind === "pr" ? "Pull Request" : "Issue";
   const header = mode === "review"
     ? `Audit GitHub ${kindLabel} #${item.number} in READ-ONLY review mode. Do not modify repository files unless explicitly asked.`

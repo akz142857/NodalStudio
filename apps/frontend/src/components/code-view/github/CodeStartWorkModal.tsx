@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -25,7 +25,7 @@ export interface CodeStartWorkModalProps {
   branchPattern?: string | null;
   defaultBaseBranch?: string;
   existingLocalTask?: AgentTaskRecord | null;
-  onStarted: (task: AgentTaskRecord, worktreePath: string) => void;
+  onStarted: (task: AgentTaskRecord, worktreePath: string, warning?: string) => void;
   onDismiss: () => void;
 }
 
@@ -57,7 +57,17 @@ export function CodeStartWorkModal({
   const [branchName, setBranchName] = useState(() => suggestTaskBranchName(item, branchPattern));
   const [assignToMe, setAssignToMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [assignWarning, setAssignWarning] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const title = t("codeReview.tasks.startModalTitle", { number: item.number });
   const openLinkedPrs = linkedPrs.filter((pr) => pr.state === "open");
@@ -72,11 +82,15 @@ export function CodeStartWorkModal({
 
   const trimmedBase = baseRef.trim();
   const trimmedBranch = branchName.trim();
+  const worktreeNamePreview = deriveWorktreeName(item.number, trimmedBranch || "task");
+  const targetRepo = `${item.owner}/${item.repo}`;
 
   const handleSubmit = async () => {
-    if (!trimmedBase || !trimmedBranch || submitting) return;
+    if (!trimmedBase || !trimmedBranch || submitting || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMessage(null);
+    setAssignWarning(null);
     try {
       const worktreeName = deriveWorktreeName(item.number, trimmedBranch);
       const wt = await codeReviewCreateManagedWorktree(projectId, {
@@ -98,6 +112,7 @@ export function CodeStartWorkModal({
         updatedAt: now,
       });
 
+      let nonBlockingWarning: string | undefined;
       if (canAssignToMe && assignToMe && viewerLogin?.trim()) {
         try {
           await githubAssignIssue({
@@ -108,8 +123,13 @@ export function CodeStartWorkModal({
             assignees: [viewerLogin.trim()],
             accountId,
           });
-        } catch {
-          // Do not block local worktree creation if GitHub assign fails due to scope limits.
+        } catch (assignErr) {
+          const parsedAssign = parseGitHubError(assignErr);
+          const errText = parsedAssign.message || t("settings.github.unexpectedError");
+          nonBlockingWarning = t("codeReview.tasks.assignFailedWarning", { error: errText });
+          if (mountedRef.current) {
+            setAssignWarning(nonBlockingWarning);
+          }
         }
       }
 
@@ -161,11 +181,19 @@ export function CodeStartWorkModal({
           };
 
       await saveAgentTask(task);
-      onStarted(task, wt.path);
+      if (mountedRef.current) {
+        onStarted(task, wt.path, nonBlockingWarning);
+      }
     } catch (err) {
-      setErrorMessage(parseGitHubError(err).message);
+      if (mountedRef.current) {
+        const parsed = parseGitHubError(err);
+        setErrorMessage(parsed.message || t("settings.github.unexpectedError"));
+      }
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -195,6 +223,13 @@ export function CodeStartWorkModal({
             <ActionIcon name="close" />
           </button>
         </div>
+
+        <p className="code-task-modal-hint">
+          {t("codeReview.tasks.startWorkTargetHint", {
+            repo: targetRepo,
+            path: worktreeNamePreview,
+          })}
+        </p>
 
         {hasCollision && (
           <div className="code-tasks-banner" data-tone="warning" role="status">
@@ -250,6 +285,15 @@ export function CodeStartWorkModal({
             />
             <span>{t("codeReview.tasks.assignToMe")}</span>
           </label>
+        )}
+
+        {assignWarning && (
+          <div className="code-tasks-banner" data-tone="warning" role="status">
+            <ActionIcon name="warning" />
+            <div className="code-tasks-banner-body">
+              <span>{assignWarning}</span>
+            </div>
+          </div>
         )}
 
         {errorMessage && (

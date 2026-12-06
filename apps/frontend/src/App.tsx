@@ -210,11 +210,21 @@ export function App() {
   useEffect(() => {
     if (!ddlMounted) return;
     const topbar = document.querySelector<HTMLElement>(".app-shell > .topbar");
-    if (!topbar || typeof ResizeObserver === "undefined") return;
-    const update = () => ddlHost.current?.style.setProperty("--ddl-workspace-top", `${topbar.offsetTop + topbar.offsetHeight}px`);
-    const observer = new ResizeObserver(update); observer.observe(topbar); update();
+    const banners = document.querySelector<HTMLElement>(".app-shell > .app-shell-banners");
+    if ((!topbar && !banners) || typeof ResizeObserver === "undefined") return;
+    const update = () => {
+      const topOffset = Math.max(
+        topbar ? topbar.offsetTop + topbar.offsetHeight : 0,
+        banners ? banners.offsetTop + banners.offsetHeight : 0,
+      );
+      ddlHost.current?.style.setProperty("--ddl-workspace-top", `${topOffset}px`);
+    };
+    const observer = new ResizeObserver(update);
+    if (topbar) observer.observe(topbar);
+    if (banners) observer.observe(banners);
+    update();
     return () => observer.disconnect();
-  }, [ddlMounted]);
+  }, [ddlMounted, ddlPreviewOpen]);
   const [reviewView, setReviewView] = useState<"review" | "history">("review");
   const [reviewEntryView, setReviewEntryView] = useState<"impact" | "structure">("impact");
   const [reviewRefresh, setReviewRefresh] = useState(0);

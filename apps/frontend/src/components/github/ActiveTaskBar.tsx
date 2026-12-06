@@ -13,6 +13,8 @@ export function ActiveTaskBar() {
     openCodeChanges,
     openDraftPr,
     openReviewSummary,
+    cleanWorktree,
+    canCleanWorktree,
     openExternalUrl,
   } = useActiveTask();
 
@@ -25,10 +27,11 @@ export function ActiveTaskBar() {
   const hasModelEvidence = Boolean(activeTask.attachedEvidence?.modelMigrationMarkdown);
   const showDraftPr = ref.kind === "issue" && !ref.linkedPrNumber;
   const showReviewSummary = ref.kind === "pr";
+  const showCleanWorktree = Boolean(canCleanWorktree && activeTask.deviceWorktreePath);
 
   return (
     <div
-      className="active-task-bar"
+      className="active-task-bar ds-surface"
       role="region"
       aria-label={t("activeTask.label")}
     >
@@ -88,6 +91,15 @@ export function ActiveTaskBar() {
             onClick={() => openReviewSummary(activeTask)}
           >
             {t("activeTask.reviewSummary")}
+          </Button>
+        )}
+        {showCleanWorktree && (
+          <Button
+            size="small"
+            variant="ghost"
+            onClick={() => cleanWorktree(activeTask)}
+          >
+            {t("codeReview.tasks.cleanWorktree")}
           </Button>
         )}
         <a

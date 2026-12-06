@@ -348,6 +348,7 @@ pub(crate) async fn factory_reset(
         delete_secret(CLOUD_KEYRING_SERVICE, profile.id)?;
         delete_secret(CLOUD_REFRESH_KEYRING_SERVICE, profile.id)?;
     }
+    let github_cleared = github.purge_all_for_reset().await?;
     code_view::review::reset_local_data(&app, &review).await;
     #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
@@ -358,7 +359,6 @@ pub(crate) async fn factory_reset(
         .map_err(safe_store_error)?;
     let cleared = adaptation.clear().await.unwrap_or_default();
     let semantic_cleared = semantic_index.factory_reset().await.unwrap_or_default();
-    let github_cleared = github.purge_all_for_reset().await.unwrap_or_default();
     let default_privacy = AppSettings::default().privacy;
     adaptation
         .set_enabled(default_privacy.local_adaptation)

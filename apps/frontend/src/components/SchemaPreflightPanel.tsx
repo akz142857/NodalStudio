@@ -27,8 +27,13 @@ export function SchemaPreflightPanel({ snapshot, onClose, onLocate, active = tru
   const { activeTask, attachModelEvidence } = useActiveTask();
   const [evidenceNotice, setEvidenceNotice] = useState<string | null>(null);
   const evidenceTimerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => {
-    window.clearTimeout(evidenceTimerRef.current);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(evidenceTimerRef.current);
+    };
   }, []);
   const [tab, setTab] = useState<"findings" | "coverage">("findings");
   const [selectedId, setSelectedId] = useState<string>();
@@ -95,7 +100,7 @@ export function SchemaPreflightPanel({ snapshot, onClose, onLocate, active = tru
     {tab === "findings" && selected ? <Finding key={selected.id} finding={selected} reason={findingReview(selected, reviews)?.reason} onReview={reason => updateReview(selected, reason)} onLocate={onLocate} /> : <p>{tab === "coverage" ? bt("business.checksUseCapturedMetadataOnlyFindingsDoNotGuarantee") : bt("preflight.select")}</p>}
     </div>
   </section>;
-  function handleExportMigrationEvidence() {
+  async function handleExportMigrationEvidence() {
     const markdown = buildModelMigrationEvidenceMarkdown({
       dialect: report?.dialect ?? snapshot.database.databaseType,
       databaseVersion: snapshot.database.version,
@@ -105,18 +110,26 @@ export function SchemaPreflightPanel({ snapshot, onClose, onLocate, active = tru
     window.clearTimeout(evidenceTimerRef.current);
     if (activeTask?.externalRef) {
       const label = `${snapshot.database.name} (${report?.findings.length ?? 0})`;
-      void attachModelEvidence(markdown, label);
-      setEvidenceNotice(bt("model.migrationEvidenceAttached", { number: activeTask.externalRef.number }));
+      const targetNumber = activeTask.externalRef.number;
+      try {
+        await attachModelEvidence(markdown, label);
+        if (!mountedRef.current) return;
+        setEvidenceNotice(bt("model.migrationEvidenceAttached", { number: targetNumber }));
+      } catch {
+        if (!mountedRef.current) return;
+        setEvidenceNotice(bt("codeReview.tasks.evidenceAttachFailed"));
+      }
     } else {
+      if (!mountedRef.current) return;
       setEvidenceNotice(bt("model.migrationEvidenceCopied"));
     }
     evidenceTimerRef.current = window.setTimeout(() => {
-      setEvidenceNotice(null);
+      if (mountedRef.current) setEvidenceNotice(null);
     }, 3000);
   }
   return <section className="schema-preflight ds-surface" hidden={!active} aria-label={bt("business.structurePreflight")}>
     <header className="preflight-header"><div><h2>{bt("business.structurePreflight")}</h2><p>{snapshot.database.name} · {report?.dialect ?? snapshot.database.databaseType} {snapshot.database.version}</p><p>{bt("preflight.scope")}</p></div>
-      <div><Button size="small" variant="ghost" disabled={!report} onClick={handleExportMigrationEvidence}>{activeTask?.externalRef ? bt("model.attachMigrationEvidence", { number: activeTask.externalRef.number }) : bt("model.copyMigrationEvidence")}</Button>{evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}<Button onClick={onClose}>{bt("preflight.back")}</Button><Button disabled={!current} onClick={() => setRevision(value => value + 1)}>{bt("business.runChecksAgain")}</Button></div></header>
+      <div><Button size="small" variant="ghost" disabled={!report} onClick={() => void handleExportMigrationEvidence()}>{activeTask?.externalRef ? bt("model.attachMigrationEvidence", { number: activeTask.externalRef.number }) : bt("model.copyMigrationEvidence")}</Button>{evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}<Button onClick={onClose}>{bt("preflight.back")}</Button><Button disabled={!current} onClick={() => setRevision(value => value + 1)}>{bt("business.runChecksAgain")}</Button></div></header>
     <div className="preflight-toolbar">
       <Segmented label={bt("preflight.views")} value={tab} onChange={setTab} options={[{value:"findings",label:bt("preflight.findings")},{value:"coverage",label:bt("preflight.coverage")}]} />
       <label className="preflight-style"><input type="checkbox" checked={names} onChange={event => setNames(event.target.checked)} />{bt("business.includeWhitespaceNamingHintsQuotedNamesAreLegal")}</label>

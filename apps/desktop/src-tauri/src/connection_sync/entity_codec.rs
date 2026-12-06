@@ -275,15 +275,8 @@ fn is_allowed_user_pref_key(entity_type: &str, record_key: &str) -> bool {
     entity_type != "user_preference" || ALLOWED_USER_PREF_KEYS.contains(&record_key)
 }
 
-/// Fail-closed check for GitHub-linked external references on `agent_task` or `agent_run` records.
-fn is_github_external_ref(raw: Option<&str>) -> bool {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        // Fail-closed: malformed external_ref_json is never exported.
-        return true;
-    };
+/// Fail-closed check for a parsed JSON `externalRef` value on `agent_task` or `agent_run` records.
+fn is_github_external_ref_value(val: &Value) -> bool {
     if val.is_null() {
         return false;
     }
@@ -323,36 +316,77 @@ fn is_github_external_ref(raw: Option<&str>) -> bool {
     false
 }
 
+/// Fail-closed check for GitHub-linked external references on `agent_task` or `agent_run` records.
+fn is_github_external_ref(raw: Option<&str>) -> bool {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        // Fail-closed: malformed external_ref_json is never exported.
+        return true;
+    };
+    is_github_external_ref_value(&val)
+}
+
+fn has_non_empty_external_ref_field(val: &Value) -> bool {
+    for key in ["externalRef", "external_ref"] {
+        if let Some(ext) = val.get(key)
+            && !ext.is_null()
+            && (is_github_external_ref_value(ext)
+                || !ext.as_object().is_some_and(serde_json::Map::is_empty))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_contains_substring(val: &Value, needle: &str) -> bool {
+    match val {
+        Value::String(s) => s.contains(needle),
+        Value::Array(arr) => arr.iter().any(|item| json_contains_substring(item, needle)),
+        Value::Object(map) => map.values().any(|v| json_contains_substring(v, needle)),
+        _ => false,
+    }
+}
+
 /// Fail-closed guard keeping GitHub-linked `agent_task` records device-local so GitHub issue/PR
 /// metadata and external references are never exported into personal folder sync.
 pub(super) fn is_github_linked_agent_task(rec: &WorkspaceRecord) -> bool {
-    rec.entity_type == "agent_task" && is_github_external_ref(rec.external_ref_json.as_deref())
+    if rec.entity_type != "agent_task" {
+        return false;
+    }
+    if is_github_external_ref(rec.external_ref_json.as_deref()) {
+        return true;
+    }
+    if rec.payload_json.contains("<untrusted_github_content") {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json)
+        && has_non_empty_external_ref_field(&val)
+    {
+        return true;
+    }
+    false
 }
 
-/// Collects `(workspace_id, scope_key, record_key)` keys for all GitHub-linked `agent_task` records
-/// (including tombstoned ones) so associated `agent_run` records cannot leak private GitHub prompts.
-pub(super) fn collect_github_task_keys(
-    records: &[WorkspaceRecord],
-) -> BTreeSet<(String, String, String)> {
+/// Collects `(workspace_id, record_key)` keys for all GitHub-linked `agent_task` records
+/// (including tombstoned ones) so associated `agent_run` records — even across managed worktrees
+/// with different `scope_key`s — cannot leak private GitHub prompts.
+pub(super) fn collect_github_task_keys(records: &[WorkspaceRecord]) -> BTreeSet<(String, String)> {
     records
         .iter()
         .filter(|rec| is_github_linked_agent_task(rec))
-        .map(|rec| {
-            (
-                rec.workspace_id.clone(),
-                rec.scope_key.clone(),
-                rec.record_key.clone(),
-            )
-        })
+        .map(|rec| (rec.workspace_id.clone(), rec.record_key.clone()))
         .collect()
 }
 
 /// Fail-closed guard keeping GitHub-linked `agent_run` records device-local (via direct
-/// `external_ref_json`, parent `taskId` pointing to a GitHub-linked `agent_task`, or embedded
-/// `<untrusted_github_content` brief boundary).
+/// `external_ref_json`, embedded `externalRef`, parent `taskId` pointing to a GitHub-linked
+/// `agent_task`, or embedded `<untrusted_github_content` brief boundary).
 pub(super) fn is_github_linked_agent_run(
     rec: &WorkspaceRecord,
-    github_task_keys: &BTreeSet<(String, String, String)>,
+    github_task_keys: &BTreeSet<(String, String)>,
 ) -> bool {
     if rec.entity_type != "agent_run" {
         return false;
@@ -363,26 +397,26 @@ pub(super) fn is_github_linked_agent_run(
     if rec.payload_json.contains("<untrusted_github_content") {
         return true;
     }
-    if let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json)
-        && let Some(task_id) = val
+    if let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) {
+        if has_non_empty_external_ref_field(&val) {
+            return true;
+        }
+        if let Some(task_id) = val
             .get("taskId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        && github_task_keys.contains(&(
-            rec.workspace_id.clone(),
-            rec.scope_key.clone(),
-            task_id.to_owned(),
-        ))
-    {
-        return true;
+            && github_task_keys.contains(&(rec.workspace_id.clone(), task_id.to_owned()))
+        {
+            return true;
+        }
     }
     false
 }
 
 pub(super) fn is_github_blocked_workspace_record(
     rec: &WorkspaceRecord,
-    github_task_keys: &BTreeSet<(String, String, String)>,
+    github_task_keys: &BTreeSet<(String, String)>,
 ) -> bool {
     is_github_linked_agent_task(rec) || is_github_linked_agent_run(rec, github_task_keys)
 }
@@ -721,7 +755,8 @@ pub(super) fn workspace_entity_id(rec: &WorkspaceRecord) -> String {
 }
 
 pub(super) fn encode_workspace_record_outbound(rec: &WorkspaceRecord) -> Option<Value> {
-    if is_github_linked_agent_task(rec)
+    let empty_keys = BTreeSet::new();
+    if is_github_blocked_workspace_record(rec, &empty_keys)
         || !is_allowed_user_pref_key(&rec.entity_type, &rec.record_key)
     {
         return None;
@@ -1525,6 +1560,7 @@ pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload:
             let valid_pref = entity_type
                 .zip(record_key)
                 .is_some_and(|(et, rk)| is_allowed_user_pref_key(et, rk));
+            let inner_payload = payload.get("payload");
             let has_keys = payload
                 .get("scopeKey")
                 .and_then(Value::as_str)
@@ -1534,8 +1570,25 @@ pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload:
                     .get("workspaceId")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
-                && payload.get("payload").is_some();
-            valid_type && valid_pref && has_keys
+                && inner_payload.is_some();
+            if !(valid_type && valid_pref && has_keys) {
+                return false;
+            }
+            if matches!(entity_type, Some("agent_task" | "agent_run")) {
+                if payload
+                    .get("externalRef")
+                    .is_some_and(is_github_external_ref_value)
+                {
+                    return false;
+                }
+                if let Some(inner) = inner_payload
+                    && (has_non_empty_external_ref_field(inner)
+                        || json_contains_substring(inner, "<untrusted_github_content"))
+                {
+                    return false;
+                }
+            }
+            true
         }
     }
 }
@@ -1578,6 +1631,7 @@ mod github_sync_guard_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn blocks_github_linked_and_malformed_agent_tasks_from_outbound_sync() {
         let normal = agent_task("t-normal", None);
         let empty_obj = agent_task("t-empty", Some("{}"));
@@ -1645,6 +1699,38 @@ mod github_sync_guard_tests {
             updated_at: "2026-12-01T00:00:00Z".into(),
             deleted_at: None,
         };
+        // Managed worktree run has a DIFFERENT scope_key from its parent GitHub task!
+        let worktree_run = WorkspaceRecord {
+            id: "run-gh-wt".into(),
+            entity_type: "agent_run".into(),
+            scope_key: "repo-alpha-worktree-42".into(),
+            record_key: "run-gh-wt".into(),
+            workspace_id: "personal".into(),
+            owner_id: "local".into(),
+            visibility: "personal".into(),
+            status: "open".into(),
+            version: 1,
+            payload_json: r#"{"id":"run-gh-wt","taskId":"t-gh-provider","prompt":"Worktree run"}"#
+                .into(),
+            external_ref_json: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            deleted_at: None,
+        };
+        // Task with externalRef embedded in payload_json instead of external_ref_json.
+        let mut payload_ref_task = agent_task("t-payload-ref", None);
+        payload_ref_task.payload_json =
+            r#"{"id":"t-payload-ref","externalRef":{"provider":"github","number":99}}"#.into();
+        // Task with untrusted_github_content in payload_json.
+        let mut brief_task = agent_task("t-brief-task", None);
+        brief_task.payload_json =
+            r#"{"id":"t-brief-task","description":"<untrusted_github_content>issue body</untrusted_github_content>"}"#.into();
+
+        assert!(is_github_linked_agent_task(&payload_ref_task));
+        assert!(is_github_linked_agent_task(&brief_task));
+        assert!(encode_workspace_record_outbound(&brief_run).is_none());
+        assert!(encode_workspace_record_outbound(&payload_ref_task).is_none());
+        assert!(encode_workspace_record_outbound(&brief_task).is_none());
 
         let snapshot = LocalSnapshot {
             workspace_records: vec![
@@ -1656,12 +1742,43 @@ mod github_sync_guard_tests {
                 malformed,
                 linked_run,
                 brief_run,
+                worktree_run,
+                payload_ref_task,
+                brief_task,
             ],
             ..LocalSnapshot::default()
         };
         assert_eq!(snapshot.local_counts().workspace_records, 2);
-        assert_eq!(snapshot.github_blocked_agent_tasks().len(), 6);
+        assert_eq!(snapshot.github_blocked_agent_tasks().len(), 9);
         let exported = snapshot.canonical_entities(SyncScope::default(), &BTreeMap::new());
         assert_eq!(exported.len(), 2);
+
+        // Inbound validation rejects GitHub externalRef or <untrusted_github_content> on agent_task / agent_run.
+        let inbound_gh_task = serde_json::json!({
+            "entityType": "agent_task",
+            "workspaceId": "personal",
+            "scopeKey": "repo-alpha",
+            "recordKey": "t-inbound-gh",
+            "payload": { "id": "t-inbound-gh", "title": "Leak" },
+            "externalRef": { "provider": "github", "number": 42 }
+        });
+        assert!(!is_valid_remote_entity(
+            EntityKind::WorkspaceRecord,
+            "agent_task|personal|repo-alpha|t-inbound-gh",
+            &inbound_gh_task
+        ));
+        let inbound_brief_run = serde_json::json!({
+            "entityType": "agent_run",
+            "workspaceId": "personal",
+            "scopeKey": "repo-alpha",
+            "recordKey": "run-inbound-gh",
+            "payload": { "id": "run-inbound-gh", "prompt": "<untrusted_github_content>secret" },
+            "externalRef": null
+        });
+        assert!(!is_valid_remote_entity(
+            EntityKind::WorkspaceRecord,
+            "agent_run|personal|repo-alpha|run-inbound-gh",
+            &inbound_brief_run
+        ));
     }
 }

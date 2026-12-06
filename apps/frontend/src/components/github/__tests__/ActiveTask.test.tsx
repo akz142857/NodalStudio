@@ -1,0 +1,223 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  AGENT_RECORDS_CHANGED_EVENT,
+  listAgentTasks,
+  resetInMemoryAgentStoreForTests,
+  saveAgentTask,
+} from "../../code-view/agents/agent-storage";
+import type { AgentTaskRecord } from "../../code-view/agents/agent-types";
+import { ActiveTaskBar } from "../ActiveTaskBar";
+import { ActiveTaskProvider, useActiveTask } from "../ActiveTaskContext";
+
+function makeTask(overrides?: Partial<AgentTaskRecord>): AgentTaskRecord {
+  return {
+    id: "task-1",
+    repoKey: "repo-1",
+    title: "Add GitHub task bar polish",
+    goal: "Improve active task bar",
+    acceptanceCriteria: "Tests pass",
+    stage: "develop",
+    revision: 1,
+    deviceWorktreePath: "/tmp/wt-task-1",
+    baseCommit: "abc123",
+    targetCommit: "def456",
+    isWorktreeSnapshot: false,
+    diffFingerprint: null,
+    contextPaths: [],
+    externalRef: {
+      provider: "github",
+      host: "github.com",
+      repoId: "acme/nodal",
+      owner: "acme",
+      repo: "nodal",
+      kind: "issue",
+      number: 42,
+      url: "https://github.com/acme/nodal/issues/42",
+    },
+    interactionMode: "develop",
+    attachedEvidence: null,
+    createdAt: "2026-12-06T00:00:00Z",
+    updatedAt: "2026-12-06T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function ContextHarness({
+  onContext,
+}: {
+  onContext: (ctx: ReturnType<typeof useActiveTask>) => void;
+}) {
+  const ctx = useActiveTask();
+  onContext(ctx);
+  return <ActiveTaskBar />;
+}
+
+describe("ActiveTaskBar & ActiveTaskContext", () => {
+  beforeEach(() => {
+    resetInMemoryAgentStoreForTests();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("applies ds-surface to ActiveTaskBar and shows Clean Worktree only when handler and deviceWorktreePath exist", async () => {
+    const task = makeTask();
+    await saveAgentTask(task);
+    const onCleanWorktree = vi.fn();
+
+    const rendered = render(
+      <ActiveTaskProvider repoKey="repo-1" onCleanWorktree={onCleanWorktree}>
+        <ActiveTaskBar />
+      </ActiveTaskProvider>,
+    );
+
+    const region = await screen.findByRole("region", { name: "Active Task" });
+    expect(region).toHaveClass("active-task-bar", "ds-surface");
+
+    const cleanButton = screen.getByRole("button", { name: "Clean Worktree" });
+    fireEvent.click(cleanButton);
+    expect(onCleanWorktree).toHaveBeenCalledWith(expect.objectContaining({ id: "task-1" }));
+
+    // Without onCleanWorktree callback, Clean Worktree button is hidden.
+    rendered.rerender(
+      <ActiveTaskProvider repoKey="repo-1">
+        <ActiveTaskBar />
+      </ActiveTaskProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Clean Worktree" })).toBeNull();
+
+    // Without deviceWorktreePath, Clean Worktree button is hidden even if handler is provided.
+    await saveAgentTask({ ...task, deviceWorktreePath: null });
+    rendered.rerender(
+      <ActiveTaskProvider repoKey="repo-1" onCleanWorktree={onCleanWorktree}>
+        <ActiveTaskBar />
+      </ActiveTaskProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Clean Worktree" })).toBeNull();
+    });
+  });
+
+  it("serializes concurrent updateActiveTask and attachModelEvidence without clobbering fields", async () => {
+    const task = makeTask();
+    await saveAgentTask(task);
+    let latestCtx: ReturnType<typeof useActiveTask> | null = null;
+
+    render(
+      <ActiveTaskProvider repoKey="repo-1">
+        <ContextHarness onContext={(ctx) => { latestCtx = ctx; }} />
+      </ActiveTaskProvider>,
+    );
+
+    await screen.findByRole("region", { name: "Active Task" });
+
+    // Fire two concurrent mutations on the same task.
+    await act(async () => {
+      await Promise.all([
+        latestCtx!.updateActiveTask({
+          externalRef: {
+            ...task.externalRef!,
+            linkedPrNumber: 99,
+            linkedPrUrl: "https://github.com/acme/nodal/pull/99",
+          },
+        }),
+        latestCtx!.attachModelEvidence("<details>migration evidence</details>", "orders (3)"),
+      ]);
+    });
+
+    const persisted = (await listAgentTasks("repo-1")).find((item) => item.id === "task-1");
+    expect(persisted?.externalRef?.linkedPrNumber).toBe(99);
+    expect(persisted?.attachedEvidence?.modelMigrationMarkdown).toBe("<details>migration evidence</details>");
+    expect(persisted?.attachedEvidence?.modelSummaryLabel).toBe("orders (3)");
+  });
+
+  it("clears the active task from ActiveTaskBar when marked done", async () => {
+    const task = makeTask();
+    await saveAgentTask(task);
+    let latestCtx: ReturnType<typeof useActiveTask> | null = null;
+
+    render(
+      <ActiveTaskProvider repoKey="repo-1">
+        <ContextHarness onContext={(ctx) => { latestCtx = ctx; }} />
+      </ActiveTaskProvider>,
+    );
+
+    await screen.findByRole("region", { name: "Active Task" });
+    act(() => {
+      latestCtx!.selectTask(task);
+    });
+    expect(screen.getByRole("region", { name: "Active Task" })).toBeInTheDocument();
+
+    await act(async () => {
+      await latestCtx!.updateActiveTask({ stage: "done" });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: "Active Task" })).toBeNull();
+    });
+  });
+
+  it("ignores stale listAgentTasks reloads that finish after selectTask", async () => {
+    const initialTask = makeTask({ id: "task-old", title: "Old task" });
+    const newerTask = makeTask({
+      id: "task-new",
+      title: "Newly selected task",
+      externalRef: {
+        provider: "github",
+        host: "github.com",
+        repoId: "acme/nodal",
+        owner: "acme",
+        repo: "nodal",
+        kind: "issue",
+        number: 88,
+        url: "https://github.com/acme/nodal/issues/88",
+      },
+    });
+    await saveAgentTask(initialTask);
+    let latestCtx: ReturnType<typeof useActiveTask> | null = null;
+
+    // Intercept a reload triggered by AGENT_RECORDS_CHANGED_EVENT so we can resolve it late.
+    let resolveDelayed: ((value: AgentTaskRecord[]) => void) | null = null;
+    const storageModule = await import("../../code-view/agents/agent-storage");
+    const originalList = storageModule.listAgentTasks;
+    let callCount = 0;
+    vi.spyOn(storageModule, "listAgentTasks").mockImplementation((key: string) => {
+      callCount += 1;
+      if (callCount === 2) {
+        return new Promise<AgentTaskRecord[]>((resolve) => {
+          resolveDelayed = resolve;
+        });
+      }
+      return originalList(key);
+    });
+
+    render(
+      <ActiveTaskProvider repoKey="repo-1">
+        <ContextHarness onContext={(ctx) => { latestCtx = ctx; }} />
+      </ActiveTaskProvider>,
+    );
+
+    await screen.findByText("Old task");
+
+    // Start a slow reload, then call selectTask before the slow reload finishes.
+    act(() => {
+      window.dispatchEvent(new Event(AGENT_RECORDS_CHANGED_EVENT));
+    });
+    act(() => {
+      latestCtx!.selectTask(newerTask);
+    });
+    expect(screen.getByText("Newly selected task")).toBeInTheDocument();
+
+    // Now let the stale reload resolve with only initialTask; it must NOT clobber newerTask.
+    await act(async () => {
+      resolveDelayed?.([initialTask]);
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Newly selected task")).toBeInTheDocument();
+  });
+});

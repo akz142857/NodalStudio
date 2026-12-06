@@ -1,5 +1,8 @@
 //! Shared IPC types, validation helpers, and structured error formatting for GitHub integration.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 pub const ERR_UNAUTHENTICATED: &str = "unauthenticated";
@@ -196,31 +199,184 @@ pub struct GitHubDraftPrResult {
     pub head_sha: Option<String>,
 }
 
-/// Normalizes and validates a GitHub hostname (e.g., `github.com` or `git.corp.example`).
-///
-/// # Errors
-/// Returns a `validation::...` error if the hostname is empty or contains invalid characters.
-pub fn normalize_host(raw: &str) -> Result<String, String> {
-    let raw_trimmed = raw.trim();
-    let trimmed = raw_trimmed
-        .strip_prefix("https://")
-        .or_else(|| raw_trimmed.strip_prefix("http://"))
-        .unwrap_or(raw_trimmed)
-        .trim_end_matches('/');
-    if trimmed.is_empty()
-        || trimmed.len() > 255
-        || trimmed.starts_with('-')
-        || trimmed.starts_with('.')
-        || !trimmed
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':'))
-    {
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || ip.is_link_local()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || ip.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
+        || ip.to_ipv4().is_some_and(is_forbidden_ipv4)
+}
+
+fn parse_optional_port(raw_port: &str) -> Result<u16, String> {
+    if raw_port.is_empty() || !raw_port.bytes().all(|b| b.is_ascii_digit()) {
         return Err(github_err(
             ERR_VALIDATION,
-            "GitHub host must be a valid hostname such as github.com.",
+            "GitHub host port must be a valid TCP port (1-65535).",
         ));
     }
-    Ok(trimmed.to_ascii_lowercase())
+    raw_port
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port > 0)
+        .ok_or_else(|| {
+            github_err(
+                ERR_VALIDATION,
+                "GitHub host port must be a valid TCP port (1-65535).",
+            )
+        })
+}
+
+/// Splits a normalized GitHub host (`github.com`, `git.corp.example:8443`, `[2001:db8::1]:8443`)
+/// into `(host_without_port, optional_port)`.
+pub(crate) fn split_host_and_port(clean_host: &str) -> (&str, Option<u16>) {
+    if clean_host.starts_with('[') {
+        if let Some(end_bracket) = clean_host.find(']') {
+            let host = &clean_host[..=end_bracket];
+            let rest = &clean_host[end_bracket + 1..];
+            let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host, port);
+        }
+        return (clean_host, None);
+    }
+    if let Some((host, port_str)) = clean_host.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host, Some(port));
+    }
+    (clean_host, None)
+}
+
+fn validate_parsed_url_host(normalized: &str) -> Result<(), String> {
+    let invalid = || {
+        github_err(
+            ERR_VALIDATION,
+            "GitHub host must be a valid hostname such as github.com.",
+        )
+    };
+    let forbidden = || {
+        github_err(
+            ERR_VALIDATION,
+            "GitHub host cannot target loopback, unspecified, or link-local addresses.",
+        )
+    };
+    let candidate_url = Url::parse(&format!("https://{normalized}")).map_err(|_| invalid())?;
+    if candidate_url.path() != "/"
+        || candidate_url.query().is_some()
+        || candidate_url.fragment().is_some()
+        || !candidate_url.username().is_empty()
+        || candidate_url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    let parsed_host = candidate_url.host_str().ok_or_else(invalid)?;
+    if parsed_host.starts_with('[') && parsed_host.ends_with(']') {
+        let ipv6 = parsed_host[1..parsed_host.len() - 1]
+            .parse::<Ipv6Addr>()
+            .map_err(|_| invalid())?;
+        if is_forbidden_ipv6(ipv6) {
+            return Err(forbidden());
+        }
+    } else if let Ok(ipv4) = parsed_host.parse::<Ipv4Addr>() {
+        if is_forbidden_ipv4(ipv4) {
+            return Err(forbidden());
+        }
+    } else if parsed_host == "localhost" || parsed_host.ends_with(".localhost") {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
+/// Normalizes and validates a GitHub hostname (e.g., `github.com` or `git.corp.example:8443`).
+/// Strips default `:443` and rejects malformed labels, loopback, unspecified, and link-local addresses.
+///
+/// # Errors
+/// Returns a `validation::...` error if the hostname is empty, invalid, or targets a restricted host.
+pub fn normalize_host(raw: &str) -> Result<String, String> {
+    let invalid = || {
+        github_err(
+            ERR_VALIDATION,
+            "GitHub host must be a valid hostname such as github.com.",
+        )
+    };
+    let lowered = raw.trim().to_ascii_lowercase();
+    let trimmed = lowered
+        .strip_prefix("https://")
+        .or_else(|| lowered.strip_prefix("http://"))
+        .unwrap_or(&lowered)
+        .trim_end_matches('/');
+
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_ascii_whitespace())
+        || trimmed.contains(['/', '?', '#', '@', '\\'])
+    {
+        return Err(invalid());
+    }
+
+    let (host_part, port) = if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((inside, rest)) = after_open.split_once(']') else {
+            return Err(invalid());
+        };
+        let ipv6 = inside.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        if is_forbidden_ipv6(ipv6) {
+            return Err(github_err(
+                ERR_VALIDATION,
+                "GitHub host cannot target loopback, unspecified, or link-local addresses.",
+            ));
+        }
+        let parsed_port = if rest.is_empty() {
+            None
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            Some(parse_optional_port(port_str)?)
+        } else {
+            return Err(invalid());
+        };
+        (format!("[{ipv6}]"), parsed_port)
+    } else {
+        if trimmed.contains(['[', ']']) || trimmed.matches(':').count() > 1 {
+            return Err(invalid());
+        }
+        let (host_raw, parsed_port) = match trimmed.split_once(':') {
+            Some((host_only, port_str)) => (host_only, Some(parse_optional_port(port_str)?)),
+            None => (trimmed, None),
+        };
+        if host_raw.is_empty()
+            || host_raw.len() > 253
+            || host_raw.starts_with('.')
+            || host_raw.ends_with('.')
+            || host_raw.starts_with('-')
+            || host_raw.ends_with('-')
+            || host_raw.contains("..")
+            || !host_raw
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+        {
+            return Err(invalid());
+        }
+        for label in host_raw.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+            {
+                return Err(invalid());
+            }
+        }
+        (host_raw.to_owned(), parsed_port)
+    };
+
+    let normalized = match port {
+        Some(443) | None => host_part,
+        Some(custom_port) => format!("{host_part}:{custom_port}"),
+    };
+    validate_parsed_url_host(&normalized)?;
+    Ok(normalized)
 }
 
 /// Validates a GitHub owner or repository name segment.
@@ -276,12 +432,59 @@ mod tests {
         );
         assert_eq!(normalize_host("https://GitHub.com/").unwrap(), "github.com");
         assert_eq!(
+            normalize_host("https://GitHub.com:443/").unwrap(),
+            "github.com"
+        );
+        assert_eq!(normalize_host("github.com:443").unwrap(), "github.com");
+        assert_eq!(
             normalize_host("git.corp.internal").unwrap(),
             "git.corp.internal"
+        );
+        assert_eq!(
+            normalize_host("git.corp.internal:8443").unwrap(),
+            "git.corp.internal:8443"
+        );
+        assert_eq!(
+            normalize_host("git.corp.internal:443").unwrap(),
+            "git.corp.internal"
+        );
+        assert_eq!(split_host_and_port("github.com"), ("github.com", None));
+        assert_eq!(
+            split_host_and_port("git.corp.internal:8443"),
+            ("git.corp.internal", Some(8443))
         );
         assert!(normalize_host("").is_err());
         assert!(normalize_host("github.com/org").is_err());
         assert!(normalize_host("-bad-host").is_err());
+        assert!(normalize_host("bad-host-").is_err());
+        assert!(normalize_host(".github.com").is_err());
+        assert!(normalize_host("github.com.").is_err());
+        assert!(normalize_host("git..github.com").is_err());
+        assert!(normalize_host("git.-bad.com").is_err());
+        assert!(normalize_host("git.bad-.com").is_err());
+        assert!(normalize_host("github.com:0").is_err());
+        assert!(normalize_host("github.com:70000").is_err());
+        assert!(normalize_host("github.com:abc").is_err());
+        assert!(normalize_host("github.com:").is_err());
+        assert!(normalize_host("github.com:443:443").is_err());
+        // SSRF / loopback / unspecified / link-local rejection
+        assert!(normalize_host("localhost").is_err());
+        assert!(normalize_host("sub.localhost").is_err());
+        assert!(normalize_host("127.0.0.1").is_err());
+        assert!(normalize_host("127.0.0.1:8443").is_err());
+        assert!(normalize_host("127.1").is_err());
+        assert!(normalize_host("2130706433").is_err());
+        assert!(normalize_host("0.0.0.0").is_err());
+        assert!(normalize_host("169.254.169.254").is_err());
+        assert!(normalize_host("::1").is_err());
+        assert!(normalize_host("[::1]").is_err());
+        assert!(normalize_host("[::1]:8443").is_err());
+        assert!(normalize_host("::").is_err());
+        assert!(normalize_host("[::]").is_err());
+        assert!(normalize_host("fe80::1").is_err());
+        assert!(normalize_host("[fe80::1]").is_err());
+        assert!(normalize_host("[::ffff:127.0.0.1]").is_err());
+        assert!(normalize_host("[::ffff:169.254.169.254]").is_err());
         assert_eq!(
             validate_repo_segment("NodalStudio", "repo").unwrap(),
             "NodalStudio"

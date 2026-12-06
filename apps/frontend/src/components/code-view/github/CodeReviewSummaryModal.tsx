@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -22,6 +22,7 @@ export interface CodeReviewSummaryModalProps {
   localComments: readonly ReviewCommentExcerpt[];
   modelEvidenceMarkdown?: string | null;
   initialTestSummary?: string | null;
+  initialOverviewNote?: string | null;
   accountId?: string | null;
   onDismiss: () => void;
   onPosted?: (comment: GitHubCommentItem) => void;
@@ -34,23 +35,31 @@ export function CodeReviewSummaryModal({
   localComments,
   modelEvidenceMarkdown = null,
   initialTestSummary = null,
+  initialOverviewNote = null,
   accountId = null,
   onDismiss,
   onPosted,
   onOpenExternalUrl,
 }: CodeReviewSummaryModalProps) {
   const { t } = useI18n();
+  const markdownFieldId = useId();
   const hasModelEvidence = Boolean(modelEvidenceMarkdown?.trim());
+  const initialOverview = initialOverviewNote ?? "";
 
-  const [includeComments, setIncludeComments] = useState(localComments.length > 0);
+  const [selectedCommentIndices, setSelectedCommentIndices] = useState<Set<number>>(
+    () => new Set(localComments.map((_c, idx) => idx)),
+  );
   const [includeModel, setIncludeModel] = useState(hasModelEvidence);
-  const [overviewNote, setOverviewNote] = useState("");
+  const [includeOverview, setIncludeOverview] = useState(Boolean(initialOverview.trim()));
+  const [overviewNote, setOverviewNote] = useState(initialOverview);
   const [testSummary, setTestSummary] = useState(initialTestSummary ?? "");
+  const [markdownEdited, setMarkdownEdited] = useState(false);
 
   const compose = useCallback(
     (next: {
-      includeComments: boolean;
+      selectedIndices: ReadonlySet<number>;
       includeModel: boolean;
+      includeOverview: boolean;
       overviewNote: string;
       testSummary: string;
     }) =>
@@ -58,19 +67,20 @@ export function CodeReviewSummaryModal({
         prNumber: detail.item.number,
         headSha: localHeadSha ?? detail.item.headSha,
         remoteHeadSha: detail.item.headSha,
-        comments: next.includeComments ? localComments : [],
+        comments: localComments.filter((_c, idx) => next.selectedIndices.has(idx)),
         testSummary: next.testSummary,
         modelEvidenceMarkdown: next.includeModel ? modelEvidenceMarkdown : null,
-        overviewNote: next.overviewNote,
+        overviewNote: next.includeOverview ? next.overviewNote : "",
       }),
     [detail.item.number, detail.item.headSha, localHeadSha, localComments, modelEvidenceMarkdown],
   );
 
   const [markdown, setMarkdown] = useState(() =>
     compose({
-      includeComments: localComments.length > 0,
+      selectedIndices: new Set(localComments.map((_c, idx) => idx)),
       includeModel: hasModelEvidence,
-      overviewNote: "",
+      includeOverview: Boolean(initialOverview.trim()),
+      overviewNote: initialOverview,
       testSummary: initialTestSummary ?? "",
     }),
   );
@@ -79,6 +89,15 @@ export function CodeReviewSummaryModal({
   const [posting, setPosting] = useState(false);
   const [postedComment, setPostedComment] = useState<GitHubCommentItem | null>(null);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const modalTitle = t("codeReview.tasks.reviewSummaryModalTitle");
   const hasHeadDrift = Boolean(
@@ -97,36 +116,74 @@ export function CodeReviewSummaryModal({
   );
 
   const updateAndRecompose = (patch: Partial<{
-    includeComments: boolean;
+    selectedIndices: Set<number>;
     includeModel: boolean;
+    includeOverview: boolean;
     overviewNote: string;
     testSummary: string;
   }>) => {
     const nextState = {
-      includeComments: patch.includeComments ?? includeComments,
+      selectedIndices: patch.selectedIndices ?? selectedCommentIndices,
       includeModel: patch.includeModel ?? includeModel,
+      includeOverview: patch.includeOverview ?? includeOverview,
       overviewNote: patch.overviewNote ?? overviewNote,
       testSummary: patch.testSummary ?? testSummary,
     };
-    if (patch.includeComments !== undefined) setIncludeComments(patch.includeComments);
+    if (patch.selectedIndices !== undefined) setSelectedCommentIndices(patch.selectedIndices);
     if (patch.includeModel !== undefined) setIncludeModel(patch.includeModel);
+    if (patch.includeOverview !== undefined) setIncludeOverview(patch.includeOverview);
     if (patch.overviewNote !== undefined) setOverviewNote(patch.overviewNote);
     if (patch.testSummary !== undefined) setTestSummary(patch.testSummary);
-    setMarkdown(compose(nextState));
+    if (!markdownEdited) {
+      setMarkdown(compose(nextState));
+    }
+  };
+
+  const handleRegenerateMarkdown = () => {
+    setMarkdownEdited(false);
+    setMarkdown(
+      compose({
+        selectedIndices: selectedCommentIndices,
+        includeModel,
+        includeOverview,
+        overviewNote,
+        testSummary,
+      }),
+    );
+  };
+
+  const handleToggleAllComments = (checked: boolean) => {
+    const next = checked ? new Set(localComments.map((_c, idx) => idx)) : new Set<number>();
+    updateAndRecompose({ selectedIndices: next });
+  };
+
+  const handleToggleCommentIndex = (idx: number) => {
+    const next = new Set(selectedCommentIndices);
+    if (next.has(idx)) {
+      next.delete(idx);
+    } else {
+      next.add(idx);
+    }
+    updateAndRecompose({ selectedIndices: next });
   };
 
   const handleCopyMarkdown = async () => {
     try {
       await navigator.clipboard?.writeText(markdown);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (mountedRef.current) {
+        setCopied(true);
+        window.setTimeout(() => {
+          if (mountedRef.current) setCopied(false);
+        }, 1800);
+      }
     } catch {
       // Ignore clipboard failures in restricted environments.
     }
   };
 
   const handlePost = async () => {
-    if (!markdown.trim() || posting) return;
+    if (!markdown.trim() || posting || submittingRef.current || postedComment) return;
+    submittingRef.current = true;
     setPosting(true);
     setError(null);
     try {
@@ -138,13 +195,20 @@ export function CodeReviewSummaryModal({
         body: markdown,
         accountId,
       });
-      setPostedComment(comment);
-      onPosted?.(comment);
-      openExternal(comment.url || detail.item.url);
+      if (mountedRef.current) {
+        setPostedComment(comment);
+        onPosted?.(comment);
+        openExternal(comment.url || detail.item.url);
+      }
     } catch (err) {
-      setError(parseGitHubError(err));
+      if (mountedRef.current) {
+        setError(parseGitHubError(err));
+      }
     } finally {
-      setPosting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setPosting(false);
+      }
     }
   };
 
@@ -201,12 +265,38 @@ export function CodeReviewSummaryModal({
         <label className="code-task-modal-checkbox">
           <input
             type="checkbox"
-            checked={includeComments}
+            checked={localComments.length > 0 && selectedCommentIndices.size === localComments.length}
             disabled={posting || localComments.length === 0}
-            onChange={(event) => updateAndRecompose({ includeComments: event.target.checked })}
+            onChange={(event) => handleToggleAllComments(event.target.checked)}
           />
-          <span>{t("codeReview.tasks.reviewSummaryIncludeComments", { count: localComments.length })}</span>
+          <span>
+            {t("codeReview.tasks.summaryIncludeComments", {
+              selected: selectedCommentIndices.size,
+              total: localComments.length,
+            })}
+          </span>
         </label>
+
+        {localComments.length > 0 && (
+          <div className="code-task-modal-comment-list">
+            {localComments.map((comment, idx) => {
+              const loc = comment.line ? `${comment.path}:${comment.line}` : comment.path;
+              return (
+                <label key={`${comment.path}-${comment.line ?? 0}-${idx}`} className="code-task-modal-comment-item">
+                  <input
+                    type="checkbox"
+                    checked={selectedCommentIndices.has(idx)}
+                    disabled={posting}
+                    onChange={() => handleToggleCommentIndex(idx)}
+                  />
+                  <span className="code-task-modal-comment-text" title={`${loc}: ${comment.text}`}>
+                    <code>{loc}</code> — {comment.text}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        )}
 
         {hasModelEvidence && (
           <label className="code-task-modal-checkbox">
@@ -220,19 +310,29 @@ export function CodeReviewSummaryModal({
           </label>
         )}
 
+        <label className="code-task-modal-checkbox">
+          <input
+            type="checkbox"
+            checked={includeOverview}
+            disabled={posting}
+            onChange={(event) => updateAndRecompose({ includeOverview: event.target.checked })}
+          />
+          <span>{t("codeReview.tasks.summaryIncludeOverview")}</span>
+        </label>
+
         <label className="code-task-modal-field">
-          <span>Overview note</span>
+          <span>{t("codeReview.tasks.summaryOverviewLabel")}</span>
           <input
             type="text"
             value={overviewNote}
             data-modal-focus
-            disabled={posting}
+            disabled={posting || !includeOverview}
             onChange={(event) => updateAndRecompose({ overviewNote: event.target.value })}
           />
         </label>
 
         <label className="code-task-modal-field">
-          <span>Local test verification summary</span>
+          <span>{t("codeReview.tasks.summaryTestLabel")}</span>
           <input
             type="text"
             value={testSummary}
@@ -241,20 +341,32 @@ export function CodeReviewSummaryModal({
           />
         </label>
 
-        <label className="code-task-modal-field">
-          <span>{t("codeReview.tasks.exportReviewSummary")}</span>
+        <div className="code-task-modal-field">
+          <div className="code-task-modal-field-header">
+            <label htmlFor={markdownFieldId}>{t("codeReview.tasks.exportReviewSummary")}</label>
+            {markdownEdited && (
+              <Button size="small" variant="ghost" disabled={posting} onClick={handleRegenerateMarkdown}>
+                <ActionIcon name="refresh" />
+                <span>{t("codeReview.tasks.summaryRegenerate")}</span>
+              </Button>
+            )}
+          </div>
           <textarea
+            id={markdownFieldId}
             value={markdown}
             disabled={posting}
-            onChange={(event) => setMarkdown(event.target.value)}
+            onChange={(event) => {
+              setMarkdownEdited(true);
+              setMarkdown(event.target.value);
+            }}
           />
-        </label>
+        </div>
 
         {error && (
           <div className="code-tasks-banner" data-tone="danger" role="alert">
             <ActionIcon name="warning" />
             <div className="code-tasks-banner-body">
-              <span>{error.message}</span>
+              <span>{error.message || t("settings.github.unexpectedError")}</span>
               {error.code === "sso_required" && error.ssoUrl && (
                 <div className="code-tasks-banner-actions">
                   <Button size="small" variant="primary" onClick={() => openExternal(error.ssoUrl!)}>
@@ -279,9 +391,14 @@ export function CodeReviewSummaryModal({
             <ActionIcon name="copy" />
             <span>{copied ? t("codeReview.copied") : t("codeReview.tasks.reviewSummaryCopy")}</span>
           </Button>
-          <Button type="submit" variant="primary" busy={posting} disabled={!markdown.trim()}>
-            <ActionIcon name="externalLink" />
-            <span>{t("codeReview.tasks.reviewSummaryPost")}</span>
+          <Button
+            type="submit"
+            variant="primary"
+            busy={posting}
+            disabled={Boolean(postedComment) || !markdown.trim()}
+          >
+            <ActionIcon name={postedComment ? "check" : "externalLink"} />
+            <span>{postedComment ? t("codeReview.tasks.summaryPostedDone") : t("codeReview.tasks.reviewSummaryPost")}</span>
           </Button>
         </div>
       </form>

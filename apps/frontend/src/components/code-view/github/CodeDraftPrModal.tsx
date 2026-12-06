@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -76,10 +76,16 @@ export function CodeDraftPrModal({
 
   const initialSummary = task?.goal?.trim() || detail?.item.title || "";
 
+  const initialHead = defaultHeadBranch && defaultHeadBranch !== "HEAD"
+    ? defaultHeadBranch
+    : detail?.item.headRef && detail.item.headRef !== "HEAD"
+      ? detail.item.headRef
+      : "";
+
   const [templateInfo, setTemplateInfo] = useState<PrTemplateInfo | null>(null);
   const [title, setTitle] = useState(() => detail?.item.title ?? task?.title ?? "");
   const [baseBranch, setBaseBranch] = useState(() => defaultBaseBranch ?? detail?.item.baseRef ?? "main");
-  const [headBranch, setHeadBranch] = useState(() => defaultHeadBranch ?? detail?.item.headRef ?? "");
+  const [headBranch, setHeadBranch] = useState(() => initialHead);
   const [closesIssue, setClosesIssue] = useState(Boolean(issueRef));
   const [pushBeforeCreate, setPushBeforeCreate] = useState(gitNetworkCliAvailable);
   const [sandboxPushRequired, setSandboxPushRequired] = useState(!gitNetworkCliAvailable);
@@ -104,7 +110,27 @@ export function CodeDraftPrModal({
   const [copiedPushCmd, setCopiedPushCmd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
+  const [taskSaveWarning, setTaskSaveWarning] = useState<string | null>(null);
   const [publishedResult, setPublishedResult] = useState<GitHubDraftPrResult | null>(null);
+
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const bodyEditedRef = useRef(bodyEdited);
+  const closesIssueRef = useRef(closesIssue);
+  const composeBodyRef = useRef(composeBody);
+
+  useLayoutEffect(() => {
+    bodyEditedRef.current = bodyEdited;
+    closesIssueRef.current = closesIssue;
+    composeBodyRef.current = composeBody;
+  }, [bodyEdited, closesIssue, composeBody]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -112,7 +138,9 @@ export function CodeDraftPrModal({
       .then((loaded) => {
         if (!active || !loaded) return;
         setTemplateInfo(loaded);
-        setBody((prev) => (bodyEdited ? prev : composeBody(loaded.content, closesIssue)));
+        if (!bodyEditedRef.current) {
+          setBody(composeBodyRef.current(loaded.content, closesIssueRef.current));
+        }
       })
       .catch(() => {
         // Template is optional; ignore read errors.
@@ -120,7 +148,7 @@ export function CodeDraftPrModal({
     return () => {
       active = false;
     };
-  }, [projectId, bodyEdited, composeBody, closesIssue]);
+  }, [projectId]);
 
   const openExternal = useCallback(
     (url: string) => {
@@ -136,14 +164,29 @@ export function CodeDraftPrModal({
   const trimmedTitle = title.trim();
   const trimmedBase = baseBranch.trim();
   const trimmedHead = headBranch.trim();
-  const pushCommand = `git push -u ${remoteName || "origin"} ${trimmedHead || "<branch>"}`;
+  const localBranch = trimmedHead.includes(":") ? trimmedHead.split(":").slice(1).join(":") : trimmedHead;
+  const isDetachedHead = !trimmedHead || trimmedHead === "HEAD" || !localBranch || localBranch === "HEAD";
+  const isSameBranch = !isDetachedHead && Boolean(trimmedBase) && trimmedHead === trimmedBase;
+  const pushCommand = `git push -u ${remoteName || "origin"} ${!isDetachedHead ? localBranch : "<branch>"}`;
   const modalTitle = t("codeReview.tasks.draftPrModalTitle");
+  const accountDisplay = accountLogin ? `@${accountLogin}` : t("settings.github.defaultAccount");
+  const targetBannerText = t("codeReview.tasks.draftPrTarget", {
+    owner,
+    repo,
+    base: trimmedBase || "main",
+    head: !isDetachedHead ? trimmedHead : "—",
+    account: accountDisplay,
+  }).replace(`@${accountDisplay}`, accountDisplay);
 
   const handleCopyPushCommand = async () => {
     try {
       await navigator.clipboard?.writeText(pushCommand);
-      setCopiedPushCmd(true);
-      window.setTimeout(() => setCopiedPushCmd(false), 1800);
+      if (mountedRef.current) {
+        setCopiedPushCmd(true);
+        window.setTimeout(() => {
+          if (mountedRef.current) setCopiedPushCmd(false);
+        }, 1800);
+      }
     } catch {
       // Ignore clipboard failures in restricted environments.
     }
@@ -157,21 +200,35 @@ export function CodeDraftPrModal({
   };
 
   const handleSubmit = async () => {
-    if (!trimmedTitle || !trimmedBase || !trimmedHead || submitting) return;
+    if (
+      publishedResult ||
+      !trimmedTitle ||
+      !trimmedBase ||
+      isDetachedHead ||
+      isSameBranch ||
+      submitting ||
+      submittingRef.current
+    ) {
+      return;
+    }
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
+    setTaskSaveWarning(null);
     try {
       if (pushBeforeCreate && !sandboxPushRequired) {
         try {
-          await codeReviewGitPushBranch(projectId, remoteName || "origin", trimmedHead, true);
+          await codeReviewGitPushBranch(projectId, remoteName || "origin", localBranch, true);
         } catch (pushErr) {
           const parsedPushErr = parseGitHubError(pushErr);
-          if (parsedPushErr.code === "sandbox_git_unavailable") {
-            setSandboxPushRequired(true);
-            setPushBeforeCreate(false);
-            return;
+          if (mountedRef.current) {
+            if (parsedPushErr.code === "sandbox_git_unavailable") {
+              setSandboxPushRequired(true);
+              setPushBeforeCreate(false);
+            } else {
+              setError(parsedPushErr);
+            }
           }
-          setError(parsedPushErr);
           return;
         }
       }
@@ -217,15 +274,28 @@ export function CodeDraftPrModal({
           externalRef: nextExternalRef,
           updatedAt: new Date().toISOString(),
         };
-        await saveAgentTask(updatedTask);
+        try {
+          await saveAgentTask(updatedTask);
+        } catch {
+          if (mountedRef.current) {
+            setTaskSaveWarning(t("codeReview.tasks.draftPrTaskSaveWarning", { number: result.number }));
+          }
+        }
       }
 
-      setPublishedResult(result);
-      onPublished(result, updatedTask);
+      if (mountedRef.current) {
+        setPublishedResult(result);
+        onPublished(result, updatedTask);
+      }
     } catch (err) {
-      setError(parseGitHubError(err));
+      if (mountedRef.current) {
+        setError(parseGitHubError(err));
+      }
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -259,17 +329,27 @@ export function CodeDraftPrModal({
         <div className="code-tasks-banner" data-tone="accent" role="status">
           <ActionIcon name="pullRequest" />
           <div className="code-tasks-banner-body">
-            <span>
-              {t("codeReview.tasks.draftPrTarget", {
-                owner,
-                repo,
-                base: trimmedBase || "main",
-                head: trimmedHead || "HEAD",
-                account: accountLogin || accountId || "default",
-              })}
-            </span>
+            <span>{targetBannerText}</span>
           </div>
         </div>
+
+        {isDetachedHead && (
+          <div className="code-tasks-banner" data-tone="warning" role="alert">
+            <ActionIcon name="warning" />
+            <div className="code-tasks-banner-body">
+              <span>{t("codeReview.tasks.draftPrDetachedHeadError")}</span>
+            </div>
+          </div>
+        )}
+
+        {isSameBranch && (
+          <div className="code-tasks-banner" data-tone="warning" role="alert">
+            <ActionIcon name="warning" />
+            <div className="code-tasks-banner-body">
+              <span>{t("codeReview.tasks.draftPrSameBranchError", { branch: trimmedBase })}</span>
+            </div>
+          </div>
+        )}
 
         {templateInfo && (
           <div className="code-tasks-banner" role="status">
@@ -295,6 +375,15 @@ export function CodeDraftPrModal({
                   <span>{t("codeReview.tasks.openOnGitHub")}</span>
                 </Button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {taskSaveWarning && (
+          <div className="code-tasks-banner" data-tone="warning" role="status">
+            <ActionIcon name="warning" />
+            <div className="code-tasks-banner-body">
+              <span>{taskSaveWarning}</span>
             </div>
           </div>
         )}
@@ -390,7 +479,7 @@ export function CodeDraftPrModal({
           <div className="code-tasks-banner" data-tone="danger" role="alert">
             <ActionIcon name="warning" />
             <div className="code-tasks-banner-body">
-              <span>{error.message}</span>
+              <span>{error.message || t("settings.github.unexpectedError")}</span>
               {error.code === "sso_required" && error.ssoUrl && (
                 <div className="code-tasks-banner-actions">
                   <Button size="small" variant="primary" onClick={() => openExternal(error.ssoUrl!)}>
@@ -410,9 +499,9 @@ export function CodeDraftPrModal({
             type="submit"
             variant="primary"
             busy={submitting}
-            disabled={!trimmedTitle || !trimmedBase || !trimmedHead}
+            disabled={Boolean(publishedResult) || !trimmedTitle || !trimmedBase || isDetachedHead || isSameBranch}
           >
-            {t("codeReview.tasks.draftPrConfirm")}
+            {publishedResult ? t("codeReview.tasks.draftPrPublishedDone") : t("codeReview.tasks.draftPrConfirm")}
           </Button>
         </div>
       </form>

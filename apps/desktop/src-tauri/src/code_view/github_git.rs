@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use uuid::Uuid;
 
+use crate::github::types::{ERR_OFFLINE, github_err};
+
 use super::files::{open_nested_directory, read_file, review_relative_path};
 use super::review::{Project, ReviewState, STALE, UNAVAILABLE, open_git};
 
@@ -25,6 +27,7 @@ const MAX_PR_BLOB_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WORKTREE_NAME_LEN: usize = 128;
 const MAX_BRANCH_NAME_LEN: usize = 255;
 const MAX_REFSPEC_LEN: usize = 512;
+const MAX_UNPUSHED_COMMIT_SCAN: usize = 1_000;
 const WORKTREES_DIR_NAME: &str = ".nodalstudio-worktrees";
 
 #[cfg(feature = "mac-app-store")]
@@ -289,6 +292,28 @@ fn resolve_active_project(state: &ReviewState, project_id: &str) -> Result<Arc<P
     state.project_matching(id)?.ok_or_else(|| STALE.to_owned())
 }
 
+fn sanitize_remote_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(authority_end);
+        if let Some((_userinfo, host_port)) = authority.rsplit_once('@') {
+            return format!("{scheme}://{host_port}{suffix}");
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn list_git_remotes_in_repo(repo: &git2::Repository) -> Result<Vec<GitRemoteInfo>, String> {
     let names = repo.remotes().map_err(|_| UNAVAILABLE.to_owned())?;
     let mut remotes = Vec::new();
@@ -303,7 +328,8 @@ fn list_git_remotes_in_repo(repo: &git2::Repository) -> Result<Vec<GitRemoteInfo
         else {
             continue;
         };
-        let parsed = parse_github_remote_url(url);
+        let sanitized_url = sanitize_remote_url_for_display(url);
+        let parsed = parse_github_remote_url(&sanitized_url);
         let (host, owner, repo_name, is_github_like) = match parsed {
             Some((host, owner, repo_name)) => {
                 let github_like = is_github_like_host(&host);
@@ -313,7 +339,7 @@ fn list_git_remotes_in_repo(repo: &git2::Repository) -> Result<Vec<GitRemoteInfo
         };
         remotes.push(GitRemoteInfo {
             name: name.to_owned(),
-            url: url.to_owned(),
+            url: sanitized_url,
             host,
             owner,
             repo: repo_name,
@@ -515,7 +541,7 @@ fn validate_git_ref_component(value: &str) -> bool {
     if value.is_empty()
         || value != value.trim()
         || value == "@"
-        || value.starts_with('-')
+        || value.starts_with(['-', '+'])
         || value.starts_with(['/', '.'])
         || value.ends_with(['/', '.'])
         || value.contains("..")
@@ -651,12 +677,214 @@ fn resolve_commit<'repo>(
         .map_err(|err| format!("git_ref_not_found::{err}"))
 }
 
+fn managed_worktrees_root(primary_root: &Path) -> Result<PathBuf, String> {
+    let primary_parent = primary_root
+        .parent()
+        .ok_or_else(|| "worktree_parent_missing::Repository has no parent directory".to_owned())?;
+    let primary_repo_name = primary_root
+        .file_name()
+        .ok_or_else(|| "worktree_repo_name_missing::Repository has no folder name".to_owned())?;
+    Ok(primary_parent
+        .join(WORKTREES_DIR_NAME)
+        .join(primary_repo_name))
+}
+
+fn ensure_managed_worktrees_root(primary_root: &Path) -> Result<PathBuf, String> {
+    let managed_root = managed_worktrees_root(primary_root)?;
+    let dot_worktrees = managed_root
+        .parent()
+        .ok_or_else(|| "worktree_parent_missing::Repository has no parent directory".to_owned())?;
+    let primary_parent = dot_worktrees
+        .parent()
+        .ok_or_else(|| "worktree_parent_missing::Repository has no parent directory".to_owned())?;
+    let repo_name = managed_root
+        .file_name()
+        .ok_or_else(|| "worktree_repo_name_missing::Repository has no folder name".to_owned())?;
+    ensure_non_symlink_dir_chain(
+        primary_parent,
+        &[Path::new(WORKTREES_DIR_NAME), Path::new(repo_name)],
+    )
+}
+
+fn validate_existing_managed_root(primary_root: &Path) -> Result<PathBuf, String> {
+    let managed_root = managed_worktrees_root(primary_root)?;
+    let dot_worktrees = managed_root.parent().ok_or_else(|| {
+        "worktree_parent_missing::Managed worktree parent directory is missing".to_owned()
+    })?;
+    for dir in [dot_worktrees, managed_root.as_path()] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(
+                        "worktree_path_invalid::Managed worktree root is not a regular directory"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "worktree_not_managed::Worktree is outside the NodalStudio managed worktree directory"
+                        .to_owned(),
+                );
+            }
+            Err(err) => return Err(format!("worktree_inspect_failed::{err}")),
+        }
+    }
+    managed_root
+        .canonicalize()
+        .map_err(|err| format!("worktree_inspect_failed::{err}"))
+}
+
+fn resolve_managed_root_for_lookup(primary_root: &Path) -> Option<PathBuf> {
+    let managed_root = managed_worktrees_root(primary_root).ok()?;
+    let dot_worktrees = managed_root.parent()?;
+    for dir in [dot_worktrees, managed_root.as_path()] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Some(crate::file_access::normalize_path(&managed_root));
+            }
+            Ok(_) | Err(_) => return None,
+        }
+    }
+    Some(
+        managed_root
+            .canonicalize()
+            .unwrap_or_else(|_| crate::file_access::normalize_path(&managed_root)),
+    )
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        return canonical_parent.join(file_name);
+    }
+    crate::file_access::normalize_path(path)
+}
+
+fn verify_managed_worktree_target(
+    primary_root: &Path,
+    target_path: &Path,
+) -> Result<PathBuf, String> {
+    let canonical_managed_root = validate_existing_managed_root(primary_root)?;
+    let canonical_target = match std::fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("worktree_invalid::Worktree path is not a regular directory".to_owned());
+            }
+            target_path
+                .canonicalize()
+                .map_err(|err| format!("worktree_inspect_failed::{err}"))?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (target_path.parent(), target_path.file_name()) else {
+                return Err(
+                    "worktree_not_managed::Worktree is outside the NodalStudio managed worktree directory"
+                        .to_owned(),
+                );
+            };
+            let canonical_parent = parent.canonicalize().map_err(|_| {
+                "worktree_not_managed::Worktree is outside the NodalStudio managed worktree directory"
+                    .to_owned()
+            })?;
+            canonical_parent.join(name)
+        }
+        Err(err) => return Err(format!("worktree_inspect_failed::{err}")),
+    };
+
+    if canonical_target.parent() != Some(canonical_managed_root.as_path()) {
+        return Err(
+            "worktree_not_managed::Worktree is outside the NodalStudio managed worktree directory"
+                .to_owned(),
+        );
+    }
+    Ok(canonical_target)
+}
+
+fn reuse_detached_worktree(
+    wt_repo: &git2::Repository,
+    canonical_path: &Path,
+    wt_name: &str,
+    existing_branch: Option<&str>,
+    existing_head: Option<String>,
+    target_sha: Option<&str>,
+) -> Result<ManagedWorktreeResult, String> {
+    if let Some(branch) = existing_branch {
+        return Err(format!(
+            "worktree_branch_mismatch::Managed worktree '{wt_name}' is checked out on branch '{branch}', not detached HEAD"
+        ));
+    }
+
+    let path = canonical_path.to_string_lossy().into_owned();
+    let Some(raw_target) = target_sha.map(str::trim).filter(|sha| !sha.is_empty()) else {
+        return Ok(ManagedWorktreeResult {
+            path,
+            name: wt_name.to_owned(),
+            branch: None,
+            head: existing_head,
+            reused: true,
+        });
+    };
+
+    let target_commit = resolve_commit(wt_repo, raw_target)?;
+    let target_oid = target_commit.id();
+    let target_oid_str = target_oid.to_string();
+
+    if existing_head.as_deref() == Some(target_oid_str.as_str()) {
+        return Ok(ManagedWorktreeResult {
+            path,
+            name: wt_name.to_owned(),
+            branch: None,
+            head: existing_head,
+            reused: true,
+        });
+    }
+
+    let (dirty_files, untracked_files) = count_worktree_status(wt_repo)?;
+    if dirty_files > 0 || untracked_files > 0 {
+        return Err(format!(
+            "worktree_dirty::Managed PR review worktree '{wt_name}' has dirty local changes ({dirty_files} modified, {untracked_files} untracked) and cannot be updated to {target_oid_str}"
+        ));
+    }
+
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe();
+    wt_repo
+        .checkout_tree(target_commit.as_object(), Some(&mut checkout))
+        .map_err(|err| format!("worktree_checkout_failed::{err}"))?;
+    wt_repo
+        .set_head_detached(target_oid)
+        .map_err(|err| format!("worktree_detach_failed::{err}"))?;
+
+    Ok(ManagedWorktreeResult {
+        path,
+        name: wt_name.to_owned(),
+        branch: None,
+        head: Some(target_oid_str),
+        reused: true,
+    })
+}
+
 fn find_reusable_worktree(
     primary_repo: &git2::Repository,
+    primary_root: &Path,
     safe_name: &str,
+    detached: bool,
     requested_branch: Option<&str>,
-) -> Option<ManagedWorktreeResult> {
-    let names = primary_repo.worktrees().ok()?;
+    target_sha: Option<&str>,
+) -> Result<Option<ManagedWorktreeResult>, String> {
+    let Some(managed_root) = resolve_managed_root_for_lookup(primary_root) else {
+        return Ok(None);
+    };
+    let Ok(names) = primary_repo.worktrees() else {
+        return Ok(None);
+    };
+
+    let mut branch_match: Option<ManagedWorktreeResult> = None;
     for wt_name in names.iter().filter_map(|entry| entry.ok().flatten()) {
         let Ok(worktree) = primary_repo.find_worktree(wt_name) else {
             continue;
@@ -664,9 +892,18 @@ fn find_reusable_worktree(
         if worktree.validate().is_err() || !worktree.path().exists() {
             continue;
         }
+        let Ok(meta) = std::fs::symlink_metadata(worktree.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
         let Ok(canonical_path) = worktree.path().canonicalize() else {
             continue;
         };
+        if canonical_path.parent() != Some(managed_root.as_path()) {
+            continue;
+        }
         let Ok(wt_repo) = git2::Repository::open_ext(
             &canonical_path,
             RepositoryOpenFlags::NO_SEARCH,
@@ -675,12 +912,44 @@ fn find_reusable_worktree(
             continue;
         };
         let (branch, head) = read_head_branch_and_sha(&wt_repo);
-        let branch_matches =
-            requested_branch.is_some_and(|wanted| branch.as_deref() == Some(wanted));
-        if wt_name == safe_name || branch_matches {
-            let path = canonical_path.to_string_lossy().into_owned();
-            return Some(ManagedWorktreeResult {
-                path,
+
+        if detached {
+            if wt_name == safe_name {
+                return reuse_detached_worktree(
+                    &wt_repo,
+                    &canonical_path,
+                    wt_name,
+                    branch.as_deref(),
+                    head,
+                    target_sha,
+                )
+                .map(Some);
+            }
+            continue;
+        }
+
+        if wt_name == safe_name {
+            if requested_branch.is_some_and(|wanted| branch.as_deref() == Some(wanted)) {
+                return Ok(Some(ManagedWorktreeResult {
+                    path: canonical_path.to_string_lossy().into_owned(),
+                    name: wt_name.to_owned(),
+                    branch,
+                    head,
+                    reused: true,
+                }));
+            }
+            let actual = branch.as_deref().unwrap_or("detached HEAD");
+            let wanted = requested_branch.unwrap_or_default();
+            return Err(format!(
+                "worktree_branch_mismatch::Managed worktree '{safe_name}' is checked out on '{actual}', not requested branch '{wanted}'"
+            ));
+        }
+
+        if branch_match.is_none()
+            && requested_branch.is_some_and(|wanted| branch.as_deref() == Some(wanted))
+        {
+            branch_match = Some(ManagedWorktreeResult {
+                path: canonical_path.to_string_lossy().into_owned(),
                 name: wt_name.to_owned(),
                 branch,
                 head,
@@ -688,12 +957,21 @@ fn find_reusable_worktree(
             });
         }
     }
-    None
+
+    Ok(branch_match)
 }
 
-fn prune_invalid_worktree_entry(primary_repo: &git2::Repository, safe_name: &str) {
+fn prune_invalid_worktree_entry(
+    primary_repo: &git2::Repository,
+    primary_root: &Path,
+    safe_name: &str,
+) {
+    let Some(managed_root) = resolve_managed_root_for_lookup(primary_root) else {
+        return;
+    };
     if let Ok(worktree) = primary_repo.find_worktree(safe_name)
         && worktree.validate().is_err()
+        && canonicalize_or_normalize(worktree.path()).parent() == Some(managed_root.as_path())
     {
         let mut opts = WorktreePruneOptions::new();
         opts.valid(false);
@@ -852,25 +1130,20 @@ fn create_managed_worktree_in_repo(
 
     let (primary_repo, primary_root, _) = open_primary_repo(repo)?;
 
-    if let Some(existing) =
-        find_reusable_worktree(&primary_repo, &safe_name, requested_branch.as_deref())
-    {
+    if let Some(existing) = find_reusable_worktree(
+        &primary_repo,
+        &primary_root,
+        &safe_name,
+        input.detached,
+        requested_branch.as_deref(),
+        input.target_sha.as_deref(),
+    )? {
         return Ok(existing);
     }
 
-    prune_invalid_worktree_entry(&primary_repo, &safe_name);
+    prune_invalid_worktree_entry(&primary_repo, &primary_root, &safe_name);
 
-    let primary_parent = primary_root
-        .parent()
-        .ok_or_else(|| "worktree_parent_missing::Repository has no parent directory".to_owned())?;
-    let primary_repo_name = primary_root
-        .file_name()
-        .ok_or_else(|| "worktree_repo_name_missing::Repository has no folder name".to_owned())?;
-
-    let managed_root = ensure_non_symlink_dir_chain(
-        primary_parent,
-        &[Path::new(WORKTREES_DIR_NAME), Path::new(primary_repo_name)],
-    )?;
+    let managed_root = ensure_managed_worktrees_root(&primary_root)?;
     let target_path = managed_root.join(&safe_name);
     if std::fs::symlink_metadata(&target_path).is_ok() {
         return Err(
@@ -937,12 +1210,13 @@ pub(crate) async fn code_review_create_managed_worktree(
 
 fn find_registered_worktree_name(
     primary_repo: &git2::Repository,
-    normalized_target: &Path,
+    target_path: &Path,
 ) -> Option<String> {
+    let canonical_target = canonicalize_or_normalize(target_path);
     let names = primary_repo.worktrees().ok()?;
     for wt_name in names.iter().filter_map(|entry| entry.ok().flatten()) {
         if let Ok(worktree) = primary_repo.find_worktree(wt_name)
-            && crate::file_access::normalize_path(worktree.path()) == normalized_target
+            && canonicalize_or_normalize(worktree.path()) == canonical_target
         {
             return Some(wt_name.to_owned());
         }
@@ -950,14 +1224,15 @@ fn find_registered_worktree_name(
     None
 }
 
-fn count_unpushed_commits(repo: &git2::Repository, branch_name: Option<&str>) -> usize {
+fn count_unpushed_commits(
+    repo: &git2::Repository,
+    primary_repo: &git2::Repository,
+    branch_name: Option<&str>,
+) -> usize {
     let Some(branch_name) = branch_name else {
         return 0;
     };
     let Ok(local_branch) = repo.find_branch(branch_name, BranchType::Local) else {
-        return 0;
-    };
-    let Ok(upstream) = local_branch.upstream() else {
         return 0;
     };
     let Ok(local_oid) = local_branch
@@ -967,11 +1242,47 @@ fn count_unpushed_commits(repo: &git2::Repository, branch_name: Option<&str>) ->
     else {
         return 0;
     };
-    let Ok(upstream_oid) = upstream.get().peel_to_commit().map(|commit| commit.id()) else {
-        return 0;
+    if let Ok(upstream) = local_branch.upstream()
+        && let Ok(upstream_oid) = upstream.get().peel_to_commit().map(|commit| commit.id())
+    {
+        return repo
+            .graph_ahead_behind(local_oid, upstream_oid)
+            .map_or(0, |(ahead, _behind)| ahead);
+    }
+
+    let Ok(mut revwalk) = repo.revwalk() else {
+        return 1;
     };
-    repo.graph_ahead_behind(local_oid, upstream_oid)
-        .map_or(0, |(ahead, _behind)| ahead)
+    if revwalk.push(local_oid).is_err() {
+        return 1;
+    }
+
+    let mut hid_remote_ref = false;
+    if let Ok(references) = repo.references_glob("refs/remotes/*") {
+        for reference in references.flatten() {
+            if let Ok(commit) = reference.peel_to_commit() {
+                let _ = revwalk.hide(commit.id());
+                hid_remote_ref = true;
+            }
+        }
+    }
+
+    if !hid_remote_ref {
+        let (primary_branch, _) = read_head_branch_and_sha(primary_repo);
+        if primary_branch.as_deref() != Some(branch_name)
+            && let Ok(primary_head_oid) = primary_repo
+                .head()
+                .and_then(|head| head.peel_to_commit())
+                .map(|commit| commit.id())
+        {
+            let _ = revwalk.hide(primary_head_oid);
+        }
+    }
+
+    revwalk
+        .filter_map(Result::ok)
+        .take(MAX_UNPUSHED_COMMIT_SCAN)
+        .count()
 }
 
 fn count_worktree_status(target_repo: &git2::Repository) -> Result<(usize, usize), String> {
@@ -1077,7 +1388,7 @@ fn inspect_worktree_safety_in_repo(
     let is_primary = !target_repo.is_worktree() || canonical_target == primary_root;
     let (dirty_files, untracked_files) = count_worktree_status(&target_repo)?;
     let (branch, _) = read_head_branch_and_sha(&target_repo);
-    let unpushed_commits = count_unpushed_commits(&target_repo, branch.as_deref());
+    let unpushed_commits = count_unpushed_commits(&target_repo, &primary_repo, branch.as_deref());
     let safe_to_remove =
         !is_primary && dirty_files == 0 && untracked_files == 0 && unpushed_commits == 0;
 
@@ -1124,17 +1435,18 @@ fn remove_managed_worktree_in_repo(
             "worktree_is_primary::Cannot remove the primary repository worktree".to_owned(),
         );
     }
-    if !report.safe_to_remove && !force {
-        return Err(
-            "worktree_not_clean::Worktree has uncommitted changes or unpushed commits".to_owned(),
-        );
-    }
 
     let (primary_repo, primary_root, _) = open_primary_repo(repo)?;
-    let target_path = PathBuf::from(&report.path);
+    let target_path = verify_managed_worktree_target(&primary_root, Path::new(&report.path))?;
     if target_path == primary_root {
         return Err(
             "worktree_is_primary::Cannot remove the primary repository worktree".to_owned(),
+        );
+    }
+
+    if !report.safe_to_remove && !force {
+        return Err(
+            "worktree_not_clean::Worktree has uncommitted changes or unpushed commits".to_owned(),
         );
     }
 
@@ -1144,6 +1456,13 @@ fn remove_managed_worktree_in_repo(
     let worktree = primary_repo
         .find_worktree(&wt_name)
         .map_err(|err| format!("worktree_not_found::{err}"))?;
+    let registered_target = verify_managed_worktree_target(&primary_root, worktree.path())?;
+    if registered_target != target_path {
+        return Err(
+            "worktree_not_managed::Registered worktree path does not match managed target"
+                .to_owned(),
+        );
+    }
 
     let mut prune_opts = WorktreePruneOptions::new();
     prune_opts.working_tree(true).valid(true);
@@ -1482,12 +1801,22 @@ async fn run_git_network_command(
     Ok(combined)
 }
 
+fn ensure_online(app_state: &crate::AppState) -> Result<(), String> {
+    if *app_state.subscribe_offline().borrow() {
+        return Err(github_err(
+            ERR_OFFLINE,
+            "Offline mode is enabled. Disable offline mode in Settings to run Git network operations.",
+        ));
+    }
+    Ok(())
+}
+
 /// Fetches a validated refspec from a configured Git remote.
 ///
 /// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
 ///
 /// # Errors
-/// Returns an error string under MAS, on invalid arguments, missing remote, or fetch failure.
+/// Returns an error string when offline mode is enabled, under MAS, on invalid arguments, missing remote, or fetch failure.
 #[tauri::command]
 #[cfg_attr(
     feature = "mac-app-store",
@@ -1498,7 +1827,9 @@ pub(crate) async fn code_review_git_fetch_ref(
     remote: String,
     refspec: String,
     state: State<'_, ReviewState>,
+    app_state: State<'_, crate::AppState>,
 ) -> Result<String, String> {
+    ensure_online(&app_state)?;
     #[cfg(feature = "mac-app-store")]
     {
         let _ = (project_id, remote, refspec, state);
@@ -1537,7 +1868,7 @@ pub(crate) async fn code_review_git_fetch_ref(
 /// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
 ///
 /// # Errors
-/// Returns an error string under MAS, on invalid arguments, missing remote/branch, or push failure.
+/// Returns an error string when offline mode is enabled, under MAS, on invalid arguments, missing remote/branch, or push failure.
 #[tauri::command]
 #[cfg_attr(
     feature = "mac-app-store",
@@ -1549,7 +1880,9 @@ pub(crate) async fn code_review_git_push_branch(
     branch: String,
     set_upstream: bool,
     state: State<'_, ReviewState>,
+    app_state: State<'_, crate::AppState>,
 ) -> Result<GitPushResult, String> {
+    ensure_online(&app_state)?;
     #[cfg(feature = "mac-app-store")]
     {
         let _ = (project_id, remote, branch, set_upstream, state);
@@ -1587,13 +1920,14 @@ pub(crate) async fn code_review_git_push_branch(
         .await
         .map_err(|_| UNAVAILABLE.to_owned())??;
 
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let mut args = vec!["push"];
         if set_upstream {
             args.push("-u");
         }
         args.push("--");
         args.push(&remote);
-        args.push(&branch);
+        args.push(&refspec);
 
         let output = run_git_network_command(&repo_root, &args, "git_push_failed").await?;
         Ok(GitPushResult {
@@ -2185,9 +2519,10 @@ mod tests {
         repo.remote("origin", bare_path.to_str().unwrap()).unwrap();
 
         // Push branch using the exact CLI argument structure used by code_review_git_push_branch
+        let push_refspec = format!("refs/heads/{head_branch}:refs/heads/{head_branch}");
         let push_out = run_git_network_command(
             &work_path,
-            &["push", "-u", "--", "origin", &head_branch],
+            &["push", "-u", "--", "origin", &push_refspec],
             "git_push_failed",
         )
         .await
@@ -2229,6 +2564,8 @@ mod tests {
         for bad in [
             "",
             "-f",
+            "+main",
+            "+feat/force",
             "--delete",
             "feat..main",
             "feat@{0}",
@@ -2253,7 +2590,9 @@ mod tests {
             "-v",
             "--upload-pack=evil",
             "+--exec=evil",
+            "++refs/heads/main",
             "refs/heads/a:-b",
+            "refs/heads/a:+b",
             "a:b:c",
             "refs/heads/a b",
             "refs/heads/a\nb",
@@ -2266,5 +2605,418 @@ mod tests {
                 "expected invalid refspec: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn strips_embedded_http_credentials_in_list_git_remotes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, _) = init_repo_with_commit(temp.path(), &[("README.md", "hi\n")], "init");
+        repo.remote("origin", "https://user:ghp_secret@github.com/org/repo.git")
+            .unwrap();
+        repo.remote(
+            "upstream",
+            "https://ghp_only_token@ghes.company.com:8443/team/service.git",
+        )
+        .unwrap();
+        repo.remote(
+            "http-cred",
+            "http://alice:p%40ss@ghes.company.com:8080/team/http-app.git",
+        )
+        .unwrap();
+        repo.remote("ssh-remote", "git@github.com:org/repo.git")
+            .unwrap();
+
+        let remotes = list_git_remotes_in_repo(&repo).unwrap();
+
+        let origin = remotes.iter().find(|r| r.name == "origin").unwrap();
+        assert_eq!(origin.url, "https://github.com/org/repo.git");
+        assert!(!origin.url.contains("ghp_secret"));
+        assert!(!origin.url.contains("user:"));
+        assert_eq!(origin.host.as_deref(), Some("github.com"));
+        assert_eq!(origin.owner.as_deref(), Some("org"));
+        assert_eq!(origin.repo.as_deref(), Some("repo"));
+        assert!(origin.is_github_like);
+
+        let upstream = remotes.iter().find(|r| r.name == "upstream").unwrap();
+        assert_eq!(
+            upstream.url,
+            "https://ghes.company.com:8443/team/service.git"
+        );
+        assert!(!upstream.url.contains("ghp_only_token"));
+        assert_eq!(upstream.host.as_deref(), Some("ghes.company.com:8443"));
+        assert_eq!(upstream.owner.as_deref(), Some("team"));
+        assert_eq!(upstream.repo.as_deref(), Some("service"));
+
+        let http_cred = remotes.iter().find(|r| r.name == "http-cred").unwrap();
+        assert_eq!(
+            http_cred.url,
+            "http://ghes.company.com:8080/team/http-app.git"
+        );
+        assert!(!http_cred.url.contains("alice"));
+
+        let ssh = remotes.iter().find(|r| r.name == "ssh-remote").unwrap();
+        assert_eq!(ssh.url, "git@github.com:org/repo.git");
+    }
+
+    #[test]
+    fn refuses_removing_or_reusing_non_managed_user_worktrees() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("demo-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, head_oid) =
+            init_repo_with_commit(&repo_root, &[("README.md", "hello\n")], "init");
+
+        // Create a user-managed worktree outside .nodalstudio-worktrees/<repo>
+        let user_wt_path = sandbox.path().join("user-custom-wt");
+        let base_commit = repo.find_commit(head_oid).unwrap();
+        let user_branch = repo.branch("feat/user-owned", &base_commit, false).unwrap();
+        let mut opts = WorktreeAddOptions::new();
+        opts.reference(Some(user_branch.get()));
+        repo.worktree("user-custom-wt", &user_wt_path, Some(&opts))
+            .unwrap();
+
+        let (primary_repo, primary_root, _) = open_primary_repo(&repo).unwrap();
+
+        // find_reusable_worktree must NEVER claim the non-managed worktree by name or branch
+        let by_name = find_reusable_worktree(
+            &primary_repo,
+            &primary_root,
+            "user-custom-wt",
+            false,
+            Some("feat/user-owned"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_name, None);
+
+        let by_branch = find_reusable_worktree(
+            &primary_repo,
+            &primary_root,
+            "other-name",
+            false,
+            Some("feat/user-owned"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_branch, None);
+
+        // remove_managed_worktree_in_repo must refuse even with force = true (before managed root exists)
+        let err = remove_managed_worktree_in_repo(&repo, &user_wt_path, true).unwrap_err();
+        assert!(
+            err.starts_with("worktree_not_managed::"),
+            "unexpected err: {err}"
+        );
+        assert!(user_wt_path.exists());
+
+        // Even after a managed worktree exists (so managed_root directory exists on disk),
+        // removal of the non-managed worktree must still be refused!
+        let managed = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/managed".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "wt-managed".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(Path::new(&managed.path).exists());
+
+        let err_after = remove_managed_worktree_in_repo(&repo, &user_wt_path, true).unwrap_err();
+        assert!(
+            err_after.starts_with("worktree_not_managed::"),
+            "unexpected err: {err_after}"
+        );
+        assert!(user_wt_path.exists());
+
+        // Cleanup managed worktree still succeeds
+        remove_managed_worktree_in_repo(&repo, Path::new(&managed.path), false).unwrap();
+        assert!(!Path::new(&managed.path).exists());
+    }
+
+    #[test]
+    fn rejects_managed_worktree_name_collision_with_different_branch() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("branch-collision-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, _) = init_repo_with_commit(&repo_root, &[("README.md", "v1\n")], "init");
+
+        let created = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/alpha".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "shared-name".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.branch.as_deref(), Some("feat/alpha"));
+
+        // Requesting the same worktree_name for a different branch must error instead of silently returning feat/alpha
+        let collision_err = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/beta".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "shared-name".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            collision_err.starts_with("worktree_branch_mismatch::"),
+            "unexpected err: {collision_err}"
+        );
+    }
+
+    fn detached_pr_input(worktree_name: &str, sha: Oid) -> CreateManagedWorktreeInput {
+        CreateManagedWorktreeInput {
+            branch_name: None,
+            base_ref: None,
+            target_sha: Some(sha.to_string()),
+            detached: true,
+            worktree_name: worktree_name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn updates_clean_detached_pr_worktree_on_sha_drift_and_refuses_when_dirty() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("pr-drift-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, sha1) = init_repo_with_commit(
+            &repo_root,
+            &[("keep.txt", "v1\n"), ("old.txt", "remove-me\n")],
+            "pr commit 1",
+        );
+
+        // Create a second commit with modifications, deletions, and additions
+        fs::write(repo_root.join("keep.txt"), "v2\n").unwrap();
+        fs::remove_file(repo_root.join("old.txt")).unwrap();
+        fs::write(repo_root.join("added.txt"), "brand new\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("keep.txt")).unwrap();
+        index.remove_path(Path::new("old.txt")).unwrap();
+        index.add_path(Path::new("added.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test Author", "test@example.invalid").unwrap();
+        let parent = repo.find_commit(sha1).unwrap();
+        let sha2 = repo
+            .commit(Some("HEAD"), &sig, &sig, "pr commit 2", &tree, &[&parent])
+            .unwrap();
+        drop(tree);
+        drop(parent);
+
+        // Create detached PR review worktree at sha1
+        let pr_v1 =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-77", sha1)).unwrap();
+        assert!(!pr_v1.reused);
+        assert_eq!(pr_v1.branch, None);
+        assert_eq!(pr_v1.head.as_deref(), Some(sha1.to_string().as_str()));
+        assert_eq!(
+            fs::read_to_string(Path::new(&pr_v1.path).join("keep.txt")).unwrap(),
+            "v1\n"
+        );
+        assert!(Path::new(&pr_v1.path).join("old.txt").exists());
+
+        // Reusing at the same sha1 returns immediately with reused = true
+        let pr_v1_again =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-77", sha1)).unwrap();
+        assert!(pr_v1_again.reused);
+        assert_eq!(pr_v1_again.head.as_deref(), Some(sha1.to_string().as_str()));
+
+        // Clean worktree updates safely to sha2 when PR head drifts
+        let pr_v2 =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-77", sha2)).unwrap();
+        assert!(pr_v2.reused);
+        assert_eq!(pr_v2.path, pr_v1.path);
+        assert_eq!(pr_v2.branch, None);
+        assert_eq!(pr_v2.head.as_deref(), Some(sha2.to_string().as_str()));
+        assert_eq!(
+            fs::read_to_string(Path::new(&pr_v2.path).join("keep.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(!Path::new(&pr_v2.path).join("old.txt").exists());
+        assert_eq!(
+            fs::read_to_string(Path::new(&pr_v2.path).join("added.txt")).unwrap(),
+            "brand new\n"
+        );
+        let clean_after_update =
+            inspect_worktree_safety_in_repo(&repo, Path::new(&pr_v2.path)).unwrap();
+        assert_eq!(clean_after_update.dirty_files, 0);
+        assert_eq!(clean_after_update.untracked_files, 0);
+
+        // Dirty tracked file prevents overwriting when switching back to sha1
+        fs::write(Path::new(&pr_v2.path).join("keep.txt"), "user local edit\n").unwrap();
+        let dirty_err =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-77", sha1)).unwrap_err();
+        assert!(
+            dirty_err.starts_with("worktree_dirty::"),
+            "unexpected err: {dirty_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&pr_v2.path).join("keep.txt")).unwrap(),
+            "user local edit\n"
+        );
+
+        // Restore tracked file and add untracked file: must still refuse
+        fs::write(Path::new(&pr_v2.path).join("keep.txt"), "v2\n").unwrap();
+        fs::write(Path::new(&pr_v2.path).join("scratch_notes.txt"), "wip\n").unwrap();
+        let untracked_err =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-77", sha1)).unwrap_err();
+        assert!(
+            untracked_err.starts_with("worktree_dirty::"),
+            "unexpected err: {untracked_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&pr_v2.path).join("scratch_notes.txt")).unwrap(),
+            "wip\n"
+        );
+    }
+
+    #[test]
+    fn counts_unpushed_commits_on_branch_without_upstream_tracking() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("no-upstream-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, base_oid) =
+            init_repo_with_commit(&repo_root, &[("app.txt", "v1\n")], "initial commit");
+
+        // Simulate fetched remote tracking ref refs/remotes/origin/main at base_oid
+        repo.remote("origin", "https://github.com/org/repo.git")
+            .unwrap();
+        repo.reference("refs/remotes/origin/main", base_oid, true, "remote main")
+            .unwrap();
+
+        let created = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/123-slug".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "issue-123".to_owned(),
+            },
+        )
+        .unwrap();
+
+        // Newly branched at origin/main with 0 new commits -> 0 unpushed, safe to remove
+        let initial_report =
+            inspect_worktree_safety_in_repo(&repo, Path::new(&created.path)).unwrap();
+        assert_eq!(initial_report.unpushed_commits, 0);
+        assert!(initial_report.safe_to_remove);
+
+        // Make 2 local commits on feat/123-slug WITHOUT setting any upstream tracking branch
+        let wt_repo = git2::Repository::open(&created.path).unwrap();
+        commit_files(
+            &wt_repo,
+            Path::new(&created.path),
+            &[("app.txt", "v2\n")],
+            "local commit 1",
+        );
+        let tip_oid = commit_files(
+            &wt_repo,
+            Path::new(&created.path),
+            &[("app.txt", "v3\n")],
+            "local commit 2",
+        );
+
+        let unpushed_report =
+            inspect_worktree_safety_in_repo(&repo, Path::new(&created.path)).unwrap();
+        assert_eq!(unpushed_report.dirty_files, 0);
+        assert_eq!(unpushed_report.untracked_files, 0);
+        assert_eq!(unpushed_report.unpushed_commits, 2);
+        assert!(!unpushed_report.safe_to_remove);
+
+        // Non-forced removal must be refused
+        let err =
+            remove_managed_worktree_in_repo(&repo, Path::new(&created.path), false).unwrap_err();
+        assert!(err.starts_with("worktree_not_clean::"), "unexpected: {err}");
+
+        // Once pushed/reachable from a remote tracking ref (even without upstream config), count becomes 0
+        repo.reference(
+            "refs/remotes/origin/feat/123-slug",
+            tip_oid,
+            true,
+            "pushed remote ref",
+        )
+        .unwrap();
+        let pushed_report =
+            inspect_worktree_safety_in_repo(&repo, Path::new(&created.path)).unwrap();
+        assert_eq!(pushed_report.unpushed_commits, 0);
+        assert!(pushed_report.safe_to_remove);
+
+        // Also test a local-only repository with NO refs/remotes/* at all
+        let local_sandbox = tempfile::tempdir().unwrap();
+        let local_root = local_sandbox.path().join("local-only");
+        fs::create_dir(&local_root).unwrap();
+        let (local_repo, _) = init_repo_with_commit(&local_root, &[("file.txt", "base\n")], "base");
+        let local_wt = create_managed_worktree_in_repo(
+            &local_repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/local-work".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "local-work".to_owned(),
+            },
+        )
+        .unwrap();
+        let local_wt_repo = git2::Repository::open(&local_wt.path).unwrap();
+        commit_files(
+            &local_wt_repo,
+            Path::new(&local_wt.path),
+            &[("file.txt", "changed\n")],
+            "unpushed local work",
+        );
+        let local_report =
+            inspect_worktree_safety_in_repo(&local_repo, Path::new(&local_wt.path)).unwrap();
+        assert_eq!(local_report.unpushed_commits, 1);
+        assert!(!local_report.safe_to_remove);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_registered_worktree_across_symlinked_parent_paths() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let real_base = sandbox.path().join("real");
+        let link_base = sandbox.path().join("link");
+        fs::create_dir(&real_base).unwrap();
+        std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+
+        let repo_root = real_base.join("sym-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, _) = init_repo_with_commit(&repo_root, &[("a.txt", "1\n")], "init");
+
+        let created = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                branch_name: Some("feat/sym".to_owned()),
+                base_ref: None,
+                target_sha: None,
+                detached: false,
+                worktree_name: "wt-sym".to_owned(),
+            },
+        )
+        .unwrap();
+
+        let (primary_repo, _, _) = open_primary_repo(&repo).unwrap();
+        let alias_path = link_base
+            .join(WORKTREES_DIR_NAME)
+            .join("sym-repo")
+            .join("wt-sym");
+        assert_eq!(
+            find_registered_worktree_name(&primary_repo, &alias_path).as_deref(),
+            Some("wt-sym")
+        );
+
+        // Removing via canonical path succeeds cleanly
+        remove_managed_worktree_in_repo(&repo, Path::new(&created.path), false).unwrap();
+        assert!(!Path::new(&created.path).exists());
     }
 }

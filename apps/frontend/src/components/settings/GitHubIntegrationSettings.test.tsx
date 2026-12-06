@@ -279,4 +279,122 @@ describe("GitHubIntegrationSettings", () => {
       );
     });
   });
+
+  it("uses the OAuth section host input, switches copy button text to Copied, and localizes expired/denied errors", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    githubMocks.githubOAuthStart.mockResolvedValueOnce({
+      deviceCode: "dev_code_ghes",
+      userCode: "GHES-1234",
+      verificationUri: "https://ghes.acme.internal/login/device",
+      expiresIn: 900,
+      interval: 5,
+    });
+    githubMocks.githubOAuthPoll.mockResolvedValueOnce({
+      status: "expired",
+      account: null,
+      interval: null,
+    });
+
+    render(<GitHubIntegrationSettings offlineMode={false} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const hostInputs = screen.getAllByLabelText("GitHub Host");
+    expect(hostInputs).toHaveLength(2);
+    fireEvent.change(hostInputs[1], { target: { value: "ghes.acme.internal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start Browser Sign-In" }));
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(githubMocks.githubOAuthStart).toHaveBeenCalledWith("ghes.acme.internal", null);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy Code" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledWith("GHES-1234");
+    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText("GitHub device authorization expired. Start sign-in again.")).toBeInTheDocument();
+  });
+
+  it("reloads repo binding and clears stale bound accountId on remove and accounts-changed event", async () => {
+    const { GITHUB_ACCOUNTS_CHANGED_EVENT } = await import("../../platform/github");
+    githubMocks.githubListAccounts
+      .mockResolvedValueOnce([patAccount, ghAccount])
+      .mockResolvedValueOnce([ghAccount])
+      .mockResolvedValueOnce([ghAccount]);
+    githubMocks.githubGetRepoBinding
+      .mockResolvedValueOnce({
+        repoKey: "repo_1",
+        host: "github.com",
+        owner: "acme",
+        repo: "nodal",
+        remoteName: "origin",
+        accountId: "acc_pat_1",
+        branchPattern: null,
+        lastFilter: null,
+        updatedAt: "2026-12-06T00:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        repoKey: "repo_1",
+        host: "github.com",
+        owner: "acme",
+        repo: "nodal",
+        remoteName: "origin",
+        accountId: null,
+        branchPattern: null,
+        lastFilter: null,
+        updatedAt: "2026-12-06T00:01:00Z",
+      })
+      .mockResolvedValueOnce({
+        repoKey: "repo_1",
+        host: "github.com",
+        owner: "acme",
+        repo: "nodal",
+        remoteName: "origin",
+        accountId: "acc_gh_1",
+        branchPattern: null,
+        lastFilter: null,
+        updatedAt: "2026-12-06T00:02:00Z",
+      });
+
+    render(
+      <GitHubIntegrationSettings
+        offlineMode={false}
+        activeRepoKey="repo_1"
+        activeRepoName="acme/nodal"
+      />,
+    );
+
+    const select = await screen.findByLabelText<HTMLSelectElement>("acme/nodal");
+    await waitFor(() => {
+      expect(select.value).toBe("acc_pat_1");
+    });
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Disconnect" })[0]);
+    await waitFor(() => {
+      expect(select.value).toBe("");
+    });
+    expect(githubMocks.githubGetRepoBinding).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      window.dispatchEvent(new Event(GITHUB_ACCOUNTS_CHANGED_EVENT));
+    });
+    await waitFor(() => {
+      expect(select.value).toBe("acc_gh_1");
+    });
+    expect(githubMocks.githubGetRepoBinding).toHaveBeenCalledTimes(3);
+  });
 });

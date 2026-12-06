@@ -1,9 +1,13 @@
 //! Rust HTTPS GitHub REST & Device-Flow `OAuth` client with `ETag` L1 caching, SSO/rate-limit diagnostics, and zero N+1 list hydration.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::Ipv4Addr,
+};
 
 use chrono::{DateTime, Utc};
 use reqwest::{Response, StatusCode, Url, header::HeaderMap};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -14,7 +18,7 @@ use super::{
         ERR_UNAUTHENTICATED, ERR_VALIDATION, GitHubCheckItem, GitHubCommentItem,
         GitHubDraftPrResult, GitHubOAuthStartResponse, GitHubTaskDetail, GitHubTaskItem,
         GitHubTaskKind, GitHubTaskListResponse, github_err, make_repo_id, normalize_host,
-        validate_repo_segment,
+        split_host_and_port, validate_repo_segment,
     },
 };
 
@@ -189,7 +193,7 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
 
         let parsed: Value = serde_json::from_str(&body)
@@ -245,173 +249,282 @@ impl<'a> GitHubClient<'a> {
             "all" => "all",
             _ => "open",
         };
+        let viewer = viewer_login.map(str::trim).filter(|s| !s.is_empty());
+        let is_needs_action =
+            filter.is_empty() || filter == "needs_action" || filter == "needsaction";
+        let is_viewer_scoped = is_needs_action
+            || matches!(
+                filter.as_str(),
+                "assigned" | "review_requested" | "reviewrequested" | "my_prs" | "myprs"
+            );
+        if is_viewer_scoped && viewer.is_none() {
+            return Ok(GitHubTaskListResponse {
+                items: Vec::new(),
+                has_next_page: false,
+                next_page: None,
+                fetched_at: Utc::now().to_rfc3339(),
+                from_cache: false,
+                viewer_login: None,
+                rate_limit_remaining: None,
+                rate_limit_reset_at: None,
+            });
+        }
 
-        let (mut items, has_next_page, next_page, fetched_at, from_cache, rate_limit) = match filter
-            .as_str()
-        {
-            "issues" | "issue" | "assigned" => {
-                let url = self.build_api_url(
-                    &host,
-                    &format!("/repos/{owner}/{repo}/issues"),
-                    &[
-                        ("state", gh_state.to_owned()),
-                        ("sort", "updated".to_owned()),
-                        ("direction", "desc".to_owned()),
-                        ("per_page", per_page.to_string()),
-                        ("page", page.to_string()),
-                    ],
-                )?;
-                let fetched = self
-                    .get_json_cached(state, account_id, token, url, params.force_refresh)
-                    .await?;
-                let mut parsed_items =
-                    parse_issue_array(&fetched.value, &host, &owner, &repo, &repo_id);
-                if filter == "assigned"
-                    && let Some(viewer) = viewer_login.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    parsed_items.retain(|item| {
-                        item.assignees
-                            .iter()
-                            .any(|assignee| assignee.eq_ignore_ascii_case(viewer))
-                    });
-                }
-                (
-                    parsed_items,
-                    fetched.next_page.is_some(),
-                    fetched.next_page,
-                    fetched.fetched_at,
-                    fetched.from_cache,
-                    fetched.rate_limit,
-                )
-            }
-            "pulls" | "prs" | "pr" | "review_requested" | "reviewrequested" | "my_prs"
-            | "myprs" => {
-                let url = self.build_api_url(
-                    &host,
-                    &format!("/repos/{owner}/{repo}/pulls"),
-                    &[
-                        ("state", gh_state.to_owned()),
-                        ("sort", "updated".to_owned()),
-                        ("direction", "desc".to_owned()),
-                        ("per_page", per_page.to_string()),
-                        ("page", page.to_string()),
-                    ],
-                )?;
-                let fetched = self
-                    .get_json_cached(state, account_id, token, url, params.force_refresh)
-                    .await?;
-                let mut parsed_items =
-                    parse_pr_array(&fetched.value, &host, &owner, &repo, &repo_id);
-                if let Some(viewer) = viewer_login.map(str::trim).filter(|s| !s.is_empty()) {
-                    if filter == "review_requested" || filter == "reviewrequested" {
-                        parsed_items.retain(|item| {
-                            item.requested_reviewers
-                                .iter()
-                                .any(|reviewer| reviewer.eq_ignore_ascii_case(viewer))
-                        });
-                    } else if filter == "my_prs" || filter == "myprs" {
-                        parsed_items.retain(|item| item.author.eq_ignore_ascii_case(viewer));
-                    }
-                }
-                (
-                    parsed_items,
-                    fetched.next_page.is_some(),
-                    fetched.next_page,
-                    fetched.fetched_at,
-                    fetched.from_cache,
-                    fetched.rate_limit,
-                )
-            }
-            _ => {
-                // "needs_action" or "all": fetch issues + pulls in 2 parallel-free bounded calls (zero N+1).
-                let issues_url = self.build_api_url(
-                    &host,
-                    &format!("/repos/{owner}/{repo}/issues"),
-                    &[
-                        ("state", gh_state.to_owned()),
-                        ("sort", "updated".to_owned()),
-                        ("direction", "desc".to_owned()),
-                        ("per_page", per_page.to_string()),
-                        ("page", page.to_string()),
-                    ],
-                )?;
-                let pulls_url = self.build_api_url(
-                    &host,
-                    &format!("/repos/{owner}/{repo}/pulls"),
-                    &[
-                        ("state", gh_state.to_owned()),
-                        ("sort", "updated".to_owned()),
-                        ("direction", "desc".to_owned()),
-                        ("per_page", per_page.to_string()),
-                        ("page", page.to_string()),
-                    ],
-                )?;
-                let issues_res = self
-                    .get_json_cached(state, account_id, token, issues_url, params.force_refresh)
-                    .await?;
-                let pulls_res = self
-                    .get_json_cached(state, account_id, token, pulls_url, params.force_refresh)
-                    .await?;
-
-                let issues = parse_issue_array(&issues_res.value, &host, &owner, &repo, &repo_id);
-                let pulls = parse_pr_array(&pulls_res.value, &host, &owner, &repo, &repo_id);
-                let mut merged: BTreeMap<(u8, u64), GitHubTaskItem> = BTreeMap::new();
-                for item in issues {
-                    merged.insert((0, item.number), item);
-                }
-                for item in pulls {
-                    merged.insert((1, item.number), item);
-                }
-                let mut combined: Vec<GitHubTaskItem> = merged.into_values().collect();
-                if (filter.is_empty() || filter == "needs_action" || filter == "needsaction")
-                    && let Some(viewer) = viewer_login.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    combined.retain(|item| item_needs_viewer_action(item, viewer));
-                }
-                combined.sort_by(|a, b| {
-                    b.updated_at
-                        .cmp(&a.updated_at)
-                        .then_with(|| b.number.cmp(&a.number))
-                });
-                let combined_next = issues_res.next_page.or(pulls_res.next_page);
-                let rate_limit = if pulls_res.rate_limit.remaining.is_some() {
-                    pulls_res.rate_limit
-                } else {
-                    issues_res.rate_limit
-                };
-                (
-                    combined,
-                    combined_next.is_some(),
-                    combined_next,
-                    pulls_res.fetched_at,
-                    issues_res.from_cache && pulls_res.from_cache,
-                    rate_limit,
-                )
-            }
-        };
-
-        if let Some(query) = params
+        let trimmed_query = params
             .query
             .as_deref()
             .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
-            let needle = query.to_ascii_lowercase();
-            let stripped_num = needle.strip_prefix('#').unwrap_or(&needle);
-            items.retain(|item| {
-                item.title.to_ascii_lowercase().contains(&needle)
-                    || item.author.to_ascii_lowercase().contains(&needle)
-                    || item.number.to_string() == stripped_num
-                    || item
-                        .head_ref
-                        .as_deref()
-                        .is_some_and(|r| r.to_ascii_lowercase().contains(&needle))
-                    || item
-                        .assignees
-                        .iter()
-                        .any(|a| a.to_ascii_lowercase().contains(&needle))
-            });
-        }
+            .filter(|q| !q.is_empty());
+
+        let (items, has_next_page, next_page, fetched_at, from_cache, rate_limit) =
+            if let Some(raw_query) = trimmed_query {
+                let search_q =
+                    build_github_search_query(&owner, &repo, &filter, gh_state, viewer, raw_query);
+                let url = self.build_api_url(
+                    &host,
+                    "/search/issues",
+                    &[
+                        ("q", search_q),
+                        ("sort", "updated".to_owned()),
+                        ("order", "desc".to_owned()),
+                        ("per_page", per_page.to_string()),
+                        ("page", page.to_string()),
+                    ],
+                )?;
+                let fetched = self
+                    .get_json_cached(state, account_id, token, &host, url, params.force_refresh)
+                    .await?;
+                let mut parsed_items =
+                    parse_search_items(&fetched.value, &host, &owner, &repo, &repo_id);
+                if let Some(v) = viewer {
+                    if is_needs_action {
+                        parsed_items.retain(|item| {
+                            // Exclude viewer-authored issues assigned exclusively to others.
+                            item.kind != GitHubTaskKind::Issue
+                                || !item.author.eq_ignore_ascii_case(v)
+                                || item.assignees.is_empty()
+                                || item.assignees.iter().any(|a| a.eq_ignore_ascii_case(v))
+                        });
+                        parsed_items.sort_by(|a, b| {
+                            needs_action_priority(a, v)
+                                .cmp(&needs_action_priority(b, v))
+                                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                                .then_with(|| b.number.cmp(&a.number))
+                        });
+                    } else if filter == "assigned" {
+                        parsed_items.retain(|item| {
+                            item.assignees.iter().any(|a| a.eq_ignore_ascii_case(v))
+                        });
+                    } else if filter == "my_prs" || filter == "myprs" {
+                        parsed_items.retain(|item| item.author.eq_ignore_ascii_case(v));
+                    }
+                }
+                let total_count = fetched
+                    .value
+                    .get("total_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let effective_total = total_count.min(1000);
+                let shown_so_far = u64::from(page).saturating_mul(u64::from(per_page));
+                let computed_next = fetched.next_page.or_else(|| {
+                    if shown_so_far < effective_total {
+                        page.checked_add(1)
+                    } else {
+                        None
+                    }
+                });
+                (
+                    parsed_items,
+                    computed_next.is_some(),
+                    computed_next,
+                    fetched.fetched_at,
+                    fetched.from_cache,
+                    fetched.rate_limit,
+                )
+            } else {
+                match filter.as_str() {
+                    "issues" | "issue" | "assigned" => {
+                        let mut query_params = vec![
+                            ("state", gh_state.to_owned()),
+                            ("sort", "updated".to_owned()),
+                            ("direction", "desc".to_owned()),
+                            ("per_page", per_page.to_string()),
+                            ("page", page.to_string()),
+                        ];
+                        if filter == "assigned"
+                            && let Some(v) = viewer
+                        {
+                            query_params.push(("assignee", v.to_owned()));
+                        }
+                        let url = self.build_api_url(
+                            &host,
+                            &format!("/repos/{owner}/{repo}/issues"),
+                            &query_params,
+                        )?;
+                        let fetched = self
+                            .get_json_cached(
+                                state,
+                                account_id,
+                                token,
+                                &host,
+                                url,
+                                params.force_refresh,
+                            )
+                            .await?;
+                        let mut parsed_items =
+                            parse_issue_array(&fetched.value, &host, &owner, &repo, &repo_id);
+                        if filter == "assigned"
+                            && let Some(v) = viewer
+                        {
+                            parsed_items.retain(|item| {
+                                item.assignees
+                                    .iter()
+                                    .any(|assignee| assignee.eq_ignore_ascii_case(v))
+                            });
+                        }
+                        (
+                            parsed_items,
+                            fetched.next_page.is_some(),
+                            fetched.next_page,
+                            fetched.fetched_at,
+                            fetched.from_cache,
+                            fetched.rate_limit,
+                        )
+                    }
+                    "pulls" | "prs" | "pr" | "review_requested" | "reviewrequested" | "my_prs"
+                    | "myprs" => {
+                        let url = self.build_api_url(
+                            &host,
+                            &format!("/repos/{owner}/{repo}/pulls"),
+                            &[
+                                ("state", gh_state.to_owned()),
+                                ("sort", "updated".to_owned()),
+                                ("direction", "desc".to_owned()),
+                                ("per_page", per_page.to_string()),
+                                ("page", page.to_string()),
+                            ],
+                        )?;
+                        let fetched = self
+                            .get_json_cached(
+                                state,
+                                account_id,
+                                token,
+                                &host,
+                                url,
+                                params.force_refresh,
+                            )
+                            .await?;
+                        let mut parsed_items =
+                            parse_pr_array(&fetched.value, &host, &owner, &repo, &repo_id);
+                        if let Some(v) = viewer {
+                            if filter == "review_requested" || filter == "reviewrequested" {
+                                parsed_items.retain(|item| {
+                                    item.requested_reviewers
+                                        .iter()
+                                        .any(|reviewer| reviewer.eq_ignore_ascii_case(v))
+                                });
+                            } else if filter == "my_prs" || filter == "myprs" {
+                                parsed_items.retain(|item| item.author.eq_ignore_ascii_case(v));
+                            }
+                        }
+                        (
+                            parsed_items,
+                            fetched.next_page.is_some(),
+                            fetched.next_page,
+                            fetched.fetched_at,
+                            fetched.from_cache,
+                            fetched.rate_limit,
+                        )
+                    }
+                    _ => {
+                        // "needs_action" or "all": fetch issues + pulls in 2 bounded calls (zero N+1).
+                        let issues_url = self.build_api_url(
+                            &host,
+                            &format!("/repos/{owner}/{repo}/issues"),
+                            &[
+                                ("state", gh_state.to_owned()),
+                                ("sort", "updated".to_owned()),
+                                ("direction", "desc".to_owned()),
+                                ("per_page", per_page.to_string()),
+                                ("page", page.to_string()),
+                            ],
+                        )?;
+                        let pulls_url = self.build_api_url(
+                            &host,
+                            &format!("/repos/{owner}/{repo}/pulls"),
+                            &[
+                                ("state", gh_state.to_owned()),
+                                ("sort", "updated".to_owned()),
+                                ("direction", "desc".to_owned()),
+                                ("per_page", per_page.to_string()),
+                                ("page", page.to_string()),
+                            ],
+                        )?;
+                        let issues_res = self
+                            .get_json_cached(
+                                state,
+                                account_id,
+                                token,
+                                &host,
+                                issues_url,
+                                params.force_refresh,
+                            )
+                            .await?;
+                        let pulls_res = self
+                            .get_json_cached(
+                                state,
+                                account_id,
+                                token,
+                                &host,
+                                pulls_url,
+                                params.force_refresh,
+                            )
+                            .await?;
+
+                        let issues =
+                            parse_issue_array(&issues_res.value, &host, &owner, &repo, &repo_id);
+                        let pulls =
+                            parse_pr_array(&pulls_res.value, &host, &owner, &repo, &repo_id);
+                        let mut merged: BTreeMap<(u8, u64), GitHubTaskItem> = BTreeMap::new();
+                        for item in issues {
+                            merged.insert((0, item.number), item);
+                        }
+                        for item in pulls {
+                            merged.insert((1, item.number), item);
+                        }
+                        let mut combined: Vec<GitHubTaskItem> = merged.into_values().collect();
+                        if is_needs_action && let Some(v) = viewer {
+                            combined.retain(|item| item_needs_viewer_action(item, v));
+                            combined.sort_by(|a, b| {
+                                needs_action_priority(a, v)
+                                    .cmp(&needs_action_priority(b, v))
+                                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                                    .then_with(|| b.number.cmp(&a.number))
+                            });
+                        } else {
+                            combined.sort_by(|a, b| {
+                                b.updated_at
+                                    .cmp(&a.updated_at)
+                                    .then_with(|| b.number.cmp(&a.number))
+                            });
+                        }
+                        let combined_next = issues_res.next_page.or(pulls_res.next_page);
+                        let rate_limit = if pulls_res.rate_limit.remaining.is_some() {
+                            pulls_res.rate_limit
+                        } else {
+                            issues_res.rate_limit
+                        };
+                        (
+                            combined,
+                            combined_next.is_some(),
+                            combined_next,
+                            pulls_res.fetched_at,
+                            issues_res.from_cache && pulls_res.from_cache,
+                            rate_limit,
+                        )
+                    }
+                }
+            };
 
         Ok(GitHubTaskListResponse {
             items,
@@ -419,7 +532,7 @@ impl<'a> GitHubClient<'a> {
             next_page,
             fetched_at,
             from_cache,
-            viewer_login: viewer_login.map(str::to_owned),
+            viewer_login: viewer.map(str::to_owned),
             rate_limit_remaining: rate_limit.remaining,
             rate_limit_reset_at: rate_limit.reset_at,
         })
@@ -455,7 +568,14 @@ impl<'a> GitHubClient<'a> {
         };
         let primary_url = self.build_api_url(&host, &primary_path, &[])?;
         let primary = self
-            .get_json_cached(state, account_id, token, primary_url, params.force_refresh)
+            .get_json_cached(
+                state,
+                account_id,
+                token,
+                &host,
+                primary_url,
+                params.force_refresh,
+            )
             .await?;
 
         let mut item = match params.kind {
@@ -487,7 +607,14 @@ impl<'a> GitHubClient<'a> {
             &[("per_page", "100".to_owned())],
         )?;
         let comments_res = self
-            .get_json_cached(state, account_id, token, comments_url, params.force_refresh)
+            .get_json_cached(
+                state,
+                account_id,
+                token,
+                &host,
+                comments_url,
+                params.force_refresh,
+            )
             .await?;
         let mut comments = parse_comment_array(&comments_res.value, false);
         let mut all_from_cache = primary.from_cache && comments_res.from_cache;
@@ -504,11 +631,20 @@ impl<'a> GitHubClient<'a> {
                     &[("per_page", "100".to_owned())],
                 )?;
                 if let Ok(review_res) = self
-                    .get_json_cached(state, account_id, token, review_url, params.force_refresh)
+                    .get_json_cached(
+                        state,
+                        account_id,
+                        token,
+                        &host,
+                        review_url,
+                        params.force_refresh,
+                    )
                     .await
                 {
                     all_from_cache = all_from_cache && review_res.from_cache;
                     comments.extend(parse_comment_array(&review_res.value, true));
+                } else {
+                    all_from_cache = false;
                 }
 
                 // Commit check runs + legacy commit statuses.
@@ -527,6 +663,7 @@ impl<'a> GitHubClient<'a> {
                             state,
                             account_id,
                             token,
+                            &host,
                             check_runs_url,
                             params.force_refresh,
                         )
@@ -534,6 +671,8 @@ impl<'a> GitHubClient<'a> {
                     {
                         all_from_cache = all_from_cache && runs_res.from_cache;
                         checks.extend(parse_check_runs(&runs_res.value));
+                    } else {
+                        all_from_cache = false;
                     }
 
                     let status_url = self.build_api_url(
@@ -542,11 +681,20 @@ impl<'a> GitHubClient<'a> {
                         &[],
                     )?;
                     if let Ok(status_res) = self
-                        .get_json_cached(state, account_id, token, status_url, params.force_refresh)
+                        .get_json_cached(
+                            state,
+                            account_id,
+                            token,
+                            &host,
+                            status_url,
+                            params.force_refresh,
+                        )
                         .await
                     {
                         all_from_cache = all_from_cache && status_res.from_cache;
                         checks.extend(parse_commit_statuses(&status_res.value));
+                    } else {
+                        all_from_cache = false;
                     }
                     item.check_state = summarize_check_state(&checks);
                 }
@@ -559,7 +707,14 @@ impl<'a> GitHubClient<'a> {
                     &[("per_page", "100".to_owned())],
                 )?;
                 if let Ok(timeline_res) = self
-                    .get_json_cached(state, account_id, token, timeline_url, params.force_refresh)
+                    .get_json_cached(
+                        state,
+                        account_id,
+                        token,
+                        &host,
+                        timeline_url,
+                        params.force_refresh,
+                    )
                     .await
                 {
                     all_from_cache = all_from_cache && timeline_res.from_cache;
@@ -571,6 +726,8 @@ impl<'a> GitHubClient<'a> {
                         &repo_id,
                     );
                     item.linked_pr_numbers = linked_prs.iter().map(|pr| pr.number).collect();
+                } else {
+                    all_from_cache = false;
                 }
             }
         }
@@ -644,7 +801,7 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
         let parsed: Value = serde_json::from_str(&body).map_err(|_| {
             github_err(
@@ -702,7 +859,7 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
         let parsed: Value = serde_json::from_str(&body).map_err(|_| {
             github_err(
@@ -759,6 +916,24 @@ impl<'a> GitHubClient<'a> {
                 "Draft PR requires a non-empty title, head branch, and base branch.",
             ));
         }
+        let head_matches_base = if let Some((head_owner, head_branch)) = head.split_once(':') {
+            let trimmed_branch = head_branch.trim();
+            if head_owner.trim().is_empty() || trimmed_branch.is_empty() {
+                return Err(github_err(
+                    ERR_VALIDATION,
+                    "Draft PR head branch reference is invalid.",
+                ));
+            }
+            head_owner.trim().eq_ignore_ascii_case(&owner) && trimmed_branch == base
+        } else {
+            head == base
+        };
+        if head_matches_base {
+            return Err(github_err(
+                ERR_VALIDATION,
+                "Head branch and base branch must be different to create a pull request.",
+            ));
+        }
 
         if let Some(existing) = self
             .find_existing_pull(&host, &owner, &repo, head, base, token)
@@ -789,7 +964,7 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &host));
         }
         let pr: Value = serde_json::from_str(&body).map_err(|_| {
             github_err(
@@ -865,7 +1040,7 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
         let parsed: Value = serde_json::from_str(&body).map_err(|_| {
             github_err(
@@ -908,7 +1083,7 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
         let parsed: Value = serde_json::from_str(&body).map_err(|_| {
             github_err(
@@ -933,11 +1108,17 @@ impl<'a> GitHubClient<'a> {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| github_err(ERR_NETWORK, "OAuth response missing user_code."))?;
-        let verification_uri = parsed
+        let raw_verification_uri = parsed
             .get("verification_uri")
             .and_then(Value::as_str)
-            .map(str::to_owned)
             .ok_or_else(|| github_err(ERR_NETWORK, "OAuth response missing verification_uri."))?;
+        let verification_uri = validate_github_https_url(raw_verification_uri, &clean_host)
+            .ok_or_else(|| {
+                github_err(
+                    ERR_NETWORK,
+                    "GitHub OAuth response returned an invalid or untrusted verification_uri.",
+                )
+            })?;
         let expires_in = parsed
             .get("expires_in")
             .and_then(Value::as_u64)
@@ -982,48 +1163,48 @@ impl<'a> GitHubClient<'a> {
 
         let status = response.status();
         let headers = response.headers().clone();
-        let body = read_bounded_text(response).await?;
+        let body = read_bounded_zeroizing_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
-        let parsed: Value = serde_json::from_str(&body)
+        let parsed: OAuthPollRawResponse = serde_json::from_str(&body)
             .map_err(|_| github_err(ERR_NETWORK, "GitHub returned invalid OAuth poll JSON."))?;
 
-        if let Some(access_token) = parsed
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            let scopes = parsed
-                .get("scope")
-                .and_then(Value::as_str)
-                .map(|raw| {
-                    raw.split([',', ' '])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Ok(OAuthPollOutcome::Authorized {
-                access_token: Zeroizing::new(access_token.to_owned()),
-                scopes,
-            });
+        if let Some(raw_token) = parsed.access_token {
+            let trimmed = raw_token.trim();
+            if !trimmed.is_empty() {
+                let access_token = if trimmed.len() == raw_token.len() {
+                    raw_token
+                } else {
+                    Zeroizing::new(trimmed.to_owned())
+                };
+                let scopes = parsed
+                    .scope
+                    .as_deref()
+                    .map(|raw| {
+                        raw.split([',', ' '])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(OAuthPollOutcome::Authorized {
+                    access_token,
+                    scopes,
+                });
+            }
         }
 
-        match parsed.get("error").and_then(Value::as_str) {
+        match parsed.error.as_deref() {
             Some("authorization_pending") => Ok(OAuthPollOutcome::Pending),
             Some("slow_down") => Ok(OAuthPollOutcome::SlowDown {
-                interval: parsed.get("interval").and_then(Value::as_u64),
+                interval: parsed.interval,
             }),
             Some("expired_token") => Ok(OAuthPollOutcome::Expired),
             Some("access_denied") => Ok(OAuthPollOutcome::Denied),
             Some(other) => {
-                let desc = parsed
-                    .get("error_description")
-                    .and_then(Value::as_str)
-                    .unwrap_or(other);
+                let desc = parsed.error_description.as_deref().unwrap_or(other);
                 Err(github_err(ERR_UNAUTHENTICATED, desc))
             }
             None => Err(github_err(
@@ -1038,6 +1219,7 @@ impl<'a> GitHubClient<'a> {
         state: &GitHubState,
         account_id: &str,
         token: &Zeroizing<String>,
+        clean_host: &str,
         url: Url,
         force_refresh: bool,
     ) -> Result<CachedFetchResult, String> {
@@ -1070,7 +1252,10 @@ impl<'a> GitHubClient<'a> {
         if status == StatusCode::NOT_MODIFIED {
             if let Some(entry) = cached {
                 let new_etag = header_str(&headers, "etag");
-                let _ = state.touch_http_cache(&cache_key, new_etag, &now).await;
+                let effective_next_page = next_page.or(entry.next_page);
+                let _ = state
+                    .touch_http_cache(&cache_key, new_etag, &now, next_page)
+                    .await;
                 let value: Value = serde_json::from_str(&entry.body_json).map_err(|_| {
                     github_err(
                         ERR_NETWORK,
@@ -1082,7 +1267,7 @@ impl<'a> GitHubClient<'a> {
                     fetched_at: entry.fetched_at,
                     from_cache: true,
                     rate_limit,
-                    next_page,
+                    next_page: effective_next_page,
                 });
             }
             return Err(github_err(
@@ -1093,13 +1278,13 @@ impl<'a> GitHubClient<'a> {
 
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
-            return Err(map_github_http_error(status, &headers, &body));
+            return Err(map_github_http_error(status, &headers, &body, clean_host));
         }
         let value: Value = serde_json::from_str(&body)
             .map_err(|_| github_err(ERR_NETWORK, "GitHub API returned invalid JSON."))?;
         let etag = header_str(&headers, "etag");
         let _ = state
-            .put_http_cache(&cache_key, account_id, etag, &body, &now)
+            .put_http_cache(&cache_key, account_id, etag, &body, &now, next_page)
             .await;
 
         Ok(CachedFetchResult {
@@ -1170,15 +1355,80 @@ fn parse_next_page(headers: &HeaderMap) -> Option<u32> {
     None
 }
 
-fn parse_sso_url(header_value: &str) -> Option<String> {
+fn deserialize_opt_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(Zeroizing::new))
+}
+
+#[derive(Deserialize)]
+struct OAuthPollRawResponse {
+    #[serde(default, deserialize_with = "deserialize_opt_zeroizing_string")]
+    access_token: Option<Zeroizing<String>>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+}
+
+/// Validates that a GitHub-supplied URL (`verification_uri`, `X-GitHub-SSO` URL) is HTTPS,
+/// contains no userinfo, control characters, or `|`, and belongs to `clean_host` or a subdomain thereof.
+pub(crate) fn validate_github_https_url(raw: &str, clean_host: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('|') {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let url_host = parsed.host_str()?;
+    let (expected_host, expected_port) = split_host_and_port(clean_host);
+    let url_host_lower = url_host.to_ascii_lowercase();
+    let expected_host_lower = expected_host.to_ascii_lowercase();
+
+    let host_matches = if expected_host_lower.starts_with('[')
+        || expected_host_lower.parse::<Ipv4Addr>().is_ok()
+    {
+        url_host_lower == expected_host_lower
+    } else {
+        url_host_lower == expected_host_lower
+            || url_host_lower.ends_with(&format!(".{expected_host_lower}"))
+    };
+    if !host_matches {
+        return None;
+    }
+    let expected_effective_port = expected_port.unwrap_or(443);
+    if parsed.port_or_known_default() != Some(expected_effective_port) {
+        return None;
+    }
+    let normalized = parsed.to_string();
+    if normalized.chars().any(char::is_control) || normalized.contains('|') {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn parse_sso_url(header_value: &str, clean_host: &str) -> Option<String> {
     for part in header_value.split(';') {
         let trimmed = part.trim();
         if let Some((key, val)) = trimmed.split_once('=')
             && key.trim().eq_ignore_ascii_case("url")
         {
             let cleaned = val.trim().trim_matches(|ch| matches!(ch, '"' | '\''));
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_owned());
+            if let Some(valid_url) = validate_github_https_url(cleaned, clean_host) {
+                return Some(valid_url);
             }
         }
     }
@@ -1197,7 +1447,12 @@ fn extract_github_message(body: &str) -> String {
         .unwrap_or_default()
 }
 
-fn map_github_http_error(status: StatusCode, headers: &HeaderMap, body: &str) -> String {
+fn map_github_http_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+    clean_host: &str,
+) -> String {
     let api_msg = extract_github_message(body);
     let rate = parse_rate_limit(headers);
     let retry_after = header_str(headers, "retry-after");
@@ -1219,10 +1474,10 @@ fn map_github_http_error(status: StatusCode, headers: &HeaderMap, body: &str) ->
                 } else {
                     api_msg
                 };
-                if let Some(url) = parse_sso_url(sso_header) {
+                if let Some(url) = parse_sso_url(sso_header, clean_host) {
                     return github_err(ERR_SSO_REQUIRED, format!("{url} | {msg}"));
                 }
-                return github_err(ERR_SSO_REQUIRED, format!("{sso_header} | {msg}"));
+                return github_err(ERR_SSO_REQUIRED, msg);
             }
             let is_rate_limited = rate.remaining == Some(0)
                 || retry_after.is_some()
@@ -1321,15 +1576,167 @@ async fn read_bounded_text(mut response: Response) -> Result<String, String> {
         .map_err(|_| github_err(ERR_NETWORK, "GitHub API response was not valid UTF-8."))
 }
 
+async fn read_bounded_zeroizing_text(mut response: Response) -> Result<Zeroizing<String>, String> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| github_err(ERR_NETWORK, "Failed while reading GitHub API response."))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(github_err(
+                ERR_NETWORK,
+                "GitHub API response exceeded the 10 MiB safety limit.",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let taken = std::mem::take(&mut *bytes);
+    match String::from_utf8(taken) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(err) => {
+            let _zeroized = Zeroizing::new(err.into_bytes());
+            Err(github_err(
+                ERR_NETWORK,
+                "GitHub API response was not valid UTF-8.",
+            ))
+        }
+    }
+}
+
+fn sanitize_search_query(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut tokens = Vec::new();
+    for token in cleaned.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("repo:")
+            || lower.starts_with("-repo:")
+            || lower.starts_with("org:")
+            || lower.starts_with("-org:")
+            || lower.starts_with("user:")
+            || lower.starts_with("-user:")
+        {
+            continue;
+        }
+        tokens.push(token);
+    }
+    tokens.join(" ").chars().take(256).collect()
+}
+
+fn build_github_search_query(
+    owner: &str,
+    repo: &str,
+    filter: &str,
+    gh_state: &str,
+    viewer: Option<&str>,
+    raw_query: &str,
+) -> String {
+    let mut parts = vec![format!("repo:{owner}/{repo}")];
+    match gh_state {
+        "open" => parts.push("is:open".to_owned()),
+        "closed" => parts.push("is:closed".to_owned()),
+        _ => {}
+    }
+    match filter {
+        "issues" | "issue" => parts.push("is:issue".to_owned()),
+        "assigned" => {
+            parts.push("is:issue".to_owned());
+            if let Some(v) = viewer {
+                parts.push(format!("assignee:{v}"));
+            }
+        }
+        "pulls" | "prs" | "pr" => parts.push("is:pr".to_owned()),
+        "review_requested" | "reviewrequested" => {
+            parts.push("is:pr".to_owned());
+            if let Some(v) = viewer {
+                parts.push(format!("review-requested:{v}"));
+            }
+        }
+        "my_prs" | "myprs" => {
+            parts.push("is:pr".to_owned());
+            if let Some(v) = viewer {
+                parts.push(format!("author:{v}"));
+            }
+        }
+        "" | "needs_action" | "needsaction" => {
+            if let Some(v) = viewer {
+                parts.push(format!("involves:{v}"));
+            }
+        }
+        _ => {}
+    }
+    let sanitized = sanitize_search_query(raw_query);
+    if !sanitized.is_empty() {
+        parts.push(sanitized);
+    }
+    parts.join(" ")
+}
+
+fn parse_search_items(
+    value: &Value,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    repo_id: &str,
+) -> Vec<GitHubTaskItem> {
+    value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|entry| parse_issue_item(entry, host, owner, repo, repo_id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn item_needs_viewer_action(item: &GitHubTaskItem, viewer_login: &str) -> bool {
-    item.assignees
+    let is_assignee = item
+        .assignees
         .iter()
-        .any(|a| a.eq_ignore_ascii_case(viewer_login))
-        || item
+        .any(|a| a.eq_ignore_ascii_case(viewer_login));
+    let is_requested_reviewer = item
+        .requested_reviewers
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(viewer_login));
+    if is_assignee || is_requested_reviewer {
+        return true;
+    }
+    if item.author.eq_ignore_ascii_case(viewer_login) {
+        if item.kind == GitHubTaskKind::Issue && !item.assignees.is_empty() {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn needs_action_priority(item: &GitHubTaskItem, viewer_login: &str) -> u8 {
+    let is_review_requested = item.kind == GitHubTaskKind::Pr
+        && item
             .requested_reviewers
             .iter()
-            .any(|r| r.eq_ignore_ascii_case(viewer_login))
-        || item.author.eq_ignore_ascii_case(viewer_login)
+            .any(|r| r.eq_ignore_ascii_case(viewer_login));
+    if is_review_requested {
+        return 0;
+    }
+    let is_assigned = item
+        .assignees
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(viewer_login));
+    if is_assigned {
+        return 1;
+    }
+    let is_failing_or_authored_pr = item.check_state.as_deref() == Some("failure")
+        || (item.kind == GitHubTaskKind::Pr && item.author.eq_ignore_ascii_case(viewer_login));
+    if is_failing_or_authored_pr {
+        return 2;
+    }
+    3
 }
 
 fn parse_login_list(value: Option<&Value>) -> Vec<String> {
@@ -1381,6 +1788,19 @@ fn parse_issue_item(
     } else {
         GitHubTaskKind::Issue
     };
+    let state = if entry
+        .pointer("/pull_request/merged_at")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "merged".to_owned()
+    } else {
+        entry
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_owned()
+    };
     Some(GitHubTaskItem {
         kind,
         number,
@@ -1389,11 +1809,7 @@ fn parse_issue_item(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        state: entry
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("open")
-            .to_owned(),
+        state,
         is_draft: entry.get("draft").and_then(Value::as_bool).unwrap_or(false),
         author: entry
             .pointer("/user/login")
@@ -1600,64 +2016,84 @@ fn parse_comment_item(entry: &Value, is_review_comment: bool) -> Option<GitHubCo
 }
 
 fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
-    value
-        .get("check_runs")
-        .and_then(Value::as_array)
-        .map(|runs| {
-            runs.iter()
-                .filter_map(|run| {
-                    let name = run.get("name").and_then(Value::as_str)?.to_owned();
-                    Some(GitHubCheckItem {
-                        name,
-                        status: run
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("queued")
-                            .to_owned(),
-                        conclusion: run
-                            .get("conclusion")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        details_url: run
-                            .get("details_url")
-                            .or_else(|| run.get("html_url"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(runs) = value.get("check_runs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut latest_by_name: BTreeMap<String, ((u64, String, String), GitHubCheckItem)> =
+        BTreeMap::new();
+    for run in runs {
+        let Some(name) = run.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = run.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let started_at = run
+            .get("started_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let completed_at = run
+            .get("completed_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let rank = (id, started_at.max(completed_at.clone()), completed_at);
+        let item = GitHubCheckItem {
+            name: name.to_owned(),
+            status: run
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("queued")
+                .to_owned(),
+            conclusion: run
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            details_url: run
+                .get("details_url")
+                .or_else(|| run.get("html_url"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+        match latest_by_name.get(name) {
+            Some((existing_rank, _)) if existing_rank >= &rank => {}
+            _ => {
+                latest_by_name.insert(name.to_owned(), (rank, item));
+            }
+        }
+    }
+    latest_by_name.into_values().map(|(_, item)| item).collect()
 }
 
 fn parse_commit_statuses(value: &Value) -> Vec<GitHubCheckItem> {
-    value
-        .get("statuses")
-        .and_then(Value::as_array)
-        .map(|statuses| {
-            statuses
-                .iter()
-                .filter_map(|st| {
-                    let name = st.get("context").and_then(Value::as_str)?.to_owned();
-                    let raw_state = st.get("state").and_then(Value::as_str).unwrap_or("pending");
-                    let (status, conclusion) = match raw_state {
-                        "success" => ("completed".to_owned(), Some("success".to_owned())),
-                        "failure" | "error" => ("completed".to_owned(), Some("failure".to_owned())),
-                        _ => ("in_progress".to_owned(), None),
-                    };
-                    Some(GitHubCheckItem {
-                        name,
-                        status,
-                        conclusion,
-                        details_url: st
-                            .get("target_url")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(statuses) = value.get("statuses").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for st in statuses {
+        let Some(name) = st.get("context").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let raw_state = st.get("state").and_then(Value::as_str).unwrap_or("pending");
+        let (status, conclusion) = match raw_state {
+            "success" => ("completed".to_owned(), Some("success".to_owned())),
+            "failure" | "error" => ("completed".to_owned(), Some("failure".to_owned())),
+            _ => ("in_progress".to_owned(), None),
+        };
+        out.push(GitHubCheckItem {
+            name: name.to_owned(),
+            status,
+            conclusion,
+            details_url: st
+                .get("target_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    }
+    out
 }
 
 fn summarize_check_state(checks: &[GitHubCheckItem]) -> Option<String> {
@@ -1685,6 +2121,57 @@ fn summarize_check_state(checks: &[GitHubCheckItem]) -> Option<String> {
     Some("success".to_owned())
 }
 
+fn issue_belongs_to_repo(issue: &Value, owner: &str, repo: &str) -> bool {
+    let expected_full = format!("{owner}/{repo}");
+    if let Some(full_name) = issue
+        .pointer("/repository/full_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return full_name.eq_ignore_ascii_case(&expected_full);
+    }
+    if let Some(repo_url) = issue
+        .get("repository_url")
+        .and_then(Value::as_str)
+        .and_then(|u| Url::parse(u).ok())
+        && let Some(segs) = repo_url.path_segments()
+    {
+        let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            let repo_seg = parts[parts.len() - 1];
+            let owner_seg = parts[parts.len() - 2];
+            return owner_seg.eq_ignore_ascii_case(owner) && repo_seg.eq_ignore_ascii_case(repo);
+        }
+    }
+    if let Some(html_url) = issue
+        .get("html_url")
+        .and_then(Value::as_str)
+        .and_then(|u| Url::parse(u).ok())
+        && let Some(segs) = html_url.path_segments()
+    {
+        let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            return parts[0].eq_ignore_ascii_case(owner) && parts[1].eq_ignore_ascii_case(repo);
+        }
+    }
+    if let Some(api_url) = issue
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|u| Url::parse(u).ok())
+        && let Some(segs) = api_url.path_segments()
+    {
+        let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+        if let Some(pos) = parts.iter().position(|p| p.eq_ignore_ascii_case("repos"))
+            && parts.len() >= pos + 3
+        {
+            return parts[pos + 1].eq_ignore_ascii_case(owner)
+                && parts[pos + 2].eq_ignore_ascii_case(repo);
+        }
+    }
+    false
+}
+
 fn parse_linked_prs_from_timeline(
     value: &Value,
     host: &str,
@@ -1704,7 +2191,7 @@ fn parse_linked_prs_from_timeline(
         let Some(issue) = event.pointer("/source/issue") else {
             continue;
         };
-        if issue.get("pull_request").is_none() {
+        if issue.get("pull_request").is_none() || !issue_belongs_to_repo(issue, owner, repo) {
             continue;
         }
         if let Some(mut item) = parse_issue_item(issue, host, owner, repo, repo_id) {
@@ -1793,6 +2280,277 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn validates_github_https_urls_and_sso_headers() {
+        assert_eq!(
+            validate_github_https_url("https://github.com/login/device", "github.com").as_deref(),
+            Some("https://github.com/login/device")
+        );
+        assert_eq!(
+            validate_github_https_url("https://enterprise.github.com/sso?x=1", "github.com")
+                .as_deref(),
+            Some("https://enterprise.github.com/sso?x=1")
+        );
+        assert_eq!(
+            validate_github_https_url(
+                "https://git.corp.internal:8443/login/device",
+                "git.corp.internal:8443"
+            )
+            .as_deref(),
+            Some("https://git.corp.internal:8443/login/device")
+        );
+        // Reject scheme downgrade, untrusted domain, suffix spoofing, port mismatch, userinfo, pipe, control chars.
+        assert!(
+            validate_github_https_url("http://github.com/login/device", "github.com").is_none()
+        );
+        assert!(validate_github_https_url("https://evil.example/login", "github.com").is_none());
+        assert!(validate_github_https_url("https://notgithub.com/login", "github.com").is_none());
+        assert!(
+            validate_github_https_url("https://user@github.com/login/device", "github.com")
+                .is_none()
+        );
+        assert!(validate_github_https_url("https://github.com/login|evil", "github.com").is_none());
+        assert!(validate_github_https_url("https://github.com/login\nfoo", "github.com").is_none());
+        assert!(
+            validate_github_https_url(
+                "https://git.corp.internal:9443/login/device",
+                "git.corp.internal:8443"
+            )
+            .is_none()
+        );
+        assert!(
+            validate_github_https_url("https://github.com:8443/login/device", "github.com")
+                .is_none()
+        );
+
+        let mut evil_headers = HeaderMap::new();
+        evil_headers.insert(
+            "x-github-sso",
+            "required; url=https://evil.example/phish".parse().unwrap(),
+        );
+        let mapped = map_github_http_error(
+            StatusCode::FORBIDDEN,
+            &evil_headers,
+            r#"{"message":"SAML required"}"#,
+            "github.com",
+        );
+        assert_eq!(mapped, "sso_required::SAML required");
+        assert!(!mapped.contains("evil.example"));
+        assert!(!mapped.contains('|'));
+    }
+
+    #[test]
+    fn deduplicates_check_runs_keeping_newest_and_filters_linked_prs_by_repo_and_merged() {
+        let runs_json = serde_json::json!({
+            "check_runs": [
+                {
+                    "id": 100,
+                    "name": "ci/test",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-12-06T10:00:00Z",
+                    "completed_at": "2026-12-06T10:02:00Z"
+                },
+                {
+                    "id": 200,
+                    "name": "ci/test",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-06T10:05:00Z",
+                    "completed_at": "2026-12-06T10:07:00Z"
+                },
+                {
+                    "id": 150,
+                    "name": "lint",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-06T10:01:00Z",
+                    "completed_at": "2026-12-06T10:01:30Z"
+                }
+            ]
+        });
+        let checks = parse_check_runs(&runs_json);
+        assert_eq!(checks.len(), 2);
+        let ci = checks.iter().find(|c| c.name == "ci/test").unwrap();
+        assert_eq!(ci.conclusion.as_deref(), Some("success"));
+        assert_eq!(summarize_check_state(&checks).as_deref(), Some("success"));
+
+        let timeline = serde_json::json!([
+            {
+                "event": "cross-referenced",
+                "source": {
+                    "issue": {
+                        "number": 55,
+                        "title": "Same repo merged PR",
+                        "state": "closed",
+                        "repository": { "full_name": "Org/App" },
+                        "pull_request": { "merged_at": "2026-12-06T09:00:00Z" },
+                        "user": { "login": "alice" },
+                        "html_url": "https://github.com/org/app/pull/55"
+                    }
+                }
+            },
+            {
+                "event": "cross-referenced",
+                "source": {
+                    "issue": {
+                        "number": 99,
+                        "title": "Foreign repo PR",
+                        "state": "open",
+                        "repository": { "full_name": "other-org/other-repo" },
+                        "pull_request": { "merged_at": null },
+                        "user": { "login": "bob" },
+                        "html_url": "https://github.com/other-org/other-repo/pull/99"
+                    }
+                }
+            }
+        ]);
+        let linked = parse_linked_prs_from_timeline(
+            &timeline,
+            "github.com",
+            "org",
+            "app",
+            "github.com/org/app",
+        );
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].number, 55);
+        assert_eq!(linked[0].state, "merged");
+    }
+
+    #[test]
+    fn refines_needs_action_filtering_and_priority_and_search_query_builder() {
+        let base_item = |kind: GitHubTaskKind, number: u64, author: &str| GitHubTaskItem {
+            kind,
+            number,
+            title: format!("Item {number}"),
+            state: "open".into(),
+            is_draft: false,
+            author: author.into(),
+            author_association: "MEMBER".into(),
+            assignees: Vec::new(),
+            requested_reviewers: Vec::new(),
+            check_state: None,
+            linked_pr_numbers: Vec::new(),
+            updated_at: "2026-12-06T00:00:00Z".into(),
+            url: String::new(),
+            base_ref: None,
+            head_ref: None,
+            base_sha: None,
+            head_sha: None,
+            is_fork: false,
+            repo_id: "github.com/org/app".into(),
+            host: "github.com".into(),
+            owner: "org".into(),
+            repo: "app".into(),
+        };
+
+        let mut delegated_issue = base_item(GitHubTaskKind::Issue, 1, "alice");
+        delegated_issue.assignees = vec!["bob".into()];
+        assert!(!item_needs_viewer_action(&delegated_issue, "alice"));
+
+        let mut co_assigned = delegated_issue.clone();
+        co_assigned.assignees.push("alice".into());
+        assert!(item_needs_viewer_action(&co_assigned, "alice"));
+
+        let mut review_pr = base_item(GitHubTaskKind::Pr, 2, "bob");
+        review_pr.requested_reviewers = vec!["alice".into()];
+        let authored_pr = base_item(GitHubTaskKind::Pr, 3, "alice");
+        let unassigned_authored_issue = base_item(GitHubTaskKind::Issue, 4, "alice");
+
+        assert!(
+            needs_action_priority(&review_pr, "alice")
+                < needs_action_priority(&co_assigned, "alice")
+        );
+        assert!(
+            needs_action_priority(&co_assigned, "alice")
+                < needs_action_priority(&authored_pr, "alice")
+        );
+        assert!(
+            needs_action_priority(&authored_pr, "alice")
+                < needs_action_priority(&unassigned_authored_issue, "alice")
+        );
+
+        let q = build_github_search_query(
+            "org",
+            "app",
+            "assigned",
+            "open",
+            Some("alice"),
+            "repo:evil/other fix crash",
+        );
+        assert_eq!(q, "repo:org/app is:open is:issue assignee:alice fix crash");
+        assert!(!q.contains("evil/other"));
+    }
+
+    #[tokio::test]
+    async fn viewer_scoped_filters_without_viewer_return_empty_and_draft_pr_rejects_same_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::new(&http);
+        let token = Zeroizing::new("ghp_test".to_owned());
+
+        for filter in ["assigned", "review_requested", "my_prs", "needs_action"] {
+            let resp = client
+                .list_tasks(
+                    &state,
+                    "acct-1",
+                    &token,
+                    None,
+                    &ListTasksParams {
+                        host: "github.com".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        filter: filter.into(),
+                        state: "open".into(),
+                        query: None,
+                        page: 1,
+                        per_page: 20,
+                        force_refresh: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(resp.items.is_empty());
+            assert!(!resp.has_next_page);
+            assert_eq!(resp.next_page, None);
+        }
+
+        let same_err = client
+            .create_draft_pull(
+                &CreateDraftPrParams {
+                    host: "github.com".into(),
+                    owner: "org".into(),
+                    repo: "app".into(),
+                    title: "Bad PR".into(),
+                    body: String::new(),
+                    head: "main".into(),
+                    base: "main".into(),
+                },
+                &token,
+            )
+            .await
+            .unwrap_err();
+        assert!(same_err.starts_with("validation::"));
+
+        let qualified_same_err = client
+            .create_draft_pull(
+                &CreateDraftPrParams {
+                    host: "github.com".into(),
+                    owner: "org".into(),
+                    repo: "app".into(),
+                    title: "Bad PR".into(),
+                    body: String::new(),
+                    head: "ORG:main".into(),
+                    base: "main".into(),
+                },
+                &token,
+            )
+            .await
+            .unwrap_err();
+        assert!(qualified_same_err.starts_with("validation::"));
+    }
+
     #[tokio::test]
     async fn etag_304_returns_cached_payload() {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1818,6 +2576,10 @@ mod tests {
                 vec![
                     ("Content-Type".into(), "application/json".into()),
                     ("ETag".into(), "W/\"v1\"".into()),
+                    (
+                        "Link".into(),
+                        "<https://api.github.com/repos/org/app/issues?page=2>; rel=\"next\"".into(),
+                    ),
                     ("X-RateLimit-Remaining".into(), "4999".into()),
                 ],
                 serde_json::json!([{
@@ -1859,6 +2621,8 @@ mod tests {
         assert!(!first.from_cache);
         assert_eq!(first.items.len(), 1);
         assert_eq!(first.items[0].number, 10);
+        assert!(first.has_next_page);
+        assert_eq!(first.next_page, Some(2));
 
         let second = client
             .list_tasks(&state, "acct-1", &token, Some("octocat"), &params)
@@ -1867,6 +2631,8 @@ mod tests {
         assert!(second.from_cache);
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.items[0].title, "Fix ETag cache");
+        assert!(second.has_next_page);
+        assert_eq!(second.next_page, Some(2));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 

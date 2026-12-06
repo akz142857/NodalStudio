@@ -366,3 +366,63 @@ it("renders soft semantic recall labels in zh-CN and en, appends tier-5 results 
   expect(screen.getAllByRole("option")).toHaveLength(10);
   expect(tauriMocks.invoke).not.toHaveBeenCalledWith("semantic_index_search", expect.anything());
 });
+
+it("renders GitHub URL inside the unified listbox and supports ArrowDown/ArrowUp cycling back to it", () => {
+  const onOpenGitHubUrl = vi.fn();
+  const onLocate = vi.fn();
+  const snapshot = {
+    ...reportSnapshot,
+    schemas: [
+      {
+        ...reportSnapshot.schemas[0],
+        tables: [
+          { ...customers, comment: "https://github.com/acme/nodal/pull/77" },
+          { ...orders, comment: "https://github.com/acme/nodal/pull/77" },
+        ],
+      },
+    ],
+  };
+
+  render(
+    <GlobalSearch
+      store={createSchemaSearchStore()}
+      inputRef={createRef<HTMLInputElement>()}
+      snapshot={snapshot}
+      context={{ includeComments: true }}
+      showActions={false}
+      canOpenInQuery={false}
+      t={createTranslator("en")}
+      onLocate={onLocate}
+      onShowRelated={vi.fn()}
+      onOpenInQuery={vi.fn()}
+      onOpenGitHubUrl={onOpenGitHubUrl}
+    />,
+  );
+
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "https://github.com/acme/nodal/pull/77" } });
+
+  const listbox = screen.getByRole("listbox");
+  expect(input).toHaveAttribute("aria-controls", listbox.id);
+  const githubOption = screen.getByRole("option", { name: /Open GitHub PR #77 \(acme\/nodal\)/ });
+  expect(listbox).toContainElement(githubOption);
+  expect(input).toHaveAttribute("aria-activedescendant", githubOption.id);
+  expect(githubOption).toHaveAttribute("aria-selected", "true");
+
+  // ArrowDown moves to first schema option, ArrowUp returns back to GitHub option.
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  const customersOption = screen.getByRole("option", { name: label("customers") });
+  expect(listbox).toContainElement(customersOption);
+  expect(input).toHaveAttribute("aria-activedescendant", customersOption.id);
+  expect(githubOption).toHaveAttribute("aria-selected", "false");
+
+  fireEvent.keyDown(input, { key: "ArrowUp" });
+  expect(input).toHaveAttribute("aria-activedescendant", githubOption.id);
+  expect(githubOption).toHaveAttribute("aria-selected", "true");
+
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onOpenGitHubUrl).toHaveBeenCalledWith(
+    expect.objectContaining({ owner: "acme", repo: "nodal", kind: "pr", number: 77 }),
+  );
+  expect(onLocate).not.toHaveBeenCalled();
+});

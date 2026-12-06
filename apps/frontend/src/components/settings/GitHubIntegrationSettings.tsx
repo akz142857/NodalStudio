@@ -79,6 +79,7 @@ export function GitHubIntegrationSettings({
   } | null>(null);
   const [patHost, setPatHost] = useState("github.com");
   const [patToken, setPatToken] = useState("");
+  const [oauthHost, setOauthHost] = useState("github.com");
   const [oauthClientId, setOauthClientId] = useState("");
   const [oauthSession, setOauthSession] = useState<ActiveOAuthSession | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -87,8 +88,23 @@ export function GitHubIntegrationSettings({
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollRunIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const activeRepoKeyRef = useRef(activeRepoKey);
+  useEffect(() => {
+    activeRepoKeyRef.current = activeRepoKey;
+  }, [activeRepoKey]);
 
   const ghCliUnavailable = runtime?.githubGhCliAvailable === false;
+
+  const formatGitHubError = useCallback(
+    (error: unknown) => {
+      const parsed = parseGitHubError(error);
+      return {
+        ...parsed,
+        message: parsed.message.trim() || translateEvent("settings.github.unexpectedError"),
+      };
+    },
+    [translateEvent],
+  );
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -105,20 +121,39 @@ export function GitHubIntegrationSettings({
     return list;
   }, []);
 
+  const reloadRepoBinding = useCallback(async (repoKeyToLoad: string | undefined) => {
+    if (!repoKeyToLoad) return null;
+    try {
+      const binding = await githubGetRepoBinding(repoKeyToLoad);
+      if (mountedRef.current) {
+        setLoadedBinding({ repoKey: repoKeyToLoad, binding });
+      }
+      return binding;
+    } catch {
+      if (mountedRef.current) {
+        setLoadedBinding({ repoKey: repoKeyToLoad, binding: null });
+      }
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
-    const load = async () => {
+    const load = async (includeBinding: boolean) => {
       try {
         await reloadAccounts();
+        if (includeBinding && activeRepoKeyRef.current) {
+          await reloadRepoBinding(activeRepoKeyRef.current);
+        }
       } catch (error) {
         if (!mountedRef.current) return;
-        const parsed = parseGitHubError(error);
+        const parsed = formatGitHubError(error);
         setFeedback({ kind: "error", text: parsed.message });
       }
     };
-    void load();
+    void load(false);
     const onChanged = () => {
-      void load();
+      void load(true);
     };
     window.addEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, onChanged);
     return () => {
@@ -127,7 +162,7 @@ export function GitHubIntegrationSettings({
       clearPollTimer();
       window.removeEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, onChanged);
     };
-  }, [clearPollTimer, reloadAccounts]);
+  }, [clearPollTimer, formatGitHubError, reloadAccounts, reloadRepoBinding]);
 
   useEffect(() => {
     if (!activeRepoKey) {
@@ -234,12 +269,12 @@ export function GitHubIntegrationSettings({
               setFeedback({
                 kind: "error",
                 text: response.status === "expired"
-                  ? "GitHub device authorization expired. Start sign-in again."
-                  : "GitHub authorization was denied.",
+                  ? translateEvent("settings.github.oauthExpired")
+                  : translateEvent("settings.github.oauthDenied"),
               });
             } catch (error) {
               if (!mountedRef.current || pollRunIdRef.current !== runId) return;
-              const parsed = parseGitHubError(error);
+              const parsed = formatGitHubError(error);
               setOauthSession(null);
               setFeedback({
                 kind: "error",
@@ -252,7 +287,7 @@ export function GitHubIntegrationSettings({
       };
       scheduleNext(initialIntervalSeconds);
     },
-    [clearPollTimer, reloadAccounts, translateEvent],
+    [clearPollTimer, formatGitHubError, reloadAccounts, translateEvent],
   );
 
   async function handleDetectGh() {
@@ -272,7 +307,7 @@ export function GitHubIntegrationSettings({
       });
     } catch (error) {
       if (!mountedRef.current) return;
-      const parsed = parseGitHubError(error);
+      const parsed = formatGitHubError(error);
       setFeedback({
         kind: "error",
         text: parsed.message,
@@ -289,10 +324,25 @@ export function GitHubIntegrationSettings({
     try {
       await githubRemoveAccount(account.id);
       await reloadAccounts();
+      if (activeRepoKey) {
+        setLoadedBinding((prev) => {
+          if (prev?.repoKey === activeRepoKey && prev.binding?.accountId === account.id) {
+            return { repoKey: activeRepoKey, binding: { ...prev.binding, accountId: null } };
+          }
+          return prev;
+        });
+        const refreshed = await reloadRepoBinding(activeRepoKey);
+        if (mountedRef.current && refreshed?.accountId === account.id) {
+          setLoadedBinding({
+            repoKey: activeRepoKey,
+            binding: { ...refreshed, accountId: null },
+          });
+        }
+      }
       notifyGitHubAccountsChanged();
     } catch (error) {
       if (!mountedRef.current) return;
-      const parsed = parseGitHubError(error);
+      const parsed = formatGitHubError(error);
       setFeedback({ kind: "error", text: parsed.message });
     } finally {
       if (mountedRef.current) setBusyAction(null);
@@ -318,7 +368,7 @@ export function GitHubIntegrationSettings({
       });
     } catch (error) {
       if (!mountedRef.current) return;
-      const parsed = parseGitHubError(error);
+      const parsed = formatGitHubError(error);
       setFeedback({
         kind: "error",
         text: parsed.message,
@@ -331,7 +381,7 @@ export function GitHubIntegrationSettings({
 
   async function handleStartOAuth() {
     if (offlineMode) return;
-    const host = patHost.trim() || "github.com";
+    const host = oauthHost.trim() || "github.com";
     const clientId = oauthClientId.trim() || null;
     setBusyAction("oauth-start");
     setFeedback(null);
@@ -351,11 +401,12 @@ export function GitHubIntegrationSettings({
       startOAuthPolling(runId, host, started.deviceCode, clientId, started.interval);
     } catch (error) {
       if (!mountedRef.current) return;
-      const parsed = parseGitHubError(error);
+      const rawParsed = parseGitHubError(error);
+      const parsed = formatGitHubError(error);
       setFeedback({
         kind: "error",
-        text: parsed.code === "oauth_unconfigured"
-          ? (parsed.message || t("settings.github.oauthDescription"))
+        text: rawParsed.code === "oauth_unconfigured"
+          ? (rawParsed.message.trim() || t("settings.github.oauthDescription"))
           : parsed.message,
         ssoUrl: parsed.code === "sso_required" ? parsed.ssoUrl : undefined,
       });
@@ -410,7 +461,7 @@ export function GitHubIntegrationSettings({
       notifyGitHubAccountsChanged();
     } catch (error) {
       if (!mountedRef.current) return;
-      const parsed = parseGitHubError(error);
+      const parsed = formatGitHubError(error);
       setFeedback({ kind: "error", text: parsed.message });
     } finally {
       if (mountedRef.current) setBusyAction(null);
@@ -561,6 +612,12 @@ export function GitHubIntegrationSettings({
         description={t("settings.github.oauthDescription")}
       >
         <TextRow
+          label={t("settings.github.hostLabel")}
+          value={oauthHost}
+          placeholder="github.com"
+          onChange={setOauthHost}
+        />
+        <TextRow
           label={t("settings.github.oauthClientIdLabel")}
           value={oauthClientId}
           placeholder="Ov23li…"
@@ -575,7 +632,7 @@ export function GitHubIntegrationSettings({
               <code className="github-settings-oauth-code">{oauthSession.userCode}</code>
               <Button size="small" onClick={() => void handleCopyOAuthCode()}>
                 <ActionIcon name={oauthSession.copied ? "check" : "copy"} />
-                <span>{t("settings.github.oauthCopyCode")}</span>
+                <span>{oauthSession.copied ? t("codeReview.copied") : t("settings.github.oauthCopyCode")}</span>
               </Button>
               <a
                 className="github-settings-oauth-link"

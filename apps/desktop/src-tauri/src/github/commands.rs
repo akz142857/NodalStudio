@@ -209,9 +209,11 @@ pub async fn github_save_pat_account(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubAccountSummary, String> {
+    let raw_token = Zeroizing::new(token);
     ensure_online(&app_state)?;
     let clean_host = normalize_host(&host)?;
-    let secret = Zeroizing::new(token.trim().to_owned());
+    let secret = Zeroizing::new(raw_token.trim().to_owned());
+    drop(raw_token);
     if secret.is_empty() {
         return Err(github_err(
             ERR_VALIDATION,
@@ -219,7 +221,7 @@ pub async fn github_save_pat_account(
         ));
     }
 
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     let viewer = client.get_viewer(&clean_host, &secret).await?;
     let summary = GitHubAccountSummary {
         id: make_account_id(&clean_host, &viewer.login, GitHubAccountSource::Pat),
@@ -277,7 +279,7 @@ pub async fn github_oauth_start(
             "GitHub OAuth client ID is not configured. Provide a client ID or sign in with a Personal Access Token.",
         )
     })?;
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     client.oauth_start(&clean_host, &resolved_client_id).await
 }
 
@@ -302,7 +304,7 @@ pub async fn github_oauth_poll(
                 "GitHub OAuth client ID is not configured.",
             )
         })?;
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     match client
         .oauth_poll(&clean_host, &resolved_client_id, &device_code)
         .await?
@@ -409,7 +411,7 @@ pub async fn github_list_tasks(
         per_page: input.per_page.unwrap_or(30),
         force_refresh: input.force_refresh,
     };
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     client
         .list_tasks(&state, &account.id, &token, Some(&account.login), &params)
         .await
@@ -436,7 +438,7 @@ pub async fn github_get_task_detail(
         number: input.number,
         force_refresh: input.force_refresh,
     };
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     client
         .get_task_detail(&state, &account.id, &token, &params)
         .await
@@ -455,7 +457,7 @@ pub async fn github_assign_issue(
     ensure_online(&app_state)?;
     let (account, token) =
         resolve_account_and_token(&state, &input.host, input.account_id.as_deref()).await?;
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     let updated = client
         .assign_issue(
             &input.host,
@@ -492,11 +494,9 @@ pub async fn github_create_draft_pr(
         head: input.head,
         base: input.base,
     };
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     let result = client.create_draft_pull(&params, &token).await?;
-    if !result.reused_existing {
-        let _ = state.clear_http_cache_for_account(&account.id).await;
-    }
+    let _ = state.clear_http_cache_for_account(&account.id).await;
     Ok(result)
 }
 
@@ -513,7 +513,7 @@ pub async fn github_post_pr_summary_comment(
     ensure_online(&app_state)?;
     let (account, token) =
         resolve_account_and_token(&state, &input.host, input.account_id.as_deref()).await?;
-    let client = GitHubClient::new(state.http_client());
+    let client = GitHubClient::new(state.http_client()?);
     let comment = client
         .post_pr_summary_comment(
             &input.host,

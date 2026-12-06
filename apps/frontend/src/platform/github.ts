@@ -307,7 +307,7 @@ export function parseGitHubError(error: unknown): ParsedGitHubError {
       return { code: candidate, message: detail || raw };
     }
   }
-  return { code: "unknown", message: raw || "Unexpected GitHub error." };
+  return { code: "unknown", message: raw.trim() };
 }
 
 export function isGitHubDesktopAvailable(): boolean {

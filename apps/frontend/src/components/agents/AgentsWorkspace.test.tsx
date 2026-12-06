@@ -702,4 +702,135 @@ describe("AgentsWorkspace Agent Roster", () => {
       });
     });
   });
+
+  it("scopes GitHub review metadata per session, preserves review pill when taskId is null, persists externalRef, and clears on dispatch or non-GitHub prompt", async () => {
+    const { listAgentRuns } = await import("../code-view/agents/agent-storage");
+    const mockCodeReview: CodeReviewPlatform = {
+      current: vi.fn().mockResolvedValue({
+        id: "proj-gh",
+        key: "repo-gh",
+        name: "nodal-repo",
+        git: "git",
+        baseline: "abc1234",
+      }),
+      choose: vi.fn().mockResolvedValue(null),
+      changes: vi.fn().mockResolvedValue({
+        files: [],
+        limited: false,
+        git: {
+          baseline: "abc1234",
+          head: "def5678",
+          worktrees: [{ path: "/tmp/wt-gh", current: true, branch: "main", head: "def5678", main: true }],
+        },
+      }),
+      directory: vi.fn().mockResolvedValue({ entries: [], limited: false }),
+      file: vi.fn().mockResolvedValue({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+    };
+
+    const prRef = {
+      provider: "github" as const,
+      host: "github.com",
+      repoId: "acme/nodal",
+      owner: "acme",
+      repo: "nodal",
+      kind: "pr" as const,
+      number: 108,
+      url: "https://github.com/acme/nodal/pull/108",
+    };
+
+    driverMocks.runAgentCliTurn.mockResolvedValue({
+      content: "Looks good",
+      exitCode: 0,
+      completedAt: "2026-12-06T00:10:00Z",
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderWithPrompt = (promptRequest?: AgentPromptRequest) => (
+      <LocalAdaptationEnabled.Provider value={false}>
+        <QueryClientProvider client={queryClient}>
+          <AgentsWorkspace
+            codeReview={mockCodeReview}
+            snapshot={mockSnapshot}
+            offlineMode={false}
+            remoteAiAllowed={true}
+            databaseRemoteAiAllowed={true}
+            semantics={mockSemantics}
+            ontologyDefinitions={[]}
+            sidebarOpen={true}
+            contextDockOpen={true}
+            promptRequest={promptRequest}
+            onOpenModelSettings={vi.fn()}
+          />
+        </QueryClientProvider>
+      </LocalAdaptationEnabled.Provider>
+    );
+
+    const rendered = render(
+      renderWithPrompt({
+        id: 1,
+        source: "github-task",
+        prompt: "Audit PR #108",
+        taskId: null,
+        interactionMode: "review",
+        externalRef: prRef,
+      }),
+    );
+
+    // Review pill appears even when taskId is null.
+    expect(await screen.findByText("Read-Only Review")).toBeInTheDocument();
+
+    // Creating/switching to a different session does not leak the review pill.
+    fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Read-Only Review")).toBeNull();
+    });
+
+    // Switch back to Lead session -> review pill is still intact on Lead.
+    fireEvent.click(screen.getByRole("tab", { name: /Taoist Brows/ }));
+    expect(await screen.findByText("Read-Only Review")).toBeInTheDocument();
+
+    // Non-GitHub promptRequest clears GitHub metadata for the active session.
+    rendered.rerender(
+      renderWithPrompt({
+        id: 2,
+        source: "code-comments",
+        prompt: "Unrelated question",
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText("Read-Only Review")).toBeNull();
+    });
+
+    // Send a new GitHub prompt with externalRef and dispatch the turn.
+    rendered.rerender(
+      renderWithPrompt({
+        id: 3,
+        source: "github-task",
+        prompt: "Audit PR #108 carefully",
+        taskId: "task-108",
+        taskRevision: 2,
+        interactionMode: "review",
+        externalRef: prRef,
+      }),
+    );
+    expect(await screen.findByText("Read-Only Review")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    // Review pill clears right after dispatch and persisted run carries externalRef + taskId.
+    await waitFor(() => {
+      expect(screen.queryByText("Read-Only Review")).toBeNull();
+    });
+    await waitFor(async () => {
+      const runs = await listAgentRuns("repo-gh");
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({
+        taskId: "task-108",
+        taskRevision: 2,
+        externalRef: prRef,
+      });
+    });
+  });
 });

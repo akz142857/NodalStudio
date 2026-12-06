@@ -7,6 +7,7 @@ import type { DatabaseSnapshot, NodalStudioPlatform, RuntimeInfo, SchemaChangeSe
 import type { RiskLevel } from "../platform/types";
 import { useActiveTask } from "./github/ActiveTaskContext";
 import { buildModelMigrationEvidenceMarkdown } from "./github/github-evidence";
+import { runSchemaPreflight, type PreflightReport } from "../preflight/schema-preflight";
 import { changeLabel, operationProperties, propertyLabel, propertyValue } from "./schema-change-details";
 import { useComparisonSnapshot, type SnapshotState } from "./use-comparison-snapshot";
 
@@ -124,8 +125,13 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
   const { activeTask, attachModelEvidence } = useActiveTask();
   const [evidenceNotice, setEvidenceNotice] = useState<string | null>(null);
   const evidenceTimerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => {
-    window.clearTimeout(evidenceTimerRef.current);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(evidenceTimerRef.current);
+    };
   }, []);
   const before = useComparisonSnapshot(changeSet.beforeSnapshotId, currentSnapshot, platform, runtimeKind);
   const after = useComparisonSnapshot(changeSet.afterSnapshotId, currentSnapshot, platform, runtimeKind);
@@ -149,23 +155,39 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
   const selected = visible.find(({ index }) => index === selectedIndex) ?? visible[0];
   function resetPage() { setPage(0); setSelectedIndex(undefined); }
   function goToPage(nextPage: number) { setPage(nextPage); setSelectedIndex(undefined); }
-  function handleExportMigrationEvidence() {
+  async function handleExportMigrationEvidence() {
+    const targetSnapshot = after.snapshot ?? currentSnapshot;
+    let preflightReport: PreflightReport | null = null;
+    try {
+      preflightReport = runSchemaPreflight(targetSnapshot);
+    } catch {
+      // Ignore preflight errors; migration evidence still captures the schema change set.
+    }
     const markdown = buildModelMigrationEvidenceMarkdown({
-      dialect: currentSnapshot.database.databaseType,
-      databaseVersion: currentSnapshot.database.version,
+      dialect: preflightReport?.dialect ?? targetSnapshot.database.databaseType,
+      databaseVersion: targetSnapshot.database.version,
       changeSet,
+      preflightReport,
     });
     void navigator.clipboard?.writeText(markdown).catch(() => undefined);
     window.clearTimeout(evidenceTimerRef.current);
     if (activeTask?.externalRef) {
       const label = `${currentSnapshot.database.name} (${operations.length})`;
-      void attachModelEvidence(markdown, label);
-      setEvidenceNotice(bt("model.migrationEvidenceAttached", { number: activeTask.externalRef.number }));
+      const targetNumber = activeTask.externalRef.number;
+      try {
+        await attachModelEvidence(markdown, label);
+        if (!mountedRef.current) return;
+        setEvidenceNotice(bt("model.migrationEvidenceAttached", { number: targetNumber }));
+      } catch {
+        if (!mountedRef.current) return;
+        setEvidenceNotice(bt("codeReview.tasks.evidenceAttachFailed"));
+      }
     } else {
+      if (!mountedRef.current) return;
       setEvidenceNotice(bt("model.migrationEvidenceCopied"));
     }
     evidenceTimerRef.current = window.setTimeout(() => {
-      setEvidenceNotice(null);
+      if (mountedRef.current) setEvidenceNotice(null);
     }, 3000);
   }
 
@@ -175,7 +197,7 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
           <h2>{operations.length} {bt(operations.length === 1 ? "business.structuralChange" : "business.structuralChanges")}</h2>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <Button size="small" variant="ghost" onClick={handleExportMigrationEvidence}>
+            <Button size="small" variant="ghost" onClick={() => void handleExportMigrationEvidence()}>
               {activeTask?.externalRef
                 ? bt("model.attachMigrationEvidence", { number: activeTask.externalRef.number })
                 : bt("model.copyMigrationEvidence")}

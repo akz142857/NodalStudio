@@ -5,9 +5,11 @@ import type { PreflightReport } from "../../preflight/schema-preflight";
 import {
   buildModelMigrationEvidenceMarkdown,
   buildTaskBriefPrompt,
+  commentSelectionKey,
   composeDraftPrBody,
   composePrReviewSummaryMarkdown,
   defaultSelectedCommentIds,
+  defaultSelectedCommentKeys,
   suggestTaskBranchName,
 } from "./github-evidence";
 import { githubExternalKey, parseGitHubUrl } from "./github-url";
@@ -128,6 +130,52 @@ describe("defaultSelectedCommentIds", () => {
     ];
 
     expect(defaultSelectedCommentIds(comments)).toEqual([10, 11, 12]);
+  });
+
+  it("uses composite issue/review comment keys so identical numeric IDs never collide", () => {
+    const issueComment = makeComment({
+      id: 500,
+      author: "alice",
+      authorAssociation: "MEMBER",
+      body: "Issue comment body",
+      isReviewComment: false,
+    });
+    const reviewComment = makeComment({
+      id: 500,
+      author: "bob",
+      authorAssociation: "MEMBER",
+      body: "Review comment body",
+      path: "src/app.ts",
+      line: 22,
+      isReviewComment: true,
+    });
+
+    expect(commentSelectionKey(issueComment)).toBe("issue:500");
+    expect(commentSelectionKey(reviewComment)).toBe("review:500");
+    expect(defaultSelectedCommentKeys([issueComment, reviewComment])).toEqual([
+      "issue:500",
+      "review:500",
+    ]);
+
+    const detail: GitHubTaskDetail = {
+      item: makeTaskItem({ kind: "pr", number: 77 }),
+      body: "PR body",
+      hasHiddenHtmlComments: false,
+      comments: [issueComment, reviewComment],
+      checks: [],
+      linkedPrs: [],
+      fetchedAt: "2026-12-06T02:00:00Z",
+      fromCache: false,
+    };
+
+    const prompt = buildTaskBriefPrompt({
+      detail,
+      selectedCommentKeys: ["review:500"],
+      mode: "review",
+    });
+
+    expect(prompt).toContain("Review comment body");
+    expect(prompt).not.toContain("Issue comment body");
   });
 });
 

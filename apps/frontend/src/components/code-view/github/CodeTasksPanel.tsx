@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
 import { useI18n } from "../../../i18n";
 import {
   codeReviewListGitRemotes,
   GITHUB_ACCOUNTS_CHANGED_EVENT,
+  githubDetectGhAccounts,
   githubGetRepoBinding,
   githubGetTaskDetail,
   githubListAccounts,
   githubListManagedWorktrees,
   githubListTasks,
   githubSetRepoBinding,
+  notifyGitHubAccountsChanged,
   parseGitHubError,
   type GitHubAccountSummary,
   type GitHubManagedWorktreeRecord,
@@ -31,6 +33,7 @@ export interface CodeTasksPanelProps {
   projectId?: string;
   repoKey?: string;
   offlineMode?: boolean;
+  isMasBuild?: boolean;
   selectedTaskRef?: { kind: GitHubTaskKind; number: number; host: string; owner: string; repo: string } | null;
   pendingUrlRef?: ParsedGitHubUrl | null;
   onConsumePendingUrl?: () => void;
@@ -43,6 +46,7 @@ export interface CodeTasksPanelProps {
 type PrimaryTab = "needs_action" | "issues" | "pulls";
 type IssuesSubFilter = "assigned" | "issues";
 type PullsSubFilter = "review_requested" | "my_prs" | "pulls";
+type TaskStateFilter = "open" | "closed" | "all";
 
 function isValidTaskFilter(value: string | null | undefined): value is GitHubTaskFilter {
   return (
@@ -69,14 +73,17 @@ function iconStateForItem(item: GitHubTaskItem): "open" | "closed" | "merged" | 
   return "open";
 }
 
-function normalizeCheckTone(checkState: string | null): "success" | "failure" | "pending" | null {
+function normalizeCheckTone(checkState: string | null): "success" | "failure" | "pending" | "unknown" | null {
   if (!checkState) return null;
   const lower = checkState.toLowerCase();
-  if (lower === "success" || lower === "passed" || lower === "neutral") return "success";
+  if (lower === "success" || lower === "passed" || lower === "neutral" || lower === "skipped") return "success";
   if (lower === "failure" || lower === "error" || lower === "failed" || lower === "timed_out" || lower === "cancelled") {
     return "failure";
   }
-  return "pending";
+  if (lower === "pending" || lower === "in_progress" || lower === "queued" || lower === "waiting") {
+    return "pending";
+  }
+  return "unknown";
 }
 
 function fallbackItemFromParsedUrl(parsed: ParsedGitHubUrl): GitHubTaskItem {
@@ -106,17 +113,18 @@ function fallbackItemFromParsedUrl(parsed: ParsedGitHubUrl): GitHubTaskItem {
   };
 }
 
-function formatShortTime(iso: string | null): string {
+function formatShortTime(iso: string | null, locale: string): string {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 }
 
 export function CodeTasksPanel({
   projectId,
   repoKey,
   offlineMode = false,
+  isMasBuild = false,
   selectedTaskRef,
   pendingUrlRef,
   onConsumePendingUrl,
@@ -125,7 +133,10 @@ export function CodeTasksPanel({
   onCleanWorktree,
   onOpenExternalUrl,
 }: CodeTasksPanelProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const baseId = useId();
+  const tabPanelId = `${baseId}-tabpanel`;
+  const tabIdFor = (tab: PrimaryTab) => `${baseId}-tab-${tab}`;
 
   const [remotes, setRemotes] = useState<GitRemoteInfo[]>([]);
   const [remotesLoaded, setRemotesLoaded] = useState(false);
@@ -141,6 +152,7 @@ export function CodeTasksPanel({
   const [issuesSubFilter, setIssuesSubFilter] = useState<IssuesSubFilter>("assigned");
   const [pullsSubFilter, setPullsSubFilter] = useState<PullsSubFilter>("review_requested");
   const [activeFilter, setActiveFilter] = useState<GitHubTaskFilter>("needs_action");
+  const [stateFilter, setStateFilter] = useState<TaskStateFilter>("open");
   const userChangedFilterRef = useRef(false);
 
   const [searchText, setSearchText] = useState("");
@@ -157,7 +169,36 @@ export function CodeTasksPanel({
   const [error, setError] = useState<ParsedGitHubError | null>(null);
 
   const requestSeqRef = useRef(0);
+  const bindingSeqRef = useRef(0);
+  const openUrlSeqRef = useRef(0);
+  const accountsEventSeqRef = useRef(0);
+  const agentEventSeqRef = useRef(0);
+  const ghAutoDetectAttemptedRef = useRef(false);
+  const mountedRef = useRef(true);
   const lastConsumedPendingUrlRef = useRef<string | null>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const repoIdentityKey = `${projectId ?? ""}|${repoKey ?? ""}`;
+  const [prevRepoIdentityKey, setPrevRepoIdentityKey] = useState(repoIdentityKey);
+  if (prevRepoIdentityKey !== repoIdentityKey) {
+    setPrevRepoIdentityKey(repoIdentityKey);
+    setRemotesLoaded(false);
+    setBindingLoaded(false);
+    setItems([]);
+    setPage(1);
+    setHasNextPage(false);
+    setNextPage(null);
+    setLoading(false);
+    setLoadingMore(false);
+    setError(null);
+  }
 
   const openExternal = useCallback(
     (url: string) => {
@@ -174,14 +215,33 @@ export function CodeTasksPanel({
   useEffect(() => {
     let active = true;
     userChangedFilterRef.current = false;
-    void Promise.all([
-      projectId ? codeReviewListGitRemotes(projectId).catch(() => [] as GitRemoteInfo[]) : Promise.resolve([] as GitRemoteInfo[]),
-      githubListAccounts().catch(() => [] as GitHubAccountSummary[]),
-      repoKey ? githubGetRepoBinding(repoKey).catch(() => null) : Promise.resolve(null),
-      repoKey ? listAgentTasks(repoKey).catch(() => [] as AgentTaskRecord[]) : Promise.resolve([] as AgentTaskRecord[]),
-      repoKey ? githubListManagedWorktrees(repoKey).catch(() => [] as GitHubManagedWorktreeRecord[]) : Promise.resolve([] as GitHubManagedWorktreeRecord[]),
-    ]).then(([rawRemotes, loadedAccounts, loadedBinding, loadedTasks, loadedWorktrees]) => {
+    void (async () => {
+      const [rawRemotes, initialAccounts, loadedBinding, loadedTasks, loadedWorktrees] = await Promise.all([
+        projectId ? codeReviewListGitRemotes(projectId).catch(() => [] as GitRemoteInfo[]) : Promise.resolve([] as GitRemoteInfo[]),
+        githubListAccounts().catch(() => [] as GitHubAccountSummary[]),
+        repoKey ? githubGetRepoBinding(repoKey).catch(() => null) : Promise.resolve(null),
+        repoKey ? listAgentTasks(repoKey).catch(() => [] as AgentTaskRecord[]) : Promise.resolve([] as AgentTaskRecord[]),
+        repoKey ? githubListManagedWorktrees(repoKey).catch(() => [] as GitHubManagedWorktreeRecord[]) : Promise.resolve([] as GitHubManagedWorktreeRecord[]),
+      ]);
       if (!active) return;
+
+      let loadedAccounts = initialAccounts;
+      if (loadedAccounts.length === 0 && !isMasBuild && !ghAutoDetectAttemptedRef.current) {
+        ghAutoDetectAttemptedRef.current = true;
+        try {
+          const detected = await githubDetectGhAccounts();
+          if (!active) return;
+          if (detected.length > 0) {
+            const refreshed = await githubListAccounts().catch(() => detected);
+            if (!active) return;
+            loadedAccounts = refreshed.length > 0 ? refreshed : detected;
+            notifyGitHubAccountsChanged();
+          }
+        } catch {
+          // Non-fatal: fall back to Connect GitHub empty state.
+        }
+      }
+
       const githubRemotes = rawRemotes.filter(
         (remote) => remote.isGithubLike && Boolean(remote.host) && Boolean(remote.owner) && Boolean(remote.repo),
       );
@@ -221,27 +281,39 @@ export function CodeTasksPanel({
           setPullsSubFilter(savedFilter);
         }
       }
-    });
+    })();
     return () => {
       active = false;
     };
-  }, [projectId, repoKey]);
+  }, [projectId, repoKey, isMasBuild]);
 
   useEffect(() => {
+    let active = true;
     const handleAccountsChanged = () => {
-      void githubListAccounts()
-        .then((loaded) => {
-          setAccounts(loaded);
+      const seq = ++accountsEventSeqRef.current;
+      void Promise.all([
+        githubListAccounts().catch(() => null),
+        repoKey ? githubGetRepoBinding(repoKey).catch(() => undefined) : Promise.resolve(undefined),
+      ]).then(([loadedAccounts, reloadedBinding]) => {
+        if (!active || seq !== accountsEventSeqRef.current) return;
+        if (loadedAccounts !== null) {
+          setAccounts(loadedAccounts);
           setAccountsLoaded(true);
-        })
-        .catch(() => {});
+        }
+        if (reloadedBinding !== undefined) {
+          setBinding(reloadedBinding);
+          setBindingLoaded(true);
+        }
+      });
     };
     const handleAgentRecordsChanged = () => {
       if (!repoKey) return;
+      const seq = ++agentEventSeqRef.current;
       void Promise.all([
         listAgentTasks(repoKey).catch(() => [] as AgentTaskRecord[]),
         githubListManagedWorktrees(repoKey).catch(() => [] as GitHubManagedWorktreeRecord[]),
       ]).then(([tasks, worktrees]) => {
+        if (!active || seq !== agentEventSeqRef.current) return;
         setLocalTasks(tasks);
         setManagedWorktrees(worktrees);
       });
@@ -249,6 +321,7 @@ export function CodeTasksPanel({
     window.addEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, handleAccountsChanged);
     window.addEventListener(AGENT_RECORDS_CHANGED_EVENT, handleAgentRecordsChanged);
     return () => {
+      active = false;
       window.removeEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, handleAccountsChanged);
       window.removeEventListener(AGENT_RECORDS_CHANGED_EVENT, handleAgentRecordsChanged);
     };
@@ -264,6 +337,7 @@ export function CodeTasksPanel({
   const persistBinding = useCallback(
     async (overrides: Partial<GitHubRepoBinding>) => {
       if (!repoKey || !activeRemote?.host || !activeRemote.owner || !activeRemote.repo) return;
+      const seq = ++bindingSeqRef.current;
       const next: GitHubRepoBinding = {
         repoKey,
         host: overrides.host ?? activeRemote.host,
@@ -278,6 +352,7 @@ export function CodeTasksPanel({
       setBinding(next);
       try {
         const saved = await githubSetRepoBinding(next);
+        if (!mountedRef.current || seq !== bindingSeqRef.current) return;
         setBinding(saved);
       } catch {
         // Keep optimistic state if binding persistence fails transiently.
@@ -295,6 +370,41 @@ export function CodeTasksPanel({
     }, trimmed ? 250 : 0);
     return () => window.clearTimeout(timer);
   }, [searchText]);
+
+  const readyToFetch = remotesLoaded && accountsLoaded && bindingLoaded;
+  const canFetchList = Boolean(
+    readyToFetch &&
+      !offlineMode &&
+      activeRemote?.host &&
+      activeRemote.owner &&
+      activeRemote.repo &&
+      accounts.length > 0,
+  );
+  const fetchParamsKey = readyToFetch
+    ? [
+        canFetchList ? "1" : "0",
+        activeRemote?.host ?? "",
+        activeRemote?.owner ?? "",
+        activeRemote?.repo ?? "",
+        effectiveAccountId ?? "",
+        activeFilter,
+        stateFilter,
+        debouncedQuery,
+      ].join("|")
+    : "pending";
+  const [prevFetchParamsKey, setPrevFetchParamsKey] = useState(fetchParamsKey);
+  if (prevFetchParamsKey !== fetchParamsKey) {
+    setPrevFetchParamsKey(fetchParamsKey);
+    if (readyToFetch) {
+      setItems([]);
+      setPage(1);
+      setHasNextPage(false);
+      setNextPage(null);
+      setLoadingMore(false);
+      setError(null);
+      setLoading(canFetchList);
+    }
+  }
 
   const fetchTasks = useCallback(
     async (options: { pageNum: number; append: boolean; forceRefresh?: boolean }) => {
@@ -315,12 +425,12 @@ export function CodeTasksPanel({
           repo: activeRemote.repo,
           accountId: effectiveAccountId,
           filter: activeFilter,
-          state: "open",
+          state: stateFilter,
           query: debouncedQuery || null,
           page: options.pageNum,
           forceRefresh: options.forceRefresh,
         });
-        if (seq !== requestSeqRef.current) return;
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setItems((prev) => {
           if (!options.append) return response.items;
           const seen = new Set(prev.map((it) => `${it.kind}:${it.number}`));
@@ -341,24 +451,24 @@ export function CodeTasksPanel({
         setFromCache(response.fromCache);
         setError(null);
       } catch (err) {
-        if (seq !== requestSeqRef.current) return;
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setError(parseGitHubError(err));
       } finally {
-        if (seq === requestSeqRef.current) {
+        if (mountedRef.current && seq === requestSeqRef.current) {
           setLoading(false);
           setLoadingMore(false);
         }
       }
     },
-    [offlineMode, activeRemote, accounts.length, effectiveAccountId, activeFilter, debouncedQuery],
+    [offlineMode, activeRemote, accounts.length, effectiveAccountId, activeFilter, stateFilter, debouncedQuery],
   );
 
   useEffect(() => {
-    if (!remotesLoaded || !accountsLoaded || !bindingLoaded) return;
-    if (offlineMode || !activeRemote?.host || !activeRemote.owner || !activeRemote.repo || accounts.length === 0) {
+    if (!readyToFetch) return;
+    const seq = ++requestSeqRef.current;
+    if (!canFetchList || !activeRemote?.host || !activeRemote.owner || !activeRemote.repo) {
       return;
     }
-    const seq = ++requestSeqRef.current;
     let active = true;
     void githubListTasks({
       host: activeRemote.host,
@@ -366,7 +476,7 @@ export function CodeTasksPanel({
       repo: activeRemote.repo,
       accountId: effectiveAccountId,
       filter: activeFilter,
-      state: "open",
+      state: stateFilter,
       query: debouncedQuery || null,
       page: 1,
       forceRefresh: false,
@@ -391,19 +501,27 @@ export function CodeTasksPanel({
       active = false;
     };
   }, [
-    remotesLoaded,
-    accountsLoaded,
-    bindingLoaded,
-    offlineMode,
+    readyToFetch,
+    canFetchList,
     activeRemote,
-    accounts.length,
     effectiveAccountId,
     activeFilter,
+    stateFilter,
     debouncedQuery,
   ]);
 
   const openParsedUrl = useCallback(
     async (parsed: ParsedGitHubUrl) => {
+      const seq = ++openUrlSeqRef.current;
+      const isRepoMatched = remotes.some(
+        (r) =>
+          r.host?.toLowerCase() === parsed.host.toLowerCase() &&
+          r.owner?.toLowerCase() === parsed.owner.toLowerCase() &&
+          r.repo?.toLowerCase() === parsed.repo.toLowerCase(),
+      );
+      const targetBinding = isRepoMatched ? binding : null;
+      const targetAccountId = isRepoMatched ? effectiveAccountId : null;
+
       const existing = items.find(
         (it) =>
           it.kind === parsed.kind &&
@@ -413,7 +531,7 @@ export function CodeTasksPanel({
           it.repo.toLowerCase() === parsed.repo.toLowerCase(),
       );
       if (existing) {
-        onSelectTask(existing, binding);
+        onSelectTask(existing, targetBinding);
         return;
       }
       try {
@@ -423,18 +541,20 @@ export function CodeTasksPanel({
           repo: parsed.repo,
           kind: parsed.kind,
           number: parsed.number,
-          accountId: effectiveAccountId,
+          accountId: targetAccountId,
         });
+        if (!mountedRef.current || seq !== openUrlSeqRef.current) return;
         if (detail?.item) {
-          onSelectTask(detail.item, binding);
+          onSelectTask(detail.item, targetBinding);
           return;
         }
       } catch {
         // Fall through to synthesized item so detail pane can open and surface any auth/fetch state.
       }
-      onSelectTask(fallbackItemFromParsedUrl(parsed), binding);
+      if (!mountedRef.current || seq !== openUrlSeqRef.current) return;
+      onSelectTask(fallbackItemFromParsedUrl(parsed), targetBinding);
     },
-    [items, binding, effectiveAccountId, onSelectTask],
+    [remotes, items, binding, effectiveAccountId, onSelectTask],
   );
 
   // Handle externally queued pendingUrlRef (e.g. from global command bar).
@@ -443,11 +563,12 @@ export function CodeTasksPanel({
       lastConsumedPendingUrlRef.current = null;
       return;
     }
+    if (!bindingLoaded || !accountsLoaded || !remotesLoaded) return;
     if (lastConsumedPendingUrlRef.current === pendingUrlRef.url) return;
     lastConsumedPendingUrlRef.current = pendingUrlRef.url;
     void openParsedUrl(pendingUrlRef);
     onConsumePendingUrl?.();
-  }, [pendingUrlRef, openParsedUrl, onConsumePendingUrl]);
+  }, [pendingUrlRef, bindingLoaded, accountsLoaded, remotesLoaded, openParsedUrl, onConsumePendingUrl]);
 
   const localTaskKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -533,12 +654,46 @@ export function CodeTasksPanel({
   const isNotConnected = accountsLoaded && (accounts.length === 0 || error?.code === "unauthenticated");
   const isNoRemote = remotesLoaded && remotes.length === 0;
   const isSoloEmpty =
+    readyToFetch &&
     !loading &&
     !error &&
     items.length === 0 &&
+    !hasNextPage &&
     page === 1 &&
     !debouncedQuery &&
+    stateFilter === "open" &&
     (activeFilter === "needs_action" || activeFilter === "assigned");
+
+  const primaryTabs: ReadonlyArray<{ tab: PrimaryTab; filter: GitHubTaskFilter; label: string }> = [
+    { tab: "needs_action", filter: "needs_action", label: t("codeReview.tasks.filterNeedsAction") },
+    { tab: "issues", filter: issuesSubFilter, label: t("codeReview.tasks.filterIssues") },
+    { tab: "pulls", filter: pullsSubFilter, label: t("codeReview.tasks.filterPrs") },
+  ];
+
+  const handleTabsKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const { key } = event;
+    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+    const currentIndex = primaryTabs.findIndex((entry) => entry.tab === primaryTab);
+    if (currentIndex < 0) return;
+    event.preventDefault();
+    const nextIndex =
+      key === "Home"
+        ? 0
+        : key === "End"
+          ? primaryTabs.length - 1
+          : (currentIndex + (key === "ArrowRight" ? 1 : -1) + primaryTabs.length) % primaryTabs.length;
+    const nextEntry = primaryTabs[nextIndex];
+    handleSelectFilter(nextEntry.filter, nextEntry.tab);
+    const buttons = tabListRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[nextIndex]?.focus();
+  };
+
+  const checkStatusLabel = (tone: "success" | "failure" | "pending" | "unknown"): string => {
+    if (tone === "success") return t("codeReview.tasks.checkStatusPassing");
+    if (tone === "failure") return t("codeReview.tasks.checkStatusFailing");
+    if (tone === "pending") return t("codeReview.tasks.checkStatusPending");
+    return t("codeReview.tasks.checkStatusUnknown");
+  };
 
   return (
     <section className="code-tasks-panel ds-surface" aria-label={t("codeReview.tasks.title")}>
@@ -642,34 +797,52 @@ export function CodeTasksPanel({
 
       {!isNotConnected && !isNoRemote && !offlineMode && (
         <>
-          <div className="code-tasks-tabs" role="tablist" aria-label={t("codeReview.tasks.title")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={primaryTab === "needs_action"}
-              className="code-tasks-tab"
-              onClick={() => handleSelectFilter("needs_action", "needs_action")}
-            >
-              {t("codeReview.tasks.filterNeedsAction")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={primaryTab === "issues"}
-              className="code-tasks-tab"
-              onClick={() => handleSelectFilter(issuesSubFilter, "issues")}
-            >
-              {t("codeReview.tasks.filterIssues")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={primaryTab === "pulls"}
-              className="code-tasks-tab"
-              onClick={() => handleSelectFilter(pullsSubFilter, "pulls")}
-            >
-              {t("codeReview.tasks.filterPrs")}
-            </button>
+          <div
+            ref={tabListRef}
+            className="code-tasks-tabs"
+            role="tablist"
+            aria-label={t("codeReview.tasks.title")}
+            onKeyDown={handleTabsKeyDown}
+          >
+            {primaryTabs.map(({ tab, filter, label }) => {
+              const selected = primaryTab === tab;
+              return (
+                <button
+                  key={tab}
+                  id={tabIdFor(tab)}
+                  type="button"
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  aria-selected={selected}
+                  aria-controls={tabPanelId}
+                  title={label}
+                  className="code-tasks-tab"
+                  onClick={() => handleSelectFilter(filter, tab)}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="code-tasks-state-row" role="group" aria-label={t("codeReview.tasks.title")}>
+            {(
+              [
+                ["open", t("codeReview.tasks.stateOpen")],
+                ["closed", t("codeReview.tasks.stateClosed")],
+                ["all", t("codeReview.tasks.stateAll")],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="code-tasks-state-btn"
+                aria-pressed={stateFilter === value}
+                onClick={() => setStateFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
           {primaryTab === "needs_action" && activeFilter === "all" && (
@@ -745,7 +918,12 @@ export function CodeTasksPanel({
         </>
       )}
 
-      <div className="code-tasks-body">
+      <div
+        id={tabPanelId}
+        role="tabpanel"
+        aria-labelledby={tabIdFor(primaryTab)}
+        className="code-tasks-body"
+      >
         {offlineMode || error?.code === "offline" ? (
           <div className="code-tasks-banner" data-tone="warning" role="status">
             <ActionIcon name="warning" />
@@ -776,7 +954,7 @@ export function CodeTasksPanel({
           <div className="code-tasks-banner" data-tone="danger" role="alert">
             <ActionIcon name="warning" />
             <div className="code-tasks-banner-body">
-              <span>{error.message}</span>
+              <span>{error.message || t("settings.github.unexpectedError")}</span>
               <div className="code-tasks-banner-actions">
                 {error.code === "sso_required" && error.ssoUrl && (
                   <Button
@@ -798,6 +976,10 @@ export function CodeTasksPanel({
               </div>
             </div>
           </div>
+        ) : !readyToFetch || (loading && items.length === 0) ? (
+          <p role="status" className="code-tasks-status">
+            {t("navigation.loadingWorkspace")}
+          </p>
         ) : isSoloEmpty ? (
           <EmptyState
             compact
@@ -809,7 +991,7 @@ export function CodeTasksPanel({
               </Button>
             }
           />
-        ) : !loading && items.length === 0 ? (
+        ) : !loading && items.length === 0 && !hasNextPage ? (
           <EmptyState
             compact
             icon={<ActionIcon name="search" />}
@@ -817,106 +999,110 @@ export function CodeTasksPanel({
           />
         ) : (
           <>
-            <ul className="code-tasks-list">
-              {items.map((item) => {
-                const extKey = githubExternalKey(item.host, item.owner, item.repo, item.kind, item.number);
-                const hasLocalTask = localTaskKeys.has(extKey);
-                const worktree = worktreesByExternalKey.get(extKey.toLowerCase());
-                const checkTone = normalizeCheckTone(item.checkState);
-                const isSelected = Boolean(
-                  selectedTaskRef &&
-                    selectedTaskRef.kind === item.kind &&
-                    selectedTaskRef.number === item.number &&
-                    selectedTaskRef.host.toLowerCase() === item.host.toLowerCase() &&
-                    selectedTaskRef.owner.toLowerCase() === item.owner.toLowerCase() &&
-                    selectedTaskRef.repo.toLowerCase() === item.repo.toLowerCase(),
-                );
+            {items.length > 0 && (
+              <ul className="code-tasks-list">
+                {items.map((item) => {
+                  const extKey = githubExternalKey(item.host, item.owner, item.repo, item.kind, item.number);
+                  const hasLocalTask = localTaskKeys.has(extKey);
+                  const worktree = worktreesByExternalKey.get(extKey.toLowerCase());
+                  const checkTone = normalizeCheckTone(item.checkState);
+                  const checkLabel = checkTone ? checkStatusLabel(checkTone) : undefined;
+                  const linkedPrLabel =
+                    item.linkedPrNumbers.length > 0
+                      ? t("codeReview.tasks.linkedPrCount", { count: item.linkedPrNumbers.length })
+                      : undefined;
+                  const isSelected = Boolean(
+                    selectedTaskRef &&
+                      selectedTaskRef.kind === item.kind &&
+                      selectedTaskRef.number === item.number &&
+                      selectedTaskRef.host.toLowerCase() === item.host.toLowerCase() &&
+                      selectedTaskRef.owner.toLowerCase() === item.owner.toLowerCase() &&
+                      selectedTaskRef.repo.toLowerCase() === item.repo.toLowerCase(),
+                  );
 
-                return (
-                  <li key={`${item.kind}-${item.number}`}>
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      className="code-tasks-row"
-                      data-selected={isSelected || undefined}
-                      onClick={() => onSelectTask(item, binding)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          onSelectTask(item, binding);
-                        }
-                      }}
-                    >
-                      <div className="code-tasks-row-main">
-                        <span className="code-tasks-row-icon" data-state={iconStateForItem(item)}>
-                          <ActionIcon name={item.kind === "pr" ? "pullRequest" : "issueOpen"} />
-                        </span>
-                        <div className="code-tasks-row-text">
-                          <div className="code-tasks-row-title-line">
-                            <span className="code-tasks-row-number">#{item.number}</span>
-                            <span className="code-tasks-row-title">{item.title}</span>
+                  return (
+                    <li key={`${item.kind}-${item.number}`}>
+                      <div className="code-tasks-row" data-selected={isSelected || undefined}>
+                        <button
+                          type="button"
+                          className="code-tasks-row-main"
+                          aria-current={isSelected ? "true" : undefined}
+                          onClick={() => onSelectTask(item, binding)}
+                        >
+                          <span className="code-tasks-row-icon" data-state={iconStateForItem(item)}>
+                            <ActionIcon name={item.kind === "pr" ? "pullRequest" : "issueOpen"} />
+                          </span>
+                          <div className="code-tasks-row-text">
+                            <div className="code-tasks-row-title-line">
+                              <span className="code-tasks-row-number">#{item.number}</span>
+                              <span className="code-tasks-row-title">{item.title}</span>
+                            </div>
+                            <div className="code-tasks-row-meta">
+                              {item.isDraft && (
+                                <span className="code-tasks-badge">{t("codeReview.tasks.draftBadge")}</span>
+                              )}
+                              {item.state === "merged" && (
+                                <span className="code-tasks-badge" data-tone="logical">
+                                  {t("codeReview.tasks.mergedBadge")}
+                                </span>
+                              )}
+                              {item.state !== "open" && item.state !== "merged" && (
+                                <span className="code-tasks-badge" data-tone="danger">
+                                  {t("codeReview.tasks.closedBadge")}
+                                </span>
+                              )}
+                              {item.isFork && (
+                                <span className="code-tasks-badge" data-tone="warning">
+                                  {t("codeReview.tasks.forkBadge")}
+                                </span>
+                              )}
+                              {hasLocalTask && (
+                                <span className="code-tasks-badge" data-tone="accent">
+                                  {t("codeReview.tasks.localActive")}
+                                </span>
+                              )}
+                              {checkTone && checkLabel && (
+                                <span
+                                  className="code-tasks-check-dot"
+                                  role="img"
+                                  data-check={checkTone === "unknown" ? undefined : checkTone}
+                                  title={checkLabel}
+                                  aria-label={checkLabel}
+                                />
+                              )}
+                              {item.linkedPrNumbers.length > 0 && linkedPrLabel && (
+                                <span
+                                  className="code-tasks-badge"
+                                  title={linkedPrLabel}
+                                  aria-label={linkedPrLabel}
+                                >
+                                  <ActionIcon name="pullRequest" />
+                                  {item.linkedPrNumbers.length}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <div className="code-tasks-row-meta">
-                            {item.isDraft && (
-                              <span className="code-tasks-badge">{t("codeReview.tasks.draftBadge")}</span>
-                            )}
-                            {item.state === "merged" && (
-                              <span className="code-tasks-badge" data-tone="logical">
-                                {t("codeReview.tasks.mergedBadge")}
-                              </span>
-                            )}
-                            {item.state !== "open" && item.state !== "merged" && (
-                              <span className="code-tasks-badge" data-tone="danger">
-                                {t("codeReview.tasks.closedBadge")}
-                              </span>
-                            )}
-                            {item.isFork && (
-                              <span className="code-tasks-badge" data-tone="warning">
-                                {t("codeReview.tasks.forkBadge")}
-                              </span>
-                            )}
-                            {hasLocalTask && (
-                              <span className="code-tasks-badge" data-tone="accent">
-                                {t("codeReview.tasks.localActive")}
-                              </span>
-                            )}
-                            {checkTone && (
-                              <span
-                                className="code-tasks-check-dot"
-                                data-check={checkTone}
-                                title={item.checkState ?? undefined}
-                                aria-label={item.checkState ?? undefined}
-                              />
-                            )}
-                            {item.linkedPrNumbers.length > 0 && (
-                              <span className="code-tasks-badge">
-                                <ActionIcon name="pullRequest" />
-                                {item.linkedPrNumbers.length}
-                              </span>
-                            )}
+                        </button>
+                        {item.state !== "open" && worktree && onCleanWorktree && (
+                          <div className="code-tasks-row-footer">
+                            <Button
+                              size="small"
+                              variant="ghost"
+                              onClick={() => {
+                                onCleanWorktree(worktree.worktreePath, `#${item.number} ${item.title}`);
+                              }}
+                            >
+                              <ActionIcon name="trash" />
+                              <span>{t("codeReview.tasks.cleanWorktree")}</span>
+                            </Button>
                           </div>
-                        </div>
+                        )}
                       </div>
-                      {item.state !== "open" && worktree && onCleanWorktree && (
-                        <div className="code-tasks-row-footer">
-                          <Button
-                            size="small"
-                            variant="ghost"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onCleanWorktree(worktree.worktreePath, `#${item.number} ${item.title}`);
-                            }}
-                          >
-                            <ActionIcon name="trash" />
-                            <span>{t("codeReview.tasks.cleanWorktree")}</span>
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
 
             {hasNextPage && nextPage !== null && (
               <div className="code-tasks-load-more">
@@ -939,8 +1125,8 @@ export function CodeTasksPanel({
         <footer className="code-tasks-footer-meta">
           <span>
             {fromCache
-              ? t("codeReview.tasks.cachedAt", { time: formatShortTime(fetchedAt) })
-              : t("codeReview.tasks.updatedAt", { time: formatShortTime(fetchedAt) })}
+              ? t("codeReview.tasks.cachedAt", { time: formatShortTime(fetchedAt, locale) })
+              : t("codeReview.tasks.updatedAt", { time: formatShortTime(fetchedAt, locale) })}
           </span>
         </footer>
       )}

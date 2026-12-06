@@ -14,7 +14,8 @@ import { ActionIcon } from "../../ActionIcon";
 import {
   buildTaskBriefPrompt,
   classifyAuthorAssociation,
-  defaultSelectedCommentIds,
+  commentSelectionKey,
+  defaultSelectedCommentKeys,
   isTrustedCommenter,
 } from "../../github/github-evidence";
 import type { AgentTaskRecord } from "../agents/agent-types";
@@ -25,28 +26,36 @@ export interface CodeTaskDetailProps {
   repoKey?: string;
   item: GitHubTaskItem;
   accountId?: string | null;
+  isRepoMatched?: boolean;
+  reviewPrBusy?: boolean;
   existingLocalTask?: AgentTaskRecord | null;
   managedWorktree?: GitHubManagedWorktreeRecord | null;
   onBackToFiles: () => void;
   onStartWork: (detail: GitHubTaskDetail) => void;
   onContinueWork: (task: AgentTaskRecord, detail: GitHubTaskDetail) => void;
-  onReviewPrInCode: (detail: GitHubTaskDetail) => void;
+  onReviewPrInCode: (detail: GitHubTaskDetail) => void | Promise<void>;
   onSendToAgent: (prompt: string, mode: "develop" | "review", detail: GitHubTaskDetail) => void;
   onOpenDraftPr: (detail: GitHubTaskDetail) => void;
   onOpenReviewSummary: (detail: GitHubTaskDetail) => void;
   onCleanWorktree: (worktreePath: string) => void;
+  onOpenFileAtLine?: (path: string, line?: number | null) => void;
+  onOpenFolder?: () => void;
   onOpenExternalUrl?: (url: string) => void;
 }
 
-function checkDotTone(check: GitHubCheckItem): "success" | "failure" | "pending" {
-  const value = (check.conclusion ?? check.status).toLowerCase();
+function checkDotTone(check: GitHubCheckItem): "success" | "failure" | "pending" | "unknown" {
+  const value = (check.conclusion ?? check.status ?? "").toLowerCase();
+  if (!value) return "unknown";
   if (value === "success" || value === "passed" || value === "neutral" || value === "skipped") {
     return "success";
   }
   if (value === "failure" || value === "error" || value === "timed_out" || value === "cancelled" || value === "action_required") {
     return "failure";
   }
-  return "pending";
+  if (value === "queued" || value === "in_progress" || value === "pending" || value === "waiting" || value === "requested") {
+    return "pending";
+  }
+  return "unknown";
 }
 
 function stateBadgeTone(item: GitHubTaskItem): "positive" | "logical" | "danger" | undefined {
@@ -56,10 +65,10 @@ function stateBadgeTone(item: GitHubTaskItem): "positive" | "logical" | "danger"
   return "positive";
 }
 
-function formatDateTime(iso: string): string {
+function formatDateTime(iso: string, locale: string): string {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString([], {
+  return parsed.toLocaleString(locale, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -70,6 +79,8 @@ function formatDateTime(iso: string): string {
 export function CodeTaskDetail({
   item,
   accountId = null,
+  isRepoMatched = true,
+  reviewPrBusy = false,
   existingLocalTask = null,
   managedWorktree = null,
   onBackToFiles,
@@ -80,14 +91,33 @@ export function CodeTaskDetail({
   onOpenDraftPr,
   onOpenReviewSummary,
   onCleanWorktree,
+  onOpenFileAtLine,
+  onOpenFolder,
   onOpenExternalUrl,
 }: CodeTaskDetailProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const detailIdentityKey = `${item.host.toLowerCase()}|${item.owner.toLowerCase()}|${item.repo.toLowerCase()}|${item.kind}|${item.number}|${accountId ?? ""}`;
+  const [prevIdentityKey, setPrevIdentityKey] = useState(detailIdentityKey);
   const [detail, setDetail] = useState<GitHubTaskDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
-  const [selectedCommentIds, setSelectedCommentIds] = useState<Set<number>>(() => new Set());
+  const [selectedCommentKeys, setSelectedCommentKeys] = useState<Set<string>>(() => new Set());
   const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  if (prevIdentityKey !== detailIdentityKey) {
+    setPrevIdentityKey(detailIdentityKey);
+    setLoading(true);
+    setError(null);
+    setSelectedCommentKeys(new Set());
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const openExternal = useCallback(
     (url: string) => {
@@ -117,7 +147,7 @@ export function CodeTaskDetail({
         });
         if (seq !== requestSeqRef.current) return;
         setDetail(fetched);
-        setSelectedCommentIds(new Set(defaultSelectedCommentIds(fetched.comments)));
+        setSelectedCommentKeys(new Set(defaultSelectedCommentKeys(fetched.comments)));
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         setError(parseGitHubError(err));
@@ -145,7 +175,7 @@ export function CodeTaskDetail({
       .then((fetched) => {
         if (!active || seq !== requestSeqRef.current) return;
         setDetail(fetched);
-        setSelectedCommentIds(new Set(defaultSelectedCommentIds(fetched.comments)));
+        setSelectedCommentKeys(new Set(defaultSelectedCommentKeys(fetched.comments)));
         setError(null);
         setLoading(false);
       })
@@ -178,27 +208,42 @@ export function CodeTaskDetail({
     existingLocalTask?.externalRef?.linkedPrNumber || (currentDetail && currentDetail.linkedPrs.length > 0),
   );
 
-  const toggleCommentSelection = (commentId: number) => {
-    setSelectedCommentIds((prev) => {
+  const toggleCommentSelection = (commentKey: string) => {
+    setSelectedCommentKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(commentId)) {
-        next.delete(commentId);
+      if (next.has(commentKey)) {
+        next.delete(commentKey);
       } else {
-        next.add(commentId);
+        next.add(commentKey);
       }
       return next;
     });
   };
 
   const handleSendToAgent = (mode: "develop" | "review") => {
-    if (!currentDetail) return;
+    if (!currentDetail || !isRepoMatched) return;
     const prompt = buildTaskBriefPrompt({
       detail: currentDetail,
-      selectedCommentIds: [...selectedCommentIds],
+      selectedCommentKeys: [...selectedCommentKeys],
       mode,
       attachedEvidence: existingLocalTask?.attachedEvidence ?? null,
     });
     onSendToAgent(prompt, mode, currentDetail);
+  };
+
+  const handlePullLatest = async () => {
+    if (!currentDetail || !isRepoMatched || reviewPrBusy) return;
+    await Promise.resolve(onReviewPrInCode(currentDetail));
+    if (mountedRef.current) {
+      void loadDetail(true);
+    }
+  };
+
+  const checkStatusLabel = (tone: "success" | "failure" | "pending" | "unknown"): string => {
+    if (tone === "success") return t("codeReview.tasks.checkStatusPassing");
+    if (tone === "failure") return t("codeReview.tasks.checkStatusFailing");
+    if (tone === "pending") return t("codeReview.tasks.checkStatusPending");
+    return t("codeReview.tasks.checkStatusUnknown");
   };
 
   const roleLabel = (association: string): string => {
@@ -219,7 +264,13 @@ export function CodeTaskDetail({
   return (
     <section className="code-task-detail ds-surface" aria-label={`#${activeItem.number} ${activeItem.title}`}>
       <header className="code-task-detail-topbar">
-        <Button size="small" variant="ghost" onClick={onBackToFiles}>
+        <Button
+          size="small"
+          variant="ghost"
+          aria-label={t("codeReview.tasks.backToList")}
+          title={t("codeReview.tasks.backToList")}
+          onClick={onBackToFiles}
+        >
           <ActionIcon name="chevronLeft" />
           <span>{t("codeReview.tasks.backToFiles")}</span>
         </Button>
@@ -292,6 +343,33 @@ export function CodeTaskDetail({
           </div>
         </div>
 
+        {!isRepoMatched && (
+          <div className="code-tasks-banner" data-tone="warning" role="status">
+            <ActionIcon name="warning" />
+            <div className="code-tasks-banner-body">
+              <strong>
+                {t("codeReview.tasks.noLocalMatchTitle", {
+                  owner: activeItem.owner,
+                  repo: activeItem.repo,
+                })}
+              </strong>
+              <span>{t("codeReview.tasks.noLocalMatchBody")}</span>
+              <div className="code-tasks-banner-actions">
+                <Button size="small" variant="primary" onClick={() => openExternal(activeItem.url)}>
+                  <ActionIcon name="externalLink" />
+                  <span>{t("codeReview.tasks.openOnGitHub")}</span>
+                </Button>
+                {onOpenFolder && (
+                  <Button size="small" onClick={onOpenFolder}>
+                    <ActionIcon name="folderOpen" />
+                    <span>{t("codeReview.tasks.openFolderAction")}</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {hasHeadDrift && localHeadSha && remoteHeadSha && (
           <div className="code-tasks-banner" data-tone="warning" role="status">
             <ActionIcon name="warning" />
@@ -302,6 +380,22 @@ export function CodeTaskDetail({
                   localSha: localHeadSha.slice(0, 7),
                 })}
               </span>
+              {isRepoMatched && currentDetail && activeItem.kind === "pr" && (
+                <div className="code-tasks-banner-actions">
+                  <Button
+                    size="small"
+                    variant="primary"
+                    busy={reviewPrBusy}
+                    disabled={reviewPrBusy}
+                    onClick={() => {
+                      void handlePullLatest();
+                    }}
+                  >
+                    <ActionIcon name="refresh" />
+                    <span>{t("codeReview.tasks.pullLatestPr")}</span>
+                  </Button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -310,7 +404,7 @@ export function CodeTaskDetail({
           <div className="code-tasks-banner" data-tone="danger" role="alert">
             <ActionIcon name="warning" />
             <div className="code-tasks-banner-body">
-              <span>{error.message}</span>
+              <span>{error.message || t("settings.github.unexpectedError")}</span>
               <div className="code-tasks-banner-actions">
                 {error.code === "sso_required" && error.ssoUrl && (
                   <Button variant="primary" size="small" onClick={() => openExternal(error.ssoUrl!)}>
@@ -332,55 +426,65 @@ export function CodeTaskDetail({
 
         {currentDetail && (
           <>
-            <div className="code-task-detail-actions">
-              {currentDetail.item.kind === "issue" ? (
-                <>
-                  {existingLocalTask ? (
-                    <Button variant="primary" size="small" onClick={() => onContinueWork(existingLocalTask, currentDetail)}>
-                      <ActionIcon name="git" />
-                      <span>{t("codeReview.tasks.continueWork")}</span>
+            {isRepoMatched && (
+              <div className="code-task-detail-actions">
+                {currentDetail.item.kind === "issue" ? (
+                  <>
+                    {existingLocalTask ? (
+                      <Button variant="primary" size="small" onClick={() => onContinueWork(existingLocalTask, currentDetail)}>
+                        <ActionIcon name="git" />
+                        <span>{t("codeReview.tasks.continueWork")}</span>
+                      </Button>
+                    ) : (
+                      <Button variant="primary" size="small" onClick={() => onStartWork(currentDetail)}>
+                        <ActionIcon name="git" />
+                        <span>{t("codeReview.tasks.startWork")}</span>
+                      </Button>
+                    )}
+                    <Button size="small" onClick={() => handleSendToAgent("develop")}>
+                      <ActionIcon name="ai" />
+                      <span>{t("codeReview.tasks.sendToAgent")}</span>
                     </Button>
-                  ) : (
-                    <Button variant="primary" size="small" onClick={() => onStartWork(currentDetail)}>
-                      <ActionIcon name="git" />
-                      <span>{t("codeReview.tasks.startWork")}</span>
-                    </Button>
-                  )}
-                  <Button size="small" onClick={() => handleSendToAgent("develop")}>
-                    <ActionIcon name="ai" />
-                    <span>{t("codeReview.tasks.sendToAgent")}</span>
-                  </Button>
-                  {existingLocalTask && !hasLinkedPr && (
-                    <Button size="small" onClick={() => onOpenDraftPr(currentDetail)}>
+                    {existingLocalTask && !hasLinkedPr && (
+                      <Button size="small" onClick={() => onOpenDraftPr(currentDetail)}>
+                        <ActionIcon name="pullRequest" />
+                        <span>{t("codeReview.tasks.publishDraftPr")}</span>
+                      </Button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="small"
+                      busy={reviewPrBusy}
+                      disabled={reviewPrBusy}
+                      onClick={() => {
+                        void onReviewPrInCode(currentDetail);
+                      }}
+                    >
                       <ActionIcon name="pullRequest" />
-                      <span>{t("codeReview.tasks.publishDraftPr")}</span>
+                      <span>{t("codeReview.tasks.reviewInCode")}</span>
                     </Button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <Button variant="primary" size="small" onClick={() => onReviewPrInCode(currentDetail)}>
-                    <ActionIcon name="pullRequest" />
-                    <span>{t("codeReview.tasks.reviewInCode")}</span>
-                  </Button>
-                  <Button size="small" onClick={() => handleSendToAgent("review")}>
-                    <ActionIcon name="ai" />
-                    <span>{t("codeReview.tasks.reviewWithAgent")}</span>
-                  </Button>
-                  <Button size="small" onClick={() => onOpenReviewSummary(currentDetail)}>
-                    <ActionIcon name="taskCheck" />
-                    <span>{t("codeReview.tasks.exportReviewSummary")}</span>
-                  </Button>
-                </>
-              )}
+                    <Button size="small" onClick={() => handleSendToAgent("review")}>
+                      <ActionIcon name="ai" />
+                      <span>{t("codeReview.tasks.reviewWithAgent")}</span>
+                    </Button>
+                    <Button size="small" onClick={() => onOpenReviewSummary(currentDetail)}>
+                      <ActionIcon name="taskCheck" />
+                      <span>{t("codeReview.tasks.exportReviewSummary")}</span>
+                    </Button>
+                  </>
+                )}
 
-              {currentDetail.item.state !== "open" && managedWorktree && (
-                <Button size="small" variant="danger" onClick={() => onCleanWorktree(managedWorktree.worktreePath)}>
-                  <ActionIcon name="trash" />
-                  <span>{t("codeReview.tasks.cleanWorktree")}</span>
-                </Button>
-              )}
-            </div>
+                {currentDetail.item.state !== "open" && managedWorktree && (
+                  <Button size="small" variant="danger" onClick={() => onCleanWorktree(managedWorktree.worktreePath)}>
+                    <ActionIcon name="trash" />
+                    <span>{t("codeReview.tasks.cleanWorktree")}</span>
+                  </Button>
+                )}
+              </div>
+            )}
 
             <div className="code-task-detail-section">
               <h2 className="code-task-detail-section-title">{t("codeReview.tasks.taskBrief")}</h2>
@@ -401,23 +505,35 @@ export function CodeTaskDetail({
                   {t("codeReview.tasks.checks", { count: currentDetail.checks.length })}
                 </h2>
                 <ul className="code-task-checks-list">
-                  {currentDetail.checks.map((check) => (
-                    <li key={`${check.name}-${check.status}`} className="code-task-check-row">
-                      <span className="code-tasks-check-dot" data-check={checkDotTone(check)} />
-                      <span className="code-task-check-name">{check.name}</span>
-                      <span className="code-tasks-badge">{check.conclusion ?? check.status}</span>
-                      {check.detailsUrl && (
-                        <button
-                          type="button"
-                          className="code-tasks-icon-btn"
-                          aria-label={t("codeReview.tasks.openOnGitHub")}
-                          onClick={() => openExternal(check.detailsUrl!)}
-                        >
-                          <ActionIcon name="externalLink" />
-                        </button>
-                      )}
-                    </li>
-                  ))}
+                  {currentDetail.checks.map((check, idx) => {
+                    const tone = checkDotTone(check);
+                    const localizedStatus = checkStatusLabel(tone);
+                    const checkLinkLabel = t("codeReview.tasks.openCheckOnGitHub", { name: check.name });
+                    return (
+                      <li key={`${check.name}-${check.status}-${idx}`} className="code-task-check-row">
+                        <span
+                          className="code-tasks-check-dot"
+                          role="img"
+                          data-check={tone === "unknown" ? undefined : tone}
+                          aria-label={localizedStatus}
+                          title={localizedStatus}
+                        />
+                        <span className="code-task-check-name">{check.name}</span>
+                        <span className="code-tasks-badge">{localizedStatus}</span>
+                        {check.detailsUrl && (
+                          <button
+                            type="button"
+                            className="code-tasks-icon-btn"
+                            title={checkLinkLabel}
+                            aria-label={checkLinkLabel}
+                            onClick={() => openExternal(check.detailsUrl!)}
+                          >
+                            <ActionIcon name="externalLink" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}
@@ -439,7 +555,8 @@ export function CodeTaskDetail({
                       <button
                         type="button"
                         className="code-tasks-icon-btn"
-                        aria-label={t("codeReview.tasks.openOnGitHub")}
+                        title={t("codeReview.tasks.openLinkedPrOnGitHub", { number: pr.number })}
+                        aria-label={t("codeReview.tasks.openLinkedPrOnGitHub", { number: pr.number })}
                         onClick={() => openExternal(pr.url)}
                       >
                         <ActionIcon name="externalLink" />
@@ -458,10 +575,14 @@ export function CodeTaskDetail({
                 <ul className="code-task-comments-list">
                   {currentDetail.comments.map((comment) => {
                     const trusted = isTrustedCommenter(comment.authorAssociation);
-                    const checked = selectedCommentIds.has(comment.id);
+                    const commentKey = commentSelectionKey(comment);
+                    const checked = selectedCommentKeys.has(commentKey);
+                    const jumpLabel = comment.path
+                      ? t("codeReview.tasks.jumpToFileLine", { path: comment.path, line: comment.line ?? 1 })
+                      : undefined;
                     return (
                       <li
-                        key={comment.id}
+                        key={commentKey}
                         className="code-task-comment-card"
                         data-external={!trusted || undefined}
                       >
@@ -470,7 +591,7 @@ export function CodeTaskDetail({
                             <input
                               type="checkbox"
                               checked={checked}
-                              onChange={() => toggleCommentSelection(comment.id)}
+                              onChange={() => toggleCommentSelection(commentKey)}
                             />
                             <span>@{comment.author}</span>
                           </label>
@@ -478,12 +599,36 @@ export function CodeTaskDetail({
                             {roleLabel(comment.authorAssociation)}
                           </span>
                           {comment.isReviewComment && comment.path && (
-                            <span className="code-task-comment-location">
-                              {comment.path}
-                              {comment.line ? `:${comment.line}` : ""}
-                            </span>
+                            isRepoMatched && onOpenFileAtLine ? (
+                              <button
+                                type="button"
+                                className="code-task-comment-location-btn"
+                                title={jumpLabel}
+                                aria-label={jumpLabel}
+                                onClick={() => onOpenFileAtLine(comment.path!, comment.line)}
+                              >
+                                {comment.path}
+                                {comment.line ? `:${comment.line}` : ""}
+                              </button>
+                            ) : (
+                              <span className="code-task-comment-location">
+                                {comment.path}
+                                {comment.line ? `:${comment.line}` : ""}
+                              </span>
+                            )
                           )}
-                          <span className="code-task-comment-time">{formatDateTime(comment.createdAt)}</span>
+                          <span className="code-task-comment-time">{formatDateTime(comment.createdAt, locale)}</span>
+                          {comment.url && (
+                            <button
+                              type="button"
+                              className="code-tasks-icon-btn"
+                              title={t("codeReview.tasks.openCommentOnGitHub")}
+                              aria-label={t("codeReview.tasks.openCommentOnGitHub")}
+                              onClick={() => openExternal(comment.url)}
+                            >
+                              <ActionIcon name="externalLink" />
+                            </button>
+                          )}
                         </div>
                         {!trusted && (
                           <p className="code-task-comment-hint">{t("codeReview.tasks.externalCommentHint")}</p>

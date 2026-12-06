@@ -14,8 +14,9 @@ use crate::local_sqlite_cache;
 use super::{
     credentials,
     types::{
-        ERR_VALIDATION, GitHubAccountSource, GitHubAccountSummary, GitHubManagedWorktreeRecord,
-        GitHubRepoBinding, github_err, normalize_host, validate_repo_segment,
+        ERR_NETWORK, ERR_VALIDATION, GitHubAccountSource, GitHubAccountSummary,
+        GitHubManagedWorktreeRecord, GitHubRepoBinding, github_err, normalize_host,
+        validate_repo_segment,
     },
 };
 
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS github_http_cache (
     account_id TEXT NOT NULL,
     etag TEXT,
     body_json TEXT NOT NULL,
-    fetched_at TEXT NOT NULL
+    fetched_at TEXT NOT NULL,
+    next_page INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_github_http_cache_account
@@ -75,22 +77,84 @@ pub struct HttpCacheEntry {
     pub etag: Option<String>,
     pub body_json: String,
     pub fetched_at: String,
+    pub next_page: Option<u32>,
 }
 
 /// Shared Tauri-managed state for the GitHub subsystem (L1 `SQLite` cache + single HTTPS client).
 pub struct GitHubState {
     cache_path: PathBuf,
     pool: Mutex<Option<SqlitePool>>,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, String>,
 }
 
-fn build_production_http_client() -> reqwest::Client {
+fn is_allowed_redirect_target(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+        return false;
+    }
+    let (Some(prev_host), Some(next_host)) = (previous.host_str(), next.host_str()) else {
+        return false;
+    };
+    if prev_host.eq_ignore_ascii_case(next_host)
+        && previous.port_or_known_default() == next.port_or_known_default()
+    {
+        return true;
+    }
+    let github_pair = (prev_host.eq_ignore_ascii_case("api.github.com")
+        && next_host.eq_ignore_ascii_case("github.com"))
+        || (prev_host.eq_ignore_ascii_case("github.com")
+            && next_host.eq_ignore_ascii_case("api.github.com"));
+    github_pair
+        && previous.port_or_known_default() == Some(443)
+        && next.port_or_known_default() == Some(443)
+}
+
+fn github_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let Some(previous) = attempt.previous().last() else {
+            return attempt.stop();
+        };
+        if is_allowed_redirect_target(previous, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+fn build_production_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(30))
+        .redirect(github_redirect_policy())
         .user_agent(concat!("NodalStudio/", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|_| {
+            github_err(
+                ERR_NETWORK,
+                "Could not initialize the secure GitHub HTTPS client.",
+            )
+        })
+}
+
+async fn ensure_http_cache_schema(pool: &SqlitePool) -> Result<(), String> {
+    let columns = sqlx::query("PRAGMA table_info(github_http_cache)")
+        .fetch_all(pool)
+        .await
+        .map_err(|_| "Unable to inspect the local GitHub cache schema.".to_owned())?;
+    let has_next_page = columns.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .is_ok_and(|name| name.eq_ignore_ascii_case("next_page"))
+    });
+    if !has_next_page {
+        sqlx::query("ALTER TABLE github_http_cache ADD COLUMN next_page INTEGER")
+            .execute(pool)
+            .await
+            .map_err(|_| "Unable to migrate the local GitHub cache schema.".to_owned())?;
+    }
+    Ok(())
 }
 
 impl GitHubState {
@@ -108,7 +172,7 @@ impl GitHubState {
         Self {
             cache_path: cache_dir.join(GITHUB_CACHE_FILENAME),
             pool: Mutex::new(None),
-            client,
+            client: Ok(client),
         }
     }
 
@@ -119,8 +183,11 @@ impl GitHubState {
     }
 
     /// Returns the shared HTTPS `reqwest::Client`.
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.client
+    ///
+    /// # Errors
+    /// Returns a `network::...` error if the secure HTTPS client failed to initialize.
+    pub fn http_client(&self) -> Result<&reqwest::Client, String> {
+        self.client.as_ref().map_err(Clone::clone)
     }
 
     /// Lazily opens (or rebuilds on corruption) the L1 `SQLite` connection pool.
@@ -135,6 +202,7 @@ impl GitHubState {
         let pool = local_sqlite_cache::open_or_rebuild_pool(&self.cache_path, GITHUB_CACHE_SCHEMA)
             .await
             .map_err(|_| "Unable to open the local GitHub cache database.".to_owned())?;
+        ensure_http_cache_schema(&pool).await?;
         *guard = Some(pool.clone());
         Ok(pool)
     }
@@ -151,6 +219,7 @@ impl GitHubState {
         else {
             return Ok(None);
         };
+        ensure_http_cache_schema(&pool).await?;
         *guard = Some(pool.clone());
         Ok(Some(pool))
     }
@@ -383,7 +452,7 @@ impl GitHubState {
             return Ok(None);
         };
         let row = sqlx::query(
-            "SELECT etag, body_json, fetched_at
+            "SELECT etag, body_json, fetched_at, next_page
              FROM github_http_cache
              WHERE cache_key = ?",
         )
@@ -393,15 +462,17 @@ impl GitHubState {
         .map_err(|_| "Unable to read the GitHub HTTP cache.".to_owned())?;
 
         Ok(row.and_then(|r| {
+            let next_page_raw: Option<i64> = r.try_get("next_page").ok()?;
             Some(HttpCacheEntry {
                 etag: r.try_get("etag").ok()?,
                 body_json: r.try_get("body_json").ok()?,
                 fetched_at: r.try_get("fetched_at").ok()?,
+                next_page: next_page_raw.and_then(|v| u32::try_from(v).ok()),
             })
         }))
     }
 
-    /// Inserts or updates a cached HTTP response with optional `ETag`.
+    /// Inserts or updates a cached HTTP response with optional `ETag` and `next_page`.
     ///
     /// # Errors
     /// Returns an error if the database write fails.
@@ -412,29 +483,32 @@ impl GitHubState {
         etag: Option<&str>,
         body_json: &str,
         fetched_at: &str,
+        next_page: Option<u32>,
     ) -> Result<(), String> {
         let pool = self.pool().await?;
         sqlx::query(
-            "INSERT INTO github_http_cache (cache_key, account_id, etag, body_json, fetched_at)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO github_http_cache (cache_key, account_id, etag, body_json, fetched_at, next_page)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(cache_key) DO UPDATE SET
                  account_id = excluded.account_id,
                  etag = excluded.etag,
                  body_json = excluded.body_json,
-                 fetched_at = excluded.fetched_at",
+                 fetched_at = excluded.fetched_at,
+                 next_page = excluded.next_page",
         )
         .bind(cache_key)
         .bind(account_id)
         .bind(etag)
         .bind(body_json)
         .bind(fetched_at)
+        .bind(next_page.map(i64::from))
         .execute(&pool)
         .await
         .map_err(|_| "Unable to save the GitHub HTTP cache entry.".to_owned())?;
         Ok(())
     }
 
-    /// Refreshes the timestamp (and optionally `ETag`) of an existing cached entry after HTTP 304.
+    /// Refreshes the timestamp (and optionally `ETag` / `next_page`) of an existing cached entry after HTTP 304.
     ///
     /// # Errors
     /// Returns an error if the database update fails.
@@ -443,28 +517,25 @@ impl GitHubState {
         cache_key: &str,
         etag: Option<&str>,
         fetched_at: &str,
+        next_page: Option<u32>,
     ) -> Result<(), String> {
         let Some(pool) = self.try_open_existing().await? else {
             return Ok(());
         };
-        if let Some(new_etag) = etag {
-            sqlx::query(
-                "UPDATE github_http_cache SET etag = ?, fetched_at = ? WHERE cache_key = ?",
-            )
-            .bind(new_etag)
-            .bind(fetched_at)
-            .bind(cache_key)
-            .execute(&pool)
-            .await
-            .map_err(|_| "Unable to refresh the GitHub HTTP cache entry.".to_owned())?;
-        } else {
-            sqlx::query("UPDATE github_http_cache SET fetched_at = ? WHERE cache_key = ?")
-                .bind(fetched_at)
-                .bind(cache_key)
-                .execute(&pool)
-                .await
-                .map_err(|_| "Unable to refresh the GitHub HTTP cache entry.".to_owned())?;
-        }
+        sqlx::query(
+            "UPDATE github_http_cache
+             SET etag = COALESCE(?, etag),
+                 fetched_at = ?,
+                 next_page = COALESCE(?, next_page)
+             WHERE cache_key = ?",
+        )
+        .bind(etag)
+        .bind(fetched_at)
+        .bind(next_page.map(i64::from))
+        .bind(cache_key)
+        .execute(&pool)
+        .await
+        .map_err(|_| "Unable to refresh the GitHub HTTP cache entry.".to_owned())?;
         Ok(())
     }
 
@@ -627,14 +698,34 @@ impl GitHubState {
     /// Intended for `commands/storage.rs:factory_reset`.
     ///
     /// # Errors
-    /// Returns an error if removing `SQLite` cache files fails.
+    /// Returns an error if listing accounts, deleting any GitHub keychain token, or removing `SQLite` cache files fails.
     pub async fn purge_all_for_reset(&self) -> Result<u64, String> {
-        let accounts = self.list_accounts().await.unwrap_or_default();
+        self.purge_all_for_reset_with(|account_id| async move {
+            credentials::delete_token(&account_id).await
+        })
+        .await
+    }
+
+    async fn purge_all_for_reset_with<F, Fut>(&self, mut delete_token_fn: F) -> Result<u64, String>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let accounts = self.list_accounts().await?;
         let account_count = u64::try_from(accounts.len()).unwrap_or(0);
+        let mut failed_accounts = Vec::new();
         for account in &accounts {
-            if account.source != GitHubAccountSource::GhCli {
-                let _ = credentials::delete_token(&account.id).await;
+            if account.source != GitHubAccountSource::GhCli
+                && delete_token_fn(account.id.clone()).await.is_err()
+            {
+                failed_accounts.push(account.id.clone());
             }
+        }
+        if !failed_accounts.is_empty() {
+            return Err(format!(
+                "Unable to remove {} GitHub credential(s) from the system keychain. Local GitHub account records were preserved so you can unlock the keychain and retry factory reset.",
+                failed_accounts.len()
+            ));
         }
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.take() {
@@ -742,11 +833,13 @@ mod tests {
                 Some("W/\"abc\""),
                 r#"[{"number":1}]"#,
                 "2026-12-06T00:01:00Z",
+                Some(2),
             )
             .await
             .unwrap();
         let cached = state.get_http_cache("k1").await.unwrap().unwrap();
         assert_eq!(cached.etag.as_deref(), Some("W/\"abc\""));
+        assert_eq!(cached.next_page, Some(2));
 
         let binding = GitHubRepoBinding {
             repo_key: "repo-1".into(),
@@ -810,7 +903,7 @@ mod tests {
 
         // Account removal clears cache and unbinds bindings.
         state
-            .put_http_cache("k2", &acct1.id, None, "[]", "2026-12-06T00:02:00Z")
+            .put_http_cache("k2", &acct1.id, None, "[]", "2026-12-06T00:02:00Z", None)
             .await
             .unwrap();
         state.remove_account(&acct1.id).await.unwrap();
@@ -819,6 +912,109 @@ mod tests {
 
         // Factory reset removes sqlite file cleanly.
         state.purge_all_for_reset().await.unwrap();
+        assert!(!state.cache_path().exists());
+    }
+
+    #[test]
+    fn redirect_policy_allows_same_host_and_github_pair_only() {
+        let api = reqwest::Url::parse("https://api.github.com/repos/org/app").unwrap();
+        let same = reqwest::Url::parse("https://api.github.com/repositories/123").unwrap();
+        let web = reqwest::Url::parse("https://github.com/login/device").unwrap();
+        let evil = reqwest::Url::parse("https://evil.example/steal").unwrap();
+        let downgrade = reqwest::Url::parse("http://api.github.com/repositories/123").unwrap();
+        let userinfo = reqwest::Url::parse("https://user@api.github.com/repositories/123").unwrap();
+        let ghe = reqwest::Url::parse("https://git.corp.internal:8443/api/v3/user").unwrap();
+        let ghe_same = reqwest::Url::parse("https://git.corp.internal:8443/api/v3/orgs").unwrap();
+        let ghe_port = reqwest::Url::parse("https://git.corp.internal:9443/api/v3/orgs").unwrap();
+
+        assert!(is_allowed_redirect_target(&api, &same));
+        assert!(is_allowed_redirect_target(&api, &web));
+        assert!(is_allowed_redirect_target(&web, &api));
+        assert!(is_allowed_redirect_target(&ghe, &ghe_same));
+        assert!(!is_allowed_redirect_target(&api, &evil));
+        assert!(!is_allowed_redirect_target(&api, &downgrade));
+        assert!(!is_allowed_redirect_target(&api, &userinfo));
+        assert!(!is_allowed_redirect_target(&ghe, &ghe_port));
+        assert!(!is_allowed_redirect_target(&ghe, &api));
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_http_cache_table_without_next_page_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join(GITHUB_CACHE_FILENAME);
+        let legacy_schema = r"
+            CREATE TABLE github_http_cache (
+                cache_key TEXT PRIMARY KEY NOT NULL,
+                account_id TEXT NOT NULL,
+                etag TEXT,
+                body_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+        ";
+        let pool = local_sqlite_cache::open_pool(&cache_path, legacy_schema)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO github_http_cache (cache_key, account_id, etag, body_json, fetched_at)
+             VALUES ('legacy-key', 'acct-1', 'W/\"1\"', '[]', '2026-12-06T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let state = GitHubState::new(dir.path());
+        let existing = state.get_http_cache("legacy-key").await.unwrap().unwrap();
+        assert_eq!(existing.next_page, None);
+        state
+            .put_http_cache(
+                "legacy-key",
+                "acct-1",
+                Some("W/\"2\""),
+                "[1]",
+                "2026-12-06T00:05:00Z",
+                Some(3),
+            )
+            .await
+            .unwrap();
+        let updated = state.get_http_cache("legacy-key").await.unwrap().unwrap();
+        assert_eq!(updated.next_page, Some(3));
+        state
+            .touch_http_cache("legacy-key", None, "2026-12-06T00:06:00Z", None)
+            .await
+            .unwrap();
+        let touched = state.get_http_cache("legacy-key").await.unwrap().unwrap();
+        assert_eq!(touched.next_page, Some(3));
+    }
+
+    #[tokio::test]
+    async fn purge_all_for_reset_preserves_cache_when_keychain_delete_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GitHubState::new(dir.path());
+        let acct = GitHubAccountSummary {
+            id: "pat:github.com:alice".into(),
+            host: "github.com".into(),
+            login: "alice".into(),
+            source: GitHubAccountSource::Pat,
+            scopes: vec!["repo".into()],
+            avatar_url: None,
+            updated_at: "2026-12-06T00:00:00Z".into(),
+        };
+        state.upsert_account(&acct).await.unwrap();
+
+        let err = state
+            .purge_all_for_reset_with(|_id| async { Err("keychain locked".to_owned()) })
+            .await
+            .unwrap_err();
+        assert!(err.contains("1 GitHub credential"));
+        assert!(state.cache_path().exists());
+        assert_eq!(state.list_accounts().await.unwrap().len(), 1);
+
+        let deleted_count = state
+            .purge_all_for_reset_with(|_id| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(deleted_count, 1);
         assert!(!state.cache_path().exists());
     }
 }

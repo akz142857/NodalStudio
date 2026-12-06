@@ -220,6 +220,26 @@
   background: var(--ds-hover);
 }
 
+.global-search-results .global-search-github-action {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.global-search-results .global-search-github-action svg {
+  flex: none;
+}
+
+.global-search-results .global-search-github-action strong {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .global-search-results [role="option"] strong,
 .global-search-results [role="option"] span {
   overflow: hidden;

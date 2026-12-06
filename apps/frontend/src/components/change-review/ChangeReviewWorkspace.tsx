@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import type { DatabaseSnapshot, NodalStudioPlatform, ObjectKey } from "../../platform";
+import type { DatabaseSnapshot, NodalStudioPlatform, ObjectKey, SchemaChangeSet } from "../../platform";
 import type { ChangeReviewEvent, ChangeReviewItem, ChangeReviewRequest, ChangeReviewWorkspace as Workspace } from "../../platform/change-review-types";
 import type { PaidOrdersDefinition } from "../../platform/ontology-types";
+import { runSchemaPreflight, type PreflightReport } from "../../preflight/schema-preflight";
 import { useActiveTask } from "../github/ActiveTaskContext";
 import { buildModelMigrationEvidenceMarkdown } from "../github/github-evidence";
 import { OntologyReviewPanel, OntologyReviewResult } from "./OntologyReviewPanel";
@@ -127,26 +128,52 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
     finally { working.current = false; if (mounted.current) setBusy(false); }
   }
   const reasonRequired = (action: string) => ["defer", "archive", "disable", "acceptLimitation", "restart"].includes(action);
-  function handleExportMigrationEvidence() {
+  async function handleExportMigrationEvidence() {
+    let changeSet: SchemaChangeSet | null = null;
+    if (data?.baseline && data.target) {
+      try {
+        changeSet = await platform.compareSnapshots(data.baseline, data.target);
+      } catch {
+        changeSet = null;
+      }
+    }
+    let preflightReport: PreflightReport | null = null;
+    if (snapshot) {
+      try {
+        preflightReport = runSchemaPreflight(snapshot);
+      } catch {
+        preflightReport = null;
+      }
+    }
     const markdown = buildModelMigrationEvidenceMarkdown({
-      dialect: snapshot?.database.databaseType ?? "SQL",
+      dialect: preflightReport?.dialect ?? snapshot?.database.databaseType ?? "SQL",
       databaseVersion: snapshot?.database.version ?? null,
+      changeSet,
+      preflightReport,
     });
     void navigator.clipboard?.writeText(markdown).catch(() => undefined);
     window.clearTimeout(evidenceTimerRef.current);
     if (activeTask?.externalRef) {
       const label = snapshot?.database.name ?? sourceId;
-      void attachModelEvidence(markdown, label);
-      setEvidenceNotice(t("model.migrationEvidenceAttached", { number: activeTask.externalRef.number }));
+      const targetNumber = activeTask.externalRef.number;
+      try {
+        await attachModelEvidence(markdown, label);
+        if (!mounted.current) return;
+        setEvidenceNotice(t("model.migrationEvidenceAttached", { number: targetNumber }));
+      } catch {
+        if (!mounted.current) return;
+        setEvidenceNotice(t("codeReview.tasks.evidenceAttachFailed"));
+      }
     } else {
+      if (!mounted.current) return;
       setEvidenceNotice(t("model.migrationEvidenceCopied"));
     }
     evidenceTimerRef.current = window.setTimeout(() => {
-      setEvidenceNotice(null);
+      if (mounted.current) setEvidenceNotice(null);
     }, 3000);
   }
   return <section className="change-review ds-surface" aria-label={tr("Current change review", "本轮变化复核")}>
-    <header className="review-heading"><div><h2>{tr("Current change review", "本轮变化复核")}</h2><p>{t("review.purpose")}</p></div><div className="review-actions"><Button size="small" variant="ghost" onClick={handleExportMigrationEvidence}>{activeTask?.externalRef ? t("model.attachMigrationEvidence", { number: activeTask.externalRef.number }) : t("model.copyMigrationEvidence")}</Button>{evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}<button disabled={busy} onClick={onRefresh}>{tr("Refresh database", "刷新数据库")}</button><button disabled={busy || loading} onClick={() => void reload()}>{tr("Reload review", "重新加载复核")}</button>{data?.initialized && !data.identityChanged ? <button disabled={busy || loading || !currentPage || pending > 0 || data.completed} onClick={() => prepare("complete")}>{labels.complete}</button> : null}</div></header>
+    <header className="review-heading"><div><h2>{tr("Current change review", "本轮变化复核")}</h2><p>{t("review.purpose")}</p></div><div className="review-actions"><Button size="small" variant="ghost" onClick={() => void handleExportMigrationEvidence()}>{activeTask?.externalRef ? t("model.attachMigrationEvidence", { number: activeTask.externalRef.number }) : t("model.copyMigrationEvidence")}</Button>{evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}<button disabled={busy} onClick={onRefresh}>{tr("Refresh database", "刷新数据库")}</button><button disabled={busy || loading} onClick={() => void reload()}>{tr("Reload review", "重新加载复核")}</button>{data?.initialized && !data.identityChanged ? <button disabled={busy || loading || !currentPage || pending > 0 || data.completed} onClick={() => prepare("complete")}>{labels.complete}</button> : null}</div></header>
     {loading ? <p role="status">{tr("Loading review…", "正在加载复核…")}</p> : null}
     {error ? <p role="alert">{error} · {tr("Your edited draft is retained.", "已编辑的草稿仍保留。")}</p> : null}
     {message ? <p role="status">{message === "ontologyClosed" ? t("ontology.reviewClosed") : message === "saved" ? tr("Decision saved locally.", "决定已保存到本机。") : tr("This object is absent from the current model. Inspect the recorded evidence or History comparison.", "当前模型中没有此对象，请查看记录依据或历史比较。")}</p> : null}
