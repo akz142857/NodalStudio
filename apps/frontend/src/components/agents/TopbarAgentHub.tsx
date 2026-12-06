@@ -266,6 +266,7 @@ export function TopbarAgentHub({
         data-open={open ? "true" : "false"}
         data-urgency={hubUrgency}
         data-compact={compact ? "true" : "false"}
+        data-has-status={statusPillText ? "true" : "false"}
         onClick={() => toggleHubOpen()}
       >
         <span className="topbar-agent-avatar-cluster" aria-hidden="true">
@@ -278,7 +279,7 @@ export function TopbarAgentHub({
               >
                 <AgentAvatar
                   portraitId={member.portraitId}
-                  size="xs"
+                  size="sm"
                   badge={
                     member.status === "running"
                       ? "running"
@@ -293,7 +294,7 @@ export function TopbarAgentHub({
             ))
             : fallbackPortraits.map((portraitId) => (
               <span key={portraitId} className="topbar-agent-avatar-slot" data-status="idle">
-                <AgentAvatar portraitId={portraitId} size="xs" />
+                <AgentAvatar portraitId={portraitId} size="sm" />
               </span>
             ))}
           {overflowCount > 0 && (

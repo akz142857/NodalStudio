@@ -36,6 +36,11 @@ export interface CodeTaskDetailProps {
   onContinueWork: (task: AgentTaskRecord, detail: GitHubTaskDetail) => void;
   onReviewPrInCode: (detail: GitHubTaskDetail) => void | Promise<void>;
   onSendToAgent: (prompt: string, mode: "develop" | "review", detail: GitHubTaskDetail) => void;
+  onOpenAgentDispatch?: (
+    mode: "develop" | "review",
+    detail: GitHubTaskDetail,
+    selectedCommentKeys: string[],
+  ) => void;
   onOpenDraftPr: (detail: GitHubTaskDetail) => void;
   onOpenReviewSummary: (detail: GitHubTaskDetail) => void;
   onCleanWorktree: (worktreePath: string) => void;
@@ -89,6 +94,7 @@ export function CodeTaskDetail({
   onContinueWork,
   onReviewPrInCode,
   onSendToAgent,
+  onOpenAgentDispatch,
   onOpenDraftPr,
   onOpenReviewSummary,
   onCleanWorktree,
@@ -246,6 +252,10 @@ export function CodeTaskDetail({
 
   const handleSendToAgent = (mode: "develop" | "review") => {
     if (!currentDetail || !isRepoMatched) return;
+    if (onOpenAgentDispatch) {
+      onOpenAgentDispatch(mode, currentDetail, [...selectedCommentKeys]);
+      return;
+    }
     const prompt = buildTaskBriefPrompt({
       detail: currentDetail,
       selectedCommentKeys: [...selectedCommentKeys],

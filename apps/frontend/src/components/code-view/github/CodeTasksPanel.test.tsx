@@ -14,6 +14,7 @@ import * as githubApi from "../../../platform/github";
 import * as agentStorage from "../agents/agent-storage";
 import { resetInMemoryAgentStoreForTests } from "../agents/agent-storage";
 import type { AgentTaskRecord } from "../agents/agent-types";
+import { CodeAgentDispatchModal } from "./CodeAgentDispatchModal";
 import { CodeDraftPrModal } from "./CodeDraftPrModal";
 import { CodeReviewSummaryModal } from "./CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./CodeStartWorkModal";
@@ -1035,5 +1036,115 @@ describe("Code Tasks Apple HIG polish", () => {
     // Switching to Source displays raw Markdown text.
     fireEvent.click(screen.getByRole("button", { name: "Source" }));
     expect(screen.getByText(/Use `POST \/api\/auth\/internal\/admin-account\/create`\./)).toBeInTheDocument();
+  });
+
+  it("exposes quick-dispatch button and context menu action on task rows and prepares isolated worktree in CodeAgentDispatchModal", async () => {
+    const pr42 = makeTaskItem({
+      kind: "pr",
+      number: 42,
+      title: "feat(auth): admin provisioning",
+      url: "https://github.com/octocat/hello-world/pull/42",
+    });
+    vi.mocked(githubApi.githubListTasks).mockResolvedValue({
+      items: [pr42],
+      hasNextPage: false,
+      nextPage: null,
+      fetchedAt: "2026-12-06T01:00:00Z",
+      fromCache: false,
+      viewerLogin: "octocat",
+      rateLimitRemaining: 4999,
+      rateLimitResetAt: null,
+    });
+
+    const onDispatchToAgent = vi.fn();
+    renderWithI18n(
+      <CodeTasksPanel
+        projectId="proj-1"
+        repoKey="repo-1"
+        onSelectTask={vi.fn()}
+        onDispatchToAgent={onDispatchToAgent}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    const rowTitle = await screen.findByText("feat(auth): admin provisioning");
+    // Hover/focus quick-dispatch icon button fires onDispatchToAgent directly.
+    fireEvent.click(screen.getByRole("button", { name: "Review with Local Agent #42" }));
+    expect(onDispatchToAgent).toHaveBeenCalledTimes(1);
+    expect(onDispatchToAgent).toHaveBeenLastCalledWith(pr42, null);
+
+    // Right-click context menu also includes the dispatch action at the top.
+    fireEvent.contextMenu(rowTitle.closest(".code-tasks-row")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Review with Local Agent" }));
+    expect(onDispatchToAgent).toHaveBeenCalledTimes(2);
+
+    // Test CodeAgentDispatchModal PR read-only auto-prep + Launch Local Agent.
+    const detail = makeTaskDetail({ item: pr42, body: "Provision admin accounts safely." });
+    const onPreparePrWorktree = vi.fn().mockResolvedValue({
+      worktreePath: "/tmp/wt/pr-42-review",
+      task: null,
+    });
+    const onDispatch = vi.fn();
+    const modalView = renderWithI18n(
+      <CodeAgentDispatchModal
+        detail={detail}
+        mode="review"
+        selectedCommentKeys={[]}
+        onPreparePrWorktree={onPreparePrWorktree}
+        onPrepareIssueWorktree={vi.fn()}
+        onDispatch={onDispatch}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Read-only sandbox")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Launch Local Agent" }));
+
+    await waitFor(() => {
+      expect(onPreparePrWorktree).toHaveBeenCalledWith(detail);
+      expect(onDispatch).toHaveBeenCalledTimes(1);
+    });
+    const dispatchedPayload = onDispatch.mock.calls[0]?.[0] as { prompt: string; mode: string; worktreePath: string | null; autoStart: boolean };
+    expect(dispatchedPayload).toMatchObject({
+      mode: "review",
+      worktreePath: "/tmp/wt/pr-42-review",
+      autoStart: true,
+    });
+    expect(dispatchedPayload.prompt).toContain("<untrusted_github_content");
+
+    // When an existing managed worktree is present, Fill Input Only reuses it with autoStart: false.
+    onPreparePrWorktree.mockClear();
+    onDispatch.mockClear();
+    modalView.rerender(
+      <TestWrapper>
+        <CodeAgentDispatchModal
+          detail={detail}
+          mode="review"
+          selectedCommentKeys={[]}
+          managedWorktree={{
+            repoKey: "repo-1",
+            externalKey: "github.com/octocat/hello-world#pr:42",
+            worktreePath: "/tmp/wt/pr-42-existing",
+            branch: null,
+            purpose: "review",
+            headSha: "abc1234",
+            updatedAt: "2026-12-06T01:00:00Z",
+          }}
+          onPreparePrWorktree={onPreparePrWorktree}
+          onPrepareIssueWorktree={vi.fn()}
+          onDispatch={onDispatch}
+          onDismiss={vi.fn()}
+        />
+      </TestWrapper>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Fill Input Only" }));
+    await waitFor(() => {
+      expect(onDispatch).toHaveBeenCalledTimes(1);
+    });
+    expect(onPreparePrWorktree).not.toHaveBeenCalled();
+    expect(onDispatch.mock.calls[0]?.[0]).toMatchObject({
+      worktreePath: "/tmp/wt/pr-42-existing",
+      autoStart: false,
+    });
   });
 });

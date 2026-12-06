@@ -123,6 +123,7 @@ export interface AgentRoleRecord {
   avatarId?: AgentAvatarPortraitId;
   presetKey?: AgentPresetKey;
   pinned?: boolean;
+  externalRef?: GitHubExternalRef | null;
   createdBy?: AgentCreatedBy;
   createdAt?: string;
   updatedAt: string;

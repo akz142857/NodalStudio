@@ -107,7 +107,11 @@ import {
   type PrDiffFileEntry,
 } from "../../platform/github";
 import { useActiveTask } from "../github/ActiveTaskContext";
-import type { ReviewCommentExcerpt } from "../github/github-evidence";
+import {
+  buildTaskBriefPrompt,
+  defaultSelectedCommentKeys,
+  type ReviewCommentExcerpt,
+} from "../github/github-evidence";
 import { githubExternalKey, parseGitHubUrl, type ParsedGitHubUrl } from "../github/github-url";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
@@ -116,6 +120,7 @@ import {
   saveAgentTask,
 } from "./agents/agent-storage";
 import type { AgentTaskRecord, GitHubExternalRef } from "./agents/agent-types";
+import { CodeAgentDispatchModal } from "./github/CodeAgentDispatchModal";
 import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
 import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./github/CodeStartWorkModal";
@@ -280,6 +285,9 @@ interface CodeGitHubTasksProps {
     taskRevision?: number;
     interactionMode?: "develop" | "review";
     externalRef?: GitHubExternalRef | null;
+    sessionLabel?: string;
+    worktreePath?: string | null;
+    autoStart?: boolean;
   }) => void;
   externalModalRequest?: {
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree";
@@ -3055,12 +3063,18 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     task?: AgentTaskRecord | null;
     accountId?: string | null;
   } | null>(null);
+  const [dispatchModalState, setDispatchModalState] = useState<{
+    detail: GitHubTaskDetail;
+    mode: "develop" | "review";
+    selectedCommentKeys: string[];
+  } | null>(null);
 
   const [githubMetaLoadedProjectId, setGithubMetaLoadedProjectId] = useState<string | null>(null);
   const [reviewPrBusy, setReviewPrBusy] = useState(false);
   const reviewPrBusyRef = useRef(false);
   const cleaningWorktreesRef = useRef<Set<string>>(new Set());
   const reviewSummarySeqRef = useRef(0);
+  const dispatchFetchSeqRef = useRef(0);
   const accountsEventSeqRef = useRef(0);
 
   const prDiffFilesQuery = useQuery({
@@ -3532,143 +3546,250 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
   }, [canCompare, currentWorktreePath, onSwitchWorktree, selectTask, setView]);
 
-  const handleReviewPrInCode = useCallback(async (detail: GitHubTaskDetail) => {
-    if (reviewPrBusyRef.current) return;
-    reviewPrBusyRef.current = true;
-    setReviewPrBusy(true);
+  const preparePrWorktreeForDetail = useCallback(async (
+    detail: GitHubTaskDetail,
+    options?: { openChanges?: boolean },
+  ): Promise<{ worktreePath: string | null; task: AgentTaskRecord }> => {
     const { item } = detail;
     const remoteName = selectedGitHubTask?.binding?.remoteName ?? repoBinding?.remoteName ?? "origin";
     let targetSha = item.headSha;
     let createdWorktreePath: string | null = null;
     let createdHeadSha: string | null = targetSha;
 
+    let wt: Awaited<ReturnType<typeof codeReviewCreateManagedWorktree>>;
     try {
-      let wt: Awaited<ReturnType<typeof codeReviewCreateManagedWorktree>> | null = null;
-      try {
+      wt = await codeReviewCreateManagedWorktree(project.id, {
+        detached: true,
+        targetSha: targetSha ?? undefined,
+        baseRef: item.baseRef ?? undefined,
+        worktreeName: `pr-${item.number}-review`,
+      });
+    } catch (firstErr) {
+      if (!offlineMode && gitNetworkCliAvailable !== false) {
+        await codeReviewGitFetchRef(project.id, remoteName, `pull/${item.number}/head`);
+        targetSha = item.headSha || "FETCH_HEAD";
         wt = await codeReviewCreateManagedWorktree(project.id, {
           detached: true,
-          targetSha: targetSha ?? undefined,
+          targetSha,
           baseRef: item.baseRef ?? undefined,
           worktreeName: `pr-${item.number}-review`,
         });
-      } catch (firstErr) {
-        if (!offlineMode && gitNetworkCliAvailable !== false) {
-          await codeReviewGitFetchRef(project.id, remoteName, `pull/${item.number}/head`);
-          targetSha = item.headSha || "FETCH_HEAD";
-          wt = await codeReviewCreateManagedWorktree(project.id, {
-            detached: true,
-            targetSha,
-            baseRef: item.baseRef ?? undefined,
-            worktreeName: `pr-${item.number}-review`,
-          });
-        } else {
-          throw firstErr;
-        }
+      } else {
+        throw firstErr;
       }
+    }
 
-      if (wt) {
-        createdWorktreePath = wt.path;
-        createdHeadSha = wt.head ?? targetSha;
-        const now = new Date().toISOString();
-        const externalKey = githubExternalKey(item.host, item.owner, item.repo, "pr", item.number);
-        await githubRecordManagedWorktree({
-          repoKey: project.key,
-          externalKey,
-          worktreePath: wt.path,
-          branch: wt.branch,
-          purpose: "review",
-          headSha: createdHeadSha,
-          updatedAt: now,
-        });
-        void githubListManagedWorktrees(project.key).then(setManagedWorktrees).catch(() => {});
-      }
-
+    if (wt) {
+      createdWorktreePath = wt.path;
+      createdHeadSha = wt.head ?? targetSha;
       const now = new Date().toISOString();
-      const existing = findLocalTaskForRef(item);
-      const externalRef: GitHubExternalRef = {
-        provider: "github",
-        host: item.host,
-        repoId: item.repoId,
+      const externalKey = githubExternalKey(item.host, item.owner, item.repo, "pr", item.number);
+      await githubRecordManagedWorktree({
+        repoKey: project.key,
+        externalKey,
+        worktreePath: wt.path,
+        branch: wt.branch,
+        purpose: "review",
+        headSha: createdHeadSha,
+        updatedAt: now,
+      });
+      void githubListManagedWorktrees(project.key).then(setManagedWorktrees).catch(() => {});
+    }
+
+    const now = new Date().toISOString();
+    const existing = findLocalTaskForRef(item);
+    const externalRef: GitHubExternalRef = {
+      provider: "github",
+      host: item.host,
+      repoId: item.repoId,
+      owner: item.owner,
+      repo: item.repo,
+      kind: "pr",
+      number: item.number,
+      url: item.url,
+      baseSha: item.baseSha,
+      headSha: createdHeadSha ?? item.headSha,
+      linkedPrNumber: item.number,
+      linkedPrUrl: item.url,
+    };
+
+    const task: AgentTaskRecord = existing
+      ? {
+          ...existing,
+          deviceWorktreePath: createdWorktreePath ?? existing.deviceWorktreePath,
+          baseCommit: item.baseSha ?? existing.baseCommit,
+          targetCommit: createdHeadSha ?? item.headSha ?? existing.targetCommit,
+          externalRef,
+          interactionMode: "review",
+          stage: existing.stage === "done" ? "review" : existing.stage,
+          revision: existing.revision + 1,
+          updatedAt: now,
+        }
+      : {
+          id: generateAgentRecordId("task"),
+          repoKey: project.key,
+          title: `#${item.number} ${item.title}`,
+          goal: detail.body.trim() || item.title,
+          acceptanceCriteria: "",
+          stage: "review",
+          revision: 1,
+          deviceWorktreePath: createdWorktreePath,
+          baseCommit: item.baseSha,
+          targetCommit: createdHeadSha ?? item.headSha,
+          isWorktreeSnapshot: false,
+          diffFingerprint: null,
+          contextPaths: [],
+          externalRef,
+          interactionMode: "review",
+          attachedEvidence: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    await saveAgentTask(task);
+    selectTask(task);
+
+    let activeProjectId = project.id;
+    if (createdWorktreePath && createdWorktreePath !== currentWorktreePath) {
+      if (onSwitchWorktreeAsync) {
+        const switched = await onSwitchWorktreeAsync(createdWorktreePath);
+        activeProjectId = switched.id;
+      } else if (onSwitchWorktree) {
+        onSwitchWorktree(createdWorktreePath);
+      }
+    }
+
+    const diffBaseSha = item.baseSha;
+    const diffHeadSha = createdHeadSha ?? item.headSha;
+    if (diffBaseSha && diffHeadSha) {
+      onSetActivePrDiff({
         owner: item.owner,
         repo: item.repo,
-        kind: "pr",
         number: item.number,
-        url: item.url,
-        baseSha: item.baseSha,
-        headSha: createdHeadSha ?? item.headSha,
-        linkedPrNumber: item.number,
-        linkedPrUrl: item.url,
-      };
+        baseSha: diffBaseSha,
+        headSha: diffHeadSha,
+        title: item.title,
+      });
+      void client.prefetchQuery({
+        queryKey: ["code-review", "pr-diff-files", activeProjectId, diffBaseSha, diffHeadSha],
+        queryFn: () => codeReviewPrDiffFiles(activeProjectId, diffBaseSha, diffHeadSha),
+      });
+    }
 
-      const task: AgentTaskRecord = existing
-        ? {
-            ...existing,
-            deviceWorktreePath: createdWorktreePath ?? existing.deviceWorktreePath,
-            baseCommit: item.baseSha ?? existing.baseCommit,
-            targetCommit: createdHeadSha ?? item.headSha ?? existing.targetCommit,
-            externalRef,
-            interactionMode: "review",
-            stage: existing.stage === "done" ? "review" : existing.stage,
-            revision: existing.revision + 1,
-            updatedAt: now,
-          }
-        : {
-            id: generateAgentRecordId("task"),
-            repoKey: project.key,
-            title: `#${item.number} ${item.title}`,
-            goal: detail.body.trim() || item.title,
-            acceptanceCriteria: "",
-            stage: "review",
-            revision: 1,
-            deviceWorktreePath: createdWorktreePath,
-            baseCommit: item.baseSha,
-            targetCommit: createdHeadSha ?? item.headSha,
-            isWorktreeSnapshot: false,
-            diffFingerprint: null,
-            contextPaths: [],
-            externalRef,
-            interactionMode: "review",
-            attachedEvidence: null,
-            createdAt: now,
-            updatedAt: now,
-          };
+    if (options?.openChanges && !workspaceDisposedRef.current) {
+      if (canCompare) {
+        setView("changes");
+      }
+      setSelectedGitHubTask(null);
+    }
 
-      await saveAgentTask(task);
-      selectTask(task);
+    return { worktreePath: createdWorktreePath, task };
+  }, [canCompare, client, currentWorktreePath, findLocalTaskForRef, gitNetworkCliAvailable, offlineMode, onSetActivePrDiff, onSwitchWorktree, onSwitchWorktreeAsync, project.id, project.key, repoBinding?.remoteName, selectedGitHubTask?.binding?.remoteName, selectTask, setView]);
 
-      let activeProjectId = project.id;
-      if (createdWorktreePath && createdWorktreePath !== currentWorktreePath) {
-        if (onSwitchWorktreeAsync) {
-          const switched = await onSwitchWorktreeAsync(createdWorktreePath);
-          activeProjectId = switched.id;
-        } else if (onSwitchWorktree) {
-          onSwitchWorktree(createdWorktreePath);
+  const prepareIssueWorktreeForDispatch = useCallback(async ({
+    detail,
+    baseRef,
+    branchName,
+  }: {
+    detail: GitHubTaskDetail;
+    baseRef: string;
+    branchName: string;
+  }): Promise<{ worktreePath: string; task: AgentTaskRecord }> => {
+    const { item, linkedPrs } = detail;
+    const sanitized = branchName
+      .trim()
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    const worktreeName = sanitized ? `task-${item.number}-${sanitized}` : `task-${item.number}`;
+    const wt = await codeReviewCreateManagedWorktree(project.id, {
+      branchName: branchName.trim(),
+      baseRef: baseRef.trim(),
+      detached: false,
+      worktreeName,
+    });
+
+    const now = new Date().toISOString();
+    const externalKey = githubExternalKey(item.host, item.owner, item.repo, item.kind, item.number);
+    await githubRecordManagedWorktree({
+      repoKey: project.key,
+      externalKey,
+      worktreePath: wt.path,
+      branch: wt.branch ?? branchName.trim(),
+      purpose: "develop",
+      headSha: wt.head ?? item.headSha,
+      updatedAt: now,
+    });
+    void githubListManagedWorktrees(project.key).then(setManagedWorktrees).catch(() => {});
+
+    const existing = findLocalTaskForRef(item);
+    const externalRef: GitHubExternalRef = {
+      provider: "github",
+      host: item.host,
+      repoId: item.repoId,
+      owner: item.owner,
+      repo: item.repo,
+      kind: item.kind,
+      number: item.number,
+      url: item.url,
+      baseSha: item.baseSha,
+      headSha: wt.head ?? item.headSha,
+      linkedPrNumber: existing?.externalRef?.linkedPrNumber ?? linkedPrs[0]?.number ?? null,
+      linkedPrUrl: existing?.externalRef?.linkedPrUrl ?? linkedPrs[0]?.url ?? null,
+    };
+
+    const task: AgentTaskRecord = existing
+      ? {
+          ...existing,
+          deviceWorktreePath: wt.path,
+          baseCommit: wt.head ?? existing.baseCommit,
+          externalRef,
+          interactionMode: "develop",
+          stage: existing.stage === "done" ? "develop" : existing.stage,
+          revision: existing.revision + 1,
+          updatedAt: now,
         }
-      }
+      : {
+          id: generateAgentRecordId("task"),
+          repoKey: project.key,
+          title: `#${item.number} ${item.title}`,
+          goal: detail.body.trim() || item.title,
+          acceptanceCriteria: "",
+          stage: "develop",
+          revision: 1,
+          deviceWorktreePath: wt.path,
+          baseCommit: wt.head,
+          targetCommit: null,
+          isWorktreeSnapshot: false,
+          diffFingerprint: null,
+          contextPaths: [],
+          externalRef,
+          interactionMode: "develop",
+          attachedEvidence: null,
+          createdAt: now,
+          updatedAt: now,
+        };
 
-      const diffBaseSha = item.baseSha;
-      const diffHeadSha = createdHeadSha ?? item.headSha;
-      if (diffBaseSha && diffHeadSha) {
-        onSetActivePrDiff({
-          owner: item.owner,
-          repo: item.repo,
-          number: item.number,
-          baseSha: diffBaseSha,
-          headSha: diffHeadSha,
-          title: item.title,
-        });
-        void client.prefetchQuery({
-          queryKey: ["code-review", "pr-diff-files", activeProjectId, diffBaseSha, diffHeadSha],
-          queryFn: () => codeReviewPrDiffFiles(activeProjectId, diffBaseSha, diffHeadSha),
-        });
-      }
+    await saveAgentTask(task);
+    selectTask(task);
 
-      if (!workspaceDisposedRef.current) {
-        if (canCompare) {
-          setView("changes");
-        }
-        setSelectedGitHubTask(null);
+    if (wt.path && wt.path !== currentWorktreePath) {
+      if (onSwitchWorktreeAsync) {
+        await onSwitchWorktreeAsync(wt.path);
+      } else if (onSwitchWorktree) {
+        onSwitchWorktree(wt.path);
       }
+    }
+
+    return { worktreePath: wt.path, task };
+  }, [currentWorktreePath, findLocalTaskForRef, onSwitchWorktree, onSwitchWorktreeAsync, project.id, project.key, selectTask]);
+
+  const handleReviewPrInCode = useCallback(async (detail: GitHubTaskDetail) => {
+    if (reviewPrBusyRef.current) return;
+    reviewPrBusyRef.current = true;
+    setReviewPrBusy(true);
+    try {
+      await preparePrWorktreeForDetail(detail, { openChanges: true });
     } catch (err) {
       const msg = parseGitHubError(err).message || t("settings.github.unexpectedError");
       if (!workspaceDisposedRef.current) {
@@ -3681,11 +3802,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         setReviewPrBusy(false);
       }
     }
-  }, [canCompare, client, currentWorktreePath, findLocalTaskForRef, gitNetworkCliAvailable, offlineMode, onGlobalNotice, onSetActivePrDiff, onSwitchWorktree, onSwitchWorktreeAsync, project.id, project.key, repoBinding?.remoteName, selectedGitHubTask?.binding?.remoteName, selectTask, setView, t]);
+  }, [onGlobalNotice, preparePrWorktreeForDetail, t]);
 
-  const handleSendTaskToAgent = useCallback((prompt: string, mode: "develop" | "review", detail: GitHubTaskDetail) => {
-    const localTask = findLocalTaskForRef(detail.item);
-    const noticeText = `#${detail.item.number} ${detail.item.title}`;
+  const dispatchTaskToAgent = useCallback((payload: {
+    prompt: string;
+    mode: "develop" | "review";
+    detail: GitHubTaskDetail;
+    task?: AgentTaskRecord | null;
+    worktreePath?: string | null;
+    autoStart?: boolean;
+  }) => {
+    const { prompt, mode, detail, autoStart = false } = payload;
+    const localTask = payload.task ?? findLocalTaskForRef(detail.item);
+    const managedWt = findManagedWorktreeForRef(detail.item);
+    const resolvedWorktreePath =
+      payload.worktreePath ?? localTask?.deviceWorktreePath ?? managedWt?.worktreePath ?? currentWorktreePath;
+    const sessionLabel = `#${detail.item.number} ${detail.item.title}`;
+    const noticeText = autoStart
+      ? t("codeReview.tasks.dispatchStartedNotice", { number: detail.item.number })
+      : sessionLabel;
     const externalRef: GitHubExternalRef = localTask?.externalRef ?? {
       provider: "github",
       host: detail.item.host,
@@ -3708,11 +3843,56 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         taskRevision: localTask?.revision,
         interactionMode: mode,
         externalRef,
+        sessionLabel,
+        worktreePath: resolvedWorktreePath,
+        autoStart,
       });
     } else {
       onSendToAgent?.(prompt, noticeText);
     }
-  }, [findLocalTaskForRef, onSendGitHubTaskToAgent, onSendToAgent]);
+  }, [currentWorktreePath, findLocalTaskForRef, findManagedWorktreeForRef, onSendGitHubTaskToAgent, onSendToAgent, t]);
+
+  const handleSendTaskToAgent = useCallback((prompt: string, mode: "develop" | "review", detail: GitHubTaskDetail) => {
+    dispatchTaskToAgent({ prompt, mode, detail, autoStart: false });
+  }, [dispatchTaskToAgent]);
+
+  const handleOpenDispatchFromItem = useCallback(async (
+    item: GitHubTaskItem,
+    binding: GitHubRepoBinding | null,
+  ) => {
+    if (binding) setRepoBinding(binding);
+    const repoMatches =
+      githubMetaLoadedProjectId !== project.id ||
+      gitRemotes.some((remote) => matchesRepoCoordinates(remote.host, remote.owner, remote.repo, item));
+    if (!repoMatches) {
+      setSelectedGitHubTask({ item, binding });
+      return;
+    }
+    const seq = ++dispatchFetchSeqRef.current;
+    const accountId = binding?.accountId ?? repoBinding?.accountId ?? null;
+    try {
+      const fetched = await githubGetTaskDetail({
+        host: item.host,
+        owner: item.owner,
+        repo: item.repo,
+        kind: item.kind,
+        number: item.number,
+        accountId,
+      });
+      if (workspaceDisposedRef.current || seq !== dispatchFetchSeqRef.current) return;
+      setSelectedGitHubTask({ item: fetched.item, binding });
+      setDispatchModalState({
+        detail: fetched,
+        mode: fetched.item.kind === "pr" ? "review" : "develop",
+        selectedCommentKeys: defaultSelectedCommentKeys(fetched.comments),
+      });
+    } catch (err) {
+      if (workspaceDisposedRef.current || seq !== dispatchFetchSeqRef.current) return;
+      const msg = parseGitHubError(err).message || t("settings.github.unexpectedError");
+      setNotice(msg);
+      onGlobalNotice?.({ text: msg, error: true });
+    }
+  }, [gitRemotes, githubMetaLoadedProjectId, onGlobalNotice, project.id, repoBinding?.accountId, t]);
 
   const lastExternalModalNonceRef = useRef<number | null>(null);
   const processExternalModalRequest = useEffectEvent((request: NonNullable<CodeGitHubTasksProps["externalModalRequest"]>) => {
@@ -3881,6 +4061,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               setSelectedGitHubTask({ item, binding });
               if (binding) setRepoBinding(binding);
             }}
+            onDispatchToAgent={
+              onSendGitHubTaskToAgent || onSendToAgent
+                ? (item, binding) => {
+                    void handleOpenDispatchFromItem(item, binding);
+                  }
+                : undefined
+            }
             onOpenSettings={() => onOpenGitHubSettings?.()}
             onOpenExternalUrl={onOpenExternalUrl}
             onCleanWorktree={(worktreePath) => {
@@ -4175,6 +4362,17 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               onContinueWork={(task) => handleContinueTaskWork(task)}
               onReviewPrInCode={(detailData) => handleReviewPrInCode(detailData)}
               onSendToAgent={handleSendTaskToAgent}
+              onOpenAgentDispatch={
+                onSendGitHubTaskToAgent || onSendToAgent
+                  ? (mode, detailData, selectedKeys) => {
+                      setDispatchModalState({
+                        detail: detailData,
+                        mode,
+                        selectedCommentKeys: selectedKeys,
+                      });
+                    }
+                  : undefined
+              }
               onOpenDraftPr={openDraftPrForDetail}
               onOpenReviewSummary={openReviewSummaryForDetail}
               onOpenFileAtLine={(path, line) => {
@@ -4475,7 +4673,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         branchPattern={selectedGitHubTask?.binding?.branchPattern ?? repoBinding?.branchPattern ?? null}
         defaultBaseBranch={startWorkDetail.item.baseRef ?? primaryBranchName}
         existingLocalTask={findLocalTaskForRef(startWorkDetail.item)}
-        onStarted={(task, worktreePath, warning) => {
+        canLaunchAgent={Boolean(onSendGitHubTaskToAgent || onSendToAgent)}
+        onStarted={(task, worktreePath, warning, launchAgent) => {
+          const startedDetail = startWorkDetail;
           setStartWorkDetail(null);
           selectTask(task);
           if (warning) {
@@ -4486,8 +4686,43 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           if (onSwitchWorktree && worktreePath && worktreePath !== currentWorktreePath) {
             onSwitchWorktree(worktreePath);
           }
+          if (launchAgent && startedDetail) {
+            const prompt = buildTaskBriefPrompt({
+              detail: startedDetail,
+              selectedCommentKeys: defaultSelectedCommentKeys(startedDetail.comments),
+              mode: "develop",
+              attachedEvidence: task.attachedEvidence ?? null,
+            });
+            dispatchTaskToAgent({
+              prompt,
+              mode: "develop",
+              detail: startedDetail,
+              task,
+              worktreePath,
+              autoStart: true,
+            });
+          }
         }}
         onDismiss={() => setStartWorkDetail(null)}
+      />
+    )}
+    {dispatchModalState && (
+      <CodeAgentDispatchModal
+        key={`dispatch-${dispatchModalState.detail.item.host}/${dispatchModalState.detail.item.owner}/${dispatchModalState.detail.item.repo}#${dispatchModalState.detail.item.kind}:${dispatchModalState.detail.item.number}:${dispatchModalState.mode}`}
+        detail={dispatchModalState.detail}
+        mode={dispatchModalState.mode}
+        selectedCommentKeys={dispatchModalState.selectedCommentKeys}
+        existingLocalTask={findLocalTaskForRef(dispatchModalState.detail.item)}
+        managedWorktree={findManagedWorktreeForRef(dispatchModalState.detail.item)}
+        branchPattern={selectedGitHubTask?.binding?.branchPattern ?? repoBinding?.branchPattern ?? null}
+        defaultBaseBranch={dispatchModalState.detail.item.baseRef ?? primaryBranchName}
+        onPreparePrWorktree={(detailData) => preparePrWorktreeForDetail(detailData, { openChanges: false })}
+        onPrepareIssueWorktree={prepareIssueWorktreeForDispatch}
+        onDispatch={(payload) => {
+          setDispatchModalState(null);
+          dispatchTaskToAgent(payload);
+        }}
+        onDismiss={() => setDispatchModalState(null)}
       />
     )}
     {draftPrModalState && (

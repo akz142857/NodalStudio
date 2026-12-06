@@ -13,6 +13,7 @@ import {
   type AgentRuntimeConfig,
   type AgentTaskRecord,
   type AgentWorkspaceDefaults,
+  type GitHubExternalRef,
 } from "./agent-types";
 
 export const AGENT_RECORDS_CHANGED_EVENT = "nodalstudio:agent-records-changed";
@@ -210,7 +211,12 @@ export function createLeadAgent(
   };
 }
 
+export function githubTaskSessionId(ext: Pick<GitHubExternalRef, "kind" | "number">): string {
+  return `gh-${ext.kind}-${ext.number}`;
+}
+
 export function createSpecialistAgent(params: {
+  id?: string;
   repoKey: string;
   label: string;
   mandate?: string;
@@ -218,12 +224,14 @@ export function createSpecialistAgent(params: {
   connectionId?: string | null;
   model?: string | null;
   nativeTool?: AgentRoleRecord["nativeTool"];
+  runtime?: AgentRoleRecord["runtime"];
   avatarId?: AgentRoleRecord["avatarId"];
   presetKey?: AgentRoleRecord["presetKey"];
   pinned?: boolean;
+  externalRef?: GitHubExternalRef | null;
   createdBy?: AgentRoleRecord["createdBy"];
 }): AgentRoleRecord {
-  const id = generateAgentRecordId("agent");
+  const id = params.id?.trim() || generateAgentRecordId("agent");
   const now = new Date().toISOString();
   const mode = params.mode ?? "native_agent";
   return {
@@ -237,9 +245,11 @@ export function createSpecialistAgent(params: {
     connectionId: mode === "model_api" ? (params.connectionId ?? null) : null,
     model: mode === "model_api" ? (params.model ?? null) : null,
     nativeTool: mode === "native_agent" ? (params.nativeTool ?? "claude_code") : null,
+    ...(sanitizeRuntimeConfig(params.runtime) ? { runtime: sanitizeRuntimeConfig(params.runtime) } : {}),
     ...(params.avatarId ? { avatarId: params.avatarId } : {}),
     ...(params.presetKey ? { presetKey: params.presetKey } : {}),
     ...(params.pinned !== undefined ? { pinned: params.pinned } : {}),
+    ...(params.externalRef !== undefined ? { externalRef: params.externalRef } : {}),
     createdBy: params.createdBy ?? "user",
     createdAt: now,
     updatedAt: now,
@@ -297,6 +307,7 @@ export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
     ...(role.avatarId ? { avatarId: role.avatarId } : {}),
     ...(role.presetKey ? { presetKey: role.presetKey } : {}),
     ...(role.pinned !== undefined ? { pinned: role.pinned } : isLead ? { pinned: true } : {}),
+    ...(role.externalRef !== undefined ? { externalRef: role.externalRef } : {}),
     createdBy: role.createdBy ?? (isLead ? "system" : "user"),
     createdAt: role.createdAt ?? now,
     updatedAt: now,
@@ -311,11 +322,17 @@ export async function saveAgentRole(role: AgentRoleRecord): Promise<void> {
     notifyAgentRecordsChanged();
     return;
   }
+  const externalRefJson = next.externalRef === undefined
+    ? undefined
+    : next.externalRef === null
+      ? ""
+      : JSON.stringify(next.externalRef);
   await upsertWorkspaceRecord({
     entityType: "agent_role",
     scopeKey: next.repoKey,
     recordKey: next.id,
     payloadJson: JSON.stringify(next),
+    externalRefJson,
   });
   notifyAgentRecordsChanged();
 }

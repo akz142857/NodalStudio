@@ -48,6 +48,7 @@ export interface CodeTasksPanelProps {
   pendingUrlRef?: ParsedGitHubUrl | null;
   onConsumePendingUrl?: () => void;
   onSelectTask: (item: GitHubTaskItem, binding: GitHubRepoBinding | null) => void;
+  onDispatchToAgent?: (item: GitHubTaskItem, binding: GitHubRepoBinding | null) => void;
   onOpenSettings: () => void;
   onCleanWorktree?: (worktreePath: string, label: string) => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -165,6 +166,7 @@ export function CodeTasksPanel({
   pendingUrlRef,
   onConsumePendingUrl,
   onSelectTask,
+  onDispatchToAgent,
   onOpenSettings,
   onCleanWorktree,
   onOpenExternalUrl,
@@ -811,8 +813,8 @@ export function CodeTasksPanel({
     worktree: GitHubManagedWorktreeRecord | undefined,
   ) => {
     event.preventDefault();
-    const menuWidth = 200;
-    const menuHeight = 148;
+    const menuWidth = 220;
+    const menuHeight = onDispatchToAgent && !offlineMode ? 196 : 148;
     const maxX = typeof window !== "undefined" ? Math.max(8, window.innerWidth - menuWidth - 8) : event.clientX;
     const maxY = typeof window !== "undefined" ? Math.max(8, window.innerHeight - menuHeight - 8) : event.clientY;
     setRowMenu({
@@ -1237,6 +1239,12 @@ export function CodeTasksPanel({
                       selectedTaskRef.repo.toLowerCase() === item.repo.toLowerCase(),
                   );
 
+                  const dispatchLabel = t(
+                    item.kind === "pr"
+                      ? "codeReview.tasks.dispatchToAgentPr"
+                      : "codeReview.tasks.dispatchToAgentIssue",
+                  );
+
                   return (
                     <li key={`${item.kind}-${item.number}`}>
                       <div
@@ -1244,72 +1252,85 @@ export function CodeTasksPanel({
                         data-selected={isSelected || undefined}
                         onContextMenu={(event) => handleRowContextMenu(event, item, worktree)}
                       >
-                        <button
-                          type="button"
-                          className="code-tasks-row-main"
-                          aria-current={isSelected ? "true" : undefined}
-                          onClick={() => onSelectTask(item, binding)}
-                        >
-                          <span className="code-tasks-row-icon" data-state={iconStateForItem(item)}>
-                            <ActionIcon name={item.kind === "pr" ? "pullRequest" : "issueOpen"} />
-                          </span>
-                          <div className="code-tasks-row-text">
-                            <span className="code-tasks-row-title">{item.title}</span>
-                            <div className="code-tasks-row-meta">
-                              <span className="code-tasks-row-number">#{item.number}</span>
-                              {item.author && (
-                                <span className="code-tasks-row-author">@{item.author}</span>
-                              )}
-                              {relativeTime && (
-                                <span className="code-tasks-row-time" title={item.updatedAt}>
-                                  {relativeTime}
-                                </span>
-                              )}
-                              {item.isDraft && (
-                                <span className="code-tasks-badge">{t("codeReview.tasks.draftBadge")}</span>
-                              )}
-                              {item.state === "merged" && (
-                                <span className="code-tasks-badge" data-tone="logical">
-                                  {t("codeReview.tasks.mergedBadge")}
-                                </span>
-                              )}
-                              {item.state !== "open" && item.state !== "merged" && (
-                                <span className="code-tasks-badge" data-tone="danger">
-                                  {t("codeReview.tasks.closedBadge")}
-                                </span>
-                              )}
-                              {item.isFork && (
-                                <span className="code-tasks-badge" data-tone="warning">
-                                  {t("codeReview.tasks.forkBadge")}
-                                </span>
-                              )}
-                              {hasLocalTask && (
-                                <span className="code-tasks-badge" data-tone="accent">
-                                  {t("codeReview.tasks.localActive")}
-                                </span>
-                              )}
-                              {checkTone && checkLabel && (
-                                <span
-                                  className="code-tasks-check-dot"
-                                  role="img"
-                                  data-check={checkTone === "unknown" ? undefined : checkTone}
-                                  title={checkLabel}
-                                  aria-label={checkLabel}
-                                />
-                              )}
-                              {item.linkedPrNumbers.length > 0 && linkedPrLabel && (
-                                <span
-                                  className="code-tasks-badge"
-                                  title={linkedPrLabel}
-                                  aria-label={linkedPrLabel}
-                                >
-                                  <ActionIcon name="pullRequest" />
-                                  {item.linkedPrNumbers.length}
-                                </span>
-                              )}
+                        <div className="code-tasks-row-head">
+                          <button
+                            type="button"
+                            className="code-tasks-row-main"
+                            aria-current={isSelected ? "true" : undefined}
+                            onClick={() => onSelectTask(item, binding)}
+                          >
+                            <span className="code-tasks-row-icon" data-state={iconStateForItem(item)}>
+                              <ActionIcon name={item.kind === "pr" ? "pullRequest" : "issueOpen"} />
+                            </span>
+                            <div className="code-tasks-row-text">
+                              <span className="code-tasks-row-title">{item.title}</span>
+                              <div className="code-tasks-row-meta">
+                                <span className="code-tasks-row-number">#{item.number}</span>
+                                {item.author && (
+                                  <span className="code-tasks-row-author">@{item.author}</span>
+                                )}
+                                {relativeTime && (
+                                  <span className="code-tasks-row-time" title={item.updatedAt}>
+                                    {relativeTime}
+                                  </span>
+                                )}
+                                {item.isDraft && (
+                                  <span className="code-tasks-badge">{t("codeReview.tasks.draftBadge")}</span>
+                                )}
+                                {item.state === "merged" && (
+                                  <span className="code-tasks-badge" data-tone="logical">
+                                    {t("codeReview.tasks.mergedBadge")}
+                                  </span>
+                                )}
+                                {item.state !== "open" && item.state !== "merged" && (
+                                  <span className="code-tasks-badge" data-tone="danger">
+                                    {t("codeReview.tasks.closedBadge")}
+                                  </span>
+                                )}
+                                {item.isFork && (
+                                  <span className="code-tasks-badge" data-tone="warning">
+                                    {t("codeReview.tasks.forkBadge")}
+                                  </span>
+                                )}
+                                {hasLocalTask && (
+                                  <span className="code-tasks-badge" data-tone="accent">
+                                    {t("codeReview.tasks.localActive")}
+                                  </span>
+                                )}
+                                {checkTone && checkLabel && (
+                                  <span
+                                    className="code-tasks-check-dot"
+                                    role="img"
+                                    data-check={checkTone === "unknown" ? undefined : checkTone}
+                                    title={checkLabel}
+                                    aria-label={checkLabel}
+                                  />
+                                )}
+                                {item.linkedPrNumbers.length > 0 && linkedPrLabel && (
+                                  <span
+                                    className="code-tasks-badge"
+                                    title={linkedPrLabel}
+                                    aria-label={linkedPrLabel}
+                                  >
+                                    <ActionIcon name="pullRequest" />
+                                    {item.linkedPrNumbers.length}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        </button>
+                          </button>
+                          {onDispatchToAgent && !offlineMode && (
+                            <button
+                              type="button"
+                              className="code-tasks-row-agent-btn"
+                              aria-label={`${dispatchLabel} #${item.number}`}
+                              title={dispatchLabel}
+                              onClick={() => onDispatchToAgent(item, binding)}
+                            >
+                              <ActionIcon name="ai" />
+                            </button>
+                          )}
+                        </div>
                         {item.state !== "open" && worktree && onCleanWorktree && (
                           <div className="code-tasks-row-footer">
                             <Button
@@ -1359,6 +1380,29 @@ export function CodeTasksPanel({
             style={{ left: rowMenu.x, top: rowMenu.y }}
             onKeyDown={handleRowMenuKeyDown}
           >
+            {onDispatchToAgent && !offlineMode && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="code-tasks-context-item"
+                  onClick={() => {
+                    onDispatchToAgent(rowMenu.item, binding);
+                    setRowMenu(null);
+                  }}
+                >
+                  <ActionIcon name="ai" />
+                  <span>
+                    {t(
+                      rowMenu.item.kind === "pr"
+                        ? "codeReview.tasks.dispatchToAgentPr"
+                        : "codeReview.tasks.dispatchToAgentIssue",
+                    )}
+                  </span>
+                </button>
+                <div className="code-tasks-context-sep" role="separator" />
+              </>
+            )}
             <button
               type="button"
               role="menuitem"

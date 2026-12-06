@@ -25,7 +25,13 @@ export interface CodeStartWorkModalProps {
   branchPattern?: string | null;
   defaultBaseBranch?: string;
   existingLocalTask?: AgentTaskRecord | null;
-  onStarted: (task: AgentTaskRecord, worktreePath: string, warning?: string) => void;
+  canLaunchAgent?: boolean;
+  onStarted: (
+    task: AgentTaskRecord,
+    worktreePath: string,
+    warning?: string,
+    launchAgent?: boolean,
+  ) => void;
   onDismiss: () => void;
 }
 
@@ -47,6 +53,7 @@ export function CodeStartWorkModal({
   branchPattern = null,
   defaultBaseBranch,
   existingLocalTask = null,
+  canLaunchAgent = false,
   onStarted,
   onDismiss,
 }: CodeStartWorkModalProps) {
@@ -56,6 +63,7 @@ export function CodeStartWorkModal({
   const [baseRef, setBaseRef] = useState(defaultBaseBranch ?? item.baseRef ?? "main");
   const [branchName, setBranchName] = useState(() => suggestTaskBranchName(item, branchPattern));
   const [assignToMe, setAssignToMe] = useState(false);
+  const [launchAgentAfter, setLaunchAgentAfter] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [assignWarning, setAssignWarning] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -182,7 +190,7 @@ export function CodeStartWorkModal({
 
       await saveAgentTask(task);
       if (mountedRef.current) {
-        onStarted(task, wt.path, nonBlockingWarning);
+        onStarted(task, wt.path, nonBlockingWarning, canLaunchAgent && launchAgentAfter);
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -293,6 +301,18 @@ export function CodeStartWorkModal({
               onChange={(event) => setAssignToMe(event.target.checked)}
             />
             <span>{t("codeReview.tasks.assignToMe")}</span>
+          </label>
+        )}
+
+        {canLaunchAgent && (
+          <label className="code-task-modal-checkbox">
+            <input
+              type="checkbox"
+              checked={launchAgentAfter}
+              disabled={submitting}
+              onChange={(event) => setLaunchAgentAfter(event.target.checked)}
+            />
+            <span>{t("codeReview.tasks.startWorkAndLaunchAgent")}</span>
           </label>
         )}
 

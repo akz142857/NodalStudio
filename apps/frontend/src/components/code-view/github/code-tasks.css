@@ -486,11 +486,17 @@
   color: var(--ds-secondary);
 }
 
-.code-tasks-row-main {
+.code-tasks-row-head {
   display: flex;
   align-items: flex-start;
+  min-width: 0;
+}
+
+.code-tasks-row-main {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: flex-start;
   gap: 8px;
-  width: 100%;
   min-width: 0;
   padding: 8px 9px;
   border: 0;
@@ -499,6 +505,46 @@
   color: inherit;
   text-align: start;
   cursor: pointer;
+}
+
+.code-tasks-row-agent-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  margin: 6px 6px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  opacity: 0;
+  cursor: pointer;
+  transition:
+    opacity var(--ds-motion-fast),
+    background-color var(--ds-motion-fast),
+    color var(--ds-motion-fast);
+}
+
+.code-tasks-row-agent-btn > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.code-tasks-row:hover .code-tasks-row-agent-btn,
+.code-tasks-row:focus-within .code-tasks-row-agent-btn,
+.code-tasks-row-agent-btn:focus-visible {
+  opacity: 1;
+}
+
+.code-tasks-row-agent-btn:hover,
+.code-tasks-row-agent-btn:focus-visible {
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
 }
 
 .code-tasks-row-icon {
@@ -1469,6 +1515,31 @@
   border-top: 1px solid var(--ds-separator);
 }
 
+.code-task-dispatch-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  padding: 12px 14px;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+}
+
+.code-task-dispatch-title {
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1.4;
+  color: var(--ds-text);
+  overflow-wrap: break-word;
+}
+
+.code-task-dispatch-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-1);
+}
+
 .code-task-modal-hint {
   margin: 0;
   font-size: var(--ds-text-caption);
@@ -1541,6 +1612,7 @@
   .code-tasks-chip,
   .code-tasks-state-btn,
   .code-tasks-row,
+  .code-tasks-row-agent-btn,
   .code-task-detail-branches,
   .code-task-grouped-row {
     transition: none;

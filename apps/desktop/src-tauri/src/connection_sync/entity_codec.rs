@@ -414,11 +414,33 @@ pub(super) fn is_github_linked_agent_run(
     false
 }
 
+/// Fail-closed guard keeping GitHub-dedicated `agent_role` sessions device-local so private
+/// GitHub issue/PR titles in dedicated session labels are never exported into personal folder sync.
+pub(super) fn is_github_linked_agent_role(rec: &WorkspaceRecord) -> bool {
+    if rec.entity_type != "agent_role" {
+        return false;
+    }
+    if is_github_external_ref(rec.external_ref_json.as_deref()) {
+        return true;
+    }
+    if rec.payload_json.contains("<untrusted_github_content") {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json)
+        && has_non_empty_external_ref_field(&val)
+    {
+        return true;
+    }
+    false
+}
+
 pub(super) fn is_github_blocked_workspace_record(
     rec: &WorkspaceRecord,
     github_task_keys: &BTreeSet<(String, String)>,
 ) -> bool {
-    is_github_linked_agent_task(rec) || is_github_linked_agent_run(rec, github_task_keys)
+    is_github_linked_agent_task(rec)
+        || is_github_linked_agent_run(rec, github_task_keys)
+        || is_github_linked_agent_role(rec)
 }
 
 /// Persisted and UI-facing representation of one intercepted conflict or security boundary item.
@@ -1574,7 +1596,7 @@ pub(super) fn is_valid_remote_entity(kind: EntityKind, entity_id: &str, payload:
             if !(valid_type && valid_pref && has_keys) {
                 return false;
             }
-            if matches!(entity_type, Some("agent_task" | "agent_run")) {
+            if matches!(entity_type, Some("agent_task" | "agent_run" | "agent_role")) {
                 if payload
                     .get("externalRef")
                     .is_some_and(is_github_external_ref_value)
@@ -1779,6 +1801,74 @@ mod github_sync_guard_tests {
             EntityKind::WorkspaceRecord,
             "agent_run|personal|repo-alpha|run-inbound-gh",
             &inbound_brief_run
+        ));
+    }
+
+    #[test]
+    fn blocks_github_linked_agent_roles_from_personal_sync() {
+        let normal_role = WorkspaceRecord {
+            id: "role-normal".into(),
+            entity_type: "agent_role".into(),
+            scope_key: "repo-alpha".into(),
+            record_key: "spec-1".into(),
+            workspace_id: "personal".into(),
+            owner_id: "local".into(),
+            visibility: "personal".into(),
+            status: "open".into(),
+            version: 1,
+            payload_json: r#"{"id":"spec-1","label":"Reviewer","mandate":"Review code"}"#.into(),
+            external_ref_json: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            deleted_at: None,
+        };
+        let gh_ext_role = WorkspaceRecord {
+            id: "role-gh-ext".into(),
+            record_key: "gh-pr-42".into(),
+            payload_json: r##"{"id":"gh-pr-42","label":"#42 Secret PR title"}"##.into(),
+            external_ref_json: Some(
+                r#"{"provider":"github","host":"github.com","owner":"org","repo":"app","kind":"pr","number":42}"#
+                    .into(),
+            ),
+            ..normal_role.clone()
+        };
+        let gh_payload_role = WorkspaceRecord {
+            id: "role-gh-payload".into(),
+            record_key: "gh-issue-7".into(),
+            payload_json:
+                r##"{"id":"gh-issue-7","label":"#7 Private issue","externalRef":{"provider":"github","number":7}}"##
+                    .into(),
+            external_ref_json: None,
+            ..normal_role.clone()
+        };
+
+        assert!(!is_github_linked_agent_role(&normal_role));
+        assert!(is_github_linked_agent_role(&gh_ext_role));
+        assert!(is_github_linked_agent_role(&gh_payload_role));
+
+        assert!(encode_workspace_record_outbound(&normal_role).is_some());
+        assert!(encode_workspace_record_outbound(&gh_ext_role).is_none());
+        assert!(encode_workspace_record_outbound(&gh_payload_role).is_none());
+
+        let snapshot = LocalSnapshot {
+            workspace_records: vec![normal_role, gh_ext_role, gh_payload_role],
+            ..LocalSnapshot::default()
+        };
+        let exported = snapshot.canonical_entities(SyncScope::default(), &BTreeMap::new());
+        assert_eq!(exported.len(), 1);
+
+        let inbound_gh_role = serde_json::json!({
+            "entityType": "agent_role",
+            "workspaceId": "personal",
+            "scopeKey": "repo-alpha",
+            "recordKey": "gh-pr-42",
+            "payload": { "id": "gh-pr-42", "label": "#42 Secret PR" },
+            "externalRef": { "provider": "github", "number": 42 }
+        });
+        assert!(!is_valid_remote_entity(
+            EntityKind::WorkspaceRecord,
+            "agent_role|personal|repo-alpha|gh-pr-42",
+            &inbound_gh_role
         ));
     }
 }

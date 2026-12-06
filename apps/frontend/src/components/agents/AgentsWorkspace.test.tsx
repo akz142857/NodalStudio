@@ -781,17 +781,18 @@ describe("AgentsWorkspace Agent Roster", () => {
       }),
     );
 
-    // Review pill appears even when taskId is null.
+    // Review pill appears on the dedicated #108 PR session (keeping Lead Agent clean).
     expect(await screen.findByText("Read-Only Review")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /#108/ })).toHaveAttribute("aria-selected", "true");
 
-    // Creating/switching to a different session does not leak the review pill.
-    fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
+    // Switching to Lead session does not leak the review pill.
+    fireEvent.click(screen.getByRole("tab", { name: /Taoist Brows/ }));
     await waitFor(() => {
       expect(screen.queryByText("Read-Only Review")).toBeNull();
     });
 
-    // Switch back to Lead session -> review pill is still intact on Lead.
-    fireEvent.click(screen.getByRole("tab", { name: /Taoist Brows/ }));
+    // Switch back to dedicated #108 session -> review pill is still intact on #108.
+    fireEvent.click(screen.getByRole("tab", { name: /#108/ }));
     expect(await screen.findByText("Read-Only Review")).toBeInTheDocument();
 
     // Non-GitHub promptRequest clears GitHub metadata for the active session.
@@ -822,18 +823,145 @@ describe("AgentsWorkspace Agent Roster", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
-    // Review pill clears right after dispatch and persisted run carries externalRef + taskId.
+    // Review pill clears right after dispatch and persisted run carries externalRef + taskId + plan_readonly sandbox.
     await waitFor(() => {
       expect(screen.queryByText("Read-Only Review")).toBeNull();
     });
+    expect(driverMocks.runAgentCliTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cliSandbox: "plan_readonly",
+      }),
+    );
     await waitFor(async () => {
       const runs = await listAgentRuns("repo-gh");
       expect(runs).toHaveLength(1);
       expect(runs[0]).toMatchObject({
+        roleId: "gh-pr-108",
         taskId: "task-108",
         taskRevision: 2,
         externalRef: prRef,
       });
     });
+  });
+
+  it("auto-starts a dedicated read-only PR session in the isolated worktree when autoStart is true and reuses the session", async () => {
+    const { listAgentRoles } = await import("../code-view/agents/agent-storage");
+    const mockCodeReview: CodeReviewPlatform = {
+      current: vi.fn().mockResolvedValue({
+        id: "proj-gh-auto",
+        key: "repo-gh-auto",
+        name: "nodal-repo",
+        git: "git",
+        baseline: "abc1234",
+      }),
+      choose: vi.fn().mockResolvedValue(null),
+      changes: vi.fn().mockResolvedValue({
+        files: [],
+        limited: false,
+        git: {
+          baseline: "abc1234",
+          head: "def5678",
+          worktrees: [{ path: "/tmp/wt-main", current: true, branch: "main", head: "def5678", main: true }],
+        },
+      }),
+      directory: vi.fn().mockResolvedValue({ entries: [], limited: false }),
+      file: vi.fn().mockResolvedValue({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+    };
+
+    const prRef = {
+      provider: "github" as const,
+      host: "github.com",
+      repoId: "acme/nodal",
+      owner: "acme",
+      repo: "nodal",
+      kind: "pr" as const,
+      number: 42,
+      url: "https://github.com/acme/nodal/pull/42",
+    };
+
+    driverMocks.runAgentCliTurn.mockResolvedValue({
+      content: "Audit complete: no blocking issues.",
+      exitCode: 0,
+      completedAt: "2026-12-06T00:12:00Z",
+    });
+
+    const onConsumePromptRequest = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderWithReq = (promptRequest?: AgentPromptRequest) => (
+      <LocalAdaptationEnabled.Provider value={false}>
+        <QueryClientProvider client={queryClient}>
+          <AgentsWorkspace
+            codeReview={mockCodeReview}
+            snapshot={mockSnapshot}
+            offlineMode={false}
+            remoteAiAllowed={true}
+            databaseRemoteAiAllowed={true}
+            semantics={mockSemantics}
+            ontologyDefinitions={[]}
+            sidebarOpen={true}
+            contextDockOpen={true}
+            promptRequest={promptRequest}
+            onConsumePromptRequest={onConsumePromptRequest}
+            onOpenModelSettings={vi.fn()}
+          />
+        </QueryClientProvider>
+      </LocalAdaptationEnabled.Provider>
+    );
+
+    const rendered = render(
+      renderWithReq({
+        id: 50,
+        source: "github-task",
+        prompt: "Review PR #42 in isolated worktree",
+        sessionLabel: "#42 feat(auth): Global provisioning",
+        worktreePath: "/tmp/wt-pr-42-review",
+        interactionMode: "review",
+        externalRef: prRef,
+        autoStart: true,
+        notice: "Launched local Agent for #42.",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1);
+    });
+    expect(onConsumePromptRequest).toHaveBeenCalledWith(50);
+    const cliTurnCall = driverMocks.runAgentCliTurn.mock.calls[0]?.[0] as {
+      worktreePath: string;
+      cliSandbox?: string;
+      prompt: string;
+    };
+    expect(cliTurnCall.worktreePath).toBe("/tmp/wt-pr-42-review");
+    expect(cliTurnCall.cliSandbox).toBe("plan_readonly");
+    expect(cliTurnCall.prompt).toContain("Review PR #42 in isolated worktree");
+
+    const savedRoles = await listAgentRoles("repo-gh-auto");
+    const dedicated = savedRoles.find((r) => r.id === "gh-pr-42");
+    expect(dedicated).toMatchObject({
+      id: "gh-pr-42",
+      label: "#42 feat(auth): Global provisioning",
+      runtime: { useWorkspaceDefault: true, cliSandbox: "plan_readonly" },
+      externalRef: prRef,
+    });
+
+    // Dispatching a second request for the same PR reuses gh-pr-42 without duplicating tabs.
+    rendered.rerender(
+      renderWithReq({
+        id: 51,
+        source: "github-task",
+        prompt: "Follow up on PR #42",
+        sessionLabel: "#42 feat(auth): Global provisioning",
+        worktreePath: "/tmp/wt-pr-42-review",
+        interactionMode: "review",
+        externalRef: prRef,
+        autoStart: false,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(onConsumePromptRequest).toHaveBeenCalledWith(51);
+    });
+    const rosterTabs = screen.getByRole("tablist", { name: "Project Agent Roster" }).querySelectorAll('[role="tab"]');
+    expect(rosterTabs).toHaveLength(2);
   });
 });

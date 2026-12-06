@@ -50,6 +50,7 @@ import {
   deleteAgentRole,
   generateAgentRecordId,
   getAgentWorkspaceDefaults,
+  githubTaskSessionId,
   listAgentRoles,
   listAgentRuns,
   saveAgentRole,
@@ -174,6 +175,9 @@ export interface AgentPromptRequest {
   taskRevision?: number;
   interactionMode?: "develop" | "review";
   externalRef?: GitHubExternalRef | null;
+  sessionLabel?: string;
+  worktreePath?: string | null;
+  autoStart?: boolean;
 }
 
 interface SessionGitHubTaskMeta {
@@ -1276,6 +1280,15 @@ export function AgentsWorkspace({
   const waitingForProjectScope = Boolean(
     codeReview && (currentProjectQuery.isPending || waitingForWorktree),
   );
+  const executeStreamingTurnRef = useRef<
+    ((params: {
+      session: AgentRoleRecord;
+      tool: AgentNativeTool;
+      userMessage: string;
+      worktreePathOverride?: string | null;
+      forceReadOnlySandbox?: boolean;
+    }) => Promise<void>) | null
+  >(null);
 
   useEffect(() => {
     if (!promptRequest || consumedPromptIdRef.current === promptRequest.id || waitingForProjectScope) {
@@ -1292,17 +1305,62 @@ export function AgentsWorkspace({
       taskRevision,
       interactionMode,
       externalRef,
+      sessionLabel,
+      worktreePath,
+      autoStart,
     } = promptRequest;
-    const targetSessionKey = activeSessionKey;
     const targetRepoKey = repoKey;
     const targetSourceId = snapshotSourceId;
+    const effectiveTargetWorktree = worktreePath ?? activeWorktreePath ?? null;
     const resolvedExternalRef = externalRef
       ?? (taskId
         ? (activeRepoTasks.find((item) => item.id === taskId)?.externalRef
           ?? (activeGitHubTask?.id === taskId ? activeGitHubTask.externalRef : null))
         : null)
       ?? null;
-    queueMicrotask(() => {
+
+    void (async () => {
+      let targetSession: AgentRoleRecord = activeSession;
+      if (source === "github-task" && resolvedExternalRef) {
+        const dedicatedId = githubTaskSessionId(resolvedExternalRef);
+        const existing = effectiveSessions.find((item) => item.id === dedicatedId);
+        if (existing) {
+          targetSession = existing;
+        } else {
+          const usedPortraitIds = effectiveSessions.map((item) => resolveAgentIdentity(item).portraitId);
+          const identity = randomizeAgentIdentity(activeAvatar, usedPortraitIds, { rareHiddenChance: 0.12 });
+          const fallbackLabel = `#${resolvedExternalRef.number}`;
+          const compactLabel = (sessionLabel?.trim() || fallbackLabel).slice(0, 42);
+          const isReview = interactionMode === "review";
+          const created = createSpecialistAgent({
+            id: dedicatedId,
+            repoKey: targetRepoKey,
+            label: compactLabel,
+            mandate: isReview
+              ? `Read-only PR audit for ${resolvedExternalRef.owner}/${resolvedExternalRef.repo}#${resolvedExternalRef.number}. Do not modify repository files.`
+              : `Work on GitHub ${resolvedExternalRef.kind} ${resolvedExternalRef.owner}/${resolvedExternalRef.repo}#${resolvedExternalRef.number}.`,
+            mode: "native_agent",
+            nativeTool: defaultNativeTool,
+            runtime: isReview ? { useWorkspaceDefault: true, cliSandbox: "plan_readonly" } : undefined,
+            avatarId: identity.portraitId,
+            presetKey: isReview ? "reviewer" : "developer",
+            externalRef: resolvedExternalRef,
+            createdBy: "user",
+          });
+          try {
+            await saveAgentRole(created);
+          } catch {
+            // Keep in-memory dedicated session even if storage fails.
+          }
+          targetSession = created;
+          setSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
+        }
+        setSelectedSessionId(targetSession.id);
+      }
+
+      const targetSessionKey = `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
+      const currentScopeSessionKey = `${targetRepoKey}:${activeWorktreePath ?? ""}:${targetSession.id}`;
+
       if (source === "github-task") {
         const nextMeta: SessionGitHubTaskMeta = {
           repoKey: targetRepoKey,
@@ -1312,12 +1370,14 @@ export function AgentsWorkspace({
           ...(resolvedExternalRef ? { externalRef: resolvedExternalRef } : {}),
         };
         updateSessionGitHubTaskMeta(targetSessionKey, nextMeta);
+        if (currentScopeSessionKey !== targetSessionKey) {
+          updateSessionGitHubTaskMeta(currentScopeSessionKey, nextMeta);
+        }
       } else {
         updateSessionGitHubTaskMeta(targetSessionKey, null);
       }
+
       switchViewMode("chat");
-      setDraftBySession((prev) => ({ ...prev, [targetSessionKey]: prompt }));
-      setComposerFocusTick((n) => n + 1);
       if (dbContextAllowed && mountTableIds && mountTableIds.length > 0 && targetSourceId) {
         setInspectorTab("context");
         setDbSelectionBySource((prev) => {
@@ -1333,24 +1393,61 @@ export function AgentsWorkspace({
           };
         });
       }
+
+      const canAutoStart = Boolean(
+        source === "github-task"
+          && autoStart
+          && effectiveTargetWorktree
+          && !remoteAiBlocked
+          && executeStreamingTurnRef.current,
+      );
+
+      if (canAutoStart) {
+        const resolvedRuntime = resolveEffectiveAgentRuntime(targetSession, workspaceDefaults, defaultNativeTool);
+        if (notice) {
+          showToast(notice, "ok");
+        }
+        onConsumePromptRequest?.(id);
+        void executeStreamingTurnRef.current?.({
+          session: targetSession,
+          tool: resolvedRuntime.tool,
+          userMessage: prompt,
+          worktreePathOverride: effectiveTargetWorktree,
+          forceReadOnlySandbox: interactionMode === "review",
+        });
+        return;
+      }
+
+      setDraftBySession((prev) => ({
+        ...prev,
+        [targetSessionKey]: prompt,
+        ...(currentScopeSessionKey !== targetSessionKey ? { [currentScopeSessionKey]: prompt } : {}),
+      }));
+      setComposerFocusTick((n) => n + 1);
       if (notice) {
         showToast(notice, "ok");
       }
       onConsumePromptRequest?.(id);
-    });
+    })();
   }, [
+    activeAvatar,
     activeGitHubTask,
     activeRepoTasks,
-    activeSessionKey,
+    activeSession,
+    activeWorktreePath,
     dbContextAllowed,
+    defaultNativeTool,
+    effectiveSessions,
     onConsumePromptRequest,
     promptRequest,
+    remoteAiBlocked,
     repoKey,
     showToast,
     snapshotSourceId,
     switchViewMode,
     updateSessionGitHubTaskMeta,
     waitingForProjectScope,
+    workspaceDefaults,
   ]);
 
   const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }) => {
@@ -1685,8 +1782,11 @@ export function AgentsWorkspace({
     session: AgentRoleRecord;
     tool: AgentNativeTool;
     userMessage: string;
+    worktreePathOverride?: string | null;
+    forceReadOnlySandbox?: boolean;
   }) {
-    if (!activeWorktreePath) return;
+    const effectiveWorktreePath = params.worktreePathOverride ?? activeWorktreePath;
+    if (!effectiveWorktreePath) return;
     if (remoteAiBlocked) {
       showToast(remoteAiBlockMessage, "error");
       return;
@@ -1721,20 +1821,27 @@ export function AgentsWorkspace({
       databaseContextMarkdown: compiledDbContext.markdown,
     });
 
-    const scopedSessionKey = sessionScopeKey(params.session.id);
+    const effectiveScopeKey = `${repoKey}:${effectiveWorktreePath}`;
+    const scopedSessionKey = `${effectiveScopeKey}:${params.session.id}`;
     const rawTurnGitHubMeta = githubTaskMetaBySession[scopedSessionKey]
       ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
+      ?? githubTaskMetaBySession[sessionScopeKey(params.session.id)]
+      ?? githubTaskMetaBySessionRef.current[sessionScopeKey(params.session.id)]
       ?? null;
     const turnGitHubMeta = rawTurnGitHubMeta?.repoKey === repoKey ? rawTurnGitHubMeta : null;
     const turnRuntime = resolveEffectiveAgentRuntime(activeRole, workspaceDefaults, defaultNativeTool);
     const effectiveTurnTool = turnRuntime.tool;
+    const effectiveCliSandbox = params.forceReadOnlySandbox || turnGitHubMeta?.interactionMode === "review"
+      ? "plan_readonly"
+      : turnRuntime.cliSandbox;
     const isLeadRole = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID);
+    const effectiveExternalRef = turnGitHubMeta?.externalRef ?? activeRole.externalRef ?? null;
     const initialRun: GitHubLinkedAgentRunRecord = {
       id: runId,
       repoKey,
       taskId: turnGitHubMeta?.taskId ?? null,
       taskRevision: turnGitHubMeta?.taskRevision ?? null,
-      ...(turnGitHubMeta?.externalRef ? { externalRef: turnGitHubMeta.externalRef } : {}),
+      ...(effectiveExternalRef ? { externalRef: effectiveExternalRef } : {}),
       roleId: activeRole.id,
       roleLabel: activeRole.label,
       mode: "native_agent",
@@ -1746,7 +1853,7 @@ export function AgentsWorkspace({
       model: turnRuntime.model,
       reasoningEffort: turnRuntime.reasoningEffort !== "default" ? turnRuntime.reasoningEffort : null,
       fastMode: turnRuntime.fastMode || undefined,
-      cliSandbox: turnRuntime.cliSandbox,
+      cliSandbox: effectiveCliSandbox,
       endpointHost: null,
       baseCommit,
       targetCommit,
@@ -1766,7 +1873,7 @@ export function AgentsWorkspace({
       activeLeadRunsRef.current.set(runId, {
         runId,
         repoKey,
-        worktreePath: activeWorktreePath,
+        worktreePath: effectiveWorktreePath,
         leadSessionId: activeRole.id,
         taskId: turnGitHubMeta?.taskId ?? null,
         taskRevision: turnGitHubMeta?.taskRevision ?? null,
@@ -1774,6 +1881,10 @@ export function AgentsWorkspace({
       });
     }
     updateSessionGitHubTaskMeta(scopedSessionKey, null);
+    const activeScopedKey = sessionScopeKey(params.session.id);
+    if (activeScopedKey !== scopedSessionKey) {
+      updateSessionGitHubTaskMeta(activeScopedKey, null);
+    }
     liveTurnTextByRequestIdRef.current[requestId] = "";
     liveTurnThinkingByRequestIdRef.current[requestId] = "";
     liveTurnToolsByRequestIdRef.current[requestId] = [];
@@ -1784,7 +1895,7 @@ export function AgentsWorkspace({
         requestId,
         runId,
         repoKey,
-        workspaceScopeKey,
+        workspaceScopeKey: effectiveScopeKey,
         sessionId: params.session.id,
         sessionToolKey,
         tool: params.tool,
@@ -1821,13 +1932,13 @@ export function AgentsWorkspace({
       const result = await runAgentCliTurn({
         requestId,
         tool: effectiveTurnTool,
-        worktreePath: activeWorktreePath,
+        worktreePath: effectiveWorktreePath,
         prompt: fullPrompt,
         providerSessionId: providerSessionIdBySession[sessionToolKey] ?? null,
         model: turnRuntime.model,
         reasoningEffort: turnRuntime.reasoningEffort !== "default" ? turnRuntime.reasoningEffort : null,
         fastMode: turnRuntime.fastMode,
-        cliSandbox: turnRuntime.cliSandbox,
+        cliSandbox: effectiveCliSandbox,
         orchestration: orchestrationConfig,
         attachedDatabaseSourceId,
       });
@@ -1919,6 +2030,10 @@ export function AgentsWorkspace({
       }, 60);
     }
   }
+
+  useLayoutEffect(() => {
+    executeStreamingTurnRef.current = executeStreamingTurn;
+  });
 
   function insertPromptAndFocus(promptText: string, targetSessionId = activeSession.id) {
     const targetKey = sessionScopeKey(targetSessionId);
