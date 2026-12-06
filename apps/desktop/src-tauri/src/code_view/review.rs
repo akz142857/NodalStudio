@@ -2153,7 +2153,7 @@ pub(crate) async fn switch_code_review_worktree(
         {
             return Err(UNAVAILABLE.into());
         }
-        if let Some(key) = catalog.review_key(&next.folder) {
+        if let Some(key) = catalog.review_key(&next.root, &next.folder) {
             key.clone_into(&mut next.info.key);
         }
         state

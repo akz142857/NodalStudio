@@ -13,15 +13,24 @@ use super::files::{Repository, RootIdentity};
 const STORAGE_UNAVAILABLE: &str = "codeReviewProjectListUnavailable";
 pub(super) const PROJECT_UNAVAILABLE: &str = "codeReviewSavedProjectUnavailable";
 
-const FORMAT_VERSION: u16 = 1;
+const CATALOG_FORMAT_VERSION: u16 = 2;
 
 const fn default_format_version() -> u16 {
-    FORMAT_VERSION
+    1
+}
+
+#[derive(Deserialize)]
+struct RawProjectCatalog {
+    #[serde(default = "default_format_version")]
+    format_version: u16,
+    projects: Vec<SavedProject>,
+    #[serde(default)]
+    groups: Vec<SavedProjectGroup>,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(from = "RawProjectCatalog")]
 pub(super) struct ProjectCatalog {
-    #[serde(default = "default_format_version")]
     format_version: u16,
     // Most recently selected first, including pinned projects.
     projects: Vec<SavedProject>,
@@ -29,10 +38,25 @@ pub(super) struct ProjectCatalog {
     groups: Vec<SavedProjectGroup>,
 }
 
+impl From<RawProjectCatalog> for ProjectCatalog {
+    fn from(raw: RawProjectCatalog) -> Self {
+        let is_legacy_v1 = raw.format_version == 1;
+        let mut projects = raw.projects;
+        for project in &mut projects {
+            project.legacy_identity = is_legacy_v1 && project.folder.volume_uuid.is_none();
+        }
+        Self {
+            format_version: CATALOG_FORMAT_VERSION,
+            projects,
+            groups: raw.groups,
+        }
+    }
+}
+
 impl Default for ProjectCatalog {
     fn default() -> Self {
         Self {
-            format_version: FORMAT_VERSION,
+            format_version: CATALOG_FORMAT_VERSION,
             projects: Vec::new(),
             groups: Vec::new(),
         }
@@ -49,6 +73,8 @@ pub(super) struct SavedProject {
     pinned: bool,
     #[serde(default)]
     group_id: Option<Uuid>,
+    #[serde(skip)]
+    legacy_identity: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -83,7 +109,7 @@ impl ProjectFolderIdentity {
     pub(super) fn open_directory(&self, root: &Path) -> Result<(Repository, Self), String> {
         let (directory, identity) = Repository::open_directory(root, None)?;
         let current = Self::from_directory(&directory, identity);
-        if !self.matches(&current) && !self.is_legacy_same_inode(&current) {
+        if !self.matches(&current) {
             return Err("The repository folder changed. Choose it again.".into());
         }
         Ok((directory, current))
@@ -101,19 +127,28 @@ impl ProjectFolderIdentity {
     fn is_legacy_same_inode(&self, current: &Self) -> bool {
         self.volume_uuid.is_none()
             && current.volume_uuid.is_some()
+            && self.identity.inode() > 2
             && self.identity.has_same_inode(&current.identity)
     }
 }
 
 impl SavedProject {
+    fn can_upgrade_legacy(&self, current: &ProjectFolderIdentity) -> bool {
+        self.legacy_identity && self.folder.is_legacy_same_inode(current)
+    }
+
     pub(super) fn open_directory(&self) -> Result<(Repository, ProjectFolderIdentity), String> {
-        self.folder
-            .open_directory(&self.root)
-            .map_err(|_| PROJECT_UNAVAILABLE.into())
+        let (directory, identity) =
+            Repository::open_directory(&self.root, None).map_err(|_| PROJECT_UNAVAILABLE)?;
+        let current = ProjectFolderIdentity::from_directory(&directory, identity);
+        if !self.folder.matches(&current) && !self.can_upgrade_legacy(&current) {
+            return Err(PROJECT_UNAVAILABLE.into());
+        }
+        Ok((directory, current))
     }
 
     fn matches_confirmed_legacy(&self, root: &Path, folder: &ProjectFolderIdentity) -> bool {
-        self.folder.is_legacy_same_inode(folder)
+        self.can_upgrade_legacy(folder)
             && crate::file_access::normalize_path(&self.root)
                 == crate::file_access::normalize_path(root)
     }
@@ -306,10 +341,15 @@ impl ProjectCatalog {
             .ok_or_else(|| PROJECT_UNAVAILABLE.into())
     }
 
-    pub(super) fn review_key(&self, folder: &ProjectFolderIdentity) -> Option<&str> {
+    pub(super) fn review_key(&self, root: &Path, folder: &ProjectFolderIdentity) -> Option<&str> {
         self.projects
             .iter()
             .find(|entry| entry.folder.matches(folder))
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|entry| entry.matches_confirmed_legacy(root, folder))
+            })
             .map(|entry| entry.review_key.as_str())
     }
 
@@ -346,6 +386,7 @@ impl ProjectCatalog {
                 review_key: review_key.to_owned(),
                 pinned: false,
                 group_id: None,
+                legacy_identity: false,
             },
             |position| {
                 let mut entry = self.projects.remove(position);
@@ -356,6 +397,7 @@ impl ProjectCatalog {
                     review_key.clone_into(&mut entry.review_key);
                 }
                 entry.folder.clone_from(folder);
+                entry.legacy_identity = false;
                 entry
             },
         );
@@ -370,10 +412,11 @@ impl ProjectCatalog {
     ) -> Result<SavedProject, String> {
         let position = self.position(id)?;
         let saved = &mut self.projects[position];
-        if !saved.folder.matches(folder) && !saved.folder.is_legacy_same_inode(folder) {
+        if !saved.folder.matches(folder) && !saved.can_upgrade_legacy(folder) {
             return Err(PROJECT_UNAVAILABLE.into());
         }
         saved.folder.clone_from(folder);
+        saved.legacy_identity = false;
         self.projects[..=position].rotate_right(1);
         Ok(self.projects[0].clone())
     }
@@ -541,6 +584,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn macos_reopens_a_saved_project_when_only_the_device_number_changes() {
         let root = tempfile::tempdir().unwrap();
         let folder = folder_at(root.path());
@@ -560,9 +604,34 @@ mod tests {
         let updated = serde_json::to_value(restored).unwrap();
         assert_eq!(updated["projects"][0]["identity"][0], original_device);
 
+        let mut v2_no_uuid = serialized.clone();
+        v2_no_uuid["projects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("volume_uuid");
+        let v2_catalog: ProjectCatalog = serde_json::from_value(v2_no_uuid).unwrap();
+        // v2 entries without volume_uuid (e.g. SMB/exFAT/FAT32) must NOT allow loose inode-only matching.
+        assert!(v2_catalog.get(saved.id).unwrap().open_directory().is_err());
+        assert!(v2_catalog.review_key(root.path(), &folder).is_none());
+
+        serialized["format_version"] = serde_json::json!(1);
         let stale_legacy = serialized["projects"][0].as_object_mut().unwrap();
         stale_legacy.remove("volume_uuid");
         let mut legacy: ProjectCatalog = serde_json::from_value(serialized.clone()).unwrap();
+        // Live session `ProjectFolderIdentity::open_directory` remains strict and rejects mismatched device.
+        assert!(
+            legacy
+                .get(saved.id)
+                .unwrap()
+                .folder
+                .open_directory(root.path())
+                .is_err()
+        );
+        // Un-upgraded v1 legacy entry preserves review_key when switching worktrees back.
+        assert_eq!(
+            legacy.review_key(root.path(), &folder),
+            Some("original-review")
+        );
         let (_, upgraded) = legacy.get(saved.id).unwrap().open_directory().unwrap();
         let upgraded_entry = legacy.select(saved.id, &upgraded).unwrap();
         assert_eq!(upgraded_entry.review_key, "original-review");
@@ -570,6 +639,26 @@ mod tests {
         assert_eq!(
             legacy.get(saved.id).unwrap().folder.volume_uuid,
             folder.volume_uuid
+        );
+
+        // Volume root inodes (<= 2) must NEVER match via legacy same-inode fallback.
+        let mut root_inode_legacy = serialized.clone();
+        root_inode_legacy["projects"][0]["identity"][1] = serde_json::json!(2);
+        let root_inode_catalog: ProjectCatalog = serde_json::from_value(root_inode_legacy).unwrap();
+        let mut synthetic_root_folder_json = serde_json::to_value(&folder).unwrap();
+        synthetic_root_folder_json["identity"][1] = serde_json::json!(2);
+        let synthetic_root_folder: ProjectFolderIdentity =
+            serde_json::from_value(synthetic_root_folder_json).unwrap();
+        assert!(
+            !root_inode_catalog
+                .get(saved.id)
+                .unwrap()
+                .can_upgrade_legacy(&synthetic_root_folder)
+        );
+        assert!(
+            root_inode_catalog
+                .review_key(root.path(), &synthetic_root_folder)
+                .is_none()
         );
 
         let mut wrong_inode_legacy = serialized.clone();
