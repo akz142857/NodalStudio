@@ -14,6 +14,7 @@ import {
 import { useMemo, type ReactNode } from "react";
 import { useI18n } from "../../../i18n";
 import { readAgentPreviewImage } from "../../../platform/agent-cli-driver";
+import { openPlatformExternalUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import { TurnToolActivityBar } from "../AgentOrchestrationCards";
 import {
@@ -74,6 +75,7 @@ export function NodalRendererProvider({ children }: { children: ReactNode }) {
       renderIcon: (name) => <ActionIcon name={name} />,
       highlighter: nodalCodeHighlighter,
       resolveLocalImage: readAgentPreviewImage,
+      openExternalUrl: openPlatformExternalUrl,
       renderToolTrace: (tools) => <TurnToolActivityBar toolsUsed={tools} />,
     }),
     [t],

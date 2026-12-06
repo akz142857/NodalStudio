@@ -91,6 +91,7 @@ export interface AgentContentCanvasProps {
   isStreaming?: boolean;
   onCopy: (text: string) => void;
   onOpenFilePath?: (target: { relativePath: string; line?: number; column?: number }) => void;
+  onOpenExternalUrl?: (url: string) => void;
   knownTables?: readonly AgentTableRef[];
   onLocateTable?: (table: AgentTableRef) => void;
   onOpenSqlInQuery?: (sql: string) => void;
@@ -171,6 +172,7 @@ function safeHref(raw: string): string | undefined {
 
 interface InlineHandlers {
   onOpenFilePath?: AgentContentCanvasProps["onOpenFilePath"];
+  onOpenExternalUrl?: (url: string) => void;
   onLocateTable?: AgentContentCanvasProps["onLocateTable"];
   tableLookup: TableLookup | null;
   renderIcon: (name: RendererIconName) => ReactNode;
@@ -182,7 +184,7 @@ function renderInline(
   handlers: InlineHandlers,
   depth = 0,
 ): ReactNode[] {
-  const { onOpenFilePath, onLocateTable, tableLookup, renderIcon } = handlers;
+  const { onOpenFilePath, onOpenExternalUrl, onLocateTable, tableLookup, renderIcon } = handlers;
   if (depth >= MAX_INLINE_DEPTH || !text) return [text];
   const nodes: ReactNode[] = [];
   let cursor = 0;
@@ -234,6 +236,7 @@ function renderInline(
           }
           const href = safeHref(rawUrl);
           if (href) {
+            const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
             nodes.push(
               <a
                 key={`${keyPrefix}-imga-${tokenIndex++}`}
@@ -241,6 +244,10 @@ function renderInline(
                 target="_blank"
                 rel="noopener noreferrer"
                 className="agent-renderer-link"
+                onClick={interceptExternal ? (event) => {
+                  event.preventDefault();
+                  onOpenExternalUrl?.(href);
+                } : undefined}
               >
                 {alt || rawUrl}
               </a>,
@@ -316,6 +323,7 @@ function renderInline(
             : (rawDest.split(/\s+/)[0] ?? "");
           const href = safeHref(rawUrl);
           if (href) {
+            const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
             nodes.push(
               <a
                 key={`${keyPrefix}-a-${tokenIndex++}`}
@@ -323,6 +331,10 @@ function renderInline(
                 target="_blank"
                 rel="noopener noreferrer"
                 className="agent-renderer-link"
+                onClick={interceptExternal ? (event) => {
+                  event.preventDefault();
+                  onOpenExternalUrl?.(href);
+                } : undefined}
               >
                 {renderInline(label, `${keyPrefix}-al-${tokenIndex}`, handlers, depth + 1)}
               </a>,
@@ -826,6 +838,7 @@ export function AgentContentCanvas({
   isStreaming = false,
   onCopy,
   onOpenFilePath,
+  onOpenExternalUrl,
   knownTables,
   onLocateTable,
   onOpenSqlInQuery,
@@ -833,12 +846,19 @@ export function AgentContentCanvas({
   worktreePath,
   className,
 }: AgentContentCanvasProps) {
-  const { messages, renderIcon } = useAgentRendererHost();
+  const { messages, renderIcon, openExternalUrl } = useAgentRendererHost();
+  const effectiveOpenExternalUrl = onOpenExternalUrl ?? openExternalUrl;
   const blocks = useMemo(() => parseAgentDocument(text), [text]);
   const tableLookup = useMemo(() => buildTableLookup(knownTables), [knownTables]);
   const handlers = useMemo<InlineHandlers>(
-    () => ({ onOpenFilePath, onLocateTable, tableLookup, renderIcon }),
-    [onLocateTable, onOpenFilePath, renderIcon, tableLookup],
+    () => ({
+      onOpenFilePath,
+      onOpenExternalUrl: effectiveOpenExternalUrl,
+      onLocateTable,
+      tableLookup,
+      renderIcon,
+    }),
+    [effectiveOpenExternalUrl, onLocateTable, onOpenFilePath, renderIcon, tableLookup],
   );
   const calloutLabels: Record<CalloutKind, string> = messages.callout;
   const disclosureLabels = useMemo(() => ({

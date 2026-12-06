@@ -1975,6 +1975,8 @@
 .agents-chat-bubble-user {
   align-self: flex-end;
   max-width: 78%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 9px 14px;
   border-radius: var(--ds-radius-dialog);
   background: color-mix(in srgb, var(--ds-text) 5.5%, transparent);
@@ -1984,10 +1986,304 @@
   line-height: 1.55;
 }
 
-.agents-chat-bubble-user p {
-  margin: 0;
-  white-space: pre-wrap;
+.agents-chat-bubble-user:has(.agents-user-brief) {
+  max-width: min(86%, 680px);
+  padding: 12px 15px;
+  border: 1px solid color-mix(in srgb, var(--ds-text) 8%, transparent);
+  background: color-mix(in srgb, var(--ds-text) 3.5%, var(--ds-surface));
+}
+
+.agents-chat-user-markdown {
+  line-height: 1.58;
   overflow-wrap: anywhere;
+}
+
+.agents-chat-user-markdown .agent-renderer-p {
+  margin: 0 0 8px;
+}
+
+.agents-chat-user-markdown .agent-renderer-p:last-child {
+  margin-bottom: 0;
+}
+
+.agents-chat-user-markdown .agent-renderer-h {
+  margin: 12px 0 6px;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-chat-user-markdown .agent-renderer-list {
+  margin: 6px 0 8px;
+}
+
+.agents-chat-user-markdown .agent-renderer-list:last-child {
+  margin-bottom: 0;
+}
+
+.agents-chat-user-markdown .agent-renderer-inline-code {
+  background: color-mix(in srgb, var(--ds-text) 7%, var(--ds-surface));
+}
+
+/* Structured GitHub PR / Issue Dispatched Brief inside User Bubble */
+.agents-user-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agents-user-brief-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.agents-user-brief-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agents-user-brief-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-accent-fill) 11%, transparent);
+  color: var(--ds-accent);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+  transition: background-color var(--ds-motion-fast) ease;
+}
+
+a.agents-user-brief-ref:hover {
+  background: color-mix(in srgb, var(--ds-accent-fill) 18%, transparent);
+  text-decoration: underline;
+}
+
+.agents-user-brief-ref > svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  opacity: 0.78;
+}
+
+.agents-user-brief-mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-text) 6%, transparent);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agents-user-brief-mode[data-mode="review"] {
+  background: color-mix(in srgb, var(--ds-warning) 12%, transparent);
+  color: var(--ds-warning);
+}
+
+.agents-user-brief-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-positive) 12%, transparent);
+  color: var(--ds-positive);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agents-user-brief-state[data-state="merged"] {
+  background: color-mix(in srgb, var(--ds-accent-fill) 12%, transparent);
+  color: var(--ds-accent);
+}
+
+.agents-user-brief-state[data-state="closed"] {
+  background: color-mix(in srgb, var(--ds-danger) 11%, transparent);
+  color: var(--ds-danger);
+}
+
+.agents-user-brief-state[data-state="draft"] {
+  background: color-mix(in srgb, var(--ds-text) 7%, transparent);
+  color: var(--ds-secondary);
+}
+
+.agents-user-brief-author {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.agents-user-brief-title {
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1.4;
+  color: var(--ds-text);
+  overflow-wrap: anywhere;
+}
+
+.agents-user-brief-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-tertiary);
+}
+
+.agents-user-brief-repo {
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-secondary);
+}
+
+.agents-user-brief-sep {
+  opacity: 0.6;
+}
+
+.agents-user-brief-branches {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-badge);
+  color: var(--ds-secondary);
+  overflow-wrap: anywhere;
+}
+
+.agents-user-brief-body {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-text) 8%, transparent);
+}
+
+.agents-user-brief-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-text) 8%, transparent);
+}
+
+.agents-user-brief-section-label {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-secondary);
+}
+
+.agents-user-brief-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-control);
+  background: color-mix(in srgb, var(--ds-text) 3.5%, transparent);
+}
+
+.agents-user-brief-comment-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--ds-text-caption);
+}
+
+.agents-user-brief-comment-author {
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-secondary);
+}
+
+.agents-user-brief-comment-loc {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-badge);
+  color: var(--ds-tertiary);
+}
+
+.agents-user-brief-extra {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-text) 8%, transparent);
+}
+
+/* Forwarded Agent Quote inside User Bubble */
+.agents-user-forwarded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agents-user-quote {
+  border-radius: var(--ds-radius-control);
+  border: 1px solid color-mix(in srgb, var(--ds-text) 8%, transparent);
+  background: color-mix(in srgb, var(--ds-text) 3%, var(--ds-surface));
+  overflow: hidden;
+}
+
+.agents-user-quote-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agents-user-quote-summary::-webkit-details-marker {
+  display: none;
+}
+
+.agents-user-quote-summary:hover {
+  background: color-mix(in srgb, var(--ds-text) 3%, transparent);
+}
+
+.agents-user-quote-summary > svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--ds-tertiary);
+  transition: transform var(--ds-motion-fast) ease;
+}
+
+.agents-user-quote[open] > .agents-user-quote-summary > svg {
+  transform: rotate(180deg);
+}
+
+.agents-user-quote-source {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-accent-fill) 10%, transparent);
+  color: var(--ds-accent);
+  font-weight: var(--ds-weight-medium);
+}
+
+.agents-user-quote-branch {
+  flex: none;
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-badge);
+  color: var(--ds-tertiary);
+}
+
+.agents-user-quote-snippet {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ds-tertiary);
+}
+
+.agents-user-quote-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-text) 7%, transparent);
 }
 
 .agents-chat-bubble-assistant {
@@ -2131,6 +2427,123 @@
 .agents-chat-composer-card:focus-within {
   background: var(--ds-surface);
   box-shadow: none;
+}
+
+/* Quoted Forwarded Reply Attachment Card inside Composer */
+.agents-composer-quote-card {
+  display: flex;
+  flex-direction: column;
+  margin: 2px 0 4px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid color-mix(in srgb, var(--ds-text) 8%, transparent);
+  border-inline-start: 2.5px solid var(--ds-accent);
+  background: color-mix(in srgb, var(--ds-text) 3%, var(--ds-surface));
+  overflow: hidden;
+}
+
+.agents-composer-quote-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 6px 4px 8px;
+}
+
+.agents-composer-quote-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.agents-composer-quote-source {
+  flex: none;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+  white-space: nowrap;
+}
+
+.agents-composer-quote-snippet {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+
+.agents-composer-quote-chars {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-text) 6%, transparent);
+  color: var(--ds-tertiary);
+  font-size: var(--ds-text-badge);
+  font-variant-numeric: tabular-nums;
+}
+
+.agents-composer-quote-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ds-surface .agents-composer-quote-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-accent);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+}
+
+.ds-surface .agents-composer-quote-btn:hover {
+  background: color-mix(in srgb, var(--ds-accent-fill) 10%, transparent);
+}
+
+.ds-surface .agents-composer-quote-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-tertiary);
+  cursor: pointer;
+}
+
+.ds-surface .agents-composer-quote-remove:hover {
+  background: color-mix(in srgb, var(--ds-text) 7%, transparent);
+  color: var(--ds-text);
+}
+
+.ds-surface .agents-composer-quote-remove > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.agents-composer-quote-preview {
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 9px 11px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-text) 7%, transparent);
+  background: var(--ds-surface);
 }
 
 .ds-surface .agents-chat-input {

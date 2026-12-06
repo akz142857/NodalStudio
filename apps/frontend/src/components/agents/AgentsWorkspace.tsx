@@ -38,10 +38,13 @@ import { SidebarRail } from "../SidebarRail";
 import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "../code-view/CodeProjectsPanel";
 import "../code-view/code-review.css";
 import {
+  AgentContentCanvas,
   AgentTurnRenderer,
   buildTurnMessageBlocks,
   type AgentTableRef,
 } from "./renderer";
+import { AgentUserPromptContent } from "./AgentUserPromptContent";
+import { buildForwardedQuotePrompt } from "./user-prompt-parser";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
@@ -446,6 +449,10 @@ export function AgentsWorkspace({
 
   // Contextual Apple HIG menus & single-engine capability picker
   const [forwardMenu, setForwardMenu] = useState<{ replyText: string; anchor: HTMLElement } | null>(null);
+  const [forwardedQuoteBySession, setForwardedQuoteBySession] = useState<
+    Record<string, { sourceLabel: string; sourcePortraitId?: string; branchNote: string; replyText: string }>
+  >({});
+  const [quotePreviewSessionKey, setQuotePreviewSessionKey] = useState<string | null>(null);
   const [createAgentMenuAnchor, setCreateAgentMenuAnchor] = useState<HTMLElement | null>(null);
   const [capabilityPickerOpen, setCapabilityPickerOpen] = useState(false);
   const [workspaceDefaultsRaw, setWorkspaceDefaultsRaw] = useState<AgentWorkspaceDefaults | null>(null);
@@ -1889,6 +1896,13 @@ export function AgentsWorkspace({
     liveTurnThinkingByRequestIdRef.current[requestId] = "";
     liveTurnToolsByRequestIdRef.current[requestId] = [];
     setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: "" }));
+    setForwardedQuoteBySession((prev) => {
+      if (!prev[scopedSessionKey]) return prev;
+      const next = { ...prev };
+      delete next[scopedSessionKey];
+      return next;
+    });
+    setQuotePreviewSessionKey((prev) => (prev === scopedSessionKey ? null : prev));
     setLiveTurnsByRequestId((prev) => ({
       ...prev,
       [requestId]: {
@@ -2042,17 +2056,27 @@ export function AgentsWorkspace({
     setComposerFocusTick((tick) => tick + 1);
   }
 
-  function buildForwardReviewPrompt(replyText: string): string {
-    const excerpt = replyText.trim().length > 2400
-      ? `${replyText.trim().slice(0, 2400)}\n…`
-      : replyText.trim();
+  function attachForwardedQuoteToSession(targetSessionId: string, replyText: string) {
+    const cleanReply = replyText.trim();
+    if (!cleanReply) return;
+    const targetKey = sessionScopeKey(targetSessionId);
     const branchNote = targetCommit ? ` (${targetCommit.slice(0, 8)})` : "";
-    return `${t("agentsWorkspace.forwardPromptLead", { source: activeSession.label, branch: branchNote })}\n\n---\n${excerpt}`;
+    setForwardedQuoteBySession((prev) => ({
+      ...prev,
+      [targetKey]: {
+        sourceLabel: activeSession.label,
+        sourcePortraitId: resolveAgentIdentity(activeSession).portraitId,
+        branchNote,
+        replyText: cleanReply,
+      },
+    }));
+    setQuotePreviewSessionKey(null);
+    setComposerFocusTick((tick) => tick + 1);
   }
 
   function forwardReplyToAgent(targetRole: AgentRoleRecord, replyText: string) {
     handleSelectSession(targetRole.id);
-    insertPromptAndFocus(buildForwardReviewPrompt(replyText), targetRole.id);
+    attachForwardedQuoteToSession(targetRole.id, replyText);
     setForwardMenu(null);
   }
 
@@ -2072,7 +2096,7 @@ export function AgentsWorkspace({
     await saveAgentRole(created);
     setRosterRollTickById((prev) => ({ ...prev, [created.id]: (prev[created.id] ?? 0) + 1 }));
     handleSelectSession(created.id);
-    insertPromptAndFocus(buildForwardReviewPrompt(replyText), created.id);
+    attachForwardedQuoteToSession(created.id, replyText);
     setForwardMenu(null);
   }
 
@@ -2879,7 +2903,16 @@ export function AgentsWorkspace({
                             return (
                               <div key={run.id} className="agents-chat-turn">
                                 <div className="agents-chat-bubble-user">
-                                  <p>{run.prompt}</p>
+                                  <AgentUserPromptContent
+                                    prompt={run.prompt}
+                                    onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
+                                    onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
+                                    knownTables={knownTables}
+                                    onLocateTable={onLocateTable}
+                                    onOpenSqlInQuery={onOpenSqlInQuery}
+                                    onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
+                                    worktreePath={activeWorktreePath}
+                                  />
                                 </div>
                                 <div className="agents-chat-bubble-assistant" data-status={run.status} data-note-source>
                                   {showInlineStatus && (
@@ -3025,6 +3058,72 @@ export function AgentsWorkspace({
                         </div>
                       )}
 
+                      {(() => {
+                        const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
+                        if (!activeQuote) return null;
+                        const isPreviewOpen = quotePreviewSessionKey === activeSessionKey;
+                        const excerpt = extractRosterSnippet(activeQuote.replyText, 72);
+                        return (
+                          <div className="agents-composer-quote-card" data-expanded={isPreviewOpen ? "true" : "false"}>
+                            <div className="agents-composer-quote-bar">
+                              <div className="agents-composer-quote-meta">
+                                {activeQuote.sourcePortraitId && (
+                                  <AgentAvatar portraitId={activeQuote.sourcePortraitId} size="xs" />
+                                )}
+                                <span className="agents-composer-quote-source">{activeQuote.sourceLabel}</span>
+                                {excerpt && (
+                                  <span className="agents-composer-quote-snippet">{excerpt}</span>
+                                )}
+                                <span className="agents-composer-quote-chars">
+                                  {activeQuote.replyText.length.toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="agents-composer-quote-actions">
+                                <button
+                                  type="button"
+                                  className="agents-composer-quote-btn"
+                                  aria-expanded={isPreviewOpen}
+                                  onClick={() => setQuotePreviewSessionKey((prev) => (prev === activeSessionKey ? null : activeSessionKey))}
+                                >
+                                  {isPreviewOpen ? t("navigation.collapse") : t("codeReview.preview")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="agents-composer-quote-remove"
+                                  aria-label={t("agentsWorkspace.rosterClose")}
+                                  title={t("agentsWorkspace.rosterClose")}
+                                  onClick={() => {
+                                    setForwardedQuoteBySession((prev) => {
+                                      const next = { ...prev };
+                                      delete next[activeSessionKey];
+                                      return next;
+                                    });
+                                    setQuotePreviewSessionKey((prev) => (prev === activeSessionKey ? null : prev));
+                                  }}
+                                >
+                                  <ActionIcon name="close" />
+                                </button>
+                              </div>
+                            </div>
+                            {isPreviewOpen && (
+                              <div className="agents-composer-quote-preview">
+                                <AgentContentCanvas
+                                  text={activeQuote.replyText}
+                                  onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
+                                  onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
+                                  knownTables={knownTables}
+                                  onLocateTable={onLocateTable}
+                                  onOpenSqlInQuery={onOpenSqlInQuery}
+                                  onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
+                                  worktreePath={activeWorktreePath}
+                                  className="agents-chat-markdown agents-chat-user-markdown"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                       <textarea
                         ref={composerRef}
                         className="agents-chat-input"
@@ -3044,11 +3143,23 @@ export function AgentsWorkspace({
                           }
                           if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
-                            if (activeDraft.trim() && !activeSessionLiveTurn && !remoteAiBlocked) {
+                            const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
+                            if ((activeDraft.trim() || activeQuote) && !activeSessionLiveTurn && !remoteAiBlocked) {
+                              const userMessage = activeQuote
+                                ? buildForwardedQuotePrompt({
+                                  instruction: activeDraft.trim() || t("agentsWorkspace.forwardPromptLead", {
+                                    source: activeQuote.sourceLabel,
+                                    branch: activeQuote.branchNote,
+                                  }),
+                                  sourceLabel: activeQuote.sourceLabel,
+                                  branchNote: activeQuote.branchNote,
+                                  replyText: activeQuote.replyText,
+                                })
+                                : activeDraft;
                               void executeStreamingTurn({
                                 session: activeSession,
                                 tool: activeTool,
-                                userMessage: activeDraft,
+                                userMessage,
                               });
                             }
                           }
@@ -3107,12 +3218,30 @@ export function AgentsWorkspace({
                               type="button"
                               variant="primary"
                               size="small"
-                              disabled={remoteAiBlocked || Boolean(activeSessionLiveTurn) || !activeDraft.trim()}
-                              onClick={() => void executeStreamingTurn({
-                                session: activeSession,
-                                tool: activeTool,
-                                userMessage: activeDraft,
-                              })}
+                              disabled={
+                                remoteAiBlocked
+                                || Boolean(activeSessionLiveTurn)
+                                || (!activeDraft.trim() && !forwardedQuoteBySession[activeSessionKey])
+                              }
+                              onClick={() => {
+                                const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
+                                const userMessage = activeQuote
+                                  ? buildForwardedQuotePrompt({
+                                    instruction: activeDraft.trim() || t("agentsWorkspace.forwardPromptLead", {
+                                      source: activeQuote.sourceLabel,
+                                      branch: activeQuote.branchNote,
+                                    }),
+                                    sourceLabel: activeQuote.sourceLabel,
+                                    branchNote: activeQuote.branchNote,
+                                    replyText: activeQuote.replyText,
+                                  })
+                                  : activeDraft;
+                                void executeStreamingTurn({
+                                  session: activeSession,
+                                  tool: activeTool,
+                                  userMessage,
+                                });
+                              }}
                             >
                               {t("agentsWorkspace.sendMessage")}
                             </Button>

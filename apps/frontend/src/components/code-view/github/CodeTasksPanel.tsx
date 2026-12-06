@@ -1245,11 +1245,18 @@ export function CodeTasksPanel({
                       : "codeReview.tasks.dispatchToAgentIssue",
                   );
 
+                  const isContextTarget = Boolean(
+                    rowMenu
+                    && rowMenu.item.kind === item.kind
+                    && rowMenu.item.number === item.number,
+                  );
+
                   return (
                     <li key={`${item.kind}-${item.number}`}>
                       <div
                         className="code-tasks-row"
                         data-selected={isSelected || undefined}
+                        data-context-target={isContextTarget || undefined}
                         onContextMenu={(event) => handleRowContextMenu(event, item, worktree)}
                       >
                         <div className="code-tasks-row-head">

@@ -254,6 +254,8 @@ export interface AgentRendererHostAdapter {
   resolveLocalImage?: (worktreePath: string | null, src: string) => Promise<string>;
   /** Override the default tool activity bar inside `AgentTurnRenderer`. */
   renderToolTrace?: (tools: readonly string[], running: boolean) => ReactNode;
+  /** Open external http(s) links via the host OS (required in desktop webviews where `target="_blank"` is blocked). */
+  openExternalUrl?: (url: string) => void;
 }
 
 export interface ResolvedAgentRendererHost {
@@ -262,6 +264,7 @@ export interface ResolvedAgentRendererHost {
   highlighter?: CodeHighlighterAdapter;
   resolveLocalImage?: (worktreePath: string | null, src: string) => Promise<string>;
   renderToolTrace: (tools: readonly string[], running: boolean) => ReactNode;
+  openExternalUrl?: (url: string) => void;
 }
 
 const DEFAULT_RESOLVED_HOST: ResolvedAgentRendererHost = {
@@ -299,6 +302,7 @@ export function AgentRendererProvider({
       renderIcon: adapter?.renderIcon ?? DEFAULT_RESOLVED_HOST.renderIcon,
       highlighter: adapter?.highlighter,
       resolveLocalImage: adapter?.resolveLocalImage,
+      openExternalUrl: adapter?.openExternalUrl,
       renderToolTrace:
         adapter?.renderToolTrace
         ?? ((tools, running) => (
