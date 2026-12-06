@@ -57,6 +57,7 @@ export interface OrchestratorPlanStep {
   goal: string;
   state: string;
   attempt: number;
+  consecutiveFailures?: number;
   artifactId?: string | null;
   boundDiffFingerprint?: string | null;
   specialistVerdict?: string | null;
@@ -82,8 +83,22 @@ export interface OrchestratorPlan {
   steps: OrchestratorPlanStep[];
   lastWriteTool?: AgentNativeTool | null;
   lastWriteFingerprint?: string | null;
+  headCommitAtApproval?: string | null;
+  diffFingerprintAtApproval?: string | null;
+  totalDispatches?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ResumePlanPreparation {
+  plan: OrchestratorPlan;
+  currentHeadCommit: string | null;
+  currentDiffFingerprint: string;
+  workspaceDrifted: boolean;
+  requiresReapproval: boolean;
+  staleStepIds: string[];
+  revertedWriteStepIds: string[];
+  checkpointPrompt: string;
 }
 
 export interface OrchestratorArtifact {
@@ -178,6 +193,10 @@ export interface RunAgentCliTurnInput {
   cliSandbox?: AgentCliSandboxMode | null;
   orchestration?: OrchestratorTurnConfig | null;
   attachedDatabaseSourceId?: string | null;
+  hasStaticDbContext?: boolean;
+  allowDynamicDbTools?: boolean;
+  allowFullSchemaDbMcp?: boolean;
+  selectedDbTableKeys?: string[];
 }
 
 export interface AgentCliTurnResult {
@@ -256,6 +275,43 @@ export function getAgentOrchestratorArtifact(
   return invoke<OrchestratorArtifact | null>("get_agent_orchestrator_artifact", { artifactId });
 }
 
+export function listAgentOrchestratorPlans(
+  repoKey?: string | null,
+): Promise<OrchestratorPlan[]> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.resolve([]);
+  }
+  return invoke<OrchestratorPlan[]>("list_agent_orchestrator_plans", {
+    repoKey: repoKey ?? null,
+  });
+}
+
+export function countInterruptedAgentPlans(
+  repoKey?: string | null,
+): Promise<number> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.resolve(0);
+  }
+  return invoke<number>("count_interrupted_agent_plans", {
+    repoKey: repoKey ?? null,
+  });
+}
+
+export function prepareResumeAgentOrchestratorPlan(
+  planId: string,
+  resetRevertedWrites = false,
+): Promise<ResumePlanPreparation> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.reject(
+      new Error("desktop_only::Plan checkpoint recovery requires the Nodal Studio desktop app."),
+    );
+  }
+  return invoke<ResumePlanPreparation>("prepare_resume_agent_orchestrator_plan", {
+    planId,
+    resetRevertedWrites,
+  });
+}
+
 export function computeWorkspaceDiffFingerprint(
   worktreePath: string,
 ): Promise<WorkspaceFingerprint> {
@@ -277,4 +333,55 @@ export function readAgentPreviewImage(
     );
   }
   return invoke<string>("read_agent_preview_image", { worktreePath, imagePath });
+}
+
+export interface ManagedWorktreeHygieneEntry {
+  name: string;
+  path: string;
+  branch: string | null;
+  exists: boolean;
+  dirtyFiles: number;
+  untrackedFiles: number;
+  unpushedCommits: number;
+  activeCliSessions: number;
+  activeTerminalSessions: number;
+  safeToClean: boolean;
+  needsAttention: boolean;
+  blockReasons: string[];
+}
+
+export interface ManagedWorktreeHygieneSummary {
+  repoRoot: string;
+  managedRoot: string;
+  entries: ManagedWorktreeHygieneEntry[];
+  cleanableCount: number;
+  warningCount: number;
+}
+
+export function listManagedWorktreeHygiene(
+  repoPath: string,
+): Promise<ManagedWorktreeHygieneSummary> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.resolve({
+      repoRoot: repoPath,
+      managedRoot: "",
+      entries: [],
+      cleanableCount: 0,
+      warningCount: 0,
+    });
+  }
+  return invoke<ManagedWorktreeHygieneSummary>("list_managed_worktree_hygiene", { repoPath });
+}
+
+export function cleanupManagedWorktree(
+  repoPath: string,
+  worktreePath: string,
+  force = false,
+): Promise<void> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.reject(
+      new Error("desktop_only::Managed worktree cleanup requires the Nodal Studio desktop app."),
+    );
+  }
+  return invoke<void>("cleanup_managed_worktree", { repoPath, worktreePath, force });
 }

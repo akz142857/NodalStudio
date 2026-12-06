@@ -481,7 +481,7 @@ pub(crate) async fn code_review_read_pr_template(
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
-fn sanitize_worktree_name(raw: &str) -> Result<String, String> {
+pub(crate) fn sanitize_worktree_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("invalid_worktree_name::Worktree name cannot be empty".to_owned());
@@ -601,7 +601,7 @@ fn validate_git_refspec(refspec: &str) -> Result<String, String> {
     Ok(refspec.to_owned())
 }
 
-fn open_primary_repo(
+pub(crate) fn open_primary_repo(
     repo: &git2::Repository,
 ) -> Result<(git2::Repository, PathBuf, PathBuf), String> {
     let common = repo
@@ -677,7 +677,7 @@ fn resolve_commit<'repo>(
         .map_err(|err| format!("git_ref_not_found::{err}"))
 }
 
-fn managed_worktrees_root(primary_root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn managed_worktrees_root(primary_root: &Path) -> Result<PathBuf, String> {
     let primary_parent = primary_root
         .parent()
         .ok_or_else(|| "worktree_parent_missing::Repository has no parent directory".to_owned())?;
@@ -735,7 +735,7 @@ fn validate_existing_managed_root(primary_root: &Path) -> Result<PathBuf, String
         .map_err(|err| format!("worktree_inspect_failed::{err}"))
 }
 
-fn resolve_managed_root_for_lookup(primary_root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_managed_root_for_lookup(primary_root: &Path) -> Option<PathBuf> {
     let managed_root = managed_worktrees_root(primary_root).ok()?;
     let dot_worktrees = managed_root.parent()?;
     for dir in [dot_worktrees, managed_root.as_path()] {
@@ -754,7 +754,7 @@ fn resolve_managed_root_for_lookup(primary_root: &Path) -> Option<PathBuf> {
     )
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
@@ -1114,7 +1114,7 @@ fn create_branch_worktree(
     Ok(())
 }
 
-fn create_managed_worktree_in_repo(
+pub(crate) fn create_managed_worktree_in_repo(
     repo: &git2::Repository,
     input: &CreateManagedWorktreeInput,
 ) -> Result<ManagedWorktreeResult, String> {
@@ -1358,7 +1358,7 @@ fn count_worktree_status(target_repo: &git2::Repository) -> Result<(usize, usize
     Ok((dirty_files, untracked_files))
 }
 
-fn inspect_worktree_safety_in_repo(
+pub(crate) fn inspect_worktree_safety_in_repo(
     repo: &git2::Repository,
     worktree_path: &Path,
 ) -> Result<WorktreeSafetyReport, String> {
@@ -1462,7 +1462,7 @@ pub(crate) async fn code_review_inspect_worktree_safety(
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
-fn remove_managed_worktree_in_repo(
+pub(crate) fn remove_managed_worktree_in_repo(
     repo: &git2::Repository,
     worktree_path: &Path,
     force: bool,

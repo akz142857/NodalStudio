@@ -1,0 +1,445 @@
+//! Purely local `SQLite` persistence for multi-agent orchestrator plans and artifacts.
+//!
+//! Intentionally excluded from `workspace_records` and `sync-engine` so local Git HEADs,
+//! worktree paths, human approval flags, and private GitHub task prompts never leak
+//! across devices or accept forged inbound approvals.
+
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
+
+use crate::{LocalSnapshotStore, SnapshotStoreError};
+
+pub const MAX_PLANS_PER_REPO: i64 = 50;
+pub const MAX_ARTIFACTS_PER_REPO: i64 = 50;
+pub const MAX_ARTIFACTS_GLOBAL: i64 = 200;
+pub const ARTIFACT_RETENTION_DAYS: i64 = 30;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredOrchestratorPlanRow {
+    pub id: String,
+    pub repo_key: String,
+    pub worktree_path: String,
+    pub status: String,
+    pub payload_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredOrchestratorArtifactRow {
+    pub id: String,
+    pub repo_key: String,
+    pub plan_id: Option<String>,
+    pub step_id: Option<String>,
+    pub delegation_id: String,
+    pub payload_json: String,
+    pub content_bytes: i64,
+    pub created_at: String,
+}
+
+pub(crate) async fn ensure_orchestrator_tables(
+    pool: &SqlitePool,
+) -> Result<(), SnapshotStoreError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS local_orchestrator_plans (
+            id TEXT PRIMARY KEY NOT NULL,
+            repo_key TEXT NOT NULL,
+            worktree_path TEXT NOT NULL,
+            status TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_local_orch_plans_repo_updated
+         ON local_orchestrator_plans (repo_key, updated_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS local_orchestrator_artifacts (
+            id TEXT PRIMARY KEY NOT NULL,
+            repo_key TEXT NOT NULL,
+            plan_id TEXT,
+            step_id TEXT,
+            delegation_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            content_bytes INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_local_orch_artifacts_repo_created
+         ON local_orchestrator_artifacts (repo_key, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_local_orch_artifacts_created
+         ON local_orchestrator_artifacts (created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+impl LocalSnapshotStore {
+    /// Persists an orchestrator plan locally and enforces per-repo retention limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_orchestrator_plan(
+        &self,
+        id: &str,
+        repo_key: &str,
+        worktree_path: &str,
+        status: &str,
+        payload_json: &str,
+        created_at: &str,
+        updated_at: &str,
+    ) -> Result<(), SnapshotStoreError> {
+        sqlx::query(
+            "INSERT INTO local_orchestrator_plans (
+                id, repo_key, worktree_path, status, payload_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET
+                repo_key = excluded.repo_key,
+                worktree_path = excluded.worktree_path,
+                status = excluded.status,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+        )
+        .bind(id)
+        .bind(repo_key)
+        .bind(worktree_path)
+        .bind(status)
+        .bind(payload_json)
+        .bind(created_at)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM local_orchestrator_plans
+             WHERE repo_key = ?1
+               AND id NOT IN (
+                   SELECT id FROM local_orchestrator_plans
+                   WHERE repo_key = ?1
+                   ORDER BY updated_at DESC, id DESC
+                   LIMIT ?2
+               )",
+        )
+        .bind(repo_key)
+        .bind(MAX_PLANS_PER_REPO)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Loads a single locally persisted orchestrator plan by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` fails.
+    pub async fn get_orchestrator_plan(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredOrchestratorPlanRow>, SnapshotStoreError> {
+        let row = sqlx::query(
+            "SELECT id, repo_key, worktree_path, status, payload_json, created_at, updated_at
+             FROM local_orchestrator_plans
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| StoredOrchestratorPlanRow {
+            id: r.get("id"),
+            repo_key: r.get("repo_key"),
+            worktree_path: r.get("worktree_path"),
+            status: r.get("status"),
+            payload_json: r.get("payload_json"),
+            created_at: r.get("created_at"),
+            updated_at: r.get("updated_at"),
+        }))
+    }
+
+    /// Lists locally persisted orchestrator plans, optionally filtered by repository key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` fails.
+    pub async fn list_orchestrator_plans(
+        &self,
+        repo_key: Option<&str>,
+    ) -> Result<Vec<StoredOrchestratorPlanRow>, SnapshotStoreError> {
+        let rows = sqlx::query(
+            "SELECT id, repo_key, worktree_path, status, payload_json, created_at, updated_at
+             FROM local_orchestrator_plans
+             WHERE (?1 IS NULL OR repo_key = ?1)
+             ORDER BY updated_at DESC, id DESC",
+        )
+        .bind(repo_key)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| StoredOrchestratorPlanRow {
+                id: r.get("id"),
+                repo_key: r.get("repo_key"),
+                worktree_path: r.get("worktree_path"),
+                status: r.get("status"),
+                payload_json: r.get("payload_json"),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
+    /// Counts interrupted plans (0-token local awareness metric).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` fails.
+    pub async fn count_interrupted_orchestrator_plans(
+        &self,
+        repo_key: Option<&str>,
+    ) -> Result<u64, SnapshotStoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS cnt
+             FROM local_orchestrator_plans
+             WHERE status = 'interrupted'
+               AND (?1 IS NULL OR repo_key = ?1)",
+        )
+        .bind(repo_key)
+        .fetch_one(&self.pool)
+        .await?;
+        let count: i64 = row.get("cnt");
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Persists a specialist artifact locally and enforces per-repo, global, and 30-day LRU retention.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_orchestrator_artifact(
+        &self,
+        id: &str,
+        repo_key: &str,
+        plan_id: Option<&str>,
+        step_id: Option<&str>,
+        delegation_id: &str,
+        payload_json: &str,
+        created_at: &str,
+    ) -> Result<(), SnapshotStoreError> {
+        let content_bytes = i64::try_from(payload_json.len()).unwrap_or(i64::MAX);
+        sqlx::query(
+            "INSERT INTO local_orchestrator_artifacts (
+                id, repo_key, plan_id, step_id, delegation_id, payload_json, content_bytes, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                content_bytes = excluded.content_bytes",
+        )
+        .bind(id)
+        .bind(repo_key)
+        .bind(plan_id)
+        .bind(step_id)
+        .bind(delegation_id)
+        .bind(payload_json)
+        .bind(content_bytes)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await?;
+
+        let cutoff = (Utc::now() - Duration::days(ARTIFACT_RETENTION_DAYS)).to_rfc3339();
+        sqlx::query("DELETE FROM local_orchestrator_artifacts WHERE created_at < ?1")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+
+        sqlx::query(
+            "DELETE FROM local_orchestrator_artifacts
+             WHERE repo_key = ?1
+               AND id NOT IN (
+                   SELECT id FROM local_orchestrator_artifacts
+                   WHERE repo_key = ?1
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT ?2
+               )",
+        )
+        .bind(repo_key)
+        .bind(MAX_ARTIFACTS_PER_REPO)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM local_orchestrator_artifacts
+             WHERE id NOT IN (
+                 SELECT id FROM local_orchestrator_artifacts
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1
+             )",
+        )
+        .bind(MAX_ARTIFACTS_GLOBAL)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Loads a locally persisted specialist artifact by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` fails.
+    pub async fn get_orchestrator_artifact(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredOrchestratorArtifactRow>, SnapshotStoreError> {
+        let row = sqlx::query(
+            "SELECT id, repo_key, plan_id, step_id, delegation_id, payload_json, content_bytes, created_at
+             FROM local_orchestrator_artifacts
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| StoredOrchestratorArtifactRow {
+            id: r.get("id"),
+            repo_key: r.get("repo_key"),
+            plan_id: r.get("plan_id"),
+            step_id: r.get("step_id"),
+            delegation_id: r.get("delegation_id"),
+            payload_json: r.get("payload_json"),
+            content_bytes: r.get("content_bytes"),
+            created_at: r.get("created_at"),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn persists_plans_and_artifacts_with_lru_retention_and_factory_reset() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        store
+            .upsert_orchestrator_plan(
+                "plan_1",
+                "repo_a",
+                "/tmp/repo_a",
+                "interrupted",
+                r#"{"id":"plan_1"}"#,
+                &now,
+                &now,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_orchestrator_artifact(
+                "art_1",
+                "repo_a",
+                Some("plan_1"),
+                Some("s1"),
+                "dlg_1",
+                r#"{"id":"art_1","content":"review findings"}"#,
+                &now,
+            )
+            .await
+            .unwrap();
+
+        let loaded_plan = store
+            .get_orchestrator_plan("plan_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_plan.status, "interrupted");
+        assert_eq!(
+            store
+                .count_interrupted_orchestrator_plans(Some("repo_a"))
+                .await
+                .unwrap(),
+            1
+        );
+
+        let loaded_art = store
+            .get_orchestrator_artifact("art_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_art.delegation_id, "dlg_1");
+
+        // Enforce per-repo artifact LRU cap.
+        for i in 0..55 {
+            let ts = (Utc::now() + Duration::seconds(i)).to_rfc3339();
+            store
+                .upsert_orchestrator_artifact(
+                    &format!("art_cap_{i:02}"),
+                    "repo_cap",
+                    None,
+                    None,
+                    &format!("dlg_{i}"),
+                    r#"{"ok":true}"#,
+                    &ts,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .get_orchestrator_artifact("art_cap_00")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_orchestrator_artifact("art_cap_54")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Factory reset must wipe both local orchestrator tables cleanly.
+        store.factory_reset().await.unwrap();
+        assert!(
+            store
+                .list_orchestrator_plans(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .get_orchestrator_artifact("art_1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

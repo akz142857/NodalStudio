@@ -49,7 +49,9 @@ function normalizeNewlines(input: string): string {
 }
 
 function unescapeUntrustedBoundaryForDisplay(text: string): string {
-  return text.replace(/&lt;\/untrusted_github_content&gt;/gi, "</untrusted_github_content>");
+  return text
+    .replace(/&lt;\/untrusted_github_content&gt;/gi, "</untrusted_github_content>")
+    .replace(/&lt;\/untrusted_db_metadata&gt;/gi, "</untrusted_db_metadata>");
 }
 
 function escapeAttrValue(raw: string): string {
@@ -367,7 +369,11 @@ export function parseForwardedQuotePrompt(rawPrompt: string): ParsedForwardedQuo
  */
 export function sanitizePromptMarkdownForDisplay(rawPrompt: string): string {
   const normalized = normalizeNewlines(rawPrompt);
-  if (!normalized.includes("<untrusted_github_content") && !normalized.includes("<forwarded_agent_reply")) {
+  if (
+    !normalized.includes("<untrusted_github_content")
+    && !normalized.includes("<untrusted_db_metadata")
+    && !normalized.includes("<forwarded_agent_reply")
+  ) {
     return normalized;
   }
 
@@ -398,12 +404,16 @@ export function sanitizePromptMarkdownForDisplay(rawPrompt: string): string {
     }
 
     const trimmed = line.trim();
-    if (/^<(?:untrusted_github_content|forwarded_agent_reply)\b[^>]*>\s*$/.test(trimmed)) {
+    if (/^<(?:untrusted_github_content|untrusted_db_metadata|forwarded_agent_reply)\b[^>]*>\s*$/.test(trimmed)) {
       i += 1;
       continue;
     }
 
-    if (trimmed === UNTRUSTED_CLOSE_TAG || trimmed === FORWARDED_CLOSE_TAG) {
+    if (
+      trimmed === UNTRUSTED_CLOSE_TAG
+      || /^<\/untrusted_db_metadata\s*>$/i.test(trimmed)
+      || trimmed === FORWARDED_CLOSE_TAG
+    ) {
       i += 1;
       continue;
     }

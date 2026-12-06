@@ -372,6 +372,7 @@ export function OrchestratorChatStrip({
   toolLabels,
   verdict,
   onOpenPlanReader,
+  onResumeInterruptedPlan,
   onJumpToSession,
 }: {
   plan: OrchestratorPlan | null;
@@ -380,6 +381,7 @@ export function OrchestratorChatStrip({
   toolLabels: Record<AgentNativeTool, string>;
   verdict: OrchestratorVerdictEntry | null;
   onOpenPlanReader: () => void;
+  onResumeInterruptedPlan?: (planId: string) => void;
   onJumpToSession: (roleId: string) => void;
 }) {
   const { t } = useI18n();
@@ -409,6 +411,15 @@ export function OrchestratorChatStrip({
               {completedSteps}/{plan.steps.length} · {planStatusLabel(plan.status, plan.approved, t)}
             </span>
           </span>
+          {plan.status === "interrupted" && onResumeInterruptedPlan && (
+            <button
+              type="button"
+              className="agents-orch-inline-link"
+              onClick={() => onResumeInterruptedPlan(plan.id)}
+            >
+              {t("agentsWorkspace.orchestrator.resumePlan")}
+            </button>
+          )}
           <button
             type="button"
             className="agents-orch-inline-link"

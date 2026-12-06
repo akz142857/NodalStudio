@@ -17,6 +17,7 @@ import {
   type AgentPresenceMember,
   type AgentPresenceStore,
 } from "./agent-presence-store";
+import { usePremountAgentAwareness } from "./state/use-premount-agent-awareness";
 import "./topbar-agent-hub.css";
 
 export interface TopbarAgentContextChip {
@@ -59,7 +60,17 @@ export function TopbarAgentHub({
   const pendingDecisionCount = useAgentPresence(store, (s) => s.pendingDecisionCount);
   const unreadCount = useAgentPresence(store, (s) => s.unreadCount);
   const errorCount = useAgentPresence(store, (s) => s.errorCount);
+  const interruptedPlanCount = useAgentPresence(store, (s) => s.interruptedPlanCount ?? 0);
+  const hygieneWarningCount = useAgentPresence(store, (s) => s.hygieneWarningCount ?? 0);
   const actions = useAgentPresence(store, (s) => s.actions);
+  const premountAwareness = usePremountAgentAwareness(members.length === 0);
+  const effectiveInterruptedPlans = members.length > 0
+    ? interruptedPlanCount
+    : premountAwareness.interruptedPlanCount;
+  const effectiveHygieneWarnings = members.length > 0
+    ? hygieneWarningCount
+    : premountAwareness.hygieneWarningCount;
+  const awarenessAttentionCount = effectiveInterruptedPlans + effectiveHygieneWarnings;
 
   const [open, setOpen] = useState(false);
   const [fallbackPortraits, setFallbackPortraits] = useState<readonly AgentAvatarPortraitId[]>(
@@ -179,7 +190,7 @@ export function TopbarAgentHub({
         ? "running"
         : errorCount > 0
           ? "error"
-          : unreadCount > 0
+          : unreadCount > 0 || awarenessAttentionCount > 0
             ? "unread"
             : "idle";
 
@@ -192,9 +203,13 @@ export function TopbarAgentHub({
         ? (compact
           ? String(runningCount)
           : t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount }))
-        : hubUrgency === "unread" && !compact
+        : unreadCount > 0 && !compact
           ? t("agentsWorkspace.topbarHub.unreadBadge", { count: unreadCount })
-          : null;
+          : awarenessAttentionCount > 0
+            ? (compact
+              ? String(awarenessAttentionCount)
+              : t("agentsWorkspace.topbarHub.attentionBadge", { count: awarenessAttentionCount }))
+            : null;
 
   const tooltipSummary = [
     t("agentsWorkspace.topbarHub.ariaLabel"),
@@ -206,6 +221,12 @@ export function TopbarAgentHub({
       : null,
     unreadCount > 0
       ? t("agentsWorkspace.topbarHub.unreadBadge", { count: unreadCount })
+      : null,
+    effectiveInterruptedPlans > 0
+      ? t("agentsWorkspace.topbarHub.interruptedPlansNotice", { count: effectiveInterruptedPlans })
+      : null,
+    effectiveHygieneWarnings > 0
+      ? t("agentsWorkspace.topbarHub.hygieneWarningsNotice", { count: effectiveHygieneWarnings })
       : null,
     formatCommandShortcut("Mod+J", appleKeyboard),
   ]
@@ -368,6 +389,56 @@ export function TopbarAgentHub({
                   </div>
                 );
               })}
+            </section>
+          )}
+
+          {/* Block 1B: 0-Token Awareness Notices (Interrupted Plans & Worktree Hygiene) */}
+          {awarenessAttentionCount > 0 && (
+            <section className="topbar-agent-hub-approvals">
+              {effectiveInterruptedPlans > 0 && (
+                <div className="topbar-agent-hub-approval-card">
+                  <div className="topbar-agent-hub-approval-head">
+                    <span className="topbar-agent-hub-approval-dot" aria-hidden="true" />
+                    <strong>
+                      {t("agentsWorkspace.topbarHub.interruptedPlansNotice", { count: effectiveInterruptedPlans })}
+                    </strong>
+                  </div>
+                  <div className="topbar-agent-hub-approval-actions">
+                    <button
+                      type="button"
+                      className="topbar-agent-hub-btn topbar-agent-hub-btn-primary"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenAgentsWorkspace();
+                      }}
+                    >
+                      {t("agentsWorkspace.topbarHub.openWorkspace")}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {effectiveHygieneWarnings > 0 && (
+                <div className="topbar-agent-hub-approval-card">
+                  <div className="topbar-agent-hub-approval-head">
+                    <span className="topbar-agent-hub-approval-dot" aria-hidden="true" />
+                    <strong>
+                      {t("agentsWorkspace.topbarHub.hygieneWarningsNotice", { count: effectiveHygieneWarnings })}
+                    </strong>
+                  </div>
+                  <div className="topbar-agent-hub-approval-actions">
+                    <button
+                      type="button"
+                      className="topbar-agent-hub-btn"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenAgentsWorkspace();
+                      }}
+                    >
+                      {t("agentsWorkspace.topbarHub.openWorkspace")}
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
           )}
 

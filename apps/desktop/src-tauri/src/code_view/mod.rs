@@ -27,6 +27,7 @@ mod language_server;
 )]
 mod legacy_sql;
 mod local_definition;
+pub(crate) mod managed_worktree;
 mod projects;
 #[cfg(all(
     target_os = "macos",

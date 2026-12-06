@@ -22,16 +22,18 @@ mod code_view;
 mod import_safety;
 mod knowledge;
 pub mod ontology;
+pub mod orchestrator_store;
 pub mod relationship_batches;
 mod snapshot_history;
 pub mod sync_state;
 pub mod workspace_records;
+pub use orchestrator_store::{StoredOrchestratorArtifactRow, StoredOrchestratorPlanRow};
 pub use sync_state::{
     StoredAppliedBatch, StoredPendingReview, StoredSyncEntityState, SyncTransactionBatch,
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 10;
+const LOCAL_SCHEMA_VERSION: i64 = 11;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -900,7 +902,9 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM code_lineage) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM logical_relationships) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM ignored_relationship_inferences) +
-              (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM ontology_definitions) AS semantic_bytes,
+              (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM ontology_definitions) +
+              (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM local_orchestrator_plans) +
+              (SELECT COALESCE(SUM(content_bytes), 0) FROM local_orchestrator_artifacts) AS semantic_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM canvas_layouts) AS layout_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM sync_queue) AS sync_queue_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM app_settings) +
@@ -1189,6 +1193,8 @@ impl LocalSnapshotStore {
             "DELETE FROM sync_applied_batches",
             "DELETE FROM sync_pending_reviews",
             "DELETE FROM workspace_records",
+            "DELETE FROM local_orchestrator_plans",
+            "DELETE FROM local_orchestrator_artifacts",
             "DELETE FROM query_history",
             "DELETE FROM write_audit_log",
             "DELETE FROM data_source_settings",
@@ -2667,6 +2673,7 @@ impl LocalSnapshotStore {
         self.initialize_change_review().await?;
         self.initialize_relationship_batches().await?;
         self.initialize_sync_tables().await?;
+        orchestrator_store::ensure_orchestrator_tables(&self.pool).await?;
         self.initialize_extension_tables().await?;
         self.remove_retired_project_tables().await?;
         sqlx::query(
@@ -4053,7 +4060,7 @@ mod tests {
             .execute(&initial.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM local_schema_migrations WHERE version = 10")
+        sqlx::query("DELETE FROM local_schema_migrations WHERE version >= 10")
             .execute(&initial.pool)
             .await
             .unwrap();
@@ -4068,7 +4075,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, LOCAL_SCHEMA_VERSION);
         assert!(database.with_extension("pre-v9.bak").exists());
         assert_eq!(
             migrated.get_data_source(source_id).await.unwrap(),

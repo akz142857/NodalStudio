@@ -119,6 +119,20 @@ impl TerminalState {
         })
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn active_session_cwds(&self) -> Vec<std::path::PathBuf> {
+        let snapshot: Vec<Arc<PtySession>> = self
+            .sessions
+            .lock()
+            .map(|sessions| sessions.values().cloned().collect())
+            .unwrap_or_default();
+        snapshot
+            .into_iter()
+            .filter(|session| !session.is_reaped())
+            .filter_map(|session| session.current_cwd().map(std::path::PathBuf::from))
+            .collect()
+    }
+
     pub(crate) fn close_all(&self) {
         let drained: Vec<Arc<PtySession>> = self
             .sessions

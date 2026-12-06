@@ -2,7 +2,9 @@
 
 pub(crate) mod agent_cli_driver;
 pub(crate) mod agent_models;
+pub(crate) mod agent_orchestrator_db_tools;
 pub(crate) mod agent_orchestrator_mcp;
+pub(crate) mod agent_skill_cards;
 pub(crate) mod agent_tools;
 pub(crate) mod ai;
 pub(crate) mod backup;
