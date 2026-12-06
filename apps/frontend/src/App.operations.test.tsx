@@ -80,10 +80,15 @@ describe("App snapshot operation feedback", () => {
     fireEvent.click(screen.getByRole("button", { name: "ER Model" }));
     expect(screen.getByRole("button", { name: "ER Model" })).toHaveAttribute("aria-pressed", "true");
 
-    // Database mode topbar stays clean without model-scoped structure tools.
+    // Database mode topbar stays clean without model-scoped structure tools, while keeping Refresh schema.
     fireEvent.click(screen.getByRole("button", { name: "Database" }));
     expect(screen.queryByRole("button", { name: "Review changes" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Structure tools" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh schema" })).toBeVisible();
+
+    // Agents mode hides database-scoped Refresh schema from the topbar.
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(screen.queryByRole("button", { name: "Refresh schema" })).not.toBeInTheDocument();
 
     // Return to Model and test outside click + Structure preflight opening.
     fireEvent.click(screen.getByRole("button", { name: "Model" }));
@@ -181,6 +186,16 @@ describe("App snapshot operation feedback", () => {
     await act(() => Promise.resolve(finish({ snapshot: { ...reportSnapshot, id: "updated-model", fingerprint: "changed-structure" }, stored: true, changeSet: null })));
     expect(screen.getByTestId("operation-canvas")).toHaveTextContent("updated-model");
     expect(getSemantics).toHaveBeenCalled();
+
+    // Background refresh capturing a new snapshot while in Agents mode must not yank the user back to Model.
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(screen.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    const agentsTick = timers.mock.calls.filter(([, delay]) => delay === 30_000).at(-1)?.[0];
+    expect(agentsTick).toBeTypeOf("function");
+    act(() => agentsTick!());
+    await act(() => Promise.resolve(finish({ snapshot: { ...reportSnapshot, id: "updated-in-agents", fingerprint: "changed-in-agents" }, stored: true, changeSet: null })));
+    expect(screen.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "false");
   });
   it.each(["success", "failure"])("does not replace the current source or show a late refresh %s", async (outcome) => {
     const platform = await mount(); let finish!: (value: CaptureSnapshotResult) => void; let fail!: (error: Error) => void;

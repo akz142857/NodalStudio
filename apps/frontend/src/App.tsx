@@ -1014,7 +1014,13 @@ export function App() {
         void queryClient.invalidateQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) });
       }
       if (isCurrent() && result.stored && visible.snapshot === snapshot) {
-        handleCapture(result, currentReview || visible.mode === "database" || visible.mode === "explore");
+        const preserveMode = currentReview
+          || visible.mode === "database"
+          || visible.mode === "explore"
+          || visible.mode === "agents"
+          || visible.mode === "code"
+          || visible.mode === "terminal";
+        handleCapture(result, preserveMode);
         if (trigger === "manual" && !visible.historyPreview && (visible.mode === "database" || visible.mode === "explore") && result.changeSet?.operations.length) {
           setRefreshReviewTarget(result.snapshot.id);
         }
@@ -2390,7 +2396,7 @@ export function App() {
               />
             </div>
           ) : null}
-          {mode !== "code" && mode !== "terminal" && snapshot && runtime.data?.kind === "desktop" ? (
+          {mode !== "code" && mode !== "terminal" && mode !== "agents" && snapshot && runtime.data?.kind === "desktop" ? (
             <div className="refresh-tool">
               <IconButton
                 icon="refresh"
