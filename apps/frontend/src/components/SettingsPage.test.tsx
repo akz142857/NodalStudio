@@ -44,6 +44,24 @@ const baseProps = {
 };
 
 describe("SettingsPage", () => {
+  it("lets existing desktop users opt in to batching PostgreSQL read setup", async () => {
+    const legacy = defaultEffectiveSettings();
+    legacy.app.advanced.betaFeatures = true;
+    delete legacy.app.advanced.experimentalFeatures.postgresBatchReadSetup;
+    const onUpdateApp = vi.fn<(settings: AppSettings) => Promise<void>>(() => Promise.resolve());
+    render(<SettingsPage {...baseProps} settings={legacy} onUpdateApp={onUpdateApp} />);
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search settings" }), { target: { value: "PostgreSQL read-only query setup" } });
+    const checkbox = screen.getByRole("checkbox", { name: /Batch PostgreSQL read-only query setup/ });
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByText(/statement_timestamp\(\) and transaction_timestamp\(\)/)).toBeVisible();
+    expect(screen.getByText(/current_query\(\) also includes the setup statements/)).toBeVisible();
+    fireEvent.click(checkbox);
+
+    await waitFor(() => expect(onUpdateApp).toHaveBeenCalledOnce());
+    expect(onUpdateApp.mock.calls[0][0].advanced.experimentalFeatures.postgresBatchReadSetup).toBe(true);
+  });
+
   it("shows saved connections and marks the server for the current database workspace", () => {
     const server: DataSourceProfile = {
       id: "server", displayName: "Shared server", database: "", databaseType: "postgreSql", host: "server.test", port: 5432,

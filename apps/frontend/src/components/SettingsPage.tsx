@@ -217,15 +217,16 @@ function SettingsContent({
   const [aiDraft, setAiDraft] = useState(settings.source?.ai);
   const [cloudDraft, setCloudDraft] = useState(settings.source?.cloud);
   const [shortcutQuery, setShortcutQuery] = useState("");
+  const postgresSetupSetting = runtime?.kind !== "web" ? t("settings.postgresBatchReadSetup") : "";
   const terminalAvailable = runtime?.kind === "desktop" && (runtime.terminalAvailable ?? !isMas) && Boolean(platform.terminal);
   const filteredCategories = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return categories.filter(([id, name, keywords]) => {
       if (id === "terminal" && !terminalAvailable) return false;
-      const searchable = `${name} ${keywords} ${t(categoryMessages[id])} ${categoryAliases[id]}`.toLowerCase();
+      const searchable = `${name} ${keywords} ${t(categoryMessages[id])} ${categoryAliases[id]} ${id === "advanced" ? postgresSetupSetting : ""}`.toLowerCase();
       return normalized.split(/\s+/).every((term) => searchable.includes(term));
     });
-  }, [query, t, terminalAvailable]);
+  }, [query, t, terminalAvailable, postgresSetupSetting]);
   const visibleCategory = filteredCategories.some(([id]) => id === category)
     ? category
     : filteredCategories[0]?.[0];
@@ -1085,7 +1086,16 @@ function SettingsContent({
               <SettingsGroup title={t("settings.experiments")}>
               <ToggleRow label={t("settings.betaFeatures")} checked={app.advanced.betaFeatures} onChange={(betaFeatures) => void saveApp({ ...app, advanced: { ...app.advanced, betaFeatures } })} />
               {!isMas ? <SelectRow label={t("settings.applicationUpdateChannel")} value={app.updates.channel} onChange={(channel) => void saveApp({ ...app, updates: { ...app.updates, channel: channel as AppSettings["updates"]["channel"] } })} options={[['stable',t("settings.stable")],['beta',t("settings.betaPreRelease")]]} /> : null}
-              {app.advanced.betaFeatures ? <div className="project-policy"><h3>{t("settings.experimentalFeatures")}</h3>{Object.entries(app.advanced.experimentalFeatures).map(([feature, enabled]) => <ToggleRow key={feature} label={commandLabel(feature)} description={t("settings.experimentalBehaviorAndStoredRepresentationMayChange")} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, [feature]: value } } })} />)}</div> : null}
+              {app.advanced.betaFeatures ? <div className="project-policy">
+                <h3>{t("settings.experimentalFeatures")}</h3>
+                {Object.entries(app.advanced.experimentalFeatures).filter(([feature]) => feature !== "postgresBatchReadSetup").map(([feature, enabled]) => <ToggleRow key={feature} label={commandLabel(feature)} description={t("settings.experimentalBehaviorAndStoredRepresentationMayChange")} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, [feature]: value } } })} />)}
+                {runtime?.kind !== "web" && <ToggleRow
+                  label={postgresSetupSetting}
+                  description={t("settings.postgresBatchReadSetupDescription")}
+                  checked={app.advanced.experimentalFeatures.postgresBatchReadSetup === true}
+                  onChange={(postgresBatchReadSetup) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, postgresBatchReadSetup } } })}
+                />}
+              </div> : null}
               </SettingsGroup>
               <div className="project-policy"><h3>{t("settings.builtInExtensions")}</h3><p>{t("settings.onlySignedBundledCapabilitiesAreListedNodalStudio")}</p>{Object.entries(app.advanced.extensions).map(([extension, enabled]) => <ToggleRow key={extension} label={commandLabel(extension)} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, extensions: { ...app.advanced.extensions, [extension]: value } } })} />)}</div>
               {settings.managed.length > 0 ? <div className="external-capabilities"><h3>{t("settings.managedByProjectOrOrganization")}</h3>{settings.managed.map((item) => <div key={`${item.source}:${item.path}`}><span>{item.path}</span><b title={item.reason}>{item.source}</b></div>)}</div> : null}

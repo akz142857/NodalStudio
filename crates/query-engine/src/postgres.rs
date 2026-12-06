@@ -32,6 +32,28 @@ pub async fn execute_postgres_query(
     request: &ExecuteQueryRequest,
     cancellation: &CancellationToken,
 ) -> Result<QueryExecutionResult, QueryError> {
+    execute_read_query(pool, request, cancellation, false).await
+}
+
+/// Tries to send the read-only transaction setup and query in one simple message.
+/// `PostgreSQL` 12 and servers with an unknown version use the separate setup path.
+///
+/// # Errors
+/// Returns the same errors as the standard read-only query path.
+pub async fn execute_postgres_query_with_batched_setup(
+    pool: &PgPool,
+    request: &ExecuteQueryRequest,
+    cancellation: &CancellationToken,
+) -> Result<QueryExecutionResult, QueryError> {
+    execute_read_query(pool, request, cancellation, true).await
+}
+
+async fn execute_read_query(
+    pool: &PgPool,
+    request: &ExecuteQueryRequest,
+    cancellation: &CancellationToken,
+    batch_setup: bool,
+) -> Result<QueryExecutionResult, QueryError> {
     request.validate()?;
     let started = Instant::now();
     let operation = async {
@@ -40,15 +62,26 @@ pub async fn execute_postgres_query(
             clean: false,
         };
         let connection = &mut *session.connection;
-        let setup = AssertSqlSafe(format!(
+        let setup = format!(
             "BEGIN READ ONLY; SET LOCAL statement_timeout = {}",
             request.timeout_ms
-        ));
-        sqlx::raw_sql(setup)
-            .execute(&mut *connection)
-            .await
-            .map_err(|error| map_database_error(&error))?;
-        let mut stream = sqlx::raw_sql(AssertSqlSafe(request.sql.clone())).fetch(&mut *connection);
+        );
+        let sql = if batch_setup
+            && connection
+                .server_version_num()
+                .is_some_and(|version| version >= 130_000)
+        {
+            // PostgreSQL 13+ applies statement_timeout to each statement in a
+            // simple query message. The server stops at the first setup error.
+            format!("{setup};\n{}", request.sql)
+        } else {
+            sqlx::raw_sql(AssertSqlSafe(setup))
+                .execute(&mut *connection)
+                .await
+                .map_err(|error| map_database_error(&error))?;
+            request.sql.clone()
+        };
+        let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch(&mut *connection);
         let mut rows = Vec::new();
         let mut columns = Vec::new();
         let mut result_bytes = 0usize;

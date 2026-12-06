@@ -425,10 +425,21 @@ pub struct AdvancedSettings {
     pub extensions: BTreeMap<String, bool>,
 }
 
+const POSTGRES_BATCH_READ_SETUP: &str = "postgresBatchReadSetup";
+
+impl AdvancedSettings {
+    #[must_use]
+    pub fn postgres_batch_read_setup_enabled(&self) -> bool {
+        self.beta_features
+            && self.experimental_features.get(POSTGRES_BATCH_READ_SETUP) == Some(&true)
+    }
+}
+
 fn default_experimental_features() -> BTreeMap<String, bool> {
     BTreeMap::from([
         ("largeModelVirtualization".into(), false),
         ("relationshipInferenceV2".into(), false),
+        (POSTGRES_BATCH_READ_SETUP.into(), false),
     ])
 }
 

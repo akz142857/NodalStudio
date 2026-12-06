@@ -18,7 +18,7 @@ export function defaultAppSettings(): AppSettings {
     shortcuts: { bindings: { openSettings: "Mod+,", focusSearch: "Mod+F", refreshSchema: "Mod+R", toggleLeftSidebar: "Mod+Shift+L", toggleRightInspector: "Mod+Shift+I", fitCanvas: "F", focusSelectedTable: "Enter", relayoutCanvas: "Mod+Shift+R" } },
     updates: { automaticChecks: true, channel: "stable", customFeedUrl: null },
     terminal: { fontFamily: "", fontSize: 13, cursorStyle: "block", cursorWidth: 1, cursorBlink: true, cursorInactiveStyle: "outline", cursorColor: "", cursorTextColor: "", palette: "application", scrollback: 5000, defaultShell: "", copyOnSelect: false, optionAsMeta: false, defaultCwd: "", customHomeDir: "", useUserShellConfig: false },
-    advanced: { performanceMetrics: false, layoutWorkerTimeoutMs: 15_000, renderDegradeThreshold: 500, betaFeatures: false, experimentalFeatures: { largeModelVirtualization: false, relationshipInferenceV2: false }, extensions: { environmentDrift: true, migrationProvenance: true, codeLineage: true } },
+    advanced: { performanceMetrics: false, layoutWorkerTimeoutMs: 15_000, renderDegradeThreshold: 500, betaFeatures: false, experimentalFeatures: { largeModelVirtualization: false, relationshipInferenceV2: false, postgresBatchReadSetup: false }, extensions: { environmentDrift: true, migrationProvenance: true, codeLineage: true } },
   };
 }
 
