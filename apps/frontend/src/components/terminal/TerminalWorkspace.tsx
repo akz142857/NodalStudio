@@ -88,6 +88,10 @@ export function TerminalWorkspace({
   const activePane = activeTab?.kind === "terminal" ? panes[activeTab.activePaneId] : undefined;
   const remotePane = Boolean(activePane?.sshHostId || activePane?.sessionKind === "ssh");
   const palette = terminalPresetTheme(settings.palette);
+  const shellPaletteStyle = palette ? {
+    "--ds-terminal-bg": palette.background,
+    "--ds-terminal-fg": palette.foreground,
+  } as CSSProperties : undefined;
   const colorMode = useResolvedTheme();
   const renamingTabId = useTerminalStore(store, (state) => state.renamingTabId);
   const searchPaneId = useTerminalStore(store, (state) => state.searchPaneId);
@@ -584,10 +588,7 @@ export function TerminalWorkspace({
         />
       )}
 
-      <div className="terminal-main-column" style={palette ? {
-        "--ds-terminal-bg": palette.background,
-        "--ds-terminal-fg": palette.foreground,
-      } as CSSProperties : undefined}>
+      <div className="terminal-main-column">
       <TerminalTabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -637,7 +638,8 @@ export function TerminalWorkspace({
         {tabs.length === 0 ? (
           <div className="terminal-empty-wrap">
             <EmptyState
-              icon={<ActionIcon name="terminal" />}
+              className="terminal-empty-state"
+              icon={<span className="terminal-empty-symbol"><ActionIcon name="terminal" /></span>}
               title={t("terminal.emptyTitle")}
               description={t("terminal.emptyDescription")}
               actions={
@@ -668,7 +670,8 @@ export function TerminalWorkspace({
               <div
                 key={tab.id}
                 role="tabpanel"
-                className="terminal-tab-panel"
+                className="terminal-tab-panel terminal-shell-panel"
+                style={shellPaletteStyle}
                 hidden={tab.id !== activeTabId}
               >
                 <TerminalSplitTree

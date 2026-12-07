@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
@@ -286,6 +286,29 @@ describe("TerminalWorkspace", () => {
     expect(liveOptions).toMatchObject({ cursorStyle: "bar", cursorWidth: 4, theme: { background: "#2e3440" } });
     expect(mocks.spawn).toHaveBeenCalledOnce();
     expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it("scopes the shell palette to open terminals and lets the empty state start a new shell", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} settings={{ ...defaultAppSettings().terminal!, palette: "nord" }} />);
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+
+    const workspace = screen.getByRole("region", { name: "Terminal" });
+    const canvas = workspace.querySelector(".terminal-main-column")!;
+    const panel = screen.getByRole("tabpanel");
+    expect(canvas).not.toHaveStyle({ "--ds-terminal-bg": "#2e3440" });
+    expect(panel).toHaveStyle({ "--ds-terminal-bg": "#2e3440", "--ds-terminal-fg": "#d8dee9" });
+    fireEvent.click(screen.getByRole("button", { name: "Close NodalStudio" }));
+
+    const emptyState = screen.getByText("No open terminals").parentElement!;
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Split Right" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Choose shell profile" })).toBeVisible();
+    fireEvent.click(within(emptyState).getByRole("button", { name: "New Terminal" }));
+
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("tabpanel")).toHaveStyle({ "--ds-terminal-bg": "#2e3440" });
+    expect(screen.getByRole("button", { name: "Split Right" })).toBeEnabled();
   });
 
   it("answers a color query received before the PTY session ID is returned", async () => {

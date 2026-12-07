@@ -367,7 +367,12 @@ export function TerminalTabBar({
   }
 
   return (
-    <div ref={barRef} className="terminal-tabbar" role="tablist" aria-label={t("terminal.tabsLabel")}>
+    <div
+      ref={barRef}
+      className="terminal-tabbar"
+      role={tabs.length ? "tablist" : undefined}
+      aria-label={tabs.length ? t("terminal.tabsLabel") : undefined}
+    >
       {pinnedTabs.length > 0 && (
         <div className="terminal-tabbar-pinned">{pinnedTabs.map(renderTab)}</div>
       )}
@@ -455,38 +460,42 @@ export function TerminalTabBar({
           </div>
         )}
 
-        <button
-          type="button"
-          className="terminal-bar-button"
-          aria-label={t("terminal.menu.splitRight")}
-          title={t("terminal.menu.splitRight")}
-          onClick={onSplitRight}
-          disabled={!activeSession}
-        >
-          <ActionIcon name="splitRight" />
-        </button>
+        {tabs.length > 0 && (
+          <>
+            <button
+              type="button"
+              className="terminal-bar-button"
+              aria-label={t("terminal.menu.splitRight")}
+              title={t("terminal.menu.splitRight")}
+              onClick={onSplitRight}
+              disabled={!activeSession}
+            >
+              <ActionIcon name="splitRight" />
+            </button>
 
-        <button
-          type="button"
-          className="terminal-bar-button"
-          aria-label={t("terminal.menu.splitDown")}
-          title={t("terminal.menu.splitDown")}
-          onClick={onSplitDown}
-          disabled={!activeSession}
-        >
-          <ActionIcon name="splitDown" />
-        </button>
+            <button
+              type="button"
+              className="terminal-bar-button"
+              aria-label={t("terminal.menu.splitDown")}
+              title={t("terminal.menu.splitDown")}
+              onClick={onSplitDown}
+              disabled={!activeSession}
+            >
+              <ActionIcon name="splitDown" />
+            </button>
 
-        <button
-          type="button"
-          className="terminal-bar-button"
-          aria-label={t("terminal.find")}
-          title={t("terminal.find")}
-          onClick={onOpenSearch}
-          disabled={!activeSession}
-        >
-          <ActionIcon name="search" />
-        </button>
+            <button
+              type="button"
+              className="terminal-bar-button"
+              aria-label={t("terminal.find")}
+              title={t("terminal.find")}
+              onClick={onOpenSearch}
+              disabled={!activeSession}
+            >
+              <ActionIcon name="search" />
+            </button>
+          </>
+        )}
       </div>
 
       {dragGhost &&
