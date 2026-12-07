@@ -3027,7 +3027,9 @@ mod tests {
         assert_eq!(pr_v1.branch, None);
         assert_eq!(pr_v1.head.as_deref(), Some(sha1.to_string().as_str()));
         assert_eq!(
-            fs::read_to_string(Path::new(&pr_v1.path).join("keep.txt")).unwrap(),
+            fs::read_to_string(Path::new(&pr_v1.path).join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "v1\n"
         );
         assert!(Path::new(&pr_v1.path).join("old.txt").exists());
@@ -3046,12 +3048,16 @@ mod tests {
         assert_eq!(pr_v2.branch, None);
         assert_eq!(pr_v2.head.as_deref(), Some(sha2.to_string().as_str()));
         assert_eq!(
-            fs::read_to_string(Path::new(&pr_v2.path).join("keep.txt")).unwrap(),
+            fs::read_to_string(Path::new(&pr_v2.path).join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "v2\n"
         );
         assert!(!Path::new(&pr_v2.path).join("old.txt").exists());
         assert_eq!(
-            fs::read_to_string(Path::new(&pr_v2.path).join("added.txt")).unwrap(),
+            fs::read_to_string(Path::new(&pr_v2.path).join("added.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "brand new\n"
         );
         let clean_after_update =

@@ -729,9 +729,10 @@ mod tests {
         let repo_dir = parent.path().join("demo-bootstrap");
         std::fs::create_dir_all(&repo_dir).unwrap();
         let repo = git2::Repository::init(&repo_dir).unwrap();
+        // The root entry can be a directory in the primary checkout and a symlink in the worktree.
         std::fs::write(
             repo_dir.join(".gitignore"),
-            ".env\n.env.local\nnode_modules/\nconfig/*.local.json\n",
+            ".env\n.env.local\n/node_modules\nconfig/*.local.json\n",
         )
         .unwrap();
         std::fs::write(repo_dir.join("README.md"), "# Tracked\n").unwrap();
