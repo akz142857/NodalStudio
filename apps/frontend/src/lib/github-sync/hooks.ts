@@ -37,6 +37,7 @@ import {
 
 const EMPTY_DELTAS: Record<string, GitHubTaskDelta> = {};
 const EMPTY_ITEMS: GitHubTaskItem[] = [];
+let githubSyncRevision = 0;
 
 const FALLBACK_INERT_QUERY_CLIENT = new QueryClient({
   defaultOptions: {
@@ -238,6 +239,7 @@ export function useGitHubTaskListSync(
     }
 
     let cancelled = false;
+    const revision = githubSyncRevision;
     void githubListTasks({
       host: safeHost,
       owner: safeOwner,
@@ -252,7 +254,7 @@ export function useGitHubTaskListSync(
       background: true,
     })
       .then((cached) => {
-        if (cancelled) return;
+        if (cancelled || revision !== githubSyncRevision) return;
         if (effectiveClient.getQueryData<GitHubTaskListResponse>(queryKey) !== undefined) {
           return;
         }
@@ -291,7 +293,7 @@ export function useGitHubTaskListSync(
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
       retry: (failureCount, err) => shouldRetryGitHubQuery(effectiveClient, failureCount, err),
-      queryFn: async () => {
+      queryFn: async ({ signal }) => {
         const isManual = manualRefreshRef.current;
         manualRefreshRef.current = false;
         try {
@@ -308,6 +310,7 @@ export function useGitHubTaskListSync(
             forceRefresh: isManual,
             background: !isManual,
           });
+          signal.throwIfAborted();
           const store = useGitHubSyncStore.getState();
           store.recordRateLimit(
             safeHost,
@@ -319,7 +322,7 @@ export function useGitHubTaskListSync(
           return response;
         } catch (err) {
           const parsed = parseGitHubError(err);
-          if (parsed.code === "rate_limited") {
+          if (!signal.aborted && parsed.code === "rate_limited") {
             useGitHubSyncStore.getState().recordRateLimit(safeHost, 0, null, true);
           }
           throw err instanceof Error ? err : new Error(String(err));
@@ -486,6 +489,7 @@ export function useGitHubTaskDetailSync(
     }
 
     let cancelled = false;
+    const revision = githubSyncRevision;
     void githubGetTaskDetail({
       host: safeHost,
       owner: safeOwner,
@@ -497,7 +501,7 @@ export function useGitHubTaskDetailSync(
       background: true,
     })
       .then((cached) => {
-        if (cancelled) return;
+        if (cancelled || revision !== githubSyncRevision) return;
         if (effectiveClient.getQueryData<GitHubTaskDetail>(queryKey) !== undefined) {
           return;
         }
@@ -522,7 +526,7 @@ export function useGitHubTaskDetailSync(
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
       retry: (failureCount, err) => shouldRetryGitHubQuery(effectiveClient, failureCount, err),
-      queryFn: async () => {
+      queryFn: async ({ signal }) => {
         const isManual = manualRefreshRef.current;
         manualRefreshRef.current = false;
         try {
@@ -536,13 +540,14 @@ export function useGitHubTaskDetailSync(
             forceRefresh: isManual,
             background: !isManual,
           });
+          signal.throwIfAborted();
           useGitHubSyncStore
             .getState()
             .backfillTaskStatus(safeHost, safeOwner, safeRepo, detailToStatusSnapshot(detail));
           return detail;
         } catch (err) {
           const parsed = parseGitHubError(err);
-          if (parsed.code === "rate_limited") {
+          if (!signal.aborted && parsed.code === "rate_limited") {
             useGitHubSyncStore.getState().recordRateLimit(safeHost, 0, null, true);
           }
           throw err instanceof Error ? err : new Error(String(err));
@@ -655,6 +660,7 @@ export function useGitHubTaskStatusSync(
     }
 
     let cancelled = false;
+    const revision = githubSyncRevision;
     void githubGetTaskStatus({
       host: safeHost,
       owner: safeOwner,
@@ -667,7 +673,7 @@ export function useGitHubTaskStatusSync(
       background: true,
     })
       .then((cached) => {
-        if (cancelled) return;
+        if (cancelled || revision !== githubSyncRevision) return;
         if (effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) !== undefined) {
           return;
         }
@@ -692,7 +698,7 @@ export function useGitHubTaskStatusSync(
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
       retry: (failureCount, err) => shouldRetryGitHubQuery(effectiveClient, failureCount, err),
-      queryFn: async () => {
+      queryFn: async ({ signal }) => {
         const isManual = manualRefreshRef.current;
         manualRefreshRef.current = false;
 
@@ -736,6 +742,7 @@ export function useGitHubTaskStatusSync(
                 }
               : snapshot;
 
+          signal.throwIfAborted();
           const latestStore = useGitHubSyncStore.getState();
           latestStore.recordRateLimit(
             safeHost,
@@ -747,7 +754,7 @@ export function useGitHubTaskStatusSync(
           return effectiveSnapshot;
         } catch (err) {
           const parsed = parseGitHubError(err);
-          if (parsed.code === "rate_limited") {
+          if (!signal.aborted && parsed.code === "rate_limited") {
             useGitHubSyncStore.getState().recordRateLimit(safeHost, 0, null, true);
           }
           throw err instanceof Error ? err : new Error(String(err));
@@ -819,9 +826,9 @@ export function invalidateGitHubRepoSync(
 }
 
 export function invalidateAllGitHubSync(queryClient: QueryClient | undefined): Promise<void> {
+  githubSyncRevision += 1;
   useGitHubSyncStore.getState().resetAll();
   if (!queryClient) return Promise.resolve();
-  return queryClient.invalidateQueries({
-    queryKey: githubKeys.all,
-  });
+  queryClient.removeQueries({ queryKey: githubKeys.all, type: "inactive" });
+  return queryClient.resetQueries({ queryKey: githubKeys.all });
 }

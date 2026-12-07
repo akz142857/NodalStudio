@@ -4,6 +4,7 @@ import { useI18n } from "../../i18n";
 import type {
   ManagedWorktreeHygieneSummary,
   OrchestratorPlan,
+  WorktreeBootstrapConfigPreview,
 } from "../../platform/agent-cli-driver";
 import type { CodeReviewChange } from "../../platform/code-review";
 import type { LocalContextSummary } from "../../platform/local-context-summary";
@@ -200,6 +201,9 @@ export interface AgentRightInspectorProps {
   onOpenCodeMode?: () => void;
   onRefreshChanges?: () => void;
   worktreeHygiene?: ManagedWorktreeHygieneSummary | null;
+  worktreeBootstrapConfig?: WorktreeBootstrapConfigPreview | null;
+  activeCompareRunCount?: number;
+  onOpenCompareBoard?: () => void;
   onRefreshWorktreeHygiene?: () => void;
   onCleanupManagedWorktree?: (worktreePath: string, force?: boolean) => void;
   onReviewChangesWithAgent: () => void;
@@ -264,11 +268,15 @@ export function AgentRightInspector({
   onOpenCodeMode,
   onRefreshChanges,
   worktreeHygiene,
+  worktreeBootstrapConfig = null,
+  activeCompareRunCount = 0,
+  onOpenCompareBoard,
   onRefreshWorktreeHygiene,
   onCleanupManagedWorktree,
   onReviewChangesWithAgent,
 }: AgentRightInspectorProps) {
   const { t } = useI18n();
+  const dbSelectionAllowed = dbContextAllowed || (allowDynamicDbTools && dbMcpAllowed);
   const tabBaseId = useId();
   const [internalTab, setInternalTab] = useState<InspectorTab>("mission");
   const [confirmForceCleanPath, setConfirmForceCleanPath] = useState<string | null>(null);
@@ -1139,7 +1147,7 @@ export function AgentRightInspector({
                           <label key={view.id} className="agents-workspace-check-item">
                             <input
                               type="checkbox"
-                              disabled={!dbContextAllowed}
+                              disabled={!dbSelectionAllowed}
                               checked={dbSelection.selectedViewIds.includes(view.id)}
                               onChange={() => onToggleViewId(view.id)}
                             />
@@ -1176,7 +1184,7 @@ export function AgentRightInspector({
                             <label key={tableId} className="agents-workspace-check-item">
                               <input
                                 type="checkbox"
-                                disabled={!dbContextAllowed}
+                                disabled={!dbSelectionAllowed}
                                 checked={dbSelection.selectedTableIds.includes(tableId)}
                                 onChange={() => onToggleTableId(tableId)}
                               />
@@ -1289,7 +1297,7 @@ export function AgentRightInspector({
                           <label key={entry.id} className="agents-workspace-check-item">
                             <input
                               type="checkbox"
-                              disabled={!dbContextAllowed}
+                              disabled={!dbSelectionAllowed}
                               checked={dbSelection.selectedOntologyIds.includes(entry.id)}
                               onChange={() => onToggleOntologyId(entry.id)}
                             />
@@ -1345,12 +1353,25 @@ export function AgentRightInspector({
               </div>
             </section>
 
-            {worktreeHygiene && worktreeHygiene.entries.length > 0 && (
+            {((worktreeHygiene && worktreeHygiene.entries.length > 0)
+              || (worktreeBootstrapConfig && worktreeBootstrapConfig.configSources.length > 0)
+              || activeCompareRunCount > 0) && (
               <section className="agents-workspace-dock-group">
                 <header className="agents-workspace-dock-header">
                   <h3>{t("agentsWorkspace.worktreeHygieneTitle")}</h3>
                   <div className="agents-orch-approval-actions">
-                    <span className="agents-mission-count-pill">{worktreeHygiene.entries.length}</span>
+                    {worktreeHygiene && worktreeHygiene.entries.length > 0 && (
+                      <span className="agents-mission-count-pill">{worktreeHygiene.entries.length}</span>
+                    )}
+                    {activeCompareRunCount > 0 && onOpenCompareBoard && (
+                      <button
+                        type="button"
+                        className="agents-workspace-link-btn"
+                        onClick={onOpenCompareBoard}
+                      >
+                        {t("agentsWorkspace.compare.openBoard")}
+                      </button>
+                    )}
                     {onRefreshWorktreeHygiene && (
                       <button
                         type="button"
@@ -1363,6 +1384,23 @@ export function AgentRightInspector({
                   </div>
                 </header>
                 <div className="agents-workspace-dock-card">
+                  {worktreeBootstrapConfig && worktreeBootstrapConfig.configSources.length > 0 && (
+                    <div
+                      className="agents-bootstrap-status-row"
+                      data-active="true"
+                      title={t("agentsWorkspace.worktreeBootstrapSources", {
+                        sources: worktreeBootstrapConfig.configSources.join(", "),
+                      })}
+                    >
+                      <span>
+                        {t("agentsWorkspace.worktreeBootstrapBadge", {
+                          copy: worktreeBootstrapConfig.copyPatterns.length,
+                          symlink: worktreeBootstrapConfig.symlinkPaths.length,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                  {worktreeHygiene && worktreeHygiene.entries.length > 0 && (
                   <div className="agents-workspace-check-list">
                     {worktreeHygiene.entries.map((entry) => {
                       const occupied = entry.activeCliSessions > 0 || entry.activeTerminalSessions > 0;
@@ -1424,6 +1462,7 @@ export function AgentRightInspector({
                       );
                     })}
                   </div>
+                  )}
                 </div>
               </section>
             )}

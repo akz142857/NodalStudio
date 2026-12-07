@@ -6,6 +6,9 @@ import { useI18n } from "../../i18n";
 import {
   cancelAgentCliTurn,
   cleanupManagedWorktree,
+  createCompareWorktrees,
+  inspectCompareWorktreesDiff,
+  inspectWorktreeBootstrapConfig,
   listAgentOrchestratorPlans,
   listManagedWorktreeHygiene,
   listenAgentCliTurnEvents,
@@ -14,6 +17,7 @@ import {
   respondAgentOrchestratorDecision,
   runAgentCliTurn,
   type AutonomyLevel,
+  type CompareWorktreeDiffEntry,
   type OrchestratorMode,
 } from "../../platform/agent-cli-driver";
 import { parseAgentError } from "../../platform/agent-models";
@@ -157,6 +161,19 @@ import {
   wrapUntrustedDbMetadata,
   type AgentDbContextSelection,
 } from "./agent-db-context";
+import { AgentCompareModal, type AgentCompareLaunchRequest } from "./compare/AgentCompareModal";
+import { AgentComparePanel } from "./compare/AgentComparePanel";
+import {
+  buildCompareBranchSuffix,
+  buildCompareCandidateSessionId,
+  buildCompareRunSlug,
+  createCompareRunId,
+  listCompareRuns,
+  saveCompareRun,
+  type CompareCandidateSlot,
+  type CompareRunRecord,
+} from "./compare/compare-run";
+import "./compare/agent-compare.css";
 import "./agents-workspace.css";
 
 const EMPTY_API: CodeReviewPlatform = {
@@ -250,10 +267,12 @@ const MAX_KEPT_TERMINALS = 8;
 
 interface MountedTerminalEntry {
   key: string;
+  repoKey: string;
   sessionId: string;
   sessionKey: string;
   sessionToolKey: string;
   tool: AgentNativeTool;
+  runtime: ReturnType<typeof resolveEffectiveAgentRuntime>;
   cwd: string;
 }
 
@@ -374,6 +393,10 @@ export function AgentsWorkspace({
   const [nativeToolsLoaded, setNativeToolsLoaded] = useState(false);
   const [workspaceDefaultsLoaded, setWorkspaceDefaultsLoaded] = useState(false);
   const [sessionWorktreePathByKey, setSessionWorktreePathByKey] = useState<Record<string, string>>({});
+  const [compareRuns, setCompareRuns] = useState<CompareRunRecord[]>([]);
+  const [activeCompareRunId, setActiveCompareRunId] = useState<string | null>(null);
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [launchingCompare, setLaunchingCompare] = useState(false);
   const fetchedModelToolsRef = useRef<Set<AgentNativeTool>>(new Set());
   const [viewMode, setViewMode] = useState<"chat" | "terminal">("chat");
 
@@ -592,6 +615,52 @@ export function AgentsWorkspace({
     staleTime: 30_000,
     retry: false,
   });
+  const worktreeBootstrapQuery = useQuery({
+    queryKey: ["worktree-bootstrap-config", activeWorktreePath],
+    queryFn: () => inspectWorktreeBootstrapConfig(activeWorktreePath ?? ""),
+    enabled: Boolean(activeWorktreePath && activeProject && activeProject.git !== "folder"),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const activeCompareRun = useMemo(
+    () => compareRuns.find((run) => run.id === activeCompareRunId) ?? null,
+    [activeCompareRunId, compareRuns],
+  );
+  const activeCompareWorktreePaths = useMemo(
+    () => (activeCompareRun ? activeCompareRun.candidates.map((c) => c.worktreePath) : []),
+    [activeCompareRun],
+  );
+  const compareDiffsQuery = useQuery({
+    queryKey: [
+      "compare-worktrees-diff",
+      activeWorktreePath,
+      activeCompareRun?.id ?? null,
+      activeCompareRun?.baseCommitSha ?? null,
+      activeCompareWorktreePaths.join("|"),
+    ],
+    queryFn: () =>
+      inspectCompareWorktreesDiff(
+        activeWorktreePath ?? "",
+        activeCompareRun?.baseCommitSha ?? "",
+        activeCompareWorktreePaths,
+      ),
+    enabled: Boolean(
+      activeWorktreePath
+      && activeProject
+      && activeProject.git !== "folder"
+      && activeCompareRun
+      && activeCompareWorktreePaths.length > 0,
+    ),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const compareDiffsByPath = useMemo(() => {
+    const map: Record<string, CompareWorktreeDiffEntry> = {};
+    for (const entry of compareDiffsQuery.data ?? []) {
+      map[entry.worktreePath] = entry;
+    }
+    return map;
+  }, [compareDiffsQuery.data]);
   const handleCleanupManagedWorktree = useCallback(async (targetWorktreePath: string, force = false) => {
     if (!activeWorktreePath) return;
     try {
@@ -665,13 +734,31 @@ export function AgentsWorkspace({
     const load = async () => {
       const seq = ++loadSeqRef.current;
       try {
-        const [roleList, runList] = await Promise.all([
+        const [roleList, runList, compareList] = await Promise.all([
           listAgentRoles(repoKey),
           listAgentRuns(repoKey),
+          listCompareRuns(repoKey),
         ]);
         if (!active || seq !== loadSeqRef.current) return;
         setSessions(roleList);
         setRuns(runList);
+        setCompareRuns(compareList);
+        if (compareList.length > 0) {
+          setSessionWorktreePathByKey((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const run of compareList) {
+              for (const cand of run.candidates) {
+                const key = `${repoKey}:${cand.sessionId}`;
+                if (!next[key] && cand.worktreePath) {
+                  next[key] = cand.worktreePath;
+                  changed = true;
+                }
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
       } catch {
         // Keep existing in-memory sessions/runs if storage read fails.
       } finally {
@@ -960,16 +1047,14 @@ export function AgentsWorkspace({
   useEffect(() => {
     if (!capabilityPickerOpen) return;
     if (fetchedModelToolsRef.current.has(activeTool)) return;
-    fetchedModelToolsRef.current.add(activeTool);
     let active = true;
     void listNativeAgentModels(activeTool, false)
       .then((catalog) => {
         if (!active) return;
+        fetchedModelToolsRef.current.add(activeTool);
         setModelCatalogs((prev) => (prev[activeTool] ? prev : { ...prev, [activeTool]: catalog }));
       })
-      .catch(() => {
-        fetchedModelToolsRef.current.delete(activeTool);
-      });
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -1008,13 +1093,15 @@ export function AgentsWorkspace({
     const sessionToolKey = `${activeSessionKey}:${activeTool}`;
     return {
       key: `${sessionToolKey}:${activeSessionWorktreePath}`,
+      repoKey,
       sessionId: activeSession.id,
       sessionKey: activeSessionKey,
       sessionToolKey,
       tool: activeTool,
+      runtime: activeRuntime,
       cwd: activeSessionWorktreePath,
     };
-  }, [activeSession.id, activeSessionKey, activeSessionWorktreePath, activeTool]);
+  }, [activeRuntime, activeSession.id, activeSessionKey, activeSessionWorktreePath, activeTool, repoKey]);
 
   const rememberTerminal = useCallback((entry: MountedTerminalEntry | null) => {
     if (!entry) return;
@@ -1252,8 +1339,8 @@ export function AgentsWorkspace({
   const localContextEnabled = Boolean(localAdaptationEnabled && isLatestSnapshot && !historyPreview);
   const localContext = useLocalContextSummary(snapshot, localContextEnabled);
 
-  const compiledDbContext = useMemo(
-    () => (dbContextAllowed
+  const compiledDbContext = useMemo(() => {
+    const resolved = dbContextAllowed || (allowDynamicDbTools && dbMcpAllowed)
       ? compileAgentDatabaseContext({
         snapshot,
         semantics,
@@ -1261,20 +1348,21 @@ export function AgentsWorkspace({
         selection: dbSelection,
         localContext,
       })
-      : {
+      : undefined;
+    if (dbContextAllowed && resolved) return resolved;
+    return {
         markdown: "",
         summary: [],
         charCount: 0,
         truncated: false,
         selectedTableCount: 0,
-        resolvedTableKeys: dbSelection.selectedTableIds,
+        resolvedTableKeys: resolved?.resolvedTableKeys ?? [],
         localTableCount: 0,
         localJoinCount: 0,
         attachmentDetail: "",
         logicalDatabaseName: logicalDbName,
-      }),
-    [dbContextAllowed, dbSelection, localContext, logicalDbName, ontologyDefinitions, semantics, snapshot],
-  );
+    };
+  }, [allowDynamicDbTools, dbContextAllowed, dbMcpAllowed, dbSelection, localContext, logicalDbName, ontologyDefinitions, semantics, snapshot]);
 
   const handleCopy = useCallback((text: string, notice?: string) => {
     void navigator.clipboard?.writeText(text).catch(() => undefined);
@@ -1294,6 +1382,7 @@ export function AgentsWorkspace({
       userMessage: string;
       worktreePathOverride?: string | null;
       forceReadOnlySandbox?: boolean;
+      orchestratorModeOverride?: OrchestratorMode;
     }) => Promise<void>) | null
   >(null);
 
@@ -1808,6 +1897,7 @@ export function AgentsWorkspace({
     worktreePathOverride?: string | null;
     forceReadOnlySandbox?: boolean;
     orchestratorModeOverride?: OrchestratorMode;
+    consumeComposerDraft?: boolean;
   }) {
     const effectiveWorktreePath = params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
     if (!effectiveWorktreePath) return;
@@ -1914,14 +2004,16 @@ export function AgentsWorkspace({
     if (activeScopedKey !== scopedSessionKey) {
       updateSessionGitHubTaskMeta(activeScopedKey, null);
     }
-    setDraftBySession((prev) => ({ ...prev, [scopedSessionKey]: "" }));
+    const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
+    setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
     setForwardedQuoteBySession((prev) => {
-      if (!prev[scopedSessionKey]) return prev;
+      if (!prev[scopedSessionKey] && !prev[submittedDraftKey]) return prev;
       const next = { ...prev };
       delete next[scopedSessionKey];
+      delete next[submittedDraftKey];
       return next;
     });
-    setQuotePreviewSessionKey((prev) => (prev === scopedSessionKey ? null : prev));
+    setQuotePreviewSessionKey((prev) => (prev === scopedSessionKey || prev === submittedDraftKey ? null : prev));
     turnsStore.getState().startTurn({
       requestId,
       runId,
@@ -2032,6 +2124,7 @@ export function AgentsWorkspace({
       }
     } catch (error) {
       const parsed = parseAgentError(error);
+      if (parsed.code === "factory_reset") return;
       const liveSnapshotOnErr = turnsStore.getState().byRequestId[requestId];
       const capturedThinking = (liveSnapshotOnErr?.thinkingText ?? "").trim() || null;
       const capturedTools = liveSnapshotOnErr?.toolsUsed ?? [];
@@ -2062,6 +2155,7 @@ export function AgentsWorkspace({
       activeLeadRunsRef.current.delete(runId);
       turnsStore.getState().finishTurn(requestId);
       void queryClient.invalidateQueries({ queryKey: ["managed-worktree-hygiene"] });
+      void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
       window.clearTimeout(scrollTimerRef.current);
       scrollTimerRef.current = window.setTimeout(() => {
         if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
@@ -2077,6 +2171,214 @@ export function AgentsWorkspace({
   useLayoutEffect(() => {
     executeStreamingTurnRef.current = executeStreamingTurn;
   });
+
+  const handleLaunchCompare = useCallback(async (request: AgentCompareLaunchRequest) => {
+    if (!activeWorktreePath || !activeProject || activeProject.git === "folder") return;
+    if (remoteAiBlocked) {
+      showToast(remoteAiBlockMessage, "error");
+      return;
+    }
+    setLaunchingCompare(true);
+    try {
+      const runId = createCompareRunId();
+      const runSlug = buildCompareRunSlug();
+      const created = await createCompareWorktrees({
+        repoPath: activeWorktreePath,
+        runSlug,
+        baseRef: targetCommit ?? null,
+        candidates: request.candidates.map((cand, index) => ({
+          id: cand.id,
+          label: cand.label,
+          branchSuffix: buildCompareBranchSuffix(cand, index),
+        })),
+      });
+
+      const now = new Date().toISOString();
+      const candidateSlots: CompareCandidateSlot[] = [];
+      const createdRoles: AgentRoleRecord[] = [];
+      const newWorktreeBindings: Record<string, string> = {};
+
+      for (const draftCand of request.candidates) {
+        const matchedWt = created.candidates.find((wt) => wt.id === draftCand.id);
+        if (!matchedWt) continue;
+        const sessionId = buildCompareCandidateSessionId(runId, draftCand.id);
+        const role = createSpecialistAgent({
+          id: sessionId,
+          repoKey,
+          label: draftCand.label,
+          nativeTool: draftCand.tool,
+          runtime: {
+            useWorkspaceDefault: false,
+            model: draftCand.model,
+            reasoningEffort: "default",
+            fastMode: false,
+            cliSandbox: "workspace_write",
+          },
+          presetKey: "developer",
+        });
+        await saveAgentRole(role);
+        createdRoles.push(role);
+        newWorktreeBindings[`${repoKey}:${sessionId}`] = matchedWt.path;
+        candidateSlots.push({
+          id: draftCand.id,
+          label: draftCand.label,
+          tool: draftCand.tool,
+          model: draftCand.model,
+          sessionId,
+          worktreePath: matchedWt.path,
+          worktreeName: matchedWt.name,
+          branch: matchedWt.branch,
+          bootstrap: matchedWt.bootstrap ?? null,
+          cleaned: false,
+        });
+      }
+
+      const compareRecord: CompareRunRecord = {
+        id: runId,
+        repoKey,
+        prompt: request.prompt,
+        baseCommitSha: created.baseCommitSha,
+        baseBranch: created.baseBranch,
+        candidates: candidateSlots,
+        selectedWinnerId: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveCompareRun(compareRecord);
+      setCompareRuns((prev) => [compareRecord, ...prev.filter((item) => item.id !== runId)]);
+      setActiveCompareRunId(runId);
+      setSessionWorktreePathByKey((prev) => ({ ...prev, ...newWorktreeBindings }));
+      setSessions((prev) => {
+        const existingIds = new Set(prev.map((r) => r.id));
+        const additions = createdRoles.filter((r) => !existingIds.has(r.id));
+        return additions.length > 0 ? [...prev, ...additions] : prev;
+      });
+      setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: "" }));
+      setCompareModalOpen(false);
+      if (createdRoles[0]) {
+        setSelectedSessionId(createdRoles[0].id);
+      }
+      showToast(
+        t("agentsWorkspace.compare.startedToast", { count: candidateSlots.length }),
+        "ok",
+      );
+      void worktreeHygieneQuery.refetch();
+
+      // Fire all candidate turns concurrently in their isolated managed worktrees.
+      for (const slot of candidateSlots) {
+        const role = createdRoles.find((r) => r.id === slot.sessionId);
+        if (!role) continue;
+        void executeStreamingTurnRef.current?.({
+          session: role,
+          tool: slot.tool,
+          userMessage: request.prompt,
+          worktreePathOverride: slot.worktreePath,
+          orchestratorModeOverride: "direct",
+        });
+      }
+    } catch (err) {
+      const parsed = parseAgentError(err);
+      showToast(parsed.message, "error");
+    } finally {
+      setLaunchingCompare(false);
+    }
+  }, [
+    activeProject,
+    activeSessionKey,
+    activeWorktreePath,
+    remoteAiBlockMessage,
+    remoteAiBlocked,
+    repoKey,
+    showToast,
+    t,
+    targetCommit,
+    worktreeHygieneQuery,
+  ]);
+
+  const handleReviewCompareCandidateInCode = useCallback(async (candidate: CompareCandidateSlot) => {
+    if (!activeProject || !codeReview?.switchWorktree) {
+      onOpenCodeMode?.();
+      return;
+    }
+    try {
+      await codeReview.switchWorktree(activeProject.id, candidate.worktreePath);
+      await queryClient.invalidateQueries({ queryKey: codeReviewKeys.current });
+      await queryClient.invalidateQueries({ queryKey: codeReviewKeys.changes(activeProject.id) });
+      showToast(
+        t("agentsWorkspace.compare.switchedToCodeToast", { label: candidate.label }),
+        "ok",
+      );
+      onOpenCodeMode?.();
+    } catch (err) {
+      const parsed = parseAgentError(err);
+      showToast(parsed.message, "error");
+    }
+  }, [activeProject, codeReview, onOpenCodeMode, queryClient, showToast, t]);
+
+  const handleCleanCompareCandidate = useCallback(async (
+    candidate: CompareCandidateSlot,
+    force: boolean,
+  ) => {
+    if (!activeWorktreePath || !activeCompareRun) return;
+    try {
+      await cleanupManagedWorktree(activeWorktreePath, candidate.worktreePath, force);
+      const updated: CompareRunRecord = {
+        ...activeCompareRun,
+        candidates: activeCompareRun.candidates.map((c) =>
+          c.id === candidate.id ? { ...c, cleaned: true } : c,
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      await saveCompareRun(updated);
+      setCompareRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      showToast(t("agentsWorkspace.worktreeHygieneCleaned"), "ok");
+      void worktreeHygieneQuery.refetch();
+      void compareDiffsQuery.refetch();
+    } catch (err) {
+      const parsed = parseAgentError(err);
+      showToast(parsed.message, "error");
+    }
+  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, showToast, t, worktreeHygieneQuery]);
+
+  const handleKeepWinnerAndCleanOthers = useCallback(async (winner: CompareCandidateSlot) => {
+    if (!activeWorktreePath || !activeCompareRun) return;
+    const others = activeCompareRun.candidates.filter(
+      (c) => c.id !== winner.id && !c.cleaned,
+    );
+    let cleanedCount = 0;
+    const cleanedIds = new Set<string>();
+    for (const other of others) {
+      try {
+        await cleanupManagedWorktree(activeWorktreePath, other.worktreePath, true);
+        cleanedIds.add(other.id);
+        cleanedCount += 1;
+      } catch (err) {
+        const parsed = parseAgentError(err);
+        showToast(parsed.message, "error");
+      }
+    }
+    const updated: CompareRunRecord = {
+      ...activeCompareRun,
+      selectedWinnerId: winner.id,
+      candidates: activeCompareRun.candidates.map((c) =>
+        cleanedIds.has(c.id) ? { ...c, cleaned: true } : c,
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+    await saveCompareRun(updated);
+    setCompareRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    if (cleanedCount > 0) {
+      showToast(
+        t("agentsWorkspace.compare.cleanedOthersToast", {
+          label: winner.label,
+          count: cleanedCount,
+        }),
+        "ok",
+      );
+    }
+    void worktreeHygieneQuery.refetch();
+    void compareDiffsQuery.refetch();
+  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, showToast, t, worktreeHygieneQuery]);
 
   async function handleResumeInterruptedPlan(planId: string) {
     try {
@@ -2786,6 +3088,20 @@ export function AgentsWorkspace({
               }}
             />
           )}
+          {compareModalOpen && (
+            <AgentCompareModal
+              initialPrompt={activeDraft}
+              baseCommit={targetCommit}
+              baseBranch={changesQuery.data?.git?.branch ?? null}
+              bootstrapConfig={worktreeBootstrapQuery.data ?? null}
+              nativeTools={nativeTools}
+              defaultTool={activeTool}
+              toolLabels={NATIVE_TOOL_LABELS}
+              launching={launchingCompare}
+              onDismiss={() => setCompareModalOpen(false)}
+              onLaunch={(req) => void handleLaunchCompare(req)}
+            />
+          )}
           {missionReader && (
             <AgentMissionReader
               target={missionReader}
@@ -2842,6 +3158,37 @@ export function AgentsWorkspace({
             <>
               {/* Streaming Apple-Native Chat Mode (kept mounted while hidden to preserve DOM & scroll state) */}
               <div className="agents-chat-studio" hidden={viewMode !== "chat"}>
+                {activeCompareRun && (
+                  <AgentComparePanel
+                    compareRun={activeCompareRun}
+                    activeSessionId={activeSession.id}
+                    diffsByPath={compareDiffsByPath}
+                    liveTurnsBySessionId={Object.fromEntries(
+                      activeCompareRun.candidates.map((cand) => [
+                        cand.sessionId,
+                        liveTurnForSession(cand.sessionId) ?? undefined,
+                      ]),
+                    )}
+                    latestRunBySessionId={latestRunBySessionId}
+                    toolLabels={NATIVE_TOOL_LABELS}
+                    refreshingDiff={compareDiffsQuery.isFetching}
+                    onRefreshDiff={() => { void compareDiffsQuery.refetch(); }}
+                    onSelectSession={(sessionId) => handleSelectSession(sessionId)}
+                    onStopCandidate={(requestId) => void cancelAgentCliTurn(requestId)}
+                    onReviewInCode={
+                      onOpenCodeMode
+                        ? (candidate) => void handleReviewCompareCandidateInCode(candidate)
+                        : undefined
+                    }
+                    onCleanCandidate={(candidate, force) =>
+                      void handleCleanCompareCandidate(candidate, force)
+                    }
+                    onKeepAndCleanOthers={(winner) =>
+                      void handleKeepWinnerAndCleanOthers(winner)
+                    }
+                    onDismiss={() => setActiveCompareRunId(null)}
+                  />
+                )}
                 <div ref={chatStreamRef} className="agents-chat-stream">
                     <div className="agents-chat-stream-body">
                       <div className="agents-chat-stream-inner">
@@ -3134,6 +3481,7 @@ export function AgentsWorkspace({
                                 session: activeSession,
                                 tool: activeTool,
                                 userMessage,
+                                consumeComposerDraft: true,
                               });
                             }
                           }
@@ -3164,6 +3512,18 @@ export function AgentsWorkspace({
                               value={orchestratorMode}
                               onChange={handleChangeOrchestratorMode}
                             />
+                          )}
+                          {activeWorktreePath && activeProject && activeProject.git !== "folder" && (
+                            <button
+                              type="button"
+                              className="agents-composer-compare-trigger"
+                              disabled={remoteAiBlocked}
+                              title={t("agentsWorkspace.compare.launchTooltip")}
+                              onClick={() => setCompareModalOpen(true)}
+                            >
+                              <ActionIcon name="git" />
+                              <span>{t("agentsWorkspace.compare.launchButton")}</span>
+                            </button>
                           )}
                           {remoteAiBlocked && (
                             <span className="agents-chat-sub-hint">
@@ -3214,6 +3574,7 @@ export function AgentsWorkspace({
                                   session: activeSession,
                                   tool: activeTool,
                                   userMessage,
+                                  consumeComposerDraft: true,
                                 });
                               }}
                             >
@@ -3230,6 +3591,13 @@ export function AgentsWorkspace({
               {/* Embedded Live Terminal Mode (lazy-mounted & kept alive across Chat <-> Terminal and agent switches) */}
               {terminalsToRender.map((entry) => {
                 const isActiveTerminal = visible && viewMode === "terminal" && activeTerminalEntry?.key === entry.key;
+                const session = entry.repoKey === repoKey
+                  ? effectiveSessions.find((candidate) => candidate.id === entry.sessionId)
+                  : undefined;
+                if (entry.repoKey === repoKey && !session) return null;
+                const terminalRuntime = session
+                  ? resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool)
+                  : entry.runtime;
                 return (
                   <AgentSessionTerminal
                     key={entry.key}
@@ -3243,16 +3611,7 @@ export function AgentsWorkspace({
                     colorMode={colorMode}
                     codeNavigation={codeNavigation}
                     providerSessionId={providerSessionIdBySession[entry.sessionToolKey] ?? null}
-                    runtime={
-                      entry.sessionId === activeSession.id
-                        ? {
-                          model: activeRuntime.model,
-                          reasoningEffort: activeRuntime.reasoningEffort,
-                          fastMode: activeRuntime.fastMode,
-                          cliSandbox: activeRuntime.cliSandbox,
-                        }
-                        : null
-                    }
+                    runtime={terminalRuntime}
                     pendingInject={injectBySession[entry.sessionKey] ?? null}
                     canInjectContext={Boolean(compiledContextPayload)}
                     onInjectContext={handleInjectIntoTerminal}
@@ -3339,7 +3698,17 @@ export function AgentsWorkspace({
             onOpenCodeMode={onOpenCodeMode}
             onRefreshChanges={activeProject ? () => { void changesQuery.refetch(); } : undefined}
             worktreeHygiene={worktreeHygieneQuery.data ?? null}
-            onRefreshWorktreeHygiene={() => { void worktreeHygieneQuery.refetch(); }}
+            worktreeBootstrapConfig={worktreeBootstrapQuery.data ?? null}
+            activeCompareRunCount={compareRuns.length}
+            onOpenCompareBoard={
+              compareRuns.length > 0
+                ? () => setActiveCompareRunId(compareRuns[0].id)
+                : undefined
+            }
+            onRefreshWorktreeHygiene={() => {
+              void worktreeHygieneQuery.refetch();
+              void worktreeBootstrapQuery.refetch();
+            }}
             onCleanupManagedWorktree={(wtPath, force) => void handleCleanupManagedWorktree(wtPath, force)}
             onReviewChangesWithAgent={() => {
               switchViewMode("chat");

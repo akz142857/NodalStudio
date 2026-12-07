@@ -39,6 +39,7 @@ export type AgentErrorCode =
   | "auth_failed"
   | "rate_limited"
   | "cancelled"
+  | "factory_reset"
   | "timeout"
   | "network_error"
   | "offline_mode"
@@ -56,6 +57,7 @@ const KNOWN_ERROR_CODES = new Set<string>([
   "auth_failed",
   "rate_limited",
   "cancelled",
+  "factory_reset",
   "timeout",
   "network_error",
   "offline_mode",

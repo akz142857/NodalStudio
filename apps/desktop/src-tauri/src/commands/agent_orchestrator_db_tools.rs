@@ -70,7 +70,14 @@ pub(crate) struct DbReadOnlyContext {
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) fn canonical_table_key(schema: &str, name: &str) -> String {
-    format!("{schema}.{name}")
+    fn identifier(value: &str) -> String {
+        if value.contains(['.', '"']) || value.trim() != value {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_owned()
+        }
+    }
+    format!("{}.{}", identifier(schema), identifier(name))
 }
 
 /// Strip local directory components from a database display name (e.g., `SQLite` file paths)
@@ -172,10 +179,11 @@ pub(crate) fn compute_allowed_tables(
         return None;
     }
 
-    let mut allowed: HashSet<String> = selected_table_keys
-        .iter()
-        .map(|k| normalize_table_lookup(k))
-        .filter(|k| !k.is_empty())
+    let requested: HashSet<&str> = selected_table_keys.iter().map(String::as_str).collect();
+    let mut allowed: HashSet<String> = collect_all_tables(snapshot)
+        .into_iter()
+        .map(|table| canonical_table_key(&table.key.schema, &table.key.name))
+        .filter(|key| requested.contains(key.as_str()))
         .collect();
 
     if allowed.is_empty() {
@@ -188,15 +196,10 @@ pub(crate) fn compute_allowed_tables(
             let seeds = allowed.clone();
             for schema in &snapshot.schemas {
                 for table in &schema.tables {
-                    let tkey = normalize_table_lookup(&canonical_table_key(
-                        &table.key.schema,
-                        &table.key.name,
-                    ));
+                    let tkey = canonical_table_key(&table.key.schema, &table.key.name);
                     for fk in &table.foreign_keys {
-                        let ref_key = normalize_table_lookup(&canonical_table_key(
-                            &fk.referenced_schema,
-                            &fk.referenced_table,
-                        ));
+                        let ref_key =
+                            canonical_table_key(&fk.referenced_schema, &fk.referenced_table);
                         if seeds.contains(&tkey) {
                             allowed.insert(ref_key);
                         } else if seeds.contains(&ref_key) {
@@ -209,14 +212,8 @@ pub(crate) fn compute_allowed_tables(
                 if rel.status != LogicalRelationshipStatus::Active {
                     continue;
                 }
-                let src = normalize_table_lookup(&canonical_table_key(
-                    &rel.source.schema,
-                    &rel.source.table,
-                ));
-                let dst = normalize_table_lookup(&canonical_table_key(
-                    &rel.target.schema,
-                    &rel.target.table,
-                ));
+                let src = canonical_table_key(&rel.source.schema, &rel.source.table);
+                let dst = canonical_table_key(&rel.target.schema, &rel.target.table);
                 if seeds.contains(&src) {
                     allowed.insert(dst);
                 } else if seeds.contains(&dst) {
@@ -231,7 +228,7 @@ pub(crate) fn compute_allowed_tables(
                 let group_keys: Vec<String> = group
                     .table_keys
                     .iter()
-                    .map(|k| normalize_table_lookup(&canonical_table_key(&k.schema, &k.name)))
+                    .map(|k| canonical_table_key(&k.schema, &k.name))
                     .collect();
                 if group_keys.iter().any(|k| seeds.contains(k)) {
                     for k in group_keys {
@@ -292,17 +289,16 @@ fn is_table_allowed(ctx: &DbReadOnlyContext, schema: &str, name: &str) -> bool {
     let Some(ref allowed) = ctx.allowed_tables else {
         return true;
     };
-    allowed.contains(&normalize_table_lookup(&canonical_table_key(schema, name)))
+    allowed.contains(&canonical_table_key(schema, name))
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 fn try_consume_table_budget(ctx: &DbReadOnlyContext, canonical_key: &str) -> Result<(), String> {
-    let normalized = normalize_table_lookup(canonical_key);
     let mut guard = ctx
         .returned_tables_budget
         .lock()
         .map_err(|_| "internal::Failed to lock DB metadata budget.".to_string())?;
-    if guard.contains(&normalized) {
+    if guard.contains(canonical_key) {
         return Ok(());
     }
     if guard.len() >= MAX_TABLES_PER_TURN {
@@ -310,7 +306,7 @@ fn try_consume_table_budget(ctx: &DbReadOnlyContext, canonical_key: &str) -> Res
             "budget_exceeded::Read-only DB metadata budget limit reached ({MAX_TABLES_PER_TURN} unique tables per turn). Narrow your query."
         ));
     }
-    guard.insert(normalized);
+    guard.insert(canonical_key.to_owned());
     Ok(())
 }
 
@@ -349,14 +345,17 @@ fn resolve_allowed_table<'a>(
         .into_iter()
         .filter(|t| is_table_allowed(ctx, &t.key.schema, &t.key.name))
         .collect();
-    if let Some(exact) = allowed_tables.iter().find(|t| {
-        normalize_table_lookup(&canonical_table_key(&t.key.schema, &t.key.name)) == needle
-    }) {
+    if let Some(exact) = allowed_tables
+        .iter()
+        .find(|t| canonical_table_key(&t.key.schema, &t.key.name) == raw_name.trim())
+    {
         return Some(*exact);
     }
-    allowed_tables
+    let mut matches = allowed_tables
         .into_iter()
-        .find(|t| normalize_table_lookup(&t.key.name) == needle)
+        .filter(|t| normalize_table_lookup(&t.key.name) == needle);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -436,7 +435,7 @@ async fn handle_find_tables(
     let mut table_domains: HashMap<String, Vec<String>> = HashMap::new();
     for group in &domains {
         for key in &group.table_keys {
-            let tkey = normalize_table_lookup(&canonical_table_key(&key.schema, &key.name));
+            let tkey = canonical_table_key(&key.schema, &key.name);
             table_domains
                 .entry(tkey)
                 .or_default()
@@ -446,10 +445,7 @@ async fn handle_find_tables(
     let mut table_ann: HashMap<String, &ObjectAnnotation> = HashMap::new();
     for ann in &annotations {
         if ann.object_key.kind == ObjectKind::Table {
-            let tkey = normalize_table_lookup(&canonical_table_key(
-                &ann.object_key.schema,
-                &ann.object_key.name,
-            ));
+            let tkey = canonical_table_key(&ann.object_key.schema, &ann.object_key.name);
             table_ann.insert(tkey, ann);
         }
     }
@@ -467,7 +463,7 @@ async fn handle_find_tables(
         }
         let full_key = canonical_table_key(&table.key.schema, &table.key.name);
         let norm_key = normalize_table_lookup(&full_key);
-        let doms = table_domains.get(&norm_key);
+        let doms = table_domains.get(&full_key);
 
         if let Some(df) = domain_filter {
             let df_lower = df.to_ascii_lowercase();
@@ -496,7 +492,7 @@ async fn handle_find_tables(
                 String::new()
             };
             let ann_lower = table_ann
-                .get(&norm_key)
+                .get(&full_key)
                 .and_then(|a| a.description.as_deref())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
@@ -532,7 +528,7 @@ async fn handle_find_tables(
         }
 
         if rank_score > 0 {
-            if table_ann.get(&norm_key).is_some_and(|a| a.is_core) {
+            if table_ann.get(&full_key).is_some_and(|a| a.is_core) {
                 rank_score += 5;
             }
             scored.push((rank_score, table));
@@ -554,9 +550,8 @@ async fn handle_find_tables(
             budget_truncated = true;
             break;
         }
-        let norm_key = normalize_table_lookup(&full_key);
         let mut extras: Vec<String> = Vec::new();
-        if let Some(doms) = table_domains.get(&norm_key)
+        if let Some(doms) = table_domains.get(&full_key)
             && !doms.is_empty()
         {
             extras.push(format!("domains=[{}]", doms.join(", ")));
@@ -568,7 +563,7 @@ async fn handle_find_tables(
             extras.push(format!("comment={}", cmt.trim()));
         }
         if ctx.include_confirmed_semantics
-            && let Some(ann) = table_ann.get(&norm_key)
+            && let Some(ann) = table_ann.get(&full_key)
             && let Some(ref desc) = ann.description
             && !desc.trim().is_empty()
         {
@@ -731,23 +726,24 @@ async fn handle_inspect_table(
         ));
     }
 
-    if !table.foreign_keys.is_empty() {
-        let fk_lines: Vec<String> = table
-            .foreign_keys
-            .iter()
-            .map(|fk| {
-                format!(
-                    "- {}: ({}) -> {}.{}({}) [onDelete={:?}, onUpdate={:?}]",
-                    fk.name,
-                    fk.columns.join(", "),
-                    fk.referenced_schema,
-                    fk.referenced_table,
-                    fk.referenced_columns.join(", "),
-                    fk.on_delete,
-                    fk.on_update
-                )
-            })
-            .collect();
+    let fk_lines: Vec<String> = table
+        .foreign_keys
+        .iter()
+        .filter(|fk| is_table_allowed(ctx, &fk.referenced_schema, &fk.referenced_table))
+        .map(|fk| {
+            format!(
+                "- {}: ({}) -> {}.{}({}) [onDelete={:?}, onUpdate={:?}]",
+                fk.name,
+                fk.columns.join(", "),
+                fk.referenced_schema,
+                fk.referenced_table,
+                fk.referenced_columns.join(", "),
+                fk.on_delete,
+                fk.on_update
+            )
+        })
+        .collect();
+    if !fk_lines.is_empty() {
         sections.push(format!("Foreign Keys:\n{}", fk_lines.join("\n")));
     }
 
@@ -774,7 +770,6 @@ async fn handle_inspect_table(
             .list_logical_relationships(ctx.source_id)
             .await
             .unwrap_or_default();
-        let norm_target = normalize_table_lookup(&full_key);
         let rel_lines: Vec<String> = logical_rels
             .iter()
             .filter(|r| r.status == LogicalRelationshipStatus::Active)
@@ -783,12 +778,8 @@ async fn handle_inspect_table(
                     && is_table_allowed(ctx, &r.target.schema, &r.target.table)
             })
             .filter(|r| {
-                normalize_table_lookup(&canonical_table_key(&r.source.schema, &r.source.table))
-                    == norm_target
-                    || normalize_table_lookup(&canonical_table_key(
-                        &r.target.schema,
-                        &r.target.table,
-                    )) == norm_target
+                (r.source.schema == table.key.schema && r.source.table == table.key.name)
+                    || (r.target.schema == table.key.schema && r.target.table == table.key.name)
             })
             .map(|r| {
                 format!(
@@ -823,6 +814,9 @@ async fn handle_inspect_table(
                 let bindings: Vec<String> = def
                     .evidence
                     .iter()
+                    .filter(|ev| {
+                        is_table_allowed(ctx, &ev.field.table.schema, &ev.field.table.name)
+                    })
                     .map(|ev| {
                         format!(
                             "{:?}={}.{}.{}",
@@ -887,8 +881,14 @@ async fn handle_find_relationships(
     // Build undirected adjacency list of (from_key, to_key, label)
     let mut adj: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for table in collect_all_tables(snapshot) {
+        if !is_table_allowed(ctx, &table.key.schema, &table.key.name) {
+            continue;
+        }
         let from_key = canonical_table_key(&table.key.schema, &table.key.name);
         for fk in &table.foreign_keys {
+            if !is_table_allowed(ctx, &fk.referenced_schema, &fk.referenced_table) {
+                continue;
+            }
             let to_key = canonical_table_key(&fk.referenced_schema, &fk.referenced_table);
             let label = format!(
                 "[FK {}] {}({}) -> {}({})",
@@ -898,10 +898,10 @@ async fn handle_find_relationships(
                 to_key,
                 fk.referenced_columns.join(", ")
             );
-            adj.entry(normalize_table_lookup(&from_key))
+            adj.entry(from_key.clone())
                 .or_default()
                 .push((to_key.clone(), label.clone()));
-            adj.entry(normalize_table_lookup(&to_key))
+            adj.entry(to_key)
                 .or_default()
                 .push((from_key.clone(), label));
         }
@@ -912,7 +912,10 @@ async fn handle_find_relationships(
             .await
             .unwrap_or_default();
         for rel in &logical_rels {
-            if rel.status != LogicalRelationshipStatus::Active {
+            if rel.status != LogicalRelationshipStatus::Active
+                || !is_table_allowed(ctx, &rel.source.schema, &rel.source.table)
+                || !is_table_allowed(ctx, &rel.target.schema, &rel.target.table)
+            {
                 continue;
             }
             let from_key = canonical_table_key(&rel.source.schema, &rel.source.table);
@@ -924,10 +927,10 @@ async fn handle_find_relationships(
                 rel.source.display_key(),
                 rel.target.display_key()
             );
-            adj.entry(normalize_table_lookup(&from_key))
+            adj.entry(from_key.clone())
                 .or_default()
                 .push((to_key.clone(), label.clone()));
-            adj.entry(normalize_table_lookup(&to_key))
+            adj.entry(to_key)
                 .or_default()
                 .push((from_key.clone(), label));
         }
@@ -935,7 +938,7 @@ async fn handle_find_relationships(
 
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    visited.insert(normalize_table_lookup(&root_key));
+    visited.insert(root_key.clone());
     queue.push_back((root_key.clone(), 0));
 
     let mut edges: Vec<String> = Vec::new();
@@ -946,23 +949,15 @@ async fn handle_find_relationships(
         if depth >= max_depth {
             continue;
         }
-        let norm_curr = normalize_table_lookup(&curr);
-        if let Some(list) = adj.get(&norm_curr) {
+        if let Some(list) = adj.get(&curr) {
             for (next_key, edge_label) in list {
-                let mut parts = next_key.splitn(2, '.');
-                let next_schema = parts.next().unwrap_or("");
-                let next_name = parts.next().unwrap_or("");
-                if !is_table_allowed(ctx, next_schema, next_name) {
-                    continue;
-                }
                 if try_consume_table_budget(ctx, next_key).is_err() {
                     continue;
                 }
                 if seen_edges.insert(edge_label.clone()) {
                     edges.push(edge_label.clone());
                 }
-                let norm_next = normalize_table_lookup(next_key);
-                if visited.insert(norm_next) {
+                if visited.insert(next_key.clone()) {
                     neighbors.push(next_key.clone());
                     queue.push_back((next_key.clone(), depth + 1));
                 }
@@ -998,4 +993,41 @@ async fn handle_find_relationships(
         "edgeCount": edges.len(),
         "metadata": fenced,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schema_model::{DatabaseInfo, DatabaseType, SchemaDefinition};
+
+    #[test]
+    fn current_table_scope_preserves_exact_identifier_boundaries() {
+        let mut schema = SchemaDefinition::empty("public");
+        schema.tables.extend([
+            TableDefinition::empty("public", "orders"),
+            TableDefinition::empty("public", "Orders"),
+        ]);
+        let snapshot = DatabaseSnapshot::new(
+            Uuid::new_v4(),
+            DatabaseInfo {
+                name: "sample".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "16".into(),
+            },
+            vec![schema],
+        );
+        let allowed = compute_allowed_tables(
+            &snapshot,
+            &[],
+            &[],
+            &["public.orders".into()],
+            AiContextScope::CurrentTable,
+            false,
+        );
+        assert_eq!(allowed, Some(HashSet::from(["public.orders".into()])));
+        assert_ne!(
+            canonical_table_key("reporting.stage", "orders"),
+            canonical_table_key("reporting", "stage.orders")
+        );
+    }
 }

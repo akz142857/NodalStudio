@@ -20,6 +20,7 @@ use crate::github::types::{ERR_OFFLINE, github_err};
 
 use super::files::{open_nested_directory, read_file, review_relative_path};
 use super::review::{Project, ReviewState, STALE, UNAVAILABLE, open_git};
+use super::worktree_bootstrap::{WorktreeBootstrapSummary, bootstrap_new_worktree};
 
 const MAX_PR_TEMPLATE_BYTES: u64 = 128 * 1024;
 const MAX_PR_DIFF_FILES: usize = 1_000;
@@ -80,6 +81,8 @@ pub(crate) struct ManagedWorktreeResult {
     pub branch: Option<String>,
     pub head: Option<String>,
     pub reused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<WorktreeBootstrapSummary>,
 }
 
 /// Safety inspection summary before removing a worktree.
@@ -629,7 +632,9 @@ pub(crate) fn open_primary_repo(
     Ok((primary_repo, primary_root, common))
 }
 
-fn read_head_branch_and_sha(repo: &git2::Repository) -> (Option<String>, Option<String>) {
+pub(crate) fn read_head_branch_and_sha(
+    repo: &git2::Repository,
+) -> (Option<String>, Option<String>) {
     let Ok(reference) = repo.find_reference("HEAD") else {
         return (None, None);
     };
@@ -647,7 +652,7 @@ fn read_head_branch_and_sha(repo: &git2::Repository) -> (Option<String>, Option<
     (branch, head)
 }
 
-fn resolve_commit<'repo>(
+pub(crate) fn resolve_commit<'repo>(
     repo: &'repo git2::Repository,
     spec: &str,
 ) -> Result<git2::Commit<'repo>, String> {
@@ -827,6 +832,7 @@ fn reuse_detached_worktree(
             branch: None,
             head: existing_head,
             reused: true,
+            bootstrap: None,
         });
     };
 
@@ -841,6 +847,7 @@ fn reuse_detached_worktree(
             branch: None,
             head: existing_head,
             reused: true,
+            bootstrap: None,
         });
     }
 
@@ -849,6 +856,26 @@ fn reuse_detached_worktree(
         return Err(format!(
             "worktree_dirty::Managed PR review worktree '{wt_name}' has dirty local changes ({dirty_files} modified, {untracked_files} untracked) and cannot be updated to {target_oid_str}"
         ));
+    }
+
+    let old_head = wt_repo
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map_err(|err| format!("worktree_head_unavailable::{err}"))?
+        .id();
+    if !wt_repo
+        .graph_descendant_of(target_oid, old_head)
+        .map_err(|err| format!("worktree_head_unavailable::{err}"))?
+    {
+        // Preserve divergent commits before replacing a detached HEAD.
+        wt_repo
+            .reference(
+                &format!("refs/nodalstudio/review-backups/{wt_name}/{old_head}"),
+                old_head,
+                true,
+                "Preserve detached review worktree HEAD",
+            )
+            .map_err(|err| format!("worktree_backup_failed::{err}"))?;
     }
 
     let mut checkout = git2::build::CheckoutBuilder::new();
@@ -866,6 +893,7 @@ fn reuse_detached_worktree(
         branch: None,
         head: Some(target_oid_str),
         reused: true,
+        bootstrap: None,
     })
 }
 
@@ -936,6 +964,7 @@ fn find_reusable_worktree(
                     branch,
                     head,
                     reused: true,
+                    bootstrap: None,
                 }));
             }
             let actual = branch.as_deref().unwrap_or("detached HEAD");
@@ -954,6 +983,7 @@ fn find_reusable_worktree(
                 branch,
                 head,
                 reused: true,
+                bootstrap: None,
             });
         }
     }
@@ -1187,6 +1217,7 @@ pub(crate) fn create_managed_worktree_in_repo(
     )
     .map_err(|err| format!("worktree_open_failed::{err}"))?;
     let (branch, head) = read_head_branch_and_sha(&wt_repo);
+    let bootstrap = bootstrap_new_worktree(&primary_root, &canonical_target);
 
     Ok(ManagedWorktreeResult {
         path: canonical_target.to_string_lossy().into_owned(),
@@ -1194,6 +1225,7 @@ pub(crate) fn create_managed_worktree_in_repo(
         branch,
         head,
         reused: false,
+        bootstrap,
     })
 }
 
@@ -1537,25 +1569,42 @@ pub(crate) fn remove_managed_worktree_in_repo(
 /// Returns an error string when the worktree is primary, outside the repository, unclean without `force`, or removal fails.
 #[tauri::command]
 pub(crate) async fn code_review_remove_managed_worktree(
-    app: AppHandle,
     project_id: String,
     worktree_path: String,
     force: bool,
     state: State<'_, ReviewState>,
+    cli_state: State<'_, crate::commands::agent_cli_driver::AgentCliState>,
+    terminal_state: State<'_, crate::terminal::TerminalState>,
 ) -> Result<(), String> {
-    drop(app);
     #[cfg(feature = "mac-app-store")]
     {
-        drop((project_id, worktree_path, force, state));
+        drop((
+            project_id,
+            worktree_path,
+            force,
+            state,
+            cli_state,
+            terminal_state,
+        ));
         Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
         let project = resolve_active_project(&state, &project_id)?;
+        let gate = super::managed_worktree::WORKTREE_ACTIVITY_GATE.lock().await;
+        let active_cli_paths = cli_state.active_worktree_paths();
+        let active_terminal_cwds = terminal_state.active_session_cwds();
         tokio::task::spawn_blocking(move || {
+            let _gate = gate;
             let directory = project.directory()?;
             let repo = open_git(&directory, &project.root)?;
-            remove_managed_worktree_in_repo(&repo, Path::new(&worktree_path), force)
+            super::managed_worktree::remove_idle_managed_worktree(
+                &repo,
+                Path::new(&worktree_path),
+                &active_cli_paths,
+                &active_terminal_cwds,
+                force,
+            )
         })
         .await
         .map_err(|_| UNAVAILABLE.to_owned())?
@@ -1902,7 +1951,46 @@ fn ensure_online(app_state: &crate::AppState) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetches a validated refspec from a configured Git remote.
+#[cfg(not(feature = "mac-app-store"))]
+async fn fetch_git_commit(
+    repo_root: PathBuf,
+    remote: &str,
+    source: &str,
+) -> Result<String, String> {
+    let temp_ref = format!("refs/nodalstudio/fetch/{}", uuid::Uuid::new_v4());
+    let fetch_spec = format!("{source}:{temp_ref}");
+    run_git_network_command(
+        &repo_root,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            remote,
+            &fetch_spec,
+        ],
+        "git_fetch_failed",
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let repo =
+            git2::Repository::open(&repo_root).map_err(|err| format!("git_fetch_failed::{err}"))?;
+        let mut reference = repo
+            .find_reference(&temp_ref)
+            .map_err(|err| format!("git_fetch_failed::{err}"))?;
+        let commit = reference
+            .peel_to_commit()
+            .map(|commit| commit.id().to_string());
+        reference
+            .delete()
+            .map_err(|err| format!("git_fetch_failed::{err}"))?;
+        commit.map_err(|err| format!("git_fetch_failed::{err}"))
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+/// Fetches a single remote ref and returns its commit ID.
 ///
 /// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
 ///
@@ -1930,6 +2018,10 @@ pub(crate) async fn code_review_git_fetch_ref(
     {
         let remote = validate_git_remote_name(&remote)?;
         let refspec = validate_git_refspec(&refspec)?;
+        let source = refspec.strip_prefix('+').unwrap_or(&refspec);
+        if source.contains(':') {
+            return Err("invalid_git_refspec::Expected a single remote ref".to_owned());
+        }
         let project = resolve_active_project(&state, &project_id)?;
         let remote_check = remote.clone();
         let repo_root = tokio::task::spawn_blocking(move || {
@@ -1945,12 +2037,7 @@ pub(crate) async fn code_review_git_fetch_ref(
         .await
         .map_err(|_| UNAVAILABLE.to_owned())??;
 
-        run_git_network_command(
-            &repo_root,
-            &["fetch", "--no-tags", "--", &remote, &refspec],
-            "git_fetch_failed",
-        )
-        .await
+        fetch_git_commit(repo_root, &remote, source).await
     }
 }
 
@@ -2620,15 +2707,42 @@ mod tests {
         .unwrap();
         assert!(push_out.contains(&head_branch) || push_out.contains("new branch"));
 
-        // Fetch refspec using the exact CLI argument structure used by code_review_git_fetch_ref
-        let refspec = format!("{head_branch}:refs/remotes/origin/{head_branch}");
-        let fetch_res = run_git_network_command(
+        let mut pr_clone = git2::build::RepoBuilder::new();
+        pr_clone.branch(&head_branch);
+        let clone_path = sandbox.path().join("clone");
+        let clone = pr_clone
+            .clone(bare_path.to_str().unwrap(), &clone_path)
+            .unwrap();
+        let base_sha = repo.head().unwrap().target().unwrap();
+        let pr_sha = commit_files(&repo, &work_path, &[("pr.txt", "change\n")], "PR head");
+        run_git_network_command(
             &work_path,
-            &["fetch", "--no-tags", "--", "origin", &refspec],
-            "git_fetch_failed",
+            &["push", "--", "origin", "HEAD:refs/pull/42/head"],
+            "git_push_failed",
         )
-        .await;
-        assert!(fetch_res.is_ok(), "unexpected fetch failure: {fetch_res:?}");
+        .await
+        .unwrap();
+        assert!(clone.find_commit(pr_sha).is_err());
+        let fetched_pr = fetch_git_commit(clone_path.clone(), "origin", "pull/42/head")
+            .await
+            .unwrap();
+        let fetched_base =
+            fetch_git_commit(clone_path, "origin", &format!("refs/heads/{head_branch}"))
+                .await
+                .unwrap();
+        assert_eq!(fetched_base, base_sha.to_string());
+        assert_eq!(fetched_pr, pr_sha.to_string());
+        assert_eq!(
+            clone
+                .references_glob("refs/nodalstudio/fetch/*")
+                .unwrap()
+                .count(),
+            0
+        );
+        let review =
+            create_managed_worktree_in_repo(&clone, &detached_pr_input("pr-42-review", pr_sha))
+                .unwrap();
+        assert_eq!(review.head.as_deref(), Some(fetched_pr.as_str()));
     }
 
     #[test]
@@ -3069,6 +3183,42 @@ mod tests {
             inspect_worktree_safety_in_repo(&local_repo, Path::new(&local_wt.path)).unwrap();
         assert_eq!(local_report.unpushed_commits, 1);
         assert!(!local_report.safe_to_remove);
+    }
+
+    #[test]
+    fn updating_detached_review_preserves_divergent_commits() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let (repo, base_sha) = init_repo_with_commit(root, &[("app.txt", "base\n")], "base");
+        let review =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-42-review", base_sha))
+                .unwrap();
+        let review_repo = git2::Repository::open(&review.path).unwrap();
+        let local_sha = commit_files(
+            &review_repo,
+            Path::new(&review.path),
+            &[("local.txt", "review edit\n")],
+            "local review commit",
+        );
+        let remote_sha = commit_files(
+            &repo,
+            root,
+            &[("remote.txt", "new PR head\n")],
+            "updated PR",
+        );
+        let refreshed =
+            create_managed_worktree_in_repo(&repo, &detached_pr_input("pr-42-review", remote_sha))
+                .unwrap();
+        assert_eq!(
+            refreshed.head.as_deref(),
+            Some(remote_sha.to_string().as_str())
+        );
+        let backup = repo
+            .find_reference(&format!(
+                "refs/nodalstudio/review-backups/pr-42-review/{local_sha}"
+            ))
+            .unwrap();
+        assert_eq!(backup.target(), Some(local_sha));
     }
 
     #[cfg(unix)]

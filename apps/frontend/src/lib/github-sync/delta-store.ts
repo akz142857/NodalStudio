@@ -440,7 +440,8 @@ export const useGitHubSyncStore = create<GitHubSyncStoreState>((set) => ({
       const validFutureResetMs =
         !Number.isNaN(parsedResetMs) && parsedResetMs > nowMs ? parsedResetMs : null;
 
-      let nextRemaining = remaining ?? existing?.remaining ?? null;
+      const previousLimitExpired = existing?.backoffUntilMs != null && existing.backoffUntilMs <= nowMs;
+      let nextRemaining = remaining ?? (previousLimitExpired ? null : existing?.remaining ?? null);
       let nextResetAt = resetAt ?? existing?.resetAt ?? null;
       let nextBackoffUntilMs: number | null =
         existing?.backoffUntilMs != null && existing.backoffUntilMs > nowMs

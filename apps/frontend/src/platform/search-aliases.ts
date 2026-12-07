@@ -23,6 +23,8 @@ export interface SearchAliasesState {
   sourceId: string;
   records: readonly PersonalAlias[];
   ready?: boolean;
+  failed?: boolean;
+  retry?: () => void;
 }
 
 export const aliasQueryKey = (sourceId?: string) => ["personal-search-aliases", sourceId] as const;
@@ -41,11 +43,12 @@ export function usePersonalAliases(sourceId: string | undefined, active: boolean
 
 export const SearchAliasesContext = createContext<SearchAliasesState | undefined>(undefined);
 
-export function useAliasesStateFor(sourceId: string | undefined, active = true): { records: readonly PersonalAlias[]; ready: boolean } {
+export function useAliasesStateFor(sourceId: string | undefined, active = true) {
   const aliases = useContext(SearchAliasesContext);
   if (!active || !sourceId) return { records: emptyAliases, ready: false };
   if (aliases === undefined) return { records: emptyAliases, ready: !isTauri() };
-  if (aliases.sourceId !== sourceId || aliases.ready === false) return { records: emptyAliases, ready: false };
+  if (aliases.sourceId !== sourceId) return { records: emptyAliases, ready: false };
+  if (aliases.ready === false) return { records: emptyAliases, ready: false, failed: aliases.failed, retry: aliases.retry };
   return { records: aliases.records, ready: true };
 }
 

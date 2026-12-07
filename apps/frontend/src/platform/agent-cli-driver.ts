@@ -385,3 +385,112 @@ export function cleanupManagedWorktree(
   }
   return invoke<void>("cleanup_managed_worktree", { repoPath, worktreePath, force });
 }
+
+export interface WorktreeBootstrapSummary {
+  configSources: string[];
+  copiedFiles: string[];
+  symlinkedPaths: string[];
+  skipped: string[];
+  warnings: string[];
+}
+
+export interface WorktreeBootstrapConfigPreview {
+  configSources: string[];
+  copyPatterns: string[];
+  symlinkPaths: string[];
+  warnings: string[];
+}
+
+export function inspectWorktreeBootstrapConfig(
+  repoPath: string,
+): Promise<WorktreeBootstrapConfigPreview> {
+  if (!isDesktopRecordStoreAvailable() || !repoPath.trim()) {
+    return Promise.resolve({
+      configSources: [],
+      copyPatterns: [],
+      symlinkPaths: [],
+      warnings: [],
+    });
+  }
+  return invoke<WorktreeBootstrapConfigPreview>("inspect_worktree_bootstrap_config", { repoPath });
+}
+
+export interface CompareCandidateSpec {
+  id: string;
+  label: string;
+  branchSuffix: string;
+}
+
+export interface CreateCompareWorktreesInput {
+  repoPath: string;
+  runSlug: string;
+  baseRef?: string | null;
+  candidates: CompareCandidateSpec[];
+}
+
+export interface CompareCandidateWorktree {
+  id: string;
+  label: string;
+  path: string;
+  name: string;
+  branch: string | null;
+  head: string | null;
+  reused: boolean;
+  bootstrap?: WorktreeBootstrapSummary | null;
+}
+
+export interface CompareWorktreesResult {
+  repoRoot: string;
+  baseCommitSha: string;
+  baseBranch: string | null;
+  candidates: CompareCandidateWorktree[];
+}
+
+export interface CompareDiffFileStat {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface CompareWorktreeDiffEntry {
+  worktreePath: string;
+  exists: boolean;
+  branch: string | null;
+  headCommit: string | null;
+  commitsAhead: number;
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+  files: CompareDiffFileStat[];
+  activeCliSessions: number;
+  activeTerminalSessions: number;
+  safeToClean: boolean;
+  error?: string | null;
+}
+
+export function createCompareWorktrees(
+  input: CreateCompareWorktreesInput,
+): Promise<CompareWorktreesResult> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.reject(
+      new Error("desktop_only::Parallel compare worktrees require the Nodal Studio desktop app."),
+    );
+  }
+  return invoke<CompareWorktreesResult>("create_compare_worktrees", { input });
+}
+
+export function inspectCompareWorktreesDiff(
+  repoPath: string,
+  baseCommitSha: string,
+  worktreePaths: string[],
+): Promise<CompareWorktreeDiffEntry[]> {
+  if (!isDesktopRecordStoreAvailable() || !repoPath.trim() || !baseCommitSha.trim() || worktreePaths.length === 0) {
+    return Promise.resolve([]);
+  }
+  return invoke<CompareWorktreeDiffEntry[]>("inspect_compare_worktrees_diff", {
+    repoPath,
+    baseCommitSha,
+    worktreePaths,
+  });
+}

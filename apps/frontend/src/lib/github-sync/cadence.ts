@@ -31,10 +31,11 @@ export function computeAdaptiveIntervalMs(input: AdaptiveCadenceInput): number |
   }
 
   if (input.backoffUntilMs != null && input.backoffUntilMs > nowMs) {
-    return false;
+    return Math.min(2_147_483_647, input.backoffUntilMs - nowMs + 1);
   }
 
   if (
+    input.backoffUntilMs == null &&
     input.rateLimitRemaining != null &&
     input.rateLimitRemaining <= GITHUB_RATE_LIMIT_PAUSE_THRESHOLD
   ) {
@@ -73,9 +74,7 @@ export function isRateLimitStatePaused(
   nowMs: number = Date.now(),
 ): boolean {
   if (!rateLimit) return false;
-  if (rateLimit.backoffUntilMs != null && rateLimit.backoffUntilMs > nowMs) {
-    return true;
-  }
+  if (rateLimit.backoffUntilMs != null) return rateLimit.backoffUntilMs > nowMs;
   if (
     rateLimit.remaining != null &&
     rateLimit.remaining <= GITHUB_RATE_LIMIT_PAUSE_THRESHOLD

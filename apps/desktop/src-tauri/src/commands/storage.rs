@@ -329,6 +329,7 @@ pub(crate) async fn factory_reset(
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
     github: State<'_, github::GitHubState>,
+    orchestrator: State<'_, super::agent_orchestrator_mcp::AgentOrchestratorState>,
 ) -> Result<u64, String> {
     if input.confirmation != "DELETE LOCAL DATA" {
         return Err("Factory reset requires the exact confirmation phrase.".into());
@@ -352,9 +353,8 @@ pub(crate) async fn factory_reset(
     code_view::review::reset_local_data(&app, &review).await;
     #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
-    let affected = state
-        .store
-        .factory_reset()
+    let affected = orchestrator
+        .reset_local_data(&state.store)
         .await
         .map_err(safe_store_error)?;
     let cleared = adaptation.clear().await.unwrap_or_default();

@@ -143,7 +143,7 @@ export function QueryDraftPanel({
   const [verified, setVerified] = useState<{ sourceId: string; snapshotId: string; latest: boolean; exact: boolean }>();
   const check = verified?.sourceId === sourceId && verified.snapshotId === snapshot.id ? verified : undefined;
   const latest = Boolean(check?.exact);
-  const { records: aliases, ready: aliasesReady } = useAliasesStateFor(sourceId, latest);
+  const { records: aliases, ready: aliasesReady, failed: aliasesFailed, retry: retryAliases } = useAliasesStateFor(sourceId, latest);
   const bindingKey = computeSessionBindingKey(snapshot, settings, semantics, aliases);
   const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
   const localContext = useLocalContextSummary(snapshot, Boolean(latest && localAdaptationEnabled));
@@ -1193,6 +1193,9 @@ export function QueryDraftPanel({
             latest={latest}
             configured={configured}
             canDraftSql={canDraftSql}
+            aliasesReady={aliasesReady}
+            aliasesFailed={aliasesFailed}
+            onRetryAliases={retryAliases}
             semanticBinding={semanticBinding}
             turn={activeTurn}
             onLocateTable={onLocateTable}

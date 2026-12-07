@@ -327,6 +327,8 @@ export function GitHubIntegrationSettings({
     setFeedback(null);
     try {
       await githubRemoveAccount(account.id);
+      void invalidateAllGitHubSync(queryClient);
+      notifyGitHubAccountsChanged();
       await reloadAccounts();
       if (activeRepoKey) {
         setLoadedBinding((prev) => {
@@ -343,8 +345,6 @@ export function GitHubIntegrationSettings({
           });
         }
       }
-      void invalidateAllGitHubSync(queryClient);
-      notifyGitHubAccountsChanged();
     } catch (error) {
       if (!mountedRef.current) return;
       const parsed = formatGitHubError(error);

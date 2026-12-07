@@ -78,6 +78,8 @@ import { clearWorkingSet, recordWorkingTable, useWorkingSetTables, WorkingSetBri
 import { normalizeSearchText, objectId as searchTableId, snapshotSearchIndex } from "./graph/snapshot-search-index";
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
 import { aliasQueryKey, deletePersonalAlias, savePersonalAlias, SearchAliasesContext, matchingPersonalAliases, usePersonalAliases, type PersonalAlias, type SavePersonalAlias } from "./platform/search-aliases";
+import { formatTableId } from "./components/agents/agent-db-context";
+import { saveStoredOrchestrationByRepo } from "./components/agents/agent-orchestration";
 import { createSchemaSearchStore, DeferredSearchQuery } from "./components/schema-search-store";
 import { createAgentPresenceStore } from "./components/agents/agent-presence-store";
 import { TopbarAgentHub, type TopbarAgentContextChip } from "./components/agents/TopbarAgentHub";
@@ -236,7 +238,8 @@ export function App() {
   const [ontologyReviewSelection, setOntologyReviewSelection] = useState<{ sourceId: string; id: string }>();
   const [changesView, setChangesView] = useState<"list" | "diagram">("list");
   const [searchStore] = useState(createSchemaSearchStore);
-  const [agentPresenceStore] = useState(createAgentPresenceStore);
+  const [agentPresenceStore, setAgentPresenceStore] = useState(createAgentPresenceStore);
+  const [agentResetVersion, setAgentResetVersion] = useState(0);
   const { setQuery, setOpen: setSearchOpen } = searchStore.getState();
   const [relationshipSearch, setRelationshipSearch] = useState<{ snapshot: DatabaseSnapshot; mode: ViewMode; table: TableDefinition; question: string; privateAliases?: readonly PersonalAlias[] }>();
   const [explainRequest, setExplainRequest] = useState(0);
@@ -400,14 +403,21 @@ export function App() {
   });
   const aliasesLatest = Boolean(runtime.data?.kind === "desktop" && !historyPreview && snapshot && recentSnapshots.data?.[0] === snapshot.id);
   const personalAliases = usePersonalAliases(snapshot?.sourceId, aliasesLatest, snapshot?.id);
+  const { refetch: refetchAliases } = personalAliases;
   const aliasContext = useMemo(() => {
     if (!snapshot) return undefined;
     if (!aliasesLatest) return { sourceId: snapshot.sourceId, records: [] as readonly PersonalAlias[], ready: false };
     if (personalAliases.isSuccess && personalAliases.data) {
       return { sourceId: snapshot.sourceId, records: personalAliases.data, ready: true };
     }
-    return { sourceId: snapshot.sourceId, records: [] as readonly PersonalAlias[], ready: false };
-  }, [aliasesLatest, personalAliases.data, personalAliases.isSuccess, snapshot]);
+    return {
+      sourceId: snapshot.sourceId,
+      records: [] as readonly PersonalAlias[],
+      ready: false,
+      failed: personalAliases.isError && !personalAliases.isFetching,
+      retry: () => { void refetchAliases(); },
+    };
+  }, [aliasesLatest, personalAliases.data, personalAliases.isSuccess, personalAliases.isError, personalAliases.isFetching, refetchAliases, snapshot]);
   async function saveAlias(input: SavePersonalAlias) {
     const record = await savePersonalAlias(input);
     queryClient.setQueriesData<PersonalAlias[]>({ queryKey: aliasQueryKey(input.sourceId) }, (current) =>
@@ -1820,7 +1830,7 @@ export function App() {
     tableKeys: readonly { schema: string; name: string }[],
     source: "model" | "database",
   ) {
-    const ids = [...new Set(tableKeys.map((key) => `${key.schema}.${key.name}`))];
+    const ids = [...new Set(tableKeys.map((key) => formatTableId(key.schema, key.name)))];
     if (ids.length === 0) return;
     const sep = i18n.locale === "zh-CN" ? "、" : ", ";
     const listText = ids.map((id) => `\`${id}\``).join(sep);
@@ -2424,6 +2434,7 @@ export function App() {
           ) : null}
           {runtime.data?.kind === "desktop" ? (
             <TopbarAgentHub
+              key={agentResetVersion}
               store={agentPresenceStore}
               inAgentsMode={mode === "agents"}
               compact={mode !== "code" && mode !== "terminal" && mode !== "agents"}
@@ -3371,6 +3382,11 @@ export function App() {
           }}
           onDataSourcesChanged={refreshDataSources}
           onFactoryReset={() => {
+            saveStoredOrchestrationByRepo({});
+            setAgentPromptRequest(undefined);
+            setAgentsMounted(false);
+            setAgentPresenceStore(createAgentPresenceStore());
+            setAgentResetVersion((version) => version + 1);
             discardPendingAdaptation();
             resetSemanticSyncState();
             notifySemanticStatusChanged();

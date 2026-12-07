@@ -1,4 +1,5 @@
 import { invoke } from "./desktop-invoke";
+import type { WorktreeBootstrapSummary } from "./agent-cli-driver";
 import { sanitizeExternalHttpUrl } from "./open-external-url";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
@@ -189,6 +190,7 @@ export interface ManagedWorktreeResult {
   branch: string | null;
   head: string | null;
   reused: boolean;
+  bootstrap?: WorktreeBootstrapSummary | null;
 }
 
 export interface WorktreeSafetyReport {

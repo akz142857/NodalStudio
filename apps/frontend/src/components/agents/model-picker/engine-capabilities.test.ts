@@ -113,4 +113,9 @@ describe("engine-capabilities", () => {
       }),
     ).toBe("claude --model opus --effort high --permission-mode plan --resume sess_2");
   });
+
+  it.each(["opencode", "antigravity"] as const)("refuses unsupported read-only terminal launches for %s", (tool) => {
+    expect(() => buildInteractiveCliCommand(tool, null, { cliSandbox: "plan_readonly" }))
+      .toThrow("unsupported_sandbox");
+  });
 });

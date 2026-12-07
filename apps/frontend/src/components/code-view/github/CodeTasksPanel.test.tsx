@@ -1129,7 +1129,7 @@ describe("Code Tasks Apple HIG polish", () => {
     });
     expect(dispatchedPayload.prompt).toContain("<untrusted_github_content");
 
-    // When an existing managed worktree is present, Fill Input Only reuses it with autoStart: false.
+    // A prior worktree still needs preparation against the current PR head.
     onPreparePrWorktree.mockClear();
     onDispatch.mockClear();
     modalView.rerender(
@@ -1158,9 +1158,9 @@ describe("Code Tasks Apple HIG polish", () => {
     await waitFor(() => {
       expect(onDispatch).toHaveBeenCalledTimes(1);
     });
-    expect(onPreparePrWorktree).not.toHaveBeenCalled();
+    expect(onPreparePrWorktree).toHaveBeenCalledWith(detail);
     expect(onDispatch.mock.calls[0]?.[0]).toMatchObject({
-      worktreePath: "/tmp/wt/pr-42-existing",
+      worktreePath: "/tmp/wt/pr-42-review",
       autoStart: false,
     });
   });

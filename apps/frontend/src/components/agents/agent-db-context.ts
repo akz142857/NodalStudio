@@ -105,7 +105,10 @@ export interface CompiledAgentDbContext {
 }
 
 export function formatTableId(schema: string, name: string): string {
-  return `${schema}.${name}`;
+  const identifier = (value: string) => /[."]/.test(value) || value.trim() !== value
+    ? `"${value.replaceAll('"', '""')}"`
+    : value;
+  return `${identifier(schema)}.${identifier(name)}`;
 }
 
 /**

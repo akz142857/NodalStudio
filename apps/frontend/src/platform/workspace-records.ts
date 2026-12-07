@@ -10,7 +10,8 @@ export type WorkspaceEntityType =
   | "agent_connection"
   | "agent_role"
   | "agent_task"
-  | "agent_run";
+  | "agent_run"
+  | "agent_compare_run";
 
 export type WorkspaceRecordStatus = "open" | "resolved" | "committed" | "outdated";
 

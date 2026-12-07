@@ -40,5 +40,6 @@ mod review_index;
 pub(crate) mod search;
 pub(crate) mod table_links;
 mod watcher;
+pub(crate) mod worktree_bootstrap;
 
 pub(crate) use legacy_sql::{QueryHandoff, validate_query_handoff};

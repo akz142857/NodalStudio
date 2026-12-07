@@ -787,9 +787,20 @@ describe("Query Agent and AI Canvas", () => {
     const input = screen.getByLabelText("Question");
     fireEvent.change(input, { target: { value: "Show public.orders IDs" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await screen.findByRole("button", { name: "Send & generate SQL" });
-    // Even though autoSendApproved is true, personal aliases are not ready so it must stop at preview.
+    const send = await screen.findByRole("button", { name: "Send & generate SQL" });
+    expect(send).toBeDisabled();
+    expect(screen.getByText("Checking personal aliases before sending…")).toBeInTheDocument();
     expect(p.mocks.runDiscovery).not.toHaveBeenCalled();
+
+    const retry = vi.fn();
+    view.rerender(
+      <SearchAliasesContext.Provider value={{ sourceId: p.snapshot.sourceId, records: [], ready: false, failed: true, retry }}>
+        <QueryDraftPanel {...p} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />
+      </SearchAliasesContext.Provider>,
+    );
+    expect(screen.getByText("Personal aliases could not be loaded.")).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole("region", { name: "Discovery request scope" })).getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledOnce();
 
     // Updating personal aliases changes the session binding key, expiring preview and clearing autoSendApproved.
     view.rerender(

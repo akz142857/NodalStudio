@@ -963,5 +963,12 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
     const rosterTabs = screen.getByRole("tablist", { name: "Project Agent Roster" }).querySelectorAll('[role="tab"]');
     expect(rosterTabs).toHaveLength(2);
+    expect(screen.getByDisplayValue("Follow up on PR #42")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(2));
+    expect(driverMocks.runAgentCliTurn).toHaveBeenLastCalledWith(expect.objectContaining({
+      worktreePath: "/tmp/wt-pr-42-review",
+    }));
+    expect(screen.queryByDisplayValue("Follow up on PR #42")).not.toBeInTheDocument();
   });
 });

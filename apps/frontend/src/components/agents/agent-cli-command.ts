@@ -50,6 +50,9 @@ export function buildInteractiveCliCommand(
   const sandbox = runtime?.cliSandbox && runtime.cliSandbox !== "inherit"
     ? runtime.cliSandbox
     : null;
+  if (sandbox === "plan_readonly" && (tool === "opencode" || tool === "antigravity")) {
+    throw new Error("unsupported_sandbox");
+  }
 
   const parts: string[] = [base];
   switch (tool) {

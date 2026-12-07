@@ -136,6 +136,7 @@ export function AgentSessionTerminal({
   } | null>(null);
 
   const cliCommand = TOOL_CLI_COMMAND[tool];
+  const cliSandbox = runtime?.cliSandbox;
   const terminalBlocked = offlineMode || !remoteAiAllowed;
 
   const pasteFromClipboard = useCallback(async () => {
@@ -364,6 +365,7 @@ export function AgentSessionTerminal({
       setErrorMessage(null);
       statusCallbackRef.current?.("starting");
       try {
+        const launchCommand = buildInteractiveCliCommand(tool, providerSessionIdRef.current, runtimeRef.current);
         const result = await terminalApi.spawn(
           {
             cwd,
@@ -403,11 +405,6 @@ export function AgentSessionTerminal({
         statusCallbackRef.current?.("running");
         safeFit();
         // Auto-launch the selected CLI coding agent inside the session (resuming the shared chat session when available).
-        const launchCommand = buildInteractiveCliCommand(
-          tool,
-          providerSessionIdRef.current,
-          runtimeRef.current,
-        );
         window.setTimeout(() => {
           if (disposed || sessionIdRef.current !== result.sessionId) return;
           inputWriter.write(`${launchCommand}\r`);
@@ -415,7 +412,9 @@ export function AgentSessionTerminal({
       } catch (err) {
         if (disposed) return;
         const parsed = parseTerminalError(err);
-        setErrorMessage(parsed.message);
+        setErrorMessage(err instanceof Error && err.message === "unsupported_sandbox"
+          ? t("agentsWorkspace.terminalReadOnlyUnsupported")
+          : parsed.message);
         setStatus("error");
         statusCallbackRef.current?.("error");
       }
@@ -449,7 +448,7 @@ export function AgentSessionTerminal({
       fitAddonRef.current = null;
       searchAddonRef.current = null;
     };
-    }, [clearTerminal, cwd, pasteFromClipboard, restartToken, terminalApi, terminalBlocked, tool]);
+    }, [clearTerminal, cliSandbox, cwd, pasteFromClipboard, restartToken, t, terminalApi, terminalBlocked, tool]);
 
   // Apply theme updates dynamically without restarting the CLI session.
   useEffect(() => {

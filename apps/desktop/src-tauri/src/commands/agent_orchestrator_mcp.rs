@@ -50,6 +50,8 @@ use tauri::{Emitter, Manager};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use tokio::sync::{OnceCell, RwLock, oneshot};
 #[cfg(any(test, not(feature = "mac-app-store")))]
+use tokio_util::sync::CancellationToken;
+#[cfg(any(test, not(feature = "mac-app-store")))]
 use uuid::Uuid;
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -452,6 +454,7 @@ struct PendingDecisionEntry {
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Clone)]
 struct McpInner {
+    lifecycle: Arc<RwLock<CancellationToken>>,
     contexts: Arc<RwLock<HashMap<String, OrchestratorContext>>>,
     db_contexts: Arc<RwLock<HashMap<String, DbReadOnlyContext>>>,
     plans: Arc<RwLock<HashMap<String, OrchestratorPlan>>>,
@@ -468,6 +471,7 @@ struct McpInner {
 impl Default for McpInner {
     fn default() -> Self {
         Self {
+            lifecycle: Arc::new(RwLock::new(CancellationToken::new())),
             contexts: Arc::new(RwLock::new(HashMap::new())),
             db_contexts: Arc::new(RwLock::new(HashMap::new())),
             plans: Arc::new(RwLock::new(HashMap::new())),
@@ -738,6 +742,12 @@ impl Drop for SpecialistCancelDropGuard {
         let before_fingerprint = self.before_fingerprint.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let lifecycle = inner.lifecycle.read().await;
+                if lifecycle.is_cancelled()
+                    || !inner.contexts.read().await.contains_key(&context_id)
+                {
+                    return;
+                }
                 let mut updated_plan = None;
                 if let Some(ref pid) = plan_id {
                     let mut plans = inner.plans.write().await;
@@ -819,7 +829,10 @@ async fn cleanup_context_async(
         Option<String>,
     )>,
 ) {
-    inner.contexts.write().await.remove(&context_id);
+    let lifecycle = inner.lifecycle.read().await;
+    if lifecycle.is_cancelled() || inner.contexts.write().await.remove(&context_id).is_none() {
+        return;
+    }
     let affected_plan_ids: std::collections::HashSet<String> = cancelled_decisions
         .iter()
         .filter_map(|(_, _, _, _, plan_id, _)| plan_id.clone())
@@ -991,6 +1004,12 @@ impl Drop for PendingDecisionDropGuard {
         let step_id = self.step_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let lifecycle = inner.lifecycle.read().await;
+                if lifecycle.is_cancelled()
+                    || !inner.contexts.read().await.contains_key(&context_id)
+                {
+                    return;
+                }
                 let mut updated_plan = None;
                 if let Some(ref pid) = plan_id {
                     let mut plans = inner.plans.write().await;
@@ -1048,8 +1067,45 @@ fn generate_bearer_token() -> Result<String, String> {
     Ok(hex::encode(bytes))
 }
 
+impl AgentOrchestratorState {
+    pub(crate) async fn reset_local_data(
+        &self,
+        store: &crate::LocalSnapshotStore,
+    ) -> Result<u64, snapshot_store::SnapshotStoreError> {
+        #[cfg(any(test, not(feature = "mac-app-store")))]
+        {
+            self.inner.lifecycle.read().await.cancel();
+            let mut lifecycle = self.inner.lifecycle.write().await;
+            self.inner.contexts.write().await.clear();
+            self.inner.db_contexts.write().await.clear();
+            self.inner.plans.write().await.clear();
+            self.inner.artifacts.write().await.clear();
+            self.inner
+                .pending_decisions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.inner
+                .worktree_write_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let result = store.factory_reset().await;
+            *lifecycle = CancellationToken::new();
+            result
+        }
+        #[cfg(not(any(test, not(feature = "mac-app-store"))))]
+        store.factory_reset().await
+    }
+}
+
 #[cfg(any(test, not(feature = "mac-app-store")))]
 impl AgentOrchestratorState {
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) async fn turn_lifecycle(&self) -> CancellationToken {
+        self.inner.lifecycle.read().await.clone()
+    }
+
     pub(crate) async fn ensure_started(
         &self,
         app: Option<AppHandle>,
@@ -1130,6 +1186,10 @@ impl AgentOrchestratorState {
         allow_full_schema_db_mcp: bool,
         selected_db_table_keys: Vec<String>,
     ) -> Result<(ScopedMcpEndpoint, ContextRegistrationGuard), String> {
+        let lifecycle = self.inner.lifecycle.read().await;
+        if lifecycle.is_cancelled() {
+            return Err("factory_reset::Agent sessions are closing for factory reset.".into());
+        }
         let (port, token) = self.ensure_started(app).await?;
         let context_id = format!("ctx_{}", Uuid::new_v4().simple());
         let ctx = OrchestratorContext {
@@ -1167,6 +1227,10 @@ impl AgentOrchestratorState {
         selected_table_keys: &[String],
         allow_full_schema: bool,
     ) -> Result<(ScopedMcpEndpoint, DbContextRegistrationGuard), String> {
+        let lifecycle = self.inner.lifecycle.read().await;
+        if lifecycle.is_cancelled() {
+            return Err("factory_reset::Agent sessions are closing for factory reset.".into());
+        }
         let (port, _) = self.ensure_started(app).await?;
         register_db_context_on_inner(
             &self.inner,
@@ -1315,6 +1379,10 @@ async fn handle_db_mcp_post(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    let lifecycle = state.lifecycle.read().await;
+    if lifecycle.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let db_ctx = match authorize_db_mcp_request(&state, &db_context_id, &headers).await {
         Ok(ctx) => ctx,
         Err((status, msg)) => return (status, msg).into_response(),
@@ -1783,7 +1851,18 @@ async fn process_single_jsonrpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let call_res = execute_mcp_tool(state, ctx, tool_name, args).await;
+            // SSE tools may start after the HTTP handler has returned, so recheck
+            // the context here and keep reset exclusive with every tool call.
+            let lifecycle = state.lifecycle.read().await;
+            let call_res = if state.contexts.read().await.contains_key(&ctx.context_id) {
+                tokio::select! {
+                    biased;
+                    () = lifecycle.cancelled() => Err("Agent session closed for factory reset.".into()),
+                    result = execute_mcp_tool(state, ctx, tool_name, args) => result,
+                }
+            } else {
+                Err("Orchestrator context not found or expired.".into())
+            };
             let payload = match call_res {
                 Ok(structured) => {
                     let serialized =
@@ -2494,13 +2573,24 @@ async fn handle_tool_plan_upsert(
         &constraints,
         &steps,
     );
-    let unchanged_since_approval = prev.as_ref().is_some_and(|p| {
+    let mut unchanged_since_approval = prev.as_ref().is_some_and(|p| {
         p.approved
             && p.approved_version == Some(p.version)
             && p.approved_snapshot.as_ref() == Some(&candidate_snapshot)
     });
     let prev_human_approved = prev.as_ref().is_some_and(|p| p.approved_by_human);
     let has_write_step = steps.iter().any(|s| s.mode == StepExecutionMode::Write);
+    if unchanged_since_approval
+        && has_write_step
+        && matches!(
+            ctx.config.autonomy_level,
+            AutonomyLevel::L1 | AutonomyLevel::L2
+        )
+        && let Some(previous) = &prev
+    {
+        let live = compute_workspace_fingerprint(&ctx.worktree_path).await;
+        unchanged_since_approval = !plan_workspace_changed(previous, &live);
+    }
 
     let needs_human_approval = match ctx.config.autonomy_level {
         AutonomyLevel::L1 => !(prev_human_approved && unchanged_since_approval),
@@ -2651,6 +2741,7 @@ async fn handle_tool_plan_upsert(
         let fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
         plan.head_commit_at_approval = fp.head_commit;
         plan.diff_fingerprint_at_approval = Some(fp.fingerprint);
+        plan.last_write_fingerprint = None;
         // Grant fresh dispatch budget on explicit human approval of a revised plan so
         // human-authorized revisions never deadlock against a prior circuit breaker.
         plan.total_dispatches = 0;
@@ -2903,6 +2994,15 @@ fn validate_step_dispatch_against_plan(
         .iter()
         .find(|s| s.id == sid)
         .ok_or_else(|| format!("Step '{sid}' not found in plan '{pid}'."))?;
+
+    if mode == StepExecutionMode::Write
+        && matches!(live_step.state.as_str(), "running" | "completed")
+    {
+        return Err(format!(
+            "Write step '{sid}' is already {}. Use an explicitly revised and approved step to repeat completed work.",
+            live_step.state
+        ));
+    }
 
     if plan.total_dispatches >= MAX_PLAN_DISPATCHES {
         return Err(format!(
@@ -3165,6 +3265,29 @@ async fn handle_tool_step_dispatch(
         emit_orchestrator_event(state, resolved).await;
     }
 
+    // Acquire per-worktree write mutex only for `write` steps (read-only steps run freely in parallel).
+    let _write_guard = if mode == StepExecutionMode::Write {
+        let mutex = {
+            let mut locks = state
+                .worktree_write_locks
+                .lock()
+                .map_err(|_| "internal::Failed to lock worktree mutex registry.".to_string())?;
+            locks
+                .entry(ctx.worktree_path.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        Some(mutex.lock_owned().await)
+    } else {
+        None
+    };
+
+    let before_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
+    let protect_write = mode == StepExecutionMode::Write
+        && matches!(
+            ctx.config.autonomy_level,
+            AutonomyLevel::L1 | AutonomyLevel::L2
+        );
     // Re-validate plan approval and transition step to "running" / increment attempt AFTER L1 approval.
     let (compare_engine, running_plan_to_persist) = if let Some(ref pid) = plan_id {
         let mut plans = state.plans.write().await;
@@ -3178,6 +3301,10 @@ async fn handle_tool_step_dispatch(
             target_tool,
         )?;
         let snapshot_plan = if let Some(plan) = plans.get_mut(pid) {
+            if protect_write && plan_workspace_changed(plan, &before_fp) {
+                return Err("Workspace changed since plan approval. Refresh the plan and obtain approval before dispatching writes.".into());
+            }
+
             if let Some(ref sid) = step_id
                 && let Some(step) = plan.steps.iter_mut().find(|s| &s.id == sid)
             {
@@ -3206,24 +3333,6 @@ async fn handle_tool_step_dispatch(
     }
     let cross_engine = target_tool != compare_engine;
 
-    // Acquire per-worktree write mutex only for `write` steps (read-only steps run freely in parallel).
-    let _write_guard = if mode == StepExecutionMode::Write {
-        let mutex = {
-            let mut locks = state
-                .worktree_write_locks
-                .lock()
-                .map_err(|_| "internal::Failed to lock worktree mutex registry.".to_string())?;
-            locks
-                .entry(ctx.worktree_path.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        Some(mutex.lock_owned().await)
-    } else {
-        None
-    };
-
-    let before_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
     let delegation_id = format!("dlg_{}", Uuid::new_v4().simple());
     let request_id = format!("orch_{}", Uuid::new_v4().simple());
 
@@ -4199,7 +4308,8 @@ async fn list_plans_inner(
     let active_contexts = state.contexts.read().await.clone();
     let mut merged: HashMap<String, OrchestratorPlan> = HashMap::new();
 
-    if let Some(store) = state.store.read().await.clone() {
+    let store = state.store.read().await.clone();
+    if let Some(store) = store {
         let rows = store
             .list_orchestrator_plans(repo_key)
             .await
@@ -4244,6 +4354,22 @@ async fn list_plans_inner(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn plan_workspace_changed(plan: &OrchestratorPlan, live: &WorkspaceFingerprint) -> bool {
+    // Workspace fingerprints include HEAD. The last authorized write advances the
+    // baseline, while a fresh approval replaces any baseline from earlier writes.
+    if let Some(baseline) = plan
+        .last_write_fingerprint
+        .as_ref()
+        .or(plan.diff_fingerprint_at_approval.as_ref())
+    {
+        return baseline != &live.fingerprint;
+    }
+    plan.head_commit_at_approval
+        .as_ref()
+        .is_some_and(|head| live.head_commit.as_ref() != Some(head))
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 async fn prepare_resume_plan_inner(
     state: &McpInner,
     plan_id: &str,
@@ -4258,16 +4384,7 @@ async fn prepare_resume_plan_inner(
         .ok_or_else(|| format!("not_found::Orchestrator plan '{trimmed_id}' not found."))?;
     let live_fp = compute_workspace_fingerprint(&plan.worktree_path).await;
 
-    let head_drifted = plan
-        .head_commit_at_approval
-        .as_ref()
-        .is_some_and(|approved_head| live_fp.head_commit.as_ref() != Some(approved_head));
-    let baseline_fp = plan
-        .last_write_fingerprint
-        .as_deref()
-        .or(plan.diff_fingerprint_at_approval.as_deref());
-    let fp_drifted = baseline_fp.is_some_and(|expected_fp| expected_fp != live_fp.fingerprint);
-    let workspace_drifted = head_drifted || fp_drifted;
+    let workspace_drifted = plan_workspace_changed(&plan, &live_fp);
 
     let mut stale_step_ids: Vec<String> = Vec::new();
     let mut reverted_write_step_ids: Vec<String> = Vec::new();
@@ -4302,12 +4419,11 @@ async fn prepare_resume_plan_inner(
         }
     }
 
-    let has_pending_writes = plan
-        .steps
-        .iter()
-        .any(|s| s.mode == StepExecutionMode::Write && s.state != "completed");
     let requires_reapproval = workspace_drifted
-        && has_pending_writes
+        && plan
+            .steps
+            .iter()
+            .any(|step| step.mode == StepExecutionMode::Write)
         && matches!(plan.autonomy_level, AutonomyLevel::L1 | AutonomyLevel::L2);
 
     if requires_reapproval {
@@ -4362,6 +4478,7 @@ pub(crate) async fn get_agent_orchestrator_artifact(
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
+        let _lifecycle = state.inner.lifecycle.read().await;
         if state.inner.store.read().await.is_none()
             && let Some(app_state) = app.try_state::<AppState>()
         {
@@ -4384,6 +4501,7 @@ pub(crate) async fn list_agent_orchestrator_plans(
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
+        let _lifecycle = state.inner.lifecycle.read().await;
         if state.inner.store.read().await.is_none()
             && let Some(app_state) = app.try_state::<AppState>()
         {
@@ -4407,6 +4525,7 @@ pub(crate) async fn count_interrupted_agent_plans(
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
+        let _lifecycle = state.inner.lifecycle.read().await;
         if state.inner.store.read().await.is_none()
             && let Some(app_state) = app.try_state::<AppState>()
         {
@@ -4446,6 +4565,7 @@ pub(crate) async fn prepare_resume_agent_orchestrator_plan(
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
+        let _lifecycle = state.inner.lifecycle.read().await;
         if state.inner.store.read().await.is_none()
             && let Some(app_state) = app.try_state::<AppState>()
         {
@@ -6474,6 +6594,21 @@ mod tests {
         assert!(!prep.plan.approved_by_human);
         assert!(prep.checkpoint_prompt.contains("OFFLINE DRIFT DETECTED"));
         assert!(prep.checkpoint_prompt.contains("RE-APPROVAL REQUIRED"));
+        let old_lifecycle = state2.inner.lifecycle.read().await.clone();
+        state2.reset_local_data(&store).await.unwrap();
+        assert!(old_lifecycle.is_cancelled());
+        assert!(!state2.inner.lifecycle.read().await.is_cancelled());
+        assert!(
+            list_plans_inner(&state2.inner, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            load_artifact_with_fallback(&state2.inner, &art.id)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -7007,6 +7142,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn resume_detects_uncommitted_drift_before_first_write_and_keeps_interrupted_status() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
@@ -7104,5 +7240,25 @@ mod tests {
         assert!(!prep.plan.approved);
         // Must stay "interrupted" until nodal_plan_upsert opens a live approval decision.
         assert_eq!(prep.plan.status, "interrupted");
+
+        // An interrupted plan with only completed writes also requires reapproval.
+        let original_fingerprint = prep.plan.diff_fingerprint_at_approval.clone();
+        {
+            let mut plans = state.inner.plans.write().await;
+            let plan = plans.get_mut(&plan_id).unwrap();
+            plan.approved = true;
+            plan.last_write_fingerprint
+                .clone_from(&original_fingerprint);
+            plan.steps[0].state = "completed".into();
+            plan.steps[0]
+                .bound_diff_fingerprint
+                .clone_from(&original_fingerprint);
+        }
+        let prep = prepare_resume_plan_inner(&state.inner, &plan_id, false)
+            .await
+            .unwrap();
+        assert!(prep.requires_reapproval);
+        assert_eq!(prep.reverted_write_step_ids, ["w1"]);
+        assert!(!prep.plan.approved);
     }
 }

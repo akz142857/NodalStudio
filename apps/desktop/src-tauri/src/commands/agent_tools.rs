@@ -581,38 +581,31 @@ async fn run_bounded_cli_stdout(binary: &Path, args: &[&str], timeout: Duration)
     }
 }
 
-#[cfg(not(feature = "mac-app-store"))]
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 async fn probe_opencode_models() -> Option<Vec<NativeAgentModelDescriptor>> {
-    #[cfg(unix)]
-    {
-        let bin = tokio::task::spawn_blocking(|| find_binary_on_system("opencode"))
-            .await
-            .ok()??;
-        let output = run_bounded_cli_stdout(&bin, &["models"], Duration::from_secs(3)).await?;
-        let mut seen = std::collections::HashSet::new();
-        let mut parsed = Vec::new();
-        for line in output.lines() {
-            let token = line.split_whitespace().next().unwrap_or("").trim();
-            if token.contains('/')
-                && is_safe_discovered_model_id(token)
-                && seen.insert(token.to_string())
-            {
-                let tier = if parsed.len() < 5 { "primary" } else { "more" };
-                parsed.push(make_model_descriptor(token, token, tier, &[], false));
-                if parsed.len() >= 120 {
-                    break;
-                }
+    let bin = tokio::task::spawn_blocking(|| find_binary_on_system("opencode"))
+        .await
+        .ok()??;
+    let output = run_bounded_cli_stdout(&bin, &["models"], Duration::from_secs(3)).await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut parsed = Vec::new();
+    for line in output.lines() {
+        let token = line.split_whitespace().next().unwrap_or("").trim();
+        if token.contains('/')
+            && is_safe_discovered_model_id(token)
+            && seen.insert(token.to_string())
+        {
+            let tier = if parsed.len() < 5 { "primary" } else { "more" };
+            parsed.push(make_model_descriptor(token, token, tier, &[], false));
+            if parsed.len() >= 120 {
+                break;
             }
         }
-        if parsed.is_empty() {
-            None
-        } else {
-            Some(parsed)
-        }
     }
-    #[cfg(not(unix))]
-    {
+    if parsed.is_empty() {
         None
+    } else {
+        Some(parsed)
     }
 }
 
@@ -670,7 +663,9 @@ async fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentMode
                 }
             }
         }
-        AgentNativeToolKind::Opencode => {
+        AgentNativeToolKind::Opencode =>
+        {
+            #[cfg(unix)]
             if let Some(probed) = probe_opencode_models().await {
                 models = probed;
                 source = "cli_probe";

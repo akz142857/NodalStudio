@@ -87,7 +87,7 @@ describe("App snapshot operation feedback", () => {
     expect(screen.getByRole("button", { name: "Refresh schema" })).toBeVisible();
 
     // Agents mode hides database-scoped Refresh schema from the topbar.
-    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    fireEvent.click(within(screen.getByRole("group", { name: "View mode" })).getByRole("button", { name: "Agents" }));
     expect(screen.queryByRole("button", { name: "Refresh schema" })).not.toBeInTheDocument();
 
     // Return to Model and test outside click + Structure preflight opening.
@@ -188,14 +188,15 @@ describe("App snapshot operation feedback", () => {
     expect(getSemantics).toHaveBeenCalled();
 
     // Background refresh capturing a new snapshot while in Agents mode must not yank the user back to Model.
-    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
-    expect(screen.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    const navigation = within(screen.getByRole("group", { name: "View mode" }));
+    fireEvent.click(navigation.getByRole("button", { name: "Agents" }));
+    expect(navigation.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
     const agentsTick = timers.mock.calls.filter(([, delay]) => delay === 30_000).at(-1)?.[0];
     expect(agentsTick).toBeTypeOf("function");
     act(() => agentsTick!());
     await act(() => Promise.resolve(finish({ snapshot: { ...reportSnapshot, id: "updated-in-agents", fingerprint: "changed-in-agents" }, stored: true, changeSet: null })));
-    expect(screen.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "false");
+    expect(navigation.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    expect(navigation.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "false");
   });
   it.each(["success", "failure"])("does not replace the current source or show a late refresh %s", async (outcome) => {
     const platform = await mount(); let finish!: (value: CaptureSnapshotResult) => void; let fail!: (error: Error) => void;

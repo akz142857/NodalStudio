@@ -269,7 +269,7 @@ describe("cadence", () => {
     ).toBe(GITHUB_SYNC_IDLE_MS + GITHUB_SYNC_JITTER_MAX_MS);
   });
 
-  it("returns false when disabled, hidden, paused, low rate limit, or in backoff", () => {
+  it("schedules a retry at backoff expiry and suppresses disabled or hidden polling", () => {
     const now = 1_700_000_000_000;
 
     expect(computeAdaptiveIntervalMs({ enabled: false, visible: true })).toBe(false);
@@ -293,15 +293,15 @@ describe("cadence", () => {
         backoffUntilMs: now + 30_000,
         nowMs: now,
       }),
-    ).toBe(false);
+    ).toBe(30_001);
 
-    // Expired backoff resumes polling cleanly.
+    // Expired backoff resumes polling even when the prior response reported zero remaining.
     expect(
       computeAdaptiveIntervalMs({
         enabled: true,
+        rateLimitRemaining: 0,
         visible: true,
         backoffUntilMs: now - 1_000,
-        rateLimitRemaining: 100,
         nowMs: now,
         jitterRatio: 0,
       }),
@@ -882,4 +882,27 @@ describe("hooks", () => {
     });
     expect(useGitHubSyncStore.getState().recentMutationByRepo).toEqual({});
   });
+
+  it("drops the prior account's list when revalidation under Auto fails", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    mockGithubListTasks
+      .mockResolvedValueOnce(makeListResponse([makeTaskItem()]))
+      .mockRejectedValue(new Error("not_found::No repository access"));
+    const { result } = renderHook(
+      () => useGitHubTaskListSync({
+        host: "github.com",
+        owner: "acme",
+        repo: "nodal",
+        filter: "pulls",
+        state: "open",
+        seedFromCache: false,
+      }),
+      { wrapper: createWrapper(queryClient) },
+    );
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+    await act(async () => { await invalidateAllGitHubSync(queryClient); });
+    await waitFor(() => expect(result.current.parsedError?.code).toBe("not_found"));
+    expect(result.current.items).toEqual([]);
+  });
+
 });

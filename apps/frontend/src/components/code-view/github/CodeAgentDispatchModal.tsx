@@ -119,20 +119,18 @@ export function CodeAgentDispatchModal({
       let resolvedTask: AgentTaskRecord | null = existingLocalTask;
       let resolvedWorktreePath: string | null = existingWorktreePath;
 
-      if (!resolvedWorktreePath && prepareWorktree) {
-        if (isPr) {
-          const prepared = await onPreparePrWorktree(detail);
-          resolvedWorktreePath = prepared.worktreePath;
-          resolvedTask = prepared.task ?? resolvedTask;
-        } else {
-          const prepared = await onPrepareIssueWorktree({
-            detail,
-            baseRef: baseRef.trim(),
-            branchName: branchName.trim(),
-          });
-          resolvedWorktreePath = prepared.worktreePath;
-          resolvedTask = prepared.task;
-        }
+      if (isPr && (resolvedWorktreePath || prepareWorktree)) {
+        const prepared = await onPreparePrWorktree(detail);
+        resolvedWorktreePath = prepared.worktreePath;
+        resolvedTask = prepared.task ?? resolvedTask;
+      } else if (!resolvedWorktreePath && prepareWorktree) {
+        const prepared = await onPrepareIssueWorktree({
+          detail,
+          baseRef: baseRef.trim(),
+          branchName: branchName.trim(),
+        });
+        resolvedWorktreePath = prepared.worktreePath;
+        resolvedTask = prepared.task;
       }
 
       const prompt = buildTaskBriefPrompt({

@@ -264,6 +264,16 @@ pub(crate) async fn terminal_spawn(
     }
 
     let session_id = Uuid::new_v4();
+    #[cfg(not(feature = "mac-app-store"))]
+    let _worktree_gate = if input.ssh_host_id.is_none() {
+        Some(
+            crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
+                .lock()
+                .await,
+        )
+    } else {
+        None
+    };
     let version = app.package_info().version.to_string();
     let sessions_ref = Arc::clone(&state.sessions);
     #[cfg(feature = "mac-app-store")]
@@ -568,6 +578,10 @@ pub(crate) async fn terminal_kill(
     state: State<'_, TerminalState>,
     session_id: Uuid,
 ) -> Result<(), String> {
+    #[cfg(not(feature = "mac-app-store"))]
+    let _worktree_gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
+        .lock()
+        .await;
     if let Some(session) = state.remove(session_id) {
         let _ = tauri::async_runtime::spawn_blocking(move || session.kill()).await;
     }

@@ -33,6 +33,9 @@ interface QueryCanvasPaneProps {
   onChooseClarificationTable: (turnId: string, key: ObjectKey) => void;
   onUpdateGoalBrief: (turnId: string, nextBrief: string) => void;
   onConfirmSend: (turnId: string, rememberSession?: boolean) => void;
+  aliasesReady?: boolean;
+  aliasesFailed?: boolean;
+  onRetryAliases?: () => void;
   onCancelRemote: (turnId: string) => void;
   onRetryPrepare: (turnId: string) => void;
   onUseSql: (sql: string, turnId: string) => void;
@@ -64,6 +67,7 @@ function CanvasBody({
   platform, snapshot, settings, semantics, domainId, latest, configured, canDraftSql, semanticBinding, turn,
   onLocateTable, onLocateColumn, onCreateRelationship, onInspectTable, onCheckRelationships,
   onDraftWithTables, onChooseClarificationTable, onUpdateGoalBrief, onConfirmSend, onCancelRemote,
+  aliasesReady = true, aliasesFailed, onRetryAliases,
   onRetryPrepare, onUseSql, onRunSql, runningTurnId, onStopRun, onAdjustContext, onOpenSettings, onOpenOntology, onReviewOntology,
 }: QueryCanvasPaneProps) {
   const { t: bt, formatDate } = useI18n();
@@ -470,11 +474,15 @@ function CanvasBody({
                 </div>
                 <div className="query-canvas-actions">
                   <button type="button" onClick={() => onCancelRemote(turn.turnId)}>{bt("businessSupport.cancelAIStep")}</button>
-                  <button type="button" className="query-canvas-primary" disabled={!configured || !latest || briefDirty} onClick={() => onConfirmSend(turn.turnId, rememberSession)}>
+                  <button type="button" className="query-canvas-primary" disabled={!configured || !latest || briefDirty || !aliasesReady} onClick={() => onConfirmSend(turn.turnId, rememberSession)}>
                     {bt("agent.confirmSendRequest")}
                   </button>
                 </div>
               </div>
+              {!aliasesReady && <p className="query-canvas-hint" role="status">
+                {bt(aliasesFailed ? "searchAlias.unavailable" : "searchAlias.checking")}
+                {aliasesFailed && onRetryAliases && <button type="button" onClick={onRetryAliases}>{bt("business.retry")}</button>}
+              </p>}
               <label className="query-autosend-toggle">
                 <input
                   type="checkbox"
