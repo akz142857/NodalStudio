@@ -1030,11 +1030,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_managed_root_and_stale_or_corrupt_head_worktrees_remain_recoverable() {
+    fn preserves_detached_commits_when_managed_root_is_missing() {
         let (_parent, repo_dir) = init_temp_git_repo();
         let repo = git2::Repository::open(&repo_dir).unwrap();
 
-        // 1) Detached worktree whose entire `.nodalstudio-worktrees/<repo>` parent directory is deleted.
         let detached = create_managed_worktree_in_repo(
             &repo,
             &CreateManagedWorktreeInput {
@@ -1095,8 +1094,14 @@ mod tests {
             Some(oid)
         );
         cleanup_managed_worktree_checked(&repo_dir, &detached_path, &[], &[], false).unwrap();
+        assert!(repo.worktrees().unwrap().is_empty());
+    }
 
-        // 2) Branch worktree whose directory AND local branch were both deleted is safe to prune.
+    #[test]
+    fn prunes_missing_worktree_whose_branch_was_deleted() {
+        let (_parent, repo_dir) = init_temp_git_repo();
+        let repo = git2::Repository::open(&repo_dir).unwrap();
+
         let branch_wt = create_managed_worktree_in_repo(
             &repo,
             &CreateManagedWorktreeInput {
@@ -1118,8 +1123,14 @@ mod tests {
         assert_eq!(stale_summary.entries.len(), 1);
         assert!(stale_summary.entries[0].safe_to_clean);
         cleanup_managed_worktree_checked(&repo_dir, &branch_wt_path, &[], &[], false).unwrap();
+        assert!(repo.worktrees().unwrap().is_empty());
+    }
 
-        // 3) Missing worktree with corrupt HEAD is blocked on normal clean, removable with force.
+    #[test]
+    fn requires_force_to_prune_missing_worktree_with_corrupt_head() {
+        let (_parent, repo_dir) = init_temp_git_repo();
+        let repo = git2::Repository::open(&repo_dir).unwrap();
+
         let corrupt_wt = create_managed_worktree_in_repo(
             &repo,
             &CreateManagedWorktreeInput {
