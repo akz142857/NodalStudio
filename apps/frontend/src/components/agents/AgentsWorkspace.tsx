@@ -22,10 +22,9 @@ import {
 } from "../../platform/agent-cli-driver";
 import { parseAgentError } from "../../platform/agent-models";
 import {
-  detectNativeAgentTools,
+  isInstalledAgentCli,
   listNativeAgentModels,
   type NativeAgentModelCatalog,
-  type NativeAgentToolStatus,
 } from "../../platform/agent-tools";
 import {
   resolveCodeProjectRepoKey,
@@ -103,6 +102,7 @@ import {
   AgentCapabilityPicker,
   type AgentCapabilityUpdate,
 } from "./model-picker/AgentCapabilityPicker";
+import { useNativeAgentTools } from "./useNativeAgentTools";
 import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import {
   buildDefaultWorkspaceConfig,
@@ -164,6 +164,8 @@ import {
 import { AgentCompareModal, type AgentCompareLaunchRequest } from "./compare/AgentCompareModal";
 import { AgentComparePanel } from "./compare/AgentComparePanel";
 import {
+  COMPARE_RUN_MAX_CANDIDATES,
+  COMPARE_RUN_MIN_CANDIDATES,
   buildCompareBranchSuffix,
   buildCompareCandidateSessionId,
   buildCompareRunSlug,
@@ -389,8 +391,11 @@ export function AgentsWorkspace({
   const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
   const [loadedRolesRepoKey, setLoadedRolesRepoKey] = useState<string | null>(null);
   const [runs, setRuns] = useState<AgentRunRecord[]>([]);
-  const [nativeTools, setNativeTools] = useState<NativeAgentToolStatus[]>([]);
-  const [nativeToolsLoaded, setNativeToolsLoaded] = useState(false);
+  const { nativeTools, nativeToolsLoaded, redetectTools } = useNativeAgentTools(visible);
+  const installedTools = useMemo(
+    () => AGENT_NATIVE_TOOLS.filter((id) => nativeTools.some((tool) => tool.id === id && isInstalledAgentCli(tool))),
+    [nativeTools],
+  );
   const [workspaceDefaultsLoaded, setWorkspaceDefaultsLoaded] = useState(false);
   const [sessionWorktreePathByKey, setSessionWorktreePathByKey] = useState<Record<string, string>>({});
   const [compareRuns, setCompareRuns] = useState<CompareRunRecord[]>([]);
@@ -692,23 +697,6 @@ export function AgentsWorkspace({
 
   useEffect(() => {
     let active = true;
-    void detectNativeAgentTools()
-      .then((detectedTools) => {
-        if (active) setNativeTools(detectedTools);
-      })
-      .catch(() => {
-        // Keep default fallback tool list when detection fails.
-      })
-      .finally(() => {
-        if (active) setNativeToolsLoaded(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
     const loadDefaults = () => {
       void getAgentWorkspaceDefaults("global")
         .then((saved) => {
@@ -994,15 +982,20 @@ export function AgentsWorkspace({
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
     const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "opencode"];
     for (const id of preferredOrder) {
-      if (nativeTools.some((tool) => tool.id === id && tool.available)) {
+      if (installedTools.includes(id)) {
         return id;
       }
     }
     return "codex";
-  }, [nativeTools]);
+  }, [installedTools]);
 
-  const effectiveSessions = useMemo<AgentRoleRecord[]>(() => {
-    const savedLead = sessions.find((r) => r.id === LEAD_AGENT_ID || r.isLead);
+  const workspaceDefaults = useMemo(
+    () => buildDefaultWorkspaceConfig(defaultNativeTool, workspaceDefaultsRaw),
+    [defaultNativeTool, workspaceDefaultsRaw],
+  );
+  const allSessions = useMemo<AgentRoleRecord[]>(() => {
+    const repoSessions = sessions.filter((session) => session.repoKey === repoKey);
+    const savedLead = repoSessions.find((r) => r.id === LEAD_AGENT_ID || r.isLead);
     const lead: AgentRoleRecord = savedLead
       ? {
         ...savedLead,
@@ -1018,7 +1011,7 @@ export function AgentsWorkspace({
         t("agentsWorkspace.leadAgentMandate"),
         defaultNativeTool,
       );
-    const extras = sessions
+    const extras = repoSessions
       .filter((r) => r.id !== LEAD_AGENT_ID && !r.isLead)
       .map((r) => ({
         ...r,
@@ -1027,13 +1020,18 @@ export function AgentsWorkspace({
     return [lead, ...extras];
   }, [defaultNativeTool, repoKey, sessions, t]);
 
-  const activeSession = useMemo<AgentRoleRecord>(
-    () => effectiveSessions.find((s) => s.id === selectedSessionId) ?? effectiveSessions[0],
-    [effectiveSessions, selectedSessionId],
+  const effectiveSessions = useMemo(() => allSessions.filter((session) => {
+    const runtime = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
+    return installedTools.includes(runtime.tool);
+  }), [allSessions, defaultNativeTool, installedTools, workspaceDefaults]);
+  const hasActiveAgent = effectiveSessions.length > 0;
+  const compareAgents = useMemo(
+    () => effectiveSessions.filter((agent) => !agent.isLead && agent.id !== LEAD_AGENT_ID),
+    [effectiveSessions],
   );
-  const workspaceDefaults = useMemo(
-    () => buildDefaultWorkspaceConfig(defaultNativeTool, workspaceDefaultsRaw),
-    [defaultNativeTool, workspaceDefaultsRaw],
+  const activeSession = useMemo<AgentRoleRecord>(
+    () => effectiveSessions.find((s) => s.id === selectedSessionId) ?? effectiveSessions[0] ?? allSessions[0],
+    [allSessions, effectiveSessions, selectedSessionId],
   );
   const activeRuntime = useMemo(
     () => resolveEffectiveAgentRuntime(activeSession, workspaceDefaults, defaultNativeTool),
@@ -1044,21 +1042,17 @@ export function AgentsWorkspace({
   const sessionScopeKey = (sessionId: string) => `${workspaceScopeKey}:${sessionId}`;
   const activeTool: AgentNativeTool = activeRuntime.tool;
 
+  const loadModelCatalog = useCallback((tool: AgentNativeTool) => {
+    if (fetchedModelToolsRef.current.has(tool)) return;
+    fetchedModelToolsRef.current.add(tool);
+    void listNativeAgentModels(tool, false)
+      .then((catalog) => setModelCatalogs((prev) => (prev[tool] ? prev : { ...prev, [tool]: catalog })))
+      .catch(() => { fetchedModelToolsRef.current.delete(tool); });
+  }, []);
+
   useEffect(() => {
-    if (!capabilityPickerOpen) return;
-    if (fetchedModelToolsRef.current.has(activeTool)) return;
-    let active = true;
-    void listNativeAgentModels(activeTool, false)
-      .then((catalog) => {
-        if (!active) return;
-        fetchedModelToolsRef.current.add(activeTool);
-        setModelCatalogs((prev) => (prev[activeTool] ? prev : { ...prev, [activeTool]: catalog }));
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [activeTool, capabilityPickerOpen]);
+    if (capabilityPickerOpen) loadModelCatalog(activeTool);
+  }, [activeTool, capabilityPickerOpen, loadModelCatalog]);
 
   const resolveSessionWorktreePath = useCallback(
     (session: AgentRoleRecord): string | null => {
@@ -1135,7 +1129,7 @@ export function AgentsWorkspace({
     workspaceScopeKeyRef.current = workspaceScopeKey;
   }, [workspaceScopeKey]);
 
-  const leadSession = effectiveSessions[0];
+  const leadSession = effectiveSessions.find((session) => session.isLead);
   useEffect(() => {
     leadLabelRef.current = leadSession?.label ?? "";
   }, [leadSession?.label]);
@@ -1173,7 +1167,7 @@ export function AgentsWorkspace({
     const q = rosterQuery.trim().toLowerCase();
     if (!q) return effectiveSessions;
     return effectiveSessions.filter((session) => {
-      const tool = session.nativeTool ?? defaultNativeTool;
+      const tool = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool).tool;
       const sessionLive = liveTurnForSession(session.id);
       const liveToolName = sessionLive
         ? sessionLive.toolsUsed[sessionLive.toolsUsed.length - 1] ?? null
@@ -1198,7 +1192,7 @@ export function AgentsWorkspace({
         || NATIVE_TOOL_SHORT_LABELS[tool].toLowerCase().includes(q)
         || preview.toLowerCase().includes(q);
     });
-  }, [defaultNativeTool, effectiveSessions, latestRunBySessionId, liveTurnForSession, rosterQuery, t]);
+  }, [defaultNativeTool, effectiveSessions, latestRunBySessionId, liveTurnForSession, rosterQuery, t, workspaceDefaults]);
 
   const sessionRuns = useMemo(
     () => runs
@@ -1372,17 +1366,18 @@ export function AgentsWorkspace({
   const waitingForProjectScope = Boolean(
     (codeReview && (currentProjectQuery.isPending || waitingForWorktree))
       || !nativeToolsLoaded
+      || installedTools.length === 0
       || !workspaceDefaultsLoaded
       || loadedRolesRepoKey !== repoKey,
   );
   const executeStreamingTurnRef = useRef<
     ((params: {
       session: AgentRoleRecord;
-      tool: AgentNativeTool;
       userMessage: string;
       worktreePathOverride?: string | null;
       forceReadOnlySandbox?: boolean;
       orchestratorModeOverride?: OrchestratorMode;
+      compareBaseCommit?: string;
     }) => Promise<void>) | null
   >(null);
 
@@ -1507,14 +1502,12 @@ export function AgentsWorkspace({
       );
 
       if (canAutoStart) {
-        const resolvedRuntime = resolveEffectiveAgentRuntime(targetSession, workspaceDefaults, defaultNativeTool);
         if (notice) {
           showToast(notice, "ok");
         }
         onConsumePromptRequest?.(id);
         void executeStreamingTurnRef.current?.({
           session: targetSession,
-          tool: resolvedRuntime.tool,
           userMessage: prompt,
           worktreePathOverride: effectiveTargetWorktree,
           forceReadOnlySandbox: interactionMode === "review",
@@ -1551,7 +1544,6 @@ export function AgentsWorkspace({
     switchViewMode,
     updateSessionGitHubTaskMeta,
     waitingForProjectScope,
-    workspaceDefaults,
   ]);
 
   const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }) => {
@@ -1697,15 +1689,6 @@ export function AgentsWorkspace({
     }
   }
 
-  async function handleRedetectTools() {
-    try {
-      const detectedTools = await detectNativeAgentTools();
-      setNativeTools(detectedTools);
-    } catch {
-      // Ignore detection failure.
-    }
-  }
-
   function handleSelectSession(sessionId: string) {
     if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
     setEditingRole(null);
@@ -1718,7 +1701,8 @@ export function AgentsWorkspace({
     });
   }
 
-  async function handleQuickCreateAgent(toolOverride?: AgentNativeTool) {
+  async function handleQuickCreateAgent(tool = defaultNativeTool) {
+    if (!installedTools.includes(tool)) return;
     const usedPortraitIds = effectiveSessions.map((session) => resolveAgentIdentity(session).portraitId);
     const identity = randomizeAgentIdentity(activeAvatar, usedPortraitIds, { rareHiddenChance: 0.18 });
     const created = createSpecialistAgent({
@@ -1726,7 +1710,7 @@ export function AgentsWorkspace({
       label: getAvatarPortraitLabel(identity.portraitId, t),
       mandate: "",
       mode: "native_agent",
-      nativeTool: toolOverride ?? defaultNativeTool,
+      nativeTool: tool,
       avatarId: identity.portraitId,
       presetKey: "custom",
       createdBy: "user",
@@ -1739,7 +1723,7 @@ export function AgentsWorkspace({
   }
 
   async function handleSwitchEmptySessionEngine(nextTool: AgentNativeTool) {
-    if (sessionRuns.length > 0 || activeSessionLiveTurn) return;
+    if (sessionRuns.length > 0 || activeSessionLiveTurn || !installedTools.includes(nextTool)) return;
     if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
     const nextEffortStops = getEffortStopsForSelection(modelCatalogs, nextTool, null);
     const nextSupportsFast = supportsFastForSelection(modelCatalogs, nextTool, null);
@@ -1892,13 +1876,15 @@ export function AgentsWorkspace({
 
   async function executeStreamingTurn(params: {
     session: AgentRoleRecord;
-    tool: AgentNativeTool;
     userMessage: string;
     worktreePathOverride?: string | null;
     forceReadOnlySandbox?: boolean;
     orchestratorModeOverride?: OrchestratorMode;
     consumeComposerDraft?: boolean;
+    compareBaseCommit?: string;
   }) {
+    const turnRuntime = resolveEffectiveAgentRuntime(params.session, workspaceDefaults, defaultNativeTool);
+    if (!installedTools.includes(turnRuntime.tool)) return;
     const effectiveWorktreePath = params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
     if (!effectiveWorktreePath) return;
     if (remoteAiBlocked) {
@@ -1910,7 +1896,7 @@ export function AgentsWorkspace({
 
     // Auto-title a brand-new unnamed agent from its first message (Apple Notes style)
     let activeRole = params.session;
-    if (!activeRole.isLead && activeRole.label === t("agentsWorkspace.newAgentName")) {
+    if (!params.compareBaseCommit && !activeRole.isLead && activeRole.label === t("agentsWorkspace.newAgentName")) {
       const autoTitle = extractRosterSnippet(cleanPrompt, 20);
       if (autoTitle) {
         activeRole = { ...activeRole, label: autoTitle };
@@ -1930,7 +1916,12 @@ export function AgentsWorkspace({
     const mentionHint = mentionedSpecialists.length > 0
       ? `\n\n[Explicit target specialist(s) requested via @mention: ${mentionedSpecialists.map((m) => `${m.label} (id=${m.id})`).join(", ")}. You MUST dispatch to them via nodal_step_dispatch.]`
       : "";
-    const fullPrompt = cleanPrompt + mentionHint + buildContextPromptSuffix({
+    const roleContext = params.compareBaseCommit && activeRole.mandate?.trim()
+      ? `Agent role: ${activeRole.mandate.trim()}
+
+Task: `
+      : "";
+    const fullPrompt = roleContext + cleanPrompt + mentionHint + buildContextPromptSuffix({
       changedPaths,
       includeChanged: includeChangedSummary,
       databaseContextMarkdown: compiledDbContext.markdown,
@@ -1945,7 +1936,6 @@ export function AgentsWorkspace({
       ?? githubTaskMetaBySessionRef.current[sessionScopeKey(params.session.id)]
       ?? null;
     const turnGitHubMeta = rawTurnGitHubMeta?.repoKey === repoKey ? rawTurnGitHubMeta : null;
-    const turnRuntime = resolveEffectiveAgentRuntime(activeRole, workspaceDefaults, defaultNativeTool);
     const effectiveTurnTool = turnRuntime.tool;
     const turnEffortStops = getEffortStopsForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model);
     const effectiveReasoningEffort = clampEffortForSelection(turnRuntime.reasoningEffort, turnEffortStops);
@@ -1986,7 +1976,7 @@ export function AgentsWorkspace({
       completedAt: null,
     };
 
-    const sessionToolKey = `${scopedSessionKey}:${params.tool}`;
+    const sessionToolKey = `${scopedSessionKey}:${effectiveTurnTool}`;
     const turnStartedAtMs = Date.now();
     if (isLeadRole) {
       activeLeadRunsRef.current.set(runId, {
@@ -2021,7 +2011,7 @@ export function AgentsWorkspace({
       workspaceScopeKey: effectiveScopeKey,
       sessionId: params.session.id,
       sessionToolKey,
-      tool: params.tool,
+      tool: effectiveTurnTool,
       prompt: cleanPrompt,
       text: "",
       thinkingText: "",
@@ -2119,7 +2109,7 @@ export function AgentsWorkspace({
         durationMs,
         completedAt: result.completedAt,
       });
-      if (params.session.id !== selectedSessionIdRef.current || workspaceScopeKey !== workspaceScopeKeyRef.current) {
+      if (!params.compareBaseCommit && (params.session.id !== selectedSessionIdRef.current || workspaceScopeKey !== workspaceScopeKeyRef.current)) {
         setUnreadSessionIds((prev) => ({ ...prev, [params.session.id]: true }));
       }
     } catch (error) {
@@ -2144,12 +2134,14 @@ export function AgentsWorkspace({
       } catch {
         // Persistence errors must not prevent finally cleanup or draft recovery.
       }
-      // Restore draft on failure/cancel so user never loses their prompt.
-      setDraftBySession((prev) => ({
-        ...prev,
-        [scopedSessionKey]: cleanPrompt,
-        ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
-      }));
+      // Compare prompts are already saved in the board.
+      if (!params.compareBaseCommit) {
+        setDraftBySession((prev) => ({
+          ...prev,
+          [scopedSessionKey]: cleanPrompt,
+          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
+        }));
+      }
       showToast(parsed.message, "error");
     } finally {
       activeLeadRunsRef.current.delete(runId);
@@ -2172,126 +2164,147 @@ export function AgentsWorkspace({
     executeStreamingTurnRef.current = executeStreamingTurn;
   });
 
-  const handleLaunchCompare = useCallback(async (request: AgentCompareLaunchRequest) => {
-    if (!activeWorktreePath || !activeProject || activeProject.git === "folder") return;
-    if (remoteAiBlocked) {
-      showToast(remoteAiBlockMessage, "error");
-      return;
+  const handleLaunchCompare = useCallback(async (request: AgentCompareLaunchRequest): Promise<string | null> => {
+    if (launchingCompare) return null;
+    if (!activeWorktreePath || !activeProject || activeProject.git === "folder") {
+      return t("agentsWorkspace.selectProjectTitle");
     }
+    if (remoteAiBlocked) return remoteAiBlockMessage;
+    const selectedAgents = new Map(request.agents.map((agent) => [agent.id, agent.overrides]));
+    const agents = compareAgents.filter((agent) => selectedAgents.has(agent.id));
+    if (agents.length !== request.agents.length || agents.length < COMPARE_RUN_MIN_CANDIDATES
+      || agents.length > COMPARE_RUN_MAX_CANDIDATES || !request.prompt.trim()) {
+      return t("agentsWorkspace.compare.needAgents");
+    }
+
+    const executeCandidateTurn = executeStreamingTurnRef.current;
+    if (!executeCandidateTurn) return t("agentsWorkspace.compare.launchUnavailable");
     setLaunchingCompare(true);
+    let worktreePaths: string[] = [];
     try {
       const runId = createCompareRunId();
-      const runSlug = buildCompareRunSlug();
+      const selections = agents.map((agent, index) => {
+        const baseRuntime = resolveEffectiveAgentRuntime(agent, workspaceDefaults, defaultNativeTool);
+        const override = selectedAgents.get(agent.id);
+        const model = override?.model === undefined ? baseRuntime.model : override.model;
+        const reasoningEffort = clampEffortForSelection(
+          override?.reasoningEffort ?? baseRuntime.reasoningEffort,
+          getEffortStopsForSelection(modelCatalogs, baseRuntime.tool, model),
+        );
+        const runtime = {
+          ...baseRuntime,
+          model,
+          reasoningEffort,
+          fastMode: override?.fastMode ?? baseRuntime.fastMode,
+          cliSandbox: override?.cliSandbox ?? baseRuntime.cliSandbox,
+        };
+        return { agent, id: `candidate-${index + 1}`, runtime };
+      });
       const created = await createCompareWorktrees({
         repoPath: activeWorktreePath,
-        runSlug,
+        runSlug: buildCompareRunSlug(),
         baseRef: targetCommit ?? null,
-        candidates: request.candidates.map((cand, index) => ({
-          id: cand.id,
-          label: cand.label,
-          branchSuffix: buildCompareBranchSuffix(cand, index),
+        candidates: selections.map(({ agent, id, runtime }, index) => ({
+          id,
+          label: agent.label,
+          branchSuffix: buildCompareBranchSuffix({ label: agent.label, tool: runtime.tool }, index),
         })),
+      });
+      worktreePaths = created.candidates.map((worktree) => worktree.path);
+      const candidates = selections.map(({ agent, id, runtime }) => {
+        const worktree = created.candidates.find((item) => item.id === id);
+        if (!worktree) throw new Error(t("agentsWorkspace.compare.worktreeMissing", { agent: agent.label }));
+        const sessionId = buildCompareCandidateSessionId(runId, id);
+        const slot: CompareCandidateSlot = {
+          id,
+          agentId: agent.id,
+          label: agent.label,
+          tool: runtime.tool,
+          model: runtime.model,
+          reasoningEffort: runtime.reasoningEffort,
+          sessionId,
+          worktreePath: worktree.path,
+          worktreeName: worktree.name,
+          branch: worktree.branch,
+          bootstrap: worktree.bootstrap ?? null,
+        };
+        // This identity scopes the turn and its history to the comparison.
+        const session: AgentRoleRecord = {
+          ...agent,
+          id: sessionId,
+          roleKey: sessionId,
+          isLead: false,
+          externalRef: null,
+          nativeTool: runtime.tool,
+          model: runtime.model,
+          runtime: {
+            useWorkspaceDefault: false,
+            model: runtime.model,
+            reasoningEffort: runtime.reasoningEffort,
+            fastMode: runtime.fastMode,
+            cliSandbox: runtime.cliSandbox,
+          },
+        };
+        return { slot, session };
       });
 
       const now = new Date().toISOString();
-      const candidateSlots: CompareCandidateSlot[] = [];
-      const createdRoles: AgentRoleRecord[] = [];
-      const newWorktreeBindings: Record<string, string> = {};
-
-      for (const draftCand of request.candidates) {
-        const matchedWt = created.candidates.find((wt) => wt.id === draftCand.id);
-        if (!matchedWt) continue;
-        const sessionId = buildCompareCandidateSessionId(runId, draftCand.id);
-        const role = createSpecialistAgent({
-          id: sessionId,
-          repoKey,
-          label: draftCand.label,
-          nativeTool: draftCand.tool,
-          runtime: {
-            useWorkspaceDefault: false,
-            model: draftCand.model,
-            reasoningEffort: "default",
-            fastMode: false,
-            cliSandbox: "workspace_write",
-          },
-          presetKey: "developer",
-        });
-        await saveAgentRole(role);
-        createdRoles.push(role);
-        newWorktreeBindings[`${repoKey}:${sessionId}`] = matchedWt.path;
-        candidateSlots.push({
-          id: draftCand.id,
-          label: draftCand.label,
-          tool: draftCand.tool,
-          model: draftCand.model,
-          sessionId,
-          worktreePath: matchedWt.path,
-          worktreeName: matchedWt.name,
-          branch: matchedWt.branch,
-          bootstrap: matchedWt.bootstrap ?? null,
-          cleaned: false,
-        });
-      }
-
       const compareRecord: CompareRunRecord = {
         id: runId,
         repoKey,
         prompt: request.prompt,
         baseCommitSha: created.baseCommitSha,
         baseBranch: created.baseBranch,
-        candidates: candidateSlots,
+        candidates: candidates.map(({ slot }) => slot),
         selectedWinnerId: null,
         createdAt: now,
         updatedAt: now,
       };
       await saveCompareRun(compareRecord);
-      setCompareRuns((prev) => [compareRecord, ...prev.filter((item) => item.id !== runId)]);
-      setActiveCompareRunId(runId);
-      setSessionWorktreePathByKey((prev) => ({ ...prev, ...newWorktreeBindings }));
-      setSessions((prev) => {
-        const existingIds = new Set(prev.map((r) => r.id));
-        const additions = createdRoles.filter((r) => !existingIds.has(r.id));
-        return additions.length > 0 ? [...prev, ...additions] : prev;
-      });
-      setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: "" }));
-      setCompareModalOpen(false);
-      if (createdRoles[0]) {
-        setSelectedSessionId(createdRoles[0].id);
+      worktreePaths = [];
+      if (workspaceScopeKeyRef.current === workspaceScopeKey) {
+        setCompareRuns((prev) => [compareRecord, ...prev.filter((item) => item.id !== runId)]);
+        setActiveCompareRunId(runId);
+        setCompareModalOpen(false);
       }
-      showToast(
-        t("agentsWorkspace.compare.startedToast", { count: candidateSlots.length }),
-        "ok",
-      );
+      showToast(t("agentsWorkspace.compare.startedToast", { count: candidates.length }), "ok");
       void worktreeHygieneQuery.refetch();
 
-      // Fire all candidate turns concurrently in their isolated managed worktrees.
-      for (const slot of candidateSlots) {
-        const role = createdRoles.find((r) => r.id === slot.sessionId);
-        if (!role) continue;
-        void executeStreamingTurnRef.current?.({
-          session: role,
-          tool: slot.tool,
+      for (const { slot, session } of candidates) {
+        void executeCandidateTurn({
+          session,
           userMessage: request.prompt,
           worktreePathOverride: slot.worktreePath,
           orchestratorModeOverride: "direct",
+          compareBaseCommit: created.baseCommitSha,
         });
       }
     } catch (err) {
-      const parsed = parseAgentError(err);
-      showToast(parsed.message, "error");
+      if (worktreePaths.length > 0) {
+        // Unrecorded worktrees have not been used by a turn. Respect dirty-worktree checks.
+        await Promise.allSettled(worktreePaths.map((path) => cleanupManagedWorktree(activeWorktreePath, path, false)));
+        void worktreeHygieneQuery.refetch();
+      }
+      return parseAgentError(err).message;
     } finally {
       setLaunchingCompare(false);
     }
+    return null;
   }, [
     activeProject,
-    activeSessionKey,
     activeWorktreePath,
+    compareAgents,
+    defaultNativeTool,
+    launchingCompare,
+    modelCatalogs,
     remoteAiBlockMessage,
     remoteAiBlocked,
     repoKey,
     showToast,
     t,
     targetCommit,
+    workspaceDefaults,
+    workspaceScopeKey,
     worktreeHygieneQuery,
   ]);
 
@@ -2389,10 +2402,8 @@ export function AgentsWorkspace({
       }
       const leadSession = effectiveSessions.find((s) => s.isLead || s.id === LEAD_AGENT_ID) ?? activeSession;
       handleSelectSession(leadSession.id);
-      const leadTool = leadSession.nativeTool ?? defaultNativeTool;
       await executeStreamingTurn({
         session: leadSession,
-        tool: leadTool,
         userMessage: prep.checkpointPrompt,
         worktreePathOverride: prep.plan.worktreePath || resolveSessionWorktreePath(leadSession),
         orchestratorModeOverride: orchestratorMode === "direct" ? "orchestrate" : orchestratorMode,
@@ -2454,18 +2465,12 @@ export function AgentsWorkspace({
     setForwardMenu(null);
   }
 
-  const installedTools = AGENT_NATIVE_TOOLS.filter((id) =>
-    nativeTools.some((item) => item.id === id && item.available),
-  );
-
   const presenceActionsRef = useRef({
     handleSelectSession,
     handleOrchestratorDecision,
     handleQuickCreateAgent,
     executeStreamingTurn,
     effectiveSessions,
-    workspaceDefaults,
-    defaultNativeTool,
     onSwitchToAgentsMode,
   });
   useEffect(() => {
@@ -2475,8 +2480,6 @@ export function AgentsWorkspace({
       handleQuickCreateAgent,
       executeStreamingTurn,
       effectiveSessions,
-      workspaceDefaults,
-      defaultNativeTool,
       onSwitchToAgentsMode,
     };
   });
@@ -2498,18 +2501,12 @@ export function AgentsWorkspace({
         const cur = presenceActionsRef.current;
         const target = cur.effectiveSessions.find((s) => s.id === roleId) ?? cur.effectiveSessions[0];
         if (!target) return;
-        const resolvedTarget = resolveEffectiveAgentRuntime(
-          target,
-          cur.workspaceDefaults,
-          cur.defaultNativeTool,
-        );
         if (switchToAgents) {
           cur.handleSelectSession(target.id);
           cur.onSwitchToAgentsMode?.();
         }
         void cur.executeStreamingTurn({
           session: target,
-          tool: resolvedTarget.tool,
           userMessage: prompt,
         });
       },
@@ -2644,7 +2641,7 @@ export function AgentsWorkspace({
     const otherAgents = effectiveSessions.filter((item) => item.id !== activeSession.id);
     const actions: SchemaObjectMenuAction[] = otherAgents.map((role) => {
       const avatar = resolveAgentIdentity(role);
-      const tool = role.nativeTool ?? defaultNativeTool;
+      const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
       return {
         label: role.label,
         description: NATIVE_TOOL_SHORT_LABELS[tool],
@@ -2658,11 +2655,7 @@ export function AgentsWorkspace({
       };
     });
 
-    const candidateTools = (installedTools.length > 0 ? installedTools : AGENT_NATIVE_TOOLS)
-      .filter((toolId) => toolId !== activeTool);
-    const enginesToShow = candidateTools.length > 0 ? candidateTools : AGENT_NATIVE_TOOLS;
-
-    enginesToShow.forEach((toolId, index) => {
+    installedTools.forEach((toolId, index) => {
       actions.push({
         label: t("agentsWorkspace.forwardWithEngine", { tool: NATIVE_TOOL_LABELS[toolId] }),
         separatorBefore: index === 0 && otherAgents.length > 0,
@@ -2844,11 +2837,12 @@ export function AgentsWorkspace({
                     className="code-review-tool"
                     icon="add"
                     label={t("agentsWorkspace.addAgent")}
+                    disabled={installedTools.length === 0}
                     onClick={(event) => {
                       if (installedTools.length >= 2) {
                         setCreateAgentMenuAnchor((cur) => (cur ? null : event.currentTarget));
                       } else {
-                        void handleQuickCreateAgent(installedTools[0] ?? defaultNativeTool);
+                        void handleQuickCreateAgent(installedTools[0]);
                       }
                     }}
                   />
@@ -2885,7 +2879,7 @@ export function AgentsWorkspace({
                   <ul className="agents-workspace-roster-list" role="tablist" aria-label={t("agentsWorkspace.rolePipeline")}>
                     {filteredSessions.map((session) => {
                       const isSelected = session.id === activeSession.id;
-                      const tool = session.nativeTool ?? defaultNativeTool;
+                      const tool = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool).tool;
                       const liveRunning = isLiveForSession(session.id);
                       const isUnread = Boolean(unreadSessionIds[session.id]) && !isSelected;
                       const latestRun = latestRunBySessionId.get(session.id);
@@ -3002,7 +2996,7 @@ export function AgentsWorkspace({
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
-            <button
+            {hasActiveAgent && <button
               type="button"
               className="agents-workspace-identity-trigger"
               aria-label={`${t("agentsWorkspace.rosterEditAgent")}: ${activeSession.label}`}
@@ -3022,7 +3016,7 @@ export function AgentsWorkspace({
               />
               <strong>{activeSession.label}</strong>
               <ActionIcon name="chevronDown" />
-            </button>
+            </button>}
             <span className="agents-workspace-toolbar-context">
               {projectName}
               {targetCommit ? ` · ${targetCommit.slice(0, 8)}` : ""}
@@ -3031,7 +3025,7 @@ export function AgentsWorkspace({
           </div>
 
           <div className="agents-workspace-toolbar-actions">
-            {(!activeWorktreePath || viewMode === "terminal") && (
+            {hasActiveAgent && (!activeWorktreePath || viewMode === "terminal") && (
               <AgentCapabilityPicker
                 open={(!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
                 onOpenChange={(nextOpen) => {
@@ -3045,12 +3039,12 @@ export function AgentsWorkspace({
                 catalogs={modelCatalogs}
                 refreshingTool={refreshingModelTool}
                 onRefreshModels={(toolId) => void handleRefreshModelCatalog(toolId)}
-                onRedetectTools={() => void handleRedetectTools()}
+                onRedetectTools={() => void redetectTools()}
                 onChange={(update) => void handleChangeCapability(update)}
                 placement="down"
               />
             )}
-            <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
+            {hasActiveAgent && <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
               <button
                 type="button"
                 role="tab"
@@ -3067,19 +3061,18 @@ export function AgentsWorkspace({
               >
                 {t("agentsWorkspace.viewModeTerminal")}
               </button>
-            </div>
+            </div>}
           </div>
         </header>
 
         {/* Session Canvas */}
         <div className="agents-workspace-session-canvas">
-          {editingRole && (
+          {editingRole && effectiveSessions.some((session) => session.id === editingRole.id) && (
             <AgentProfileSheet
               key={editingRole.id}
               role={editingRole}
-              defaultTool={defaultNativeTool}
+              boundTool={resolveEffectiveAgentRuntime(editingRole, workspaceDefaults, defaultNativeTool).tool}
               toolLabels={NATIVE_TOOL_LABELS}
-              nativeTools={nativeTools}
               onDismiss={() => setEditingRole(null)}
               onSave={handleProfileSheetSave}
               onDelete={async (roleId) => {
@@ -3094,12 +3087,24 @@ export function AgentsWorkspace({
               baseCommit={targetCommit}
               baseBranch={changesQuery.data?.git?.branch ?? null}
               bootstrapConfig={worktreeBootstrapQuery.data ?? null}
-              nativeTools={nativeTools}
-              defaultTool={activeTool}
+              agents={compareAgents.map((agent) => {
+                const runtime = resolveEffectiveAgentRuntime(agent, workspaceDefaults, defaultNativeTool);
+                return {
+                  id: agent.id,
+                  label: agent.label,
+                  portraitId: resolveAgentIdentity(agent).portraitId,
+                  runtime,
+                };
+              })}
               toolLabels={NATIVE_TOOL_LABELS}
+              workspaceDefaults={workspaceDefaults}
+              catalogs={modelCatalogs}
+              onLoadCatalog={loadModelCatalog}
+              refreshingTool={refreshingModelTool}
+              onRefreshModels={(tool) => void handleRefreshModelCatalog(tool)}
               launching={launchingCompare}
               onDismiss={() => setCompareModalOpen(false)}
-              onLaunch={(req) => void handleLaunchCompare(req)}
+              onLaunch={handleLaunchCompare}
             />
           )}
           {missionReader && (
@@ -3125,7 +3130,20 @@ export function AgentsWorkspace({
               worktreePath={activeWorktreePath}
             />
           )}
-          {!activeWorktreePath ? (
+          {!hasActiveAgent && !activeCompareRun ? (
+            <div className="agents-workspace-empty-stage">
+              <div className="agents-workspace-empty-icon" aria-hidden="true">
+                <ActionIcon name="agent" />
+              </div>
+              <h3>{t(!nativeToolsLoaded ? "agentsWorkspace.detectingCli" : installedTools.length === 0
+                ? "agentsWorkspace.noInstalledCli" : "agentsWorkspace.noAvailableAgents")}</h3>
+              {nativeToolsLoaded && installedTools.length === 0 && (
+                <Button type="button" size="small" onClick={() => void redetectTools()}>
+                  {t("agentsWorkspace.modelPicker.redetect")}
+                </Button>
+              )}
+            </div>
+          ) : !activeWorktreePath ? (
             <div className="agents-workspace-empty-stage">
               <div className="agents-workspace-empty-icon" aria-hidden="true">
                 <ActionIcon name="folder" />
@@ -3174,6 +3192,7 @@ export function AgentsWorkspace({
                     refreshingDiff={compareDiffsQuery.isFetching}
                     onRefreshDiff={() => { void compareDiffsQuery.refetch(); }}
                     onSelectSession={(sessionId) => handleSelectSession(sessionId)}
+                    onCopy={(text) => handleCopy(text)}
                     onStopCandidate={(requestId) => void cancelAgentCliTurn(requestId)}
                     onReviewInCode={
                       onOpenCodeMode
@@ -3189,6 +3208,7 @@ export function AgentsWorkspace({
                     onDismiss={() => setActiveCompareRunId(null)}
                   />
                 )}
+                {hasActiveAgent && <>
                 <div ref={chatStreamRef} className="agents-chat-stream">
                     <div className="agents-chat-stream-body">
                       <div className="agents-chat-stream-inner">
@@ -3215,9 +3235,7 @@ export function AgentsWorkspace({
                             role="radiogroup"
                             aria-label={t("agentsWorkspace.sheetFieldTool")}
                           >
-                            {AGENT_NATIVE_TOOLS.map((toolId) => {
-                              const status = nativeTools.find((item) => item.id === toolId);
-                              const available = status ? status.available : true;
+                            {installedTools.map((toolId) => {
                               const selected = activeTool === toolId;
                               return (
                                 <button
@@ -3227,7 +3245,6 @@ export function AgentsWorkspace({
                                   aria-checked={selected}
                                   className="agents-chat-hero-engine-pill"
                                   data-selected={selected ? "true" : "false"}
-                                  data-available={available ? "true" : "false"}
                                   onClick={() => void handleSwitchEmptySessionEngine(toolId)}
                                 >
                                   <AgentEngineBrandIcon tool={toolId} />
@@ -3479,7 +3496,6 @@ export function AgentsWorkspace({
                                 : activeDraft;
                               void executeStreamingTurn({
                                 session: activeSession,
-                                tool: activeTool,
                                 userMessage,
                                 consumeComposerDraft: true,
                               });
@@ -3503,7 +3519,7 @@ export function AgentsWorkspace({
                             catalogs={modelCatalogs}
                             refreshingTool={refreshingModelTool}
                             onRefreshModels={(toolId) => void handleRefreshModelCatalog(toolId)}
-                            onRedetectTools={() => void handleRedetectTools()}
+                            onRedetectTools={() => void redetectTools()}
                             onChange={(update) => void handleChangeCapability(update)}
                             placement="up"
                           />
@@ -3572,7 +3588,6 @@ export function AgentsWorkspace({
                                   : activeDraft;
                                 void executeStreamingTurn({
                                   session: activeSession,
-                                  tool: activeTool,
                                   userMessage,
                                   consumeComposerDraft: true,
                                 });
@@ -3586,7 +3601,8 @@ export function AgentsWorkspace({
                     </div>
                     </div>
                   </div>
-                </div>
+                </>}
+              </div>
 
               {/* Embedded Live Terminal Mode (lazy-mounted & kept alive across Chat <-> Terminal and agent switches) */}
               {terminalsToRender.map((entry) => {
@@ -3700,11 +3716,10 @@ export function AgentsWorkspace({
             worktreeHygiene={worktreeHygieneQuery.data ?? null}
             worktreeBootstrapConfig={worktreeBootstrapQuery.data ?? null}
             activeCompareRunCount={compareRuns.length}
-            onOpenCompareBoard={
-              compareRuns.length > 0
-                ? () => setActiveCompareRunId(compareRuns[0].id)
-                : undefined
-            }
+            onOpenCompareBoard={compareRuns.length > 0 ? () => {
+              setViewMode("chat");
+              setActiveCompareRunId(compareRuns[0].id);
+            } : undefined}
             onRefreshWorktreeHygiene={() => {
               void worktreeHygieneQuery.refetch();
               void worktreeBootstrapQuery.refetch();
@@ -3730,33 +3745,20 @@ export function AgentsWorkspace({
         />
       )}
 
-      {createAgentMenuAnchor && (
+      {createAgentMenuAnchor && installedTools.length > 0 && (
         <SchemaObjectMenu
           anchor={createAgentMenuAnchor}
           align="end"
           name={t("agentsWorkspace.addAgent")}
           showName={false}
-          actions={[
-            ...installedTools.map((toolId) => ({
-              label: NATIVE_TOOL_LABELS[toolId],
-              description: t("agentsWorkspace.installedBadge"),
-              leading: <AgentEngineBrandIcon tool={toolId} />,
-              run: () => {
-                setCreateAgentMenuAnchor(null);
-                void handleQuickCreateAgent(toolId);
-              },
-            })),
-            ...AGENT_NATIVE_TOOLS.filter((toolId) => !installedTools.includes(toolId)).map((toolId, idx) => ({
-              label: NATIVE_TOOL_LABELS[toolId],
-              description: t("agentsWorkspace.notDetectedBadge"),
-              leading: <AgentEngineBrandIcon tool={toolId} />,
-              separatorBefore: idx === 0 && installedTools.length > 0,
-              run: () => {
-                setCreateAgentMenuAnchor(null);
-                void handleQuickCreateAgent(toolId);
-              },
-            })),
-          ]}
+          actions={installedTools.map((toolId) => ({
+            label: NATIVE_TOOL_LABELS[toolId],
+            leading: <AgentEngineBrandIcon tool={toolId} />,
+            run: () => {
+              setCreateAgentMenuAnchor(null);
+              void handleQuickCreateAgent(toolId);
+            },
+          }))}
           onClose={() => setCreateAgentMenuAnchor(null)}
         />
       )}

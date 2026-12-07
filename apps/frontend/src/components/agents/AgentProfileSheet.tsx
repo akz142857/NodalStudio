@@ -2,7 +2,6 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { Button } from "../../design-system/Button";
 import "../../design-system/pass-card.css";
 import { useI18n } from "../../i18n";
-import type { NativeAgentToolStatus } from "../../platform/agent-tools";
 import { ActionIcon } from "../ActionIcon";
 import {
   LEAD_AGENT_ID,
@@ -65,9 +64,8 @@ export interface AgentProfileUpdate {
 
 export interface AgentProfileSheetProps {
   role: AgentRoleRecord;
-  defaultTool: AgentNativeTool;
+  boundTool: AgentNativeTool;
   toolLabels: Record<AgentNativeTool, string>;
-  nativeTools: readonly NativeAgentToolStatus[];
   onDismiss: () => void;
   onSave: (update: AgentProfileUpdate) => Promise<void> | void;
   onDelete?: (roleId: string) => Promise<void> | void;
@@ -75,9 +73,8 @@ export interface AgentProfileSheetProps {
 
 export function AgentProfileSheet({
   role,
-  defaultTool,
+  boundTool,
   toolLabels,
-  nativeTools,
   onDismiss,
   onSave,
   onDelete,
@@ -88,9 +85,6 @@ export function AgentProfileSheet({
 
   const [label, setLabel] = useState(role.label);
   const [mandate, setMandate] = useState(role.mandate ?? "");
-  const boundTool: AgentNativeTool = role.nativeTool ?? defaultTool;
-  const boundToolStatus = nativeTools.find((item) => item.id === boundTool);
-  const boundToolAvailable = boundToolStatus ? boundToolStatus.available : true;
   const [identity, setIdentity] = useState<AgentAvatarIdentity>(() => resolveAgentIdentity(role));
   const [displayPortraitId, setDisplayPortraitId] = useState<AgentAvatarPortraitId>(
     () => resolveAgentIdentity(role).portraitId,
@@ -363,16 +357,14 @@ export function AgentProfileSheet({
               />
               <div
                 className="agent-badge-engine-stamp"
-                data-available={boundToolAvailable ? "true" : "false"}
+                data-available="true"
                 aria-label={`${t("agentsWorkspace.sheetFieldTool")}: ${toolLabels[boundTool]}`}
               >
                 <AgentEngineBrandIcon tool={boundTool} className="agent-badge-engine-stamp-icon" />
                 <span>{toolLabels[boundTool]}</span>
                 <span className="agent-badge-engine-stamp-dot" aria-hidden="true" />
                 <span className="agent-badge-engine-stamp-status">
-                  {boundToolAvailable
-                    ? t("agentsWorkspace.installedBadge")
-                    : t("agentsWorkspace.notDetectedBadge")}
+                  {t("agentsWorkspace.installedBadge")}
                 </span>
               </div>
             </div>

@@ -647,6 +647,10 @@ pub(crate) fn prepare_cli_launch(
             if let Some(model) = validated_model {
                 args.extend(["--model".into(), model.into()]);
             }
+            if let Some(effort) = validated_effort {
+                let agy_effort = if effort == "minimal" { "low" } else { effort };
+                args.extend(["--effort".into(), agy_effort.into()]);
+            }
             if !extras.mcp_endpoints.is_empty() {
                 let mut servers = serde_json::Map::new();
                 for mcp in &extras.mcp_endpoints {
@@ -2457,6 +2461,29 @@ mod tests {
         assert!(validate_cli_model_id("--malicious").is_err());
         assert!(validate_cli_model_id("gpt-5.4;rm -rf /").is_err());
         assert!(validate_cli_model_id("anthropic/claude-sonnet-4-6").is_ok());
+    }
+
+    #[test]
+    fn antigravity_passes_the_configured_reasoning_effort() {
+        let launch = prepare_cli_launch(
+            AgentNativeToolKind::Antigravity,
+            "Compare designs",
+            None,
+            &CliLaunchExtras {
+                runtime: CliRuntimeLaunchOptions {
+                    reasoning_effort: Some("high".into()),
+                    ..CliRuntimeLaunchOptions::default()
+                },
+                ..CliLaunchExtras::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|args| args == ["--effort", "high"])
+        );
     }
 
     #[test]

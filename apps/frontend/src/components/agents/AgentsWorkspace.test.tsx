@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCliTurnEvent,
   AgentOrchestratorEvent,
+  CreateCompareWorktreesInput,
 } from "../../platform/agent-cli-driver";
+import { detectNativeAgentTools } from "../../platform/agent-tools";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
@@ -12,6 +14,8 @@ import { clearWorkingSet, recordWorkingTable } from "../../platform/working-set"
 import { objectId } from "../../graph/snapshot-search-index";
 import {
   createLeadAgent,
+  createSpecialistAgent,
+  listAgentRoles,
   resetInMemoryAgentStoreForTests,
   saveAgentRole,
 } from "../code-view/agents/agent-storage";
@@ -21,6 +25,7 @@ import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
 
 const driverMocks = vi.hoisted(() => ({
   runAgentCliTurn: vi.fn(),
+  createCompareWorktrees: vi.fn(),
   respondAgentOrchestratorDecision: vi.fn(),
   orchestratorListeners: [] as Array<(ev: AgentOrchestratorEvent) => void>,
   cliTurnListeners: [] as Array<(ev: AgentCliTurnEvent) => void>,
@@ -33,6 +38,7 @@ vi.mock("../../platform/agent-cli-driver", async () => {
   return {
     ...actual,
     runAgentCliTurn: driverMocks.runAgentCliTurn,
+    createCompareWorktrees: driverMocks.createCompareWorktrees,
     respondAgentOrchestratorDecision: driverMocks.respondAgentOrchestratorDecision,
     listenAgentOrchestratorEvents: vi.fn((handler: (ev: AgentOrchestratorEvent) => void) => {
       driverMocks.orchestratorListeners.push(handler);
@@ -48,6 +54,17 @@ vi.mock("../../platform/agent-cli-driver", async () => {
         if (idx >= 0) driverMocks.cliTurnListeners.splice(idx, 1);
       });
     }),
+  };
+});
+
+vi.mock("../../platform/agent-tools", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../platform/agent-tools")>();
+  return {
+    ...actual,
+    detectNativeAgentTools: vi.fn().mockResolvedValue([{
+      id: "codex", displayName: "Codex", binaryName: "codex", available: true,
+      launchSupported: true, resolvedPath: "/bin/codex", launchMode: "terminal",
+    }]),
   };
 });
 
@@ -149,6 +166,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     clearWorkingSet();
     localStorage.clear();
     driverMocks.runAgentCliTurn.mockReset();
+    driverMocks.createCompareWorktrees.mockReset();
     driverMocks.respondAgentOrchestratorDecision.mockReset();
     driverMocks.orchestratorListeners.length = 0;
     driverMocks.cliTurnListeners.length = 0;
@@ -160,7 +178,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     const allPortraitLabels = new Set(ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.label));
 
     // Default sidebar view opens directly on the Agent Roster with 1 Lead Agent named after its portrait
-    const rosterList = screen.getByRole("tablist", { name: "Project Agent Roster" });
+    const rosterList = await screen.findByRole("tablist", { name: "Project Agent Roster" });
     expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(1);
     expect(screen.getByRole("tab", { name: /Taoist Brows/ })).toBeTruthy();
 
@@ -229,11 +247,108 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
   });
 
+  it("compares existing roles on isolated worktrees after an installed CLI is detected", async () => {
+    const project: CodeReviewPlatform = {
+      current: () => Promise.resolve({ id: "proj-compare", key: "repo-compare", name: "Demo", git: "ready", baseline: "abcd1234" }),
+      choose: () => Promise.resolve(null),
+      changes: vi.fn().mockResolvedValue({
+        files: [],
+        limited: false,
+        git: {
+          head: "abcd1234",
+          branch: "main",
+          worktrees: [{ path: "/tmp/compare-repo", current: true, branch: "main", head: "abcd1234", main: true }],
+        },
+      }),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+      file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+    };
+    await saveAgentRole(createSpecialistAgent({
+      id: "existing-reviewer",
+      repoKey: "repo-compare",
+      label: "Schema Reviewer",
+      mandate: "Inspect the schema.",
+      nativeTool: "antigravity",
+      runtime: { model: "gemini-3.1-pro" },
+    }));
+    await saveAgentRole(createSpecialistAgent({
+      id: "existing-planner",
+      repoKey: "repo-compare",
+      label: "Migration Planner",
+      nativeTool: "codex",
+    }));
+    const codex = {
+      id: "codex", displayName: "Codex", binaryName: "codex", available: true,
+      launchSupported: true, resolvedPath: "/bin/codex", launchMode: "terminal",
+    } as const;
+    const antigravityApp = {
+      id: "antigravity", displayName: "Antigravity", binaryName: "agy", available: true,
+      launchSupported: true, resolvedPath: "/Applications/Antigravity.app", launchMode: "app",
+    } as const;
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([codex, antigravityApp]);
+    driverMocks.createCompareWorktrees.mockRejectedValueOnce(new Error("Unable to prepare the worktree"))
+      .mockImplementation((request: CreateCompareWorktreesInput) => Promise.resolve({
+        baseCommitSha: "abcd1234",
+        baseBranch: "main",
+        candidates: request.candidates.map((candidate, index) => ({
+          id: candidate.id,
+          path: `/tmp/compare-${index}`,
+          name: `compare-${index}`,
+          branch: `compare/${index}`,
+        })),
+      }));
+    driverMocks.runAgentCliTurn.mockResolvedValue({ content: "Candidate output", exitCode: 0 });
+
+    renderWorkspace({ codeReview: project });
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    const modal = screen.getByRole("dialog", { name: "Compare Agents" });
+    expect(screen.queryByRole("tab", { name: /Schema Reviewer/ })).not.toBeInTheDocument();
+    expect(within(modal).queryByRole("checkbox", { name: /Schema Reviewer/ })).not.toBeInTheDocument();
+    expect(within(modal).getByText(/Add at least two specialists/)).toBeInTheDocument();
+    expect(within(modal).queryByRole("checkbox", { name: /Taoist Brows/ })).not.toBeInTheDocument();
+
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([
+      codex, { ...antigravityApp, resolvedPath: "/bin/agy", launchMode: "terminal" },
+    ]);
+    fireEvent(window, new Event("focus"));
+    fireEvent.click(await within(modal).findByRole("checkbox", { name: "Schema Reviewer" }));
+    fireEvent.click(within(modal).getByRole("checkbox", { name: "Migration Planner" }));
+    const reviewerSettings = within(modal).getByRole("button", { name: "Run settings for Schema Reviewer" });
+    fireEvent.click(reviewerSettings);
+    const modelPicker = () => within(modal).getByRole("dialog", { name: "Google Antigravity · Model" });
+    fireEvent.click(within(modelPicker()).getByRole("option", { name: "Gemini 4 Neon" }));
+    fireEvent.click(reviewerSettings);
+    fireEvent.click(within(modelPicker()).getByRole("radio", { name: "High" }));
+    const task = within(modal).getByRole("textbox", { name: "Task" });
+    fireEvent.change(task, { target: { value: "Check migrations" } });
+    fireEvent.click(within(modal).getByRole("button", { name: "Start Comparison" }));
+    expect(await within(modal).findByRole("alert")).toHaveTextContent("Unable to prepare the worktree");
+    expect(task).toHaveValue("Check migrations");
+    expect(reviewerSettings).toHaveTextContent("High");
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(within(modal).getByRole("button", { name: "Start Comparison" }));
+
+    await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(2));
+    expect(driverMocks.runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "antigravity",
+      worktreePath: "/tmp/compare-0",
+      model: "gemini-4-neon",
+      reasoningEffort: "high",
+      prompt: "Agent role: Inspect the schema.\n\nTask: Check migrations",
+      providerSessionId: null,
+    }));
+    expect(driverMocks.runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({ tool: "codex", worktreePath: "/tmp/compare-1" }));
+    const savedRoles = await listAgentRoles("repo-compare");
+    expect(savedRoles.map((agent) => agent.id).sort()).toEqual(["existing-planner", "existing-reviewer"]);
+    expect(savedRoles.find((agent) => agent.id === "existing-reviewer")?.runtime).toEqual({ model: "gemini-3.1-pro" });
+    expect(await screen.findAllByText("View result")).toHaveLength(2);
+  });
+
   it("opens the profile sheet from the toolbar identity button, randomizes avatar in 1 click, and allows overriding with a custom name", async () => {
     renderWorkspace();
 
     // Click toolbar identity button directly (no hunting for "..." menu)
-    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Taoist Brows/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Edit Profile: Taoist Brows/ }));
 
     expect(screen.queryByRole("button", { name: "Browse Avatars" })).not.toBeInTheDocument();
     expect(screen.queryByRole("radiogroup", { name: "Change Avatar" })).toBeNull();
@@ -325,7 +440,7 @@ describe("AgentsWorkspace Agent Roster", () => {
 
     const allPortraitLabels = new Set(ALL_AVATAR_PORTRAIT_REGISTRY.map((item) => item.label));
 
-    fireEvent.click(screen.getByRole("button", { name: /Edit Profile: Taoist Brows/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Edit Profile: Taoist Brows/ }));
     fireEvent.click(screen.getByRole("button", { name: "Change Avatar" }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 

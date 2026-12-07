@@ -1,11 +1,12 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { CompareWorktreeDiffEntry, WorktreeBootstrapConfigPreview } from "../../../platform/agent-cli-driver";
-import type { NativeAgentToolStatus } from "../../../platform/agent-tools";
 import type { AgentNativeTool } from "../../code-view/agents/agent-types";
+import { usesAppleKeyboard } from "../../command-shortcuts";
+import { buildDefaultWorkspaceConfig, resolveEffectiveAgentRuntime } from "../model-picker/engine-capabilities";
 import { AgentCompareModal, type AgentCompareLaunchRequest } from "./AgentCompareModal";
 import { AgentComparePanel } from "./AgentComparePanel";
-import type { CompareRunRecord } from "./compare-run";
+import type { CompareAgentOption, CompareRunRecord } from "./compare-run";
 
 const TOOL_LABELS: Record<AgentNativeTool, string> = {
   codex: "Codex",
@@ -14,14 +15,24 @@ const TOOL_LABELS: Record<AgentNativeTool, string> = {
   opencode: "OpenCode",
 };
 
-const NATIVE_TOOLS: NativeAgentToolStatus[] = [
-  { id: "claude_code", displayName: "Claude Code", binaryName: "claude", available: true, launchSupported: true, resolvedPath: "/usr/local/bin/claude", launchMode: "terminal" },
-  { id: "codex", displayName: "Codex", binaryName: "codex", available: true, launchSupported: true, resolvedPath: "/usr/local/bin/codex", launchMode: "terminal" },
-];
+const WORKSPACE_DEFAULTS = buildDefaultWorkspaceConfig("codex");
+const AGENTS: CompareAgentOption[] = ([
+  { id: "coder", label: "Coder", nativeTool: "codex", model: "gpt-5.4" },
+  { id: "reviewer", label: "Reviewer", nativeTool: "codex", model: null },
+  { id: "tester", label: "Tester", nativeTool: "antigravity", model: null },
+  { id: "planner", label: "Planner", nativeTool: "claude_code", model: null },
+] as const).map(({ id, label, nativeTool, model }) => ({
+  id,
+  label,
+  portraitId: "taoist-brows",
+  runtime: resolveEffectiveAgentRuntime({ nativeTool, model }, WORKSPACE_DEFAULTS, nativeTool),
+}));
 
 describe("AgentCompareModal", () => {
-  it("shows locked base commit, bootstrap status, and launches with 2 candidates", () => {
-    const onLaunch = vi.fn<(req: AgentCompareLaunchRequest) => void>();
+  it("compares existing agents, allows the same engine twice, and caps selection at three", () => {
+    const onLaunch = vi.fn<(req: AgentCompareLaunchRequest) => Promise<string | null>>().mockResolvedValue(null);
+    const onDismiss = vi.fn();
+    const command = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
     const bootstrapConfig: WorktreeBootstrapConfigPreview = {
       configSources: [".worktreeinclude", ".nodalstudio/worktree.json"],
       copyPatterns: [".env.local"],
@@ -35,11 +46,13 @@ describe("AgentCompareModal", () => {
         baseCommit="abcdef1234567890"
         baseBranch="main"
         bootstrapConfig={bootstrapConfig}
-        nativeTools={NATIVE_TOOLS}
-        defaultTool="claude_code"
+        agents={AGENTS}
         toolLabels={TOOL_LABELS}
+        workspaceDefaults={WORKSPACE_DEFAULTS}
+        catalogs={{}}
+        onLoadCatalog={vi.fn()}
         launching={false}
-        onDismiss={vi.fn()}
+        onDismiss={onDismiss}
         onLaunch={onLaunch}
       />,
     );
@@ -47,13 +60,85 @@ describe("AgentCompareModal", () => {
     expect(screen.getByText("main@abcdef12")).toBeTruthy();
     expect(screen.getByText(/Bootstrap: 1 copy · 1 link/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Launch Compare" }));
+    const launch = screen.getByRole("button", { name: "Start Comparison" });
+    const task = screen.getByRole("textbox", { name: "Task" });
+    expect(launch).toBeDisabled();
+    fireEvent.keyDown(task, { key: "Enter", ...command });
+    expect(onLaunch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /Coder/ }));
+    expect(launch).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /Reviewer/ }));
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3 selected");
+    const coderSettings = screen.getByRole("button", { name: "Run settings for Coder" });
+    const reviewerSettings = screen.getByRole("button", { name: "Run settings for Reviewer" });
+    expect(reviewerSettings).toHaveTextContent("Engine default");
+    fireEvent.click(coderSettings);
+    let modelPicker = screen.getByRole("dialog", { name: "Codex · Model" });
+    expect(coderSettings.closest("li")).not.toContainElement(modelPicker);
+    fireEvent.click(within(modelPicker).getByRole("option", { name: "GPT-5.4 Mini" }));
+    expect(coderSettings).toHaveTextContent("GPT-5.4 Mini");
+    fireEvent.click(reviewerSettings);
+    expect(coderSettings).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(coderSettings);
+    modelPicker = screen.getByRole("dialog", { name: "Codex · Model" });
+    expect(reviewerSettings).toHaveAttribute("aria-expanded", "false");
+    const model = within(modelPicker).getByRole("option", { name: "GPT-5.4 Mini", selected: true });
+    model.focus();
+    fireEvent.keyDown(model, { key: "Escape", isComposing: true });
+    expect(coderSettings).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(model, { key: "Escape" });
+    expect(coderSettings).toHaveFocus();
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Codex · Model" })).not.toBeInTheDocument();
+    fireEvent.keyDown(task, { key: "Enter" });
+    fireEvent.keyDown(task, { key: "Enter", isComposing: true, ...command });
+    expect(onLaunch).not.toHaveBeenCalled();
+    fireEvent.keyDown(task, { key: "Enter", ...command });
+    const request = onLaunch.mock.calls[0][0];
+    expect(request.prompt).toBe("Fix login timeout retry");
+    expect(request.agents.map(({ id }) => id)).toEqual(["coder", "reviewer"]);
+    expect(request.agents[0].overrides?.model).toBe("gpt-5.4-mini");
 
-    expect(onLaunch).toHaveBeenCalledTimes(1);
-    expect(onLaunch.mock.calls[0][0].prompt).toBe("Fix login timeout retry");
-    expect(onLaunch.mock.calls[0][0].candidates).toHaveLength(2);
-    expect(onLaunch.mock.calls[0][0].candidates[0].tool).toBe("claude_code");
-    expect(onLaunch.mock.calls[0][0].candidates[1].tool).toBe("codex");
+    const tester = screen.getByRole("checkbox", { name: "Tester" });
+    fireEvent.click(tester);
+    expect(screen.getByRole("status")).toHaveTextContent("3 selected. Deselect one to choose another.");
+    expect(screen.getByRole("checkbox", { name: /Planner/ })).toBeDisabled();
+    fireEvent.click(tester);
+    expect(screen.getByRole("checkbox", { name: /Planner/ })).toBeEnabled();
+  });
+  it("keeps chosen specialists above filtered results and retains selection across searches", () => {
+    const agents = [
+      ...AGENTS,
+      ...Array.from({ length: 6 }, (_, i) => ({ ...AGENTS[2], id: `tester-${i + 1}`, label: `Tester ${i + 1}` })),
+    ];
+    render(
+      <AgentCompareModal
+        initialPrompt="Fix login timeout retry"
+        baseCommit="abcdef1234567890"
+        baseBranch="main"
+        bootstrapConfig={null}
+        agents={agents}
+        toolLabels={TOOL_LABELS}
+        workspaceDefaults={WORKSPACE_DEFAULTS}
+        catalogs={{}}
+        onLoadCatalog={vi.fn()}
+        launching={false}
+        onDismiss={vi.fn()}
+        onLaunch={vi.fn()}
+      />,
+    );
+    const search = screen.getByRole("searchbox", { name: "Search specialists" });
+    fireEvent.change(search, { target: { value: "Tester 6" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Tester 6" }));
+    fireEvent.change(search, { target: { value: "Codex" } });
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+    expect(screen.getAllByRole("checkbox")[0]).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Tester 6" }).closest("li")).toHaveAttribute("data-pinned");
+    expect(screen.queryByRole("checkbox", { name: "Tester 1" })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Coder" })).toBeEnabled();
+    fireEvent.change(search, { target: { value: "No match" } });
+    expect(screen.getByText("No other matching specialists")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Tester 6" })).toBeChecked();
   });
 });
 
@@ -150,6 +235,7 @@ describe("AgentComparePanel", () => {
         refreshingDiff={false}
         onRefreshDiff={vi.fn()}
         onSelectSession={onSelectSession}
+        onCopy={vi.fn()}
         onStopCandidate={vi.fn()}
         onReviewInCode={onReviewInCode}
         onCleanCandidate={vi.fn()}

@@ -3,6 +3,7 @@ import { Button } from "../../../design-system/Button";
 import { useI18n } from "../../../i18n";
 import type { CompareWorktreeDiffEntry } from "../../../platform/agent-cli-driver";
 import { ActionIcon } from "../../ActionIcon";
+import { MarkdownContent } from "../../code-view/CodeMarkdownPreview";
 import type { AgentNativeTool, AgentRunRecord } from "../../code-view/agents/agent-types";
 import { AgentEngineBrandIcon } from "../model-picker/AgentEngineBrandIcon";
 import type { LiveTurnStream } from "../state/agent-turns-store";
@@ -27,6 +28,7 @@ export function AgentComparePanel({
   refreshingDiff,
   onRefreshDiff,
   onSelectSession,
+  onCopy,
   onStopCandidate,
   onReviewInCode,
   onCleanCandidate,
@@ -42,6 +44,7 @@ export function AgentComparePanel({
   refreshingDiff: boolean;
   onRefreshDiff: () => void;
   onSelectSession: (sessionId: string) => void;
+  onCopy: (text: string) => void;
   onStopCandidate: (requestId: string) => void;
   onReviewInCode?: (candidate: CompareCandidateSlot) => void;
   onCleanCandidate: (candidate: CompareCandidateSlot, force: boolean) => void;
@@ -256,18 +259,23 @@ export function AgentComparePanel({
                   </div>
                 )}
 
-                {previewText && (
-                  <p className="agents-compare-preview">{previewText}</p>
-                )}
+                {previewText && (candidate.agentId ? (
+                  <details className="agents-compare-output">
+                    <summary>{t("agentsWorkspace.compare.viewOutput")}</summary>
+                    <MarkdownContent text={previewText} onCopy={onCopy} allowRemoteImages={false} />
+                  </details>
+                ) : <p className="agents-compare-preview">{previewText}</p>)}
 
                 <div className="agents-compare-card-actions">
-                  <button
-                    type="button"
-                    className="agents-compare-action-btn"
-                    onClick={() => onSelectSession(candidate.sessionId)}
-                  >
-                    {t("agentsWorkspace.compare.viewSession")}
-                  </button>
+                  {!candidate.agentId && (
+                    <button
+                      type="button"
+                      className="agents-compare-action-btn"
+                      onClick={() => onSelectSession(candidate.sessionId)}
+                    >
+                      {t("agentsWorkspace.compare.viewSession")}
+                    </button>
+                  )}
 
                   {liveTurn && (
                     <button

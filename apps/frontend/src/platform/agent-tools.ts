@@ -13,6 +13,12 @@ export interface NativeAgentToolStatus {
   supportsDynamicModels?: boolean;
 }
 
+export function isInstalledAgentCli(tool: NativeAgentToolStatus): boolean {
+  // Earlier desktop builds also reported the Antigravity app bundle here.
+  return tool.available && (tool.launchMode === "terminal"
+    || (tool.launchMode === "app" && Boolean(tool.resolvedPath) && !/\.app[\\/]?$/i.test(tool.resolvedPath ?? "")));
+}
+
 export interface NativeAgentModelDescriptor {
   id: string;
   displayName: string;

@@ -63,7 +63,6 @@ export function CodeReviewAgentsPanel({
   hideModeTabs = false,
   onCopy,
   onOpenModelSettings,
-  onOpenInTerminal,
 }: {
   layout?: "sidebar" | "workspace";
   projectId: string;
@@ -87,7 +86,6 @@ export function CodeReviewAgentsPanel({
   hideModeTabs?: boolean;
   onCopy: (text: string, notice?: string) => void;
   onOpenModelSettings?: () => void;
-  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
   const { t } = useI18n();
   const [panelTabByRole, setPanelTabByRole] = useState<Record<string, "chat" | "handoff">>({});
@@ -764,7 +762,6 @@ export function CodeReviewAgentsPanel({
               databaseContextMarkdown={databaseContext?.markdown}
               hideTaskSelector={isWorkspace}
               onCopy={onCopy}
-              onOpenInTerminal={onOpenInTerminal}
             />
           ) : <>
           {connections.length === 0 ? (

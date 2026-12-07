@@ -110,6 +110,26 @@
   transform: rotate(180deg);
 }
 
+.agent-cap-picker-anchor[data-compare] {
+  min-width: 0;
+  max-width: 52%;
+}
+
+.ds-surface .agent-cap-picker-anchor[data-compare] .agent-cap-trigger {
+  min-height: var(--ds-control-height);
+  max-width: 100%;
+  border-color: transparent;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+}
+
+.ds-surface .agent-cap-picker-anchor[data-compare] .agent-cap-trigger:hover:not(:disabled),
+.ds-surface .agent-cap-picker-anchor[data-compare] .agent-cap-trigger[data-open="true"] {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
 /* Single-Surface Native macOS Menu Popover (Zero Nested Boxes) */
 .agent-cap-menu {
   position: absolute;
@@ -137,6 +157,12 @@
   top: calc(100% + 6px);
   left: auto;
   right: 0;
+}
+
+.agent-cap-menu[data-floating] {
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
 }
 
 /* Subtle Single-Engine Header */
@@ -382,40 +408,60 @@
 }
 
 /* Compact Apple Segmented Control for Reasoning Effort */
+.agent-cap-effort-field {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
 .agent-cap-effort-segmented {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 2px;
   padding: 2px;
   border-radius: var(--ds-radius-menu);
   background: color-mix(in srgb, var(--ds-text) 6%, transparent);
 }
 
-.ds-surface .agent-cap-effort-seg-btn {
-  flex: 1;
-  min-width: 0;
-  min-height: 22px;
-  height: 22px;
+.agent-cap-effort-seg-btn {
+  position: relative;
+  display: grid;
+  flex: 1 0 auto;
+  place-items: center;
+  min-height: 24px;
   padding: 0 4px;
-  border: 0;
   border-radius: var(--ds-radius-control);
-  background: transparent;
   color: var(--ds-secondary);
   font-size: var(--ds-text-badge);
   font-weight: var(--ds-weight-medium);
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--ds-motion-fast), color var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
 }
 
-.ds-surface .agent-cap-effort-seg-btn:hover {
+.agent-cap-effort-seg-btn input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+
+.agent-cap-effort-seg-btn:hover {
   color: var(--ds-text);
 }
 
-.ds-surface .agent-cap-effort-seg-btn[data-active="true"] {
+.agent-cap-effort-seg-btn:has(input:checked) {
   background: var(--ds-surface);
   color: var(--ds-text);
   box-shadow: var(--ds-shadow);
+}
+
+.agent-cap-effort-seg-btn:has(input:focus-visible) {
+  outline: var(--ds-focus-ring);
+}
+
+.agent-cap-effort-seg-btn:has(input:disabled) {
+  cursor: default;
+  opacity: .65;
 }
 
 /* Options Footer: Fast Switch + CLI Sandbox */

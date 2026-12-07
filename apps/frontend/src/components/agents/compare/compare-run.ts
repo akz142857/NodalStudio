@@ -1,5 +1,4 @@
 import type { WorktreeBootstrapSummary } from "../../../platform/agent-cli-driver";
-import type { NativeAgentToolStatus } from "../../../platform/agent-tools";
 import {
   deleteWorkspaceRecord,
   isDesktopRecordStoreAvailable,
@@ -7,22 +6,21 @@ import {
   upsertWorkspaceRecord,
 } from "../../../platform/workspace-records";
 import { generateAgentRecordId } from "../../code-view/agents/agent-storage";
-import type { AgentNativeTool } from "../../code-view/agents/agent-types";
+import type {
+  AgentAvatarPortraitId,
+  AgentNativeTool,
+  AgentReasoningEffort,
+} from "../../code-view/agents/agent-types";
+import type { ResolvedAgentRuntime } from "../model-picker/engine-capabilities";
 
 export const COMPARE_RUN_MIN_CANDIDATES = 2;
 export const COMPARE_RUN_MAX_CANDIDATES = 3;
 
-export const STREAMABLE_COMPARE_TOOLS: readonly AgentNativeTool[] = [
-  "claude_code",
-  "codex",
-  "opencode",
-];
-
-export interface CompareDraftCandidate {
+export interface CompareAgentOption {
   id: string;
   label: string;
-  tool: AgentNativeTool;
-  model: string | null;
+  portraitId: AgentAvatarPortraitId;
+  runtime: ResolvedAgentRuntime;
 }
 
 export interface CompareCandidateSlot {
@@ -30,7 +28,9 @@ export interface CompareCandidateSlot {
   label: string;
   tool: AgentNativeTool;
   model: string | null;
+  reasoningEffort?: AgentReasoningEffort;
   sessionId: string;
+  agentId?: string;
   worktreePath: string;
   worktreeName: string;
   branch: string | null;
@@ -56,10 +56,6 @@ export function resetInMemoryCompareRunsForTests(): void {
   memoryCompareRuns.clear();
 }
 
-export function isStreamableCompareTool(tool: AgentNativeTool): boolean {
-  return STREAMABLE_COMPARE_TOOLS.includes(tool);
-}
-
 export function sanitizeCompareSlugSegment(raw: string, fallback: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -76,58 +72,11 @@ export function buildCompareRunSlug(nowMs = Date.now()): string {
 }
 
 export function buildCompareBranchSuffix(
-  candidate: Pick<CompareDraftCandidate, "label" | "tool">,
+  candidate: Pick<CompareCandidateSlot, "label" | "tool">,
   index: number,
 ): string {
   const base = sanitizeCompareSlugSegment(candidate.label || candidate.tool, `opt-${index + 1}`);
   return `${index + 1}-${base}`.slice(0, 28);
-}
-
-export function buildDefaultCompareCandidates(
-  nativeTools: readonly NativeAgentToolStatus[],
-  defaultTool: AgentNativeTool,
-  toolLabels: Record<AgentNativeTool, string>,
-): CompareDraftCandidate[] {
-  const installedStreamable = nativeTools
-    .filter((entry) => entry.available && isStreamableCompareTool(entry.id))
-    .map((entry) => entry.id);
-
-  const uniqueTools: AgentNativeTool[] = [];
-  if (isStreamableCompareTool(defaultTool) && installedStreamable.includes(defaultTool)) {
-    uniqueTools.push(defaultTool);
-  }
-  for (const tool of installedStreamable) {
-    if (!uniqueTools.includes(tool)) {
-      uniqueTools.push(tool);
-    }
-  }
-
-  if (uniqueTools.length >= 2) {
-    return uniqueTools.slice(0, 2).map((tool, idx) => ({
-      id: `cand-${idx + 1}`,
-      label: toolLabels[tool] ?? tool,
-      tool,
-      model: null,
-    }));
-  }
-
-  const fallbackTool: AgentNativeTool = uniqueTools[0]
-    ?? (isStreamableCompareTool(defaultTool) ? defaultTool : "claude_code");
-  const baseLabel = toolLabels[fallbackTool] ?? fallbackTool;
-  return [
-    {
-      id: "cand-1",
-      label: `${baseLabel} A`,
-      tool: fallbackTool,
-      model: null,
-    },
-    {
-      id: "cand-2",
-      label: `${baseLabel} B`,
-      tool: fallbackTool,
-      model: null,
-    },
-  ];
 }
 
 export function buildCompareCandidateSessionId(runId: string, candidateId: string): string {

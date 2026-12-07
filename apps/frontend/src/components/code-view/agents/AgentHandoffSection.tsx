@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { useI18n } from "../../../i18n";
-import {
-  detectNativeAgentTools,
-  launchNativeAgentTool,
-  type NativeAgentToolStatus,
-} from "../../../platform/agent-tools";
+import { isInstalledAgentCli, launchNativeAgentTool } from "../../../platform/agent-tools";
+import { useNativeAgentTools } from "../../agents/useNativeAgentTools";
 import { parseAgentError } from "../../../platform/agent-models";
 import { addLineComment } from "../code-review-line-comments";
 import { saveReviewNote } from "../code-review-notes";
@@ -46,7 +43,6 @@ export function AgentHandoffSection({
   hideTaskSelector = false,
   onBindProject,
   onCopy,
-  onOpenInTerminal,
 }: {
   projectName: string;
   repoKey: string;
@@ -65,7 +61,6 @@ export function AgentHandoffSection({
   hideTaskSelector?: boolean;
   onBindProject?: () => Promise<string | null>;
   onCopy: (text: string, notice?: string) => void;
-  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
 }) {
   const { t } = useI18n();
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
@@ -75,9 +70,12 @@ export function AgentHandoffSection({
     setInternalTaskId(nextId);
     onSelectTaskId?.(nextId);
   };
-  const [tools, setTools] = useState<NativeAgentToolStatus[]>([]);
+  const { nativeTools } = useNativeAgentTools();
+  const tools = nativeTools.filter(isInstalledAgentCli);
   const [toolByRole, setToolByRole] = useState<Record<string, AgentNativeTool>>({});
-  const selectedTool: AgentNativeTool = toolByRole[roleKey] ?? preferredTool ?? "codex";
+  const preferred = toolByRole[roleKey] ?? preferredTool;
+  const selectedToolStatus = tools.find((tool) => tool.id === preferred) ?? tools[0];
+  const selectedTool = selectedToolStatus?.id ?? null;
   const setSelectedTool = (nextTool: AgentNativeTool) => {
     setToolByRole((prev) => ({ ...prev, [roleKey]: nextTool }));
   };
@@ -106,13 +104,9 @@ export function AgentHandoffSection({
   useEffect(() => {
     let active = true;
     const load = async () => {
-      const [taskList, detected] = await Promise.all([
-        listAgentTasks(repoKey),
-        detectNativeAgentTools(),
-      ]);
+      const taskList = await listAgentTasks(repoKey);
       if (!active) return;
       setTasks(taskList);
-      setTools(detected);
       setInternalTaskId((current) => (
         current && taskList.some((item) => item.id === current)
           ? current
@@ -144,8 +138,6 @@ export function AgentHandoffSection({
       currentDiffFingerprint: currentFingerprint,
     })
     : false;
-
-  const selectedToolStatus = tools.find((item) => item.id === selectedTool) ?? null;
 
   function startNewTask() {
     setNotice(null);
@@ -221,6 +213,7 @@ export function AgentHandoffSection({
   }
 
   async function handleLaunchTool() {
+    if (!selectedTool || !selectedToolStatus?.launchSupported) return;
     let dir = worktreePath ?? activeTask?.deviceWorktreePath ?? "";
     setNotice(null);
     if (!dir && onBindProject) {
@@ -234,12 +227,8 @@ export function AgentHandoffSection({
       handleCopyHandoff();
     }
     try {
-      if (selectedTool !== "antigravity" && onOpenInTerminal && !selectedToolStatus?.launchSupported) {
-        onOpenInTerminal({ cwd: dir || undefined });
-      } else {
-        const res = await launchNativeAgentTool(selectedTool, dir);
-        setNotice({ kind: "ok", text: res.message });
-      }
+      const res = await launchNativeAgentTool(selectedTool, dir);
+      setNotice({ kind: "ok", text: res.message });
       await saveAgentRun({
         id: generateAgentRecordId("run"),
         repoKey,
@@ -509,7 +498,7 @@ export function AgentHandoffSection({
       )}
 
       <div className="code-agents-tool-box">
-        <div className="code-agents-field">
+        {selectedTool && <div className="code-agents-field">
           <label htmlFor="agent-native-tool-select">{t("codeReview.agents.handoff.nativeTool")}</label>
           <select
             id="agent-native-tool-select"
@@ -518,11 +507,11 @@ export function AgentHandoffSection({
           >
             {tools.map((tool) => (
               <option key={tool.id} value={tool.id}>
-                {`${tool.displayName} (${tool.available ? t("codeReview.agents.handoff.toolDetected") : t("codeReview.agents.handoff.toolCopyOnly")})`}
+                {tool.displayName}
               </option>
             ))}
           </select>
-        </div>
+        </div>}
         <div className="code-agents-default-row">
           {!worktreePath && !activeTask?.deviceWorktreePath && onBindProject ? (
             <Button
@@ -533,12 +522,12 @@ export function AgentHandoffSection({
             >
               {t("agentsWorkspace.chooseProjectFolder")}
             </Button>
-          ) : (
+          ) : selectedTool && (
             <Button
               type="button"
               variant="primary"
               size="small"
-              disabled={!selectedToolStatus?.launchSupported && !(selectedTool !== "antigravity" && Boolean(onOpenInTerminal))}
+              disabled={!selectedToolStatus?.launchSupported}
               onClick={() => void handleLaunchTool()}
             >
               {t("agentsWorkspace.startSession")}

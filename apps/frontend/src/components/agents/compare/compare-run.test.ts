@@ -1,9 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { NativeAgentToolStatus } from "../../../platform/agent-tools";
-import type { AgentNativeTool } from "../../code-view/agents/agent-types";
 import {
   buildCompareBranchSuffix,
-  buildDefaultCompareCandidates,
   deleteCompareRun,
   listCompareRuns,
   resetInMemoryCompareRunsForTests,
@@ -11,42 +8,9 @@ import {
   type CompareRunRecord,
 } from "./compare-run";
 
-const TOOL_LABELS: Record<AgentNativeTool, string> = {
-  codex: "Codex",
-  claude_code: "Claude Code",
-  antigravity: "Google Antigravity",
-  opencode: "OpenCode",
-};
-
 describe("compare-run helpers", () => {
   beforeEach(() => {
     resetInMemoryCompareRunsForTests();
-  });
-
-  it("prefers two distinct installed streamable engines by default", () => {
-    const tools: NativeAgentToolStatus[] = [
-      { id: "claude_code", displayName: "Claude Code", binaryName: "claude", available: true, launchSupported: true, resolvedPath: "/usr/local/bin/claude", launchMode: "terminal" },
-      { id: "codex", displayName: "Codex", binaryName: "codex", available: true, launchSupported: true, resolvedPath: "/usr/local/bin/codex", launchMode: "terminal" },
-      { id: "antigravity", displayName: "Google Antigravity", binaryName: "agy", available: true, launchSupported: true, resolvedPath: "/Applications/Antigravity.app", launchMode: "app" },
-    ];
-    const candidates = buildDefaultCompareCandidates(tools, "claude_code", TOOL_LABELS);
-    expect(candidates).toHaveLength(2);
-    expect(candidates[0].tool).toBe("claude_code");
-    expect(candidates[1].tool).toBe("codex");
-    expect(candidates[0].label).toBe("Claude Code");
-    expect(candidates[1].label).toBe("Codex");
-  });
-
-  it("falls back to A/B slots of the same engine when only one streamable engine is installed", () => {
-    const tools: NativeAgentToolStatus[] = [
-      { id: "codex", displayName: "Codex", binaryName: "codex", available: true, launchSupported: true, resolvedPath: "/usr/local/bin/codex", launchMode: "terminal" },
-    ];
-    const candidates = buildDefaultCompareCandidates(tools, "codex", TOOL_LABELS);
-    expect(candidates).toHaveLength(2);
-    expect(candidates[0].tool).toBe("codex");
-    expect(candidates[1].tool).toBe("codex");
-    expect(candidates[0].label).toBe("Codex A");
-    expect(candidates[1].label).toBe("Codex B");
   });
 
   it("sanitizes candidate branch suffixes safely", () => {

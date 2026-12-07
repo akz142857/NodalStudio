@@ -5,6 +5,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "mac-app-store"))]
 use std::collections::HashMap;
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(not(feature = "mac-app-store"))]
 use std::path::{Path, PathBuf};
 #[cfg(all(unix, not(feature = "mac-app-store")))]
@@ -85,7 +87,7 @@ fn tool_metadata(tool: AgentNativeToolKind) -> (&'static str, &'static str, &'st
     match tool {
         AgentNativeToolKind::Codex => ("Codex", "codex", "terminal"),
         AgentNativeToolKind::ClaudeCode => ("Claude Code", "claude", "terminal"),
-        AgentNativeToolKind::Antigravity => ("Google Antigravity", "agy", "app"),
+        AgentNativeToolKind::Antigravity => ("Google Antigravity", "agy", "terminal"),
         AgentNativeToolKind::Opencode => ("OpenCode", "opencode", "terminal"),
     }
 }
@@ -184,43 +186,36 @@ pub(crate) fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
         for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
             candidates.push(PathBuf::from(extra).join(binary));
         }
-        if let Ok(home) = std::env::var("HOME") {
-            let home_path = PathBuf::from(home);
-            candidates.push(home_path.join(".local/bin").join(binary));
-            candidates.push(home_path.join(".claude/local").join(binary));
-            candidates.push(home_path.join(".cargo/bin").join(binary));
-            candidates.push(home_path.join(".npm-global/bin").join(binary));
+    }
+    #[cfg(unix)]
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        for directory in [
+            ".local/bin",
+            ".claude/local",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".opencode/bin",
+        ] {
+            candidates.push(home_path.join(directory).join(binary));
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates.into_iter().find(|path| {
+        let Ok(metadata) = path.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+        metadata.is_file()
+    })
 }
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn resolve_native_tool_binary(tool: AgentNativeToolKind) -> Option<PathBuf> {
     let (_, binary_name, _) = tool_metadata(tool);
-    if tool == AgentNativeToolKind::Antigravity {
-        find_binary_on_system("agy")
-    } else {
-        find_binary_on_system(binary_name)
-    }
-}
-
-#[cfg(not(feature = "mac-app-store"))]
-fn find_antigravity_app() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let system_app = PathBuf::from("/Applications/Antigravity.app");
-        if system_app.is_dir() {
-            return Some(system_app);
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let user_app = PathBuf::from(home).join("Applications/Antigravity.app");
-            if user_app.is_dir() {
-                return Some(user_app);
-            }
-        }
-    }
-    find_binary_on_system("agy")
+    find_binary_on_system(binary_name)
 }
 
 fn tool_supports_dynamic_models(tool: AgentNativeToolKind) -> bool {
@@ -265,11 +260,7 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
             .into_iter()
             .map(|id| {
                 let (display_name, binary_name, mode) = tool_metadata(id);
-                let resolved = if id == AgentNativeToolKind::Antigravity {
-                    find_antigravity_app()
-                } else {
-                    find_binary_on_system(binary_name)
-                };
+                let resolved = resolve_native_tool_binary(id);
                 let available = resolved.is_some();
                 NativeAgentToolStatus {
                     id,
@@ -751,48 +742,7 @@ pub(crate) async fn launch_native_agent_tool(
         }
         let (display_name, binary_name, _) = tool_metadata(input.tool);
 
-        if input.tool == AgentNativeToolKind::Antigravity {
-            #[cfg(target_os = "macos")]
-            {
-                if find_antigravity_app()
-                    .as_ref()
-                    .is_some_and(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-                {
-                    std::process::Command::new("open")
-                        .arg("-a")
-                        .arg("Antigravity")
-                        .arg(worktree)
-                        .spawn()
-                        .map_err(|_| format!("launch_failed::Could not open {display_name}."))?;
-                    return Ok(LaunchNativeToolResult {
-                        launched: true,
-                        tool: input.tool,
-                        launched_at: Utc::now().to_rfc3339(),
-                        launch_mode: "app".into(),
-                        message: format!("Opened {display_name} at {}", worktree.display()),
-                    });
-                }
-            }
-            if let Some(bin) = find_binary_on_system("agy") {
-                let mut cmd = std::process::Command::new(bin);
-                crate::terminal::shell::strip_leaked_launcher_env_std(&mut cmd);
-                cmd.arg(worktree)
-                    .spawn()
-                    .map_err(|_| format!("launch_failed::Could not launch {display_name}."))?;
-                return Ok(LaunchNativeToolResult {
-                    launched: true,
-                    tool: input.tool,
-                    launched_at: Utc::now().to_rfc3339(),
-                    launch_mode: "app".into(),
-                    message: format!("Opened {display_name} at {}", worktree.display()),
-                });
-            }
-            return Err(format!(
-                "tool_not_found::{display_name} was not found on this device. Copy the worktree path and handoff Markdown instead."
-            ));
-        }
-
-        let Some(bin) = find_binary_on_system(binary_name) else {
+        let Some(bin) = resolve_native_tool_binary(input.tool) else {
             return Err(format!(
                 "tool_not_found::{display_name} ({binary_name}) was not found in PATH. Copy the worktree path and handoff Markdown instead."
             ));
