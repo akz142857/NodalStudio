@@ -1602,13 +1602,19 @@ pub(super) fn preserve_managed_worktree_head_in_repo(
     let (primary_repo, primary_root, _) = open_primary_repo(repo)?;
     let target = verify_managed_worktree_target(&primary_root, worktree_path)?;
     if find_registered_worktree_name(&primary_repo, &target).is_none() {
-        return Err("worktree_not_found::Worktree is not registered with this repository".to_owned());
+        return Err(
+            "worktree_not_found::Worktree is not registered with this repository".to_owned(),
+        );
     }
     let report = inspect_worktree_safety_in_repo(repo, &target)?;
-    if report.is_primary || report.branch.is_some()
+    if report.is_primary
+        || report.branch.is_some()
         || report.head_sha.as_deref() != Some(expected_head)
     {
-        return Err("worktree_head_changed::The detached Worktree HEAD changed. Refresh and try again.".to_owned());
+        return Err(
+            "worktree_head_changed::The detached Worktree HEAD changed. Refresh and try again."
+                .to_owned(),
+        );
     }
 
     let oid = Oid::from_str(expected_head).map_err(|err| format!("invalid_git_ref::{err}"))?;
@@ -1617,7 +1623,12 @@ pub(super) fn preserve_managed_worktree_head_in_repo(
     match primary_repo.reference(&reference, oid, false, "Preserve managed Worktree HEAD") {
         Ok(_) => Ok(branch),
         Err(err) if err.code() == git2::ErrorCode::Exists => {
-            if primary_repo.find_reference(&reference).ok().and_then(|existing| existing.target()) == Some(oid) {
+            if primary_repo
+                .find_reference(&reference)
+                .ok()
+                .and_then(|existing| existing.target())
+                == Some(oid)
+            {
                 Ok(branch)
             } else {
                 Err(format!("worktree_preserve_failed::{err}"))

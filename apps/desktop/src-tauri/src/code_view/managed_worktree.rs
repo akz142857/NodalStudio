@@ -318,7 +318,10 @@ pub(crate) async fn preserve_managed_worktree_head(
     #[cfg(feature = "mac-app-store")]
     {
         let _ = (repo_path, worktree_path, expected_head);
-        Err("sandbox_restricted::Managed Worktrees are unavailable in the Mac App Store edition.".into())
+        Err(
+            "sandbox_restricted::Managed Worktrees are unavailable in the Mac App Store edition."
+                .into(),
+        )
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
@@ -326,7 +329,10 @@ pub(crate) async fn preserve_managed_worktree_head(
         let wt_trimmed = worktree_path.trim().to_string();
         let head_trimmed = expected_head.trim().to_string();
         if repo_trimmed.is_empty() || wt_trimmed.is_empty() || head_trimmed.is_empty() {
-            return Err("invalid_input::Repository path, worktree path, and expected HEAD are required.".into());
+            return Err(
+                "invalid_input::Repository path, worktree path, and expected HEAD are required."
+                    .into(),
+            );
         }
         let gate = WORKTREE_ACTIVITY_GATE.lock().await;
         tokio::task::spawn_blocking(move || {
@@ -969,13 +975,23 @@ mod tests {
                 target_sha: None,
                 detached: true,
             },
-        ).unwrap();
+        )
+        .unwrap();
         let path = Path::new(&created.path);
         let detached = git2::Repository::open(path).unwrap();
         let parent = detached.head().unwrap().peel_to_commit().unwrap();
         let tree = parent.tree().unwrap();
         let signature = git2::Signature::now("Test", "test@example.com").unwrap();
-        let oid = detached.commit(Some("HEAD"), &signature, &signature, "Review revision", &tree, &[&parent]).unwrap();
+        let oid = detached
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "Review revision",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
         let unique = inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap();
         assert_eq!(unique.warning_count, 1);
         assert_eq!(unique.entries[0].head_sha, Some(oid.to_string()));
@@ -991,11 +1007,26 @@ mod tests {
         assert!(preserve(&repo, path, &parent.id().to_string()).is_err());
         let branch = preserve(&repo, path, &oid.to_string()).unwrap();
         assert_eq!(preserve(&repo, path, &oid.to_string()).unwrap(), branch);
-        assert!(inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap().entries[0].safe_to_clean);
+        assert!(
+            inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[])
+                .unwrap()
+                .entries[0]
+                .safe_to_clean
+        );
 
         cleanup_managed_worktree_checked(&repo_dir, path, &[], &[], false).unwrap();
-        assert_eq!(repo.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(oid));
-        assert!(inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap().entries.is_empty());
+        assert_eq!(
+            repo.find_reference(&format!("refs/heads/{branch}"))
+                .unwrap()
+                .target(),
+            Some(oid)
+        );
+        assert!(
+            inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[])
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1021,7 +1052,14 @@ mod tests {
         let tree = parent.tree().unwrap();
         let sig = git2::Signature::now("Test", "test@example.com").unwrap();
         let oid = detached_repo
-            .commit(Some("HEAD"), &sig, &sig, "Unpreserved review commit", &tree, &[&parent])
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "Unpreserved review commit",
+                &tree,
+                &[&parent],
+            )
             .unwrap();
         // Delete the entire managed root directory.
         std::fs::remove_dir_all(detached_path.parent().unwrap()).unwrap();
@@ -1037,7 +1075,11 @@ mod tests {
                 detached: true,
             },
         );
-        assert!(recreate.unwrap_err().starts_with("worktree_head_unverified::"));
+        assert!(
+            recreate
+                .unwrap_err()
+                .starts_with("worktree_head_unverified::")
+        );
 
         // Preserving and removing must succeed even though `.nodalstudio-worktrees/<repo>` no longer exists.
         let branch = super::super::github_git::preserve_managed_worktree_head_in_repo(
@@ -1092,11 +1134,16 @@ mod tests {
         let corrupt_wt_path = PathBuf::from(&corrupt_wt.path);
         std::fs::remove_dir_all(&corrupt_wt_path).unwrap();
         std::fs::write(
-            repo.commondir().join("worktrees").join("corrupt-head-wt").join("HEAD"),
+            repo.commondir()
+                .join("worktrees")
+                .join("corrupt-head-wt")
+                .join("HEAD"),
             "not-a-valid-oid\n",
         )
         .unwrap();
-        assert!(cleanup_managed_worktree_checked(&repo_dir, &corrupt_wt_path, &[], &[], false).is_err());
+        assert!(
+            cleanup_managed_worktree_checked(&repo_dir, &corrupt_wt_path, &[], &[], false).is_err()
+        );
         cleanup_managed_worktree_checked(&repo_dir, &corrupt_wt_path, &[], &[], true).unwrap();
         assert!(
             inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[])
