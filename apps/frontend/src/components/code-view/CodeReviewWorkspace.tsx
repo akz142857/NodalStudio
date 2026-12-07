@@ -1396,6 +1396,28 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       return next;
     });
   }, []);
+  const [yamlPreviewEnabled, setYamlPreviewEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem("nodalstudio.code.yamlPreview") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const toggleYamlPreview = useCallback(() => {
+    setYamlPreviewEnabled((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem("nodalstudio.code.yamlPreview", String(next));
+        syncWorkspaceRecordInBackground({
+          entityType: "user_preference",
+          scopeKey: "global",
+          recordKey: "nodalstudio.code.yamlPreview",
+          payloadJson: JSON.stringify({ value: String(next) }),
+        });
+      } catch { /* ignore storage errors */ }
+      return next;
+    });
+  }, []);
   const [selected, setSelected] = useState(remembered?.selected);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
   const draftCount = useRef(remembered?.draftCount ?? 0);
@@ -4199,6 +4221,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}
             markdownPreviewEnabled={markdownPreviewEnabled} onToggleMarkdownPreview={toggleMarkdownPreview}
+            yamlPreviewEnabled={yamlPreviewEnabled} onToggleYamlPreview={toggleYamlPreview}
             activities={activities} loadPaths={api.paths} offline={extensionsOffline} syntaxOnly={syntaxExtensionsOnly} active={sidebarOpen} onUpdate={(id, item) => {
               if (!item?.enabled || extensions.some((installed) => installed.id === id && installed.sha256 !== item.sha256)) {
                 checks.clearExtension(id);
@@ -4616,6 +4639,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           : active ? <FileReview key={active}
             api={api} project={project} path={active} dependency={dependency} change={change} mode={readingMode}
             markdownPreviewEnabled={markdownPreviewEnabled}
+            yamlPreviewEnabled={yamlPreviewEnabled}
             markdownView={markdownViews.get(active) ?? "preview"}
             onMarkdownViewChange={(next) => setMarkdownViews((current) => {
               if (current.get(active) === next) return current;

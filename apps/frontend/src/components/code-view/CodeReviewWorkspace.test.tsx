@@ -2281,13 +2281,67 @@ it("defaults Markdown preview on in Extensions and renders Preview | Source togg
   // Check Extensions panel shows Markdown Preview enabled by default and allows disabling it
   fireEvent.click(projectNavigator().getByRole("button", { name: "Extensions" }));
   const extSidebar = within(await screen.findByRole("complementary", { name: "Extensions" }));
-  expect(extSidebar.getByText("Markdown Preview")).toBeVisible();
-  const toggleBtn = extSidebar.getByRole("button", { name: "Disable" });
+  const markdownRow = extSidebar.getByText("Markdown Preview").closest("li")!;
+  expect(markdownRow).toBeVisible();
+  const toggleBtn = within(markdownRow).getByRole("button", { name: "Disable" });
   expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(toggleBtn);
   expect(await screen.findByRole("textbox", { name: "CLAUDE.md" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Preview" })).not.toBeInTheDocument();
   window.localStorage.removeItem("nodalstudio.code.markdownPreview");
+});
+
+it("defaults YAML preview on in Extensions and renders OpenAPI Docs / YAML Tree / Source toggles", async () => {
+  window.localStorage.removeItem("nodalstudio.code.yamlPreview");
+  const project = { id: "yaml-proj", key: "yaml-proj", name: "Specs", git: "folder", baseline: null } as const;
+  const yamlText = "openapi: 3.0.3\ninfo:\n  title: Agent API\n  version: 0.1.0\npaths:\n  /ping:\n    get:\n      operationId: system.ping\n      responses:\n        '200':\n          description: OK\n";
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({
+      entries: [{ name: "api.yaml", path: "api.yaml", directory: false }],
+      limited: false,
+    }),
+    file: () => Promise.resolve({
+      before: null,
+      after: { state: "text", text: yamlText },
+      evidence: null,
+      indexOnly: false,
+    }),
+    extensions: {
+      list: () => Promise.resolve([]),
+      install: () => Promise.resolve(null),
+      change: () => Promise.resolve(null),
+      prepare: vi.fn(),
+    },
+  }, new QueryClient(), "full");
+
+  fireEvent.click(await screen.findByRole("button", { name: "api.yaml" }));
+  const preview = await screen.findByRole("article", { name: "Preview" });
+  expect(within(preview).getByRole("heading", { level: 1, name: "Agent API" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "API Docs" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Preview" })).toHaveAttribute("aria-pressed", "true");
+
+  // Switch between API Docs and YAML Tree inside Preview
+  fireEvent.click(screen.getByRole("button", { name: "YAML Tree" }));
+  expect(within(preview).getByText("3.0.3")).toBeVisible();
+
+  // Switch to Source
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  expect(await screen.findByRole("textbox", { name: "api.yaml" })).toHaveTextContent("openapi: 3.0.3");
+
+  // Switch back to Preview and disable YAML Preview in Extensions
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  expect(await screen.findByRole("article", { name: "Preview" })).toBeVisible();
+  fireEvent.click(projectNavigator().getByRole("button", { name: "Extensions" }));
+  const extSidebar = within(await screen.findByRole("complementary", { name: "Extensions" }));
+  const yamlRow = extSidebar.getByText("YAML Preview").closest("li")!;
+  expect(yamlRow).toBeVisible();
+  fireEvent.click(within(yamlRow).getByRole("button", { name: "Disable" }));
+  expect(await screen.findByRole("textbox", { name: "api.yaml" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Preview" })).not.toBeInTheDocument();
+  window.localStorage.removeItem("nodalstudio.code.yamlPreview");
 });
 
 it("previews files in the Code canvas even when the source reader cannot decode them", async () => {

@@ -34,12 +34,20 @@ export function matchesCodeSyntaxFile(filename: string, matchers: {
 }
 
 const markdownPreviewExtensions = new Set(["md", "markdown", "mdx"]);
+const yamlPreviewExtensions = new Set(["yaml", "yml"]);
 
 export function isMarkdownPreviewable(path: string): boolean {
   const filename = path.replaceAll("\\", "/").split("/").pop() ?? path;
   const dot = filename.lastIndexOf(".");
   if (dot <= 0 || dot === filename.length - 1) return false;
   return markdownPreviewExtensions.has(filename.slice(dot + 1).toLowerCase());
+}
+
+export function isYamlPreviewable(path: string): boolean {
+  const filename = path.replaceAll("\\", "/").split("/").pop() ?? path;
+  const dot = filename.lastIndexOf(".");
+  if (dot <= 0 || dot === filename.length - 1) return false;
+  return yamlPreviewExtensions.has(filename.slice(dot + 1).toLowerCase());
 }
 
 const mediaKindByExtension: Record<string, "image" | "video" | "audio" | "pdf"> = {

@@ -39,7 +39,7 @@ function ExtensionGroup({ label, count, expanded, toggle, children }: {
 }
 
 export function CodeReviewExtensions({ api, projectId, items, loading, loadError, refreshing = false, retry, activities, onUpdate,
-  loadPaths, offline, syntaxOnly = false, active = true, markdownPreviewEnabled = true, onToggleMarkdownPreview }: {
+  loadPaths, offline, syntaxOnly = false, active = true, markdownPreviewEnabled = true, onToggleMarkdownPreview, yamlPreviewEnabled = true, onToggleYamlPreview }: {
   api: CodeExtensionPlatform;
   projectId: string;
   items: CodeExtension[];
@@ -55,6 +55,8 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
   active?: boolean;
   markdownPreviewEnabled?: boolean;
   onToggleMarkdownPreview?: () => void;
+  yamlPreviewEnabled?: boolean;
+  onToggleYamlPreview?: () => void;
 }) {
   const { t } = useI18n();
   const client = useQueryClient();
@@ -256,10 +258,12 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
     )}</p>}
     {(mutation.isPending || updates.isPending) && <p className="code-extension-feedback" role="status">{t("navigation.loadingWorkspace")}</p>}
     <div className="code-extension-sections">
-      {!searching && onToggleMarkdownPreview && <ExtensionGroup label={t("codeReview.extensions.builtinGroup")} count={1}
+      {!searching && (onToggleMarkdownPreview || onToggleYamlPreview) && <ExtensionGroup
+        label={t("codeReview.extensions.builtinGroup")}
+        count={(onToggleMarkdownPreview ? 1 : 0) + (onToggleYamlPreview ? 1 : 0)}
         expanded={builtinOpen} toggle={() => setBuiltinOpen((value) => !value)}>
         <ul className="code-extension-list">
-          <li className="code-extension-row">
+          {onToggleMarkdownPreview && <li className="code-extension-row">
             <span className="code-extension-copy">
               <strong className="code-extension-line">{t("codeReview.extensions.markdownPreviewName")}</strong>
               <span className="code-extension-meta">
@@ -269,7 +273,18 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
             <Button size="small" aria-pressed={markdownPreviewEnabled} onClick={onToggleMarkdownPreview}>
               {t(markdownPreviewEnabled ? "codeReview.extensions.disable" : "codeReview.extensions.enable")}
             </Button>
-          </li>
+          </li>}
+          {onToggleYamlPreview && <li className="code-extension-row">
+            <span className="code-extension-copy">
+              <strong className="code-extension-line">{t("codeReview.extensions.yamlPreviewName")}</strong>
+              <span className="code-extension-meta">
+                {yamlPreviewEnabled ? t("codeReview.extensions.yamlPreviewDesc") : t("codeReview.extensions.disabled")}
+              </span>
+            </span>
+            <Button size="small" aria-pressed={yamlPreviewEnabled} onClick={onToggleYamlPreview}>
+              {t(yamlPreviewEnabled ? "codeReview.extensions.disable" : "codeReview.extensions.enable")}
+            </Button>
+          </li>}
         </ul>
       </ExtensionGroup>}
       {!searching && (syntaxCatalog || market) && <ExtensionGroup label={t("codeReview.extensions.projectRecommended")}

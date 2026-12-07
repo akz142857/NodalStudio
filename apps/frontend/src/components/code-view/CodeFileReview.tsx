@@ -11,12 +11,13 @@ import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { Segmented } from "../Segmented";
 import { CodeMarkdownPreview } from "./CodeMarkdownPreview";
 import { CodeMediaPreview } from "./CodeMediaPreview";
+import { CodeYamlPreview } from "./CodeYamlPreview";
 import { CodeFileIcon, CodeReviewReader, type CodeReaderHandle, type DefinitionArrival, type DefinitionGesture, type ReadingPosition } from "./CodeReviewReader";
 import { CodeReviewOutline } from "./CodeReviewOutline";
 import type { ExtensionActivity } from "./CodeReviewExtensions";
 import { checkTargetProblem, isEslintSource, normalizeReviewText, type EslintAvailability, type ReadingMode } from "./code-review-checks";
 import type { CheckedFile, DisplayedCheckTarget } from "./use-code-review-checks";
-import { fileExtension, isMarkdownPreviewable, previewableMediaKind, supportsCodeNavigation } from "./code-review-file-types";
+import { fileExtension, isMarkdownPreviewable, isYamlPreviewable, previewableMediaKind, supportsCodeNavigation } from "./code-review-file-types";
 import { reviewHistory, reviewNoteDraft, saveReviewDraft, saveReviewNote, type ReviewNote } from "./code-review-notes";
 import { versionReviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -31,7 +32,7 @@ export type RenderStatus = (status?: NoteStatus) => ReactNode;
 
 export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, onRevealInFinder, onRevealFolderInFinder, gitControls,
   onDefinition, allowLanguageTools, eslintAvailability, onBack, arrival, onArrival, showOutline, locateOutline, renderOutline, renderDock, renderStatus,
-  checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview, markdownPreviewEnabled = true, markdownView: controlledMarkdownView, onMarkdownViewChange }: {
+  checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview, markdownPreviewEnabled = true, yamlPreviewEnabled = true, markdownView: controlledMarkdownView, onMarkdownViewChange }: {
   api: CodeReviewPlatform;
   project: CodeReviewProject;
   path: string;
@@ -43,6 +44,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   branchReviewKey?: string;
   previousReview?: boolean;
   markdownPreviewEnabled?: boolean;
+  yamlPreviewEnabled?: boolean;
   markdownView?: "preview" | "source";
   onMarkdownViewChange?: (next: "preview" | "source") => void;
   gitControls?: (current: boolean) => ReactNode;
@@ -137,7 +139,8 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const mediaKind = !dependency && !branchReviewKey && !previousReview ? previewableMediaKind(displayPath) : undefined;
   const isSvgText = mediaKind === "image" && fileExtension(displayPath) === "svg" && fullText !== undefined;
   const canPreviewMarkdown = Boolean(markdownPreviewEnabled && isMarkdownPreviewable(displayPath) && fullText !== undefined);
-  const canPreviewTextVisual = canPreviewMarkdown || isSvgText;
+  const canPreviewYaml = Boolean(yamlPreviewEnabled && isYamlPreviewable(displayPath) && fullText !== undefined);
+  const canPreviewTextVisual = canPreviewMarkdown || canPreviewYaml || isSvgText;
   const isTextEncodedPdf = mediaKind === "pdf" && source.state === "text" && source.text.startsWith("%PDF-");
   const canPreviewMedia = Boolean(mediaKind && api.readMedia && !diff && (isTextEncodedPdf
     || (fullText === undefined && (source.state === "binary" || source.state === "encoding" || source.state === "tooLarge"))));
@@ -240,6 +243,13 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       api={api} projectId={project.id} path={path} filename={filename} kind="image" inlineSvg={fullText}
       viewSwitcher={viewSwitcher} heading={heading} outline={inspector} dock={dock} footer={status}
       comparison={comparison} onRefresh={onRefresh} onRevealInFinder={onRevealInFinder} />
+      : previewing && canPreviewYaml && fullText !== undefined ? <CodeYamlPreview
+      text={fullText} viewSwitcher={viewSwitcher} heading={heading} onCopy={onCopy}
+      onSwitchToSource={() => {
+        setMarkdownView("source");
+        if (mode !== "source") onModeChange("source");
+      }}
+      outline={inspector} dock={dock} footer={status} comparison={comparison} />
       : previewing && fullText !== undefined ? <CodeMarkdownPreview
       text={fullText} viewSwitcher={viewSwitcher} heading={heading} onCopy={onCopy}
       outline={inspector} dock={dock} footer={status} comparison={comparison} />
