@@ -577,8 +577,13 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke<GlobalReadOnlyStatus>("get_global_database_read_only");
   }
 
-  setGlobalDatabaseReadOnly(enabled: boolean): Promise<GlobalReadOnlyStatus> {
-    return invoke<GlobalReadOnlyStatus>("set_global_database_read_only", { input: { enabled } });
+  setGlobalDatabaseReadOnly(enabled: boolean, durationMinutes?: number): Promise<GlobalReadOnlyStatus> {
+    return invoke<GlobalReadOnlyStatus>("set_global_database_read_only", {
+      input: {
+        enabled,
+        ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+      },
+    });
   }
 
   listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]> {

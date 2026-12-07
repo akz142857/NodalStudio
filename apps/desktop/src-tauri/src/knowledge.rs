@@ -301,6 +301,9 @@ mod tests {
                 tables: vec![table],
                 views: vec![],
                 enums: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         snapshot.canonicalize().unwrap();

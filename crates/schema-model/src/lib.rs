@@ -55,6 +55,9 @@ pub enum ObjectKind {
     Procedure,
     Trigger,
     Event,
+    Sequence,
+    CustomType,
+    Extension,
     Table,
     View,
     Enum,
@@ -245,7 +248,7 @@ struct CanonicalSnapshot<'a> {
     schemas: &'a [SchemaDefinition],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaDefinition {
     pub name: String,
@@ -256,6 +259,12 @@ pub struct SchemaDefinition {
     pub programs: Vec<ProgramDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<ObjectDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<SequenceDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_types: Vec<CustomTypeDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionDefinition>,
 }
 
 impl SchemaDefinition {
@@ -267,6 +276,9 @@ impl SchemaDefinition {
             enums: Vec::new(),
             programs: Vec::new(),
             dependencies: Vec::new(),
+            sequences: Vec::new(),
+            custom_types: Vec::new(),
+            extensions: Vec::new(),
         }
     }
 
@@ -283,6 +295,12 @@ impl SchemaDefinition {
         self.dependencies.sort();
         self.dependencies.dedup();
         self.enums.sort_by(|left, right| left.key.cmp(&right.key));
+        self.sequences
+            .sort_by(|left, right| left.key.cmp(&right.key));
+        self.custom_types
+            .sort_by(|left, right| left.key.cmp(&right.key));
+        self.extensions
+            .sort_by(|left, right| left.key.cmp(&right.key));
     }
 }
 
@@ -706,6 +724,48 @@ pub struct EnumDefinition {
     pub values: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SequenceDefinition {
+    pub key: ObjectKey,
+    pub data_type: String,
+    pub start_value: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub increment_by: i64,
+    pub cycle: bool,
+    pub cache_size: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomTypeDefinition {
+    pub key: ObjectKey,
+    pub type_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionDefinition {
+    pub key: ObjectKey,
+    pub version: String,
+    pub relocatable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
 impl Ord for ViewDefinition {
     fn cmp(&self, other: &Self) -> Ordering {
         self.key.cmp(&other.key)
@@ -765,6 +825,9 @@ mod tests {
                 tables: vec![users],
                 views: Vec::new(),
                 enums: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         )
     }

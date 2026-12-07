@@ -17,6 +17,8 @@ import { sanitizeLogicalDatabaseName } from "../agents/agent-db-context";
 import "./query-workspace.css";
 import { QueryHistory } from "./QueryHistory";
 import { QueryResultGrid } from "./QueryResultGrid";
+import { ExplainPlanView } from "./ExplainPlanView";
+import { buildExplainStatement, parseExplainResult } from "./explain-plan";
 import { flushQueryDraft, legacyQueryWorkspaceKey, loadQuerySession, queryWorkspaceKey, recoverQueryDraft, resizedQueryResultHeight, stageQuerySession, unboundQueryWorkspaceKey, type DraftOrigin, type QuerySession, type QueryTab } from "./query-state";
 import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
 import { planSqlExecution } from "./sql-validation";
@@ -158,6 +160,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   const [generatedRequest, setGeneratedRequest] = useState<{ sourceId: string; snapshotId: string; sql: string; binding: string; turnId?: string }>();
   const [appliedDraft, setAppliedDraft] = useState<{ sourceId: string; snapshotId: string; previous: string; previousOrigin?: DraftOrigin; sql: string; turnId?: string }>();
   const [draftExecution, setDraftExecution] = useState<{ sourceId: string; snapshotId: string; sql: string; result: QueryExecutionResult }>();
+  const [rawExplainQueryId, setRawExplainQueryId] = useState<string>();
+  const [lastExplainedSql, setLastExplainedSql] = useState<string>();
   const [lastExecutionRefs, setLastExecutionRefs] = useState<{ sourceId: string; refs: ExecutionResultRef[] }>();
   const [runningCanvasTurnId, setRunningCanvasTurnId] = useState<string>();
   const [ontologyChoice, setOntologyChoice] = useState<{ scopeKey: string; matches?: string[] }>();
@@ -566,6 +570,18 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         outputCollapsed: false,
       }));
     }
+  }
+
+  async function runExplain(sqlText: string) {
+    const explainSql = buildExplainStatement(sqlText, dialect);
+    if (!explainSql) {
+      setSession((current) => ({ ...current, outcome: undefined, message: bt("queryExecution.enterQuery"), activeTab: "message", outputCollapsed: false }));
+      editorRef.current?.focus();
+      return;
+    }
+    setRawExplainQueryId(undefined);
+    setLastExplainedSql(sqlText.trim());
+    await run(explainSql);
   }
 
   async function run(sqlText: string, review = false) {
@@ -1000,6 +1016,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     : currentOpen?.kind ? bt(session.draft.trim() ? "savedQueries.draftPreserved" : "savedQueries.openEditor")
     : bt(session.draft.trim() ? "business.replaceItAppendTheGeneratedTableQueryOrKeep" : "business.openTheGeneratedReadOnlyQueryInTheEditor");
 
+  const activeExplainPlan = useMemo(() => parseExplainResult(activeResult), [activeResult]);
+  const showingExplainPlan = Boolean(activeExplainPlan && activeResult && rawExplainQueryId !== activeResult.queryId);
   const dialectLabel = snapshot?.database.databaseType === "postgreSql"
     ? "PostgreSQL"
     : snapshot?.database.databaseType === "mySql"
@@ -1069,12 +1087,16 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     const modifier = workbenchTabMode ? (appleKeyboard ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) : event.metaKey !== event.ctrlKey;
     if (!modifier || event.altKey || isKeyboardComposing(event.nativeEvent, event.target)) return;
     const key = event.key.toLowerCase();
-    if (key !== "r" && key !== "enter" && key !== ".") return;
-    if (drafting && key === "enter") return; // The chat composer owns its send shortcut.
+    if (key !== "r" && key !== "enter" && key !== "." && key !== "e") return;
+    if (drafting && (key === "enter" || key === "e")) return; // The chat composer owns its send shortcut.
     // Own query shortcuts inside this workspace, including disabled states, so ⌘R cannot refresh the schema.
     event.preventDefault(); event.stopPropagation();
     if (event.repeat || pendingOpen || activeDdlPreview || applyingDdl || classifyingWrite || activeWriteConfirm) return;
     if (key === ".") { if (!event.shiftKey) stopQuery(); return; }
+    if (key === "e") {
+      if (!event.shiftKey) void runExplain(editorRef.current?.getCurrentStatementSql() || editorRef.current?.getExecutableSql() || "");
+      return;
+    }
     if (drafting || (key === "enter" && event.shiftKey)) return;
     void run(key === "r" && event.shiftKey ? editorRef.current?.getCurrentStatementSql() ?? "" : editorRef.current?.getExecutableSql() ?? "");
   }}>
@@ -1089,6 +1111,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
           blockedReason={blockedExecution}
           onRun={() => void run(editorRef.current?.getExecutableSql() ?? "")}
           onRunCurrent={() => void run(editorRef.current?.getCurrentStatementSql() ?? "")}
+          onExplain={() => void runExplain(editorRef.current?.getCurrentStatementSql() || editorRef.current?.getExecutableSql() || "")}
           onReview={liveWriteTarget && executionKind === "query" && !nonSqlTab
             ? () => void run(editorRef.current?.getExecutableSql() ?? "", true) : undefined}
           onStop={stopQuery} />
@@ -1236,7 +1259,27 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         ) : null}
         <div className="query-output-content">
           {showingResult ? (
-            active ? <QueryResultGrid key={activeResult?.queryId} result={activeResult} platform={platform} /> : null
+            active ? (
+              showingExplainPlan && activeExplainPlan ? (
+                <ExplainPlanView
+                  plan={activeExplainPlan}
+                  sql={lastExplainedSql}
+                  onShowRaw={() => activeResult && setRawExplainQueryId(activeResult.queryId)}
+                />
+              ) : (
+                <>
+                  {activeExplainPlan && activeResult ? (
+                    <div className="explain-plan-header">
+                      <span className="explain-plan-badge">{bt("explainPlan.detectedBanner")}</span>
+                      <button type="button" className="explain-plan-raw-toggle" onClick={() => setRawExplainQueryId(undefined)}>
+                        {bt("explainPlan.viewVisualPlan")}
+                      </button>
+                    </div>
+                  ) : null}
+                  <QueryResultGrid key={activeResult?.queryId} result={activeResult} platform={platform} dialect={dialect} />
+                </>
+              )
+            ) : null
           ) : activeTab === "message" ? (
             writeExecution ? (
               <div className="query-write-details">

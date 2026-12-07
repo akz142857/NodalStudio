@@ -5,6 +5,7 @@ export type DateTimeFormat = "local" | "iso8601";
 export type Density = "comfortable" | "compact";
 export type IndexDisplay = "expanded" | "collapsed" | "hidden";
 export type EdgeStyle = "orthogonal" | "curved";
+export type EdgeNotation = "arrow" | "crowsFoot";
 export type LayoutDirection = "leftToRight" | "topToBottom";
 export type CapturePolicy = "onChange" | "interval" | "manual";
 export type RetentionPolicy = "forever" | "count" | "days";
@@ -88,6 +89,7 @@ export interface AppSettings {
     showReferentialActions: boolean;
     relationshipHighlightDepth: number;
     edgeStyle: EdgeStyle;
+    edgeNotation?: EdgeNotation;
     layoutDirection: LayoutDirection;
     nodeSpacing: number;
     layerSpacing: number;

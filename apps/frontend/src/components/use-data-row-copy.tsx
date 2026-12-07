@@ -18,6 +18,8 @@ interface CopyMenu {
   values: readonly string[];
   statements?: RowStatements;
   fieldName?: string;
+  fieldIndex?: number;
+  onInspectCell?: (fieldIndex: number) => void;
 }
 
 function tsv(values: readonly string[]) {
@@ -37,7 +39,14 @@ export function useDataRowCopy(scope: object | string | undefined) {
   }
   useLayoutEffect(() => () => { operation.current += 1; }, [scope]);
 
-  function open(event: DataRowMenuEvent, name: string, fields: readonly string[], values: readonly string[], statements?: RowStatements) {
+  function open(
+    event: DataRowMenuEvent,
+    name: string,
+    fields: readonly string[],
+    values: readonly string[],
+    statements?: RowStatements,
+    onInspectCell?: (fieldIndex: number) => void,
+  ) {
     event.preventDefault();
     event.stopPropagation();
     const row = event.currentTarget;
@@ -46,6 +55,8 @@ export function useDataRowCopy(scope: object | string | undefined) {
     const cell = event.target instanceof Element ? event.target.closest("td") : null;
     const fieldIndex = cell ? Array.from(row.querySelectorAll("td")).indexOf(cell) : -1;
     setMenu({ row, name, fields, values, statements, fieldName: fields[fieldIndex],
+      fieldIndex: fieldIndex >= 0 ? fieldIndex : undefined,
+      onInspectCell,
       x: pointer ? event.clientX : Math.max(0, bounds.left) + 12,
       y: pointer ? event.clientY : bounds.bottom });
   }
@@ -77,6 +88,9 @@ export function useDataRowCopy(scope: object | string | undefined) {
       if (restoreFocus && visible.row.isConnected) visible.row.focus({ preventScroll: true });
     }}
     actions={[
+      ...(visible.onInspectCell && visible.fieldIndex !== undefined ? [
+        { label: t("cellInspector.inspectCell"), run: () => visible.onInspectCell?.(visible.fieldIndex!) },
+      ] : []),
       { label: t("tableData.copyRow"), run: () => void copy(tsv(visible.values)) },
       ...(fieldName === undefined ? [] : [
         { label: t("tableData.copyFieldName"), run: () => void copy(fieldName) },

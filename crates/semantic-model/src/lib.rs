@@ -191,6 +191,9 @@ mod tests {
                 tables: vec![TableDefinition::empty("public", "users")],
                 views: Vec::new(),
                 enums: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         )
     }

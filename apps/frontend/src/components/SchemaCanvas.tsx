@@ -41,6 +41,7 @@ import type {
 } from "../platform";
 import { getPlatform } from "../platform";
 import { captureDiagramSvg, createDiagramSvgCapture, diagramFileName } from "../graph/diagram-export";
+import { CrowsFootMarkerDefs } from "../graph/crows-foot-markers";
 import { captureExportBatches } from "../graph/export-batches";
 import type { OperationFeedbackState } from "./OperationFeedback";
 import { DiagramExportSurface, type DiagramExportSurfaceHandle } from "./DiagramExportSurface";
@@ -147,6 +148,7 @@ export interface SchemaCanvasProps {
   colorBlindPalette?: boolean;
   renderDegradeThreshold?: number;
   onOpenQuery?: (table: TableDefinition) => void;
+  onOpenSqlQuery?: (sql: string, title?: string) => void;
   onValidateLogicalRelationship?: (input: {
     sourceId: string;
     source: RelationshipEndpoint;
@@ -207,6 +209,7 @@ function SchemaCanvasInner({
   colorBlindPalette = false,
   renderDegradeThreshold = 500,
   onOpenQuery,
+  onOpenSqlQuery,
   onValidateLogicalRelationship,
   onCreateLogicalRelationship,
   onUpdateLogicalRelationship,
@@ -221,6 +224,7 @@ function SchemaCanvasInner({
   const { t: bt, locale } = useI18n();
   const eventBt = useEventTranslator(bt);
   const canvasId = useId();
+  const crowsFootIdPrefix = `nodal-cf-${canvasId.replace(/[^A-Za-z0-9_-]/g, "")}`;
   const persistentViewId = savedView && !savedView.id.startsWith("domain:") ? savedView.id : null;
   const layoutCacheKey = JSON.stringify([snapshot.sourceId, persistentViewId]);
   const storedLayout = persistentViewId ? semantics?.viewLayouts?.find((layout) => layout.sourceId === snapshot.sourceId && layout.viewId === persistentViewId) : semantics?.layout?.sourceId === snapshot.sourceId && semantics.layout.viewId === null ? semantics.layout : undefined;
@@ -307,6 +311,8 @@ function SchemaCanvasInner({
         relationshipsEditable,
         showRelationshipLabels: canvasSettings.showRelationNames,
         edgeStyle: canvasSettings.edgeStyle,
+        edgeNotation: canvasSettings.edgeNotation,
+        markerIdPrefix: crowsFootIdPrefix,
         fieldLevelEdges: canvasSettings.fieldLevelEdges,
         showCardinality: canvasSettings.showCardinality,
         showReferentialActions: canvasSettings.showReferentialActions,
@@ -324,7 +330,7 @@ function SchemaCanvasInner({
         } })),
       } : built;
     },
-    [beforeSnapshot, canvasSettings.edgeStyle, canvasSettings.fieldLevelEdges, canvasSettings.indexes, canvasSettings.maxInitialColumns, canvasSettings.relationshipHighlightDepth, canvasSettings.showCardinality, canvasSettings.showReferentialActions, canvasSettings.showRelationNames, canvasSettings.showTableComments, changeSet, colorBlindPalette, focusNodeId, highContrastRelations, onOpenQuery, query, readOnlyPreview, relationshipsEditable, savedView, semantics?.annotations, semantics?.domainGroups, semantics?.logicalRelationships, semantics?.ignoredRelationshipInferences, showInferredRelationships, showInvalidRelationships, showLogicalRelationships, showPhysicalRelationships, snapshot],
+    [beforeSnapshot, canvasSettings.edgeNotation, canvasSettings.edgeStyle, canvasSettings.fieldLevelEdges, canvasSettings.indexes, canvasSettings.maxInitialColumns, canvasSettings.relationshipHighlightDepth, canvasSettings.showCardinality, canvasSettings.showReferentialActions, canvasSettings.showRelationNames, canvasSettings.showTableComments, changeSet, colorBlindPalette, crowsFootIdPrefix, focusNodeId, highContrastRelations, onOpenQuery, query, readOnlyPreview, relationshipsEditable, savedView, semantics?.annotations, semantics?.domainGroups, semantics?.logicalRelationships, semantics?.ignoredRelationshipInferences, showInferredRelationships, showInvalidRelationships, showLogicalRelationships, showPhysicalRelationships, snapshot],
   );
   const [nodes, setNodes] = useNodesState<TableNodeType>(graph.nodes);
   const latestNodes = useRef(nodes);
@@ -1213,6 +1219,7 @@ function SchemaCanvasInner({
         colorMode={theme}
       >
         <Background gap={20} size={1} />
+        {canvasSettings.edgeNotation === "crowsFoot" ? <CrowsFootMarkerDefs idPrefix={crowsFootIdPrefix} /> : null}
         {showMiniMap ? <DiagramMiniMap dense={graph.nodes.length >= 500} /> : null}
       </ReactFlow>
       </SharedEdgeLayer>
@@ -1252,8 +1259,10 @@ function SchemaCanvasInner({
           key={selectedEdge.id}
           edge={selectedEdge}
           logicalRelationship={selectedLogicalRelationship}
+          dialect={snapshot.database.databaseType}
           readOnly={!relationshipsEditable}
           anchor={selectedEdgeAnchor}
+          onOpenJoinSql={onOpenSqlQuery}
           onClose={() => setSelectedEdgeId(undefined)}
           onEditLogical={startEditingSelectedRelationship}
           onToggleLogical={() => {

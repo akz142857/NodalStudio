@@ -523,12 +523,12 @@ export function App() {
   const headerReadOnlyLock = activeProfile ? activeConnectionReadOnlyLock : Boolean(activeConnectionProfile?.readOnlyLock);
   const showHeaderReadOnlyLock = headerReadOnlyLock && !inSqlEditor
     && !(mode === "database" && activeDatabaseTab?.kind === "ai-canvas");
-  const applyGlobalReadOnly = useCallback(async (enabled: boolean) => {
+  const applyGlobalReadOnly = useCallback(async (enabled: boolean, durationMinutes?: number) => {
     if (!platform.setGlobalDatabaseReadOnly) return;
     setGlobalReadOnlyBusy(true);
     setGlobalReadOnlyError(undefined);
     try {
-      const next = await platform.setGlobalDatabaseReadOnly(enabled);
+      const next = await platform.setGlobalDatabaseReadOnly(enabled, durationMinutes);
       queryClient.setQueryData(["global-database-read-only"], next);
       if (!enabled) setGlobalUnlockOpen(false);
     } catch (reason) {
@@ -1531,6 +1531,20 @@ export function App() {
     setMode("database");
   }, [querySupported, rememberWorkingTable, snapshot, setPreflightOpen, setSearchOpen, workbenchStore]);
 
+  const openSqlInQuery = useCallback((sql: string, title?: string) => {
+    if (!snapshot || !querySupported) return;
+    setPreflightOpen(false);
+    setLocateRequest(undefined);
+    setSearchOpen(false);
+    setRelationshipSearch(undefined);
+    setQueryDraftSeed(undefined);
+    workbenchStore.getState().openSqlTab(snapshot.sourceId, {
+      title: title ?? t("business.queryDetail"),
+      sql,
+    });
+    setMode("database");
+  }, [querySupported, snapshot, setPreflightOpen, setSearchOpen, t, workbenchStore]);
+
   function draftFromContext(seed: Omit<QueryDraftSeed, "id">) {
     if (seed.sourceId !== snapshot?.sourceId || seed.snapshotId !== snapshot.id) return;
     setQueryDraftSeed({ ...seed, id: Date.now() });
@@ -2396,6 +2410,7 @@ export function App() {
                 setGlobalUnlockOpen(true);
               }}
               onLockNow={() => { void applyGlobalReadOnly(true); }}
+              onUnlockExpired={() => { void globalReadOnlyQuery.refetch(); }}
             />
           ) : null}
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && (headerEnvironment === "production" || showHeaderReadOnlyLock) ? (
@@ -3198,6 +3213,7 @@ export function App() {
                 colorBlindPalette={settings.app.appearance.colorBlindPalette}
                 renderDegradeThreshold={settings.app.advanced.renderDegradeThreshold}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
+                onOpenSqlQuery={querySupported ? openSqlInQuery : undefined}
                 onAskAgent={desktopShortcuts ? (keys) => askAgentAboutTables(keys, "model") : undefined}
                 onValidateLogicalRelationship={runtime.data?.kind === "desktop" ? (input) => platform.validateLogicalRelationship(input) : undefined}
                 onCreateLogicalRelationship={runtime.data?.kind === "desktop" ? createLogicalRelationship : undefined}
@@ -3321,7 +3337,7 @@ export function App() {
             setGlobalUnlockOpen(false);
             setGlobalReadOnlyError(undefined);
           }}
-          onConfirm={() => { void applyGlobalReadOnly(false); }}
+          onConfirm={(durationMinutes) => { void applyGlobalReadOnly(false, durationMinutes); }}
         />
       ) : null}
       {settingsOpen ? (

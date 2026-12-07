@@ -553,6 +553,9 @@ mod tests {
                 tables: vec![orders.clone(), addresses.clone()],
                 views: vec![],
                 enums: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         let task = DiscoveryTask {

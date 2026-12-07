@@ -32,6 +32,8 @@ export interface RuntimeInfo {
   version: string;
 }
 
+export type DatabaseType = "postgreSql" | "mySql" | "sqlite";
+
 export interface DatabaseInfo {
   name: string;
   databaseType: "postgreSql" | "mySql" | "sqlite";
@@ -292,6 +294,35 @@ export interface TableDefinition {
   comment: string | null;
 }
 
+export interface SequenceDefinition {
+  key: ObjectKey;
+  dataType: string;
+  startValue: number;
+  minValue: number;
+  maxValue: number;
+  incrementBy: number;
+  cycle: boolean;
+  cacheSize: number;
+  ownedBy?: string | null;
+  owner?: string | null;
+  comment?: string | null;
+}
+
+export interface CustomTypeDefinition {
+  key: ObjectKey;
+  typeKind: string;
+  definition?: string | null;
+  owner?: string | null;
+  comment?: string | null;
+}
+
+export interface ExtensionDefinition {
+  key: ObjectKey;
+  version: string;
+  relocatable: boolean;
+  comment?: string | null;
+}
+
 export interface SchemaDefinition {
   name: string;
   tables: TableDefinition[];
@@ -299,6 +330,9 @@ export interface SchemaDefinition {
   enums: EnumDefinition[];
   programs?: ProgramDefinition[];
   dependencies?: ObjectDependency[];
+  sequences?: SequenceDefinition[];
+  customTypes?: CustomTypeDefinition[];
+  extensions?: ExtensionDefinition[];
 }
 
 export interface DatabaseSnapshot {
@@ -1004,6 +1038,7 @@ export interface GlobalReadOnlyStatus {
   enabled: boolean;
   enforcedByPolicy: boolean;
   policySource?: string | null;
+  unlockExpiresAt?: string | null;
 }
 
 export interface WriteAuditLogEntry {
@@ -1108,7 +1143,7 @@ export interface SaveNetworkTableChangesResult {
   durationMs: number;
 }
 
-export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecutionResult; format: "csv" | "json" | "xlsx"; selectedRows: number[] | null; protectFormulas: boolean }
+export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecutionResult; format: "csv" | "json" | "xlsx" | "sql" | "markdown"; selectedRows: number[] | null; protectFormulas: boolean; tableName?: string; dialect?: DatabaseType }
 
 export interface NodalStudioPlatform {
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
@@ -1203,7 +1238,7 @@ export interface NodalStudioPlatform {
   deleteQueryHistory(sourceId: string, historyId: string): Promise<boolean>;
   clearQueryHistory(sourceId: string): Promise<number>;
   getGlobalDatabaseReadOnly?(): Promise<GlobalReadOnlyStatus>;
-  setGlobalDatabaseReadOnly?(enabled: boolean): Promise<GlobalReadOnlyStatus>;
+  setGlobalDatabaseReadOnly?(enabled: boolean, durationMinutes?: number): Promise<GlobalReadOnlyStatus>;
   listWriteAuditLog(sourceId: string, limit?: number): Promise<WriteAuditLogEntry[]>;
   clearWriteAuditLog(sourceId: string): Promise<number>;
   getSemantics(sourceId: string): Promise<SemanticBundle>;

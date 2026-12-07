@@ -22,14 +22,16 @@ interface Actions {
   blockedReason?: string;
   onRun: () => void;
   onRunCurrent: () => void;
+  onExplain?: () => void;
   onReview?: () => void;
   onStop: () => void;
 }
-function QueryExecutionItems({ action, runLabel, executing, cancelling, disabled, blockedReason, onRun, onRunCurrent, onReview, onStop }: Actions) {
+function QueryExecutionItems({ action, runLabel, executing, cancelling, disabled, blockedReason, onRun, onRunCurrent, onExplain, onReview, onStop }: Actions) {
   const { t: bt } = useI18n();
   return <>
     <button type="button" role="menuitem" disabled={disabled || executing || Boolean(blockedReason)} onClick={onRun}><span>{runLabel ?? bt(actionLabels[action])}</span>{" "}<kbd>{queryKeys.run}</kbd></button>
     <button type="button" role="menuitem" disabled={disabled || executing} onClick={onRunCurrent}><span>{bt("business.runCurrentStatement")}</span>{" "}<kbd>{queryKeys.current}</kbd></button>
+    {onExplain && <button type="button" role="menuitem" disabled={disabled || executing} onClick={onExplain}><span>{bt("explainPlan.runExplain")}</span>{" "}<kbd>{queryKeys.explain}</kbd></button>}
     {onReview && <button type="button" role="menuitem" disabled={disabled || executing} onClick={onReview}>{bt("writeSql.reviewSql")}</button>}
     <button type="button" role="menuitem" disabled={!executing || cancelling} onClick={onStop}><span>{bt(cancelling ? "queryExecution.cancelling" : "business.stop")}</span>{" "}<kbd>{queryKeys.stop}</kbd></button>
   </>;
@@ -44,6 +46,7 @@ export function QueryRunControls(props: Actions) {
   const blockedReasonId = useId();
   const runDisabled = props.disabled || Boolean(props.blockedReason);
   const onReview = props.onReview;
+  const onExplain = props.onExplain;
   const modifier = usesAppleKeyboard() ? "Meta" : "Control";
   const runHint = bt(props.action === "write" ? "writeSql.reviewSelectionHint" : "business.runSelectionOrEditorSQLCtrlEnterAlsoSupported", { value0: queryKeys.run });
   useEffect(() => {
@@ -73,7 +76,7 @@ export function QueryRunControls(props: Actions) {
         {props.blockedReason || props.cancelling ? null : <> <kbd>{props.executing ? queryKeys.stop : queryKeys.run}</kbd></>}
       </button>
       <button ref={trigger} type="button" className="query-execution-disclosure" aria-label={bt("business.queryExecutionOptions")} aria-haspopup="menu" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}><ActionIcon name="chevronDown" /></button>
-      {open ? <div ref={menu} id={id} role="menu" aria-label={bt("business.queryExecution")} className="query-execution-menu" onKeyDown={handleMenuNavigation}><QueryExecutionItems {...props} onRun={() => perform(props.onRun)} onRunCurrent={() => perform(props.onRunCurrent)} onReview={onReview ? () => perform(onReview) : undefined} onStop={() => perform(props.onStop)} /></div> : null}
+      {open ? <div ref={menu} id={id} role="menu" aria-label={bt("business.queryExecution")} className="query-execution-menu" onKeyDown={handleMenuNavigation}><QueryExecutionItems {...props} onRun={() => perform(props.onRun)} onRunCurrent={() => perform(props.onRunCurrent)} onExplain={onExplain ? () => perform(onExplain) : undefined} onReview={onReview ? () => perform(onReview) : undefined} onStop={() => perform(props.onStop)} /></div> : null}
     </div>
   </>;
 }

@@ -731,6 +731,9 @@ mod tests {
                 ],
                 views: vec![],
                 enums: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         snapshot.schemas[0].tables[3].columns[1].formatted_type = "int".into();

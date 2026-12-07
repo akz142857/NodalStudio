@@ -3088,6 +3088,9 @@ mod tests {
                 tables: vec![schema_model::TableDefinition::empty("public", "orders")],
                 views: vec![],
                 enums: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         after.canonicalize().unwrap();
@@ -3489,6 +3492,9 @@ mod tests {
                 tables: vec![users, orders],
                 views: Vec::new(),
                 enums: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         )
     }
@@ -3573,6 +3579,9 @@ mod tests {
                 tables: vec![snapshot.schemas[0].tables[0].clone(), orders],
                 views: Vec::new(),
                 enums: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         let physical =

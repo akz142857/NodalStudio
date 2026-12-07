@@ -32,15 +32,12 @@ async fn fixture_for_dialect(
             version: version.into(),
         },
         vec![SchemaDefinition {
-            programs: Vec::new(),
-            dependencies: Vec::new(),
             name: "public".into(),
             tables: vec![
                 TableDefinition::empty("public", "orders"),
                 TableDefinition::empty("public", "private_unrelated"),
             ],
-            views: vec![],
-            enums: vec![],
+            ..SchemaDefinition::default()
         }],
     );
     let column = schema_model::ColumnDefinition {

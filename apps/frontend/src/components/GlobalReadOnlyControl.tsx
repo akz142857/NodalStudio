@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { useI18n } from "../i18n";
 import type { ConnectionEnvironment, GlobalReadOnlyStatus } from "../platform/types";
@@ -6,11 +6,19 @@ import { ActionIcon } from "./ActionIcon";
 import { ConnectionEnvironmentBadge } from "./ConnectionEnvironmentBadge";
 import "./global-read-only.css";
 
+function formatRemainingCountdown(ms: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
 export interface GlobalReadOnlyControlProps {
   status: GlobalReadOnlyStatus;
   busy?: boolean;
   onRequestUnlock: () => void;
   onLockNow: () => void;
+  onUnlockExpired?: () => void;
 }
 
 export function GlobalReadOnlyControl({
@@ -18,8 +26,28 @@ export function GlobalReadOnlyControl({
   busy = false,
   onRequestUnlock,
   onLockNow,
+  onUnlockExpired,
 }: GlobalReadOnlyControlProps) {
   const { t } = useI18n();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const expiresMs = !status.enabled && status.unlockExpiresAt ? Date.parse(status.unlockExpiresAt) : Number.NaN;
+  const hasCountdown = Number.isFinite(expiresMs);
+
+  useEffect(() => {
+    if (!hasCountdown) return;
+    const tick = () => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= expiresMs) {
+        onUnlockExpired?.();
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [expiresMs, hasCountdown, onUnlockExpired]);
+
+  const remainingMs = hasCountdown ? Math.max(0, expiresMs - nowMs) : undefined;
   const state = status.enforcedByPolicy
     ? "policy"
     : status.enabled
@@ -29,7 +57,9 @@ export function GlobalReadOnlyControl({
     ? t("globalReadOnly.topbarPolicyLocked")
     : state === "locked"
       ? t("globalReadOnly.topbarReadOnly")
-      : t("globalReadOnly.topbarWriteEnabled");
+      : remainingMs !== undefined
+        ? `${t("globalReadOnly.topbarWriteEnabled")} · ${formatRemainingCountdown(remainingMs)}`
+        : t("globalReadOnly.topbarWriteEnabled");
   const tooltip = state === "policy"
     ? t("globalReadOnly.topbarPolicyTooltip", { value0: status.policySource || "Organization Policy" })
     : state === "locked"
@@ -67,8 +97,15 @@ export interface GlobalReadOnlyUnlockDialogProps {
   busy?: boolean;
   error?: string;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: (durationMinutes?: number) => void;
 }
+
+const UNLOCK_DURATION_OPTIONS: ReadonlyArray<{ value: number | "session"; key: "globalReadOnly.duration5m" | "globalReadOnly.duration15m" | "globalReadOnly.duration30m" | "globalReadOnly.durationSession" }> = [
+  { value: 5, key: "globalReadOnly.duration5m" },
+  { value: 15, key: "globalReadOnly.duration15m" },
+  { value: 30, key: "globalReadOnly.duration30m" },
+  { value: "session", key: "globalReadOnly.durationSession" },
+];
 
 export function GlobalReadOnlyUnlockDialog({
   environment,
@@ -80,6 +117,7 @@ export function GlobalReadOnlyUnlockDialog({
   const { t } = useI18n();
   const titleId = useId();
   const isProd = environment === "production";
+  const [duration, setDuration] = useState<number | "session">(isProd ? 5 : 15);
 
   return (
     <ModalSurface
@@ -122,6 +160,22 @@ export function GlobalReadOnlyUnlockDialog({
             </li>
           </ul>
 
+          <fieldset className="global-readonly-duration" disabled={busy}>
+            <legend>{t("globalReadOnly.unlockDurationLabel")}</legend>
+            <div className="global-readonly-duration-options">
+              {UNLOCK_DURATION_OPTIONS.map((option) => (
+                <button
+                  key={String(option.value)}
+                  type="button"
+                  aria-pressed={duration === option.value}
+                  onClick={() => setDuration(option.value)}
+                >
+                  {t(option.key)}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
           {isProd ? (
             <div className="global-readonly-banner" role="alert">
               <ActionIcon name="warning" />
@@ -144,7 +198,7 @@ export function GlobalReadOnlyUnlockDialog({
               type="button"
               className={isProd ? "ds-danger" : "ds-primary"}
               disabled={busy}
-              onClick={onConfirm}
+              onClick={() => onConfirm(duration === "session" ? undefined : duration)}
             >
               {busy ? t("globalReadOnly.unlocking") : t("globalReadOnly.unlockDialogConfirm")}
             </button>

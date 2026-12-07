@@ -1604,6 +1604,9 @@ mod tests {
                 enums: Vec::new(),
                 programs: Vec::new(),
                 dependencies: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         snapshot.canonicalize().unwrap();

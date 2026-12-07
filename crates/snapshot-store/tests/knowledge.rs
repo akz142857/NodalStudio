@@ -26,6 +26,9 @@ fn snapshot(source: Uuid) -> DatabaseSnapshot {
             ],
             views: vec![],
             enums: vec![],
+            sequences: Vec::new(),
+            custom_types: Vec::new(),
+            extensions: Vec::new(),
         }],
     );
     s.canonicalize().unwrap();
@@ -1009,6 +1012,9 @@ async fn dotted_schema_independent_objects_are_unavailable_and_cannot_be_confirm
             key: enumeration.clone(),
             values: vec!["ok".into()],
         }],
+        sequences: Vec::new(),
+        custom_types: Vec::new(),
+        extensions: Vec::new(),
     });
     s.canonicalize().unwrap();
     store.save_snapshot(&s).await.unwrap();

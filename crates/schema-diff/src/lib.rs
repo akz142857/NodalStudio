@@ -826,6 +826,9 @@ mod tests {
                 tables: vec![table],
                 views: Vec::new(),
                 enums: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         )
     }
@@ -1060,6 +1063,9 @@ mod tests {
                     key: ObjectKey::new(ObjectKind::Enum, "public", "status"),
                     values: vec!["draft".into(), "paid".into()],
                 }],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         let mut after = before.clone();

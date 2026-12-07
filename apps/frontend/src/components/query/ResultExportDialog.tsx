@@ -1,18 +1,20 @@
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { useEffect, useRef, useState } from "react";
-import type { NodalStudioPlatform, QueryExecutionResult, QueryExportInput } from "../../platform/types";
+import type { DatabaseType, NodalStudioPlatform, QueryExecutionResult, QueryExportInput } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
 import { incompleteCell } from "./result-profile";
 
 
 
-export function ResultExportDialog({ result, selected, platform, currentTablePage, onClose }: { result: QueryExecutionResult; selected: number[]; platform: NodalStudioPlatform; currentTablePage?: boolean; onClose: () => void }) {
+export function ResultExportDialog({ result, selected, platform, dialect, tableName, currentTablePage, onClose }: { result: QueryExecutionResult; selected: number[]; platform: NodalStudioPlatform; dialect?: DatabaseType; tableName?: string; currentTablePage?: boolean; onClose: () => void }) {
   const { t: bt, formatNumber, locale } = useI18n();
   const formats = [
   { value: "csv", name: "CSV", description: bt("business.spreadsheetText"), extension: ".csv" },
   { value: "json", name: "JSON", description: bt("business.structuredData"), extension: ".json" },
   { value: "xlsx", name: "Excel", description: bt("business.excelWorkbook"), extension: ".xlsx" },
+  { value: "sql", name: "SQL", description: bt("resultExport.sqlInsertDesc"), extension: ".sql" },
+  { value: "markdown", name: "Markdown", description: bt("resultExport.markdownDesc"), extension: ".md" },
 ] as const;
   const dialog = useRef<HTMLDialogElement>(null);
   const [format, setFormat] = useState<QueryExportInput["format"]>("csv");
@@ -34,7 +36,7 @@ export function ResultExportDialog({ result, selected, platform, currentTablePag
     if (busy || (incomplete && !acknowledged)) return;
     setBusy(true); setMessage(""); setSaved(false); setFailed(false);
     try {
-      const path = await platform.exportQueryResult({ result, format, locale, selectedRows: scope === "all" ? null : selected, protectFormulas: protect });
+      const path = await platform.exportQueryResult({ result, format, locale, selectedRows: scope === "all" ? null : selected, protectFormulas: protect, tableName, dialect });
       setSaved(Boolean(path)); setMessage(path ? bt("business.savedRowsTo", { value0: indices.length, value1: path }) : bt("business.saveCancelledNoFileWasWritten"));
     } catch (error) { setFailed(true); setMessage(bt("business.exportFailed", { value0: error instanceof Error ? error.message : String(error) })); }
     finally { setBusy(false); }
@@ -52,7 +54,7 @@ export function ResultExportDialog({ result, selected, platform, currentTablePag
     <p className="result-export-scope"><ActionIcon name="info" /><span><strong>{bt("resultExport.scope", { count: formatNumber(indices.length), total: formatNumber(result.rows.length) })}</strong> {bt(currentTablePage ? "tableData.currentPage" : "business.allLoadedPages")}<br />{bt("business.thisDoesNotRunSQLAgainOrExportThe")}</span></p>
     {result.truncated ? <p className="result-warning">{bt("business.resultLimitReachedThisExportDoesNotContainEvery")}</p> : null}
     {incomplete ? <div className="result-warning"><p>{incomplete} {bt("business.cellsContainTruncatedValuesOrBinaryDataThatWas")}</p><label className="result-check"><input type="checkbox" checked={acknowledged} disabled={busy} onChange={(e) => setAcknowledged(e.target.checked)} />{bt("business.exportTheseIncompleteValues")}</label></div> : null}
-    <details className="result-format-details"><summary>{bt("business.formatDetails")}</summary><p>{format === "csv" ? bt("business.uTF8WithBOMAndHeadersNULLUnquotedN") : format === "json" ? bt("business.columnOrderAndDuplicateNamesArePreservedNULLRemains") : bt("business.includesResultsAndExportInfoSheetsNULLCellsAre")}</p></details>
+    <details className="result-format-details"><summary>{bt("business.formatDetails")}</summary><p>{format === "csv" ? bt("business.uTF8WithBOMAndHeadersNULLUnquotedN") : format === "json" ? bt("business.columnOrderAndDuplicateNamesArePreservedNULLRemains") : format === "xlsx" ? bt("business.includesResultsAndExportInfoSheetsNULLCellsAre") : format === "sql" ? bt("resultExport.sqlInsertDetails") : bt("resultExport.markdownDetails")}</p></details>
     {message ? <p role={failed ? "alert" : "status"} className="result-export-message">{message}</p> : null}
     <footer><Button type="button" disabled={busy} onClick={onClose}>{saved ? bt("business.done") : bt("business.cancel")}</Button><Button type="button" className="result-primary" disabled={busy || Boolean(incomplete && !acknowledged)} onClick={() => void save()}>{busy ? bt("business.exporting") : bt("business.export")}</Button></footer>
   </dialog>;

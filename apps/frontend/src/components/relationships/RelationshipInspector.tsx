@@ -2,10 +2,11 @@ import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n } from "../../i18n";
 import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import type { LogicalRelationship } from "../../platform";
+import type { DatabaseType, LogicalRelationship } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
 import { appUiScale } from "../popup-layout";
 import { RelationshipEndpoints } from "./RelationshipPresentation";
+import { buildRelationshipJoinSql } from "./relationship-join-sql";
 import { relationshipCardinalityLabel, relationshipStatusLabels } from "./relationship-labels";
 import "./relationships.css";
 import type { FieldEdge } from "../../graph/schema-graph";
@@ -14,8 +15,10 @@ import { clampRelationshipPanelPosition, floatingRelationshipPanelPosition } fro
 interface RelationshipInspectorProps {
   edge: FieldEdge;
   logicalRelationship?: LogicalRelationship;
+  dialect?: DatabaseType;
   readOnly?: boolean;
   anchor: { x: number; y: number };
+  onOpenJoinSql?: (sql: string, title: string) => void;
   onEditLogical: () => void;
   onToggleLogical: () => void;
   onDeleteLogical: () => void;
@@ -28,8 +31,10 @@ interface RelationshipInspectorProps {
 export function RelationshipInspector({
   edge,
   logicalRelationship,
+  dialect = "postgreSql",
   readOnly = false,
   anchor,
+  onOpenJoinSql,
   onEditLogical,
   onToggleLogical,
   onDeleteLogical,
@@ -43,6 +48,7 @@ export function RelationshipInspector({
   const [position, setPosition] = useState({ left: 12, top: 12 });
   const [positioned, setPositioned] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [joinCopied, setJoinCopied] = useState(false);
   const manualPosition = useRef<{ edgeId: string; left: number; top: number } | undefined>(undefined);
   const drag = useRef<{ edgeId: string; pointerId: number; offsetX: number; offsetY: number } | undefined>(undefined);
   const measurePanel = useCallback(() => {
@@ -95,6 +101,19 @@ export function RelationshipInspector({
 
   const data = edge.data;
   if (!data) return null;
+  const sourceEndpoint = logicalRelationship?.source ?? { schema: "", table: edge.source, columns: [data.sourceColumn] };
+  const targetEndpoint = logicalRelationship?.target ?? { schema: "", table: edge.target, columns: [data.targetColumn] };
+  const joinSql = buildRelationshipJoinSql({
+    sourceSchema: sourceEndpoint.schema || undefined,
+    sourceTable: sourceEndpoint.table,
+    sourceColumns: sourceEndpoint.columns,
+    targetSchema: targetEndpoint.schema || undefined,
+    targetTable: targetEndpoint.table,
+    targetColumns: targetEndpoint.columns,
+    nullable: data.sourceNullable,
+    dialect,
+  });
+  const joinTitle = `${sourceEndpoint.table.split(".").at(-1) ?? sourceEndpoint.table} ⋈ ${targetEndpoint.table.split(".").at(-1) ?? targetEndpoint.table}`;
   const kindLabel = data.relationshipKind === "physical"
     ? bt("business.physicalFK")
     : data.relationshipKind === "logical"
@@ -141,6 +160,31 @@ export function RelationshipInspector({
       </dl>
       {data.note ? <p>{data.note}</p> : null}
       {data.evidence?.length ? <ul>{data.evidence.map((item) => <li key={item}>{item}</li>)}</ul> : null}
+      <div className="relationship-actions">
+        {onOpenJoinSql ? (
+          <button
+            type="button"
+            className="ds-primary"
+            onClick={() => {
+              onOpenJoinSql(joinSql, joinTitle);
+              onClose();
+            }}
+          >
+            {bt("relationships.openJoinSql")}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => {
+            void navigator.clipboard.writeText(joinSql).then(() => {
+              setJoinCopied(true);
+              window.setTimeout(() => setJoinCopied(false), 1600);
+            });
+          }}
+        >
+          {joinCopied ? bt("relationships.joinSqlCopied") : bt("relationships.copyJoinSql")}
+        </button>
+      </div>
       {data.relationshipKind === "physical" ? <p className="relationship-fact-note">{bt("business.databaseConstraintReadOnly")}</p> : null}
       {data.relationshipKind === "logical" && !readOnly ? <div className="relationship-actions"><button type="button" className="ds-primary" title={bt("business.youCanAlsoDoubleClickTheRelationshipLine")} onClick={onEditLogical}>{bt("business.editDetailDetail")}</button><button type="button" onClick={onToggleLogical}>{data.relationshipStatus === "disabled" ? bt("business.enable") : bt("business.disable")}</button><button type="button" className="danger" title={bt("business.deleteOrBackspaceAlsoRemovesTheSelectedLogicalRelationship")} onClick={onDeleteLogical}>{bt("business.deleteDetailDetail")}</button></div> : null}
       {data.relationshipKind === "inferred" ? <p className="relationship-fact-note">{bt("business.namingSuggestionBusinessMeaningAndStoredDataHaveNot")}</p> : null}

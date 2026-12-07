@@ -15,6 +15,8 @@ pub enum Format {
     Csv,
     Json,
     Xlsx,
+    Sql,
+    Markdown,
 }
 impl Format {
     fn extension(self) -> &'static str {
@@ -22,6 +24,8 @@ impl Format {
             Self::Csv => "csv",
             Self::Json => "json",
             Self::Xlsx => "xlsx",
+            Self::Sql => "sql",
+            Self::Markdown => "md",
         }
     }
 }
@@ -32,6 +36,10 @@ pub struct Input {
     format: Format,
     selected_rows: Option<Vec<usize>>,
     protect_formulas: bool,
+    #[serde(default)]
+    table_name: Option<String>,
+    #[serde(default)]
+    dialect: Option<String>,
 }
 fn cell_text(cell: &QueryCell) -> String {
     match cell {
@@ -227,6 +235,112 @@ fn xlsx(
     }
     Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
 }
+fn quote_sql_ident(name: &str, is_mysql: bool) -> String {
+    if is_mysql {
+        format!("`{}`", name.replace('`', "``"))
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn sql_cell_literal(cell: &QueryCell) -> String {
+    match cell {
+        QueryCell::Null | QueryCell::Binary { .. } => "NULL".into(),
+        QueryCell::Boolean { value } => {
+            if *value {
+                "TRUE".into()
+            } else {
+                "FALSE".into()
+            }
+        }
+        QueryCell::Number { value } => value.to_string(),
+        QueryCell::Text { value, .. } => format!("'{}'", value.replace('\'', "''")),
+        QueryCell::Json { value, raw, .. } => {
+            let text = raw.clone().unwrap_or_else(|| value.to_string());
+            format!("'{}'", text.replace('\'', "''"))
+        }
+    }
+}
+
+fn sql_insert_export(
+    result: &QueryExecutionResult,
+    rows: &[usize],
+    table_name: Option<&str>,
+    dialect: Option<&str>,
+) -> Vec<u8> {
+    let is_mysql = matches!(dialect, Some("mySql" | "mysql"));
+    let table_raw = table_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("exported_rows");
+    let qualified_table = table_raw
+        .split('.')
+        .map(|part| quote_sql_ident(part, is_mysql))
+        .collect::<Vec<_>>()
+        .join(".");
+    let column_list = result
+        .columns
+        .iter()
+        .map(|c| quote_sql_ident(&c.name, is_mysql))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut out = String::new();
+    for i in rows {
+        let values = result.rows[*i]
+            .iter()
+            .map(sql_cell_literal)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "INSERT INTO {qualified_table} ({column_list}) VALUES ({values});"
+        )
+        .expect("writing to a String");
+    }
+    out.into_bytes()
+}
+
+fn markdown_cell(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+fn markdown_table_export(result: &QueryExecutionResult, rows: &[usize]) -> Vec<u8> {
+    let mut out = String::new();
+    let headers = result
+        .columns
+        .iter()
+        .map(|c| markdown_cell(&c.name))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let separator = result
+        .columns
+        .iter()
+        .map(|_| "---")
+        .collect::<Vec<_>>()
+        .join(" | ");
+    writeln!(out, "| {headers} |").expect("writing to a String");
+    writeln!(out, "| {separator} |").expect("writing to a String");
+    for i in rows {
+        let cells = result.rows[*i]
+            .iter()
+            .map(|c| {
+                if matches!(c, QueryCell::Null) {
+                    "NULL".into()
+                } else {
+                    markdown_cell(&cell_text(c))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        writeln!(out, "| {cells} |").expect("writing to a String");
+    }
+    out.into_bytes()
+}
+
 pub fn generate(input: &Input) -> Result<Vec<u8>, String> {
     let r = &input.result;
     if r.columns.is_empty()
@@ -316,6 +430,13 @@ pub fn generate(input: &Input) -> Result<Vec<u8>, String> {
             csv.into_bytes()
         }
         Format::Xlsx => xlsx(r, &rows, &metadata)?,
+        Format::Sql => sql_insert_export(
+            r,
+            &rows,
+            input.table_name.as_deref(),
+            input.dialect.as_deref(),
+        ),
+        Format::Markdown => markdown_table_export(r, &rows),
     };
     if bytes.len() > 128 * 1024 * 1024 {
         return Err("Generated export exceeds 128 MB. Reduce the result size.".into());
@@ -428,6 +549,8 @@ mod tests {
             format,
             selected_rows: None,
             protect_formulas: true,
+            table_name: None,
+            dialect: None,
             result: QueryExecutionResult {
                 query_id: uuid::Uuid::nil(),
                 columns: [
@@ -549,5 +672,26 @@ mod tests {
             truncated: false,
         };
         assert!(generate(&input).unwrap_err().contains("32,767"));
+    }
+
+    #[test]
+    fn generates_sql_inserts_and_markdown_tables() {
+        let mut sql_input = fixture(Format::Sql);
+        sql_input.table_name = Some("public.orders".into());
+        sql_input.dialect = Some("postgreSql".into());
+        let sql_text = String::from_utf8(generate(&sql_input).unwrap()).unwrap();
+        assert!(sql_text.contains("INSERT INTO \"public\".\"orders\""));
+        assert!(sql_text.contains("NULL"));
+
+        let mut mysql_input = fixture(Format::Sql);
+        mysql_input.table_name = Some("orders".into());
+        mysql_input.dialect = Some("mySql".into());
+        let mysql_text = String::from_utf8(generate(&mysql_input).unwrap()).unwrap();
+        assert!(mysql_text.contains("INSERT INTO `orders`"));
+
+        let md_text = String::from_utf8(generate(&fixture(Format::Markdown)).unwrap()).unwrap();
+        assert!(md_text.starts_with("| duplicate | duplicate |"));
+        assert!(md_text.contains("| --- | --- |"));
+        assert!(md_text.contains("<br>"));
     }
 }

@@ -1,5 +1,11 @@
 import { seedCanvasGeometry } from "./canvas-geometry";
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
+import {
+  crowsFootMarkerId,
+  resolveCrowsFootTone,
+  resolveLogicalCrowsFoot,
+  resolvePhysicalCrowsFoot,
+} from "./crows-foot-notation";
 import { comparisonTables, type ChangeStatus } from "./schema-comparison";
 export type { ChangeStatus } from "./schema-comparison";
 import type {
@@ -45,6 +51,7 @@ export interface FieldEdgeData extends Record<string, unknown> {
   snapshotSide?: "before" | "after";
   comparisonOffset?: number;
   edgeStyle?: "orthogonal" | "curved";
+  sourceNullable?: boolean;
   relationshipKind: "physical" | "logical" | "inferred";
   relationshipId?: string;
   relationshipStatus?: LogicalRelationshipStatus;
@@ -86,6 +93,8 @@ export interface SchemaGraphOptions {
   includeInvalidLogicalRelationships?: boolean;
   showRelationshipLabels?: boolean;
   edgeStyle?: "orthogonal" | "curved";
+  edgeNotation?: "arrow" | "crowsFoot";
+  markerIdPrefix?: string;
   fieldLevelEdges?: boolean;
   showCardinality?: boolean;
   showReferentialActions?: boolean;
@@ -279,6 +288,17 @@ export function buildSchemaGraph(
         foreignKey.columns.flatMap((sourceColumn, columnIndex) => {
           const targetColumn = foreignKey.referencedColumns[columnIndex];
           if (!targetColumn) return [];
+          const colDef = table.columns.find((c) => c.name === sourceColumn);
+          const sourceNullable = colDef?.nullable ?? false;
+          const pkCols = table.primaryKey?.columns ?? [];
+          const sourceUnique =
+            (pkCols.length === foreignKey.columns.length && foreignKey.columns.every((c) => pkCols.includes(c)))
+            || table.indexes.some((idx) => idx.unique && idx.columns.length === foreignKey.columns.length && foreignKey.columns.every((c) => idx.columns.includes(c)));
+          const strokeColor = relationColor(changeStatus, options.colorBlindPalette);
+          const cf = options.edgeNotation === "crowsFoot"
+            ? resolvePhysicalCrowsFoot({ sourceNullable, sourceUnique })
+            : undefined;
+          const tone = cf ? resolveCrowsFootTone(strokeColor) : undefined;
           return [{
             id: `${schema}.${table.key.name}.${foreignKey.name}.${columnIndex}${snapshotSide ? `.${snapshotSide}` : ""}`,
             source: tableNodeId(schema, table.key.name),
@@ -289,9 +309,10 @@ export function buildSchemaGraph(
             label: changeStatus ? `${changeMarker(changeStatus)} ${changeStatus} · ${snapshotSide === "before" ? "Before" : "After"} · ${relationshipLabel({ ...options, showRelationshipLabels: true }, foreignKey.name, sourceColumn, foreignKey.referencedTable, targetColumn, foreignKey.onDelete, foreignKey.onUpdate)}`
               : relationshipLabel(options, foreignKey.name, sourceColumn, foreignKey.referencedTable, targetColumn, foreignKey.onDelete, foreignKey.onUpdate),
             className: changeStatus ? `comparison-edge comparison-edge-${changeStatus}` : undefined,
-            markerEnd: { type: MarkerType.ArrowClosed, color: relationColor(changeStatus, options.colorBlindPalette) },
-            style: { stroke: relationColor(changeStatus, options.colorBlindPalette), strokeDasharray: changeStatus === "deleted" ? "8 5" : changeStatus === "modified" ? "3 3" : undefined, strokeWidth: options.highContrastRelations ? 3 : 1.8, opacity: relationshipOpacity(highlightedRelationshipIds, tableNodeId(schema, table.key.name), tableNodeId(foreignKey.referencedSchema, foreignKey.referencedTable)) },
-            labelStyle: { fill: relationColor(changeStatus, options.colorBlindPalette), fontSize: 9, fontWeight: 600 },
+            markerStart: cf && tone ? crowsFootMarkerId(tone, cf.start, options.markerIdPrefix) : undefined,
+            markerEnd: cf && tone ? crowsFootMarkerId(tone, cf.end, options.markerIdPrefix) : { type: MarkerType.ArrowClosed, color: strokeColor },
+            style: { stroke: strokeColor, strokeDasharray: changeStatus === "deleted" ? "8 5" : changeStatus === "modified" ? "3 3" : undefined, strokeWidth: options.highContrastRelations ? 3 : 1.8, opacity: relationshipOpacity(highlightedRelationshipIds, tableNodeId(schema, table.key.name), tableNodeId(foreignKey.referencedSchema, foreignKey.referencedTable)) },
+            labelStyle: { fill: strokeColor, fontSize: 9, fontWeight: 600 },
             labelBgStyle: { fill: "var(--ds-accent-soft)", fillOpacity: 0.94 },
             labelBgPadding: [4, 2] as [number, number],
             labelBgBorderRadius: 3,
@@ -303,6 +324,7 @@ export function buildSchemaGraph(
               snapshotSide,
               comparisonOffset: replaced ? -12 : changeStatus === "modified" ? 12 : 0,
               edgeStyle: options.edgeStyle,
+              sourceNullable,
               constraintName: foreignKey.name,
               sourceColumn,
               targetColumn,
@@ -342,6 +364,11 @@ export function buildSchemaGraph(
             || relationship.status === "orphaned"
             || relationship.status === "conflicted"
             || relationship.status === "supersededByPhysical";
+          const logicalColor = invalid ? "var(--ds-relation-muted)" : "var(--ds-relation-logical)";
+          const logicalCf = options.edgeNotation === "crowsFoot"
+            ? resolveLogicalCrowsFoot(relationship.cardinality)
+            : undefined;
+          const logicalTone = logicalCf ? resolveCrowsFootTone(logicalColor) : undefined;
           return [{
             id: `logical.${relationship.id}.${columnIndex}`,
             source: sourceId,
@@ -350,9 +377,10 @@ export function buildSchemaGraph(
             targetHandle: options.fieldLevelEdges === false ? "table-target-left" : fieldHandleId("target", targetColumn, "left"),
             type: options.edgeStyle === "curved" ? "default" : "smoothstep",
             label: logicalRelationshipLabel(options, relationship.name, relationship.cardinality),
-            markerEnd: { type: MarkerType.ArrowClosed, color: invalid ? "var(--ds-relation-muted)" : "var(--ds-relation-logical)" },
+            markerStart: logicalCf && logicalTone ? crowsFootMarkerId(logicalTone, logicalCf.start, options.markerIdPrefix) : undefined,
+            markerEnd: logicalCf && logicalTone ? crowsFootMarkerId(logicalTone, logicalCf.end, options.markerIdPrefix) : { type: MarkerType.ArrowClosed, color: logicalColor },
             style: {
-              stroke: invalid ? "var(--ds-relation-muted)" : "var(--ds-relation-logical)",
+              stroke: logicalColor,
               strokeWidth: options.highContrastRelations ? 3 : 2,
               strokeDasharray: invalid ? "3 5" : "8 5",
               opacity: relationshipOpacity(highlightedRelationshipIds, sourceId, targetId),
@@ -388,7 +416,10 @@ export function buildSchemaGraph(
   const availableInferredRelationships = inferredRelationships.filter((relationship) =>
     !physicalKeys.has(relationship.relationshipKey) && !logicalKeys.has(relationship.relationshipKey));
   const inferredEdges: FieldEdge[] = options.includeInferredRelationships
-    ? availableInferredRelationships.map((relationship) => ({
+    ? availableInferredRelationships.map((relationship) => {
+        const inferredColor = options.colorBlindPalette ? "var(--ds-relation-accessible-orange)" : "var(--ds-relation-inferred)";
+        const inferredTone = options.edgeNotation === "crowsFoot" ? resolveCrowsFootTone(inferredColor) : undefined;
+        return {
         id: `inferred.${relationship.sourceId}.${relationship.column}.${relationship.targetId}`,
         source: relationship.sourceId,
         target: relationship.targetId,
@@ -398,8 +429,9 @@ export function buildSchemaGraph(
         label: options.showRelationshipLabels
           ? `? ${relationship.column} → ${relationship.referencedColumn}`
           : undefined,
-        markerEnd: { type: MarkerType.ArrowClosed, color: options.colorBlindPalette ? "var(--ds-relation-accessible-orange)" : "var(--ds-relation-inferred)" },
-        style: { stroke: options.colorBlindPalette ? "var(--ds-relation-accessible-orange)" : "var(--ds-relation-inferred)", strokeWidth: options.highContrastRelations ? 2.6 : 1.4, strokeDasharray: "6 4", opacity: relationshipOpacity(highlightedRelationshipIds, relationship.sourceId, relationship.targetId) },
+        markerStart: inferredTone ? crowsFootMarkerId(inferredTone, "zeroMany", options.markerIdPrefix) : undefined,
+        markerEnd: inferredTone ? crowsFootMarkerId(inferredTone, "zeroOne", options.markerIdPrefix) : { type: MarkerType.ArrowClosed, color: inferredColor },
+        style: { stroke: inferredColor, strokeWidth: options.highContrastRelations ? 2.6 : 1.4, strokeDasharray: "6 4", opacity: relationshipOpacity(highlightedRelationshipIds, relationship.sourceId, relationship.targetId) },
         labelStyle: { fill: "var(--ds-relation-inferred)", fontSize: 8 },
         labelBgStyle: { fill: "var(--ds-warning-soft)", fillOpacity: 0.94 },
         labelBgPadding: [3, 2] as [number, number],
@@ -414,7 +446,8 @@ export function buildSchemaGraph(
           confidence: relationship.confidence,
           evidence: relationship.evidence,
         },
-      }))
+      };
+      })
     : [];
 
   return {

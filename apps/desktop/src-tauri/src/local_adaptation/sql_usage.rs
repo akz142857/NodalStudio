@@ -402,6 +402,9 @@ mod tests {
                 enums: vec![],
                 programs: vec![],
                 dependencies: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         )
     }

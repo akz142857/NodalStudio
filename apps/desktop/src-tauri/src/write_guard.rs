@@ -1,10 +1,7 @@
 //! Unified backend write guard, process-scoped global database read-only gate,
 //! and purely local write-audit helpers.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use schema_model::{ConnectionEnvironment, DataSourceProfile, DatabaseType};
@@ -29,27 +26,67 @@ pub const WRITE_IN_PROGRESS_MESSAGE: &str = "Another write operation is already 
 
 pub const DEFAULT_STATEMENT_PREVIEW_MAX_CHARS: usize = 2_000;
 
+#[derive(Debug, Clone, Copy)]
+struct GlobalReadOnlyInner {
+    locked: bool,
+    unlock_expires_at: Option<DateTime<Utc>>,
+}
+
 /// Process-scoped in-memory global database read-only gate.
 ///
 /// Production startup initializes this to `true` (locked) and never persists an
 /// unlocked state to disk, so every restart automatically returns to global
-/// read-only mode.
+/// read-only mode. Supports optional timed unlock that automatically re-locks
+/// once the expiration timestamp passes.
 #[derive(Clone, Debug)]
-pub(crate) struct GlobalReadOnlyState(Arc<AtomicBool>);
+pub(crate) struct GlobalReadOnlyState(Arc<Mutex<GlobalReadOnlyInner>>);
 
 impl GlobalReadOnlyState {
     #[must_use]
     pub(crate) fn new(locked: bool) -> Self {
-        Self(Arc::new(AtomicBool::new(locked)))
+        Self(Arc::new(Mutex::new(GlobalReadOnlyInner {
+            locked,
+            unlock_expires_at: None,
+        })))
+    }
+
+    fn read_snapshot(&self) -> GlobalReadOnlyInner {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.locked
+            && guard
+                .unlock_expires_at
+                .is_some_and(|expires| expires <= Utc::now())
+        {
+            guard.locked = true;
+            guard.unlock_expires_at = None;
+        }
+        *guard
     }
 
     #[must_use]
     pub(crate) fn is_locked(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.read_snapshot().locked
+    }
+
+    #[must_use]
+    pub(crate) fn unlock_expires_at(&self) -> Option<DateTime<Utc>> {
+        self.read_snapshot().unlock_expires_at
     }
 
     pub(crate) fn set_locked(&self, locked: bool) {
-        self.0.store(locked, Ordering::SeqCst);
+        self.set_state(locked, None);
+    }
+
+    pub(crate) fn set_state(&self, locked: bool, unlock_expires_at: Option<DateTime<Utc>>) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.locked = locked;
+        guard.unlock_expires_at = if locked { None } else { unlock_expires_at };
     }
 }
 
@@ -59,6 +96,8 @@ pub struct GlobalReadOnlyStatus {
     pub enabled: bool,
     pub enforced_by_policy: bool,
     pub policy_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +128,8 @@ impl GlobalWriteBlockReason {
 #[serde(rename_all = "camelCase")]
 pub struct SetGlobalReadOnlyInput {
     pub enabled: bool,
+    #[serde(default)]
+    pub duration_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -142,18 +183,29 @@ pub(crate) async fn current_global_read_only_status(
             enabled: true,
             enforced_by_policy: true,
             policy_source: Some(policy.source),
+            unlock_expires_at: None,
         });
     }
     Ok(GlobalReadOnlyStatus {
         enabled: state.global_read_only.is_locked(),
         enforced_by_policy: false,
         policy_source: None,
+        unlock_expires_at: state.global_read_only.unlock_expires_at(),
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn set_global_read_only_state(
     state: &AppState,
     enabled: bool,
+) -> Result<GlobalReadOnlyStatus, String> {
+    set_global_read_only_state_with_duration(state, enabled, None).await
+}
+
+pub(crate) async fn set_global_read_only_state_with_duration(
+    state: &AppState,
+    enabled: bool,
+    duration_minutes: Option<u32>,
 ) -> Result<GlobalReadOnlyStatus, String> {
     let policy = active_organization_policy(&state.store).await?;
     if policy.force_database_read_only {
@@ -165,13 +217,23 @@ pub(crate) async fn set_global_read_only_state(
             enabled: true,
             enforced_by_policy: true,
             policy_source: Some(policy.source),
+            unlock_expires_at: None,
         });
     }
-    state.global_read_only.set_locked(enabled);
+    let unlock_expires_at = if enabled {
+        None
+    } else {
+        duration_minutes.map(|mins| {
+            let bounded = i64::from(mins.clamp(1, 480));
+            Utc::now() + chrono::Duration::minutes(bounded)
+        })
+    };
+    state.global_read_only.set_state(enabled, unlock_expires_at);
     Ok(GlobalReadOnlyStatus {
         enabled,
         enforced_by_policy: false,
         policy_source: None,
+        unlock_expires_at,
     })
 }
 
@@ -356,7 +418,7 @@ pub async fn set_global_database_read_only(
     input: SetGlobalReadOnlyInput,
     state: State<'_, AppState>,
 ) -> Result<GlobalReadOnlyStatus, String> {
-    set_global_read_only_state(&state, input.enabled).await
+    set_global_read_only_state_with_duration(&state, input.enabled, input.duration_minutes).await
 }
 
 #[derive(Deserialize)]
@@ -738,5 +800,25 @@ mod tests {
                 .unwrap_err(),
             READ_ONLY_LOCK_MESSAGE
         );
+    }
+
+    #[tokio::test]
+    async fn timed_global_unlock_automatically_relocks_after_expiry() {
+        let state = test_state(None, true).await;
+        let unlocked = set_global_read_only_state_with_duration(&state, false, Some(5))
+            .await
+            .unwrap();
+        assert!(!unlocked.enabled);
+        assert!(unlocked.unlock_expires_at.is_some());
+        assert!(!state.global_read_only.is_locked());
+
+        // Simulate expired timestamp; gate must auto-relock on next read.
+        state
+            .global_read_only
+            .set_state(false, Some(Utc::now() - chrono::Duration::seconds(1)));
+        let status = current_global_read_only_status(&state).await.unwrap();
+        assert!(status.enabled);
+        assert!(status.unlock_expires_at.is_none());
+        assert!(ensure_global_write_allowed(&state).await.is_err());
     }
 }

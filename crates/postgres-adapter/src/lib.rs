@@ -4,10 +4,11 @@ mod programs;
 use std::time::Duration;
 
 use schema_model::{
-    ColumnDefinition, ConstraintDefinition, ConstraintType, DatabaseInfo, DatabaseSnapshot,
-    DatabaseType, EnumDefinition, ForeignKeyDefinition, IdentityKind, IndexDefinition, MatchType,
-    ObjectKey, ObjectKind, PrimaryKeyDefinition, ReferentialAction, SchemaDefinition,
-    TableDefinition, TableKind, ViewDefinition, ViewMetadata,
+    ColumnDefinition, ConstraintDefinition, ConstraintType, CustomTypeDefinition, DatabaseInfo,
+    DatabaseSnapshot, DatabaseType, EnumDefinition, ExtensionDefinition, ForeignKeyDefinition,
+    IdentityKind, IndexDefinition, MatchType, ObjectKey, ObjectKind, PrimaryKeyDefinition,
+    ReferentialAction, SchemaDefinition, SequenceDefinition, TableDefinition, TableKind,
+    ViewDefinition, ViewMetadata,
 };
 use sqlx::{
     PgPool, Row,
@@ -233,6 +234,9 @@ pub async fn inspect_schema(
     load_indexes(&mut connection, &mut schemas).await?;
     load_constraints(&mut connection, &mut schemas).await?;
     load_enums(&mut connection, &mut schemas).await?;
+    load_sequences(&mut connection, &mut schemas).await?;
+    load_custom_types(&mut connection, &mut schemas).await?;
+    load_extensions(&mut connection, &mut schemas).await?;
     programs::load(&mut connection, &mut schemas).await?;
 
     let mut snapshot = DatabaseSnapshot::new(source_id, database, schemas);
@@ -699,6 +703,202 @@ async fn load_enums(
                 key: ObjectKey::new(ObjectKind::Enum, &schema_name, enum_name),
                 values: row.try_get("values")?,
             });
+    }
+    Ok(())
+}
+
+async fn load_sequences(
+    connection: &mut sqlx::PgConnection,
+    schemas: &mut [SchemaDefinition],
+) -> Result<(), PostgresAdapterError> {
+    let rows = sqlx::query(
+        r"
+        SELECT
+            ns.nspname AS schema_name,
+            cls.relname AS sequence_name,
+            format_type(seq.seqtypid, NULL) AS data_type,
+            seq.seqstart AS start_value,
+            seq.seqmin AS min_value,
+            seq.seqmax AS max_value,
+            seq.seqincrement AS increment_by,
+            seq.seqcycle AS cycle,
+            seq.seqcache AS cache_size,
+            pg_get_userbyid(cls.relowner) AS owner,
+            obj_description(cls.oid, 'pg_class') AS comment,
+            (
+                SELECT owner_ns.nspname || '.' || owner_cls.relname || '.' || owner_att.attname
+                FROM pg_depend dep
+                JOIN pg_class owner_cls ON owner_cls.oid = dep.refobjid
+                JOIN pg_namespace owner_ns ON owner_ns.oid = owner_cls.relnamespace
+                JOIN pg_attribute owner_att
+                  ON owner_att.attrelid = dep.refobjid
+                 AND owner_att.attnum = dep.refobjsubid
+                WHERE dep.classid = 'pg_class'::regclass
+                  AND dep.objid = cls.oid
+                  AND dep.deptype IN ('a', 'i')
+                LIMIT 1
+            ) AS owned_by
+        FROM pg_sequence seq
+        JOIN pg_class cls ON cls.oid = seq.seqrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        WHERE cls.relkind = 'S'
+          AND ns.nspname <> 'information_schema'
+          AND ns.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+        ORDER BY ns.nspname, cls.relname
+        ",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+
+    for row in rows {
+        let schema_name: String = row.try_get("schema_name")?;
+        let sequence_name: String = row.try_get("sequence_name")?;
+        find_schema_mut(schemas, &schema_name)?
+            .sequences
+            .push(SequenceDefinition {
+                key: ObjectKey::new(ObjectKind::Sequence, &schema_name, sequence_name),
+                data_type: row.try_get("data_type")?,
+                start_value: row.try_get("start_value")?,
+                min_value: row.try_get("min_value")?,
+                max_value: row.try_get("max_value")?,
+                increment_by: row.try_get("increment_by")?,
+                cycle: row.try_get("cycle")?,
+                cache_size: row.try_get("cache_size")?,
+                owned_by: row.try_get("owned_by")?,
+                owner: row.try_get("owner")?,
+                comment: row.try_get("comment")?,
+            });
+    }
+    Ok(())
+}
+
+async fn load_custom_types(
+    connection: &mut sqlx::PgConnection,
+    schemas: &mut [SchemaDefinition],
+) -> Result<(), PostgresAdapterError> {
+    let rows = sqlx::query(
+        r"
+        SELECT
+            ns.nspname AS schema_name,
+            t.typname AS type_name,
+            CASE t.typtype
+                WHEN 'c' THEN 'composite'
+                WHEN 'd' THEN 'domain'
+                WHEN 'r' THEN 'range'
+                WHEN 'm' THEN 'multirange'
+                ELSE 'base'
+            END AS type_kind,
+            pg_get_userbyid(t.typowner) AS owner,
+            obj_description(t.oid, 'pg_type') AS comment,
+            CASE
+                WHEN t.typtype = 'c' THEN (
+                    SELECT 'CREATE TYPE ' || quote_ident(ns.nspname) || '.' || quote_ident(t.typname)
+                        || E' AS (\n' || COALESCE(
+                            string_agg(
+                                '  ' || quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod),
+                                E',\n' ORDER BY a.attnum
+                            ),
+                            ''
+                        ) || E'\n);'
+                    FROM pg_attribute a
+                    WHERE a.attrelid = t.typrelid
+                      AND a.attnum > 0
+                      AND NOT a.attisdropped
+                )
+                WHEN t.typtype = 'd' THEN (
+                    'CREATE DOMAIN ' || quote_ident(ns.nspname) || '.' || quote_ident(t.typname)
+                    || ' AS ' || format_type(t.typbasetype, t.typtypmod)
+                    || CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END
+                    || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
+                    || COALESCE(
+                        (
+                            SELECT ' ' || string_agg(pg_get_constraintdef(c.oid), ' ' ORDER BY c.conname)
+                            FROM pg_constraint c
+                            WHERE c.contypid = t.oid
+                        ),
+                        ''
+                    )
+                    || ';'
+                )
+                WHEN t.typtype = 'r' THEN (
+                    SELECT 'CREATE TYPE ' || quote_ident(ns.nspname) || '.' || quote_ident(t.typname)
+                        || ' AS RANGE (subtype = ' || format_type(r.rngsubtype, NULL) || ');'
+                    FROM pg_range r
+                    WHERE r.rngtypid = t.oid
+                )
+                ELSE NULL
+            END AS definition
+        FROM pg_type t
+        JOIN pg_namespace ns ON ns.oid = t.typnamespace
+        LEFT JOIN pg_class rel ON rel.oid = t.typrelid
+        WHERE t.typtype IN ('c', 'd', 'r', 'm')
+          AND (t.typtype <> 'c' OR rel.relkind = 'c')
+          AND ns.nspname <> 'information_schema'
+          AND ns.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+        ORDER BY ns.nspname, t.typname
+        ",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+
+    for row in rows {
+        let schema_name: String = row.try_get("schema_name")?;
+        let type_name: String = row.try_get("type_name")?;
+        find_schema_mut(schemas, &schema_name)?
+            .custom_types
+            .push(CustomTypeDefinition {
+                key: ObjectKey::new(ObjectKind::CustomType, &schema_name, type_name),
+                type_kind: row.try_get("type_kind")?,
+                definition: row.try_get("definition")?,
+                owner: row.try_get("owner")?,
+                comment: row.try_get("comment")?,
+            });
+    }
+    Ok(())
+}
+
+async fn load_extensions(
+    connection: &mut sqlx::PgConnection,
+    schemas: &mut [SchemaDefinition],
+) -> Result<(), PostgresAdapterError> {
+    let rows = sqlx::query(
+        r"
+        SELECT
+            ns.nspname AS schema_name,
+            ext.extname AS extension_name,
+            ext.extversion AS version,
+            ext.extrelocatable AS relocatable,
+            obj_description(ext.oid, 'pg_extension') AS comment
+        FROM pg_extension ext
+        JOIN pg_namespace ns ON ns.oid = ext.extnamespace
+        ORDER BY ns.nspname, ext.extname
+        ",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+
+    for row in rows {
+        let schema_name: String = row.try_get("schema_name")?;
+        let extension_name: String = row.try_get("extension_name")?;
+        // Extensions installed into pg_catalog (like plpgsql) belong to a system schema;
+        // attach them to the matching user schema when present, or the first schema if needed.
+        let target_schema = if let Some(schema) = schemas.iter_mut().find(|s| s.name == schema_name)
+        {
+            schema
+        } else if let Some(public_schema) = schemas.iter_mut().find(|s| s.name == "public") {
+            public_schema
+        } else if let Some(first) = schemas.first_mut() {
+            first
+        } else {
+            continue;
+        };
+        let key_schema = target_schema.name.clone();
+        target_schema.extensions.push(ExtensionDefinition {
+            key: ObjectKey::new(ObjectKind::Extension, key_schema, extension_name),
+            version: row.try_get("version")?,
+            relocatable: row.try_get("relocatable")?,
+            comment: row.try_get("comment")?,
+        });
     }
     Ok(())
 }

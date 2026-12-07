@@ -1,11 +1,105 @@
 import type { Translate } from "../i18n";
-import type { DatabaseSnapshot, ObjectKey, ProgramDefinition, ViewDefinition, EnumDefinition } from "../platform/types";
-export type DocumentObject = ProgramDefinition | ViewDefinition | EnumDefinition;
-export function findDocumentObject(snapshot: DatabaseSnapshot | undefined, key: ObjectKey): DocumentObject | undefined {
+import type {
+  CustomTypeDefinition,
+  DatabaseSnapshot,
+  EnumDefinition,
+  ExtensionDefinition,
+  IndexDefinition,
+  ObjectKey,
+  ProgramDefinition,
+  SequenceDefinition,
+  ViewDefinition,
+} from "../platform/types";
+
+export interface SchemaIndexObject {
+  key: ObjectKey;
+  ownerName: string;
+  ownerKind: "table" | "view";
+  index: IndexDefinition;
+}
+
+export type DocumentObject =
+  | ProgramDefinition
+  | ViewDefinition
+  | EnumDefinition
+  | SequenceDefinition
+  | CustomTypeDefinition
+  | ExtensionDefinition
+  | SchemaIndexObject;
+
+export function formatSequenceDdl(seq: SequenceDefinition): string {
+  const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
+  const lines = [
+    `CREATE SEQUENCE ${quote(seq.key.schema)}.${quote(seq.key.name)}`,
+    `  AS ${seq.dataType}`,
+    `  INCREMENT BY ${seq.incrementBy}`,
+    `  MINVALUE ${seq.minValue}`,
+    `  MAXVALUE ${seq.maxValue}`,
+    `  START WITH ${seq.startValue}`,
+    `  CACHE ${seq.cacheSize}`,
+    `  ${seq.cycle ? "CYCLE" : "NO CYCLE"}`,
+  ];
+  if (seq.ownedBy) {
+    lines.push(`  OWNED BY ${seq.ownedBy}`);
+  }
+  return `${lines.join("\n")};`;
+}
+
+export function formatExtensionDdl(ext: ExtensionDefinition): string {
+  const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
+  const esc = (s: string) => s.replaceAll("'", "''");
+  return `CREATE EXTENSION IF NOT EXISTS ${quote(ext.key.name)}\n  SCHEMA ${quote(ext.key.schema)}\n  VERSION '${esc(ext.version)}';`;
+}
+
+export function formatSchemaIndexDdl(item: SchemaIndexObject): string {
+  if (item.index.definition) return item.index.definition;
+  const unique = item.index.unique ? "UNIQUE " : "";
+  const cols = item.index.columns.join(", ");
+  const whereClause = item.index.predicate ? ` WHERE ${item.index.predicate}` : "";
+  return `CREATE ${unique}INDEX "${item.index.name}" ON "${item.key.schema}"."${item.ownerName}" USING ${item.index.method} (${cols})${whereClause};`;
+}
+
+export function collectSchemaIndexes(
+  schema: DatabaseSnapshot["schemas"][number],
+): SchemaIndexObject[] {
+  const items: SchemaIndexObject[] = [];
+  for (const table of schema.tables) {
+    for (const index of table.indexes) {
+      items.push({
+        key: { kind: "index", schema: schema.name, name: index.name },
+        ownerName: table.key.name,
+        ownerKind: "table",
+        index,
+      });
+    }
+  }
+  for (const view of schema.views) {
+    for (const index of view.indexes ?? []) {
+      items.push({
+        key: { kind: "index", schema: schema.name, name: index.name },
+        ownerName: view.key.name,
+        ownerKind: "view",
+        index,
+      });
+    }
+  }
+  items.sort((a, b) => a.key.name.localeCompare(b.key.name));
+  return items;
+}
+
+export function findDocumentObject(
+  snapshot: DatabaseSnapshot | undefined,
+  key: ObjectKey,
+): DocumentObject | undefined {
   const schema = snapshot?.schemas.find((item) => item.name === key.schema);
-  if (key.kind === "view") return schema?.views.find((item) => item.key.name === key.name);
-  if (key.kind === "enum") return schema?.enums.find((item) => item.key.name === key.name);
-  return schema?.programs?.find((item) => item.key.kind === key.kind && item.key.name === key.name);
+  if (!schema) return undefined;
+  if (key.kind === "view") return schema.views.find((item) => item.key.name === key.name);
+  if (key.kind === "enum") return schema.enums.find((item) => item.key.name === key.name);
+  if (key.kind === "sequence") return schema.sequences?.find((item) => item.key.name === key.name);
+  if (key.kind === "customType") return schema.customTypes?.find((item) => item.key.name === key.name);
+  if (key.kind === "extension") return schema.extensions?.find((item) => item.key.name === key.name);
+  if (key.kind === "index") return collectSchemaIndexes(schema).find((item) => item.key.name === key.name);
+  return schema.programs?.find((item) => item.key.kind === key.kind && item.key.name === key.name);
 }
 
 export function formatProgramStatus(

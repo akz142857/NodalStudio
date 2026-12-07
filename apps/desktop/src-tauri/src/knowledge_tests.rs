@@ -27,6 +27,9 @@ fn model(source: Uuid) -> DatabaseSnapshot {
             ],
             views: vec![],
             enums: vec![],
+            sequences: Vec::new(),
+            custom_types: Vec::new(),
+            extensions: Vec::new(),
         }],
     );
     snapshot.schemas[0].tables[0]

@@ -58,7 +58,7 @@
 .result-export-dialog header p { margin: 3px 0 0; font-size: var(--ds-text-control); }
 .result-format-options { min-width: 0; border: 0; padding: 0; margin: 0 0 20px; }
 .result-format-options legend { margin-bottom: 8px; padding: 0; font-size: var(--ds-text-caption); color: var(--ds-secondary); font-weight: 500; }
-.result-format-options > div { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+.result-format-options > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; }
 .result-format-options label { position: relative; cursor: pointer; }
 .result-format-options input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .result-format-card { display: grid; gap: 1px; padding: 12px 10px; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-menu); background: var(--ds-field); text-align: center; }

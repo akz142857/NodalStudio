@@ -14,7 +14,22 @@ import { SchemaIndexDetails } from "./SchemaIndexDetails";
 import { splitRoutineKeyName } from "./database/routine-sql";
 import "./object-document.css";
 
-import { formatProgramStatus, type DocumentObject } from "./object-document-model";
+import {
+  formatExtensionDdl,
+  formatProgramStatus,
+  formatSchemaIndexDdl,
+  formatSequenceDdl,
+  type DocumentObject,
+} from "./object-document-model";
+
+function resolveObjectDefinition(object: DocumentObject): string | null | undefined {
+  if ("values" in object) return object.values.join("\n");
+  if ("incrementBy" in object) return formatSequenceDdl(object);
+  if ("relocatable" in object) return formatExtensionDdl(object);
+  if ("index" in object) return formatSchemaIndexDdl(object);
+  return object.definition;
+}
+
 export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTable, backLabel }: {
   snapshot: DatabaseSnapshot; object: DocumentObject; onClose: () => void;
   onSelect: (key: ObjectKey) => void; onSelectTable: (table: TableDefinition) => void;
@@ -24,7 +39,7 @@ export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTa
   const [section, setSection] = useState<"definition" | "properties" | "dependencies">("definition");
   const [wrap, setWrap] = useState(true);
   const [copyStatus, setCopyStatus] = useState("");
-  const definition = "values" in object ? object.values.join("\n") : object.definition;
+  const definition = resolveObjectDefinition(object);
   const kind = objectKind(object, t);
   return <section className="ds-surface object-document" aria-label={t("document.label")}>
     <header className="object-document-header">
@@ -125,6 +140,10 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
   }, [object.key]);
   const program = "arguments" in object ? object : undefined;
   const view = "materialized" in object ? object : undefined;
+  const sequence = "incrementBy" in object ? object : undefined;
+  const customType = "typeKind" in object ? object : undefined;
+  const extension = "relocatable" in object ? object : undefined;
+  const schemaIndex = "index" in object ? object : undefined;
   const kind = objectKind(object, t);
   const isEvent = program?.key.kind === "event";
   const isRoutine = program?.key.kind === "function" || program?.key.kind === "procedure";
@@ -356,6 +375,58 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
         ) : null}
 
         {view ? <SchemaIndexDetails indexes={view.indexes ?? []} /> : null}
+
+        {sequence ? (
+          <div className="object-properties-section">
+            <h4 className="object-properties-section-title">{t("objects.sequenceDetails")}</h4>
+            <dl className="object-properties-list">
+              <div><dt>{t("objects.dataType")}</dt><dd className="object-property-mono">{sequence.dataType}</dd></div>
+              <div><dt>{t("objects.startValue")}</dt><dd className="object-property-mono">{sequence.startValue}</dd></div>
+              <div><dt>{t("objects.incrementBy")}</dt><dd className="object-property-mono">{sequence.incrementBy}</dd></div>
+              <div><dt>{t("objects.minMaxValue")}</dt><dd className="object-property-mono">{sequence.minValue} .. {sequence.maxValue}</dd></div>
+              <div><dt>{t("objects.cacheSize")}</dt><dd className="object-property-mono">{sequence.cacheSize}</dd></div>
+              <div><dt>{t("objects.cycle")}</dt><dd>{sequence.cycle ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd></div>
+              {sequence.ownedBy ? <div><dt>{t("objects.ownedBy")}</dt><dd className="object-property-mono">{sequence.ownedBy}</dd></div> : null}
+              {sequence.owner ? <div><dt>{t("objects.owner")}</dt><dd>{sequence.owner}</dd></div> : null}
+              {sequence.comment ? <div><dt>{t("viewDesigner.comment")}</dt><dd>{sequence.comment}</dd></div> : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {customType ? (
+          <div className="object-properties-section">
+            <h4 className="object-properties-section-title">{t("objects.customTypeDetails")}</h4>
+            <dl className="object-properties-list">
+              <div><dt>{t("objects.typeKind")}</dt><dd className="object-property-mono">{customType.typeKind}</dd></div>
+              {customType.owner ? <div><dt>{t("objects.owner")}</dt><dd>{customType.owner}</dd></div> : null}
+              {customType.comment ? <div><dt>{t("viewDesigner.comment")}</dt><dd>{customType.comment}</dd></div> : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {extension ? (
+          <div className="object-properties-section">
+            <h4 className="object-properties-section-title">{t("objects.extensionDetails")}</h4>
+            <dl className="object-properties-list">
+              <div><dt>{t("objects.extensionVersion")}</dt><dd className="object-property-mono">{extension.version}</dd></div>
+              <div><dt>{t("objects.relocatable")}</dt><dd>{extension.relocatable ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd></div>
+              {extension.comment ? <div><dt>{t("viewDesigner.comment")}</dt><dd>{extension.comment}</dd></div> : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {schemaIndex ? (
+          <div className="object-properties-section">
+            <h4 className="object-properties-section-title">{t("objects.indexDetails")}</h4>
+            <dl className="object-properties-list">
+              <div><dt>{t("objects.onRelation")}</dt><dd className="object-property-mono">{schemaIndex.ownerName}</dd></div>
+              <div><dt>{t("objects.indexMethod")}</dt><dd className="object-property-mono">{schemaIndex.index.method}</dd></div>
+              <div><dt>{t("objects.indexColumns")}</dt><dd className="object-property-mono">{schemaIndex.index.columns.join(", ")}</dd></div>
+              <div><dt>{t("objects.unique")}</dt><dd>{schemaIndex.index.unique ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd></div>
+              {schemaIndex.index.predicate ? <div><dt>{t("objects.predicate")}</dt><dd className="object-property-mono">{schemaIndex.index.predicate}</dd></div> : null}
+            </dl>
+          </div>
+        ) : null}
       </div>
   </section>;
 }
@@ -367,6 +438,10 @@ function objectKind(object: DocumentObject, t: ReturnType<typeof useI18n>["t"]) 
     case "trigger": return t("objects.trigger");
     case "event": return t("objects.event");
     case "enum": return t("business.enums");
+    case "sequence": return t("objects.sequence");
+    case "customType": return t("objects.customType");
+    case "extension": return t("objects.extension");
+    case "index": return t("objects.index");
     default: return t("objects.function");
   }
 }

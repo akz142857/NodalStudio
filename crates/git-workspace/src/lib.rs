@@ -789,6 +789,9 @@ const fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::Procedure => "procedure",
         ObjectKind::Trigger => "trigger",
         ObjectKind::Event => "event",
+        ObjectKind::Sequence => "sequence",
+        ObjectKind::CustomType => "custom-type",
+        ObjectKind::Extension => "extension",
     }
 }
 
@@ -847,6 +850,9 @@ mod tests {
                 tables: vec![TableDefinition::empty("public", "users")],
                 views: vec![],
                 enums: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         snapshot.canonicalize().unwrap();

@@ -229,6 +229,9 @@ mod tests {
                 tables: vec![a.clone(), b.clone()],
                 views: vec![],
                 enums: vec![],
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
             }],
         );
         assert_eq!(owning_table(&snapshot, &key), Some(b.key.clone()));

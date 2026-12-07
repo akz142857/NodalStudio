@@ -3,7 +3,7 @@ import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n } from "../i18n";
 import { memo, useCallback, useContext, useMemo, useState, type MouseEvent, type KeyboardEvent, type ReactNode, type CSSProperties } from "react";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform";
-import type { EnumDefinition, MySqlEventTargetStatus, RoutineKind, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
+import type { CustomTypeDefinition, EnumDefinition, ExtensionDefinition, MySqlEventTargetStatus, RoutineKind, SequenceDefinition, ViewDefinition, ProgramDefinition, SchemaDefinition } from "../platform/types";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { OperationFeedback } from "./OperationFeedback";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "./SchemaObjectMenu";
@@ -13,7 +13,7 @@ import { ObjectDependencies, ProgramDetails } from "./SchemaProgramDetails";
 import { SchemaEnumDetails } from "./SchemaEnumDetails";
 import { dumpSqlMenu } from "./database-export-menu";
 import { ConnectionSourceContext } from "./connection-source-context";
-import { findDocumentObject, formatProgramStatus } from "./object-document-model";
+import { collectSchemaIndexes, findDocumentObject, formatProgramStatus, type SchemaIndexObject } from "./object-document-model";
 import { formatMySqlEventFromProgram, mapMySqlEventStatusToTarget } from "./database/mysql-event-sql";
 import { formatRoutineDdl } from "./database/routine-sql";
 import { formatViewDdlFromDefinition } from "./database/view-sql";
@@ -64,12 +64,21 @@ interface SchemaTreeProps {
 
 type OpenState = Record<string, boolean>;
 
-type ObjectType = "tables" | "views" | "materializedViews" | "enums" | "functions" | "procedures" | "triggers" | "events";
+type ObjectType = "tables" | "views" | "materializedViews" | "indexes" | "sequences" | "functions" | "procedures" | "triggers" | "events" | "enums" | "customTypes" | "extensions";
 const OBJECT_TYPE_ICONS: Record<ObjectType, ActionIconName> = {
-  tables: "table", views: "copy", materializedViews: "grid", enums: "list",
-  functions: "function", procedures: "procedure", triggers: "trigger", events: "history",
+  tables: "table", views: "eye", materializedViews: "grid", indexes: "relationships",
+  sequences: "list", functions: "function", procedures: "procedure", triggers: "trigger",
+  events: "history", enums: "list", customTypes: "map", extensions: "extensions",
 };
-type SchemaObject = TableDefinition | ViewDefinition | EnumDefinition | ProgramDefinition;
+type SchemaObject =
+  | TableDefinition
+  | ViewDefinition
+  | EnumDefinition
+  | ProgramDefinition
+  | SequenceDefinition
+  | CustomTypeDefinition
+  | ExtensionDefinition
+  | SchemaIndexObject;
 type MenuObject = string | SchemaObject;
 type MenuTarget = { object: MenuObject; trigger: HTMLButtonElement; scope: string }
   & ({ x: number; y: number; anchor?: never } | { anchor: HTMLButtonElement; x?: never; y?: never });
@@ -77,7 +86,9 @@ type RowEvent = MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>
 type ObjectGroup = { type: ObjectType; objects: readonly SchemaObject[] };
 
 const OBJECT_TYPES: Partial<Record<ObjectKey["kind"], ObjectType>> = {
-  table: "tables", view: "views", enum: "enums", function: "functions", procedure: "procedures", trigger: "triggers", event: "events",
+  table: "tables", view: "views", index: "indexes", sequence: "sequences",
+  enum: "enums", customType: "customTypes", extension: "extensions",
+  function: "functions", procedure: "procedures", trigger: "triggers", event: "events",
 };
 
 function objectType(object: SchemaObject, databaseMode: boolean) {
@@ -86,20 +97,25 @@ function objectType(object: SchemaObject, databaseMode: boolean) {
 
 function schemaGroups(schema: SchemaDefinition, dialect: DatabaseSnapshot["database"]["databaseType"], databaseMode: boolean): ObjectGroup[] {
   const programs = schema.programs ?? [];
+  const schemaIndexes = databaseMode && dialect === "postgreSql" ? collectSchemaIndexes(schema) : [];
   const groups: ObjectGroup[] = [
     { type: "tables", objects: schema.tables },
     { type: "views", objects: databaseMode ? schema.views.filter((view) => !view.materialized) : schema.views },
     { type: "materializedViews", objects: databaseMode ? schema.views.filter((view) => view.materialized) : [] },
+    { type: "indexes", objects: schemaIndexes },
+    { type: "sequences", objects: schema.sequences ?? [] },
     { type: "functions", objects: programs.filter(({ key }) => key.kind === "function") },
     { type: "procedures", objects: programs.filter(({ key }) => key.kind === "procedure") },
+    { type: "triggers", objects: programs.filter(({ key }) => key.kind === "trigger") },
     { type: "events", objects: programs.filter(({ key }) => key.kind === "event") },
     { type: "enums", objects: schema.enums },
-    { type: "triggers", objects: programs.filter(({ key }) => key.kind === "trigger") },
+    { type: "customTypes", objects: schema.customTypes ?? [] },
+    { type: "extensions", objects: schema.extensions ?? [] },
   ];
   return groups.filter(({ type, objects }) => objects.length > 0 || (databaseMode && (
     type === "tables" || type === "views"
     || ((type === "functions" || type === "procedures") && dialect !== "sqlite")
-    || (type === "materializedViews" && dialect === "postgreSql")
+    || ((type === "materializedViews" || type === "sequences" || type === "customTypes" || type === "extensions" || type === "indexes") && dialect === "postgreSql")
     || (type === "events" && dialect === "mySql")
   )));
 }
@@ -189,7 +205,20 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, sele
 export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onAddPersonalAlias, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent, onNewView, onRefreshMaterializedView, onDropView, onNewRoutine, onDropRoutine }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
-  const TYPE_LABEL = { tables: bt("business.tables"), views: bt("business.views"), materializedViews: bt("objects.materializedViews"), enums: bt("business.enums"), functions: bt("objects.functions"), procedures: bt("objects.procedures"), triggers: bt("objects.triggers"), events: bt("objects.events") } as const;
+  const TYPE_LABEL = {
+    tables: bt("business.tables"),
+    views: bt("business.views"),
+    materializedViews: bt("objects.materializedViews"),
+    indexes: bt("objects.indexes"),
+    sequences: bt("objects.sequences"),
+    enums: bt("business.enums"),
+    customTypes: bt("objects.customTypes"),
+    extensions: bt("objects.extensions"),
+    functions: bt("objects.functions"),
+    procedures: bt("objects.procedures"),
+    triggers: bt("objects.triggers"),
+    events: bt("objects.events"),
+  } as const;
   const [open, setOpen] = useState<OpenState>({});
   const [openFor, setOpenFor] = useState<string>();
   const [search, setSearch] = useState("");
@@ -240,7 +269,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
     else { onCloseObject?.(); setPreviewKey(key); }
   }, [onCloseObject, onOpenObject]);
   const activeObject = activeKey && findDocumentObject(snapshot, activeKey);
-  const preview = activeObject && !("arguments" in activeObject) && !("values" in activeObject) ? activeObject : undefined;
+  const preview = activeObject && "materialized" in activeObject ? activeObject : undefined;
   const enumPreview = activeObject && "values" in activeObject ? activeObject : undefined;
   const programPreview = activeObject && "arguments" in activeObject ? activeObject : undefined;
   if (previewKey && !activeObject) setPreviewKey(undefined);
@@ -330,6 +359,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
         ...(onOpenQuery ? [{ label: bt("business.openReadOnlyQuery"), run: () => onOpenQuery(menuObject) }] : []),
         ...(onAskAgent ? [{ label: bt("business.askAgentAboutTable"), leading: <ActionIcon name="ai" />, run: () => onAskAgent(menuObject) }] : []),
       ] : "values" in menuObject ? [{ label: bt("business.showEnumDetails"), run: () => openObject(menuObject.key) }]
+        : "incrementBy" in menuObject || "typeKind" in menuObject || "relocatable" in menuObject || "index" in menuObject ? [{ label: bt("objects.showDetails"), run: () => openObject(menuObject.key) }]
         : "arguments" in menuObject ? (
           snapshot.database.databaseType === "mySql" && menuObject.key.kind === "event"
             ? (() => {
@@ -464,7 +494,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
         </button>
         {schemaOpen ? groups.map(({ type, objects }) => {
           const key = `${name}:${type}`;
-          const typeOpen = expanded(key);
+          const typeOpen = type === "indexes" ? (effectiveOpen[key] ?? false) : expanded(key);
           const selectedName = selectedKey?.schema === name && selectedType === type ? selectedKey.name : undefined;
           const selectedProgram = selectedName !== undefined ? programPreview : undefined;
           const groupMenu = menuObject && typeof menuObject !== "string" && menuObject.key.schema === name && objectType(menuObject, databaseMode) === type
@@ -488,7 +518,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
                 : undefined;
           const hasTypeRowExtras = (isMySqlEventsGroup && Boolean(schedulerWarning)) || Boolean(groupAddConfig);
           const groupButton = (
-            <button type="button" className="tree-row tree-row-type" aria-expanded={typeOpen} onClick={() => toggle(key)}>
+            <button type="button" className="tree-row tree-row-type" aria-expanded={typeOpen} onClick={() => toggle(key, type === "indexes" ? false : filtering)}>
               <TreeDisclosureIcon open={typeOpen} /><ActionIcon name={OBJECT_TYPE_ICONS[type]} /><span className="tree-label">{TYPE_LABEL[type]}</span><small>{objects.length}</small>
             </button>
           );

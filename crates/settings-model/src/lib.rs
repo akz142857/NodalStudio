@@ -249,6 +249,8 @@ pub struct CanvasSettings {
     pub show_referential_actions: bool,
     pub relationship_highlight_depth: u8,
     pub edge_style: EdgeStyle,
+    #[serde(default)]
+    pub edge_notation: EdgeNotation,
     pub layout_direction: LayoutDirection,
     pub node_spacing: u16,
     pub layer_spacing: u16,
@@ -277,6 +279,7 @@ impl Default for CanvasSettings {
             show_referential_actions: false,
             relationship_highlight_depth: 1,
             edge_style: EdgeStyle::Orthogonal,
+            edge_notation: EdgeNotation::Arrow,
             layout_direction: LayoutDirection::LeftToRight,
             node_spacing: 70,
             layer_spacing: 110,
@@ -1095,6 +1098,13 @@ string_enum!(IndexDisplay {
     Hidden
 });
 string_enum!(EdgeStyle { Orthogonal, Curved });
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EdgeNotation {
+    #[default]
+    Arrow,
+    CrowsFoot,
+}
 string_enum!(LayoutDirection {
     LeftToRight,
     TopToBottom

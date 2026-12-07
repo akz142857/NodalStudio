@@ -70,6 +70,9 @@ fn snapshot() -> DatabaseSnapshot {
             tables: vec![a, b, table("secret_c")],
             views: vec![],
             enums: vec![],
+            sequences: Vec::new(),
+            custom_types: Vec::new(),
+            extensions: Vec::new(),
         }],
     )
 }

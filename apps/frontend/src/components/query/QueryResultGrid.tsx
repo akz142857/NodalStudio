@@ -1,9 +1,11 @@
 import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n, useEventTranslator } from "../../i18n";
-import type { NodalStudioPlatform, QueryExecutionResult } from "../../platform";
+import type { DatabaseType, NodalStudioPlatform, QueryExecutionResult } from "../../platform";
 import type { TableSort } from "../../platform/table-data-preferences";
 import { useEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
 
+import { CellValueInspector } from "./CellValueInspector";
+import { isJsonLikeCell } from "./cell-value-inspector";
 import { ColumnProfileDetails } from "./ColumnProfileDetails";
 import { ResultExportDialog } from "./ResultExportDialog";
 import { resultCellText, type ColumnProfile } from "./result-profile";
@@ -31,9 +33,10 @@ type ColumnSort = {
 
 export type QueryRowChangeState = "insert" | "update" | "delete";
 
-export function QueryResultGrid({ result, platform, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
+export function QueryResultGrid({ result, platform, dialect, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result?: QueryExecutionResult;
   platform?: NodalStudioPlatform;
+  dialect?: DatabaseType;
   columnSort?: ColumnSort;
   columnComments?: ReadonlyMap<string, string | null>;
   tableColumnWidths?: ReturnType<typeof useTableColumnWidths>;
@@ -51,7 +54,7 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
   const [layout, setLayout] = useState<{ scope?: string; widths: Record<number, number> }>({ scope, widths: {} });
   if (!result) return <EmptyState className="query-empty-state" icon={<ActionIcon name="grid" />} title={bt("business.yourResultsAppearHere")} description={bt("business.runAQueryToInspectItsResult")} />;
   const queryWidths = layout.scope === scope ? layout.widths : {};
-  return <ResultGrid key={scope} result={result} platform={platform} columnSort={columnSort} columnComments={columnComments} statementTable={statementTable} scrollRef={scrollRef}
+  return <ResultGrid key={scope} result={result} platform={platform} dialect={dialect ?? statementTable?.dialect} columnSort={columnSort} columnComments={columnComments} statementTable={statementTable} scrollRef={scrollRef}
     tableRowOffset={tablePage?.rowOffset} focusRowIndex={focusRowIndex}
     rowStates={rowStates} rowStatusLabels={rowStatusLabels} onActiveRowChange={onActiveRowChange} onRowDoubleClick={onRowDoubleClick}
     columnWidths={result.columns.map(({ name }, index) => tableColumnWidths ? tableColumnWidths.widths.get(name) : queryWidths[index])}
@@ -61,8 +64,8 @@ export function QueryResultGrid({ result, platform, columnSort, columnComments, 
     }}
     saveColumnWidth={tableColumnWidths && ((index, width) => tableColumnWidths.save(result.columns[index].name, width))} />;
 }
-function ResultGrid({ result, platform, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
-  result: QueryExecutionResult; platform?: NodalStudioPlatform; columnSort?: ColumnSort;
+function ResultGrid({ result, platform, dialect, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
+  result: QueryExecutionResult; platform?: NodalStudioPlatform; dialect?: DatabaseType; columnSort?: ColumnSort;
   columnComments?: ReadonlyMap<string, string | null>;
   columnWidths: (number | undefined)[]; resizeColumn: (column: number, width: number) => void;
   saveColumnWidth?: (column: number, width: number) => void;
@@ -85,6 +88,8 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
   const [column, setColumn] = useState<number>();
   const profileTrigger = useRef<HTMLButtonElement>(null);
   const [exporting, setExporting] = useState(false);
+  const [activeCell, setActiveCell] = useState<{ row: number; column: number }>();
+  const [inspectedCell, setInspectedCell] = useState<{ row: number; column: number }>();
   const rowCopy = useDataRowCopy(result.queryId);
   useEffect(() => {
     if (!profiling) return;
@@ -123,6 +128,8 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
     setProfileError("");
     setColumn(undefined);
     setExporting(false);
+    setActiveCell(undefined);
+    setInspectedCell(undefined);
   } else if (lastFocusRow !== validFocus) {
     setLastFocusRow(validFocus);
     if (validFocus !== undefined) {
@@ -158,7 +165,8 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
     const row = result.rows[index];
     rowCopy.open(event, bt("tableData.row", { value0: (tableRowOffset ?? 0) + index + 1 }),
       result.columns.map(({ name }) => name), row.map(resultCellText),
-      statementTable && queryRowStatements(statementTable, result.columns, row));
+      statementTable && queryRowStatements(statementTable, result.columns, row),
+      (fieldIndex) => setInspectedCell({ row: index, column: fieldIndex }));
   }
   return (
     <div className="query-result-frame">
@@ -166,7 +174,14 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
       <div className="query-result-context"><span className="query-result-count">{formatNumber(result.rows.length)} {result.rows.length === 1 ? bt("businessExtra.row") : bt("business.rows")}</span>{tableRowOffset !== undefined ? <span className="query-result-scope">{bt("tableData.currentPage")}</span> : !columnSort && <span className="query-result-scope">{bt("business.currentResultAllPages")}</span>}{result.truncated ? <span className="query-result-limit">{bt("business.resultLimitReached")}</span> : null}</div>
       <div className="query-result-actions">
         {selected.length ? <div className="query-selection-actions"><span aria-live="polite">{selected.length} {bt("businessExtra.selected")}</span><button type="button" aria-label={bt("business.copySelectedRows")} title={bt("business.copySelectedRowsAsJSONDisplayText")} onClick={copyRows}><ActionIcon name="copy" />{bt("business.copyDetail")}</button><button type="button" aria-label={bt("business.clearSelection")} onClick={() => setSelected([])}>{bt("business.clear")}</button></div> : null}
-        <div className="query-standard-actions"><button type="button" aria-pressed={profiling} onClick={() => { setProfiling(!profiling); setColumn(undefined); setProfileError(""); }}><ActionIcon name="chart" />{bt("business.profile")}</button>
+        <div className="query-standard-actions">
+          {activeCell && result.rows[activeCell.row]?.[activeCell.column] ? (
+            <button type="button" onClick={() => setInspectedCell(activeCell)}>
+              <ActionIcon name="eye" />
+              {bt("cellInspector.inspectCell")}
+            </button>
+          ) : null}
+          <button type="button" aria-pressed={profiling} onClick={() => { setProfiling(!profiling); setColumn(undefined); setProfileError(""); }}><ActionIcon name="chart" />{bt("business.profile")}</button>
         <button type="button" disabled={!platform} onClick={() => setExporting(true)}><ActionIcon name="export" />{bt("business.export")}</button></div>
       </div>
     </div>
@@ -208,14 +223,23 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
               if (isDataRowMenuShortcut(event)) openCopyMenu(event, absoluteRowIndex);
               else navigateRows(event, rowIndex);
             }}>
-            <th scope="row" className="query-row-heading"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
-              data-column-selected={highlightedColumn !== undefined && result.columns[columnIndex]?.name === highlightedColumn || undefined}
+            <th scope="row" className="query-row-heading"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => {
+              const colMeta = result.columns[columnIndex];
+              const jsonLike = colMeta ? isJsonLikeCell(cell, colMeta.databaseType) : false;
+              return <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
+              data-column-selected={highlightedColumn !== undefined && colMeta?.name === highlightedColumn || undefined}
+              onClick={() => setActiveCell({ row: absoluteRowIndex, column: columnIndex })}
               onDoubleClick={(event) => {
-                if (!onRowDoubleClick) return;
+                if (onRowDoubleClick) {
+                  event.stopPropagation();
+                  onRowDoubleClick(absoluteRowIndex, columnIndex);
+                  return;
+                }
                 event.stopPropagation();
-                onRowDoubleClick(absoluteRowIndex, columnIndex);
+                setInspectedCell({ row: absoluteRowIndex, column: columnIndex });
               }}
-              title={resultCellText(cell)}>{resultCellText(cell)}</td>)}</tr>;
+              title={resultCellText(cell)}>{jsonLike ? <><button type="button" className="query-cell-json-pill" aria-label={bt("cellInspector.inspectJsonField", { value0: colMeta.name })} onClick={(event) => { event.stopPropagation(); setInspectedCell({ row: absoluteRowIndex, column: columnIndex }); }}>{"{ }"}</button><span>{resultCellText(cell)}</span></> : resultCellText(cell)}</td>;
+            })}</tr>;
         })}</tbody>
       </table>
     </div>
@@ -224,7 +248,16 @@ function ResultGrid({ result, platform, columnSort, columnComments, columnWidths
       profileTrigger.current?.focus({ preventScroll: true });
     }} /> : null}
     </div>
-    {exporting && platform ? <ResultExportDialog result={result} selected={selected} platform={platform} currentTablePage={tableRowOffset !== undefined} onClose={() => setExporting(false)} /> : null}
+    {exporting && platform ? <ResultExportDialog result={result} selected={selected} platform={platform} dialect={dialect} tableName={statementTable ? `${statementTable.table.key.schema}.${statementTable.table.key.name}` : undefined} currentTablePage={tableRowOffset !== undefined} onClose={() => setExporting(false)} /> : null}
+    {inspectedCell && result.columns[inspectedCell.column] && result.rows[inspectedCell.row]?.[inspectedCell.column] ? (
+      <CellValueInspector
+        columnName={result.columns[inspectedCell.column].name}
+        databaseType={result.columns[inspectedCell.column].databaseType}
+        cell={result.rows[inspectedCell.row][inspectedCell.column]}
+        dialect={dialect}
+        onClose={() => setInspectedCell(undefined)}
+      />
+    ) : null}
     {pageCount > 1 ? <footer className="query-result-pagination"><span>{bt("business.rowsDetailDetail")} {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, result.rows.length)} {bt("business.of")} {result.rows.length}</span><button type="button" disabled={page === 0} onClick={() => setPage((value) => value - 1)}>{bt("business.previous")}</button><button type="button" disabled={page + 1 >= pageCount} onClick={() => setPage((value) => value + 1)}>{bt("business.next")}</button></footer> : null}
     </div>
   );

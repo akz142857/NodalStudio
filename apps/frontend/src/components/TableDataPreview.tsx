@@ -23,6 +23,7 @@ import { TABLE_PREVIEW_ROW_LIMIT, tableCountSql, tablePreviewSql } from "./query
 import { readTableUniqueKeys, tableOffsetOrder, tablePagePlan, tablePageResult, tablePrimaryKeyApplies, tableUniqueKeysSql, type TableCursor } from "./query/table-page";
 import { executeTableQuery } from "./query/table-query";
 import { QueryResultGrid, type QueryRowChangeState } from "./query/QueryResultGrid";
+import { CellValueInspector } from "./query/CellValueInspector";
 import { resultCellText } from "./query/result-profile";
 import { TableFilterEditor } from "./TableFilterEditor";
 import { TableDataPagination } from "./TableDataPagination";
@@ -191,6 +192,7 @@ export function TableDataPreview({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const editRowButtonRef = useRef<HTMLButtonElement>(null);
   const [expandedFields, setExpandedFields] = useState<Set<string>>(() => new Set());
+  const [inspectedField, setInspectedField] = useState<{ columnName: string; databaseType: string; cell: QueryCell }>();
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState<string>();
   const [previewDialog, setPreviewDialog] = useState<{
@@ -1013,6 +1015,23 @@ export function TableDataPreview({
                       {t(expanded ? "networkTableEdit.drawer.collapse" : "networkTableEdit.drawer.expand")}
                     </button>
                   ) : null}
+                  {!isBool && !isNum && !isNull && !isDefault ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const displayCell: QueryCell = isJson
+                          ? { kind: "json", value: textValue, raw: textValue, truncated: false }
+                          : { kind: "text", value: textValue, truncated: false };
+                        setInspectedField({
+                          columnName: columnMeta.name,
+                          databaseType: columnMeta.databaseType,
+                          cell: displayCell,
+                        });
+                      }}
+                    >
+                      {t("cellInspector.inspectCell")}
+                    </button>
+                  ) : null}
                   {isModified ? (
                     <button
                       type="button"
@@ -1252,6 +1271,15 @@ export function TableDataPreview({
             }
           }}
           onConfirm={() => void handleConfirmSave()}
+        />
+      ) : null}
+      {inspectedField ? (
+        <CellValueInspector
+          columnName={inspectedField.columnName}
+          databaseType={inspectedField.databaseType}
+          cell={inspectedField.cell}
+          dialect={databaseType}
+          onClose={() => setInspectedField(undefined)}
         />
       ) : null}
     </section>
