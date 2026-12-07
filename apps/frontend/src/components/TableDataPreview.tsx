@@ -1214,6 +1214,7 @@ export function TableDataPreview({
           {displayedResult ? <QueryResultGrid
             result={displayedResult}
             platform={platform}
+            dialect={databaseType}
             scrollRef={showPager ? scrollRef : undefined}
             tableColumnWidths={columnWidths}
             columnComments={columnComments}
@@ -1275,6 +1276,7 @@ export function TableDataPreview({
       ) : null}
       {inspectedField ? (
         <CellValueInspector
+          key={`${schema}.${name}:${inspectedField.columnName}`}
           columnName={inspectedField.columnName}
           databaseType={inspectedField.databaseType}
           cell={inspectedField.cell}

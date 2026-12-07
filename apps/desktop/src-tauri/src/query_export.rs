@@ -243,7 +243,36 @@ fn quote_sql_ident(name: &str, is_mysql: bool) -> String {
     }
 }
 
-fn sql_cell_literal(cell: &QueryCell) -> String {
+fn sql_string_literal(value: &str, is_mysql: bool, is_sqlite: bool) -> String {
+    if is_mysql {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('\'');
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("''"),
+                '\0' => out.push_str("\\0"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\u{001a}' => out.push_str("\\Z"),
+                other => out.push(other),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    if value.contains('\0') {
+        let nul_expr = if is_sqlite { "char(0)" } else { "chr(0)" };
+        return value
+            .split('\0')
+            .map(|part| format!("'{}'", part.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(&format!(" || {nul_expr} || "));
+    }
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn sql_cell_literal(cell: &QueryCell, is_mysql: bool, is_sqlite: bool) -> String {
     match cell {
         QueryCell::Null | QueryCell::Binary { .. } => "NULL".into(),
         QueryCell::Boolean { value } => {
@@ -254,12 +283,28 @@ fn sql_cell_literal(cell: &QueryCell) -> String {
             }
         }
         QueryCell::Number { value } => value.to_string(),
-        QueryCell::Text { value, .. } => format!("'{}'", value.replace('\'', "''")),
+        QueryCell::Text { value, .. } => sql_string_literal(value, is_mysql, is_sqlite),
         QueryCell::Json { value, raw, .. } => {
             let text = raw.clone().unwrap_or_else(|| value.to_string());
-            format!("'{}'", text.replace('\'', "''"))
+            sql_string_literal(&text, is_mysql, is_sqlite)
         }
     }
+}
+
+fn normalize_sql_ident_part(part: &str) -> Option<String> {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = trimmed[1..trimmed.len() - 1].replace("\"\"", "\"");
+        return (!inner.is_empty()).then_some(inner);
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
+        let inner = trimmed[1..trimmed.len() - 1].replace("``", "`");
+        return (!inner.is_empty()).then_some(inner);
+    }
+    Some(trimmed.to_owned())
 }
 
 fn sql_insert_export(
@@ -269,15 +314,23 @@ fn sql_insert_export(
     dialect: Option<&str>,
 ) -> Vec<u8> {
     let is_mysql = matches!(dialect, Some("mySql" | "mysql"));
+    let is_sqlite = matches!(dialect, Some("sqlite" | "sqLite"));
     let table_raw = table_name
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or("exported_rows");
-    let qualified_table = table_raw
+    let parts = table_raw
         .split('.')
-        .map(|part| quote_sql_ident(part, is_mysql))
-        .collect::<Vec<_>>()
-        .join(".");
+        .map(normalize_sql_ident_part)
+        .collect::<Option<Vec<_>>>();
+    let qualified_table = match parts {
+        Some(valid) if !valid.is_empty() => valid
+            .iter()
+            .map(|part| quote_sql_ident(part, is_mysql))
+            .collect::<Vec<_>>()
+            .join("."),
+        _ => quote_sql_ident("exported_rows", is_mysql),
+    };
     let column_list = result
         .columns
         .iter()
@@ -285,11 +338,35 @@ fn sql_insert_export(
         .collect::<Vec<_>>()
         .join(", ");
 
+    let mut binary_cells = 0usize;
+    let mut truncated_cells = 0usize;
+    for i in rows {
+        for cell in &result.rows[*i] {
+            match cell {
+                QueryCell::Binary { .. } => binary_cells += 1,
+                QueryCell::Text {
+                    truncated: true, ..
+                }
+                | QueryCell::Json {
+                    truncated: true, ..
+                } => truncated_cells += 1,
+                _ => {}
+            }
+        }
+    }
+
     let mut out = String::new();
+    if binary_cells > 0 || truncated_cells > 0 {
+        writeln!(
+            out,
+            "-- WARNING: Export contains {binary_cells} binary cell(s) emitted as NULL and {truncated_cells} truncated cell(s)."
+        )
+        .expect("writing to a String");
+    }
     for i in rows {
         let values = result.rows[*i]
             .iter()
-            .map(sql_cell_literal)
+            .map(|cell| sql_cell_literal(cell, is_mysql, is_sqlite))
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(
@@ -303,7 +380,7 @@ fn sql_insert_export(
 
 fn markdown_cell(value: &str) -> String {
     value
-        .replace('|', "\\|")
+        .replace('|', "&#124;")
         .replace("\r\n", "<br>")
         .replace(['\n', '\r'], "<br>")
 }
@@ -693,5 +770,33 @@ mod tests {
         assert!(md_text.starts_with("| duplicate | duplicate |"));
         assert!(md_text.contains("| --- | --- |"));
         assert!(md_text.contains("<br>"));
+    }
+
+    #[test]
+    fn mysql_sql_export_escapes_backslashes_and_markdown_escapes_backslash_pipe() {
+        let mut mysql_input = fixture(Format::Sql);
+        mysql_input.table_name = Some("\"public\".\"orders\"".into());
+        mysql_input.dialect = Some("mySql".into());
+        mysql_input.result.rows[0][3] = QueryCell::Text {
+            value: "abc\\'); DROP TABLE orders; --\nline\0end".into(),
+            truncated: false,
+        };
+        mysql_input.result.rows[0][6] = QueryCell::Json {
+            value: serde_json::json!({"msg": "say \"hi\""}),
+            raw: Some("{\"msg\":\"say \\\"hi\\\"\"}".into()),
+            truncated: false,
+        };
+        let mysql_text = String::from_utf8(generate(&mysql_input).unwrap()).unwrap();
+        assert!(mysql_text.contains("INSERT INTO `public`.`orders`"));
+        assert!(mysql_text.contains("'abc\\\\''); DROP TABLE orders; --\\nline\\0end'"));
+        assert!(mysql_text.contains("'{\"msg\":\"say \\\\\"hi\\\\\"\"}'"));
+
+        let mut md_input = fixture(Format::Markdown);
+        md_input.result.rows[0][3] = QueryCell::Text {
+            value: "foo\\|bar".into(),
+            truncated: false,
+        };
+        let md_text = String::from_utf8(generate(&md_input).unwrap()).unwrap();
+        assert!(md_text.contains("foo\\&#124;bar"));
     }
 }

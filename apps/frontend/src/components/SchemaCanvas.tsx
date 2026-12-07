@@ -42,6 +42,7 @@ import type {
 import { getPlatform } from "../platform";
 import { captureDiagramSvg, createDiagramSvgCapture, diagramFileName } from "../graph/diagram-export";
 import { CrowsFootMarkerDefs } from "../graph/crows-foot-markers";
+import { muteCrowsFootMarkerId } from "../graph/crows-foot-notation";
 import { captureExportBatches } from "../graph/export-batches";
 import type { OperationFeedbackState } from "./OperationFeedback";
 import { DiagramExportSurface, type DiagramExportSurfaceHandle } from "./DiagramExportSurface";
@@ -538,10 +539,15 @@ function SchemaCanvasInner({
         strokeWidth: highlighted ? Math.max(Number(edge.style?.strokeWidth ?? 1.8), 3.4) : 1.15,
         opacity: highlighted ? 1 : 0.18,
       },
+      markerStart: typeof edge.markerStart === "string" && !highlighted
+        ? muteCrowsFootMarkerId(edge.markerStart)
+        : edge.markerStart,
       markerEnd: typeof edge.markerEnd === "object" ? {
         ...edge.markerEnd,
         color: highlighted ? originalStroke : "var(--ds-relation-muted)",
-      } : edge.markerEnd,
+      } : typeof edge.markerEnd === "string" && !highlighted
+        ? muteCrowsFootMarkerId(edge.markerEnd)
+        : edge.markerEnd,
       labelStyle: { ...edge.labelStyle, opacity: highlighted ? 1 : 0.12 },
       labelBgStyle: { ...edge.labelBgStyle, fillOpacity: highlighted ? 0.94 : 0.08 },
     };

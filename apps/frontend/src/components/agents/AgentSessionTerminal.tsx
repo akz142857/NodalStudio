@@ -4,7 +4,7 @@ import type { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Button } from "../../design-system/Button";
-import { useI18n } from "../../i18n";
+import { useEventTranslator, useI18n } from "../../i18n";
 import type { CodeFileOpenRequest } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { TerminalSettings } from "../../platform/settings-types";
@@ -92,6 +92,7 @@ export function AgentSessionTerminal({
   onCopyFallback?: (cmd: string) => void;
 }) {
   const { t } = useI18n();
+  const eventT = useEventTranslator(t);
   const hostRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -413,7 +414,7 @@ export function AgentSessionTerminal({
         if (disposed) return;
         const parsed = parseTerminalError(err);
         setErrorMessage(err instanceof Error && err.message === "unsupported_sandbox"
-          ? t("agentsWorkspace.terminalReadOnlyUnsupported")
+          ? eventT("agentsWorkspace.terminalReadOnlyUnsupported")
           : parsed.message);
         setStatus("error");
         statusCallbackRef.current?.("error");
@@ -448,7 +449,7 @@ export function AgentSessionTerminal({
       fitAddonRef.current = null;
       searchAddonRef.current = null;
     };
-    }, [clearTerminal, cliSandbox, cwd, pasteFromClipboard, restartToken, t, terminalApi, terminalBlocked, tool]);
+    }, [clearTerminal, cliSandbox, cwd, eventT, pasteFromClipboard, restartToken, terminalApi, terminalBlocked, tool]);
 
   // Apply theme updates dynamically without restarting the CLI session.
   useEffect(() => {

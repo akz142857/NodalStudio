@@ -3914,9 +3914,16 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       dispatchTaskToAgent({ prompt, mode, detail, autoStart: false });
       return;
     }
+    const accountsSeq = accountsEventSeqRef.current;
     void preparePrWorktreeForDispatch(detail)
-      .then((prepared) => dispatchTaskToAgent({ prompt, mode, detail, ...prepared, autoStart: false }))
-      .catch((error) => setNotice(typeof error === "string" ? error : error instanceof Error ? error.message : t("settings.github.unexpectedError")));
+      .then((prepared) => {
+        if (workspaceDisposedRef.current || accountsSeq !== accountsEventSeqRef.current) return;
+        dispatchTaskToAgent({ prompt, mode, detail, ...prepared, autoStart: false });
+      })
+      .catch((error) => {
+        if (workspaceDisposedRef.current || accountsSeq !== accountsEventSeqRef.current) return;
+        setNotice(typeof error === "string" ? error : error instanceof Error ? error.message : t("settings.github.unexpectedError"));
+      });
   }, [dispatchTaskToAgent, preparePrWorktreeForDispatch, t]);
 
   const handleOpenDispatchFromItem = useCallback(async (

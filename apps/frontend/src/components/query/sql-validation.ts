@@ -176,6 +176,18 @@ function statementKind(document: string, statement: SqlNode, dialect: SqlDialect
       return isNonMutatingExplain(document, tokens, word) && !hasWriteSensitiveQueryClause(document, tokens, dialect, word)
         ? "query" : "write";
     }
+  } else if (verb === "EXPLAIN" && word(tokens[1]) === "QUERY" && word(tokens[2]) === "PLAN" && tokens.length > 3) {
+    const innerTokens = tokens.slice(3);
+    const innerVerb = word(innerTokens[0]);
+    if (innerVerb === "SELECT" || innerVerb === "WITH") {
+      const innerWords: string[] = [];
+      for (const token of innerTokens) collectNodeWords(document, token, innerWords);
+      const hasMutation = innerWords.some((candidate) => potentialWriteVerbs.has(candidate));
+      if (!hasMutation && !hasWriteSensitiveQueryClause(document, innerTokens, dialect, word)) {
+        return "query";
+      }
+    }
+    return "write";
   }
 
   const object = word(tokens[1]);

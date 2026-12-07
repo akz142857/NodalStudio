@@ -726,7 +726,7 @@ async fn load_sequences(
             pg_get_userbyid(cls.relowner) AS owner,
             obj_description(cls.oid, 'pg_class') AS comment,
             (
-                SELECT owner_ns.nspname || '.' || owner_cls.relname || '.' || owner_att.attname
+                SELECT quote_ident(owner_ns.nspname) || '.' || quote_ident(owner_cls.relname) || '.' || quote_ident(owner_att.attname)
                 FROM pg_depend dep
                 JOIN pg_class owner_cls ON owner_cls.oid = dep.refobjid
                 JOIN pg_namespace owner_ns ON owner_ns.oid = owner_cls.relnamespace
@@ -734,7 +734,10 @@ async fn load_sequences(
                   ON owner_att.attrelid = dep.refobjid
                  AND owner_att.attnum = dep.refobjsubid
                 WHERE dep.classid = 'pg_class'::regclass
+                  AND dep.refclassid = 'pg_class'::regclass
                   AND dep.objid = cls.oid
+                  AND dep.refobjsubid > 0
+                  AND NOT owner_att.attisdropped
                   AND dep.deptype IN ('a', 'i')
                 LIMIT 1
             ) AS owned_by
@@ -808,7 +811,11 @@ async fn load_custom_types(
                 WHEN t.typtype = 'd' THEN (
                     'CREATE DOMAIN ' || quote_ident(ns.nspname) || '.' || quote_ident(t.typname)
                     || ' AS ' || format_type(t.typbasetype, t.typtypmod)
-                    || CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END
+                    || CASE
+                        WHEN t.typdefaultbin IS NOT NULL OR t.typdefault IS NOT NULL THEN
+                            ' DEFAULT ' || COALESCE(pg_get_expr(t.typdefaultbin, 0), quote_literal(t.typdefault))
+                        ELSE ''
+                    END
                     || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
                     || COALESCE(
                         (
@@ -897,6 +904,7 @@ async fn load_extensions(
             key: ObjectKey::new(ObjectKind::Extension, key_schema, extension_name),
             version: row.try_get("version")?,
             relocatable: row.try_get("relocatable")?,
+            installed_schema: Some(schema_name),
             comment: row.try_get("comment")?,
         });
     }

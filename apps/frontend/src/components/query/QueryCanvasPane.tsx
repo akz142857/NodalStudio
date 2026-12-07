@@ -610,6 +610,7 @@ function CanvasBody({
                   <QueryResultGrid
                     result={activeStoredResult.result}
                     platform={platform}
+                    dialect={snapshot.database.databaseType}
                     focusRowIndex={fullTable.focusRowIndex}
                   />
                 </div>

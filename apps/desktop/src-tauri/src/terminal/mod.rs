@@ -120,17 +120,33 @@ impl TerminalState {
     }
 
     #[cfg(not(feature = "mac-app-store"))]
-    pub(crate) fn active_session_cwds(&self) -> Vec<std::path::PathBuf> {
-        let snapshot: Vec<Arc<PtySession>> = self
-            .sessions
+    pub(crate) fn snapshot_active_sessions(&self) -> Vec<Arc<PtySession>> {
+        self.sessions
             .lock()
-            .map(|sessions| sessions.values().cloned().collect())
-            .unwrap_or_default();
-        snapshot
-            .into_iter()
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .filter(|session| !session.is_reaped())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn resolve_session_cwds(sessions: &[Arc<PtySession>]) -> Vec<std::path::PathBuf> {
+        sessions
+            .iter()
             .filter(|session| !session.is_reaped())
             .filter_map(|session| session.current_cwd().map(std::path::PathBuf::from))
             .collect()
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[allow(dead_code)]
+    pub(crate) fn active_session_cwds(&self) -> Vec<std::path::PathBuf> {
+        let snapshot = self.snapshot_active_sessions();
+        Self::resolve_session_cwds(&snapshot)
     }
 
     pub(crate) fn close_all(&self) {

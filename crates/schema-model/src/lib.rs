@@ -724,16 +724,43 @@ pub struct EnumDefinition {
     pub values: Vec<String>,
 }
 
+mod i64_string_serde {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn serialize<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum IntOrString {
+            Int(i64),
+            Str(String),
+        }
+        match IntOrString::deserialize(deserializer)? {
+            IntOrString::Int(v) => Ok(v),
+            IntOrString::Str(s) => s.trim().parse::<i64>().map_err(de::Error::custom),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SequenceDefinition {
     pub key: ObjectKey,
     pub data_type: String,
+    #[serde(with = "i64_string_serde")]
     pub start_value: i64,
+    #[serde(with = "i64_string_serde")]
     pub min_value: i64,
+    #[serde(with = "i64_string_serde")]
     pub max_value: i64,
+    #[serde(with = "i64_string_serde")]
     pub increment_by: i64,
     pub cycle: bool,
+    #[serde(with = "i64_string_serde")]
     pub cache_size: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_by: Option<String>,
@@ -762,6 +789,8 @@ pub struct ExtensionDefinition {
     pub key: ObjectKey,
     pub version: String,
     pub relocatable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }

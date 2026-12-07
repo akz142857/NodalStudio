@@ -30,6 +30,10 @@ function splitSchemaTable(qualified: string): { schema?: string; table: string }
   return { schema: qualified.slice(0, dot), table: qualified.slice(dot + 1) };
 }
 
+const RESERVED_TWO_CHAR_SQL_KEYWORDS = new Set([
+  "as", "at", "by", "do", "if", "in", "is", "no", "of", "on", "or", "to",
+]);
+
 function deriveAliases(sourceTable: string, targetTable: string): [string, string] {
   const s = sourceTable.replace(/^[^A-Za-z]+/, "").charAt(0).toLowerCase() || "a";
   const t = targetTable.replace(/^[^A-Za-z]+/, "").charAt(0).toLowerCase() || "b";
@@ -37,7 +41,13 @@ function deriveAliases(sourceTable: string, targetTable: string): [string, strin
   if (sourceTable === targetTable) return [`${s}1`, `${s}2`];
   const s2 = sourceTable.slice(0, 2).toLowerCase();
   const t2 = targetTable.slice(0, 2).toLowerCase();
-  if (s2 !== t2 && /^[a-z][a-z0-9_]*$/.test(s2) && /^[a-z][a-z0-9_]*$/.test(t2)) {
+  if (
+    s2 !== t2
+    && /^[a-z][a-z0-9_]*$/.test(s2)
+    && /^[a-z][a-z0-9_]*$/.test(t2)
+    && !RESERVED_TWO_CHAR_SQL_KEYWORDS.has(s2)
+    && !RESERVED_TWO_CHAR_SQL_KEYWORDS.has(t2)
+  ) {
     return [s2, t2];
   }
   return [`${s}1`, `${t}2`];

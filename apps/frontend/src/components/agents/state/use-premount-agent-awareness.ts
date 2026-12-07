@@ -25,6 +25,7 @@ export function usePremountAgentAwareness(enabled: boolean): PremountAgentAwaren
   useEffect(() => {
     if (!enabled) return;
     let active = true;
+    let refreshSeq = 0;
 
     const computeFallbackLocalStorageCount = (): number => {
       try {
@@ -44,6 +45,7 @@ export function usePremountAgentAwareness(enabled: boolean): PremountAgentAwaren
     };
 
     const refresh = async () => {
+      const seq = ++refreshSeq;
       let interrupted = 0;
       if (isDesktopRecordStoreAvailable()) {
         try {
@@ -55,7 +57,7 @@ export function usePremountAgentAwareness(enabled: boolean): PremountAgentAwaren
       } else {
         interrupted = computeFallbackLocalStorageCount();
       }
-      if (active) {
+      if (active && seq === refreshSeq) {
         setCounts((prev) => (
           prev.interruptedPlanCount === interrupted
             ? prev

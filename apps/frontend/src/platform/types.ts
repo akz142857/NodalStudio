@@ -297,12 +297,12 @@ export interface TableDefinition {
 export interface SequenceDefinition {
   key: ObjectKey;
   dataType: string;
-  startValue: number;
-  minValue: number;
-  maxValue: number;
-  incrementBy: number;
+  startValue: string | number;
+  minValue: string | number;
+  maxValue: string | number;
+  incrementBy: string | number;
   cycle: boolean;
-  cacheSize: number;
+  cacheSize: string | number;
   ownedBy?: string | null;
   owner?: string | null;
   comment?: string | null;
@@ -320,6 +320,7 @@ export interface ExtensionDefinition {
   key: ObjectKey;
   version: string;
   relocatable: boolean;
+  installedSchema?: string | null;
   comment?: string | null;
 }
 

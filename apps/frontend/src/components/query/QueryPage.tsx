@@ -309,6 +309,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     setFocusOutput(false);
     setAppliedDraft(undefined);
     setDraftExecution(undefined);
+    setRawExplainQueryId(undefined);
+    setLastExplainedSql(undefined);
     setLastExecutionRefs(undefined);
     setGeneratedRequest(undefined);
     setOntologyChoice(undefined);
@@ -573,19 +575,26 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }
 
   async function runExplain(sqlText: string) {
-    const explainSql = buildExplainStatement(sqlText, dialect);
+    const plan = planSqlExecution(sqlText, dialect);
+    const singleStatement = plan.kind === "query" && plan.statements.length > 0
+      ? plan.statements[0]
+      : sqlText;
+    const explainSql = buildExplainStatement(singleStatement, dialect);
     if (!explainSql) {
       setSession((current) => ({ ...current, outcome: undefined, message: bt("queryExecution.enterQuery"), activeTab: "message", outputCollapsed: false }));
       editorRef.current?.focus();
       return;
     }
     setRawExplainQueryId(undefined);
-    setLastExplainedSql(sqlText.trim());
-    await run(explainSql);
+    setLastExplainedSql(singleStatement.trim());
+    await run(explainSql, false, true);
   }
 
-  async function run(sqlText: string, review = false) {
+  async function run(sqlText: string, review = false, fromExplain = false) {
     if (!active || !snapshot || !desktopReady || nonSqlTab || executing || activeQuery.current || ddlInFlight.current || editorBlocked) return;
+    if (!fromExplain) {
+      setLastExplainedSql(undefined);
+    }
     if (session.origin?.kind === "unavailable" || (projectHandoff && (projectHandoff.sourceId !== sourceId || projectHandoff.snapshotId !== snapshot.id))) {
       setSession((current) => ({ ...current, outcome: "failed", message: bt("codeView.queryTargetError"), activeTab: "message", outputCollapsed: false }));
       return;
@@ -1016,7 +1025,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     : currentOpen?.kind ? bt(session.draft.trim() ? "savedQueries.draftPreserved" : "savedQueries.openEditor")
     : bt(session.draft.trim() ? "business.replaceItAppendTheGeneratedTableQueryOrKeep" : "business.openTheGeneratedReadOnlyQueryInTheEditor");
 
-  const activeExplainPlan = useMemo(() => parseExplainResult(activeResult), [activeResult]);
+  const activeExplainPlan = useMemo(() => parseExplainResult(activeResult, dialect), [activeResult, dialect]);
   const showingExplainPlan = Boolean(activeExplainPlan && activeResult && rawExplainQueryId !== activeResult.queryId);
   const dialectLabel = snapshot?.database.databaseType === "postgreSql"
     ? "PostgreSQL"
@@ -1088,13 +1097,14 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     if (!modifier || event.altKey || isKeyboardComposing(event.nativeEvent, event.target)) return;
     const key = event.key.toLowerCase();
     if (key !== "r" && key !== "enter" && key !== "." && key !== "e") return;
+    if (key === "e" && (event.shiftKey || (appleKeyboard && event.ctrlKey && !event.metaKey))) return;
     if (drafting && (key === "enter" || key === "e")) return; // The chat composer owns its send shortcut.
     // Own query shortcuts inside this workspace, including disabled states, so ⌘R cannot refresh the schema.
     event.preventDefault(); event.stopPropagation();
     if (event.repeat || pendingOpen || activeDdlPreview || applyingDdl || classifyingWrite || activeWriteConfirm) return;
     if (key === ".") { if (!event.shiftKey) stopQuery(); return; }
     if (key === "e") {
-      if (!event.shiftKey) void runExplain(editorRef.current?.getCurrentStatementSql() || editorRef.current?.getExecutableSql() || "");
+      void runExplain(editorRef.current?.getCurrentStatementSql() || editorRef.current?.getExecutableSql() || "");
       return;
     }
     if (drafting || (key === "enter" && event.shiftKey)) return;
@@ -1262,6 +1272,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
             active ? (
               showingExplainPlan && activeExplainPlan ? (
                 <ExplainPlanView
+                  key={activeResult?.queryId}
                   plan={activeExplainPlan}
                   sql={lastExplainedSql}
                   onShowRaw={() => activeResult && setRawExplainQueryId(activeResult.queryId)}

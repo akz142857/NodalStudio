@@ -147,6 +147,11 @@ export function AgentCapabilityPicker({
     setShowMore(activeInMore);
   }, [moreModels, open, resolved.model]);
 
+  const onOpenChangeRef = useRef(onOpenChange);
+  useLayoutEffect(() => {
+    onOpenChangeRef.current = onOpenChange;
+  }, [onOpenChange]);
+
   function handleOpenChange(nextOpen: boolean) {
     onOpenChange(nextOpen);
   }
@@ -172,7 +177,7 @@ export function AgentCapabilityPicker({
     };
     const onScroll = (event: Event) => {
       if (event.target instanceof Node && menu.contains(event.target)) return;
-      if (anchorMoved(trigger, origin)) onOpenChange(false);
+      if (anchorMoved(trigger, origin)) onOpenChangeRef.current(false);
     };
 
     position();
@@ -185,7 +190,7 @@ export function AgentCapabilityPicker({
       window.removeEventListener("resize", position);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [onOpenChange, open, portalHost]);
+  }, [open, portalHost]);
 
   useEffect(() => {
     if (!open || (!showFilterInput && !portalHost)) return;
@@ -203,27 +208,33 @@ export function AgentCapabilityPicker({
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !anchorRef.current?.contains(event.target) && !menuRef.current?.contains(event.target)) {
-        onOpenChange(false);
+        onOpenChangeRef.current(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.key !== "Escape" || isKeyboardComposing(event)) return;
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       if (sandboxExpanded) {
         setSandboxExpanded(false);
+        if (portalHost) {
+          menuRef.current?.querySelector<HTMLButtonElement>(".agent-cap-sandbox-row")?.focus({ preventScroll: true });
+        }
         return;
       }
-      onOpenChange(false);
+      onOpenChangeRef.current(false);
       triggerRef.current?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", onPointerDown);
-    if (!portalHost) document.addEventListener("keydown", onKeyDown);
+    // Use capture phase when hosted in a portal inside a ModalSurface so Escape always
+    // dismisses this popover before the parent dialog's Escape/cancel handler fires.
+    document.addEventListener("keydown", onKeyDown, Boolean(portalHost));
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      if (!portalHost) document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, Boolean(portalHost));
     };
-  }, [onOpenChange, open, portalHost, sandboxExpanded]);
+  }, [open, portalHost, sandboxExpanded]);
 
   function handleFloatingKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (!open || !portalHost || event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
@@ -320,9 +331,10 @@ export function AgentCapabilityPicker({
     if (portalHost) menuRef.current?.querySelector<HTMLButtonElement>(".agent-cap-sandbox-row")?.focus({ preventScroll: true });
   }
 
-  const sandboxModes = triggerLabel && (boundTool === "antigravity" || boundTool === "opencode")
-    ? SANDBOX_MODES.filter((mode) => mode !== "plan_readonly")
-    : SANDBOX_MODES;
+  const sandboxModes =
+    triggerLabel && (boundTool === "antigravity" || boundTool === "opencode") && normalizedSandbox !== "plan_readonly"
+      ? SANDBOX_MODES.filter((mode) => mode !== "plan_readonly")
+      : SANDBOX_MODES;
 
   const popup = open ? (
     <div

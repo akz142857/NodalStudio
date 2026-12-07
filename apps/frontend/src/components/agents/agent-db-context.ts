@@ -278,13 +278,53 @@ function formatLocalContextSection(
   tableMap: ReadonlyMap<string, TableDefinition>,
 ): { markdown: string; summaryText: string; tableCount: number; joinCount: number } | null {
   if (!localContext?.hasAny) return null;
-  const working = localContext.workingTables.filter((id) => tableMap.has(id));
-  const workingSet = new Set(working);
-  const frequent = localContext.frequentTables.filter((id) => tableMap.has(id) && !workingSet.has(id));
-  const joins = localContext.frequentJoins.filter(
-    (pair) => pair.tableA !== pair.tableB && tableMap.has(pair.tableA) && tableMap.has(pair.tableB),
-  );
-  const saved = localContext.savedQueryTables.filter((id) => tableMap.has(id));
+  // LocalContextSummary formats table refs as `${schema}.${name}` without quoting,
+  // while tableMap uses `formatTableId(schema, name)` which quotes dotted/special identifiers.
+  const aliasToCanonical = new Map<string, string>();
+  for (const [canonicalId, table] of tableMap.entries()) {
+    aliasToCanonical.set(canonicalId, canonicalId);
+    const unquoted = `${table.key.schema}.${table.key.name}`;
+    if (!aliasToCanonical.has(unquoted)) {
+      aliasToCanonical.set(unquoted, canonicalId);
+    }
+  }
+  const resolveId = (id: string) => aliasToCanonical.get(id);
+
+  const working: string[] = [];
+  const workingSet = new Set<string>();
+  for (const rawId of localContext.workingTables) {
+    const resolved = resolveId(rawId);
+    if (resolved && !workingSet.has(resolved)) {
+      workingSet.add(resolved);
+      working.push(resolved);
+    }
+  }
+  const frequent: string[] = [];
+  const frequentSet = new Set<string>();
+  for (const rawId of localContext.frequentTables) {
+    const resolved = resolveId(rawId);
+    if (resolved && !workingSet.has(resolved) && !frequentSet.has(resolved)) {
+      frequentSet.add(resolved);
+      frequent.push(resolved);
+    }
+  }
+  const joins: Array<{ tableA: string; tableB: string }> = [];
+  for (const pair of localContext.frequentJoins) {
+    const a = resolveId(pair.tableA);
+    const b = resolveId(pair.tableB);
+    if (a && b && a !== b) {
+      joins.push({ tableA: a, tableB: b });
+    }
+  }
+  const saved: string[] = [];
+  const savedSet = new Set<string>();
+  for (const rawId of localContext.savedQueryTables) {
+    const resolved = resolveId(rawId);
+    if (resolved && !savedSet.has(resolved)) {
+      savedSet.add(resolved);
+      saved.push(resolved);
+    }
+  }
 
   const lines: string[] = [];
   const parts: string[] = [];

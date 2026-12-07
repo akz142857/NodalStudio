@@ -351,6 +351,15 @@ fn resolve_allowed_table<'a>(
     {
         return Some(*exact);
     }
+    let mut qualified_ci = allowed_tables
+        .iter()
+        .filter(|t| normalize_table_lookup(&canonical_table_key(&t.key.schema, &t.key.name)) == needle);
+    if let Some(first_qualified) = qualified_ci.next() {
+        if qualified_ci.next().is_none() {
+            return Some(*first_qualified);
+        }
+        return None;
+    }
     let mut matches = allowed_tables
         .into_iter()
         .filter(|t| normalize_table_lookup(&t.key.name) == needle);
@@ -497,8 +506,12 @@ async fn handle_find_tables(
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
 
+            let normalized_query = normalize_table_lookup(query);
+            if !normalized_query.is_empty() && norm_key == normalized_query {
+                rank_score += 120;
+            }
             for tok in &tokens {
-                if name_lower == *tok || norm_key == *tok {
+                if name_lower == *tok {
                     rank_score += 100;
                 } else if name_lower.contains(tok) {
                     rank_score += 40;

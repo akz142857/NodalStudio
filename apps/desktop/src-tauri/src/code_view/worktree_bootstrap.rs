@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::github_git::{canonicalize_or_normalize, open_primary_repo};
@@ -62,7 +62,7 @@ struct NodalWorktreeConfigJson {
 
 struct ParsedRule {
     negated: bool,
-    matcher: GlobMatcher,
+    matcher: GlobSet,
     raw: String,
 }
 
@@ -105,7 +105,7 @@ fn read_bounded_regular_file(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn is_forbidden_segment(segment: &str) -> bool {
-    matches!(segment, ".git" | ".nodalstudio-worktrees")
+    segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".nodalstudio-worktrees")
 }
 
 fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
@@ -179,30 +179,43 @@ fn compile_copy_rule(raw_line: &str) -> Result<Option<ParsedRule>, String> {
     }
 
     let has_slash = core.contains('/');
-    let glob_expr = if dir_only {
+    let patterns: Vec<String> = if dir_only {
         if anchored || has_slash {
-            format!("{core}/**")
+            vec![format!("{core}/**")]
         } else {
-            format!("{{**/{core}/**,{core}/**}}")
+            vec![format!("**/{core}/**"), format!("{core}/**")]
         }
     } else if anchored || has_slash {
-        format!("{{{core},{core}/**}}")
+        vec![core.to_owned(), format!("{core}/**")]
     } else {
-        format!("{{{core},**/{core},{core}/**,**/{core}/**}}")
+        vec![
+            core.to_owned(),
+            format!("**/{core}"),
+            format!("{core}/**"),
+            format!("**/{core}/**"),
+        ]
     };
 
-    let glob = GlobBuilder::new(&glob_expr)
-        .literal_separator(true)
+    let mut set_builder = GlobSetBuilder::new();
+    for expr in patterns {
+        let glob = GlobBuilder::new(&expr)
+            .literal_separator(true)
+            .build()
+            .map_err(|err| format!("Invalid glob pattern '{raw_line}': {err}"))?;
+        set_builder.add(glob);
+    }
+    let matcher = set_builder
         .build()
         .map_err(|err| format!("Invalid glob pattern '{raw_line}': {err}"))?;
 
     Ok(Some(ParsedRule {
         negated,
-        matcher: glob.compile_matcher(),
+        matcher,
         raw: trimmed.to_owned(),
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_bootstrap_config(primary_root: &Path) -> LoadedBootstrapConfig {
     let mut cfg = LoadedBootstrapConfig::default();
     let mut seen_copy = HashSet::new();
@@ -241,10 +254,34 @@ fn load_bootstrap_config(primary_root: &Path) -> LoadedBootstrapConfig {
 
     // 2. `.nodalstudio/worktree.json`
     let json_rel = format!("{NODAL_WORKTREE_CONFIG_DIR}/{NODAL_WORKTREE_CONFIG_FILE}");
-    let json_path = primary_root
-        .join(NODAL_WORKTREE_CONFIG_DIR)
-        .join(NODAL_WORKTREE_CONFIG_FILE);
-    match read_bounded_regular_file(&json_path) {
+    let nodal_dir = primary_root.join(NODAL_WORKTREE_CONFIG_DIR);
+    let nodal_dir_safe = match std::fs::symlink_metadata(&nodal_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => true,
+        Ok(_) => {
+            push_capped(
+                &mut cfg.warnings,
+                format!(
+                    "Skipped {} because {NODAL_WORKTREE_CONFIG_DIR} is not a regular directory",
+                    nodal_dir.display()
+                ),
+            );
+            false
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            push_capped(
+                &mut cfg.warnings,
+                format!("Failed to inspect {}: {err}", nodal_dir.display()),
+            );
+            false
+        }
+    };
+    let json_path = nodal_dir.join(NODAL_WORKTREE_CONFIG_FILE);
+    match if nodal_dir_safe {
+        read_bounded_regular_file(&json_path)
+    } else {
+        Ok(None)
+    } {
         Ok(Some(content)) => {
             cfg.config_sources.push(json_rel);
             match serde_json::from_str::<NodalWorktreeConfigJson>(&content) {
@@ -369,27 +406,34 @@ fn matches_copy_rules(rules: &[ParsedRule], rel_slash: &str) -> bool {
 }
 
 fn should_skip_heavy_dir(dir_name: &str, rules: &[ParsedRule]) -> bool {
-    if matches!(dir_name, ".git" | ".nodalstudio-worktrees") {
+    if is_forbidden_segment(dir_name) {
         return true;
     }
-    let heavy = matches!(
-        dir_name,
-        "node_modules"
-            | "target"
-            | ".pnpm-store"
-            | ".venv"
-            | "venv"
-            | "__pycache__"
-            | ".next"
-            | "dist"
-    );
+    let heavy = [
+        "node_modules",
+        "target",
+        ".pnpm-store",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".next",
+        "dist",
+    ]
+    .iter()
+    .any(|name| dir_name.eq_ignore_ascii_case(name));
     if !heavy {
         return false;
     }
-    // Only descend into known heavy directories when a positive rule explicitly names it.
-    !rules
-        .iter()
-        .any(|rule| !rule.negated && rule.raw.contains(dir_name))
+    // Only descend into known heavy directories when a positive rule explicitly names the segment.
+    !rules.iter().any(|rule| {
+        !rule.negated
+            && rule
+                .raw
+                .trim_start_matches('!')
+                .replace('\\', "/")
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case(dir_name))
+    })
 }
 
 fn collect_matching_files(
@@ -479,10 +523,22 @@ fn apply_bootstrap_symlinks(
             );
             continue;
         };
-        if !canonical_source.starts_with(canonical_primary) {
+        let Ok(resolved_rel) = canonical_source.strip_prefix(canonical_primary) else {
             push_capped(
                 &mut summary.warnings,
                 format!("Refused symlink '{rel_str}': source escapes primary repository"),
+            );
+            continue;
+        };
+        if resolved_rel.as_os_str().is_empty()
+            || resolved_rel.components().any(|component| match component {
+                Component::Normal(part) => is_forbidden_segment(&part.to_string_lossy()),
+                _ => true,
+            })
+        {
+            push_capped(
+                &mut summary.warnings,
+                format!("Refused symlink '{rel_str}': resolved target points to a protected path"),
             );
             continue;
         }

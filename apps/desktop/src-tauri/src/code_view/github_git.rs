@@ -513,6 +513,9 @@ pub(crate) fn sanitize_worktree_name(raw: &str) -> Result<String, String> {
         || cleaned == "."
         || cleaned == ".."
         || cleaned.eq_ignore_ascii_case(".git")
+        || Path::new(cleaned)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
         || cleaned.len() > MAX_WORKTREE_NAME_LEN
     {
         return Err("invalid_worktree_name::Worktree name is invalid".to_owned());

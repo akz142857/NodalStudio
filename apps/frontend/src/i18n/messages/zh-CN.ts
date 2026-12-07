@@ -5988,7 +5988,7 @@ export const zhCN = {
   "objects.sequence": "序列",
   "objects.customTypes": "类型",
   "objects.customType": "自定义类型",
-  "objects.extensions": "Extensions",
+  "objects.extensions": "扩展插件",
   "objects.extension": "扩展插件",
   "objects.sequenceDetails": "序列属性",
   "objects.dataType": "数据类型",
@@ -6008,4 +6008,6 @@ export const zhCN = {
   "objects.indexMethod": "索引方法",
   "objects.indexColumns": "索引列",
   "objects.unique": "唯一索引",
+  "objects.installedSchema": "所属模式",
+  "agentsWorkspace.worktreeHygieneDetached": "游离 HEAD",
 } as const satisfies Record<keyof typeof en, string>;

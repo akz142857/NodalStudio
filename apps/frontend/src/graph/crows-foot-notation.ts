@@ -9,7 +9,8 @@ export type CrowsFootTone =
   | "added"
   | "deleted"
   | "modified"
-  | "accessibleOrange";
+  | "accessibleOrange"
+  | "accessibleBlue";
 
 export const CROWS_FOOT_TONE_COLORS: Record<CrowsFootTone, string> = {
   physical: "var(--ds-relation-physical)",
@@ -20,6 +21,7 @@ export const CROWS_FOOT_TONE_COLORS: Record<CrowsFootTone, string> = {
   deleted: "var(--ds-relation-deleted)",
   modified: "var(--ds-relation-modified)",
   accessibleOrange: "var(--ds-relation-accessible-orange)",
+  accessibleBlue: "var(--ds-relation-accessible-blue)",
 };
 
 export const CROWS_FOOT_SYMBOLS: readonly CrowsFootSymbol[] = ["one", "zeroOne", "many", "zeroMany"];
@@ -32,10 +34,18 @@ export const CROWS_FOOT_TONES: readonly CrowsFootTone[] = [
   "deleted",
   "modified",
   "accessibleOrange",
+  "accessibleBlue",
 ];
 
 export function crowsFootMarkerId(tone: CrowsFootTone, symbol: CrowsFootSymbol, prefix = "nodal-cf"): string {
   return `${prefix}-${tone}-${symbol}`;
+}
+
+export function muteCrowsFootMarkerId(markerId: string): string {
+  return markerId.replace(
+    /-(physical|logical|inferred|muted|added|deleted|modified|accessibleOrange|accessibleBlue)-(one|zeroOne|many|zeroMany)$/,
+    "-muted-$2",
+  );
 }
 
 export function resolveCrowsFootTone(color: string): CrowsFootTone {
@@ -47,6 +57,7 @@ export function resolveCrowsFootTone(color: string): CrowsFootTone {
     case "var(--ds-relation-deleted)": return "deleted";
     case "var(--ds-relation-modified)": return "modified";
     case "var(--ds-relation-accessible-orange)": return "accessibleOrange";
+    case "var(--ds-relation-accessible-blue)": return "accessibleBlue";
     default: return "physical";
   }
 }
@@ -63,13 +74,14 @@ export function resolvePhysicalCrowsFoot(options: {
 
 export function resolveLogicalCrowsFoot(
   cardinality: LogicalRelationship["cardinality"],
-): { start: CrowsFootSymbol; end: CrowsFootSymbol } {
+): { start: CrowsFootSymbol; end: CrowsFootSymbol } | undefined {
   switch (cardinality) {
     case "oneToOne": return { start: "one", end: "one" };
     case "oneToMany": return { start: "one", end: "many" };
     case "manyToMany": return { start: "many", end: "many" };
-    case "manyToOne":
+    case "manyToOne": return { start: "many", end: "one" };
+    case "unspecified":
     default:
-      return { start: "many", end: "one" };
+      return undefined;
   }
 }

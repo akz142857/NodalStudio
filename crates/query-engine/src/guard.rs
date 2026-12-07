@@ -255,7 +255,7 @@ fn validate_select(select: &Select) -> Result<(), QueryError> {
     Ok(())
 }
 
-/// Accepts one `SQLite` SELECT/WITH with no extension, file or PRAGMA functions.
+/// Accepts one `SQLite` SELECT/WITH (or `EXPLAIN QUERY PLAN` wrapping one) with no extension, file or PRAGMA functions.
 /// # Errors
 /// Rejects unsupported statements, side effects and ambiguous SQL.
 pub fn validate_read_only_sqlite(sql: &str) -> Result<(), QueryError> {
@@ -266,15 +266,37 @@ pub fn validate_read_only_sqlite(sql: &str) -> Result<(), QueryError> {
     }
     let statements = Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, sql)
         .map_err(|_| QueryError::Validation("SQLite SQL could not be parsed.".into()))?;
-    if statements.len() != 1 || !matches!(statements[0], Statement::Query(_)) {
+    if statements.len() != 1 {
         return Err(QueryError::Validation(
-            "Exactly one read-only SELECT or WITH query is allowed.".into(),
+            "Exactly one read-only SELECT, WITH, or EXPLAIN QUERY PLAN statement is allowed.".into(),
         ));
     }
+    let target_query = match &statements[0] {
+        Statement::Query(query) => query.as_ref(),
+        Statement::Explain {
+            query_plan: true,
+            analyze,
+            options,
+            statement,
+            ..
+        } if !has_explain_analyze(*analyze, options.as_deref()) => match statement.as_ref() {
+            Statement::Query(query) => query.as_ref(),
+            _ => {
+                return Err(QueryError::Validation(
+                    "EXPLAIN QUERY PLAN only supports read-only SELECT or WITH queries.".into(),
+                ));
+            }
+        },
+        _ => {
+            return Err(QueryError::Validation(
+                "Exactly one read-only SELECT, WITH, or EXPLAIN QUERY PLAN statement is allowed."
+                    .into(),
+            ));
+        }
+    };
     // VALUES is a read-only expression used by ordinary SQLite CTE anchors.
     // Keep the outer command restricted to SELECT/WITH rather than standalone VALUES.
-    if matches!(&statements[0], Statement::Query(query) if query.with.is_none() && matches!(query.body.as_ref(), SetExpr::Values(_)))
-    {
+    if target_query.with.is_none() && matches!(target_query.body.as_ref(), SetExpr::Values(_)) {
         return Err(QueryError::Validation(
             "Use SELECT or WITH for SQLite queries.".into(),
         ));
@@ -477,6 +499,33 @@ mod tests {
             assert!(
                 validate_read_only_postgres(sql).is_err(),
                 "accepted postgres {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_sqlite_explain_query_plan_read_only() {
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT * FROM users WHERE id = 1",
+            "EXPLAIN QUERY PLAN WITH cte AS (SELECT 1 AS id) SELECT id FROM cte",
+        ] {
+            assert!(
+                validate_read_only_sqlite(sql).is_ok(),
+                "rejected sqlite {sql}"
+            );
+        }
+
+        for sql in [
+            "EXPLAIN SELECT * FROM users",
+            "EXPLAIN QUERY PLAN DELETE FROM users",
+            "EXPLAIN QUERY PLAN UPDATE users SET name = 'x'",
+            "EXPLAIN QUERY PLAN INSERT INTO users VALUES (1)",
+            "EXPLAIN QUERY PLAN SELECT load_extension('x')",
+            "EXPLAIN QUERY PLAN VALUES (1)",
+        ] {
+            assert!(
+                validate_read_only_sqlite(sql).is_err(),
+                "accepted sqlite {sql}"
             );
         }
     }

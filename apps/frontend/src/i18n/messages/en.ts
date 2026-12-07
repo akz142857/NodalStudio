@@ -6006,4 +6006,6 @@ export const en = {
   "objects.indexMethod": "Method",
   "objects.indexColumns": "Columns",
   "objects.unique": "Unique",
+  "objects.installedSchema": "Schema",
+  "agentsWorkspace.worktreeHygieneDetached": "detached HEAD",
 } as const;

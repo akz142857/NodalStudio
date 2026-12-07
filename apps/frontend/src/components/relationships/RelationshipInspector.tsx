@@ -99,10 +99,21 @@ export function RelationshipInspector({
     };
   }, [updatePosition]);
 
+  const joinCopiedTimerRef = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => () => window.clearTimeout(joinCopiedTimerRef.current), []);
+
   const data = edge.data;
   if (!data) return null;
-  const sourceEndpoint = logicalRelationship?.source ?? { schema: "", table: edge.source, columns: [data.sourceColumn] };
-  const targetEndpoint = logicalRelationship?.target ?? { schema: "", table: edge.target, columns: [data.targetColumn] };
+  const sourceEndpoint = logicalRelationship?.source ?? {
+    schema: data.sourceSchema ?? "",
+    table: data.sourceTable ?? edge.source,
+    columns: data.sourceColumns && data.sourceColumns.length > 0 ? data.sourceColumns : [data.sourceColumn],
+  };
+  const targetEndpoint = logicalRelationship?.target ?? {
+    schema: data.targetSchema ?? "",
+    table: data.targetTable ?? edge.target,
+    columns: data.targetColumns && data.targetColumns.length > 0 ? data.targetColumns : [data.targetColumn],
+  };
   const joinSql = buildRelationshipJoinSql({
     sourceSchema: sourceEndpoint.schema || undefined,
     sourceTable: sourceEndpoint.table,
@@ -113,7 +124,7 @@ export function RelationshipInspector({
     nullable: data.sourceNullable,
     dialect,
   });
-  const joinTitle = `${sourceEndpoint.table.split(".").at(-1) ?? sourceEndpoint.table} ⋈ ${targetEndpoint.table.split(".").at(-1) ?? targetEndpoint.table}`;
+  const joinTitle = `${data.sourceTable ?? sourceEndpoint.table.split(".").at(-1) ?? sourceEndpoint.table} ⋈ ${data.targetTable ?? targetEndpoint.table.split(".").at(-1) ?? targetEndpoint.table}`;
   const kindLabel = data.relationshipKind === "physical"
     ? bt("business.physicalFK")
     : data.relationshipKind === "logical"
@@ -150,7 +161,7 @@ export function RelationshipInspector({
       ><div><span className="relationship-kind" data-kind={data.relationshipKind}>{kindLabel}</span><h2>{data.relationshipKind === "logical" ? bt("business.modelRelationship") : data.relationshipKind === "physical" ? bt("business.databaseForeignKey") : bt("business.suggestedRelationship")}</h2></div><button type="button" aria-label={bt("business.closeRelationshipDetails")} onClick={onClose}><ActionIcon name="close" /></button></header>
       {data.relationshipKind === "logical" ? <p className="relationship-fact-note">{bt("business.userDefinedLinkModelOnlyThisDashedLineIs")}</p> : null}
       {data.constraintName ? <p className="relationship-name">{data.constraintName}</p> : null}
-      <RelationshipEndpoints source={logicalRelationship?.source ?? { schema: "", table: edge.source, columns: [data.sourceColumn] }} target={logicalRelationship?.target ?? { schema: "", table: edge.target, columns: [data.targetColumn] }} />
+      <RelationshipEndpoints source={sourceEndpoint} target={targetEndpoint} />
       <dl>
         {data.changeStatus ? <div><dt>{bt("business.change")}</dt><dd>{data.changeStatus} · {data.snapshotSide === "before" ? bt("business.beforeSnapshot") : bt("business.afterSnapshot")}</dd></div> : null}
         {data.cardinality ? <div><dt>{bt("business.cardinality")}</dt><dd>{translateUiLabel(relationshipCardinalityLabel(data.cardinality), bt)}</dd></div> : null}
@@ -176,10 +187,12 @@ export function RelationshipInspector({
         <button
           type="button"
           onClick={() => {
+            if (!navigator.clipboard?.writeText) return;
             void navigator.clipboard.writeText(joinSql).then(() => {
               setJoinCopied(true);
-              window.setTimeout(() => setJoinCopied(false), 1600);
-            });
+              window.clearTimeout(joinCopiedTimerRef.current);
+              joinCopiedTimerRef.current = window.setTimeout(() => setJoinCopied(false), 1600);
+            }).catch(() => undefined);
           }}
         >
           {joinCopied ? bt("relationships.joinSqlCopied") : bt("relationships.copyJoinSql")}

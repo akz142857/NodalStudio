@@ -48,15 +48,17 @@ export function formatSequenceDdl(seq: SequenceDefinition): string {
 export function formatExtensionDdl(ext: ExtensionDefinition): string {
   const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
   const esc = (s: string) => s.replaceAll("'", "''");
-  return `CREATE EXTENSION IF NOT EXISTS ${quote(ext.key.name)}\n  SCHEMA ${quote(ext.key.schema)}\n  VERSION '${esc(ext.version)}';`;
+  const targetSchema = ext.installedSchema || ext.key.schema;
+  return `CREATE EXTENSION IF NOT EXISTS ${quote(ext.key.name)}\n  SCHEMA ${quote(targetSchema)}\n  VERSION '${esc(ext.version)}';`;
 }
 
 export function formatSchemaIndexDdl(item: SchemaIndexObject): string {
   if (item.index.definition) return item.index.definition;
+  const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
   const unique = item.index.unique ? "UNIQUE " : "";
   const cols = item.index.columns.join(", ");
   const whereClause = item.index.predicate ? ` WHERE ${item.index.predicate}` : "";
-  return `CREATE ${unique}INDEX "${item.index.name}" ON "${item.key.schema}"."${item.ownerName}" USING ${item.index.method} (${cols})${whereClause};`;
+  return `CREATE ${unique}INDEX ${quote(item.index.name)} ON ${quote(item.key.schema)}.${quote(item.ownerName)} USING ${item.index.method} (${cols})${whereClause};`;
 }
 
 export function collectSchemaIndexes(

@@ -378,8 +378,8 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
 
         {sequence ? (
           <div className="object-properties-section">
-            <h4 className="object-properties-section-title">{t("objects.sequenceDetails")}</h4>
-            <dl className="object-properties-list">
+            <h3 className="object-properties-section-label">{t("objects.sequenceDetails")}</h3>
+            <dl className="object-document-properties">
               <div><dt>{t("objects.dataType")}</dt><dd className="object-property-mono">{sequence.dataType}</dd></div>
               <div><dt>{t("objects.startValue")}</dt><dd className="object-property-mono">{sequence.startValue}</dd></div>
               <div><dt>{t("objects.incrementBy")}</dt><dd className="object-property-mono">{sequence.incrementBy}</dd></div>
@@ -395,8 +395,8 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
 
         {customType ? (
           <div className="object-properties-section">
-            <h4 className="object-properties-section-title">{t("objects.customTypeDetails")}</h4>
-            <dl className="object-properties-list">
+            <h3 className="object-properties-section-label">{t("objects.customTypeDetails")}</h3>
+            <dl className="object-document-properties">
               <div><dt>{t("objects.typeKind")}</dt><dd className="object-property-mono">{customType.typeKind}</dd></div>
               {customType.owner ? <div><dt>{t("objects.owner")}</dt><dd>{customType.owner}</dd></div> : null}
               {customType.comment ? <div><dt>{t("viewDesigner.comment")}</dt><dd>{customType.comment}</dd></div> : null}
@@ -406,9 +406,10 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
 
         {extension ? (
           <div className="object-properties-section">
-            <h4 className="object-properties-section-title">{t("objects.extensionDetails")}</h4>
-            <dl className="object-properties-list">
+            <h3 className="object-properties-section-label">{t("objects.extensionDetails")}</h3>
+            <dl className="object-document-properties">
               <div><dt>{t("objects.extensionVersion")}</dt><dd className="object-property-mono">{extension.version}</dd></div>
+              {extension.installedSchema ? <div><dt>{t("objects.installedSchema")}</dt><dd className="object-property-mono">{extension.installedSchema}</dd></div> : null}
               <div><dt>{t("objects.relocatable")}</dt><dd>{extension.relocatable ? t("viewDesigner.yes") : t("viewDesigner.no")}</dd></div>
               {extension.comment ? <div><dt>{t("viewDesigner.comment")}</dt><dd>{extension.comment}</dd></div> : null}
             </dl>
@@ -417,8 +418,8 @@ export function ObjectDocumentProperties({ object }: { object: DocumentObject })
 
         {schemaIndex ? (
           <div className="object-properties-section">
-            <h4 className="object-properties-section-title">{t("objects.indexDetails")}</h4>
-            <dl className="object-properties-list">
+            <h3 className="object-properties-section-label">{t("objects.indexDetails")}</h3>
+            <dl className="object-document-properties">
               <div><dt>{t("objects.onRelation")}</dt><dd className="object-property-mono">{schemaIndex.ownerName}</dd></div>
               <div><dt>{t("objects.indexMethod")}</dt><dd className="object-property-mono">{schemaIndex.index.method}</dd></div>
               <div><dt>{t("objects.indexColumns")}</dt><dd className="object-property-mono">{schemaIndex.index.columns.join(", ")}</dd></div>

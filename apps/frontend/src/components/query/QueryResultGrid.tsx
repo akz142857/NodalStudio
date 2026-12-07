@@ -2,7 +2,7 @@ import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n, useEventTranslator } from "../../i18n";
 import type { DatabaseType, NodalStudioPlatform, QueryExecutionResult } from "../../platform";
 import type { TableSort } from "../../platform/table-data-preferences";
-import { useEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 
 import { CellValueInspector } from "./CellValueInspector";
 import { isJsonLikeCell } from "./cell-value-inspector";
@@ -88,6 +88,13 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   const [column, setColumn] = useState<number>();
   const profileTrigger = useRef<HTMLButtonElement>(null);
   const [exporting, setExporting] = useState(false);
+  const jsonLikeByRow = useMemo(
+    () => result.rows.map((row) => row.map((cell, colIndex) => {
+      const colMeta = result.columns[colIndex];
+      return colMeta ? isJsonLikeCell(cell, colMeta.databaseType) : false;
+    })),
+    [result],
+  );
   const [activeCell, setActiveCell] = useState<{ row: number; column: number }>();
   const [inspectedCell, setInspectedCell] = useState<{ row: number; column: number }>();
   const rowCopy = useDataRowCopy(result.queryId);
@@ -225,7 +232,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
             }}>
             <th scope="row" className="query-row-heading"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => {
               const colMeta = result.columns[columnIndex];
-              const jsonLike = colMeta ? isJsonLikeCell(cell, colMeta.databaseType) : false;
+              const jsonLike = jsonLikeByRow[absoluteRowIndex]?.[columnIndex] ?? false;
               return <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
               data-column-selected={highlightedColumn !== undefined && colMeta?.name === highlightedColumn || undefined}
               onClick={() => setActiveCell({ row: absoluteRowIndex, column: columnIndex })}
@@ -251,6 +258,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
     {exporting && platform ? <ResultExportDialog result={result} selected={selected} platform={platform} dialect={dialect} tableName={statementTable ? `${statementTable.table.key.schema}.${statementTable.table.key.name}` : undefined} currentTablePage={tableRowOffset !== undefined} onClose={() => setExporting(false)} /> : null}
     {inspectedCell && result.columns[inspectedCell.column] && result.rows[inspectedCell.row]?.[inspectedCell.column] ? (
       <CellValueInspector
+        key={`${result.queryId}:${inspectedCell.row}:${inspectedCell.column}`}
         columnName={result.columns[inspectedCell.column].name}
         databaseType={result.columns[inspectedCell.column].databaseType}
         cell={result.rows[inspectedCell.row][inspectedCell.column]}

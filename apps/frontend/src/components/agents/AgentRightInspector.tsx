@@ -1413,7 +1413,7 @@ export function AgentRightInspector({
                           <span className="agents-orch-inline-text">
                             <strong>{entry.name}</strong>
                             <span>
-                              {entry.branch ?? "detached"}
+                              {entry.branch ?? t("agentsWorkspace.worktreeHygieneDetached")}
                               {isActiveWorkspace
                                 ? ` · ${t("agentsWorkspace.worktreeHygieneActiveWorkspace")}`
                                 : occupied

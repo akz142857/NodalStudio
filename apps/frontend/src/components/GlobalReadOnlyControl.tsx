@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { useI18n } from "../i18n";
 import type { ConnectionEnvironment, GlobalReadOnlyStatus } from "../platform/types";
@@ -32,20 +32,47 @@ export function GlobalReadOnlyControl({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const expiresMs = !status.enabled && status.unlockExpiresAt ? Date.parse(status.unlockExpiresAt) : Number.NaN;
   const hasCountdown = Number.isFinite(expiresMs);
+  const fireUnlockExpired = useEffectEvent(() => {
+    onUnlockExpired?.();
+  });
+  const expiredFiredForRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!hasCountdown) return;
+    if (!hasCountdown) {
+      expiredFiredForRef.current = null;
+      return;
+    }
+    let timerId: number | undefined;
     const tick = () => {
       const current = Date.now();
       setNowMs(current);
       if (current >= expiresMs) {
-        onUnlockExpired?.();
+        if (timerId !== undefined) {
+          window.clearInterval(timerId);
+          timerId = undefined;
+        }
+        if (expiredFiredForRef.current !== expiresMs) {
+          expiredFiredForRef.current = expiresMs;
+          fireUnlockExpired();
+        }
       }
     };
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === "hidden") return;
+      tick();
+    };
     tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
-  }, [expiresMs, hasCountdown, onUnlockExpired]);
+    if (Date.now() < expiresMs) {
+      timerId = window.setInterval(tick, 1000);
+    }
+    window.addEventListener("focus", onVisibilityOrFocus);
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    return () => {
+      if (timerId !== undefined) window.clearInterval(timerId);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+    };
+  }, [expiresMs, hasCountdown]);
 
   const remainingMs = hasCountdown ? Math.max(0, expiresMs - nowMs) : undefined;
   const state = status.enforcedByPolicy

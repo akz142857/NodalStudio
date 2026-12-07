@@ -269,8 +269,10 @@ pub(crate) async fn list_managed_worktree_hygiene(
             return Err("invalid_input::A valid Git repository path is required.".into());
         }
         let active_cli_paths = cli_state.active_worktree_paths();
-        let active_terminal_cwds = terminal_state.active_session_cwds();
+        let active_terminal_sessions = terminal_state.snapshot_active_sessions();
         tokio::task::spawn_blocking(move || {
+            let active_terminal_cwds =
+                TerminalState::resolve_session_cwds(&active_terminal_sessions);
             inspect_managed_worktree_hygiene_in_repo(
                 Path::new(&trimmed),
                 &active_cli_paths,
@@ -308,9 +310,11 @@ pub(crate) async fn cleanup_managed_worktree(
         }
         let gate = WORKTREE_ACTIVITY_GATE.lock().await;
         let active_cli_paths = cli_state.active_worktree_paths();
-        let active_terminal_cwds = terminal_state.active_session_cwds();
+        let active_terminal_sessions = terminal_state.snapshot_active_sessions();
         tokio::task::spawn_blocking(move || {
             let _gate = gate;
+            let active_terminal_cwds =
+                TerminalState::resolve_session_cwds(&active_terminal_sessions);
             cleanup_managed_worktree_checked(
                 Path::new(&repo_trimmed),
                 Path::new(&wt_trimmed),
@@ -393,6 +397,7 @@ pub(crate) struct CompareWorktreeDiffEntry {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn create_compare_worktrees_in_repo(
     input: &CreateCompareWorktreesInput,
 ) -> Result<CompareWorktreesResult, String> {
@@ -438,6 +443,7 @@ pub(crate) fn create_compare_worktrees_in_repo(
     let repo = git2::Repository::discover(repo_trimmed)
         .map_err(|err| format!("git_open_failed::{err}"))?;
     let (primary_repo, primary_root, _) = open_primary_repo(&repo)?;
+    let managed_root = managed_worktrees_root(&primary_root)?;
     let (base_branch, _) = read_head_branch_and_sha(&primary_repo);
     let base_commit = if let Some(base_ref) = input
         .base_ref
@@ -454,14 +460,38 @@ pub(crate) fn create_compare_worktrees_in_repo(
     };
     let base_commit_sha = base_commit.id().to_string();
 
-    let mut created_paths: Vec<PathBuf> = Vec::new();
-    let mut results: Vec<CompareCandidateWorktree> =
+    // Pre-validate every candidate worktree name and branch before creating any of them so
+    // a later conflict or length violation never leaves earlier branches behind, and so an
+    // existing compare branch at an older commit can never silently violate base_commit_sha pinning.
+    let mut planned_candidates: Vec<(String, String, String, String)> =
         Vec::with_capacity(normalized_candidates.len());
-
     for (id, label, safe_suffix) in normalized_candidates {
+        let worktree_name = sanitize_worktree_name(&format!("compare-{safe_slug}-{safe_suffix}"))?;
+        let branch_name = format!("compare/{safe_slug}/{safe_suffix}");
+        if primary_repo
+            .find_branch(&branch_name, git2::BranchType::Local)
+            .is_ok()
+        {
+            return Err(format!(
+                "compare_branch_exists::Compare branch '{branch_name}' already exists."
+            ));
+        }
+        if managed_root.join(&worktree_name).exists() {
+            return Err(format!(
+                "compare_worktree_exists::Compare worktree '{worktree_name}' already exists."
+            ));
+        }
+        planned_candidates.push((id, label, worktree_name, branch_name));
+    }
+
+    let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut created_branches: Vec<String> = Vec::new();
+    let mut results: Vec<CompareCandidateWorktree> = Vec::with_capacity(planned_candidates.len());
+
+    for (id, label, worktree_name, branch_name) in planned_candidates {
         let wt_input = CreateManagedWorktreeInput {
-            worktree_name: format!("compare-{safe_slug}-{safe_suffix}"),
-            branch_name: Some(format!("compare/{safe_slug}/{safe_suffix}")),
+            worktree_name,
+            branch_name: Some(branch_name.clone()),
             base_ref: None,
             target_sha: Some(base_commit_sha.clone()),
             detached: false,
@@ -470,6 +500,7 @@ pub(crate) fn create_compare_worktrees_in_repo(
             Ok(created) => {
                 if !created.reused {
                     created_paths.push(PathBuf::from(&created.path));
+                    created_branches.push(branch_name);
                 }
                 results.push(CompareCandidateWorktree {
                     id,
@@ -485,6 +516,11 @@ pub(crate) fn create_compare_worktrees_in_repo(
             Err(err) => {
                 for created_path in &created_paths {
                     let _ = remove_managed_worktree_in_repo(&primary_repo, created_path, true);
+                }
+                for branch in &created_branches {
+                    if let Ok(mut b) = primary_repo.find_branch(branch, git2::BranchType::Local) {
+                        let _ = b.delete();
+                    }
                 }
                 return Err(err);
             }
@@ -522,15 +558,13 @@ pub(crate) fn inspect_compare_worktrees_diff_in_repo(
 ) -> Result<Vec<CompareWorktreeDiffEntry>, String> {
     let repo =
         git2::Repository::discover(repo_path).map_err(|err| format!("git_open_failed::{err}"))?;
-    let (primary_repo, _, _) = open_primary_repo(&repo)?;
+    let (primary_repo, primary_root, _) = open_primary_repo(&repo)?;
+    let managed_root = resolve_managed_root_for_lookup(&primary_root);
     let base_oid = Oid::from_str(base_commit_sha.trim())
         .map_err(|err| format!("invalid_git_ref::Invalid base commit SHA: {err}"))?;
-    let base_commit = primary_repo
+    primary_repo
         .find_commit(base_oid)
         .map_err(|err| format!("git_ref_not_found::{err}"))?;
-    let base_tree = base_commit
-        .tree()
-        .map_err(|err| format!("git_tree_failed::{err}"))?;
 
     let mut entries = Vec::with_capacity(worktree_paths.len());
     for wt_path in worktree_paths {
@@ -543,6 +577,31 @@ pub(crate) fn inspect_compare_worktrees_diff_in_repo(
             .iter()
             .filter(|cwd| path_is_inside_or_equal(cwd, &canonical))
             .count();
+
+        let is_managed_child = canonical
+            .parent()
+            .is_some_and(|parent| managed_root.as_deref() == Some(parent));
+        if !is_managed_child {
+            entries.push(CompareWorktreeDiffEntry {
+                worktree_path: wt_path.to_string_lossy().into_owned(),
+                exists: wt_path.is_dir(),
+                branch: None,
+                head_commit: None,
+                commits_ahead: 0,
+                changed_files: 0,
+                additions: 0,
+                deletions: 0,
+                files: Vec::new(),
+                active_cli_sessions,
+                active_terminal_sessions,
+                safe_to_clean: false,
+                error: Some(
+                    "invalid_worktree_path::Worktree path is outside this repository's managed worktrees root."
+                        .to_owned(),
+                ),
+            });
+            continue;
+        }
 
         if !wt_path.is_dir() {
             entries.push(CompareWorktreeDiffEntry {
@@ -563,10 +622,50 @@ pub(crate) fn inspect_compare_worktrees_diff_in_repo(
             continue;
         }
 
-        let safety = inspect_worktree_safety_in_repo(&primary_repo, wt_path);
-        let safe_to_clean = safety.as_ref().is_ok_and(|rep| {
-            rep.safe_to_remove && active_cli_sessions == 0 && active_terminal_sessions == 0
-        });
+        let safety = match inspect_worktree_safety_in_repo(&primary_repo, wt_path) {
+            Ok(rep) if !rep.is_primary => rep,
+            Ok(_) => {
+                entries.push(CompareWorktreeDiffEntry {
+                    worktree_path: canonical.to_string_lossy().into_owned(),
+                    exists: true,
+                    branch: None,
+                    head_commit: None,
+                    commits_ahead: 0,
+                    changed_files: 0,
+                    additions: 0,
+                    deletions: 0,
+                    files: Vec::new(),
+                    active_cli_sessions,
+                    active_terminal_sessions,
+                    safe_to_clean: false,
+                    error: Some(
+                        "invalid_worktree_path::Primary repository cannot be inspected as a compare worktree."
+                            .to_owned(),
+                    ),
+                });
+                continue;
+            }
+            Err(err) => {
+                entries.push(CompareWorktreeDiffEntry {
+                    worktree_path: canonical.to_string_lossy().into_owned(),
+                    exists: true,
+                    branch: None,
+                    head_commit: None,
+                    commits_ahead: 0,
+                    changed_files: 0,
+                    additions: 0,
+                    deletions: 0,
+                    files: Vec::new(),
+                    active_cli_sessions,
+                    active_terminal_sessions,
+                    safe_to_clean: false,
+                    error: Some(err),
+                });
+                continue;
+            }
+        };
+        let safe_to_clean =
+            safety.safe_to_remove && active_cli_sessions == 0 && active_terminal_sessions == 0;
 
         let wt_repo = match git2::Repository::open_ext(
             &canonical,
@@ -602,14 +701,40 @@ pub(crate) fn inspect_compare_worktrees_diff_in_repo(
             .and_then(|head_oid| wt_repo.graph_ahead_behind(head_oid, base_oid).ok())
             .map_or(0, |(ahead, _)| ahead);
 
+        let wt_base_tree = match wt_repo
+            .find_commit(base_oid)
+            .and_then(|commit| commit.tree())
+        {
+            Ok(tree) => tree,
+            Err(err) => {
+                entries.push(CompareWorktreeDiffEntry {
+                    worktree_path: canonical.to_string_lossy().into_owned(),
+                    exists: true,
+                    branch,
+                    head_commit,
+                    commits_ahead,
+                    changed_files: 0,
+                    additions: 0,
+                    deletions: 0,
+                    files: Vec::new(),
+                    active_cli_sessions,
+                    active_terminal_sessions,
+                    safe_to_clean,
+                    error: Some(format!("git_tree_failed::{err}")),
+                });
+                continue;
+            }
+        };
+
         let mut diff_opts = DiffOptions::new();
         diff_opts
             .include_untracked(true)
             .recurse_untracked_dirs(true)
             .show_untracked_content(true);
 
-        let diff =
-            match wt_repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts)) {
+        let diff = match wt_repo
+            .diff_tree_to_workdir_with_index(Some(&wt_base_tree), Some(&mut diff_opts))
+        {
                 Ok(d) => d,
                 Err(err) => {
                     entries.push(CompareWorktreeDiffEntry {
@@ -732,9 +857,11 @@ pub(crate) async fn inspect_compare_worktrees_diff(
             return Err("invalid_input::A valid Git repository path is required.".into());
         }
         let active_cli_paths = cli_state.active_worktree_paths();
-        let active_terminal_cwds = terminal_state.active_session_cwds();
+        let active_terminal_sessions = terminal_state.snapshot_active_sessions();
         let targets: Vec<PathBuf> = worktree_paths.into_iter().map(PathBuf::from).collect();
         tokio::task::spawn_blocking(move || {
+            let active_terminal_cwds =
+                TerminalState::resolve_session_cwds(&active_terminal_sessions);
             inspect_compare_worktrees_diff_in_repo(
                 Path::new(&repo_trimmed),
                 &base_commit_sha,

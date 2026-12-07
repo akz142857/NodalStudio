@@ -5,6 +5,7 @@ export function useNativeAgentTools(active = true) {
   const [nativeTools, setNativeTools] = useState<NativeAgentToolStatus[]>([]);
   const [nativeToolsLoaded, setNativeToolsLoaded] = useState(false);
   const requestRef = useRef({ id: 0 });
+  const initialDetectStartedRef = useRef(false);
 
   const redetectTools = useCallback(async () => {
     const request = requestRef.current;
@@ -20,9 +21,18 @@ export function useNativeAgentTools(active = true) {
   }, []);
 
   useEffect(() => {
-    if (!active) return;
     const request = requestRef.current;
     const refresh = () => void redetectTools();
+    if (!active) {
+      // Always perform the first detection even when mounted hidden (e.g. background Quick Dispatch
+      // from TopbarAgentHub) so the workspace initializes instead of stalling on nativeToolsLoaded.
+      if (!initialDetectStartedRef.current) {
+        initialDetectStartedRef.current = true;
+        refresh();
+      }
+      return;
+    }
+    initialDetectStartedRef.current = true;
     refresh();
     window.addEventListener("focus", refresh);
     return () => {

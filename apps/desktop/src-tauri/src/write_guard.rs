@@ -2,6 +2,7 @@
 //! and purely local write-audit helpers.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use schema_model::{ConnectionEnvironment, DataSourceProfile, DatabaseType};
@@ -30,6 +31,7 @@ pub const DEFAULT_STATEMENT_PREVIEW_MAX_CHARS: usize = 2_000;
 struct GlobalReadOnlyInner {
     locked: bool,
     unlock_expires_at: Option<DateTime<Utc>>,
+    unlock_deadline: Option<Instant>,
 }
 
 /// Process-scoped in-memory global database read-only gate.
@@ -47,6 +49,7 @@ impl GlobalReadOnlyState {
         Self(Arc::new(Mutex::new(GlobalReadOnlyInner {
             locked,
             unlock_expires_at: None,
+            unlock_deadline: None,
         })))
     }
 
@@ -55,23 +58,34 @@ impl GlobalReadOnlyState {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.locked
-            && guard
-                .unlock_expires_at
-                .is_some_and(|expires| expires <= Utc::now())
-        {
+        let expired_by_wall_clock = guard
+            .unlock_expires_at
+            .is_some_and(|expires| expires <= Utc::now());
+        let expired_by_monotonic = guard
+            .unlock_deadline
+            .is_some_and(|deadline| deadline <= Instant::now());
+        if !guard.locked && (expired_by_wall_clock || expired_by_monotonic) {
             guard.locked = true;
             guard.unlock_expires_at = None;
+            guard.unlock_deadline = None;
         }
         *guard
     }
 
     #[must_use]
+    pub(crate) fn snapshot(&self) -> (bool, Option<DateTime<Utc>>) {
+        let snap = self.read_snapshot();
+        (snap.locked, snap.unlock_expires_at)
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn is_locked(&self) -> bool {
         self.read_snapshot().locked
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn unlock_expires_at(&self) -> Option<DateTime<Utc>> {
         self.read_snapshot().unlock_expires_at
     }
@@ -81,12 +95,21 @@ impl GlobalReadOnlyState {
     }
 
     pub(crate) fn set_state(&self, locked: bool, unlock_expires_at: Option<DateTime<Utc>>) {
+        let unlock_deadline = if locked {
+            None
+        } else {
+            unlock_expires_at.map(|expires| {
+                let remaining = (expires - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+                Instant::now() + remaining
+            })
+        };
         let mut guard = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.locked = locked;
         guard.unlock_expires_at = if locked { None } else { unlock_expires_at };
+        guard.unlock_deadline = unlock_deadline;
     }
 }
 
@@ -186,11 +209,12 @@ pub(crate) async fn current_global_read_only_status(
             unlock_expires_at: None,
         });
     }
+    let (enabled, unlock_expires_at) = state.global_read_only.snapshot();
     Ok(GlobalReadOnlyStatus {
-        enabled: state.global_read_only.is_locked(),
+        enabled,
         enforced_by_policy: false,
         policy_source: None,
-        unlock_expires_at: state.global_read_only.unlock_expires_at(),
+        unlock_expires_at,
     })
 }
 

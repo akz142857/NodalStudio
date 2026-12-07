@@ -75,4 +75,55 @@ describe("explain-plan parser and view", () => {
     fireEvent.click(screen.getByText("Index Scan"));
     expect(screen.getByText("department_pkey")).toBeInTheDocument();
   });
+
+  it("does not hijack normal queries with id/parent/detail columns and handles leading comments + MySQL nested_loop costs", () => {
+    expect(buildExplainStatement("-- note\nEXPLAIN SELECT 1", "postgreSql")).toBe("-- note\nEXPLAIN SELECT 1");
+
+    const normalTableResult: QueryExecutionResult = {
+      queryId: "q-normal",
+      columns: [
+        { name: "id", databaseType: "int" },
+        { name: "parent", databaseType: "int" },
+        { name: "detail", databaseType: "text" },
+        { name: "created_at", databaseType: "timestamp" },
+      ],
+      rows: [[
+        { kind: "number", value: 1 },
+        { kind: "number", value: 2 },
+        { kind: "text", value: "row", truncated: false },
+        { kind: "text", value: "2026-01-01", truncated: false },
+      ]],
+      rowCount: 1,
+      durationMs: 1,
+      truncated: false,
+      notices: [],
+    };
+    expect(parseExplainResult(normalTableResult, "postgreSql")).toBeUndefined();
+    expect(parseExplainResult(normalTableResult, "sqlite")).toBeUndefined();
+
+    const mysqlJoinPlan = {
+      query_block: {
+        select_id: 1,
+        cost_info: { query_cost: "100.00" },
+        nested_loop: [
+          { table: { table_name: "orders", access_type: "ALL", cost_info: { read_cost: "40.00", eval_cost: "20.00" } } },
+          { table: { table_name: "users", access_type: "eq_ref", key: "PRIMARY", cost_info: { read_cost: "30.00", eval_cost: "10.00" } } },
+        ],
+      },
+    };
+    const mysqlResult: QueryExecutionResult = {
+      queryId: "q-mysql-explain",
+      columns: [{ name: "EXPLAIN", databaseType: "text" }],
+      rows: [[{ kind: "text", value: JSON.stringify(mysqlJoinPlan), truncated: false }]],
+      rowCount: 1,
+      durationMs: 1,
+      truncated: false,
+      notices: [],
+    };
+    const parsedMysql = parseExplainResult(mysqlResult, "mySql");
+    expect(parsedMysql).toBeDefined();
+    expect(parsedMysql?.roots[0].exclusiveCost).toBeCloseTo(0, 2);
+    expect(parsedMysql?.roots[0].children[0].children[0].sharePercent).toBeCloseTo(60, 0);
+    expect(parsedMysql?.roots[0].children[0].children[1].sharePercent).toBeCloseTo(40, 0);
+  });
 });

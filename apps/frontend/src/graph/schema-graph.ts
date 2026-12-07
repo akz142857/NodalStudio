@@ -57,6 +57,12 @@ export interface FieldEdgeData extends Record<string, unknown> {
   relationshipStatus?: LogicalRelationshipStatus;
   sourceColumn: string;
   targetColumn: string;
+  sourceSchema?: string;
+  sourceTable?: string;
+  targetSchema?: string;
+  targetTable?: string;
+  sourceColumns?: string[];
+  targetColumns?: string[];
   constraintName?: string;
   cardinality?: string;
   note?: string;
@@ -284,21 +290,26 @@ export function buildSchemaGraph(
       .filter(({ foreignKey }) =>
         includedIds.has(tableNodeId(foreignKey.referencedSchema, foreignKey.referencedTable)),
       )
-      .flatMap(({ foreignKey, changeStatus, snapshotSide, replaced }) =>
-        foreignKey.columns.flatMap((sourceColumn, columnIndex) => {
+      .flatMap(({ foreignKey, changeStatus, snapshotSide, replaced }) => {
+        // Under SQL MATCH SIMPLE, a composite FK is optional if any participating column is nullable.
+        const sourceNullable = foreignKey.columns.some(
+          (name) => table.columns.find((c) => c.name === name)?.nullable ?? false,
+        );
+        const pkCols = table.primaryKey?.columns ?? [];
+        const fkColSet = new Set(foreignKey.columns);
+        const sourceUnique =
+          (pkCols.length > 0 && pkCols.every((c) => fkColSet.has(c)))
+          || table.indexes.some((idx) =>
+            idx.unique && !idx.predicate && idx.columns.length > 0 && idx.columns.every((c) => fkColSet.has(c)),
+          );
+        const strokeColor = relationColor(changeStatus, options.colorBlindPalette);
+        const cf = options.edgeNotation === "crowsFoot"
+          ? resolvePhysicalCrowsFoot({ sourceNullable, sourceUnique })
+          : undefined;
+        const tone = cf ? resolveCrowsFootTone(strokeColor) : undefined;
+        return foreignKey.columns.flatMap((sourceColumn, columnIndex) => {
           const targetColumn = foreignKey.referencedColumns[columnIndex];
           if (!targetColumn) return [];
-          const colDef = table.columns.find((c) => c.name === sourceColumn);
-          const sourceNullable = colDef?.nullable ?? false;
-          const pkCols = table.primaryKey?.columns ?? [];
-          const sourceUnique =
-            (pkCols.length === foreignKey.columns.length && foreignKey.columns.every((c) => pkCols.includes(c)))
-            || table.indexes.some((idx) => idx.unique && idx.columns.length === foreignKey.columns.length && foreignKey.columns.every((c) => idx.columns.includes(c)));
-          const strokeColor = relationColor(changeStatus, options.colorBlindPalette);
-          const cf = options.edgeNotation === "crowsFoot"
-            ? resolvePhysicalCrowsFoot({ sourceNullable, sourceUnique })
-            : undefined;
-          const tone = cf ? resolveCrowsFootTone(strokeColor) : undefined;
           return [{
             id: `${schema}.${table.key.name}.${foreignKey.name}.${columnIndex}${snapshotSide ? `.${snapshotSide}` : ""}`,
             source: tableNodeId(schema, table.key.name),
@@ -306,8 +317,8 @@ export function buildSchemaGraph(
             sourceHandle: options.fieldLevelEdges === false ? "table-source-right" : fieldHandleId("source", sourceColumn, "right"),
             targetHandle: options.fieldLevelEdges === false ? "table-target-left" : fieldHandleId("target", targetColumn, "left"),
             type: changeStatus ? "comparison" : options.edgeStyle === "curved" ? "default" : "smoothstep",
-            label: changeStatus ? `${changeMarker(changeStatus)} ${changeStatus} · ${snapshotSide === "before" ? "Before" : "After"} · ${relationshipLabel({ ...options, showRelationshipLabels: true }, foreignKey.name, sourceColumn, foreignKey.referencedTable, targetColumn, foreignKey.onDelete, foreignKey.onUpdate)}`
-              : relationshipLabel(options, foreignKey.name, sourceColumn, foreignKey.referencedTable, targetColumn, foreignKey.onDelete, foreignKey.onUpdate),
+            label: changeStatus ? `${changeMarker(changeStatus)} ${changeStatus} · ${snapshotSide === "before" ? "Before" : "After"} · ${relationshipLabel({ ...options, showRelationshipLabels: true }, foreignKey.name, sourceColumn, foreignKey.referencedTable, targetColumn, foreignKey.onDelete, foreignKey.onUpdate, sourceUnique)}`
+              : relationshipLabel(options, foreignKey.name, sourceColumn, foreignKey.referencedTable, targetColumn, foreignKey.onDelete, foreignKey.onUpdate, sourceUnique),
             className: changeStatus ? `comparison-edge comparison-edge-${changeStatus}` : undefined,
             markerStart: cf && tone ? crowsFootMarkerId(tone, cf.start, options.markerIdPrefix) : undefined,
             markerEnd: cf && tone ? crowsFootMarkerId(tone, cf.end, options.markerIdPrefix) : { type: MarkerType.ArrowClosed, color: strokeColor },
@@ -326,6 +337,12 @@ export function buildSchemaGraph(
               edgeStyle: options.edgeStyle,
               sourceNullable,
               constraintName: foreignKey.name,
+              sourceSchema: schema,
+              sourceTable: table.key.name,
+              targetSchema: foreignKey.referencedSchema,
+              targetTable: foreignKey.referencedTable,
+              sourceColumns: [...foreignKey.columns],
+              targetColumns: [...foreignKey.referencedColumns],
               sourceColumn,
               targetColumn,
               fieldLevel: options.fieldLevelEdges !== false,
@@ -333,8 +350,8 @@ export function buildSchemaGraph(
               onUpdate: foreignKey.onUpdate,
             },
           }];
-        }),
-      ),
+        });
+      }),
   );
   const physicalKeys = new Set(physicalEdges.filter((edge) => edge.data?.changeStatus !== "deleted").map((edge) => logicalRelationshipKey(
     edge.source,
@@ -525,12 +542,13 @@ function relationshipLabel(
   targetColumn: string,
   onDelete: string,
   onUpdate: string,
+  sourceUnique = false,
 ) {
   const parts = [];
   if (options.showRelationshipLabels) {
     parts.push(`${constraint}: ${sourceColumn} → ${targetTable}.${targetColumn}`);
   }
-  if (options.showCardinality) parts.push("N → 1");
+  if (options.showCardinality) parts.push(sourceUnique ? "1 → 1" : "N → 1");
   if (options.showReferentialActions) parts.push(`DELETE ${onDelete} · UPDATE ${onUpdate}`);
   return parts.length ? parts.join(" · ") : undefined;
 }

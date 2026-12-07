@@ -35,4 +35,21 @@ describe("buildRelationshipJoinSql", () => {
     expect(sql).toContain("ON e1.`tenant_id` = e2.`tenant_id`");
     expect(sql).toContain("AND e1.`manager_id` = e2.`emp_id`");
   });
+
+  it("avoids generating reserved 2-letter SQL keywords as table aliases", () => {
+    const sql = buildRelationshipJoinSql({
+      sourceSchema: "public",
+      sourceTable: "orders",
+      sourceColumns: ["owner_id"],
+      targetSchema: "public",
+      targetTable: "owners",
+      targetColumns: ["id"],
+      nullable: false,
+      dialect: "postgreSql",
+    });
+
+    expect(sql).not.toContain(" AS or");
+    expect(sql).toContain('FROM "public"."orders" AS o1');
+    expect(sql).toContain('INNER JOIN "public"."owners" AS o2');
+  });
 });

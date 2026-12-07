@@ -159,6 +159,9 @@ pub fn known_object_keys(snapshot: &DatabaseSnapshot) -> BTreeSet<ObjectKey> {
         keys.extend(schema.programs.iter().map(|item| item.key.clone()));
         keys.extend(schema.views.iter().map(|view| view.key.clone()));
         keys.extend(schema.enums.iter().map(|item| item.key.clone()));
+        keys.extend(schema.sequences.iter().map(|item| item.key.clone()));
+        keys.extend(schema.custom_types.iter().map(|item| item.key.clone()));
+        keys.extend(schema.extensions.iter().map(|item| item.key.clone()));
     }
     keys
 }

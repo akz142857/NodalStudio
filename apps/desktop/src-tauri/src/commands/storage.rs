@@ -366,6 +366,7 @@ pub(crate) async fn factory_reset(
     semantic_index
         .set_enabled(default_privacy.local_semantic_search)
         .await;
+    state.global_read_only.set_locked(true);
     state.notify_offline(false);
     Ok(affected + cleared + semantic_cleared + github_cleared)
 }

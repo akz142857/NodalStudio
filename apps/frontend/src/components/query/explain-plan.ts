@@ -98,17 +98,22 @@ function extractSinglePayload(result: QueryExecutionResult): unknown {
 function parsePgNode(
   raw: Record<string, unknown>,
   pathId: string,
-  useActualTime: boolean,
 ): ExplainPlanNode {
   const nodeType = asString(raw["Node Type"]) ?? "Plan Node";
   const joinType = asString(raw["Join Type"]);
   const relationName = asString(raw["Relation Name"]);
+  const cteName = asString(raw["CTE Name"]);
+  const subplanName = asString(raw["Subplan Name"]);
+  const parentRel = asString(raw["Parent Relationship"]);
   const alias = asString(raw["Alias"]);
-  const relation = relationName && alias && alias !== relationName
-    ? `${relationName} ${alias}`
-    : relationName ?? alias;
+  const baseRelation = relationName ?? cteName;
+  const relation = baseRelation && alias && alias !== baseRelation
+    ? `${baseRelation} ${alias}`
+    : baseRelation ?? alias;
   const indexName = asString(raw["Index Name"]);
   const details: string[] = [];
+  if (subplanName) details.push(subplanName);
+  else if (parentRel && parentRel !== "Outer" && parentRel !== "Inner") details.push(parentRel);
   if (relation) details.push(relation);
   if (indexName) details.push(`index ${indexName}`);
 
@@ -136,7 +141,7 @@ function parsePgNode(
   const children: ExplainPlanNode[] = [];
   rawPlans.forEach((child, idx) => {
     const childRec = asRecord(child);
-    if (childRec) children.push(parsePgNode(childRec, `${pathId}.${idx}`, useActualTime));
+    if (childRec) children.push(parsePgNode(childRec, `${pathId}.${idx}`));
   });
 
   const loops = asNumber(raw["Actual Loops"]) ?? 1;
@@ -207,7 +212,7 @@ function parsePgExplain(payload: unknown): ParsedExplainPlan | undefined {
   const planningTimeMs = asNumber(rootObj["Planning Time"]);
   const executionTimeMs = asNumber(rootObj["Execution Time"]);
   const hasActual = asNumber(planObj["Actual Total Time"]) !== undefined;
-  const rootNode = parsePgNode(planObj, "0", hasActual);
+  const rootNode = parsePgNode(planObj, "0");
 
   const metricKind = hasActual ? "actualTime" : "cost";
   const totalMetric = metricKind === "actualTime"
@@ -260,6 +265,15 @@ function parseMysqlTableNode(raw: Record<string, unknown>, pathId: string): Expl
   if (subBlock) {
     children.push(parseMysqlQueryBlock(subBlock, `${pathId}.0`));
   }
+  const attachedSubs = raw["attached_subqueries"];
+  if (Array.isArray(attachedSubs)) {
+    attachedSubs.forEach((entry, idx) => {
+      const entryBlock = asRecord(asRecord(entry)?.["query_block"]);
+      if (entryBlock) {
+        children.push(parseMysqlQueryBlock(entryBlock, `${pathId}.sub.${idx}`));
+      }
+    });
+  }
 
   return {
     id: pathId,
@@ -275,6 +289,11 @@ function parseMysqlTableNode(raw: Record<string, unknown>, pathId: string): Expl
   };
 }
 
+function sumSubtreeExclusiveCost(node: ExplainPlanNode): number {
+  return (node.exclusiveCost ?? 0)
+    + node.children.reduce((acc, child) => acc + sumSubtreeExclusiveCost(child), 0);
+}
+
 function parseMysqlQueryBlock(block: Record<string, unknown>, pathId: string): ExplainPlanNode {
   const costInfo = asRecord(block["cost_info"]);
   const queryCost = asNumber(costInfo?.["query_cost"]);
@@ -283,6 +302,26 @@ function parseMysqlQueryBlock(block: Record<string, unknown>, pathId: string): E
 
   const collectInner = (container: Record<string, unknown>, baseId: string): ExplainPlanNode[] => {
     const nodes: ExplainPlanNode[] = [];
+    const unionResult = asRecord(container["union_result"]);
+    if (unionResult) {
+      const specs = Array.isArray(unionResult["query_specifications"])
+        ? unionResult["query_specifications"]
+        : [];
+      const unionChildren: ExplainPlanNode[] = [];
+      specs.forEach((spec, idx) => {
+        const specBlock = asRecord(asRecord(spec)?.["query_block"]);
+        if (specBlock) unionChildren.push(parseMysqlQueryBlock(specBlock, `${baseId}.u.${idx}`));
+      });
+      nodes.push({
+        id: `${baseId}.union`,
+        nodeType: "Union",
+        details: unionResult["using_temporary_table"] ? ["Using temporary"] : [],
+        exclusiveCost: 0,
+        rawProperties: unionResult,
+        children: unionChildren,
+      });
+      return nodes;
+    }
     const ordering = asRecord(container["ordering_operation"]);
     if (ordering) {
       const inner = collectInner(ordering, `${baseId}.ord`);
@@ -292,6 +331,45 @@ function parseMysqlQueryBlock(block: Record<string, unknown>, pathId: string): E
         details: ordering["using_temporary_table"] ? ["Using temporary"] : [],
         exclusiveCost: asNumber(asRecord(ordering["cost_info"])?.["sort_cost"]) ?? 0,
         rawProperties: ordering,
+        children: inner,
+      });
+      return nodes;
+    }
+    const dupRemoval = asRecord(container["duplicates_removal"]);
+    if (dupRemoval) {
+      const inner = collectInner(dupRemoval, `${baseId}.dup`);
+      nodes.push({
+        id: `${baseId}.distinct`,
+        nodeType: "Distinct",
+        details: dupRemoval["using_temporary_table"] ? ["Using temporary"] : [],
+        exclusiveCost: 0,
+        rawProperties: dupRemoval,
+        children: inner,
+      });
+      return nodes;
+    }
+    const windowing = asRecord(container["windowing"]);
+    if (windowing) {
+      const inner = collectInner(windowing, `${baseId}.win`);
+      nodes.push({
+        id: `${baseId}.windowing`,
+        nodeType: "Windowing",
+        details: windowing["using_temporary_table"] ? ["Using temporary"] : [],
+        exclusiveCost: 0,
+        rawProperties: windowing,
+        children: inner,
+      });
+      return nodes;
+    }
+    const bufferResult = asRecord(container["buffer_result"]);
+    if (bufferResult) {
+      const inner = collectInner(bufferResult, `${baseId}.buf`);
+      nodes.push({
+        id: `${baseId}.buffer`,
+        nodeType: "Buffer Result",
+        details: bufferResult["using_temporary_table"] ? ["Using temporary"] : [],
+        exclusiveCost: 0,
+        rawProperties: bufferResult,
         children: inner,
       });
       return nodes;
@@ -335,7 +413,16 @@ function parseMysqlQueryBlock(block: Record<string, unknown>, pathId: string): E
   };
 
   children.push(...collectInner(block, pathId));
-  const childSum = children.reduce((acc, c) => acc + (c.exclusiveCost ?? 0), 0);
+  const attachedSubs = block["attached_subqueries"];
+  if (Array.isArray(attachedSubs)) {
+    attachedSubs.forEach((entry, idx) => {
+      const entryBlock = asRecord(asRecord(entry)?.["query_block"]);
+      if (entryBlock) {
+        children.push(parseMysqlQueryBlock(entryBlock, `${pathId}.sub.${idx}`));
+      }
+    });
+  }
+  const childSum = children.reduce((acc, c) => acc + sumSubtreeExclusiveCost(c), 0);
   const exclusiveCost = queryCost !== undefined ? Math.max(0, queryCost - childSum) : 0;
 
   return {
@@ -355,9 +442,7 @@ function parseMysqlExplain(payload: unknown): ParsedExplainPlan | undefined {
   if (!queryBlock) return undefined;
 
   const rootNode = parseMysqlQueryBlock(queryBlock, "0");
-  const sumExclusive = (node: ExplainPlanNode): number =>
-    (node.exclusiveCost ?? 0) + node.children.reduce((acc, c) => acc + sumExclusive(c), 0);
-  const totalMetric = Math.max(rootNode.totalCost ?? 0, sumExclusive(rootNode));
+  const totalMetric = Math.max(rootNode.totalCost ?? 0, sumSubtreeExclusiveCost(rootNode));
   assignShares([rootNode], totalMetric, "cost");
 
   return {
@@ -369,23 +454,36 @@ function parseMysqlExplain(payload: unknown): ParsedExplainPlan | undefined {
 }
 
 function parseSqliteExplain(result: QueryExecutionResult): ParsedExplainPlan | undefined {
+  if (result.columns.length !== 4 || result.rows.length === 0) return undefined;
   const names = result.columns.map((c) => c.name.toLowerCase());
-  const idIdx = names.indexOf("id");
-  const parentIdx = names.indexOf("parent");
-  const detailIdx = names.indexOf("detail");
-  if (idIdx < 0 || parentIdx < 0 || detailIdx < 0 || result.rows.length === 0) return undefined;
+  const isModern = names[0] === "id" && names[1] === "parent" && names[2] === "notused" && names[3] === "detail";
+  const isLegacy = names[0] === "selectid" && names[1] === "order" && names[2] === "from" && names[3] === "detail";
+  if (!isModern && !isLegacy) return undefined;
+
+  const idIdx = 0;
+  const parentIdx = 1;
+  const detailIdx = 3;
 
   const byId = new Map<string, ExplainPlanNode>();
   const parentMap = new Map<string, string>();
   const orderedIds: string[] = [];
 
-  result.rows.forEach((row, index) => {
+  for (let index = 0; index < result.rows.length; index += 1) {
+    const row = result.rows[index];
     const idCell = row[idIdx];
     const parentCell = row[parentIdx];
     const detailCell = row[detailIdx];
-    const id = idCell.kind === "number" || idCell.kind === "text" ? String(idCell.value) : String(index);
-    const parent = parentCell.kind === "number" || parentCell.kind === "text" ? String(parentCell.value) : "0";
-    const detail = detailCell.kind === "text" ? detailCell.value : "";
+    if (
+      (idCell.kind !== "number" && !(idCell.kind === "text" && /^\d+$/.test(idCell.value.trim())))
+      || (parentCell.kind !== "number" && !(parentCell.kind === "text" && /^\d+$/.test(parentCell.value.trim())))
+      || detailCell.kind !== "text"
+    ) {
+      return undefined;
+    }
+    const rawId = String(idCell.value).trim();
+    const id = byId.has(rawId) ? `${rawId}#${index}` : rawId;
+    const parent = String(parentCell.value).trim();
+    const detail = detailCell.value;
     const isScan = /^SCAN\b/i.test(detail);
     const isSearch = /^SEARCH\b/i.test(detail);
     const nodeType = isScan ? "Table Scan" : isSearch ? "Index Search" : "Plan Step";
@@ -395,20 +493,35 @@ function parseSqliteExplain(result: QueryExecutionResult): ParsedExplainPlan | u
       nodeType,
       details: detail ? [detail] : [],
       warning: isScan ? "seqScan" : undefined,
-      rawProperties: { id, parent, detail },
+      rawProperties: { id: rawId, parent, detail },
       children: [],
     });
     parentMap.set(id, parent);
     orderedIds.push(id);
-  });
+  }
+
+  const wouldCreateCycle = (candidateParentId: string, childId: string): boolean => {
+    let cursor: string | undefined = candidateParentId;
+    const seen = new Set<string>([childId]);
+    while (cursor !== undefined) {
+      if (seen.has(cursor)) return true;
+      seen.add(cursor);
+      const next = parentMap.get(cursor);
+      cursor = next && byId.has(next) ? next : undefined;
+    }
+    return false;
+  };
 
   const roots: ExplainPlanNode[] = [];
   for (const id of orderedIds) {
     const node = byId.get(id)!;
     const parentId = parentMap.get(id);
-    const parentNode = parentId ? byId.get(parentId) : undefined;
-    if (parentNode && parentNode !== node) parentNode.children.push(node);
-    else roots.push(node);
+    const parentNode = parentId && isModern ? byId.get(parentId) : undefined;
+    if (parentNode && parentNode !== node && !wouldCreateCycle(parentNode.id, id)) {
+      parentNode.children.push(node);
+    } else {
+      roots.push(node);
+    }
   }
 
   return {
@@ -418,20 +531,47 @@ function parseSqliteExplain(result: QueryExecutionResult): ParsedExplainPlan | u
   };
 }
 
-export function parseExplainResult(result?: QueryExecutionResult): ParsedExplainPlan | undefined {
+export function parseExplainResult(
+  result?: QueryExecutionResult,
+  dialect?: DatabaseType,
+): ParsedExplainPlan | undefined {
   if (!result || result.rows.length === 0) return undefined;
-  const sqlitePlan = parseSqliteExplain(result);
-  if (sqlitePlan) return sqlitePlan;
+  if (!dialect || dialect === "sqlite") {
+    const sqlitePlan = parseSqliteExplain(result);
+    if (sqlitePlan) return sqlitePlan;
+  }
 
   const payload = extractSinglePayload(result);
   if (!payload) return undefined;
+  if (dialect === "postgreSql") return parsePgExplain(payload);
+  if (dialect === "mySql") return parseMysqlExplain(payload);
   return parsePgExplain(payload) ?? parseMysqlExplain(payload);
+}
+
+function stripLeadingSqlComments(sql: string): string {
+  let rest = sql;
+  while (true) {
+    rest = rest.trimStart();
+    if (rest.startsWith("--")) {
+      const nl = rest.indexOf("\n");
+      rest = nl >= 0 ? rest.slice(nl + 1) : "";
+      continue;
+    }
+    if (rest.startsWith("/*")) {
+      const end = rest.indexOf("*/", 2);
+      if (end < 0) return "";
+      rest = rest.slice(end + 2);
+      continue;
+    }
+    return rest;
+  }
 }
 
 export function buildExplainStatement(sql: string, dialect: DatabaseType): string | undefined {
   const trimmed = sql.trim().replace(/;+\s*$/, "");
-  if (!trimmed) return undefined;
-  if (/^explain\b/i.test(trimmed)) return trimmed;
+  const effective = stripLeadingSqlComments(trimmed);
+  if (!effective) return undefined;
+  if (/^explain\b/i.test(effective)) return trimmed;
   if (dialect === "postgreSql") return `EXPLAIN (FORMAT JSON) ${trimmed}`;
   if (dialect === "mySql") return `EXPLAIN FORMAT=JSON ${trimmed}`;
   return `EXPLAIN QUERY PLAN ${trimmed}`;

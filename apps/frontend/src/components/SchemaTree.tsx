@@ -147,7 +147,12 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, sele
     const eventRawStatus = mysqlEvent ? (mysqlEvent.eventMeta?.status ?? mysqlEvent.enabled) : undefined;
     const eventEnabled = eventRawStatus === "ENABLED";
     const eventStatusLabel = mysqlEvent ? formatProgramStatus(eventRawStatus, t) : undefined;
-    const supportsContextMenu = Boolean(table || isView || isRoutine || mysqlEvent);
+    const isCatalogDetail =
+      object.key.kind === "sequence"
+      || object.key.kind === "customType"
+      || object.key.kind === "extension"
+      || object.key.kind === "index";
+    const supportsContextMenu = Boolean(table || isView || isRoutine || mysqlEvent || isCatalogDetail);
     const selected = "arguments" in object ? selectedProgram === object : name === selectedName;
     const countKey = table && rowCounts ? tableRowCountKey(table.key) : undefined;
     const count = countKey ? rowCounts?.values.get(countKey) : undefined;
@@ -494,7 +499,10 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
         </button>
         {schemaOpen ? groups.map(({ type, objects }) => {
           const key = `${name}:${type}`;
-          const typeOpen = type === "indexes" ? (effectiveOpen[key] ?? false) : expanded(key);
+          const onlyIndexesMatched = filtering && groups.every((g) => g.type === "indexes" || g.objects.length === 0);
+          const typeOpen = type === "indexes"
+            ? (effectiveOpen[key] ?? onlyIndexesMatched)
+            : expanded(key);
           const selectedName = selectedKey?.schema === name && selectedType === type ? selectedKey.name : undefined;
           const selectedProgram = selectedName !== undefined ? programPreview : undefined;
           const groupMenu = menuObject && typeof menuObject !== "string" && menuObject.key.schema === name && objectType(menuObject, databaseMode) === type
@@ -518,7 +526,7 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
                 : undefined;
           const hasTypeRowExtras = (isMySqlEventsGroup && Boolean(schedulerWarning)) || Boolean(groupAddConfig);
           const groupButton = (
-            <button type="button" className="tree-row tree-row-type" aria-expanded={typeOpen} onClick={() => toggle(key, type === "indexes" ? false : filtering)}>
+            <button type="button" className="tree-row tree-row-type" aria-expanded={typeOpen} onClick={() => toggle(key, filtering)}>
               <TreeDisclosureIcon open={typeOpen} /><ActionIcon name={OBJECT_TYPE_ICONS[type]} /><span className="tree-label">{TYPE_LABEL[type]}</span><small>{objects.length}</small>
             </button>
           );

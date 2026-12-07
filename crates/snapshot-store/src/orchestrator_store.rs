@@ -113,6 +113,7 @@ impl LocalSnapshotStore {
         created_at: &str,
         updated_at: &str,
     ) -> Result<(), SnapshotStoreError> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO local_orchestrator_plans (
                 id, repo_key, worktree_path, status, payload_json, created_at, updated_at
@@ -131,7 +132,7 @@ impl LocalSnapshotStore {
         .bind(payload_json)
         .bind(created_at)
         .bind(updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query(
@@ -146,9 +147,10 @@ impl LocalSnapshotStore {
         )
         .bind(repo_key)
         .bind(MAX_PLANS_PER_REPO)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(())
     }
 
@@ -170,15 +172,19 @@ impl LocalSnapshotStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| StoredOrchestratorPlanRow {
-            id: r.get("id"),
-            repo_key: r.get("repo_key"),
-            worktree_path: r.get("worktree_path"),
-            status: r.get("status"),
-            payload_json: r.get("payload_json"),
-            created_at: r.get("created_at"),
-            updated_at: r.get("updated_at"),
-        }))
+        row.map(|r| -> Result<StoredOrchestratorPlanRow, sqlx::Error> {
+            Ok(StoredOrchestratorPlanRow {
+                id: r.try_get("id")?,
+                repo_key: r.try_get("repo_key")?,
+                worktree_path: r.try_get("worktree_path")?,
+                status: r.try_get("status")?,
+                payload_json: r.try_get("payload_json")?,
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .transpose()
+        .map_err(SnapshotStoreError::from)
     }
 
     /// Lists locally persisted orchestrator plans, optionally filtered by repository key.
@@ -200,18 +206,20 @@ impl LocalSnapshotStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| StoredOrchestratorPlanRow {
-                id: r.get("id"),
-                repo_key: r.get("repo_key"),
-                worktree_path: r.get("worktree_path"),
-                status: r.get("status"),
-                payload_json: r.get("payload_json"),
-                created_at: r.get("created_at"),
-                updated_at: r.get("updated_at"),
+        rows.into_iter()
+            .map(|r| -> Result<StoredOrchestratorPlanRow, sqlx::Error> {
+                Ok(StoredOrchestratorPlanRow {
+                    id: r.try_get("id")?,
+                    repo_key: r.try_get("repo_key")?,
+                    worktree_path: r.try_get("worktree_path")?,
+                    status: r.try_get("status")?,
+                    payload_json: r.try_get("payload_json")?,
+                    created_at: r.try_get("created_at")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SnapshotStoreError::from)
     }
 
     /// Counts interrupted plans (0-token local awareness metric).
@@ -232,7 +240,7 @@ impl LocalSnapshotStore {
         .bind(repo_key)
         .fetch_one(&self.pool)
         .await?;
-        let count: i64 = row.get("cnt");
+        let count: i64 = row.try_get("cnt")?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
@@ -253,6 +261,7 @@ impl LocalSnapshotStore {
         created_at: &str,
     ) -> Result<(), SnapshotStoreError> {
         let content_bytes = i64::try_from(payload_json.len()).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO local_orchestrator_artifacts (
                 id, repo_key, plan_id, step_id, delegation_id, payload_json, content_bytes, created_at
@@ -269,13 +278,13 @@ impl LocalSnapshotStore {
         .bind(payload_json)
         .bind(content_bytes)
         .bind(created_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         let cutoff = (Utc::now() - Duration::days(ARTIFACT_RETENTION_DAYS)).to_rfc3339();
         sqlx::query("DELETE FROM local_orchestrator_artifacts WHERE created_at < ?1")
             .bind(cutoff)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         sqlx::query(
@@ -290,7 +299,7 @@ impl LocalSnapshotStore {
         )
         .bind(repo_key)
         .bind(MAX_ARTIFACTS_PER_REPO)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query(
@@ -302,9 +311,10 @@ impl LocalSnapshotStore {
              )",
         )
         .bind(MAX_ARTIFACTS_GLOBAL)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(())
     }
 
@@ -326,16 +336,20 @@ impl LocalSnapshotStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| StoredOrchestratorArtifactRow {
-            id: r.get("id"),
-            repo_key: r.get("repo_key"),
-            plan_id: r.get("plan_id"),
-            step_id: r.get("step_id"),
-            delegation_id: r.get("delegation_id"),
-            payload_json: r.get("payload_json"),
-            content_bytes: r.get("content_bytes"),
-            created_at: r.get("created_at"),
-        }))
+        row.map(|r| -> Result<StoredOrchestratorArtifactRow, sqlx::Error> {
+            Ok(StoredOrchestratorArtifactRow {
+                id: r.try_get("id")?,
+                repo_key: r.try_get("repo_key")?,
+                plan_id: r.try_get("plan_id")?,
+                step_id: r.try_get("step_id")?,
+                delegation_id: r.try_get("delegation_id")?,
+                payload_json: r.try_get("payload_json")?,
+                content_bytes: r.try_get("content_bytes")?,
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .transpose()
+        .map_err(SnapshotStoreError::from)
     }
 }
 

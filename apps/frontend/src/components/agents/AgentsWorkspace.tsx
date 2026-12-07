@@ -399,8 +399,12 @@ export function AgentsWorkspace({
   const [workspaceDefaultsLoaded, setWorkspaceDefaultsLoaded] = useState(false);
   const [sessionWorktreePathByKey, setSessionWorktreePathByKey] = useState<Record<string, string>>({});
   const [compareRuns, setCompareRuns] = useState<CompareRunRecord[]>([]);
-  const [activeCompareRunId, setActiveCompareRunId] = useState<string | null>(null);
-  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const compareRunsRef = useRef<CompareRunRecord[]>([]);
+  useEffect(() => {
+    compareRunsRef.current = compareRuns;
+  }, [compareRuns]);
+  const [activeCompareRunEntry, setActiveCompareRunEntry] = useState<{ repoKey: string; id: string } | null>(null);
+  const [compareModalEntry, setCompareModalEntry] = useState<{ repoKey: string; open: boolean } | null>(null);
   const [launchingCompare, setLaunchingCompare] = useState(false);
   const fetchedModelToolsRef = useRef<Set<AgentNativeTool>>(new Set());
   const [viewMode, setViewMode] = useState<"chat" | "terminal">("chat");
@@ -627,9 +631,28 @@ export function AgentsWorkspace({
     staleTime: 60_000,
     retry: false,
   });
+  const repoKey = resolveCodeProjectRepoKey(activeProject) ?? "global-workspace";
+  const activeCompareRunId = activeCompareRunEntry?.repoKey === repoKey ? activeCompareRunEntry.id : null;
+  const setActiveCompareRunId = useCallback(
+    (id: string | null) => {
+      setActiveCompareRunEntry(id ? { repoKey, id } : null);
+    },
+    [repoKey],
+  );
+  const compareModalOpen = compareModalEntry?.repoKey === repoKey ? compareModalEntry.open : false;
+  const setCompareModalOpen = useCallback(
+    (open: boolean) => {
+      setCompareModalEntry(open ? { repoKey, open: true } : null);
+    },
+    [repoKey],
+  );
+  const repoCompareRuns = useMemo(
+    () => compareRuns.filter((run) => run.repoKey === repoKey),
+    [compareRuns, repoKey],
+  );
   const activeCompareRun = useMemo(
-    () => compareRuns.find((run) => run.id === activeCompareRunId) ?? null,
-    [activeCompareRunId, compareRuns],
+    () => repoCompareRuns.find((run) => run.id === activeCompareRunId) ?? null,
+    [activeCompareRunId, repoCompareRuns],
   );
   const activeCompareWorktreePaths = useMemo(
     () => (activeCompareRun ? activeCompareRun.candidates.map((c) => c.worktreePath) : []),
@@ -672,18 +695,17 @@ export function AgentsWorkspace({
       await cleanupManagedWorktree(activeWorktreePath, targetWorktreePath, force);
       showToast(t("agentsWorkspace.worktreeHygieneCleaned"), "ok");
       void worktreeHygieneQuery.refetch();
+      void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
     } catch (err) {
       const parsed = parseAgentError(err);
       showToast(parsed.message, "error");
     }
-  }, [activeWorktreePath, showToast, t, worktreeHygieneQuery]);
+  }, [activeWorktreePath, queryClient, showToast, t, worktreeHygieneQuery]);
 
   const changedPaths = useMemo(
     () => (changesQuery.data?.files ?? []).map((f) => f.path),
     [changesQuery.data?.files],
   );
-
-  const repoKey = resolveCodeProjectRepoKey(activeProject) ?? "global-workspace";
   const missionReader = missionReaderEntry?.repoKey === repoKey ? missionReaderEntry.target : null;
   const setMissionReader = useCallback(
     (target: MissionReaderTarget | null) => {
@@ -817,10 +839,14 @@ export function AgentsWorkspace({
   useEffect(() => {
     if (!repoKey || !isDesktopRecordStoreAvailable()) return;
     let disposed = false;
+    const sinceRevision = orchestrationStore.getState().liveRevisionByRepo[repoKey] ?? 0;
     void listAgentOrchestratorPlans(repoKey)
       .then((plans) => {
         if (!disposed) {
-          orchestrationStore.getState().hydrateRepoPlans(repoKey, plans, { authoritative: true });
+          orchestrationStore.getState().hydrateRepoPlans(repoKey, plans, {
+            authoritative: true,
+            sinceRevision,
+          });
         }
       })
       .catch(() => undefined);
@@ -1366,7 +1392,6 @@ export function AgentsWorkspace({
   const waitingForProjectScope = Boolean(
     (codeReview && (currentProjectQuery.isPending || waitingForWorktree))
       || !nativeToolsLoaded
-      || installedTools.length === 0
       || !workspaceDefaultsLoaded
       || loadedRolesRepoKey !== repoKey,
   );
@@ -1386,6 +1411,10 @@ export function AgentsWorkspace({
       return;
     }
     consumedPromptIdRef.current = promptRequest.id;
+    if (installedTools.length === 0) {
+      onConsumePromptRequest?.(promptRequest.id);
+      return;
+    }
     const {
       id,
       source,
@@ -1535,6 +1564,7 @@ export function AgentsWorkspace({
     dbContextAllowed,
     defaultNativeTool,
     effectiveSessions,
+    installedTools.length,
     onConsumePromptRequest,
     promptRequest,
     remoteAiBlocked,
@@ -1964,7 +1994,7 @@ Task: `
       fastMode: effectiveFastMode || undefined,
       cliSandbox: effectiveCliSandbox,
       endpointHost: null,
-      baseCommit,
+      baseCommit: params.compareBaseCommit ?? baseCommit,
       targetCommit,
       prompt: cleanPrompt,
       contextSummary: compiledDbContext.summary,
@@ -2092,11 +2122,13 @@ Task: `
           errorMessage: message,
           completedAt: result.completedAt,
         });
-        setDraftBySession((prev) => ({
-          ...prev,
-          [scopedSessionKey]: cleanPrompt,
-          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
-        }));
+        if (!params.compareBaseCommit) {
+          setDraftBySession((prev) => ({
+            ...prev,
+            [scopedSessionKey]: cleanPrompt,
+            ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
+          }));
+        }
         showToast(message, "error");
         return;
       }
@@ -2262,12 +2294,12 @@ Task: `
       };
       await saveCompareRun(compareRecord);
       worktreePaths = [];
+      setCompareModalOpen(false);
       if (workspaceScopeKeyRef.current === workspaceScopeKey) {
         setCompareRuns((prev) => [compareRecord, ...prev.filter((item) => item.id !== runId)]);
         setActiveCompareRunId(runId);
-        setCompareModalOpen(false);
+        showToast(t("agentsWorkspace.compare.startedToast", { count: candidates.length }), "ok");
       }
-      showToast(t("agentsWorkspace.compare.startedToast", { count: candidates.length }), "ok");
       void worktreeHygieneQuery.refetch();
 
       for (const { slot, session } of candidates) {
@@ -2281,8 +2313,9 @@ Task: `
       }
     } catch (err) {
       if (worktreePaths.length > 0) {
-        // Unrecorded worktrees have not been used by a turn. Respect dirty-worktree checks.
-        await Promise.allSettled(worktreePaths.map((path) => cleanupManagedWorktree(activeWorktreePath, path, false)));
+        // Brand-new unrecorded compare worktrees may contain untracked bootstrap copies;
+        // force-clean them so rollback never leaks orphaned worktrees.
+        await Promise.allSettled(worktreePaths.map((path) => cleanupManagedWorktree(activeWorktreePath, path, true)));
         void worktreeHygieneQuery.refetch();
       }
       return parseAgentError(err).message;
@@ -2300,6 +2333,8 @@ Task: `
     remoteAiBlockMessage,
     remoteAiBlocked,
     repoKey,
+    setActiveCompareRunId,
+    setCompareModalOpen,
     showToast,
     t,
     targetCommit,
@@ -2333,17 +2368,36 @@ Task: `
     force: boolean,
   ) => {
     if (!activeWorktreePath || !activeCompareRun) return;
+    const targetRunId = activeCompareRun.id;
+    const targetRepoKey = activeCompareRun.repoKey;
+    const targetRepoPath = activeWorktreePath;
+    const fallbackRun = activeCompareRun;
     try {
-      await cleanupManagedWorktree(activeWorktreePath, candidate.worktreePath, force);
+      await cleanupManagedWorktree(targetRepoPath, candidate.worktreePath, force);
+      const latestRun = compareRunsRef.current.find((r) => r.id === targetRunId) ?? fallbackRun;
       const updated: CompareRunRecord = {
-        ...activeCompareRun,
-        candidates: activeCompareRun.candidates.map((c) =>
+        ...latestRun,
+        candidates: latestRun.candidates.map((c) =>
           c.id === candidate.id ? { ...c, cleaned: true } : c,
         ),
         updatedAt: new Date().toISOString(),
       };
       await saveCompareRun(updated);
-      setCompareRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      if (repoKeyRef.current === targetRepoKey) {
+        setCompareRuns((prev) =>
+          prev.map((r) =>
+            r.id === targetRunId
+              ? {
+                  ...r,
+                  candidates: r.candidates.map((c) =>
+                    c.id === candidate.id ? { ...c, cleaned: true } : c,
+                  ),
+                  updatedAt: updated.updatedAt,
+                }
+              : r,
+          ),
+        );
+      }
       showToast(t("agentsWorkspace.worktreeHygieneCleaned"), "ok");
       void worktreeHygieneQuery.refetch();
       void compareDiffsQuery.refetch();
@@ -2355,6 +2409,10 @@ Task: `
 
   const handleKeepWinnerAndCleanOthers = useCallback(async (winner: CompareCandidateSlot) => {
     if (!activeWorktreePath || !activeCompareRun) return;
+    const targetRunId = activeCompareRun.id;
+    const targetRepoKey = activeCompareRun.repoKey;
+    const targetRepoPath = activeWorktreePath;
+    const fallbackRun = activeCompareRun;
     const others = activeCompareRun.candidates.filter(
       (c) => c.id !== winner.id && !c.cleaned,
     );
@@ -2362,7 +2420,7 @@ Task: `
     const cleanedIds = new Set<string>();
     for (const other of others) {
       try {
-        await cleanupManagedWorktree(activeWorktreePath, other.worktreePath, true);
+        await cleanupManagedWorktree(targetRepoPath, other.worktreePath, true);
         cleanedIds.add(other.id);
         cleanedCount += 1;
       } catch (err) {
@@ -2370,16 +2428,38 @@ Task: `
         showToast(parsed.message, "error");
       }
     }
+    const latestRun = compareRunsRef.current.find((r) => r.id === targetRunId) ?? fallbackRun;
     const updated: CompareRunRecord = {
-      ...activeCompareRun,
+      ...latestRun,
       selectedWinnerId: winner.id,
-      candidates: activeCompareRun.candidates.map((c) =>
+      candidates: latestRun.candidates.map((c) =>
         cleanedIds.has(c.id) ? { ...c, cleaned: true } : c,
       ),
       updatedAt: new Date().toISOString(),
     };
-    await saveCompareRun(updated);
-    setCompareRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    try {
+      await saveCompareRun(updated);
+      if (repoKeyRef.current === targetRepoKey) {
+        setCompareRuns((prev) =>
+          prev.map((r) =>
+            r.id === targetRunId
+              ? {
+                  ...r,
+                  selectedWinnerId: winner.id,
+                  candidates: r.candidates.map((c) =>
+                    cleanedIds.has(c.id) ? { ...c, cleaned: true } : c,
+                  ),
+                  updatedAt: updated.updatedAt,
+                }
+              : r,
+          ),
+        );
+      }
+    } catch (err) {
+      const parsed = parseAgentError(err);
+      showToast(parsed.message, "error");
+      return;
+    }
     if (cleanedCount > 0) {
       showToast(
         t("agentsWorkspace.compare.cleanedOthersToast", {
@@ -3178,9 +3258,12 @@ Task: `
               <div className="agents-chat-studio" hidden={viewMode !== "chat"}>
                 {activeCompareRun && (
                   <AgentComparePanel
+                    key={activeCompareRun.id}
                     compareRun={activeCompareRun}
                     activeSessionId={activeSession.id}
                     diffsByPath={compareDiffsByPath}
+                    turnsStore={turnsStore}
+                    repoKey={repoKey}
                     liveTurnsBySessionId={Object.fromEntries(
                       activeCompareRun.candidates.map((cand) => [
                         cand.sessionId,

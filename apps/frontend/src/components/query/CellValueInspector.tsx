@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { DatabaseType, QueryCell } from "../../platform/types";
@@ -9,10 +9,27 @@ import {
   formatJsonNodeCopyValue,
   formatJsonPath,
   inspectCellValue,
+  isRawJsonNumber,
   nodeMatchesFilter,
   type JsonSegment,
 } from "./cell-value-inspector";
 import "./cell-value-inspector.css";
+
+const MAX_RENDERED_CHILDREN = 500;
+
+function buildDefaultExpandedPaths(isJson: boolean, jsonValue: unknown): Set<string> {
+  const initial = new Set<string>(["$"]);
+  if (isJson && jsonValue && typeof jsonValue === "object" && !isRawJsonNumber(jsonValue)) {
+    if (Array.isArray(jsonValue)) {
+      jsonValue.slice(0, 20).forEach((_, i) => initial.add(`$[${i}]`));
+    } else {
+      Object.keys(jsonValue).slice(0, 30).forEach((k) => {
+        initial.add(formatJsonPath([k]));
+      });
+    }
+  }
+  return initial;
+}
 
 interface SelectedJsonNode {
   pathKey: string;
@@ -62,8 +79,9 @@ function JsonTreeNode({
   onSelect: (node: SelectedJsonNode) => void;
 }) {
   const pathKey = formatJsonPath(segments);
+  const isRawNum = isRawJsonNumber(value);
   const isArray = Array.isArray(value);
-  const isObject = value !== null && typeof value === "object" && !isArray;
+  const isObject = !isRawNum && value !== null && typeof value === "object" && !isArray;
   const isContainer = isArray || isObject;
 
   if (filter.trim() && !nodeMatchesFilter(segments.at(-1), value, filter)) {
@@ -72,17 +90,21 @@ function JsonTreeNode({
 
   const expanded = isContainer && (Boolean(filter.trim()) || expandedPaths.has(pathKey));
   const selected = selectedPathKey === pathKey;
-  const childEntries: Array<[JsonSegment, string, unknown]> = isArray
+  const allChildEntries: Array<[JsonSegment, string, unknown]> = isArray
     ? value.map((item, idx) => [idx, String(idx), item])
     : isObject
       ? Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, k, v])
       : [];
+  const childEntries = allChildEntries.slice(0, MAX_RENDERED_CHILDREN);
+  const omittedChildren = allChildEntries.length - childEntries.length;
 
   let valueToken: React.ReactNode = null;
   if (isArray) {
     valueToken = <span className="cell-json-meta">[{value.length}]</span>;
   } else if (isObject) {
-    valueToken = <span className="cell-json-meta">{`{${childEntries.length}}`}</span>;
+    valueToken = <span className="cell-json-meta">{`{${allChildEntries.length}}`}</span>;
+  } else if (isRawNum) {
+    valueToken = <span className="cell-json-number">{value.raw}</span>;
   } else if (value === null) {
     valueToken = <span className="cell-json-null">null</span>;
   } else if (typeof value === "string") {
@@ -97,11 +119,24 @@ function JsonTreeNode({
     <div className="cell-json-branch" role="treeitem" aria-expanded={isContainer ? expanded : undefined} aria-selected={selected}>
       <div
         className="cell-json-row"
+        tabIndex={0}
         data-selected={selected || undefined}
         style={{ paddingLeft: `${depth * 16 + 8}px` }}
         onClick={() => onSelect({ pathKey, segments, value })}
         onDoubleClick={() => {
           if (isContainer) onToggle(pathKey);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onSelect({ pathKey, segments, value });
+          } else if (event.key === "ArrowRight" && isContainer && !expanded) {
+            event.preventDefault();
+            onToggle(pathKey);
+          } else if (event.key === "ArrowLeft" && isContainer && expanded) {
+            event.preventDefault();
+            onToggle(pathKey);
+          }
         }}
       >
         {isContainer ? (
@@ -139,6 +174,11 @@ function JsonTreeNode({
               onSelect={onSelect}
             />
           ))}
+          {omittedChildren > 0 ? (
+            <div className="cell-json-row" style={{ paddingLeft: `${(depth + 1) * 16 + 8}px` }}>
+              <span className="cell-json-meta">… +{omittedChildren}</span>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -159,33 +199,32 @@ export function CellValueInspector({
   const inspected = useMemo(() => inspectCellValue(cell, columnName, databaseType), [cell, columnName, databaseType]);
   const [mode, setMode] = useState<"text" | "json">(inspected.isJson ? "json" : "text");
   const effectiveMode = mode === "json" && inspected.isJson ? "json" : "text";
-  const allExpandablePaths = useMemo(
-    () => (inspected.isJson ? collectExpandablePaths(inspected.jsonValue) : new Set<string>()),
-    [inspected.isJson, inspected.jsonValue],
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() =>
+    buildDefaultExpandedPaths(inspected.isJson, inspected.jsonValue),
   );
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => {
-    const initial = new Set<string>(["$"]);
-    if (inspected.isJson && inspected.jsonValue && typeof inspected.jsonValue === "object") {
-      // Expand root and first level by default for immediate readability
-      if (Array.isArray(inspected.jsonValue)) {
-        inspected.jsonValue.slice(0, 20).forEach((_, i) => initial.add(`$[${i}]`));
-      } else {
-        Object.keys(inspected.jsonValue).slice(0, 30).forEach((k) => {
-          initial.add(formatJsonPath([k]));
-        });
-      }
+  const prevIsJsonRef = useRef(inspected.isJson);
+  useEffect(() => {
+    if (!prevIsJsonRef.current && inspected.isJson) {
+      setMode("json");
+      setExpandedPaths(buildDefaultExpandedPaths(true, inspected.jsonValue));
     }
-    return initial;
-  });
+    prevIsJsonRef.current = inspected.isJson;
+  }, [inspected.isJson, inspected.jsonValue]);
   const [selectedNode, setSelectedNode] = useState<SelectedJsonNode>();
   const [filter, setFilter] = useState("");
   const [feedback, setFeedback] = useState("");
+  const feedbackTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(feedbackTimerRef.current), []);
 
   async function copyText(text: string, label: string) {
     try {
       await navigator.clipboard.writeText(text);
       setFeedback(label);
-      window.setTimeout(() => setFeedback((current) => (current === label ? "" : current)), 1800);
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = window.setTimeout(
+        () => setFeedback((current) => (current === label ? "" : current)),
+        1800,
+      );
     } catch {
       setFeedback(t("business.unableToCopyCheckClipboardAccessAndRetry"));
     }
@@ -268,7 +307,7 @@ export function CellValueInspector({
               <button
                 type="button"
                 data-modal-focus
-                onClick={() => void copyText(effectiveMode === "json" ? inspected.formattedText : inspected.rawText, t("cellInspector.copied"))}
+                onClick={() => void copyText(inspected.isJson ? inspected.formattedText : inspected.rawText, t("cellInspector.copied"))}
               >
                 <ActionIcon name="copy" />
                 {t("cellInspector.copy")}
@@ -285,7 +324,7 @@ export function CellValueInspector({
           {effectiveMode === "json" ? (
             <div className="cell-inspector-json-bar">
               <div className="cell-inspector-json-left">
-                <button type="button" onClick={() => setExpandedPaths(new Set(allExpandablePaths))}>
+                <button type="button" onClick={() => setExpandedPaths(collectExpandablePaths(inspected.jsonValue))}>
                   {t("cellInspector.expandAll")}
                 </button>
                 <button type="button" onClick={() => setExpandedPaths(new Set(["$"]))}>

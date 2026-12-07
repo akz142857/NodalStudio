@@ -523,11 +523,14 @@ export function App() {
   const headerReadOnlyLock = activeProfile ? activeConnectionReadOnlyLock : Boolean(activeConnectionProfile?.readOnlyLock);
   const showHeaderReadOnlyLock = headerReadOnlyLock && !inSqlEditor
     && !(mode === "database" && activeDatabaseTab?.kind === "ai-canvas");
+  const globalReadOnlyBusyRef = useRef(false);
   const applyGlobalReadOnly = useCallback(async (enabled: boolean, durationMinutes?: number) => {
-    if (!platform.setGlobalDatabaseReadOnly) return;
+    if (!platform.setGlobalDatabaseReadOnly || globalReadOnlyBusyRef.current) return;
+    globalReadOnlyBusyRef.current = true;
     setGlobalReadOnlyBusy(true);
     setGlobalReadOnlyError(undefined);
     try {
+      await queryClient.cancelQueries({ queryKey: ["global-database-read-only"] });
       const next = await platform.setGlobalDatabaseReadOnly(enabled, durationMinutes);
       queryClient.setQueryData(["global-database-read-only"], next);
       if (!enabled) setGlobalUnlockOpen(false);
@@ -535,9 +538,40 @@ export function App() {
       setGlobalReadOnlyError(reason instanceof Error ? reason.message : String(reason));
       void queryClient.invalidateQueries({ queryKey: ["global-database-read-only"] });
     } finally {
+      globalReadOnlyBusyRef.current = false;
       setGlobalReadOnlyBusy(false);
     }
   }, [queryClient]);
+  const handleGlobalUnlockExpired = useCallback(() => {
+    void globalReadOnlyQuery.refetch();
+  }, [globalReadOnlyQuery]);
+  useEffect(() => {
+    if (!hasGlobalReadOnlyApi || globalReadOnlyStatus.enabled || !globalReadOnlyStatus.unlockExpiresAt) {
+      return;
+    }
+    const expiresMs = Date.parse(globalReadOnlyStatus.unlockExpiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+    let triggered = false;
+    const syncIfExpired = () => {
+      if (triggered) return;
+      if (Date.now() >= expiresMs) {
+        triggered = true;
+        void globalReadOnlyQuery.refetch();
+      }
+    };
+    const remaining = Math.max(0, expiresMs - Date.now());
+    const timerId = window.setTimeout(syncIfExpired, remaining + 50);
+    const onWake = () => {
+      if (document.visibilityState !== "hidden") syncIfExpired();
+    };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => {
+      window.clearTimeout(timerId);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, [globalReadOnlyQuery, globalReadOnlyStatus.enabled, globalReadOnlyStatus.unlockExpiresAt, hasGlobalReadOnlyApi]);
   const hasSavedConnections = dataSources.some(isSavedConnection);
   const countProfile = activeProfile && querySupported && !historyPreview && activeProfile.databaseType === snapshot?.database.databaseType
     && (activeProfile.databaseType === "sqlite" ||
@@ -2410,7 +2444,7 @@ export function App() {
                 setGlobalUnlockOpen(true);
               }}
               onLockNow={() => { void applyGlobalReadOnly(true); }}
-              onUnlockExpired={() => { void globalReadOnlyQuery.refetch(); }}
+              onUnlockExpired={handleGlobalUnlockExpired}
             />
           ) : null}
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && (headerEnvironment === "production" || showHeaderReadOnlyLock) ? (
@@ -2456,7 +2490,7 @@ export function App() {
               contextChips={((): TopbarAgentContextChip[] => {
                 const chips: TopbarAgentContextChip[] = [];
                 if ((mode === "explore" || mode === "database") && selectedTable) {
-                  const tableRef = `${selectedTable.key.schema}.${selectedTable.key.name}`;
+                  const tableRef = formatTableId(selectedTable.key.schema, selectedTable.key.name);
                   chips.push({
                     id: `table:${tableRef}`,
                     label: t("agentsWorkspace.topbarHub.quickDispatchContextTable", { name: tableRef }),
@@ -3399,6 +3433,11 @@ export function App() {
           onDataSourcesChanged={refreshDataSources}
           onFactoryReset={() => {
             saveStoredOrchestrationByRepo({});
+            try {
+              window.localStorage.removeItem("nodalstudio.agents.providerSessions.v1");
+            } catch {
+              // Ignore storage unavailable errors.
+            }
             setAgentPromptRequest(undefined);
             setAgentsMounted(false);
             setAgentPresenceStore(createAgentPresenceStore());

@@ -14,10 +14,11 @@ interface ExplainPlanViewProps {
 }
 
 function formatRows(node: ExplainPlanNode): string | undefined {
+  const loopSuffix = node.loops !== undefined && node.loops > 1 ? ` × ${Math.round(node.loops)}` : "";
   if (node.actualRows !== undefined && node.estimatedRows !== undefined) {
-    return `${Math.round(node.actualRows)} / ~${Math.round(node.estimatedRows)} rows`;
+    return `${Math.round(node.actualRows)}${loopSuffix} / ~${Math.round(node.estimatedRows)} rows`;
   }
-  if (node.actualRows !== undefined) return `${Math.round(node.actualRows)} rows`;
+  if (node.actualRows !== undefined) return `${Math.round(node.actualRows)}${loopSuffix} rows`;
   if (node.estimatedRows !== undefined) return `~${Math.round(node.estimatedRows)} rows`;
   return undefined;
 }
@@ -52,10 +53,17 @@ function PlanTreeRow({
       <div
         className="explain-plan-row"
         role="treeitem"
+        tabIndex={0}
         aria-selected={selected}
         data-selected={selected || undefined}
         data-warning={node.warning}
         onClick={() => onSelect(node)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onSelect(node);
+          }
+        }}
       >
         <div className="explain-plan-main" style={{ paddingLeft: `${depth * 20 + 8}px` }}>
           <span className="explain-plan-elbow" aria-hidden="true">└</span>
@@ -80,7 +88,7 @@ function PlanTreeRow({
           </div>
         ) : null}
       </div>
-      {node.children.map((child) => (
+      {depth < 64 && node.children.map((child) => (
         <PlanTreeRow
           key={child.id}
           node={child}

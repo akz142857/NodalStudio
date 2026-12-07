@@ -50,4 +50,35 @@ describe("createAgentOrchestrationStore", () => {
     );
     expect(store.getState().byRepo.repo_1.activePlanId).toBe("newer_offset");
   });
+
+  it("preserves newer in-flight live orchestrator events when authoritative SQLite hydration finishes later", () => {
+    const store = createAgentOrchestrationStore({});
+    const sinceRevision = store.getState().liveRevisionByRepo.repo_1 ?? 0;
+
+    // Simulate a live plan_updated event arriving while listAgentOrchestratorPlans is still in flight
+    const livePlan = makePlan("live_plan", "2026-12-06T12:05:00Z", "in_progress");
+    store.getState().applyEvent(
+      {
+        contextId: "ctx_1",
+        repoKey: "repo_1",
+        worktreePath: "/tmp/repo",
+        leadSessionId: "lead",
+        kind: "plan_updated",
+        plan: livePlan,
+      },
+      false,
+    );
+
+    // Delayed authoritative hydration returns an older snapshot that doesn't contain live_plan yet
+    store.getState().hydrateRepoPlans(
+      "repo_1",
+      [makePlan("older_plan", "2026-12-06T11:00:00Z", "accepted")],
+      { authoritative: true, sinceRevision },
+    );
+
+    const repoState = store.getState().byRepo.repo_1;
+    expect(repoState.plansById.live_plan?.status).toBe("in_progress");
+    expect(repoState.plansById.older_plan?.status).toBe("accepted");
+    expect(repoState.activePlanId).toBe("live_plan");
+  });
 });
