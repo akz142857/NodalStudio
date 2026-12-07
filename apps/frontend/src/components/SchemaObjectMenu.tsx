@@ -177,11 +177,11 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, origin, name, actions, 
   }
 
   return createPortal(<div ref={surface} className="schema-menu-surface" onClick={(event) => event.stopPropagation()} onContextMenu={(event) => event.preventDefault()}>
-    <div ref={root} className={className ? `schema-object-menu ${className}` : "schema-object-menu"} role="menu" tabIndex={-1} aria-label={bt("business.actionsForDetail", { value0: name })}
+    <div ref={root} className={className ? `schema-object-menu ds-menu-surface ${className}` : "schema-object-menu ds-menu-surface"} role="menu" tabIndex={-1} aria-label={bt("business.actionsForDetail", { value0: name })}
       style={{ left: x, top: y }} onKeyDown={(event) => navigate(event)}>
       {showName && <p>{name}</p>}{renderActions(actions)}
     </div>
-    {current && "children" in current ? <div ref={sub} className={current.className ? `schema-object-menu ${current.className}` : "schema-object-menu"}
+    {current && "children" in current ? <div ref={sub} className={current.className ? `schema-object-menu ds-menu-surface ${current.className}` : "schema-object-menu ds-menu-surface"}
       role="menu" tabIndex={-1} aria-label={current.label}
       onPointerEnter={() => window.clearTimeout(closeTimer.current)}
       onKeyDown={(event) => navigate(event, true)}>{renderActions(current.children, true)}</div> : null}

@@ -149,7 +149,10 @@ export function TerminalTabMenu({
         return;
       }
     }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      focusMenuItem(event.currentTarget, event.key === "Home" ? items[0] : items.at(-1));
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
       const next = index < 0 ? (step === 1 ? 0 : items.length - 1) : (index + step + items.length) % items.length;
@@ -178,7 +181,7 @@ export function TerminalTabMenu({
     <div className="terminal-menu-layer">
       <div
         ref={rootRef}
-        className="terminal-context-menu"
+        className="terminal-context-menu ds-menu-surface"
         role="menu"
         tabIndex={-1}
         aria-label={t("terminal.menu.tabActions")}
@@ -330,7 +333,7 @@ export function TerminalTabMenu({
       {splitSubOpen && (
         <div
           ref={subRef}
-          className="terminal-context-menu terminal-context-submenu"
+          className="terminal-context-menu ds-menu-surface terminal-context-submenu"
           role="menu"
           tabIndex={-1}
           aria-label={t("terminal.menu.splitTerminal")}

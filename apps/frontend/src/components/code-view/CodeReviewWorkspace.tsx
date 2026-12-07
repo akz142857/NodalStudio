@@ -59,7 +59,7 @@ import { CodeChangesNavigation, CodeWorktreeSwitcher, type CodeChangesView } fro
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
-import { codeReviewSidebarMinWidth, createCodeReviewStore, useCodeReviewLayout, type CodeReviewStore, type ReviewDock } from "./code-review-store";
+import { codeReviewSidebarMaxWidth, codeReviewSidebarMinWidth, createCodeReviewStore, useCodeReviewLayout, type CodeReviewStore, type ReviewDock } from "./code-review-store";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 import { CodeTabBar, type GroupEditorTarget } from "./CodeTabBar";
 import {
@@ -264,7 +264,7 @@ function CodeWorkspaceFrame({ layoutStore, sidebarOpen, setSidebarOpen, children
   const setSidebarWidth = useCodeReviewLayout(layoutStore, (state) => state.setSidebarWidth);
   return <div className="code-review-workspace" data-sidebar={sidebarOpen ? "open" : "closed"}
     style={{ "--code-sidebar-width": `${sidebarWidth}px`, "--code-sidebar-min-width": `${codeReviewSidebarMinWidth}px` } as React.CSSProperties}>
-    {children(sidebarOpen ? <SidebarRail side="left" expanded width={sidebarWidth} minWidth={codeReviewSidebarMinWidth} maxWidth={420}
+    {children(sidebarOpen ? <SidebarRail side="left" expanded width={sidebarWidth} minWidth={codeReviewSidebarMinWidth} maxWidth={codeReviewSidebarMaxWidth}
       onResize={setSidebarWidth} onToggle={() => setSidebarOpen(false)} /> : null)}
   </div>;
 }
@@ -292,7 +292,8 @@ interface CodeGitHubTasksProps {
     autoStart?: boolean;
   }) => void;
   externalModalRequest?: {
-    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree";
+    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
+    worktree?: { repoKey: string; path: string; view: "local" | "branch" };
     task?: AgentTaskRecord;
     nonce: number;
   } | null;
@@ -333,11 +334,12 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
   return "modified";
 }
 
-export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
+export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
   eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
+  layoutStore?: CodeReviewStore;
   allowDefinitions?: boolean;
   extensionsMode?: RuntimeInfo["codeExtensions"];
   allowFinder?: boolean;
@@ -351,7 +353,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
-  const [layoutStore] = useState(createCodeReviewStore);
+  const [layoutStore] = useState(() => suppliedLayoutStore ?? createCodeReviewStore());
   const workspace = useRef<HTMLElement>(null);
   const [rememberedWorkspace] = useState(() => workspaceViewMemories.get(api));
   const [projectFilter, setProjectFilter] = useState(rememberedWorkspace?.projectFilter ?? "");
@@ -796,7 +798,7 @@ export function CodeReviewWorkspace({ api, allowDefinitions = true, extensionsMo
   ), [layoutStore, outlineId, outlineOpen]);
 
   return <section ref={workspace} className="code-review ds-surface" aria-label={t("codeReview.title")}>
-    {worktreeSwitch.isError && <p className="code-review-notice" role="alert">{t("codeReview.worktrees.failed")}</p>}
+    {worktreeSwitch.isError && !taskNotice?.error && <p className="code-review-notice" role="alert">{t("codeReview.worktrees.failed")}</p>}
     {finderNotice && <p className="code-review-notice" role={finderNotice.error ? "alert" : "status"}>{finderNotice.text}</p>}
     {taskNotice && <p className="code-review-notice" role={taskNotice.error ? "alert" : "status"}>{taskNotice.text}</p>}
     {unmatchedTaskUrl && (
@@ -3478,9 +3480,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         onSetActivePrDiff(null);
       }
 
-      if (report.exists) {
-        await codeReviewRemoveManagedWorktree(removalProjectId, worktreePath, force);
-      }
+      await codeReviewRemoveManagedWorktree(removalProjectId, worktreePath, force);
       await githubDeleteManagedWorktreeRecord(stableRepoKey, worktreePath);
 
       const tasks = await listAgentTasks(stableRepoKey).catch(() => projectAgentTasks);
@@ -4062,12 +4062,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const processExternalModalRequest = useEffectEvent((request: NonNullable<CodeGitHubTasksProps["externalModalRequest"]>) => {
     if (lastExternalModalNonceRef.current === request.nonce) return;
     lastExternalModalNonceRef.current = request.nonce;
-    const { kind, task } = request;
+    const { kind, task, worktree } = request;
     const ext = task?.externalRef;
     if (kind === "changes") {
       if (canCompare) setView("changes");
       setSidebarOpen(true);
       setSelectedGitHubTask(null);
+    } else if (kind === "worktreeChanges" && worktree?.repoKey === stableRepoKey) {
+      if (canCompare) {
+        setSidebarOpen(true);
+        setSelectedGitHubTask(null);
+        onSetActivePrDiff(null);
+        setView("changes");
+        onChangesView(worktree.view);
+        if (worktree.path !== currentWorktreePath) {
+          void onSwitchWorktreeAsync?.(worktree.path).catch(() => {
+            onGlobalNotice?.({ text: t("agentsWorkspace.worktreeOpenFailed"), error: true });
+          });
+        }
+      }
     } else if (kind === "brief" && task && ext) {
       setView("tasks");
       setSidebarOpen(true);
@@ -4329,27 +4342,27 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 {sidebarOpen && <FileViewOptions compactFolders={compactFolders} showHidden={showHidden}
                   toggleCompactFolders={toggleCompactFolders} toggleHidden={() => setShowHidden((visible) => !visible)} confirmPaste={finderPastePreference} />}
               </> : <>
+                <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshChanges")}
+                  disabled={changesBusy || worktreeBusy} onClick={refreshChanges} />
                 {currentManagedWorktree && (
-                  <Button
-                    size="small"
-                    variant="ghost"
+                  <IconButton
+                    icon="trash"
+                    className="code-review-tool code-review-worktree-clean"
+                    label={t("codeReview.tasks.cleanWorktree")}
+                    floatingTooltip={t("codeReview.tasks.cleanWorktree")}
+                    disabled={worktreeBusy}
                     onClick={() => {
                       void handleCleanWorktree(currentManagedWorktree.worktreePath);
                     }}
-                  >
-                    <ActionIcon name="trash" />
-                    <span>{t("codeReview.tasks.cleanWorktree")}</span>
-                  </Button>
+                  />
                 )}
-                <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshChanges")}
-                  disabled={changesBusy || worktreeBusy} onClick={refreshChanges} />
               </>}
             </div>
           </header>
           {view === "changes" && activePrDiff && (
-            <div className="code-tasks-banner code-pr-diff-banner" data-tone="accent" role="region" aria-label={`#${activePrDiff.number}`}>
-              <ActionIcon name="pullRequest" />
-              <div className="code-tasks-banner-body">
+            <div className="code-pr-diff-context" role="region" aria-label={`#${activePrDiff.number}`}>
+              <div>
+                <ActionIcon name="pullRequest" />
                 <span>
                   {t("codeReview.tasks.prDiffBanner", {
                     number: activePrDiff.number,
@@ -4357,24 +4370,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                     head: activePrDiff.headSha.slice(0, 7),
                   })}
                 </span>
-                <div className="code-tasks-banner-actions">
-                  <Button size="small" onClick={() => onSetActivePrDiff(null)}>
-                    {t("codeReview.tasks.exitPrDiff")}
-                  </Button>
-                  {currentManagedWorktree && (
-                    <Button
-                      size="small"
-                      variant="danger"
-                      onClick={() => {
-                        void handleCleanWorktree(currentManagedWorktree.worktreePath);
-                      }}
-                    >
-                      <ActionIcon name="trash" />
-                      <span>{t("codeReview.tasks.cleanWorktree")}</span>
-                    </Button>
-                  )}
-                </div>
               </div>
+              <Button size="small" variant="ghost" onClick={() => onSetActivePrDiff(null)}>
+                {t("codeReview.tasks.exitPrDiff")}
+              </Button>
             </div>
           )}
           {view === "changes" && activeTask?.externalRef && activeTask.repoKey === project.key && (

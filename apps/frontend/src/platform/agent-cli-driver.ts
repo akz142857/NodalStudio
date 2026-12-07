@@ -177,6 +177,11 @@ export interface AgentCliTurnEvent {
   kind: "session" | "delta" | "thinking" | "tool" | "done" | "error";
   text?: string | null;
   toolName?: string | null;
+  toolActivity?: {
+    id: string;
+    category: string;
+    phase: "running" | "completed" | "failed";
+  };
   providerSessionId?: string | null;
 }
 
@@ -345,6 +350,7 @@ export interface ManagedWorktreeHygieneEntry {
   name: string;
   path: string;
   branch: string | null;
+  headSha?: string | null;
   exists: boolean;
   dirtyFiles: number;
   untrackedFiles: number;
@@ -390,6 +396,19 @@ export function cleanupManagedWorktree(
     );
   }
   return invoke<void>("cleanup_managed_worktree", { repoPath, worktreePath, force });
+}
+
+export function preserveManagedWorktreeHead(
+  repoPath: string,
+  worktreePath: string,
+  expectedHead: string,
+): Promise<string> {
+  if (!isDesktopRecordStoreAvailable()) {
+    return Promise.reject(
+      new Error("desktop_only::Managed worktree preservation requires the Nodal Studio desktop app."),
+    );
+  }
+  return invoke<string>("preserve_managed_worktree_head", { repoPath, worktreePath, expectedHead });
 }
 
 export interface WorktreeBootstrapSummary {

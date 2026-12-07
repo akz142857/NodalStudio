@@ -30,6 +30,35 @@ it("searches Chinese aliases and English category names", () => {
   expect(screen.getByRole("heading", { name: "键盘快捷键" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "打开设置" })).toBeVisible();
 });
+
+it.each(["界面缩放", "UI scale"])("focuses the interface scale control from the search query %s", (query) => {
+  const settings = defaultEffectiveSettings();
+  settings.app.general.language = "zhCn";
+  render(<SettingsPage {...props} settings={settings} initialCategory="appearance" />);
+  const search = screen.getByRole("searchbox", { name: "搜索设置" });
+  fireEvent.change(search, { target: { value: query } });
+  expect(screen.getByRole("region", { name: "匹配的设置" })).toHaveTextContent("界面缩放");
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(screen.getByRole("slider", { name: "界面缩放" })).toHaveFocus();
+  expect(search).toHaveValue("");
+});
+
+it("explains an unavailable cloud deep link and keeps it out of web navigation", () => {
+  vi.stubEnv("VITE_ENABLE_TEAM_CLOUD_SYNC", "false");
+  try {
+    const settings = defaultEffectiveSettings();
+    settings.app.general.language = "en";
+    render(<SettingsPage {...props} settings={settings} initialCategory="cloud" runtime={{ kind: "web", label: "Viewer", version: "1.7.17" }} />);
+    const nav = screen.getByRole("navigation", { name: "Settings categories" });
+    expect(within(nav).queryByRole("button", { name: "Cloud Sync" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Cloud Sync" })).toBeVisible();
+    expect(screen.getByText(/unavailable in this web viewer/)).toBeVisible();
+    fireEvent.click(within(screen.getByRole("main")).getByRole("button", { name: "General" }));
+    expect(screen.getByRole("heading", { name: "General" })).toBeVisible();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 it("switches only after a successful save and retains the previous language on failure", async () => {
   let resolveSave: (() => void) | undefined;
   let fail = false;
@@ -126,6 +155,55 @@ it("keeps AI save actions outside the scroller and preserves failed drafts for r
   expect(save).toBeInTheDocument();
   fireEvent.click(save);
   await waitFor(() => expect(onUpdateSource).toHaveBeenCalledTimes(2));
+});
+
+it("keeps settings open on a failed save and only leaves after success or explicit discard", async () => {
+  const settings = defaultEffectiveSettings("source");
+  settings.app.general.language = "en";
+  const onClose = vi.fn();
+  const onUpdateSource = vi.fn<(source: DataSourceSettings) => Promise<void>>().mockRejectedValueOnce(new Error("No space left")).mockResolvedValue(undefined);
+  render(<SettingsPage {...props} settings={settings} initialCategory="ai" onClose={onClose} onUpdateSource={onUpdateSource} />);
+  const instructions = screen.getByRole("textbox", { name: "Additional instructions" });
+  fireEvent.change(instructions, { target: { value: "Keep this draft" } });
+  fireEvent.keyDown(instructions, { key: "Escape" });
+  let confirmation = screen.getByRole("dialog", { name: "Unsaved settings" });
+  const keepEditing = within(confirmation).getByRole("button", { name: "Continue editing" });
+  expect(keepEditing).toHaveFocus();
+  fireEvent.click(keepEditing);
+  expect(instructions).toHaveValue("Keep this draft");
+  fireEvent.click(screen.getByRole("button", { name: /Back/ }));
+  confirmation = screen.getByRole("dialog", { name: "Unsaved settings" });
+  fireEvent.click(within(confirmation).getByRole("button", { name: "Save and return" }));
+  expect(await within(confirmation).findByRole("alert")).toHaveTextContent("No space left");
+  expect(onClose).not.toHaveBeenCalled();
+  fireEvent.click(within(confirmation).getByRole("button", { name: "Save and return" }));
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  expect(onUpdateSource.mock.calls[1][0].ai.replyPreferences?.additionalInstructions).toBe("Keep this draft");
+});
+
+it("keeps AI and team cloud drafts across categories and saves both in a single settings update", async () => {
+  vi.stubEnv("VITE_ENABLE_TEAM_CLOUD_SYNC", "true");
+  try {
+    const settings = defaultEffectiveSettings("source");
+    settings.app.general.language = "en";
+    const onUpdateSource = vi.fn<(source: DataSourceSettings) => Promise<void>>().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    render(<SettingsPage {...props} settings={settings} initialCategory="ai" onClose={onClose} onUpdateSource={onUpdateSource} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Additional instructions" }), { target: { value: "Review outline" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cloud Sync" }));
+    fireEvent.change(screen.getByPlaceholderText("https://viewer.example/"), { target: { value: "https://viewer.example.test/" } });
+    fireEvent.click(screen.getByRole("button", { name: /Back/ }));
+    const confirmation = screen.getByRole("dialog", { name: "Unsaved settings" });
+    expect(confirmation).toHaveTextContent("AI, Cloud Sync");
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Save and return" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(onUpdateSource).toHaveBeenCalledOnce();
+    const [saved] = onUpdateSource.mock.calls[0];
+    expect(saved.ai.replyPreferences?.additionalInstructions).toBe("Review outline");
+    expect(saved.cloud.viewerUrl).toBe("https://viewer.example.test/");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("saves an entered API key from the persistent bar and retains it if credential storage fails", async () => {

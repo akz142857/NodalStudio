@@ -23,17 +23,20 @@ UI fonts include PingFang SC, Microsoft YaHei and Noto Sans CJK SC fallbacks. Us
 
 ## Settings composition
 
-All fourteen categories use the same shell and control primitives:
+All 17 categories use the same shell and control primitives. The navigation, search results, and page content use the same platform availability rules. [Design system alignment plan](plans/DESIGN_SYSTEM_ALIGNMENT_PLAN.md)
 
 | Category | Content grouping |
 | --- | --- |
 | General | Display, startup, date and time |
 | Appearance | Text and density, accessibility, workspace panels |
 | Canvas & ER | Table contents, relationships, layout |
+| Terminal | Palette, text and cursor, shell and session behavior |
 | Data Sources | Connection defaults, saved connections, refresh, connection behavior |
 | History & Storage | Capture and retention, storage and backup |
 | Git | Repository, readiness, shared description review and data boundary |
+| Integrations | GitHub accounts, authentication options, and repository bindings |
 | AI | Provider, context, request limits and explicit configuration save |
+| Model Connections | Agent model providers, available models and credential status |
 | Cloud Sync | Connection, account and project, sync scope, sharing and policy |
 | Privacy & Security | Network and diagnostics, external access, credentials and audit |
 | Notifications | Events, delivery and quiet hours |
@@ -44,7 +47,13 @@ All fourteen categories use the same shell and control primitives:
 
 The sidebar has Workspace, Services and Application groups. Current category uses `aria-current`; Up/Down/Home/End move focus and Enter/Space activate the native button. Below 660px it becomes a native category selector. Below a content width of 500px, form rows stack while switches remain aligned with their labels. The capability comparison deliberately retains its own keyboard-accessible horizontal scroll region.
 
-Category changes reset the content scroll. Search with no matches displays an empty state. Ordinary settings retain immediate saving; AI and Cloud configuration retain explicit Save/Cancel. Credential actions, managed policy restrictions and destructive-action confirmations are preserved. Informational release/license documents are inline regions rather than falsely marked modal dialogs.
+Category changes reset content scroll. The settings search uses the translated labels of registered controls in English and Simplified Chinese alongside category terms. Selecting a result or pressing Enter opens its category and focuses the control. Search with no matches displays an empty state. [Settings search index](../apps/frontend/src/components/settings/settings-search.ts)
+
+Ordinary settings save immediately. AI and team cloud configuration retain explicit Save and Cancel actions across category changes. Leaving with a draft opens a confirmation, and failed saves keep the confirmation and draft available for retry. Model connection credentials and destructive actions use their own existing controls. Informational release and license documents open inline.
+
+The macOS title bar uses compact 15 px action icons. Code, Agents and Terminal share 40 px activity rails, 32 px buttons and 18 px icons. The default left boundary is 322 CSS px, including any activity rail. Existing panel widths are respected. Object context menus, terminal tab menus and SQL execution menus share the `.ds-menu-surface` material and sizing tokens. [Workspace layout](../apps/frontend/src/design-system/workspace-layout.ts) · [Shared controls](../apps/frontend/src/design-system/controls.css)
+
+Code → Tasks shows the review hunk, when available, with line numbers and semantic added or removed colors. Recognized Codex priority badges render locally. Remote comment images use text alternatives, and hidden HTML comments are disclosed in the preview for sending selected comments to an Agent. [Tasks review context](../apps/frontend/src/components/code-view/github/CodeTaskReviewContext.tsx)
 
 `components/settings/UpdatePanel.tsx` composes the update flow with `SettingsGroup`, `ToggleRow`, `TextRow` and `.ds-surface` controls. `updates.css` uses the shared typography, spacing and semantic colors for status, progress and errors. Its native HTML installation dialog traps focus, defaults to Not now, restores focus on cancellation and prevents duplicate installation. Release notes are plain text; status is announced with a polite live region. Change shared tokens to restyle this flow together with the other Settings pages.
 
@@ -52,7 +61,7 @@ Category changes reset the content scroll. Search with no matches displays an em
 
 Run `pnpm dev:desktop` or the frontend development server, then visit `/settings-preview.html`. This development-only fixture uses synthetic settings and does not persist preferences or send external requests. It is not an entry in the production build.
 
-Fixture query parameters: `theme=light|dark|system`, `font=18`, `density=compact`, `source=none`, `runtime=web`, `managed=1`, and `bootstrap=1` (shows account creation fields). Use the page controls for normal navigation and theme/font interactions. `/inspector-preview.html` remains available to check the other consumer of the shared tokens.
+Fixture query parameters include `theme=light|dark|system`, `font=18`, `density=compact`, `source=none`, `runtime=web`, `managed=1`, `category=cloud`, `personalSync=1`, and `modelConnection=1`. Desktop preview includes Terminal. `personalSync=1` and `modelConnection=1` load synthetic connected examples. Run the dev server with `VITE_ENABLE_TEAM_CLOUD_SYNC=true` to preview team project settings. Add `bootstrap=1` to show account creation fields. Use the page controls for navigation and appearance. `/inspector-preview.html` covers the shared inspector.
 
 Settings also accepts `language=en|zh-CN`; omission follows the system. `/design-system-preview.html` is a development-only catalog of shared forms, button variants, disabled/pending states, feedback and an empty state. It supports `language`, `theme`, `font` and `density`, with interactive controls and an editable mixed Chinese/English identifier. It neither persists settings nor calls the platform. Use keyboard focus and pointer hover to inspect interaction states. Both fixtures remain outside the production entry point.
 

@@ -17,11 +17,13 @@ import type { ConnectionFolderStatus } from "../platform/types";
 import type { ConnectionSyncErrorMessage } from "./connection-sync-messages";
 import { isSavedConnection, isServerConnection } from "../platform/database-server";
 import { useUpdateBlocker } from "../platform/update-guard";
-import { lazy, Suspense, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, databaseNewSqlShortcuts, formatCommandShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
 import { QUERY_RUN_CURRENT_SHORTCUT, QUERY_RUN_ENTER_SHORTCUT, QUERY_RUN_SHORTCUT, QUERY_STOP_SHORTCUT } from "./query/query-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
+import { settingsFieldScore, settingsFields } from "./settings/settings-search";
+import { isKeyboardComposing } from "./keyboard-composition";
 import "./settings/settings.css";
 import { CapabilitiesMatrix } from "./CapabilitiesMatrix";
 import {
@@ -68,10 +70,11 @@ const categories = [
 ] as const;
 
 export type SettingsCategory = (typeof categories)[number][0];
+export type SettingsLeaveRequest = (leave: () => void) => void;
 
 const categoryIcons: Record<SettingsCategory, ActionIconName> = {
   general: "settings", appearance: "appearance", canvas: "canvas", terminal: "terminal", "data-sources": "database",
-  history: "history", git: "git", integrations: "github", ai: "ai", "model-connections": "ai", cloud: "cloud", privacy: "shield",
+  history: "history", git: "git", integrations: "github", ai: "ai", "model-connections": "server", cloud: "cloud", privacy: "shield",
   notifications: "bell", shortcuts: "keyboard", updates: "info", capabilities: "grid", advanced: "sliders",
 };
 const categoryMessages = {"general":"settings.category.general","appearance":"settings.category.appearance","canvas":"settings.category.canvas","terminal":"settings.category.terminal","data-sources":"settings.category.data-sources","history":"settings.category.history","git":"settings.category.git","integrations":"settings.category.integrations","ai":"settings.category.ai","model-connections":"settings.category.model-connections","cloud":"settings.category.cloud","privacy":"settings.category.privacy","notifications":"settings.category.notifications","shortcuts":"settings.category.shortcuts","updates":"settings.category.updates","capabilities":"settings.category.capabilities","advanced":"settings.category.advanced"} as const;
@@ -142,6 +145,8 @@ type SettingsPageProps = {
   connectionFolderMergeError?: ConnectionSyncErrorMessage;
   onConnectionFolderMergeError?: (error: ConnectionSyncErrorMessage | undefined) => void;
   initialCategory?: SettingsCategory;
+  onCategoryChange?: (category: SettingsCategory) => void;
+  leaveRef?: Ref<SettingsLeaveRequest>;
   desktopShortcutRows?: readonly (readonly [(typeof DESKTOP_SHORTCUTS)[number][0], string])[];
   onClose: () => void;
   onUpdateApp: (settings: AppSettings) => Promise<AppSettings | void>;
@@ -180,6 +185,8 @@ function SettingsContent({
   connectionFolderMergeError,
   onConnectionFolderMergeError,
   initialCategory = "general",
+  onCategoryChange,
+  leaveRef,
   desktopShortcutRows = DESKTOP_SHORTCUTS,
   onClose,
   onUpdateApp,
@@ -210,7 +217,20 @@ function SettingsContent({
   };
   const contentRef = useRef<HTMLElement>(null);
   const [category, setCategory] = useState<SettingsCategory>(initialCategory);
+  const [previousInitialCategory, setPreviousInitialCategory] = useState(initialCategory);
   const [query, setQuery] = useState("");
+  const [targetSetting, setTargetSetting] = useState<{ key: string; nonce: number }>();
+  const targetSettingNonceRef = useRef(0);
+  const lastFocusedTargetNonceRef = useRef(0);
+  const [pendingLeave, setPendingLeave] = useState<() => void>();
+  if (previousInitialCategory !== initialCategory) {
+    setPreviousInitialCategory(initialCategory);
+    if (category !== initialCategory) {
+      setCategory(initialCategory);
+      setQuery("");
+      setTargetSetting(undefined);
+    }
+  }
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string>();
   const appSaveQueue = useRef<Promise<{ error?: string }> | undefined>(undefined);
@@ -220,7 +240,7 @@ function SettingsContent({
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus>();
   const [mergeStatus, setMergeStatus] = useState<MergeDriverStatus>();
   const [conflictReport, setConflictReport] = useState<{ path: string; contents: string }>();
-  const aiSavePending = useRef(false);
+  const draftSavePending = useRef(false);
   const [aiSecret, setAiSecret] = useState("");
   const [cloudSecret, setCloudSecret] = useState("");
   const [operationError, setOperationError] = useState("");
@@ -243,25 +263,66 @@ function SettingsContent({
   const [cloudProjectName, setCloudProjectName] = useState("");
   const [aiDraft, setAiDraft] = useState(settings.source?.ai);
   const [cloudDraft, setCloudDraft] = useState(settings.source?.cloud);
+  const savedAi = JSON.stringify([settings.source?.sourceId, settings.source?.ai]);
+  const savedCloud = JSON.stringify([settings.source?.sourceId, settings.source?.cloud]);
+  const [previousSavedAi, setPreviousSavedAi] = useState(savedAi);
+  const [previousSavedCloud, setPreviousSavedCloud] = useState(savedCloud);
+  // Settings reloads can clone the source without changing either saved configuration.
+  if (savedAi !== previousSavedAi) {
+    setPreviousSavedAi(savedAi);
+    setAiDraft(settings.source?.ai);
+  }
+  if (savedCloud !== previousSavedCloud) {
+    setPreviousSavedCloud(savedCloud);
+    setCloudDraft(settings.source?.cloud);
+  }
   const [shortcutQuery, setShortcutQuery] = useState("");
   const postgresSetupSetting = runtime?.kind !== "web" ? t("settings.postgresBatchReadSetup") : "";
   const terminalAvailable = runtime?.kind === "desktop" && (runtime.terminalAvailable ?? !isMas) && Boolean(platform.terminal);
-  const filteredCategories = useMemo(() => {
-    const normalized = query.trim().toLowerCase();
-    return categories.filter(([id, name, keywords]) => {
-      if (id === "terminal" && !terminalAvailable) return false;
+  const cloudAvailable = runtime?.kind !== "web" || showTeamCloudSync;
+  const availableCategories = categories.filter(([id]) => (id !== "terminal" || terminalAvailable) && (id !== "cloud" || cloudAvailable));
+  const normalized = query.trim().toLowerCase();
+  const hasSource = Boolean(settings.source);
+  const canEditSource = hasSource && runtime?.kind !== "web";
+  const fieldResults = normalized ? availableCategories.flatMap(([id]) => {
+    const fields = settingsFields[id];
+    if ((!canEditSource && (id === "ai" || id === "git")) || (id === "updates" && (isMas || runtime?.kind === "web"))) return [];
+    return fields.flatMap((field) => {
+      if (id === "data-sources" && !canEditSource && field !== "settings.defaultDatabaseEngine" && field !== "settings.defaultSSLMode") return [];
+      if (field === "settings.cloudEndpoint" && (!showTeamCloudSync || !hasSource)) return [];
+      if (id === "cloud" && field !== "settings.cloudEndpoint" && runtime?.kind !== "desktop") return [];
+      if (field === "globalReadOnly.settingsLabel" && (runtime?.kind !== "desktop" || !globalReadOnlyStatus)) return [];
+      const score = settingsFieldScore(field, normalized);
+      return score ? [{ id, field, score }] : [];
+    });
+  }).sort((first, second) => second.score - first.score) : [];
+  const filteredCategories = availableCategories.filter(([id, name, keywords]) => {
+      if (fieldResults.some((result) => result.id === id)) return true;
       const searchable = `${name} ${keywords} ${t(categoryMessages[id])} ${categoryAliases[id]} ${id === "advanced" ? postgresSetupSetting : ""}`.toLowerCase();
       return normalized.split(/\s+/).every((term) => searchable.includes(term));
-    });
-  }, [query, t, terminalAvailable, postgresSetupSetting]);
+  });
+  const unavailableCloudLink = category === "cloud" && !cloudAvailable && !normalized;
   const visibleCategory = filteredCategories.some(([id]) => id === category)
     ? category
-    : filteredCategories[0]?.[0];
-  useEffect(() => {
+    : unavailableCloudLink ? "cloud" : fieldResults[0]?.id ?? filteredCategories[0]?.[0];
+  useLayoutEffect(() => {
     if (contentRef.current) contentRef.current.scrollTop = 0;
   }, [visibleCategory]);
-  useUpdateBlocker(t("settings.saveOrDiscardAISettingsEdits"), JSON.stringify(aiDraft) !== JSON.stringify(settings.source?.ai) || Boolean(aiSecret));
-  useUpdateBlocker(t("settings.saveOrDiscardCloudSettingsEdits"), JSON.stringify(cloudDraft) !== JSON.stringify(settings.source?.cloud) || Boolean(cloudSecret));
+  useLayoutEffect(() => {
+    if (!targetSetting || lastFocusedTargetNonceRef.current === targetSetting.nonce) return;
+    const row = contentRef.current?.querySelector<HTMLElement>(`[data-setting-key="${targetSetting.key}"]`);
+    if (!row) return;
+    const disclosure = row.closest("details");
+    if (disclosure) disclosure.open = true;
+    const control = row.querySelector<HTMLElement>("input:not(:disabled), select:not(:disabled), textarea:not(:disabled)");
+    (control ?? row).focus({ preventScroll: true });
+    if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+    lastFocusedTargetNonceRef.current = targetSetting.nonce;
+  }, [targetSetting, visibleCategory]);
+  const hasAiSecret = Boolean(aiSecret.trim());
+  const hasCloudSecret = Boolean(cloudSecret.trim());
+  useUpdateBlocker(t("settings.saveOrDiscardAISettingsEdits"), JSON.stringify(aiDraft) !== JSON.stringify(settings.source?.ai) || hasAiSecret);
+  useUpdateBlocker(t("settings.saveOrDiscardCloudSettingsEdits"), JSON.stringify(cloudDraft) !== JSON.stringify(settings.source?.cloud) || hasCloudSecret);
   useUpdateBlocker(t("settings.waitForSettingsToFinishSaving"), saveState === "saving");
   const shortcutConflicts = useMemo(() => {
     const byBinding = new Map<string, string[]>();
@@ -317,58 +378,91 @@ function SettingsContent({
 
   function chooseCategory(next: SettingsCategory) {
     setCategory(next);
+    setTargetSetting(undefined);
+    onCategoryChange?.(next);
     setOperationError("");
     setOperationMessage("");
     window.history.replaceState(null, "", `#/settings/${next}`);
   }
 
+  function openSetting(category: SettingsCategory, field: string) {
+    chooseCategory(category);
+    setQuery("");
+    targetSettingNonceRef.current += 1;
+    setTargetSetting({ key: field, nonce: targetSettingNonceRef.current });
+  }
+
   const app = settings.app;
   const source = settings.source;
   const ai = aiDraft ?? source?.ai;
-  const aiDirty = JSON.stringify(ai) !== JSON.stringify(source?.ai) || Boolean(aiSecret);
-  async function saveAiConfiguration() {
-    if (!source || !ai || aiSavePending.current) return;
-    aiSavePending.current = true;
+  const aiDirty = JSON.stringify(ai) !== JSON.stringify(source?.ai) || hasAiSecret;
+  const cloud = cloudDraft ?? source?.cloud;
+  const cloudDirty = showTeamCloudSync && (JSON.stringify(cloud) !== JSON.stringify(source?.cloud) || hasCloudSecret);
+
+  async function saveDrafts(saveAi: boolean, saveCloud: boolean) {
+    if (!source || draftSavePending.current) return false;
+    draftSavePending.current = true;
     setSaveError(undefined);
     setSaveState("saving");
     try {
-      await onUpdateSource({ ...source, ai: { ...ai, credentialConfigured: source.ai.credentialConfigured } });
-      if (aiSecret.trim()) {
+      const savingAiSecret = saveAi && hasAiSecret;
+      const savingCloudSecret = saveCloud && hasCloudSecret;
+      const next = {
+        ...source,
+        ai: saveAi && ai ? { ...ai, credentialConfigured: source.ai.credentialConfigured } : source.ai,
+        cloud: saveCloud && cloud ? { ...cloud, enabled: source.cloud.enabled, credentialConfigured: source.cloud.credentialConfigured, baseVersion: source.cloud.baseVersion, lastSuccessAt: source.cloud.lastSuccessAt } : source.cloud,
+      };
+      await onUpdateSource(next);
+      if (savingAiSecret) {
         await platform.saveAiCredential(source.sourceId, aiSecret);
+      }
+      if (saveAi) {
         setAiSecret("");
-        await onReload();
+      }
+      if (savingCloudSecret) {
+        await platform.saveCloudCredential(source.sourceId, cloudSecret);
+      }
+      if (saveCloud) {
+        setCloudSecret("");
+      }
+      if (savingAiSecret || savingCloudSecret) {
+        try {
+          await onReload();
+        } catch (reason) {
+          setSaveError(reason instanceof Error ? reason.message : String(reason));
+          setSaveState("error");
+          return true;
+        }
       }
       setSaveState("saved");
+      return true;
     } catch (reason) {
       setSaveError(reason instanceof Error ? reason.message : String(reason));
       setSaveState("error");
+      return false;
     } finally {
-      aiSavePending.current = false;
+      draftSavePending.current = false;
     }
   }
-  const cloud = cloudDraft ?? source?.cloud;
-  const cloudDirty = JSON.stringify(cloud) !== JSON.stringify(source?.cloud);
+
+  function requestLeave(leave: () => void) {
+    if (saveState === "saving" || pendingLeave) return;
+    if (aiDirty || cloudDirty) {
+      setSaveError(undefined);
+      setPendingLeave(() => leave);
+    } else {
+      leave();
+    }
+  }
+
+  useImperativeHandle(leaveRef, () => requestLeave);
+  const requestClose = () => requestLeave(onClose);
   const historySettings = source?.storage ?? app.history;
   const refreshIntervals: [string, string][] = [["0",t("settings.off")],["30",t("settings.30Seconds")],["60",t("settings.1Minute")],["300",t("settings.5Minutes")],["900",t("settings.15Minutes")]];
   if (source && !refreshIntervals.some(([value]) => Number(value) === source.refresh.intervalSeconds)) {
     refreshIntervals.push([String(source.refresh.intervalSeconds), t("settings.customRefresh")]);
   }
   const isManaged = (path: string) => settings.managed.find((item) => item.path === path || path.startsWith(`${item.path}.`));
-
-  // Reloading app preferences can return a new source object with unchanged settings.
-  // Only actual source/configuration changes may replace unsaved provider drafts.
-  const savedAi = JSON.stringify(settings.source?.ai);
-  const savedCloud = JSON.stringify(settings.source?.cloud);
-  const syncAiDraft = useEffectEvent(() => setAiDraft(settings.source?.ai));
-  const syncCloudDraft = useEffectEvent(() => setCloudDraft(settings.source?.cloud));
-  useEffect(() => {
-    const timer = window.setTimeout(() => syncAiDraft(), 0);
-    return () => window.clearTimeout(timer);
-  }, [settings.source?.sourceId, savedAi]);
-  useEffect(() => {
-    const timer = window.setTimeout(() => syncCloudDraft(), 0);
-    return () => window.clearTimeout(timer);
-  }, [settings.source?.sourceId, savedCloud]);
 
   function saveHistory(patch: Partial<DataSourceSettings["storage"]>) {
     if (source) {
@@ -449,10 +543,10 @@ function SettingsContent({
   }
 
   return (
-    <ModalSurface label={t("settings.settings")} onDismiss={onClose}>
+    <ModalSurface label={t("settings.settings")} onDismiss={requestClose}>
     <section className="ds-surface settings-page">
       <header className="settings-header" data-tauri-drag-region="">
-        <Button variant="ghost" className="settings-back" onClick={onClose}>{t("settings.back")}</Button>
+        <Button variant="ghost" className="settings-back" onClick={requestClose}>{t("settings.back")}</Button>
         <h1>{t("settings.settings")}</h1>
         <div className="settings-save-state" role="status">
           {saveState === "saving" ? t("settings.saving") : saveState === "saved" ? t("settings.savedLocally") : null}
@@ -465,15 +559,21 @@ function SettingsContent({
             type="search"
             placeholder={t("settings.searchSettingsDetail")}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => { setTargetSetting(undefined); setQuery(event.target.value); }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || isKeyboardComposing(event.nativeEvent) || !fieldResults.length) return;
+              event.preventDefault();
+              openSetting(fieldResults[0].id, fieldResults[0].field);
+            }}
           />
         </label>
       </header>
 
       <div className="settings-layout">
         <nav className="settings-navigation" aria-label={t("settings.settingsCategories")}>
-          <label className="settings-category-picker">{t("settings.category")}<select className="ds-select" value={visibleCategory ?? ""} onChange={(event) => chooseCategory(event.target.value as SettingsCategory)} disabled={!filteredCategories.length}>
+          <label className="settings-category-picker">{t("settings.category")}<select className="ds-select" value={unavailableCloudLink ? "" : visibleCategory ?? ""} onChange={(event) => chooseCategory(event.target.value as SettingsCategory)} disabled={!filteredCategories.length}>
               {!filteredCategories.length ? <option value="">{t("settings.noResults")}</option> : null}
+              {unavailableCloudLink ? <option value="" disabled>{t("settings.cloudSync")}</option> : null}
               {filteredCategories.map(([id]) => <option key={id} value={id}>{t(categoryMessages[id])}</option>)}
             </select>
           </label>
@@ -504,6 +604,14 @@ function SettingsContent({
 
         <div className="settings-detail-pane">
         <main className="settings-content" ref={contentRef} tabIndex={-1}>
+          {fieldResults.length ? <section className="settings-search-results" aria-label={t("settings.search.matches")}>
+            {fieldResults.slice(0, 8).map((result) => <Button key={`${result.id}:${result.field}`} variant="ghost" onClick={() => openSetting(result.id, result.field)}>
+              <span>{t(result.field)}</span><small>{t(categoryMessages[result.id])}</small>
+            </Button>)}
+          </section> : null}
+          {unavailableCloudLink ? <SettingsSection title={t("settings.cloudSync")} description={t("settings.cloudUnavailableInViewer")}>
+            <Button onClick={() => chooseCategory("general")}>{t("settings.general")}</Button>
+          </SettingsSection> : null}
           {!filteredCategories.length ? <div className="settings-no-results"><ActionIcon name="search" /><h2>{t("settings.noSettingsFound")}</h2><p>{t("settings.tryAnotherSearchTerm")}</p><Button type="button" onClick={() => setQuery("")}>{t("settings.clearSearch")}</Button></div> : null}
           {saveState === "error" ? <p className="settings-operation-error" role="alert">{t("settings.saveFailed")}{saveError ? ` · ${saveError}` : null}</p> : null}
           {operationError ? <p className="settings-operation-error" role="alert">{t("settings.operationFailed")} <span>{operationError}</span></p> : null}
@@ -511,17 +619,17 @@ function SettingsContent({
           {visibleCategory === "general" ? (
             <SettingsSection title={t("settings.general")} description={t("settings.languageThemeStartupAndDatePreferences")}>
               <SettingsGroup title={t("settings.display")}>
-              <SelectRow disabled={saveState === "saving"} label={t("settings.language")} value={app.general.language} onChange={(language) => void saveApp({ ...app, general: { ...app.general, language: language as AppSettings["general"]["language"] } })} options={[['system',t("settings.followSystem")],['zhCn','简体中文'],['en','English']]} />
-              <SelectRow label={t("settings.theme")} value={app.general.theme} onChange={(theme) => void saveApp({ ...app, general: { ...app.general, theme: theme as AppSettings["general"]["theme"] } })} options={[['system',t("settings.followSystem")],['dark',t("settings.dark")],['light',t("settings.light")]]} />
-              <RangeRow label={t("settings.uIScale")} value={app.general.uiScalePercent} min={90} max={125} unit="%" onChange={(uiScalePercent) => void saveApp({ ...app, general: { ...app.general, uiScalePercent } })} />
+              <SelectRow disabled={saveState === "saving"} searchKey="settings.language" label={t("settings.language")} value={app.general.language} onChange={(language) => void saveApp({ ...app, general: { ...app.general, language: language as AppSettings["general"]["language"] } })} options={[['system',t("settings.followSystem")],['zhCn','简体中文'],['en','English']]} />
+              <SelectRow searchKey="settings.theme" label={t("settings.theme")} value={app.general.theme} onChange={(theme) => void saveApp({ ...app, general: { ...app.general, theme: theme as AppSettings["general"]["theme"] } })} options={[['system',t("settings.followSystem")],['dark',t("settings.dark")],['light',t("settings.light")]]} />
+              <RangeRow searchKey="settings.uIScale" label={t("settings.uIScale")} value={app.general.uiScalePercent} min={90} max={125} unit="%" onChange={(uiScalePercent) => void saveApp({ ...app, general: { ...app.general, uiScalePercent } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.startup")}>
-              <SelectRow label={t("settings.startPage")} value={app.general.startPage} onChange={(startPage) => void saveApp({ ...app, general: { ...app.general, startPage: startPage as AppSettings["general"]["startPage"] } })} options={[['lastDataSource',t("settings.lastDataSource")],['connection',t("settings.connectionPage")],['blank',t("settings.blankWorkspace")]]} />
-              <ToggleRow label={t("settings.reopenLastWorkspace")} description={t("settings.restoreTheLastSourceAndViewModeOn")} checked={app.general.reopenLastWorkspace} onChange={(reopenLastWorkspace) => void saveApp({ ...app, general: { ...app.general, reopenLastWorkspace } })} />
-              <ToggleRow label={t("settings.confirmBeforeQuit")} description={t(runtime?.kind === "desktop" && usesAppleKeyboard() ? "settings.doublePressQuitShortcut" : "settings.preventQuittingWhileAnImportSyncOrWrite")} checked={app.general.confirmBeforeQuit} onChange={(confirmBeforeQuit) => void saveApp({ ...app, general: { ...app.general, confirmBeforeQuit } })} />
+              <SelectRow searchKey="settings.startPage" label={t("settings.startPage")} value={app.general.startPage} onChange={(startPage) => void saveApp({ ...app, general: { ...app.general, startPage: startPage as AppSettings["general"]["startPage"] } })} options={[['lastDataSource',t("settings.lastDataSource")],['connection',t("settings.connectionPage")],['blank',t("settings.blankWorkspace")]]} />
+              <ToggleRow searchKey="settings.reopenLastWorkspace" label={t("settings.reopenLastWorkspace")} description={t("settings.restoreTheLastSourceAndViewModeOn")} checked={app.general.reopenLastWorkspace} onChange={(reopenLastWorkspace) => void saveApp({ ...app, general: { ...app.general, reopenLastWorkspace } })} />
+              <ToggleRow searchKey="settings.confirmBeforeQuit" label={t("settings.confirmBeforeQuit")} description={t(runtime?.kind === "desktop" && usesAppleKeyboard() ? "settings.doublePressQuitShortcut" : "settings.preventQuittingWhileAnImportSyncOrWrite")} checked={app.general.confirmBeforeQuit} onChange={(confirmBeforeQuit) => void saveApp({ ...app, general: { ...app.general, confirmBeforeQuit } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.dateTime")}>
-              <SelectRow label={t("settings.dateAndTimeFormat")} value={app.general.dateTimeFormat} onChange={(dateTimeFormat) => void saveApp({ ...app, general: { ...app.general, dateTimeFormat: dateTimeFormat as AppSettings["general"]["dateTimeFormat"] } })} options={[['local',t("settings.localFormat")],['iso8601','ISO 8601']]} />
+              <SelectRow searchKey="settings.dateAndTimeFormat" label={t("settings.dateAndTimeFormat")} value={app.general.dateTimeFormat} onChange={(dateTimeFormat) => void saveApp({ ...app, general: { ...app.general, dateTimeFormat: dateTimeFormat as AppSettings["general"]["dateTimeFormat"] } })} options={[['local',t("settings.localFormat")],['iso8601','ISO 8601']]} />
               </SettingsGroup>
               <CategoryReset onReset={() => void saveApp({ ...app, general: defaultAppSettings().general })} />
             </SettingsSection>
@@ -530,22 +638,22 @@ function SettingsContent({
           {visibleCategory === "appearance" ? (
             <SettingsSection title={t("settings.appearance")} description={t("settings.workspaceDensityAccessibilityAndPanelDefaults")}>
               <SettingsGroup title={t("settings.textDensity")}>
-              <SelectRow label={t("settings.informationDensity")} value={app.appearance.density} onChange={(density) => void saveApp({ ...app, appearance: { ...app.appearance, density: density as AppSettings["appearance"]["density"] } })} options={[['comfortable',t("settings.comfortable")],['compact',t("settings.compact")]]} />
-              <RangeRow label={t("settings.uIFontSize")} value={app.appearance.uiFontSize} min={11} max={18} unit=" px" onChange={(uiFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, uiFontSize } })} />
-              <RangeRow label={t("settings.tableNodeFontSize")} value={app.appearance.nodeFontSize} min={9} max={18} unit=" px" onChange={(nodeFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, nodeFontSize } })} />
-              <RangeRow label={t("settings.monospaceFontSize")} value={app.appearance.monospaceFontSize} min={9} max={18} unit=" px" onChange={(monospaceFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, monospaceFontSize } })} />
+              <SelectRow searchKey="settings.informationDensity" label={t("settings.informationDensity")} value={app.appearance.density} onChange={(density) => void saveApp({ ...app, appearance: { ...app.appearance, density: density as AppSettings["appearance"]["density"] } })} options={[['comfortable',t("settings.comfortable")],['compact',t("settings.compact")]]} />
+              <RangeRow searchKey="settings.uIFontSize" label={t("settings.uIFontSize")} value={app.appearance.uiFontSize} min={11} max={18} unit=" px" onChange={(uiFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, uiFontSize } })} />
+              <RangeRow searchKey="settings.tableNodeFontSize" label={t("settings.tableNodeFontSize")} value={app.appearance.nodeFontSize} min={9} max={18} unit=" px" onChange={(nodeFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, nodeFontSize } })} />
+              <RangeRow searchKey="settings.monospaceFontSize" label={t("settings.monospaceFontSize")} value={app.appearance.monospaceFontSize} min={9} max={18} unit=" px" onChange={(monospaceFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, monospaceFontSize } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.accessibility")}>
-              <ToggleRow label={t("settings.reduceMotion")} checked={app.appearance.reduceMotion} onChange={(reduceMotion) => void saveApp({ ...app, appearance: { ...app.appearance, reduceMotion } })} />
-              <ToggleRow label={t("settings.highContrastRelations")} checked={app.appearance.highContrastRelations} onChange={(highContrastRelations) => void saveApp({ ...app, appearance: { ...app.appearance, highContrastRelations } })} />
-              <ToggleRow label={t("settings.colorBlindFriendlyRiskPalette")} checked={app.appearance.colorBlindPalette} onChange={(colorBlindPalette) => void saveApp({ ...app, appearance: { ...app.appearance, colorBlindPalette } })} />
+              <ToggleRow searchKey="settings.reduceMotion" label={t("settings.reduceMotion")} checked={app.appearance.reduceMotion} onChange={(reduceMotion) => void saveApp({ ...app, appearance: { ...app.appearance, reduceMotion } })} />
+              <ToggleRow searchKey="settings.highContrastRelations" label={t("settings.highContrastRelations")} checked={app.appearance.highContrastRelations} onChange={(highContrastRelations) => void saveApp({ ...app, appearance: { ...app.appearance, highContrastRelations } })} />
+              <ToggleRow searchKey="settings.colorBlindFriendlyRiskPalette" label={t("settings.colorBlindFriendlyRiskPalette")} checked={app.appearance.colorBlindPalette} onChange={(colorBlindPalette) => void saveApp({ ...app, appearance: { ...app.appearance, colorBlindPalette } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.workspacePanels")}>
-              <RangeRow label={t("settings.leftSidebarDefaultWidth")} value={app.appearance.leftSidebarWidth} min={220} max={480} unit=" px" onChange={(leftSidebarWidth) => void saveApp({ ...app, appearance: { ...app.appearance, leftSidebarWidth } })} />
+              <RangeRow searchKey="settings.leftSidebarDefaultWidth" label={t("settings.leftSidebarDefaultWidth")} value={app.appearance.leftSidebarWidth} min={220} max={480} unit=" px" onChange={(leftSidebarWidth) => void saveApp({ ...app, appearance: { ...app.appearance, leftSidebarWidth } })} />
               <ToggleRow label={t("settings.leftSidebarExpandedByDefault")} checked={app.appearance.leftSidebarExpanded} onChange={(leftSidebarExpanded) => void saveApp({ ...app, appearance: { ...app.appearance, leftSidebarExpanded } })} />
-              <RangeRow label={t("settings.rightInspectorDefaultWidth")} value={app.appearance.rightSidebarWidth} min={240} max={520} unit=" px" onChange={(rightSidebarWidth) => void saveApp({ ...app, appearance: { ...app.appearance, rightSidebarWidth } })} />
+              <RangeRow searchKey="settings.rightInspectorDefaultWidth" label={t("settings.rightInspectorDefaultWidth")} value={app.appearance.rightSidebarWidth} min={240} max={520} unit=" px" onChange={(rightSidebarWidth) => void saveApp({ ...app, appearance: { ...app.appearance, rightSidebarWidth } })} />
               <ToggleRow label={t("settings.rightInspectorExpandedByDefault")} checked={app.appearance.rightSidebarExpanded} onChange={(rightSidebarExpanded) => void saveApp({ ...app, appearance: { ...app.appearance, rightSidebarExpanded } })} />
-              <ToggleRow label={t("settings.restoreSidebarState")} checked={app.appearance.restoreSidebarState} onChange={(restoreSidebarState) => void saveApp({ ...app, appearance: { ...app.appearance, restoreSidebarState } })} />
+              <ToggleRow searchKey="settings.restoreSidebarState" label={t("settings.restoreSidebarState")} checked={app.appearance.restoreSidebarState} onChange={(restoreSidebarState) => void saveApp({ ...app, appearance: { ...app.appearance, restoreSidebarState } })} />
               </SettingsGroup>
               <Button type="button" className="secondary-setting-action" onClick={() => void saveApp({ ...app, appearance: defaultAppSettings().appearance })}>{t("settings.resetWorkspacePanels")}</Button>
             </SettingsSection>
@@ -556,27 +664,27 @@ function SettingsContent({
               <SettingsGroup title={t("settings.tableContents")}>
               <ToggleRow label={t("settings.showSchemaInTableHeaders")} checked={app.canvas.showSchema} onChange={(showSchema) => void saveApp({ ...app, canvas: { ...app.canvas, showSchema } })} />
               <ToggleRow label={t("settings.showTableAndFieldComments")} checked={app.canvas.showColumnComments} onChange={(showColumnComments) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnComments, showTableComments: showColumnComments } })} />
-              <ToggleRow label={t("settings.showColumnTypes")} checked={app.canvas.showColumnTypes} onChange={(showColumnTypes) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnTypes } })} />
-              <ToggleRow label={t("settings.showNullability")} checked={app.canvas.showColumnNullable} onChange={(showColumnNullable) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnNullable } })} />
-              <ToggleRow label={t("settings.showDefaultValues")} checked={app.canvas.showColumnDefaults} onChange={(showColumnDefaults) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnDefaults } })} />
-              <ToggleRow label={t("settings.showKeyBadges")} checked={app.canvas.showKeyBadges} onChange={(showKeyBadges) => void saveApp({ ...app, canvas: { ...app.canvas, showKeyBadges } })} />
-              <SelectRow label={t("settings.indexes")} value={app.canvas.indexes} onChange={(indexes) => void saveApp({ ...app, canvas: { ...app.canvas, indexes: indexes as AppSettings["canvas"]["indexes"] } })} options={[['expanded',t("settings.alwaysVisible")],['collapsed',t("settings.collapsed")],['hidden',t("settings.hidden")]]} />
+              <ToggleRow searchKey="settings.showColumnTypes" label={t("settings.showColumnTypes")} checked={app.canvas.showColumnTypes} onChange={(showColumnTypes) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnTypes } })} />
+              <ToggleRow searchKey="settings.showNullability" label={t("settings.showNullability")} checked={app.canvas.showColumnNullable} onChange={(showColumnNullable) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnNullable } })} />
+              <ToggleRow searchKey="settings.showDefaultValues" label={t("settings.showDefaultValues")} checked={app.canvas.showColumnDefaults} onChange={(showColumnDefaults) => void saveApp({ ...app, canvas: { ...app.canvas, showColumnDefaults } })} />
+              <ToggleRow searchKey="settings.showKeyBadges" label={t("settings.showKeyBadges")} checked={app.canvas.showKeyBadges} onChange={(showKeyBadges) => void saveApp({ ...app, canvas: { ...app.canvas, showKeyBadges } })} />
+              <SelectRow searchKey="settings.indexes" label={t("settings.indexes")} value={app.canvas.indexes} onChange={(indexes) => void saveApp({ ...app, canvas: { ...app.canvas, indexes: indexes as AppSettings["canvas"]["indexes"] } })} options={[['expanded',t("settings.alwaysVisible")],['collapsed',t("settings.collapsed")],['hidden',t("settings.hidden")]]} />
               <RangeRow label={t("settings.columnsInitiallyVisible")} value={app.canvas.maxInitialColumns} min={10} max={200} unit={t("settings.fields")} onChange={(maxInitialColumns) => void saveApp({ ...app, canvas: { ...app.canvas, maxInitialColumns } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.relationships")}>
-              <ToggleRow label={t("settings.physicalForeignKeys")} checked={app.canvas.showDeclaredRelationships} onChange={(showDeclaredRelationships) => void saveApp({ ...app, canvas: { ...app.canvas, showDeclaredRelationships } })} />
-              <ToggleRow label={t("settings.inferredRelationships")} description={t("settings.suggestionsRemainVisuallyDistinctFromDatabaseConstraints")} checked={app.canvas.showInferredRelationships} onChange={(showInferredRelationships) => void saveApp({ ...app, canvas: { ...app.canvas, showInferredRelationships } })} />
+              <ToggleRow searchKey="settings.physicalForeignKeys" label={t("settings.physicalForeignKeys")} checked={app.canvas.showDeclaredRelationships} onChange={(showDeclaredRelationships) => void saveApp({ ...app, canvas: { ...app.canvas, showDeclaredRelationships } })} />
+              <ToggleRow searchKey="settings.inferredRelationships" label={t("settings.inferredRelationships")} description={t("settings.suggestionsRemainVisuallyDistinctFromDatabaseConstraints")} checked={app.canvas.showInferredRelationships} onChange={(showInferredRelationships) => void saveApp({ ...app, canvas: { ...app.canvas, showInferredRelationships } })} />
               <ToggleRow label={t("settings.fieldToFieldEdges")} checked={app.canvas.fieldLevelEdges} onChange={(fieldLevelEdges) => void saveApp({ ...app, canvas: { ...app.canvas, fieldLevelEdges } })} />
               <ToggleRow label={t("settings.relationshipNames")} checked={app.canvas.showRelationNames} onChange={(showRelationNames) => void saveApp({ ...app, canvas: { ...app.canvas, showRelationNames } })} />
               <ToggleRow label={t("settings.cardinality")} checked={app.canvas.showCardinality} onChange={(showCardinality) => void saveApp({ ...app, canvas: { ...app.canvas, showCardinality } })} />
               <ToggleRow label={t("settings.referentialActions")} checked={app.canvas.showReferentialActions} onChange={(showReferentialActions) => void saveApp({ ...app, canvas: { ...app.canvas, showReferentialActions } })} />
               <RangeRow label={t("settings.relationshipHighlightDepth")} value={app.canvas.relationshipHighlightDepth} min={0} max={2} unit={t("settings.hops")} onChange={(relationshipHighlightDepth) => void saveApp({ ...app, canvas: { ...app.canvas, relationshipHighlightDepth } })} />
-              <SelectRow label={t("settings.edgeStyle")} value={app.canvas.edgeStyle} onChange={(edgeStyle) => void saveApp({ ...app, canvas: { ...app.canvas, edgeStyle: edgeStyle as AppSettings["canvas"]["edgeStyle"] } })} options={[['orthogonal',t("settings.orthogonal")],['curved',t("settings.curved")]]} />
+              <SelectRow searchKey="settings.edgeStyle" label={t("settings.edgeStyle")} value={app.canvas.edgeStyle} onChange={(edgeStyle) => void saveApp({ ...app, canvas: { ...app.canvas, edgeStyle: edgeStyle as AppSettings["canvas"]["edgeStyle"] } })} options={[['orthogonal',t("settings.orthogonal")],['curved',t("settings.curved")]]} />
               <SelectRow label={t("settings.edgeNotation")} value={app.canvas.edgeNotation ?? "arrow"} onChange={(edgeNotation) => void saveApp({ ...app, canvas: { ...app.canvas, edgeNotation: edgeNotation as NonNullable<AppSettings["canvas"]["edgeNotation"]> } })} options={[['arrow',t("settings.arrowNotation")],['crowsFoot',t("settings.crowsFootNotation")]]} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.layout")}>
-              <SelectRow label={t("settings.layoutDirection")} value={app.canvas.layoutDirection} onChange={(layoutDirection) => void saveApp({ ...app, canvas: { ...app.canvas, layoutDirection: layoutDirection as AppSettings["canvas"]["layoutDirection"] } })} options={[['leftToRight',t("settings.leftToRight")],['topToBottom',t("settings.topToBottom")]]} />
-              <RangeRow label={t("settings.nodeSpacing")} value={app.canvas.nodeSpacing} min={30} max={180} unit=" px" onChange={(nodeSpacing) => void saveApp({ ...app, canvas: { ...app.canvas, nodeSpacing } })} />
+              <SelectRow searchKey="settings.layoutDirection" label={t("settings.layoutDirection")} value={app.canvas.layoutDirection} onChange={(layoutDirection) => void saveApp({ ...app, canvas: { ...app.canvas, layoutDirection: layoutDirection as AppSettings["canvas"]["layoutDirection"] } })} options={[['leftToRight',t("settings.leftToRight")],['topToBottom',t("settings.topToBottom")]]} />
+              <RangeRow searchKey="settings.nodeSpacing" label={t("settings.nodeSpacing")} value={app.canvas.nodeSpacing} min={30} max={180} unit=" px" onChange={(nodeSpacing) => void saveApp({ ...app, canvas: { ...app.canvas, nodeSpacing } })} />
               <RangeRow label={t("settings.layerSpacing")} value={app.canvas.layerSpacing} min={40} max={300} unit=" px" onChange={(layerSpacing) => void saveApp({ ...app, canvas: { ...app.canvas, layerSpacing } })} />
               <RangeRow label={t("settings.edgeSpacing")} value={app.canvas.edgeSpacing} min={8} max={100} unit=" px" onChange={(edgeSpacing) => void saveApp({ ...app, canvas: { ...app.canvas, edgeSpacing } })} />
               <RangeRow label={t("settings.largeModelThreshold")} value={app.canvas.largeModelThreshold} min={100} max={2000} unit={t("settings.tables")} onChange={(largeModelThreshold) => void saveApp({ ...app, canvas: { ...app.canvas, largeModelThreshold } })} />
@@ -593,12 +701,12 @@ function SettingsContent({
             return (
               <SettingsSection title={t("settings.terminal.title")} description={t("settings.terminal.description")}>
                 <SettingsGroup title={t("settings.terminal.appearanceGroup")}>
-                  <SelectRow label={t("settings.terminal.palette")} value={term.palette ?? "application"}
+                  <SelectRow searchKey="settings.terminal.palette" label={t("settings.terminal.palette")} value={term.palette ?? "application"}
                     onChange={(palette) => void saveTerminal({ palette: palette as NonNullable<AppSettings["terminal"]>["palette"] })}
                     options={[["application", t("settings.terminal.paletteApplication")], ["nord", t("settings.terminal.paletteNord")], ["solarizedLight", t("settings.terminal.paletteSolarizedLight")]]} />
-                  <TextRow label={t("settings.terminal.fontFamily")} value={term.fontFamily} placeholder={t("settings.terminal.fontFamilyPlaceholder")} onChange={(fontFamily) => void saveTerminal({ fontFamily })} />
-                  <RangeRow label={t("settings.terminal.fontSize")} value={term.fontSize} min={10} max={28} unit=" px" onChange={(fontSize) => void saveTerminal({ fontSize })} />
-                  <SelectRow label={t("settings.terminal.cursorStyle")} value={term.cursorStyle} onChange={(cursorStyle) => void saveTerminal({ cursorStyle: cursorStyle as NonNullable<AppSettings["terminal"]>["cursorStyle"] })} options={[["block", t("settings.terminal.cursorBlock")], ["bar", t("settings.terminal.cursorBar")], ["underline", t("settings.terminal.cursorUnderline")]]} />
+                  <TextRow searchKey="settings.terminal.fontFamily" label={t("settings.terminal.fontFamily")} value={term.fontFamily} placeholder={t("settings.terminal.fontFamilyPlaceholder")} onChange={(fontFamily) => void saveTerminal({ fontFamily })} />
+                  <RangeRow searchKey="settings.terminal.fontSize" label={t("settings.terminal.fontSize")} value={term.fontSize} min={10} max={28} unit=" px" onChange={(fontSize) => void saveTerminal({ fontSize })} />
+                  <SelectRow searchKey="settings.terminal.cursorStyle" label={t("settings.terminal.cursorStyle")} value={term.cursorStyle} onChange={(cursorStyle) => void saveTerminal({ cursorStyle: cursorStyle as NonNullable<AppSettings["terminal"]>["cursorStyle"] })} options={[["block", t("settings.terminal.cursorBlock")], ["bar", t("settings.terminal.cursorBar")], ["underline", t("settings.terminal.cursorUnderline")]]} />
                   <SelectRow label={t("settings.terminal.cursorWidth")} description={t("settings.terminal.cursorWidthHint")}
                     value={String(term.cursorWidth ?? 1)} disabled={term.cursorStyle !== "bar"}
                     onChange={(cursorWidth) => void saveTerminal({ cursorWidth: Number(cursorWidth) })}
@@ -660,8 +768,8 @@ function SettingsContent({
                   </div>
                 </SettingsGroup>
                 <SettingsGroup title={t("settings.terminal.behaviorGroup")}>
-                  <NumberRow label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => void saveTerminal({ scrollback })} />
-                  <TextRow label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => void saveTerminal({ defaultShell })} />
+                  <NumberRow searchKey="settings.terminal.scrollback" label={t("settings.terminal.scrollback")} value={term.scrollback} min={500} max={50000} unit={t("settings.terminal.scrollbackLines")} onChange={(scrollback) => void saveTerminal({ scrollback })} />
+                  <TextRow searchKey="settings.terminal.defaultShell" label={t("settings.terminal.defaultShell")} value={term.defaultShell} placeholder={t("settings.terminal.defaultShellPlaceholder")} onChange={(defaultShell) => void saveTerminal({ defaultShell })} />
                   <ToggleRow label={t("settings.terminal.copyOnSelect")} checked={term.copyOnSelect} onChange={(copyOnSelect) => void saveTerminal({ copyOnSelect })} />
                   <ToggleRow
                     label={t("settings.terminal.optionAsMeta")}
@@ -777,8 +885,8 @@ function SettingsContent({
             <SettingsSection title={t("settings.dataSources")} description={t("settings.connectionBehaviorAndSchemaRefreshPolicy")}>
               <StatusCard status={currentConnection ? t("settings.configured") : t("settings.noActiveSource")} label={t(plural(connections.length) === "one" ? "settings.sources.count.one" : "settings.sources.count.other", { count: connections.length })} />
               <SettingsGroup title={t("settings.connectionDefaults")}>
-              <SelectRow label={t("settings.defaultDatabaseEngine")} value={app.connectionDefaults.databaseEngine} onChange={(databaseEngine) => void saveApp({ ...app, connectionDefaults: { ...app.connectionDefaults, databaseEngine: databaseEngine as AppSettings["connectionDefaults"]["databaseEngine"] } })} options={[['postgreSql','PostgreSQL'],['mySql','MySQL'],['sqlite','SQLite']]} />
-              <SelectRow label={t("settings.defaultSSLMode")} value={app.connectionDefaults.sslMode} onChange={(sslMode) => void saveApp({ ...app, connectionDefaults: { ...app.connectionDefaults, sslMode: sslMode as AppSettings["connectionDefaults"]["sslMode"] } })} options={[['disable',t("settings.disable")],['prefer',t("settings.prefer")],['require',t("settings.require")],['verifyCa',t("settings.verifyCA")],['verifyFull',t("settings.verifyFull")]]} />
+              <SelectRow searchKey="settings.defaultDatabaseEngine" label={t("settings.defaultDatabaseEngine")} value={app.connectionDefaults.databaseEngine} onChange={(databaseEngine) => void saveApp({ ...app, connectionDefaults: { ...app.connectionDefaults, databaseEngine: databaseEngine as AppSettings["connectionDefaults"]["databaseEngine"] } })} options={[['postgreSql','PostgreSQL'],['mySql','MySQL'],['sqlite','SQLite']]} />
+              <SelectRow searchKey="settings.defaultSSLMode" label={t("settings.defaultSSLMode")} value={app.connectionDefaults.sslMode} onChange={(sslMode) => void saveApp({ ...app, connectionDefaults: { ...app.connectionDefaults, sslMode: sslMode as AppSettings["connectionDefaults"]["sslMode"] } })} options={[['disable',t("settings.disable")],['prefer',t("settings.prefer")],['require',t("settings.require")],['verifyCa',t("settings.verifyCA")],['verifyFull',t("settings.verifyFull")]]} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.savedConnections")}>
               <div className="data-source-settings-list">{connections.length === 0 ? <p className="settings-empty-inline">{t("settings.noSavedConnectionsAddADataSourceFrom")}</p> : null}{connections.map((profile) => <article key={profile.id}><div><header><strong>{profile.displayName}</strong>{currentConnection?.id === profile.id ? <small>{t("settings.activeConnection")}</small> : null}</header><span>{profile.databaseType === "sqlite" ? "SQLite" : profile.databaseType === "mySql" ? "MySQL" : "PostgreSQL"} · {profile.databaseType === "sqlite" ? profile.sqlite?.path ?? t("sqlite.unbound") : `${profile.host}:${profile.port}${profile.database ? `/${profile.database}` : ""} · SSL ${profile.sslMode}`}</span></div>
@@ -791,13 +899,13 @@ function SettingsContent({
               </SettingsGroup> : null}
               {source ? <>
               <SettingsGroup title={t("settings.refreshNotifications")}>
-                <SelectRow label={t("settings.automaticRefresh")} value={String(source.refresh.intervalSeconds)} onChange={(value) => void saveSource({ ...source, refresh: { ...source.refresh, intervalSeconds: Number(value) } })} options={refreshIntervals} />
-                <NumberRow label={t("settings.customRefreshInterval")} value={source.refresh.intervalSeconds} min={0} max={86400} unit={t("settings.seconds0Disables")} onChange={(intervalSeconds) => void saveSource({ ...source, refresh: { ...source.refresh, intervalSeconds } })} />
+                <SelectRow searchKey="settings.automaticRefresh" label={t("settings.automaticRefresh")} value={String(source.refresh.intervalSeconds)} onChange={(value) => void saveSource({ ...source, refresh: { ...source.refresh, intervalSeconds: Number(value) } })} options={refreshIntervals} />
+                <NumberRow searchKey="settings.customRefreshInterval" label={t("settings.customRefreshInterval")} value={source.refresh.intervalSeconds} min={0} max={86400} unit={t("settings.seconds0Disables")} onChange={(intervalSeconds) => void saveSource({ ...source, refresh: { ...source.refresh, intervalSeconds } })} />
                 <ToggleRow label={t("settings.pauseRefreshInBackground")} checked={source.refresh.pauseInBackground} onChange={(pauseInBackground) => void saveSource({ ...source, refresh: { ...source.refresh, pauseInBackground } })} />
                 <SelectRow label={t("settings.schemaChangeNotificationsForThisSource")} value={source.refresh.changeNotifications} onChange={(changeNotifications) => void saveSource({ ...source, refresh: { ...source.refresh, changeNotifications: changeNotifications as DataSourceSettings["refresh"]["changeNotifications"] } })} options={[['all',t("settings.allChanges")],['highRisk',t("settings.highRiskOnly")],['off',t("settings.off")]]} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.connectionBehavior")}>
-                <NumberRow label={t("settings.connectionTimeout")} value={source.refresh.connectionTimeoutSeconds} min={1} max={120} unit={t("settings.seconds")} onChange={(connectionTimeoutSeconds) => void saveSource({ ...source, refresh: { ...source.refresh, connectionTimeoutSeconds } })} />
+                <NumberRow searchKey="settings.connectionTimeout" label={t("settings.connectionTimeout")} value={source.refresh.connectionTimeoutSeconds} min={1} max={120} unit={t("settings.seconds")} onChange={(connectionTimeoutSeconds) => void saveSource({ ...source, refresh: { ...source.refresh, connectionTimeoutSeconds } })} />
                 <NumberRow label={t("settings.introspectionTimeout")} value={source.refresh.introspectionTimeoutSeconds} min={1} max={600} unit={t("settings.seconds")} onChange={(introspectionTimeoutSeconds) => void saveSource({ ...source, refresh: { ...source.refresh, introspectionTimeoutSeconds } })} />
                 <ToggleRow label={t("settings.autoConnectOnLaunch")} checked={source.refresh.autoConnect} onChange={(autoConnect) => void saveSource({ ...source, refresh: { ...source.refresh, autoConnect } })} />
               </SettingsGroup>
@@ -809,18 +917,18 @@ function SettingsContent({
           {visibleCategory === "history" ? (
             <SettingsSection title={t("settings.historyStorage")} description={t("settings.snapshotCaptureRetentionAndLocalDiskLimits")}>
               <SettingsGroup title={t("settings.captureRetention")}>
-              <SelectRow label={t("settings.captureSnapshots")} value={historySettings.capturePolicy} onChange={(capturePolicy) => saveHistory({ capturePolicy: capturePolicy as AppSettings["history"]["capturePolicy"] })} options={[['onChange',t("settings.onStructuralChange")],['interval',t("settings.fixedInterval")],['manual',t("settings.manualOnly")]]} />
-              <SelectRow label={t("settings.retention")} value={historySettings.retention} onChange={(retention) => saveHistory({ retention: retention as AppSettings["history"]["retention"] })} options={[['forever',t("settings.keepForever")],['count',t("settings.keepLatestCount")],['days',t("settings.keepRecentDays")]]} />
+              <SelectRow searchKey="settings.captureSnapshots" label={t("settings.captureSnapshots")} value={historySettings.capturePolicy} onChange={(capturePolicy) => saveHistory({ capturePolicy: capturePolicy as AppSettings["history"]["capturePolicy"] })} options={[['onChange',t("settings.onStructuralChange")],['interval',t("settings.fixedInterval")],['manual',t("settings.manualOnly")]]} />
+              <SelectRow searchKey="settings.retention" label={t("settings.retention")} value={historySettings.retention} onChange={(retention) => saveHistory({ retention: retention as AppSettings["history"]["retention"] })} options={[['forever',t("settings.keepForever")],['count',t("settings.keepLatestCount")],['days',t("settings.keepRecentDays")]]} />
               {historySettings.retention !== "forever" ? <NumberRow label={historySettings.retention === "days" ? t("settings.daysToKeep") : t("settings.snapshotsToKeep")} value={historySettings.retentionValue} min={1} max={3650} onChange={(retentionValue) => saveHistory({ retentionValue })} /> : null}
               <ToggleRow label={t("settings.preserveHighRiskChanges")} checked={historySettings.preserveHighRisk} onChange={(preserveHighRisk) => saveHistory({ preserveHighRisk })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.diskUsage")}>
-              <NumberRow label={t("settings.storageWarning")} value={app.history.storageWarningMegabytes} min={128} max={102400} unit="MB" onChange={(storageWarningMegabytes) => void saveApp({ ...app, history: { ...app.history, storageWarningMegabytes } })} />
+              <NumberRow searchKey="settings.storageWarning" label={t("settings.storageWarning")} value={app.history.storageWarningMegabytes} min={128} max={102400} unit="MB" onChange={(storageWarningMegabytes) => void saveApp({ ...app, history: { ...app.history, storageWarningMegabytes } })} />
               <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => setStorageUsage(await platform.getStorageUsage()))}>{t("settings.viewStorageUsage")}</Button><Button type="button" onClick={() => void runOperation(async () => { const cleared = await resetLocalAdaptation(); clearWorkingSet(); invalidateSemanticIndex(); notifySemanticStatusChanged(); setOperationMessage(cleared ? t("settings.clearedCacheRecords", { value0: cleared }) : t("settings.noRegenerableCacheIsCurrentlyStored")); })}>{t("settings.clearCache")}</Button><Button type="button" onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.clearSavedCanvasLayoutsSnapshotsAndSemanticsWill"))) return; await platform.clearLayouts(activeSourceId); setStorageUsage(await platform.getStorageUsage()); })}>{t("settings.clearLayouts")}</Button><Button type="button" onClick={() => void runOperation(async () => { const info = await platform.getDiagnosticInfo(); setDiagnosticInfo(info); setOperationMessage(t("settings.localDatabaseDirectory", { value0: info.dataDirectory })); })}>{t("settings.showLocalDatabaseLocation")}</Button></div>
               {storageUsage ? <StorageUsageCard usage={storageUsage} /> : null}
               </SettingsGroup>
               <SettingsGroup title={t("settings.portableBackups")}>
-              <TextRow readOnly={isMas} label={t("settings.portableBackupPath")} value={backupPath} placeholder="/absolute/path/model.nodalmodel" onChange={setBackupPath} />
+              <TextRow readOnly={isMas} searchKey="settings.portableBackupPath" label={t("settings.portableBackupPath")} value={backupPath} placeholder="/absolute/path/model.nodalmodel" onChange={setBackupPath} />
               <div className="setting-action-row"><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("saveBackup"); if (path) setBackupPath(path); })}>{t("submission.saveLocation")}</Button><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("openBackup"); if (path) setBackupPath(path); })}>{t("submission.openFile")}</Button></div>
               <div className="setting-action-row"><Button type="button" disabled={!activeSourceId || !backupPath || runtime?.kind === "web"} onClick={() => void runOperation(async () => { if (!activeSourceId) return; const receipt = await platform.exportPortableBackup(activeSourceId, backupPath); setOperationMessage(t("settings.backedUpSnapshotsAndAnnotations", { value0: receipt.snapshots, value1: receipt.annotations })); })}>{t("settings.exportBackup")}</Button><Button type="button" disabled={!backupPath || runtime?.kind === "web"} onClick={() => void runOperation(async () => { const preview = await platform.previewPortableBackup(backupPath); const identity = [preview.sourceLabel, preview.databaseName, preview.databaseType].filter(Boolean).join(" · "); const accepted = window.confirm(t("settings.importBackupFormatVExportedSnapshotsAnnotationsViews", { value0: identity || preview.sourceId, value1: preview.formatVersion, value2: formatDate(preview.exportedAt, locale, app.general.dateTimeFormat), value3: preview.snapshots, value4: preview.annotations, value5: preview.savedViews, value6: preview.willUpdateExistingSource ? t("settings.backup.updateSource") : t("settings.backup.createSource"), value7: preview.conflictStrategy })); if (!accepted) return; const receipt = await platform.importPortableBackup(backupPath); await Promise.all([onDataSourcesChanged(), onReload()]); setOperationMessage(t("settings.restoredSnapshotsAndAnnotations", { value0: receipt.snapshots, value1: receipt.annotations })); })}>{t("settings.previewImport")}</Button></div>
               </SettingsGroup>
@@ -833,9 +941,9 @@ function SettingsContent({
               <StatusCard status={source?.git.repositoryPath ? t("settings.configured") : t("settings.off")} label={t("settings.manualExportAndImportNodalStudioNeverCommits")} />
               {source ? <>
               <SettingsGroup title={t("settings.repository")}>
-                <TextRow readOnly={isMas} label={t("settings.repositoryPath")} value={source.git.repositoryPath} placeholder="/path/to/repository" onChange={(repositoryPath) => void saveSource({ ...source, git: { ...source.git, repositoryPath } })} />
+                <TextRow readOnly={isMas} searchKey="settings.repositoryPath" label={t("settings.repositoryPath")} value={source.git.repositoryPath} placeholder="/path/to/repository" onChange={(repositoryPath) => void saveSource({ ...source, git: { ...source.git, repositoryPath } })} />
                 <div className="setting-action-row"><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("repository"); if (path) await saveSource({ ...source, git: { ...source.git, repositoryPath: path } }); })}>{t("submission.chooseFolder")}</Button></div>
-                <ToggleRow label={t("settings.commitReminder")} checked={source.git.commitReminders} onChange={(commitReminders) => void saveSource({ ...source, git: { ...source.git, commitReminders } })} />
+                <ToggleRow searchKey="settings.commitReminder" label={t("settings.commitReminder")} checked={source.git.commitReminders} onChange={(commitReminders) => void saveSource({ ...source, git: { ...source.git, commitReminders } })} />
                 <div className="setting-action-row"><Button type="button" disabled={!activeSourceId || !source.git.repositoryPath} onClick={() => void runOperation(async () => { if (!activeSourceId) return; setMergeStatus(await platform.checkMergeDriver(activeSourceId, source.git.repositoryPath)); })}>{t(isMas ? "submission.checkGit" : "settings.checkRepositoryMergeDriver")}</Button><Button type="button" disabled={!activeSourceId || !source.git.repositoryPath} onClick={() => void runOperation(async () => { if (!activeSourceId) return; const preview = await platform.previewGitExport(activeSourceId, source.git.repositoryPath); if (!window.confirm(t("settings.exportGitWorkspaceAddedModifiedRemovedUnchangedManaged", { value0: preview.addedFiles, value1: preview.modifiedFiles, value2: preview.removedFiles, value3: preview.unchangedFiles, value4: preview.schemaFingerprint }))) return; const receipt = await platform.exportGitWorkspace(activeSourceId, source.git.repositoryPath); setOperationMessage(t("settings.exportedManagedFilesRemovedStaleFiles", { value0: receipt.writtenFiles, value1: receipt.removedStaleFiles })); })}>{t("settings.previewExport")}</Button><Button type="button" disabled={!activeSourceId || !source.git.repositoryPath} onClick={() => void runOperation(async () => { if (!activeSourceId) return; const preview = await platform.previewGitImport(activeSourceId, source.git.repositoryPath); if (!window.confirm(t("settings.importReviewedSemanticsAnnotationsDomainsViewsProvenanceRecords", { value0: preview.annotations, value1: preview.domainGroups, value2: preview.savedViews, value3: preview.provenance, value4: preview.lineageLinks, value5: preview.logicalRelationships, value6: preview.relationshipConflicts.length, value7: preview.relationshipConflicts.length ? `\n${preview.relationshipConflicts.join("\n")}` : "", value8: preview.fingerprintMatches ? t("settings.git.fingerprintMatches") : t("settings.git.fingerprintWarning"), value9: preview.workspaceFingerprint }))) return; const receipt = await platform.importGitWorkspace(activeSourceId, source.git.repositoryPath); await onReload(); setOperationMessage(t("settings.importedAnnotationsViewsAndLogicalRelationships", { value0: receipt.importedAnnotations, value1: receipt.importedSavedViews, value2: receipt.importedLogicalRelationships })); })}>{t("settings.previewImport")}</Button></div>
               </SettingsGroup>
                 {mergeStatus ? <><MergeStatusCard status={mergeStatus} isMas={isMas} />{!isMas ? <div className="setting-action-row"><Button type="button" disabled={!mergeStatus.installCommand} onClick={() => void runOperation(async () => { await navigator.clipboard.writeText(mergeStatus.installCommand); setOperationMessage(t("settings.mergeDriverInstallationCommandCopiedReviewAndRun")); })}>{t("settings.copyInstallCommand")}</Button></div> : <p>{t("submission.masGit")}</p>}{mergeStatus.conflictReports.map((report) => <div className="settings-status-card" key={report}><strong>{report}</strong><span>{t("settings.semanticMergeConflictsRequireExplicitReview")}</span><div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => setConflictReport({ path: report, contents: await platform.readGitConflictReport(source.git.repositoryPath, report) }))}>{t("settings.reviewReport")}</Button><Button type="button" variant="danger" className="danger-setting-action" onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.deleteOnlyAfterResolvingEveryListedSemanticField", { value0: report }))) return; await platform.deleteGitConflictReport(source.git.repositoryPath, report); setConflictReport(undefined); if (activeSourceId) setMergeStatus(await platform.checkMergeDriver(activeSourceId, source.git.repositoryPath)); })}>{t("settings.confirmResolvedDelete")}</Button></div></div>)}{conflictReport ? <div className="data-boundary"><h3>{conflictReport.path}</h3><pre>{conflictReport.contents}</pre></div> : null}</> : null}
@@ -864,18 +972,18 @@ function SettingsContent({
               <StatusCard status={app.privacy.offlineMode ? t("settings.offline") : source?.ai.enabled ? t("settings.configured") : t("settings.off")} label={t("settings.noDatabaseCredentialsOrRowDataAreSent")} />
               {source && ai ? <>
               <SettingsGroup title={t("settings.provider")}>
-                <ToggleRow label={t("settings.enableAIExplanations")} checked={ai.enabled} managed={isManaged("ai.enabled")} onChange={(enabled) => setAiDraft({ ...ai, enabled })} />
-                <SelectRow label={t("settings.provider")} value={ai.provider} onChange={(provider) => setAiDraft({ ...ai, provider: provider as DataSourceSettings["ai"]["provider"] })} options={[['offline',t("settings.offlineProvider")],['openAiCompatible',t("settings.provider.openAiCompatible")]]} />
+                <ToggleRow searchKey="settings.enableAIExplanations" label={t("settings.enableAIExplanations")} checked={ai.enabled} managed={isManaged("ai.enabled")} onChange={(enabled) => setAiDraft({ ...ai, enabled })} />
+                <SelectRow searchKey="settings.provider" label={t("settings.provider")} value={ai.provider} onChange={(provider) => setAiDraft({ ...ai, provider: provider as DataSourceSettings["ai"]["provider"] })} options={[['offline',t("settings.offlineProvider")],['openAiCompatible',t("settings.provider.openAiCompatible")]]} />
                 {ai.provider === "openAiCompatible" ? <><TextRow label={t("settings.endpoint")} value={ai.endpoint} placeholder="https://…" onChange={(endpoint) => setAiDraft({ ...ai, endpoint })} /><TextRow label={t("settings.model")} value={ai.model} onChange={(model) => setAiDraft({ ...ai, model })} /><SecretRow label={t("settings.aPIKey")} value={aiSecret} configured={source.ai.credentialConfigured} onChange={setAiSecret} showSave={false} onSave={() => undefined} /></> : null}
               </SettingsGroup>
               <SettingsGroup title={t("settings.context")}>
-                <SelectRow label={t("settings.contextScope")} value={ai.contextScope} onChange={(contextScope) => setAiDraft({ ...ai, contextScope: contextScope as DataSourceSettings["ai"]["contextScope"] })} options={[['currentTable',t("settings.currentTable")],['oneHop',t("settings.oneRelationshipHop")],['domain',t("settings.currentBusinessDomain")]]} />
+                <SelectRow searchKey="settings.contextScope" label={t("settings.contextScope")} value={ai.contextScope} onChange={(contextScope) => setAiDraft({ ...ai, contextScope: contextScope as DataSourceSettings["ai"]["contextScope"] })} options={[['currentTable',t("settings.currentTable")],['oneHop',t("settings.oneRelationshipHop")],['domain',t("settings.currentBusinessDomain")]]} />
                 <ToggleRow label={t("settings.includeComments")} checked={ai.includeComments} onChange={(includeComments) => setAiDraft({ ...ai, includeComments })} />
                 <ToggleRow label={t("settings.includeConfirmedSemantics")} checked={ai.includeConfirmedSemantics} onChange={(includeConfirmedSemantics) => setAiDraft({ ...ai, includeConfirmedSemantics })} />
               </SettingsGroup>
               <AiReplyPreferences value={ai.replyPreferences} onChange={(replyPreferences) => setAiDraft({ ...ai, replyPreferences })} />
               <SettingsGroup title={t("settings.requestLimits")}>
-                <NumberRow label={t("settings.requestTimeout")} value={ai.timeoutSeconds} min={1} max={300} unit={t("settings.seconds")} onChange={(timeoutSeconds) => setAiDraft({ ...ai, timeoutSeconds })} />
+                <NumberRow searchKey="settings.requestTimeout" label={t("settings.requestTimeout")} value={ai.timeoutSeconds} min={1} max={300} unit={t("settings.seconds")} onChange={(timeoutSeconds) => setAiDraft({ ...ai, timeoutSeconds })} />
                 <NumberRow label={t("settings.maximumRetries")} value={ai.maxRetries} min={0} max={5} onChange={(maxRetries) => setAiDraft({ ...ai, maxRetries })} />
                 <NumberRow label={t("settings.maximumConcurrency")} value={ai.maxConcurrency} min={1} max={8} onChange={(maxConcurrency) => setAiDraft({ ...ai, maxConcurrency })} />
               </SettingsGroup>
@@ -887,7 +995,7 @@ function SettingsContent({
             </SettingsSection>
           ) : null}
 
-          {visibleCategory === "cloud" && runtime?.kind === "desktop" ? (
+          {visibleCategory === "cloud" && cloudAvailable && runtime?.kind === "desktop" ? (
             <ConnectionFolderSettings platform={platform} status={connectionFolderStatus} offline={app.privacy.offlineMode}
               showSshSync={!isMas}
               mergeError={connectionFolderMergeError} onMergeError={onConnectionFolderMergeError}
@@ -902,7 +1010,7 @@ function SettingsContent({
               {source && cloud ? <>
               <SettingsGroup title={t("settings.connection")}>
                 <ToggleRow label={t("settings.enableCloudSync")} checked={source.cloud.enabled} managed={isManaged("cloud.enabled")} onChange={(enabled) => void saveSource({ ...source, cloud: { ...source.cloud, enabled } })} />
-                <TextRow label={t("settings.cloudEndpoint")} value={cloud.endpoint} placeholder="https://…" onChange={(endpoint) => setCloudDraft({ ...cloud, endpoint })} />
+                <TextRow searchKey="settings.cloudEndpoint" label={t("settings.cloudEndpoint")} value={cloud.endpoint} placeholder="https://…" onChange={(endpoint) => setCloudDraft({ ...cloud, endpoint })} />
                 <TextRow label={t("settings.webViewerURL")} value={cloud.viewerUrl} placeholder="https://viewer.example/" onChange={(viewerUrl) => setCloudDraft({ ...cloud, viewerUrl })} />
               </SettingsGroup>
                 {!source.cloud.credentialConfigured ? <div className="project-policy"><h3>{t("settings.createCloudAccountAndTeam")}</h3><p>{t("settings.productionBootstrapIsDisabledUnlessTheServerOperator")}</p><TextRow label={t("settings.email")} value={cloudEmail} onChange={setCloudEmail} /><TextRow label={t("settings.displayName")} value={cloudDisplayName} onChange={setCloudDisplayName} /><TextRow label={t("settings.newTeamName")} value={cloudTeamName} onChange={setCloudTeamName} /><SecretRow label={t("settings.bootstrapSecret")} value={cloudBootstrapSecret} configured={false} onChange={setCloudBootstrapSecret} onSave={() => undefined} showSave={false} /><Button type="button" disabled={!activeSourceId || !source.cloud.endpoint || cloud.endpoint !== source.cloud.endpoint || !cloudEmail || !cloudDisplayName || !cloudTeamName || cloudBootstrapSecret.length < 24 || app.privacy.offlineMode} onClick={() => void runOperation(async () => { if (!activeSourceId || !window.confirm(t("settings.createThisCloudAccountAndTeamOnThe"))) return; const account = await platform.bootstrapCloudAccount(activeSourceId, cloudEmail, cloudDisplayName, cloudTeamName, cloudBootstrapSecret); setCloudBootstrapSecret(""); await onReload(); setOperationMessage(t("settings.cloudAccountConnectedAccessExpires", { value0: account.accountLabel, value1: formatSettingsDate(account.accessExpiresAt, app.general.dateTimeFormat, locale) })); })}>{t("settings.createAccountTeam")}</Button></div> : null}
@@ -940,7 +1048,7 @@ function SettingsContent({
               {runtime?.kind === "desktop" && globalReadOnlyStatus ? (
                 <SettingsGroup title={t("globalReadOnly.settingsGroup")}>
                   <ToggleRow
-                    label={t("globalReadOnly.settingsLabel")}
+                    searchKey="globalReadOnly.settingsLabel" label={t("globalReadOnly.settingsLabel")}
                     description={
                       globalReadOnlyStatus.enforcedByPolicy
                         ? t("globalReadOnly.settingsPolicyNote", { value0: globalReadOnlyStatus.policySource || "Organization Policy" })
@@ -963,9 +1071,9 @@ function SettingsContent({
                 {privacyOpen ? <PrivacyPolicy isMas={isMas} embedded /> : null}
               </div>
               <SettingsGroup title={t("settings.networkDiagnostics")}>
-              <ToggleRow label={t("settings.completelyOffline")} description={t("settings.blocksAICloudUpdateChecksAndDiagnosticsDatabase")} checked={app.privacy.offlineMode} managed={isManaged("privacy.offlineMode")} onChange={(offlineMode) => void saveApp({ ...app, privacy: { ...app.privacy, offlineMode } })} />
+              <ToggleRow searchKey="settings.completelyOffline" label={t("settings.completelyOffline")} description={t("settings.blocksAICloudUpdateChecksAndDiagnosticsDatabase")} checked={app.privacy.offlineMode} managed={isManaged("privacy.offlineMode")} onChange={(offlineMode) => void saveApp({ ...app, privacy: { ...app.privacy, offlineMode } })} />
               <p className="setting-inline-note">{t("submission.diagnosticsNote")}{isMas ? ` ${t("submission.storeNetwork")}` : ""}</p>
-              <SelectRow label={t("settings.logLevel")} value={app.privacy.logLevel} onChange={(logLevel) => void saveApp({ ...app, privacy: { ...app.privacy, logLevel: logLevel as AppSettings["privacy"]["logLevel"] } })} options={[['error',t("settings.error")],['warn',t("settings.warning")],['info',t("settings.info")],['debug',t("settings.debug")]]} />
+              <SelectRow searchKey="settings.logLevel" label={t("settings.logLevel")} value={app.privacy.logLevel} onChange={(logLevel) => void saveApp({ ...app, privacy: { ...app.privacy, logLevel: logLevel as AppSettings["privacy"]["logLevel"] } })} options={[['error',t("settings.error")],['warn',t("settings.warning")],['info',t("settings.info")],['debug',t("settings.debug")]]} />
               <NumberRow label={t("settings.logRetention")} value={app.privacy.logRetentionDays} min={1} max={365} unit={t("settings.days")} onChange={(logRetentionDays) => void saveApp({ ...app, privacy: { ...app.privacy, logRetentionDays } })} />
               </SettingsGroup>
               {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.localAdaptation")}>
@@ -1015,8 +1123,8 @@ function SettingsContent({
               <ToggleRow label={t("settings.updateAvailable")} checked={app.notifications.updateAvailable} onChange={(updateAvailable) => void saveApp({ ...app, notifications: { ...app.notifications, updateAvailable } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.delivery")}>
-              <ToggleRow label={t("settings.systemNotifications")} checked={app.notifications.systemNotifications} onChange={(systemNotifications) => void updateSystemNotifications(systemNotifications)} />
-              <ToggleRow label={t("settings.quietHours")} checked={app.notifications.quietHoursEnabled} onChange={(quietHoursEnabled) => void saveApp({ ...app, notifications: { ...app.notifications, quietHoursEnabled } })} />
+              <ToggleRow searchKey="settings.systemNotifications" label={t("settings.systemNotifications")} checked={app.notifications.systemNotifications} onChange={(systemNotifications) => void updateSystemNotifications(systemNotifications)} />
+              <ToggleRow searchKey="settings.quietHours" label={t("settings.quietHours")} checked={app.notifications.quietHoursEnabled} onChange={(quietHoursEnabled) => void saveApp({ ...app, notifications: { ...app.notifications, quietHoursEnabled } })} />
               {app.notifications.quietHoursEnabled ? <><TextRow label={t("settings.quietHoursStart")} value={app.notifications.quietHoursStart} placeholder="22:00" onChange={(quietHoursStart) => void saveApp({ ...app, notifications: { ...app.notifications, quietHoursStart } })} /><TextRow label={t("settings.quietHoursEnd")} value={app.notifications.quietHoursEnd} placeholder="08:00" onChange={(quietHoursEnd) => void saveApp({ ...app, notifications: { ...app.notifications, quietHoursEnd } })} /></> : null}
               </SettingsGroup>
             </SettingsSection>
@@ -1033,7 +1141,7 @@ function SettingsContent({
                 </div>)}
               </SettingsGroup> : null}
               <SettingsGroup title={t("settings.commandBindings")}>
-              <TextRow label={t("settings.filterCommands")} value={shortcutQuery} placeholder={t("settings.searchCommands")} onChange={setShortcutQuery} />
+              <TextRow searchKey="settings.filterCommands" label={t("settings.filterCommands")} value={shortcutQuery} placeholder={t("settings.searchCommands")} onChange={setShortcutQuery} />
               <div className="shortcut-list">{Object.entries(app.shortcuts.bindings)
                 .filter(([command]) => `${commandLabel(command)} ${humanize(command)}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
                 .map(([command, binding]) => {
@@ -1123,15 +1231,17 @@ function SettingsContent({
           {visibleCategory === "advanced" ? (
             <SettingsSection title={t("settings.advanced")} description={t("settings.performanceThresholdsExperimentsAndRecoveryActions")}>
               <SettingsGroup title={t("settings.performance")}>
-              <ToggleRow label={t("settings.performanceMetrics")} checked={app.advanced.performanceMetrics} onChange={(performanceMetrics) => void saveApp({ ...app, advanced: { ...app.advanced, performanceMetrics } })} />
+              <ToggleRow searchKey="settings.performanceMetrics" label={t("settings.performanceMetrics")} checked={app.advanced.performanceMetrics} onChange={(performanceMetrics) => void saveApp({ ...app, advanced: { ...app.advanced, performanceMetrics } })} />
               <div className="setting-action-row"><Button type="button" disabled={!app.advanced.performanceMetrics} onClick={() => setPerformanceSnapshot(capturePerformanceSnapshot())}>{t("settings.capturePerformanceSnapshot")}</Button></div>
               {performanceSnapshot ? <div className="external-capabilities"><h3>{t("settings.sessionPerformance")}</h3><div><span>{t("settings.uptime")}</span><b>{(performanceSnapshot.uptimeMs / 1000).toFixed(1)} {t("settings.s")}</b></div><div><span>{t("settings.dOMNodes")}</span><b>{performanceSnapshot.domNodes}</b></div><div><span>{t("settings.resourceEntries")}</span><b>{performanceSnapshot.resourceEntries}</b></div><div><span>{t("settings.javaScriptHeap")}</span><b>{performanceSnapshot.heapBytes === null ? t("settings.unavailable") : formatBytes(performanceSnapshot.heapBytes)}</b></div></div> : null}
-              <NumberRow label={t("settings.layoutWorkerTimeout")} value={app.advanced.layoutWorkerTimeoutMs} min={1000} max={120000} unit="ms" onChange={(layoutWorkerTimeoutMs) => void saveApp({ ...app, advanced: { ...app.advanced, layoutWorkerTimeoutMs } })} />
+              <NumberRow searchKey="settings.layoutWorkerTimeout" label={t("settings.layoutWorkerTimeout")} value={app.advanced.layoutWorkerTimeoutMs} min={1000} max={120000} unit="ms" onChange={(layoutWorkerTimeoutMs) => void saveApp({ ...app, advanced: { ...app.advanced, layoutWorkerTimeoutMs } })} />
               <NumberRow label={t("settings.renderDegradationThreshold")} value={app.advanced.renderDegradeThreshold} min={100} max={5000} unit={t("settings.tablesDetail")} onChange={(renderDegradeThreshold) => void saveApp({ ...app, advanced: { ...app.advanced, renderDegradeThreshold } })} />
               </SettingsGroup>
               <SettingsGroup title={t("settings.experiments")}>
-              <ToggleRow label={t("settings.betaFeatures")} checked={app.advanced.betaFeatures} onChange={(betaFeatures) => void saveApp({ ...app, advanced: { ...app.advanced, betaFeatures } })} />
-              {!isMas ? <SelectRow label={t("settings.applicationUpdateChannel")} value={app.updates.channel} onChange={(channel) => void saveApp({ ...app, updates: { ...app.updates, channel: channel as AppSettings["updates"]["channel"] } })} options={[['stable',t("settings.stable")],['beta',t("settings.betaPreRelease")]]} /> : null}
+              <ToggleRow searchKey="settings.betaFeatures" label={t("settings.betaFeatures")} checked={app.advanced.betaFeatures} onChange={(betaFeatures) => void saveApp({ ...app, advanced: { ...app.advanced, betaFeatures } })} />
+              {!isMas && runtime?.kind !== "web" ? <div className="setting-action-row"><Button variant="ghost" onClick={() => openSetting("updates", "updates.updateChannel")}>
+                {t("settings.openUpdateChannel")}
+              </Button></div> : null}
               {app.advanced.betaFeatures ? <div className="project-policy">
                 <h3>{t("settings.experimentalFeatures")}</h3>
                 {Object.entries(app.advanced.experimentalFeatures).filter(([feature]) => feature !== "postgresBatchReadSetup").map(([feature, enabled]) => <ToggleRow key={feature} label={commandLabel(feature)} description={t("settings.experimentalBehaviorAndStoredRepresentationMayChange")} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, experimentalFeatures: { ...app.advanced.experimentalFeatures, [feature]: value } } })} />)}
@@ -1146,7 +1256,7 @@ function SettingsContent({
               <div className="project-policy"><h3>{t("settings.builtInExtensions")}</h3><p>{t("settings.onlySignedBundledCapabilitiesAreListedNodalStudio")}</p>{Object.entries(app.advanced.extensions).map(([extension, enabled]) => <ToggleRow key={extension} label={commandLabel(extension)} checked={enabled} onChange={(value) => void saveApp({ ...app, advanced: { ...app.advanced, extensions: { ...app.advanced.extensions, [extension]: value } } })} />)}</div>
               {settings.managed.length > 0 ? <div className="external-capabilities"><h3>{t("settings.managedByProjectOrOrganization")}</h3>{settings.managed.map((item) => <div key={`${item.source}:${item.path}`}><span>{item.path}</span><b title={item.reason}>{item.source}</b></div>)}</div> : null}
               <SettingsGroup title={t("settings.settingsTransfer")}>
-              <TextRow label={t("settings.settingsJSONPath")} readOnly={isMas} value={settingsFilePath} placeholder="/absolute/path/settings.json" onChange={setSettingsFilePath} />
+              <TextRow searchKey="settings.settingsJSONPath" label={t("settings.settingsJSONPath")} readOnly={isMas} value={settingsFilePath} placeholder="/absolute/path/settings.json" onChange={setSettingsFilePath} />
               <div className="setting-action-row"><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("saveSettings"); if (path) setSettingsFilePath(path); })}>{t("submission.saveLocation")}</Button><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("openSettings"); if (path) setSettingsFilePath(path); })}>{t("submission.openFile")}</Button></div>
               <div className="setting-action-row"><Button type="button" disabled={!settingsFilePath || runtime?.kind === "web"} onClick={() => void runOperation(async () => { const receipt = await platform.exportSettingsFile(settingsFilePath); setOperationMessage(t("settings.exportedNonSensitiveSettingsForSources", { value0: receipt.sourceSettings })); })}>{t("settings.exportSettings")}</Button><Button type="button" disabled={!settingsFilePath || runtime?.kind === "web"} onClick={() => void runOperation(async () => { const preview = await platform.previewSettingsFile(settingsFilePath); if (!window.confirm(t("settings.importSettingsFormatVExportedTheAppSettings", { value0: preview.formatVersion, value1: formatDate(preview.exportedAt, locale, app.general.dateTimeFormat), value2: preview.sourceSettings }))) return; const receipt = await platform.importSettingsFile(settingsFilePath); await onReload(); setOperationMessage(t("settings.importedSettingsForSources", { value0: receipt.sourceSettings })); })}>{t("settings.previewImport")}</Button></div>
               </SettingsGroup>
@@ -1154,18 +1264,49 @@ function SettingsContent({
             </SettingsSection>
           ) : null}
         </main>
-      {showTeamCloudSync && source && cloud && visibleCategory === "cloud" ? <SettingsSaveBar label={t("settings.saveCloudConfiguration")}
+      {showTeamCloudSync && source && cloud && (visibleCategory === "cloud" || cloudDirty) ? <SettingsSaveBar label={t("settings.saveCloudConfiguration")}
         description={cloudDirty ? t("settings.unsavedCloudChanges") : ""} disabled={!cloudDirty || saveState === "saving"}
-        onCancel={() => { setCloudDraft(source.cloud); setSaveError(undefined); setSaveState("idle"); }}
-        onSave={() => void saveSource({ ...source, cloud: { ...cloud, enabled: source.cloud.enabled, credentialConfigured: source.cloud.credentialConfigured, baseVersion: source.cloud.baseVersion, lastSuccessAt: source.cloud.lastSuccessAt } })} />
-      : source && ai && (visibleCategory === "ai" || aiDirty) ? <SettingsSaveBar label={t("settings.saveAIConfiguration")}
+        onCancel={() => { setCloudDraft(source.cloud); setCloudSecret(""); setSaveError(undefined); setSaveState("idle"); }}
+        onSave={() => void saveDrafts(false, true)} /> : null}
+      {source && ai && (visibleCategory === "ai" || aiDirty) ? <SettingsSaveBar label={t("settings.saveAIConfiguration")}
         description={t(saveState === "saving" ? "settings.ai.savingDraft" : aiDirty ? "settings.ai.unsavedDraft" : "settings.ai.noDraft")}
         disabled={!aiDirty || saveState === "saving"}
         onCancel={() => { setAiDraft(source.ai); setAiSecret(""); setSaveError(undefined); setSaveState("idle"); }}
-        onSave={() => void saveAiConfiguration()} /> : null}
+        onSave={() => void saveDrafts(true, false)} /> : null}
         </div>
       </div>
     </section>
+    {pendingLeave ? <ModalSurface label={t("settings.unsaved.title")} onDismiss={() => { if (!draftSavePending.current) setPendingLeave(undefined); }}>
+      <div className="ds-surface settings-leave-dialog">
+        <h2>{t("settings.unsaved.title")}</h2>
+        <p>{t("settings.unsaved.description", { value0: [aiDirty ? t("settings.category.ai") : "", cloudDirty ? t("settings.category.cloud") : ""].filter(Boolean).join(locale === "zh-CN" ? "、" : ", ") })}</p>
+        {saveError !== undefined ? <p className="settings-operation-error" role="alert">{saveError || t("settings.operationFailed")}</p> : null}
+        <div className="setting-action-row">
+          <Button data-modal-focus disabled={saveState === "saving"} onClick={() => setPendingLeave(undefined)}>{t("settings.unsaved.continue")}</Button>
+          <Button variant="danger" disabled={saveState === "saving"} onClick={() => {
+            const leave = pendingLeave;
+            if (source) {
+              setAiDraft(source.ai);
+              setCloudDraft(source.cloud);
+            }
+            setAiSecret("");
+            setCloudSecret("");
+            setSaveError(undefined);
+            setPendingLeave(undefined);
+            leave();
+          }}>{t("settings.unsaved.discard")}</Button>
+          <Button variant="primary" busy={saveState === "saving"} disabled={!aiDirty && !cloudDirty} onClick={() => {
+            const leave = pendingLeave;
+            void saveDrafts(aiDirty, cloudDirty).then((saved) => {
+              if (saved) {
+                setPendingLeave(undefined);
+                leave();
+              }
+            });
+          }}>{t("settings.unsaved.saveAndLeave")}</Button>
+        </div>
+      </div>
+    </ModalSurface> : null}
     </ModalSurface>
   );
 }
@@ -1174,8 +1315,10 @@ function SettingsSaveBar({ label, description, disabled, onCancel, onSave }: { l
   const { t } = useI18n();
   return <footer className="settings-save-bar" aria-label={label}><div>
     <span aria-live="polite">{description}</span>
-    <Button disabled={disabled} onClick={onCancel}>{t("settings.cancelDraft")}</Button>
-    <Button variant="primary" disabled={disabled} onClick={onSave}>{label}</Button>
+    <div className="settings-save-actions">
+      <Button disabled={disabled} onClick={onCancel}>{t("settings.cancelDraft")}</Button>
+      <Button variant="primary" disabled={disabled} onClick={onSave}>{label}</Button>
+    </div>
   </div></footer>;
 }
 

@@ -219,24 +219,11 @@
   width: max-content;
   min-width: 240px;
   max-width: calc(100cqw - 24px);
-  padding: 5px;
-  border: 1px solid color-mix(in srgb, var(--ds-text) 12%, var(--ds-border));
-  border-radius: var(--ds-radius-group);
-  background: color-mix(in srgb, var(--ds-surface) 90%, transparent);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
   box-shadow: var(--ds-shadow-popover);
 }
-@media (prefers-reduced-transparency: reduce) {
-  .query-execution-menu {
-    background: var(--ds-surface);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-}
-.query-page .query-toolbar .query-execution-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 16px; min-height: 25px; padding: 3px 9px; border: 0; border-radius: var(--ds-radius-control); background: transparent; color: var(--ds-text); font: var(--ds-text-body)/1.35 var(--ds-font-ui); }
+.query-page .query-toolbar .query-execution-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 16px; min-height: var(--ds-menu-row-height); padding: var(--ds-menu-row-padding); border: 0; border-radius: var(--ds-radius-control); background: transparent; color: var(--ds-text); font: var(--ds-text-body)/1.35 var(--ds-font-ui); }
 .query-page .query-toolbar .query-execution-menu button:hover:not(:disabled),
-.query-page .query-toolbar .query-execution-menu button:focus-visible:not(:disabled) { color: var(--ds-on-accent); background: var(--ds-accent-fill); outline: none; }
+.query-page .query-toolbar .query-execution-menu button:focus-visible:not(:disabled) { color: var(--ds-on-accent); background: var(--ds-accent-fill); outline: var(--ds-menu-focus-outline); }
 .query-execution-menu kbd { white-space: nowrap; color: var(--ds-secondary); }
 .query-execution-menu button:is(:hover, :focus-visible):not(:disabled) kbd { color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent); }
 @media (forced-colors: active) {

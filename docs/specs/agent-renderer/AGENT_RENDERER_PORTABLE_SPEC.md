@@ -10,20 +10,20 @@
 
 | Module | Lines |
 | :--- | ---: |
-| `packages/agent-renderer/src/block-parser.ts` | 624 |
-| `packages/agent-renderer/src/mermaid-parser.ts` | 857 |
+| `packages/agent-renderer/src/block-parser.ts` | 695 |
+| `packages/agent-renderer/src/mermaid-parser.ts` | 1303 |
 | `packages/agent-renderer/src/message-blocks.ts` | 115 |
 | `packages/agent-renderer/src/shell-utils.ts` | 107 |
 | `packages/agent-renderer/src/host-adapter.tsx` | 323 |
 | `packages/agent-renderer/src/ModalSurface.tsx` | 87 |
 | `packages/agent-renderer/src/CodeBlockCard.tsx` | 217 |
-| `packages/agent-renderer/src/DiagramBlockCard.tsx` | 777 |
+| `packages/agent-renderer/src/DiagramBlockCard.tsx` | 883 |
 | `packages/agent-renderer/src/ImageBlockCard.tsx` | 150 |
-| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 890 |
+| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1226 |
 | `packages/agent-renderer/src/AgentTurnRenderer.tsx` | 133 |
-| `packages/agent-renderer/src/agent-renderer.css` | 1084 |
+| `packages/agent-renderer/src/agent-renderer.css` | 1140 |
 | `packages/agent-renderer/src/tokens-default.css` | 105 |
-| `packages/agent-renderer/src/core.ts` | 39 |
+| `packages/agent-renderer/src/core.ts` | 41 |
 | `packages/agent-renderer/src/index.ts` | 29 |
 
 

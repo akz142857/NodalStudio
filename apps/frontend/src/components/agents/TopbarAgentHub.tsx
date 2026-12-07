@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
@@ -18,6 +18,7 @@ import {
   type AgentPresenceStore,
 } from "./agent-presence-store";
 import { usePremountAgentAwareness } from "./state/use-premount-agent-awareness";
+import { worktreeReasons, type ManagedWorktreeItem } from "./managed-worktree-items";
 import "./topbar-agent-hub.css";
 
 export interface TopbarAgentContextChip {
@@ -32,6 +33,9 @@ export interface TopbarAgentHubProps {
   compact?: boolean;
   contextChips?: readonly TopbarAgentContextChip[];
   onOpenAgentsWorkspace: () => void;
+  managedWorktrees?: readonly ManagedWorktreeItem[];
+  onInspectWorktrees?: (path: string | null) => void;
+  onRefreshWorktrees?: () => void;
   onDispatchFallback?: (input: {
     roleId: string;
     prompt: string;
@@ -49,6 +53,9 @@ export function TopbarAgentHub({
   compact = false,
   contextChips = [],
   onOpenAgentsWorkspace,
+  managedWorktrees = [],
+  onInspectWorktrees,
+  onRefreshWorktrees,
   onDispatchFallback,
 }: TopbarAgentHubProps) {
   const { t } = useI18n();
@@ -61,16 +68,15 @@ export function TopbarAgentHub({
   const unreadCount = useAgentPresence(store, (s) => s.unreadCount);
   const errorCount = useAgentPresence(store, (s) => s.errorCount);
   const interruptedPlanCount = useAgentPresence(store, (s) => s.interruptedPlanCount ?? 0);
-  const hygieneWarningCount = useAgentPresence(store, (s) => s.hygieneWarningCount ?? 0);
   const actions = useAgentPresence(store, (s) => s.actions);
   const premountAwareness = usePremountAgentAwareness(members.length === 0);
   const effectiveInterruptedPlans = members.length > 0
     ? interruptedPlanCount
     : premountAwareness.interruptedPlanCount;
-  const effectiveHygieneWarnings = members.length > 0
-    ? hygieneWarningCount
-    : premountAwareness.hygieneWarningCount;
-  const awarenessAttentionCount = effectiveInterruptedPlans + effectiveHygieneWarnings;
+  const worktreeWarnings = managedWorktrees.filter(({ entry }) => entry.needsAttention);
+  const worktreeNotice = worktreeWarnings.length > 0
+    ? t("agentsWorkspace.topbarHub.hygieneWarningsNotice", { count: worktreeWarnings.length }) : null;
+  const worktreeNoticeId = useId();
 
   const [open, setOpen] = useState(false);
   const [fallbackPortraits, setFallbackPortraits] = useState<readonly AgentAvatarPortraitId[]>(
@@ -90,6 +96,8 @@ export function TopbarAgentHub({
     }
     return members[0]?.id ?? LEAD_AGENT_ID;
   }, [activeRoleId, customTargetId, members]);
+
+  const refreshWorktrees = useEffectEvent(() => onRefreshWorktrees?.());
 
   function toggleHubOpen(nextOpen?: boolean) {
     setOpen((prev) => {
@@ -150,6 +158,7 @@ export function TopbarAgentHub({
 
   useEffect(() => {
     if (!open) return;
+    refreshWorktrees();
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !anchorRef.current?.contains(event.target)) {
         setOpen(false);
@@ -190,7 +199,7 @@ export function TopbarAgentHub({
         ? "running"
         : errorCount > 0
           ? "error"
-          : unreadCount > 0 || awarenessAttentionCount > 0
+          : unreadCount > 0 || effectiveInterruptedPlans > 0
             ? "unread"
             : "idle";
 
@@ -205,10 +214,10 @@ export function TopbarAgentHub({
           : t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount }))
         : unreadCount > 0 && !compact
           ? t("agentsWorkspace.topbarHub.unreadBadge", { count: unreadCount })
-          : awarenessAttentionCount > 0
+          : effectiveInterruptedPlans > 0
             ? (compact
-              ? String(awarenessAttentionCount)
-              : t("agentsWorkspace.topbarHub.attentionBadge", { count: awarenessAttentionCount }))
+              ? String(effectiveInterruptedPlans)
+              : t("agentsWorkspace.topbarHub.attentionBadge", { count: effectiveInterruptedPlans }))
             : null;
 
   const tooltipSummary = [
@@ -225,9 +234,7 @@ export function TopbarAgentHub({
     effectiveInterruptedPlans > 0
       ? t("agentsWorkspace.topbarHub.interruptedPlansNotice", { count: effectiveInterruptedPlans })
       : null,
-    effectiveHygieneWarnings > 0
-      ? t("agentsWorkspace.topbarHub.hygieneWarningsNotice", { count: effectiveHygieneWarnings })
-      : null,
+    worktreeNotice,
     formatCommandShortcut("Mod+J", appleKeyboard),
   ]
     .filter(Boolean)
@@ -283,11 +290,12 @@ export function TopbarAgentHub({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={t("agentsWorkspace.topbarHub.ariaLabel")}
+        aria-describedby={worktreeNotice ? worktreeNoticeId : undefined}
         title={tooltipSummary}
         data-open={open ? "true" : "false"}
         data-urgency={hubUrgency}
         data-compact={compact ? "true" : "false"}
-        data-has-status={statusPillText ? "true" : "false"}
+        data-has-status={statusPillText || worktreeNotice ? "true" : "false"}
         onClick={() => toggleHubOpen()}
       >
         <span className="topbar-agent-avatar-cluster" aria-hidden="true">
@@ -329,7 +337,13 @@ export function TopbarAgentHub({
             <span>{statusPillText}</span>
           </span>
         )}
+        {worktreeNotice && (
+          <span className="topbar-agent-hub-worktree-badge" aria-hidden="true">
+            <ActionIcon name="warning" />{worktreeWarnings.length}
+          </span>
+        )}
       </button>
+      {worktreeNotice && <span id={worktreeNoticeId} hidden>{worktreeNotice}</span>}
 
       {open && (
         <div
@@ -393,7 +407,7 @@ export function TopbarAgentHub({
           )}
 
           {/* Block 1B: 0-Token Awareness Notices (Interrupted Plans & Worktree Hygiene) */}
-          {awarenessAttentionCount > 0 && (
+          {effectiveInterruptedPlans > 0 && (
             <section className="topbar-agent-hub-approvals">
               {effectiveInterruptedPlans > 0 && (
                 <div className="topbar-agent-hub-approval-card">
@@ -417,27 +431,38 @@ export function TopbarAgentHub({
                   </div>
                 </div>
               )}
-              {effectiveHygieneWarnings > 0 && (
-                <div className="topbar-agent-hub-approval-card">
-                  <div className="topbar-agent-hub-approval-head">
-                    <span className="topbar-agent-hub-approval-dot" aria-hidden="true" />
-                    <strong>
-                      {t("agentsWorkspace.topbarHub.hygieneWarningsNotice", { count: effectiveHygieneWarnings })}
-                    </strong>
-                  </div>
-                  <div className="topbar-agent-hub-approval-actions">
-                    <button
-                      type="button"
-                      className="topbar-agent-hub-btn"
-                      onClick={() => {
-                        setOpen(false);
-                        onOpenAgentsWorkspace();
-                      }}
-                    >
-                      {t("agentsWorkspace.topbarHub.openWorkspace")}
-                    </button>
-                  </div>
-                </div>
+            </section>
+          )}
+          {worktreeNotice && onInspectWorktrees && (
+            <section className="topbar-agent-hub-worktrees" aria-label={worktreeNotice}>
+              <header><ActionIcon name="warning" /><strong>{worktreeNotice}</strong></header>
+              <ul>
+                {worktreeWarnings.map(({ entry, reference, agents }, index) => {
+                  const reasonId = `${worktreeNoticeId}-reason-${index}`;
+                  const agentsId = `${worktreeNoticeId}-agents-${index}`;
+                  return (
+                    <li key={entry.path}>
+                      <button
+                        type="button"
+                        aria-label={t("agentsWorkspace.worktreeInspect", { name: entry.name })}
+                        aria-describedby={`${reasonId} ${agentsId}`}
+                        onClick={() => { setOpen(false); onInspectWorktrees(entry.path); }}
+                      >
+                        <span>
+                          <strong>{entry.name}</strong>{reference && <small>{reference}</small>}
+                        </span>
+                        <small id={reasonId}>{worktreeReasons(entry, t)}</small>
+                        <small id={agentsId}>{agents.length ? agents.map((agent) => agent.label).join(", ") : t("agentsWorkspace.worktreeNoLinkedAgent")}</small>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {worktreeWarnings.length > 1 && (
+                <button type="button" className="topbar-agent-hub-inline-action"
+                  onClick={() => { setOpen(false); onInspectWorktrees(null); }}>
+                  {t("agentsWorkspace.worktreeViewAll", { count: worktreeWarnings.length })}
+                </button>
               )}
             </section>
           )}

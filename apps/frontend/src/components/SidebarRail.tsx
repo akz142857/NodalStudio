@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, type KeyboardEvent, type Ref } from "react";
 import { ActionIcon } from "./ActionIcon";
+import { appUiScale } from "./popup-layout";
 
 export type SidebarSide = "left" | "right";
 
@@ -10,6 +11,7 @@ type SidebarRailProps = {
   width: number;
   minWidth: number;
   maxWidth: number;
+  label?: string;
   onResize: (width: number) => void;
   onToggle: () => void;
 };
@@ -27,6 +29,8 @@ const REVEAL_THRESHOLD = 32;
 type SidebarDrag = {
   startX: number;
   startWidth: number;
+  pointerId: number;
+  scale: number;
   startedExpanded: boolean;
   toggled: boolean;
 };
@@ -69,6 +73,7 @@ export function SidebarRail({
   width,
   minWidth,
   maxWidth,
+  label,
   onResize,
   onToggle,
 }: SidebarRailProps) {
@@ -85,9 +90,9 @@ export function SidebarRail({
 
   useEffect(() => {
     function move(event: PointerEvent) {
-      if (!drag.current) return;
+      if (!drag.current || event.pointerId !== drag.current.pointerId) return;
       const currentDrag = drag.current;
-      const rawDelta = event.clientX - drag.current.startX;
+      const rawDelta = (event.clientX - currentDrag.startX) / currentDrag.scale;
       const delta = side === "left" ? rawDelta : -rawDelta;
       const nextWidth = currentDrag.startWidth + delta;
 
@@ -112,7 +117,8 @@ export function SidebarRail({
       }
     }
 
-    function stop() {
+    function stop(event: PointerEvent) {
+      if (event.pointerId !== drag.current?.pointerId) return;
       drag.current = undefined;
       document.body.classList.remove("is-resizing-sidebar");
     }
@@ -162,20 +168,23 @@ export function SidebarRail({
       <div
         className="sidebar-resize-handle"
         role="separator"
-        aria-label={t("navigation.resize", { value0: panelName })}
+        aria-label={label ?? t("navigation.resize", { value0: panelName })}
         aria-orientation="vertical"
-        aria-valuemin={0}
+        aria-valuemin={expanded ? minWidth : 0}
         aria-valuemax={maxWidth}
         aria-valuenow={expanded ? width : 0}
         tabIndex={0}
         onDoubleClick={onToggle}
         onKeyDown={resizeFromKeyboard}
         onPointerDown={(event) => {
-          if (event.button !== 0) return;
+          if (event.button !== 0 || event.isPrimary === false) return;
           event.preventDefault();
+          event.currentTarget.focus({ preventScroll: true });
           drag.current = {
             startX: event.clientX,
             startWidth: expanded ? width : 0,
+            pointerId: event.pointerId,
+            scale: appUiScale(),
             startedExpanded: expanded,
             toggled: false,
           };

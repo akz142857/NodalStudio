@@ -182,6 +182,13 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
     background-color 120ms ease;
 }
 
+.topbar-mode-dock .segmented button { display: inline-flex; align-items: center; gap: var(--ds-space-1); }
+.topbar-mode-dock .segmented button > svg { width: var(--ds-icon-size); height: var(--ds-icon-size); }
+
+@container app-shell (max-width: 1240px) {
+  .topbar-mode-dock .segmented button > svg { display: none; }
+}
+
 .segmented-shortcut-badge {
   position: absolute;
   top: -7px;

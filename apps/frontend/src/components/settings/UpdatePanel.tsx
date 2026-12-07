@@ -134,13 +134,13 @@ function DirectUpdatePanel({ platform, runtime, app, onCheckForUpdates, managed,
         {phase === "downloading" ? <Button onClick={() => void platform.cancelUpdateDownload().catch((e: unknown) => setError(reason(e)))}>{t("updates.cancelDownload")}</Button> : null}
       </div>
       {status?.checkedAt ? <p className="update-help">{t("updates.lastChecked")}{" "}{formatDate(status.checkedAt, app.general.dateTimeFormat)}</p> : null}
-      <ToggleRow label={t("updates.automaticallyCheckForUpdates")} description={t("updates.checkWhenTheAppStartsDownloadsAndInstallation")} checked={app.updates.automaticChecks} managed={managed} onChange={(automaticChecks) => void onSave({ ...app, updates: { ...app.updates, automaticChecks } })} />
+      <ToggleRow searchKey="updates.automaticallyCheckForUpdates" label={t("updates.automaticallyCheckForUpdates")} description={t("updates.checkWhenTheAppStartsDownloadsAndInstallation")} checked={app.updates.automaticChecks} managed={managed} onChange={(automaticChecks) => void onSave({ ...app, updates: { ...app.updates, automaticChecks } })} />
       <details className="settings-disclosure update-advanced-settings">
         <summary>{t("updates.advancedUpdateSettings")}</summary>
         <fieldset className="update-advanced-fields" aria-label={t("updates.advancedUpdateSettings")} disabled={busy || Boolean(managed)}>
-          <SelectRow label={t("updates.updateChannel")} value={app.updates.channel} options={[["stable", t("settings.stable")], ["beta", t("updates.beta")]]} onChange={(channel) => void run(() => onSave({ ...app, updates: { ...app.updates, channel: channel as AppSettings["updates"]["channel"] } }))} />
+          <SelectRow searchKey="updates.updateChannel" label={t("updates.updateChannel")} value={app.updates.channel} options={[["stable", t("settings.stable")], ["beta", t("updates.beta")]]} onChange={(channel) => void run(() => onSave({ ...app, updates: { ...app.updates, channel: channel as AppSettings["updates"]["channel"] } }))} />
           <TextRow
-            label={t("updates.updateFeed")}
+            searchKey="updates.updateFeed" label={t("updates.updateFeed")}
             value={feedDraft ?? (app.updates.customFeedUrl ?? "")}
             placeholder={t("updates.useGitHubReleases")}
             onChange={setFeedDraft}

@@ -98,6 +98,7 @@ pub(crate) struct WorktreeSafetyReport {
     pub unpushed_commits: usize,
     pub safe_to_remove: bool,
     pub branch: Option<String>,
+    pub head_sha: Option<String>,
 }
 
 /// Per-file diff metadata for a pull request three-dot diff (`base...head`).
@@ -750,56 +751,79 @@ pub(crate) fn resolve_managed_root_for_lookup(primary_root: &Path) -> Option<Pat
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Some(crate::file_access::normalize_path(&managed_root));
+                return Some(canonicalize_or_normalize(&managed_root));
             }
             Ok(_) | Err(_) => return None,
         }
     }
-    Some(
-        managed_root
-            .canonicalize()
-            .unwrap_or_else(|_| crate::file_access::normalize_path(&managed_root)),
-    )
+    Some(canonicalize_or_normalize(&managed_root))
 }
 
 pub(crate) fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
-    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-    {
-        return canonical_parent.join(file_name);
+    let normalized = crate::file_access::normalize_path(path);
+    let mut tail = Vec::new();
+    let mut current = normalized.as_path();
+    while let Some(file_name) = current.file_name() {
+        tail.push(file_name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canonical_parent;
+            for segment in tail.into_iter().rev() {
+                resolved.push(segment);
+            }
+            return resolved;
+        }
+        current = parent;
     }
-    crate::file_access::normalize_path(path)
+    normalized
+}
+
+fn validate_managed_root_for_missing_target(primary_root: &Path) -> Result<PathBuf, String> {
+    let managed_root = managed_worktrees_root(primary_root)?;
+    let dot_worktrees = managed_root.parent().ok_or_else(|| {
+        "worktree_parent_missing::Managed worktree parent directory is missing".to_owned()
+    })?;
+    for dir in [dot_worktrees, managed_root.as_path()] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(
+                        "worktree_path_invalid::Managed worktree root is not a regular directory"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(format!("worktree_inspect_failed::{err}")),
+        }
+    }
+    Ok(canonicalize_or_normalize(&managed_root))
 }
 
 fn verify_managed_worktree_target(
     primary_root: &Path,
     target_path: &Path,
 ) -> Result<PathBuf, String> {
-    let canonical_managed_root = validate_existing_managed_root(primary_root)?;
-    let canonical_target = match std::fs::symlink_metadata(target_path) {
+    let (canonical_managed_root, canonical_target) = match std::fs::symlink_metadata(target_path) {
         Ok(meta) => {
+            let managed_root = validate_existing_managed_root(primary_root)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err("worktree_invalid::Worktree path is not a regular directory".to_owned());
             }
-            target_path
+            let target = target_path
                 .canonicalize()
-                .map_err(|err| format!("worktree_inspect_failed::{err}"))?
+                .map_err(|err| format!("worktree_inspect_failed::{err}"))?;
+            (managed_root, target)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let (Some(parent), Some(name)) = (target_path.parent(), target_path.file_name()) else {
-                return Err(
-                    "worktree_not_managed::Worktree is outside the NodalStudio managed worktree directory"
-                        .to_owned(),
-                );
-            };
-            let canonical_parent = parent.canonicalize().map_err(|_| {
-                "worktree_not_managed::Worktree is outside the NodalStudio managed worktree directory"
-                    .to_owned()
-            })?;
-            canonical_parent.join(name)
+            let managed_root = validate_managed_root_for_missing_target(primary_root)?;
+            let target = canonicalize_or_normalize(target_path);
+            (managed_root, target)
         }
         Err(err) => return Err(format!("worktree_inspect_failed::{err}")),
     };
@@ -998,18 +1022,28 @@ fn prune_invalid_worktree_entry(
     primary_repo: &git2::Repository,
     primary_root: &Path,
     safe_name: &str,
-) {
+) -> Result<(), String> {
     let Some(managed_root) = resolve_managed_root_for_lookup(primary_root) else {
-        return;
+        return Ok(());
     };
     if let Ok(worktree) = primary_repo.find_worktree(safe_name)
         && worktree.validate().is_err()
         && canonicalize_or_normalize(worktree.path()).parent() == Some(managed_root.as_path())
     {
+        if let MissingWorktreeHead::Detached { oid } =
+            read_missing_worktree_head(primary_repo, safe_name)
+            && count_commits_outside_known_branches(primary_repo, primary_repo, None, oid) > 0
+        {
+            return Err(
+                "worktree_head_unverified::Preserve the missing Worktree HEAD before recreating this worktree"
+                    .to_owned(),
+            );
+        }
         let mut opts = WorktreePruneOptions::new();
         opts.valid(false);
         let _ = worktree.prune(Some(&mut opts));
     }
+    Ok(())
 }
 
 fn ensure_non_symlink_dir_chain(parent: &Path, segments: &[&Path]) -> Result<PathBuf, String> {
@@ -1179,7 +1213,7 @@ pub(crate) fn create_managed_worktree_in_repo(
         return Ok(existing);
     }
 
-    prune_invalid_worktree_entry(&primary_repo, &primary_root, &safe_name);
+    prune_invalid_worktree_entry(&primary_repo, &primary_root, &safe_name)?;
 
     if primary_repo.find_worktree(&safe_name).is_ok() {
         return Err(format!(
@@ -1313,6 +1347,15 @@ fn count_unpushed_commits(
         oid
     };
 
+    count_commits_outside_known_branches(repo, primary_repo, branch_name, local_oid)
+}
+
+fn count_commits_outside_known_branches(
+    repo: &git2::Repository,
+    primary_repo: &git2::Repository,
+    branch_name: Option<&str>,
+    local_oid: Oid,
+) -> usize {
     let Ok(mut revwalk) = repo.revwalk() else {
         return 1;
     };
@@ -1393,12 +1436,66 @@ fn count_worktree_status(target_repo: &git2::Repository) -> Result<(usize, usize
     Ok((dirty_files, untracked_files))
 }
 
+enum MissingWorktreeHead {
+    Branch { name: String, oid: Oid },
+    StaleBranch { name: String },
+    Detached { oid: Oid },
+    Unverified,
+}
+
+fn read_missing_worktree_head(
+    primary_repo: &git2::Repository,
+    worktree_name: &str,
+) -> MissingWorktreeHead {
+    if Path::new(worktree_name)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        != Some(worktree_name)
+    {
+        return MissingWorktreeHead::Unverified;
+    }
+    let path = primary_repo
+        .commondir()
+        .join("worktrees")
+        .join(worktree_name)
+        .join("HEAD");
+    let Ok(head) = std::fs::read_to_string(path) else {
+        return MissingWorktreeHead::Unverified;
+    };
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
+            return MissingWorktreeHead::Unverified;
+        };
+        if let Ok(commit) = primary_repo
+            .find_reference(reference)
+            .and_then(|resolved| resolved.peel_to_commit())
+        {
+            return MissingWorktreeHead::Branch {
+                name: branch.to_owned(),
+                oid: commit.id(),
+            };
+        }
+        return MissingWorktreeHead::StaleBranch {
+            name: branch.to_owned(),
+        };
+    }
+    let Ok(oid) = Oid::from_str(head) else {
+        return MissingWorktreeHead::Unverified;
+    };
+    if primary_repo.find_commit(oid).is_ok() {
+        MissingWorktreeHead::Detached { oid }
+    } else {
+        MissingWorktreeHead::Unverified
+    }
+}
+
 pub(crate) fn inspect_worktree_safety_in_repo(
     repo: &git2::Repository,
     worktree_path: &Path,
 ) -> Result<WorktreeSafetyReport, String> {
     let (primary_repo, primary_root, common) = open_primary_repo(repo)?;
-    let normalized_target = crate::file_access::normalize_path(worktree_path);
+    let normalized_target = canonicalize_or_normalize(worktree_path);
 
     match std::fs::symlink_metadata(worktree_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1412,18 +1509,37 @@ pub(crate) fn inspect_worktree_safety_in_repo(
                     unpushed_commits: 0,
                     safe_to_remove: false,
                     branch: None,
+                    head_sha: None,
                 });
             }
-            if find_registered_worktree_name(&primary_repo, &normalized_target).is_some() {
+            if let Some(name) = find_registered_worktree_name(&primary_repo, &normalized_target) {
+                let (branch, head_sha, unpushed_commits, safe_to_remove) =
+                    match read_missing_worktree_head(&primary_repo, &name) {
+                        MissingWorktreeHead::Branch { name, oid } => {
+                            (Some(name), Some(oid.to_string()), 0, true)
+                        }
+                        MissingWorktreeHead::StaleBranch { name } => (Some(name), None, 0, true),
+                        MissingWorktreeHead::Detached { oid } => {
+                            let unpushed = count_commits_outside_known_branches(
+                                &primary_repo,
+                                &primary_repo,
+                                None,
+                                oid,
+                            );
+                            (None, Some(oid.to_string()), unpushed, unpushed == 0)
+                        }
+                        MissingWorktreeHead::Unverified => (None, None, 0, false),
+                    };
                 return Ok(WorktreeSafetyReport {
                     path: normalized_target.to_string_lossy().into_owned(),
                     exists: false,
                     is_primary: false,
                     dirty_files: 0,
                     untracked_files: 0,
-                    unpushed_commits: 0,
-                    safe_to_remove: true,
-                    branch: None,
+                    unpushed_commits,
+                    safe_to_remove,
+                    branch,
+                    head_sha,
                 });
             }
             return Err(
@@ -1460,7 +1576,7 @@ pub(crate) fn inspect_worktree_safety_in_repo(
 
     let is_primary = !target_repo.is_worktree() || canonical_target == primary_root;
     let (dirty_files, untracked_files) = count_worktree_status(&target_repo)?;
-    let (branch, _) = read_head_branch_and_sha(&target_repo);
+    let (branch, head_sha) = read_head_branch_and_sha(&target_repo);
     let unpushed_commits = count_unpushed_commits(&target_repo, &primary_repo, branch.as_deref());
     let safe_to_remove =
         !is_primary && dirty_files == 0 && untracked_files == 0 && unpushed_commits == 0;
@@ -1474,7 +1590,41 @@ pub(crate) fn inspect_worktree_safety_in_repo(
         unpushed_commits,
         safe_to_remove,
         branch,
+        head_sha,
     })
+}
+
+pub(super) fn preserve_managed_worktree_head_in_repo(
+    repo: &git2::Repository,
+    worktree_path: &Path,
+    expected_head: &str,
+) -> Result<String, String> {
+    let (primary_repo, primary_root, _) = open_primary_repo(repo)?;
+    let target = verify_managed_worktree_target(&primary_root, worktree_path)?;
+    if find_registered_worktree_name(&primary_repo, &target).is_none() {
+        return Err("worktree_not_found::Worktree is not registered with this repository".to_owned());
+    }
+    let report = inspect_worktree_safety_in_repo(repo, &target)?;
+    if report.is_primary || report.branch.is_some()
+        || report.head_sha.as_deref() != Some(expected_head)
+    {
+        return Err("worktree_head_changed::The detached Worktree HEAD changed. Refresh and try again.".to_owned());
+    }
+
+    let oid = Oid::from_str(expected_head).map_err(|err| format!("invalid_git_ref::{err}"))?;
+    let branch = format!("nodalstudio-preserve/{oid}");
+    let reference = format!("refs/heads/{branch}");
+    match primary_repo.reference(&reference, oid, false, "Preserve managed Worktree HEAD") {
+        Ok(_) => Ok(branch),
+        Err(err) if err.code() == git2::ErrorCode::Exists => {
+            if primary_repo.find_reference(&reference).ok().and_then(|existing| existing.target()) == Some(oid) {
+                Ok(branch)
+            } else {
+                Err(format!("worktree_preserve_failed::{err}"))
+            }
+        }
+        Err(err) => Err(format!("worktree_preserve_failed::{err}")),
+    }
 }
 
 /// Inspects a worktree for uncommitted changes, untracked files, and unpushed commits.
@@ -1523,6 +1673,15 @@ pub(crate) fn remove_managed_worktree_in_repo(
         return Err(
             "worktree_is_active::Switch away from this worktree before removing it".to_owned(),
         );
+    }
+
+    if !report.exists && !report.safe_to_remove {
+        if report.head_sha.is_some() && report.branch.is_none() {
+            return Err("worktree_head_unverified::Preserve the missing Worktree HEAD before removing its registration".to_owned());
+        }
+        if !force {
+            return Err("worktree_head_unverified::Missing Worktree HEAD could not be verified. Use force cleanup to remove its stale registration.".to_owned());
+        }
     }
 
     if !report.safe_to_remove && !force {

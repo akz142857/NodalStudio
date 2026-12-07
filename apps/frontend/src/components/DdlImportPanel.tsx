@@ -2,6 +2,7 @@ import { useI18n } from "../i18n";
 import { useUpdateBlocker } from "../platform/update-guard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../design-system/Button";
+import { EmptyState } from "../design-system/EmptyState";
 import { Segmented } from "./Segmented";
 import { SchemaTree } from "./SchemaTree";
 import { TableStructure } from "./TableInspector";
@@ -117,7 +118,9 @@ export function DdlImportPanel({ canvasSettings, runtimeKind, onClose, onReturn 
           </div>
           {view === "structure" || !tables.length || graphCollision ? <section className="ddl-structure-list" aria-label={bt("business.parsedDDLStructure")}>
             {graphCollision ? <p role="alert">{bt("business.qualifiedNamesCollideInTheDiagramRendererUseThe")}</p> : null}
-            {tables.length ? tables.slice(0, tableLimit).map(table => <button type="button" key={JSON.stringify(table.key)} aria-pressed={selected === table} onClick={() => setSelected(table)}><strong>{table.key.schema}.{table.key.name}</strong><span>{bt("ddl.tableSummary", {columns: table.columns.length, keys: table.foreignKeys.length})}</span></button>) : <div className="ds-empty-state"><strong>{bt("ddl.noTables")}</strong><p>{bt("business.noSupportedTablesWereProducedReviewDiagnosticsAndAdjust")}</p><Button onClick={() => setEditing(true)}>{bt("ddl.edit")}</Button></div>}
+            {tables.length ? tables.slice(0, tableLimit).map(table => <button type="button" key={JSON.stringify(table.key)} aria-pressed={selected === table} onClick={() => setSelected(table)}><strong>{table.key.schema}.{table.key.name}</strong><span>{bt("ddl.tableSummary", {columns: table.columns.length, keys: table.foreignKeys.length})}</span></button>) : <EmptyState
+              title={bt("ddl.noTables")} description={bt("business.noSupportedTablesWereProducedReviewDiagnosticsAndAdjust")}
+              actions={<Button onClick={() => setEditing(true)}>{bt("ddl.edit")}</Button>} />}
             {tables.length > tableLimit ? <Button onClick={() => setTableLimit(value => value + 50)}>{bt("business.show50MoreTables")}</Button> : null}
           </section> : null}
         </div>

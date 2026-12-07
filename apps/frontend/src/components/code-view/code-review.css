@@ -1,5 +1,5 @@
 .code-review {
-  --code-topbar-height: max(35px, calc(2.62rem + 1px));
+  --code-topbar-height: var(--ds-workspace-toolbar-height);
   container-type: inline-size;
   display: flex;
   flex-direction: column;
@@ -22,7 +22,7 @@
   gap: 3px;
   height: var(--code-topbar-height);
   min-height: var(--code-topbar-height);
-  padding-inline: 6px;
+  padding-inline: var(--ds-workspace-toolbar-padding);
   border-bottom: 1px solid var(--ds-separator);
   background: var(--ds-sidebar);
 }
@@ -48,9 +48,14 @@
 .code-review-note-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--ds-workspace-toolbar-gap);
 }
 .code-review-header > .code-review-header-actions { margin-inline-start: auto; }
+
+.code-review-header-actions > .icon-action:has(.code-review-worktree-clean):not(:first-child) {
+  padding-inline-start: var(--ds-space-1);
+  border-inline-start: 1px solid var(--ds-separator);
+}
 
 .code-review .code-review-tool,
 .code-review .code-review-tab-close {
@@ -73,6 +78,8 @@
   color: var(--ds-accent);
 }
 
+.code-review .code-review-worktree-clean:hover:not(:disabled) { color: var(--ds-danger); }
+
 .code-review.ds-surface :is(.code-review-tool, .code-review-tab-close):hover:not(:disabled),
 .code-review.ds-surface :is(.code-review-tool, .code-review-tab-close):active:not(:disabled) {
   background: transparent;
@@ -84,15 +91,14 @@
 .code-review .icon-action-tooltip { padding: 5px 8px; font-size: var(--ds-text-caption); }
 
 .code-review-workspace {
-  --code-activity-width: 40px;
   display: grid;
   flex: 1 1 auto;
-  grid-template-columns: var(--code-activity-width) min(var(--code-sidebar-width), max(var(--code-sidebar-min-width), 44%)) 1px minmax(0, 1fr);
+  grid-template-columns: var(--ds-activity-width) min(var(--code-sidebar-width), max(var(--code-sidebar-min-width), 44%)) 1px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
 
-.code-review-workspace[data-sidebar="closed"] { grid-template-columns: var(--code-activity-width) minmax(0, 1fr); }
+.code-review-workspace[data-sidebar="closed"] { grid-template-columns: var(--ds-activity-width) minmax(0, 1fr); }
 
 .code-review-activity {
   position: relative;
@@ -110,7 +116,7 @@
 }
 
 .code-review .code-review-activity-button {
-  --code-tool-size: 32px;
+  --code-tool-size: var(--ds-activity-button-size);
   min-height: var(--code-tool-size);
   border-radius: var(--ds-radius-pill);
   color: var(--ds-tertiary);
@@ -122,15 +128,15 @@
 }
 
 .code-review-activity .code-review-activity-button > svg {
-  width: 18px;
-  height: 18px;
-  stroke-width: 1.5;
+  width: var(--ds-activity-icon-size);
+  height: var(--ds-activity-icon-size);
+  stroke-width: var(--ds-activity-icon-stroke);
 }
 
 .code-review.ds-surface .code-review-activity-button[aria-pressed="true"],
 .code-review.ds-surface .code-review-activity-button[aria-pressed="true"]:hover:not(:disabled),
 .code-review.ds-surface .code-review-activity-button[aria-pressed="true"]:active:not(:disabled) {
-  --ds-icon-cutout: color-mix(in srgb, var(--ds-text) 8%, var(--ds-window));
+  --ds-icon-cutout: var(--ds-activity-selected);
   color: var(--ds-text);
   background: var(--ds-icon-cutout);
 }
@@ -2744,7 +2750,7 @@
 
 @container (width < 580px) {
   .code-review-workspace {
-    grid-template-columns: var(--code-activity-width) minmax(0, 1fr);
+    grid-template-columns: var(--ds-activity-width) minmax(0, 1fr);
     grid-template-rows: minmax(95px, 31%) minmax(0, 1fr);
   }
 
@@ -3038,7 +3044,7 @@
   min-width: 0;
   gap: var(--ds-space-2);
   padding: var(--ds-space-2) var(--ds-space-3);
-  border-bottom: 1px solid var(--ds-border);
+  border-bottom: 1px solid var(--ds-separator);
 }
 
 .code-review-git-base,
@@ -3130,10 +3136,9 @@
 .code-changes-group > summary::-webkit-details-marker { display: none; }
 
 .code-worktree-switcher > summary {
-  height: var(--ds-control-height-small);
-  min-height: 0;
-  gap: 5px;
-  padding: 0 6px;
+  min-height: calc(var(--code-topbar-height) - 5px);
+  gap: var(--ds-space-2);
+  padding: 0 var(--ds-space-2);
   border-radius: var(--ds-radius-control);
   color: var(--ds-text);
 }
@@ -3141,8 +3146,10 @@
 .code-worktree-switcher[open] > summary,
 .code-worktree-switcher > summary:hover { background: var(--ds-hover); }
 
-.code-worktree-switcher > summary > svg,
-.code-worktree-label > span > svg { flex: none; width: 13px; height: 13px; color: var(--ds-secondary); }
+.code-worktree-switcher > summary:focus-visible { outline-offset: var(--ds-focus-inset); }
+
+.code-worktree-switcher > summary > svg { flex: none; width: 14px; height: 14px; color: var(--ds-secondary); }
+.code-worktree-switcher > summary > svg:last-child { width: 12px; height: 12px; }
 
 .code-worktree-option {
   display: grid;
@@ -3151,29 +3158,13 @@
 }
 
 .code-worktree-label {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  gap: 6px;
+  display: grid;
+  flex: 1;
   min-width: 0;
-  overflow: hidden;
+  line-height: 1.16;
 }
 
-.code-worktree-label > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex: 0 1 auto;
-}
-
-.code-worktree-label > span:first-child { flex: 1 1 auto; }
-
-.code-worktree-label strong {
-  font-size: var(--ds-text-control);
-}
-
-.code-worktree-label :is(strong, .code-worktree-branch > span) {
+.code-worktree-label > :is(strong, .code-worktree-branch) {
   display: block;
   min-width: 0;
   overflow: hidden;
@@ -3181,13 +3172,13 @@
   white-space: nowrap;
 }
 
+.code-worktree-label strong { font-size: var(--ds-text-control); font-weight: var(--ds-weight-emphasis); }
+
 .code-worktree-branch {
-  flex-shrink: 1;
   color: var(--ds-secondary);
   font-size: var(--ds-text-caption);
 }
 
-.code-worktree-label small { display: none; }
 .code-worktree-option small { color: var(--ds-secondary); font-size: var(--ds-text-caption); white-space: nowrap; }
 
 .code-worktree-menu {
@@ -3199,11 +3190,6 @@
   width: min(340px, calc(100% - 10px));
   max-height: min(55vh, 26rem);
   overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-menu);
-  background: var(--ds-surface);
-  box-shadow: var(--ds-shadow-popover);
 }
 
 .code-worktree-menu-title {
@@ -3219,11 +3205,14 @@
   gap: 6px;
   padding: 5px 6px;
   border: 0;
+  border-radius: var(--ds-radius-control);
+  color: inherit;
   background: transparent;
   text-align: start;
 }
 
 .code-review .code-worktree-menu > button:hover:not(:disabled) { background: var(--ds-hover); }
+.code-review .code-worktree-menu > button:focus-visible { outline-offset: var(--ds-focus-inset); }
 .code-review .code-worktree-menu > button[aria-current="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
 .code-worktree-menu > button svg { width: 14px; height: 14px; }
 .code-worktree-option > span:not(:first-child) { color: var(--ds-secondary); font-size: var(--ds-text-caption); }
@@ -3265,14 +3254,14 @@
   font-weight: var(--ds-weight-emphasis);
 }
 
-.code-changes-sources > button > svg { color: var(--ds-accent); }
+.code-changes-sources > button > svg { color: var(--ds-secondary); }
+.code-changes-sources > button[aria-pressed="true"] > svg { color: currentcolor; }
 .code-changes-sources > button > span:last-child { color: var(--ds-secondary); font-variant-numeric: tabular-nums; }
 
 .code-worktrees-section {
   flex: none;
   padding: 4px 6px 6px;
   border-bottom: 1px solid var(--ds-separator);
-  background: color-mix(in srgb, var(--ds-subtle) 50%, transparent);
 }
 
 .code-worktrees-summary {

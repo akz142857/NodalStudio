@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   createAgentPresenceStore,
@@ -6,6 +6,7 @@ import {
   type AgentPresenceMember,
 } from "./agent-presence-store";
 import { TopbarAgentHub } from "./TopbarAgentHub";
+import { buildManagedWorktreeItems } from "./managed-worktree-items";
 
 function renderHub(props: Parameters<typeof TopbarAgentHub>[0]) {
   return render(<TopbarAgentHub {...props} />);
@@ -133,6 +134,46 @@ describe("TopbarAgentHub & agent-presence-store", () => {
       prompt: "[Context Table: public.orders]\n\nReview indexes",
       switchToAgents: false,
     });
+  });
+
+  it("keeps Worktree warnings independent from agent activity and routes each row", () => {
+    const store = createAgentPresenceStore();
+    store.getState().setSnapshot({
+      members: [], pendingDecisions: [], activeRoleId: null, runningCount: 1,
+      pendingDecisionCount: 0, unreadCount: 0, errorCount: 0,
+    });
+    const entries = [293, 297].map((number) => ({
+      name: `pr-${number}-review`, path: `/tmp/pr-${number}-review`, branch: null,
+      exists: true, dirtyFiles: 0, untrackedFiles: 0, unpushedCommits: 1,
+      activeCliSessions: 0, activeTerminalSessions: 0, safeToClean: false, needsAttention: true,
+      blockReasons: ["unpushed_commits"],
+    }));
+    const unrelated = { id: "wrong", repoKey: "another-repo", label: "Outside repo", worktreePath: entries[0].path };
+    const reviewingAgent = { id: "review", repoKey: "repo", label: "PR reviewer", worktreePath: "/private/tmp/pr-297-review" };
+    const onInspectWorktrees = vi.fn();
+    const props = { store, inAgentsMode: false, onOpenAgentsWorkspace: vi.fn(), onInspectWorktrees };
+    const view = renderHub({
+      ...props,
+      managedWorktrees: buildManagedWorktreeItems(entries, "repo", undefined, [unrelated, reviewingAgent]),
+    });
+    const trigger = screen.getByRole("button", { name: "Active agents squad" });
+    expect(trigger).toHaveAttribute("data-urgency", "running");
+    expect(trigger).toHaveAccessibleDescription(/2 managed worktree/);
+    fireEvent.click(trigger);
+    const alerts = screen.getByRole("region", { name: /2 managed worktree/ });
+    expect(within(alerts).getByText("No linked agent")).toBeVisible();
+    expect(within(alerts).getByText("PR reviewer")).toBeVisible();
+    expect(within(alerts).queryByText("Outside repo")).toBeNull();
+    fireEvent.click(within(alerts).getByRole("button", { name: "Inspect pr-293-review" }));
+    expect(onInspectWorktrees).toHaveBeenLastCalledWith(entries[0].path);
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "View all 2" }));
+    expect(onInspectWorktrees).toHaveBeenLastCalledWith(null);
+    view.rerender(<TopbarAgentHub {...props} managedWorktrees={buildManagedWorktreeItems(entries.slice(1), "repo")} />);
+    expect(trigger).toHaveAccessibleDescription(/1 managed worktree/);
+    fireEvent.click(trigger);
+    expect(screen.getByText("No linked agent")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "View all 2" })).toBeNull();
   });
 
   it("hides duplicate quick-dispatch input when already in Agents mode", () => {

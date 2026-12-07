@@ -123,18 +123,8 @@
   min-width: 196px;
   width: max-content;
   max-width: min(280px, calc(var(--ds-viewport-width) - 16px));
-  padding: 5px;
   overflow: auto;
   overscroll-behavior: contain;
-  border: 1px solid color-mix(in srgb, var(--ds-text) 12%, var(--ds-border));
-  border-radius: var(--ds-radius-group);
-  color: var(--ds-text);
-  background: color-mix(in srgb, var(--ds-surface) 90%, transparent);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: var(--ds-shadow-popover);
-  font-size: var(--ds-text-body);
-  line-height: 1.35;
   outline: none;
 }
 .schema-object-menu > p {
@@ -153,8 +143,8 @@
   align-items: center;
   gap: 6px;
   width: 100%;
-  min-height: 25px;
-  padding: 3px 9px;
+  min-height: var(--ds-menu-row-height);
+  padding: var(--ds-menu-row-padding);
   border: 0;
   border-radius: var(--ds-radius-control);
   color: inherit;
@@ -169,7 +159,7 @@
   color: var(--ds-on-accent);
   background: var(--ds-accent-fill);
   box-shadow: none;
-  outline: none;
+  outline: var(--ds-menu-focus-outline);
 }
 .schema-object-menu > button:hover:not(:disabled) .schema-menu-chevron,
 .schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-chevron {
@@ -214,13 +204,6 @@
 .schema-object-menu > button[data-danger="true"]:focus-visible:not(:disabled) {
   color: var(--ds-on-accent);
   background: var(--ds-danger-fill);
-}
-@media (prefers-reduced-transparency: reduce) {
-  .schema-object-menu {
-    background: var(--ds-surface);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
 }
 .schema-menu-check { display: inline-block; width: 16px; flex: none; }
 .schema-menu-leading { display: inline-flex; margin-inline-end: 2px; align-items: center; vertical-align: middle; flex: none; }

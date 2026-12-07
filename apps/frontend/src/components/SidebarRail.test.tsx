@@ -44,8 +44,8 @@ describe("SidebarRail", () => {
     );
 
     const separator = screen.getByRole("separator", { name: "Resize left sidebar" });
-    fireEvent.pointerDown(separator, { button: 0, clientX: 272 });
-    fireEvent.pointerMove(window, { clientX: 340 });
+    fireEvent.pointerDown(separator, { button: 0, isPrimary: true, pointerId: 1, clientX: 272 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 340 });
     expect(onResize).toHaveBeenCalledWith(340);
 
     fireEvent.keyDown(separator, { key: "ArrowLeft" });
@@ -67,9 +67,26 @@ describe("SidebarRail", () => {
     );
 
     const separator = screen.getByRole("separator", { name: "Resize right inspector" });
-    fireEvent.pointerDown(separator, { button: 0, clientX: 700 });
-    fireEvent.pointerMove(window, { clientX: 100 });
+    fireEvent.pointerDown(separator, { button: 0, isPrimary: true, pointerId: 1, clientX: 700 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 100 });
     expect(onResize).toHaveBeenCalledWith(520);
+  });
+
+  it("converts a primary pointer drag to layout pixels when the app is zoomed", () => {
+    const onResize = vi.fn();
+    const previousZoom = document.body.style.zoom;
+    document.body.style.zoom = "1.25";
+    try {
+      render(<SidebarRail side="left" expanded width={282} minWidth={220} maxWidth={480} onResize={onResize} onToggle={vi.fn()} />);
+      const separator = screen.getByRole("separator", { name: "Resize left sidebar" });
+      fireEvent.pointerDown(separator, { button: 0, isPrimary: true, pointerId: 1, clientX: 350 });
+      fireEvent.pointerMove(window, { pointerId: 2, clientX: 400 });
+      expect(onResize).not.toHaveBeenCalled();
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 400 });
+      expect(onResize).toHaveBeenCalledWith(322);
+    } finally {
+      document.body.style.zoom = previousZoom;
+    }
   });
 
   it("collapses an expanded sidebar when dragged close to the edge", () => {
@@ -87,8 +104,8 @@ describe("SidebarRail", () => {
     );
 
     const separator = screen.getByRole("separator", { name: "Resize left sidebar" });
-    fireEvent.pointerDown(separator, { button: 0, clientX: 272 });
-    fireEvent.pointerMove(window, { clientX: 60 });
+    fireEvent.pointerDown(separator, { button: 0, isPrimary: true, pointerId: 1, clientX: 272 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 60 });
 
     expect(onToggle).toHaveBeenCalledOnce();
   });
@@ -109,8 +126,8 @@ describe("SidebarRail", () => {
     );
 
     const separator = screen.getByRole("separator", { name: "Resize right inspector" });
-    fireEvent.pointerDown(separator, { button: 0, clientX: 900 });
-    fireEvent.pointerMove(window, { clientX: 850 });
+    fireEvent.pointerDown(separator, { button: 0, isPrimary: true, pointerId: 1, clientX: 900 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 850 });
 
     expect(onResize).toHaveBeenCalledWith(240);
     expect(onToggle).toHaveBeenCalledOnce();

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
 import type { Terminal } from "@xterm/xterm";
@@ -61,6 +62,7 @@ export function AgentSessionTerminal({
   tool,
   cwd,
   visible,
+  toolbar,
   offlineMode = false,
   remoteAiAllowed = true,
   settings = DEFAULT_TERMINAL_SETTINGS,
@@ -72,12 +74,14 @@ export function AgentSessionTerminal({
   canInjectContext = false,
   onInjectContext,
   onStatusChange,
+  onClose,
   onCopyFallback,
 }: {
   terminalApi?: TerminalPlatform;
   tool: AgentNativeTool;
   cwd: string;
   visible: boolean;
+  toolbar?: HTMLElement | null;
   offlineMode?: boolean;
   remoteAiAllowed?: boolean;
   settings?: TerminalSettings;
@@ -89,6 +93,7 @@ export function AgentSessionTerminal({
   canInjectContext?: boolean;
   onInjectContext?: () => void;
   onStatusChange?: (status: "starting" | "running" | "exited" | "error") => void;
+  onClose?: () => void;
   onCopyFallback?: (cmd: string) => void;
 }) {
   const { t } = useI18n();
@@ -120,6 +125,7 @@ export function AgentSessionTerminal({
   }, [codeNavigation, onStatusChange, providerSessionId, settings]);
 
   const [restartToken, setRestartToken] = useState(0);
+  const [closing, setClosing] = useState(false);
   const [status, setStatus] = useState<"starting" | "running" | "exited" | "error">("starting");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [inputPaused, setInputPaused] = useState(false);
@@ -139,6 +145,22 @@ export function AgentSessionTerminal({
   const cliCommand = TOOL_CLI_COMMAND[tool];
   const cliSandbox = runtime?.cliSandbox;
   const terminalBlocked = offlineMode || !remoteAiAllowed;
+
+  async function closeInteractiveSession() {
+    if (!onClose || closing || (status === "starting" && !terminalBlocked)) return;
+    setClosing(true);
+    try {
+      const session = sessionIdRef.current;
+      if (session) await terminalApi?.kill(session);
+      sessionIdRef.current = null;
+      onClose();
+    } catch (error) {
+      setClosing(false);
+      setStatus("error");
+      statusCallbackRef.current?.("error");
+      setErrorMessage(parseTerminalError(error).message);
+    }
+  }
 
   const pasteFromClipboard = useCallback(async () => {
     const term = terminalRef.current;
@@ -673,6 +695,13 @@ export function AgentSessionTerminal({
       onClick={handleMouseClick}
       onContextMenu={handleContextMenu}
     >
+      {visible && toolbar && onClose && createPortal(
+        <Button variant="ghost" size="small" busy={closing} disabled={status === "starting" && !terminalBlocked}
+          onClick={() => void closeInteractiveSession()}>
+          {t("agentsWorkspace.progress.closeInteractive")}
+        </Button>,
+        toolbar,
+      )}
       {searchOpen && (
         <div className="terminal-find-bar" role="search" aria-label={t("terminal.findPlaceholder")}>
           <input

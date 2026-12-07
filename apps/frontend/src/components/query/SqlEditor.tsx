@@ -199,8 +199,8 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
           }
         }),
         EditorView.theme({
-          "&": { height: "100%", fontSize: "13px", color: "var(--ds-text)", backgroundColor: "var(--ds-field)" },
-          ".cm-scroller": { overflow: "auto", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+          "&": { height: "100%", fontSize: "var(--ds-text-body)", color: "var(--ds-text)", backgroundColor: "var(--ds-field)" },
+          ".cm-scroller": { overflow: "auto", fontFamily: "var(--ds-font-mono)" },
           ".cm-content": { minHeight: "100%", padding: "12px 0", caretColor: "var(--ds-accent)" },
           ".cm-activeLine": { backgroundColor: "transparent" },
           "&.cm-focused .cm-activeLine:not(:has(.cm-placeholder))": { backgroundColor: "var(--ds-focus-tint)" },

@@ -2,7 +2,6 @@ import { useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type {
-  ManagedWorktreeHygieneSummary,
   OrchestratorPlan,
   WorktreeBootstrapConfigPreview,
 } from "../../platform/agent-cli-driver";
@@ -12,6 +11,8 @@ import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { DatabaseSnapshot, SavedView, TableDefinition } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentNativeTool, AgentRoleRecord } from "../code-view/agents/agent-types";
+import { ManagedWorktreeList } from "./ManagedWorktreeList";
+import type { ManagedWorktreeItem, WorktreeInspectRequest } from "./managed-worktree-items";
 import type { SessionArtifacts } from "./agent-artifacts";
 import {
   planStatusLabel,
@@ -200,7 +201,14 @@ export interface AgentRightInspectorProps {
   onOpenDatabaseMode?: () => void;
   onOpenCodeMode?: () => void;
   onRefreshChanges?: () => void;
-  worktreeHygiene?: ManagedWorktreeHygieneSummary | null;
+  managedWorktrees?: readonly ManagedWorktreeItem[];
+  worktreeInspectRequest?: WorktreeInspectRequest | null;
+  onConsumeWorktreeInspect?: (nonce: number) => void;
+  worktreeActionPath?: string | null;
+  onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
+  onPreserveWorktreeHead?: (path: string, head: string) => void;
+  linkedAgentIds?: readonly string[];
+  onOpenLinkedWorktreeAgent?: (id: string) => void;
   worktreeBootstrapConfig?: WorktreeBootstrapConfigPreview | null;
   activeCompareRunCount?: number;
   onOpenCompareBoard?: () => void;
@@ -267,7 +275,14 @@ export function AgentRightInspector({
   onOpenDatabaseMode,
   onOpenCodeMode,
   onRefreshChanges,
-  worktreeHygiene,
+  managedWorktrees = [],
+  worktreeInspectRequest,
+  onConsumeWorktreeInspect,
+  worktreeActionPath,
+  onOpenWorktreeChanges,
+  onPreserveWorktreeHead,
+  linkedAgentIds,
+  onOpenLinkedWorktreeAgent,
   worktreeBootstrapConfig = null,
   activeCompareRunCount = 0,
   onOpenCompareBoard,
@@ -279,12 +294,17 @@ export function AgentRightInspector({
   const dbSelectionAllowed = dbContextAllowed || (allowDynamicDbTools && dbMcpAllowed);
   const tabBaseId = useId();
   const [internalTab, setInternalTab] = useState<InspectorTab>("mission");
-  const [confirmForceCleanPath, setConfirmForceCleanPath] = useState<string | null>(null);
   const activeTab = controlledTab ?? internalTab;
   const setActiveTab = (next: InspectorTab) => {
     setInternalTab(next);
     onActiveTabChange?.(next);
   };
+  const [emptyWorktreeVisibleForPath, setEmptyWorktreeVisibleForPath] = useState<string | null>(null);
+  const worktreeScopeKey = worktreePath ?? "__none__";
+  if (worktreeInspectRequest && emptyWorktreeVisibleForPath !== worktreeScopeKey) {
+    setEmptyWorktreeVisibleForPath(worktreeScopeKey);
+  }
+  const showEmptyWorktreeList = activeTab === "context" && emptyWorktreeVisibleForPath === worktreeScopeKey;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // Expandable drill-downs inside Mission Control
@@ -1353,15 +1373,15 @@ export function AgentRightInspector({
               </div>
             </section>
 
-            {((worktreeHygiene && worktreeHygiene.entries.length > 0)
+            {(managedWorktrees.length > 0 || worktreeInspectRequest || showEmptyWorktreeList
               || (worktreeBootstrapConfig && worktreeBootstrapConfig.configSources.length > 0)
               || activeCompareRunCount > 0) && (
               <section className="agents-workspace-dock-group">
                 <header className="agents-workspace-dock-header">
                   <h3>{t("agentsWorkspace.worktreeHygieneTitle")}</h3>
                   <div className="agents-orch-approval-actions">
-                    {worktreeHygiene && worktreeHygiene.entries.length > 0 && (
-                      <span className="agents-mission-count-pill">{worktreeHygiene.entries.length}</span>
+                    {managedWorktrees.length > 0 && (
+                      <span className="agents-mission-count-pill">{managedWorktrees.length}</span>
                     )}
                     {activeCompareRunCount > 0 && onOpenCompareBoard && (
                       <button
@@ -1400,68 +1420,12 @@ export function AgentRightInspector({
                       </span>
                     </div>
                   )}
-                  {worktreeHygiene && worktreeHygiene.entries.length > 0 && (
-                  <div className="agents-workspace-check-list">
-                    {worktreeHygiene.entries.map((entry) => {
-                      const occupied = entry.activeCliSessions > 0 || entry.activeTerminalSessions > 0;
-                      const isActiveWorkspace = entry.blockReasons.includes("active_workspace");
-                      const hasGitWarning = entry.dirtyFiles > 0 || entry.untrackedFiles > 0 || entry.unpushedCommits > 0;
-                      const canForceClean = !occupied && !isActiveWorkspace && !entry.safeToClean && hasGitWarning;
-                      const confirmingForce = confirmForceCleanPath === entry.path;
-                      return (
-                        <div key={entry.path} className="agents-orch-inline-row">
-                          <span className="agents-orch-inline-text">
-                            <strong>{entry.name}</strong>
-                            <span>
-                              {entry.branch ?? t("agentsWorkspace.worktreeHygieneDetached")}
-                              {isActiveWorkspace
-                                ? ` · ${t("agentsWorkspace.worktreeHygieneActiveWorkspace")}`
-                                : occupied
-                                  ? ` · ${t("agentsWorkspace.worktreeHygieneInUse")}`
-                                  : hasGitWarning
-                                    ? ` · ${t("agentsWorkspace.worktreeHygieneDetails", {
-                                        dirty: entry.dirtyFiles,
-                                        untracked: entry.untrackedFiles,
-                                        unpushed: entry.unpushedCommits,
-                                      })}`
-                                    : ""}
-                            </span>
-                          </span>
-                          {onCleanupManagedWorktree && entry.safeToClean && (
-                            <button
-                              type="button"
-                              className="agents-orch-inline-link"
-                              onClick={() => onCleanupManagedWorktree(entry.path, false)}
-                            >
-                              {t("agentsWorkspace.worktreeHygieneClean")}
-                            </button>
-                          )}
-                          {onCleanupManagedWorktree && canForceClean && (
-                            confirmingForce ? (
-                              <button
-                                type="button"
-                                className="agents-orch-inline-link"
-                                onClick={() => {
-                                  setConfirmForceCleanPath(null);
-                                  onCleanupManagedWorktree(entry.path, true);
-                                }}
-                              >
-                                {t("agentsWorkspace.worktreeHygieneForceConfirm")}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="agents-orch-inline-link"
-                                onClick={() => setConfirmForceCleanPath(entry.path)}
-                              >
-                                {t("agentsWorkspace.worktreeHygieneForceClean")}
-                              </button>
-                            )
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  {(managedWorktrees.length > 0 || worktreeInspectRequest || showEmptyWorktreeList) && (
+                    <ManagedWorktreeList items={managedWorktrees} request={worktreeInspectRequest}
+                      onInspectHandled={onConsumeWorktreeInspect} actionPath={worktreeActionPath}
+                      onOpenChanges={onOpenWorktreeChanges} onPreserve={onPreserveWorktreeHead}
+                      onClean={onCleanupManagedWorktree} linkedAgentIds={linkedAgentIds}
+                      onOpenAgent={onOpenLinkedWorktreeAgent} />
                   )}
                 </div>
               </section>

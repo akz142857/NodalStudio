@@ -23,6 +23,8 @@ pub(crate) fn apply_window_background(window: &WebviewWindow, theme: Option<Them
 pub(crate) fn set_window_theme_background(window: WebviewWindow, light: bool) {
     let theme = if light { Theme::Light } else { Theme::Dark };
     apply_window_background(&window, Some(theme));
+    #[cfg(target_os = "macos")]
+    restore_titlebar_controls(&window.as_ref().window());
 }
 
 pub(super) fn show_main_window(app: &App) -> tauri::Result<()> {
@@ -43,7 +45,130 @@ pub(super) fn show_main_window(app: &App) -> tauri::Result<()> {
     {
         eprintln!("Unable to fit the main window to the display: {error}");
     }
-    window.show()
+    window.show()?;
+    #[cfg(target_os = "macos")]
+    restore_titlebar_controls(&window.as_ref().window());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn restore_titlebar_controls(window: &tauri::Window) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use tauri::utils::TitleBarStyle;
+
+    static PENDING_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    if !window
+        .app_handle()
+        .config()
+        .app
+        .windows
+        .iter()
+        .any(|config| {
+            config.label == window.label()
+                && config.decorations
+                && config.title_bar_style == TitleBarStyle::Overlay
+        })
+    {
+        return;
+    }
+    let label = window.label().to_owned();
+    let pending = PENDING_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = pending.lock()
+        && !guard.insert(label.clone())
+    {
+        return;
+    }
+    let window = window.clone();
+    // Tao can run Tauri's main-thread task inline inside a window event. Queue
+    // it from the runtime so AppKit finishes that layout pass first.
+    tauri::async_runtime::spawn(async move {
+        let dispatcher = window.clone();
+        let label_for_clear = label.clone();
+        let scheduled = dispatcher.run_on_main_thread(move || {
+            if let Ok(mut guard) = PENDING_WINDOWS
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+            {
+                guard.remove(&label_for_clear);
+            }
+            align_titlebar_controls(&window);
+        });
+        if scheduled.is_err()
+            && let Ok(mut guard) = PENDING_WINDOWS
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+        {
+            guard.remove(&label);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn align_titlebar_controls(window: &tauri::Window) {
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
+
+    // Match the 44-point overlay in app-shell.css. Keep the native spacing
+    // between the three buttons and use their actual window coordinates.
+    const LEFT_INSET: f64 = 16.0;
+    const TOPBAR_CENTER: f64 = 22.0;
+
+    let (Ok(pointer), Some(main_thread)) = (window.ns_window(), MainThreadMarker::new()) else {
+        return;
+    };
+    let application = NSApplication::sharedApplication(main_thread);
+    let Some(native) = application.windows().iter().find(|candidate| {
+        Retained::as_ptr(candidate).cast::<std::ffi::c_void>() == pointer.cast_const()
+    }) else {
+        return;
+    };
+    if native.styleMask().contains(NSWindowStyleMask::FullScreen) || native.isMiniaturized() {
+        return;
+    }
+    let (Some(close), Some(minimize), Some(zoom)) = (
+        native.standardWindowButton(NSWindowButton::CloseButton),
+        native.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        native.standardWindowButton(NSWindowButton::ZoomButton),
+    ) else {
+        return;
+    };
+
+    let close_rect = close.convertRect_toView(close.bounds(), None);
+    let shift_x = LEFT_INSET - close_rect.origin.x;
+    let shift_y = native.frame().size.height
+        - TOPBAR_CENTER
+        - (close_rect.origin.y + close_rect.size.height / 2.0);
+    if shift_x.abs() < 0.01 && shift_y.abs() < 0.01 {
+        return;
+    }
+    let close_origin = close.frame().origin;
+    let mut next_close_origin = close_origin;
+    next_close_origin.x += shift_x;
+    next_close_origin.y += shift_y;
+    close.setFrameOrigin(next_close_origin);
+
+    let y_sign = if shift_y.abs() >= 0.5 {
+        let moved_rect = close.convertRect_toView(close.bounds(), None);
+        let expected_y = close_rect.origin.y + shift_y;
+        if (moved_rect.origin.y - expected_y).abs() > 0.5 {
+            next_close_origin.y = close_origin.y - shift_y;
+            close.setFrameOrigin(next_close_origin);
+            -1.0
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    for button in [minimize, zoom] {
+        let mut origin = button.frame().origin;
+        origin.x += shift_x;
+        origin.y += shift_y * y_sign;
+        button.setFrameOrigin(origin);
+    }
 }
 
 fn fit_to_monitor(window: &WebviewWindow, config: &WindowConfig) -> tauri::Result<()> {

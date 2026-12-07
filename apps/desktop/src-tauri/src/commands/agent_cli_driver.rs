@@ -208,7 +208,18 @@ pub(crate) struct AgentCliEventPayload {
     pub kind: String, // "session" | "delta" | "thinking" | "tool" | "done" | "error"
     pub text: Option<String>,
     pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_activity: Option<AgentCliToolActivity>,
     pub provider_session_id: Option<String>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentCliToolActivity {
+    id: String,
+    category: String,
+    phase: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +274,7 @@ fn delta_event(request_id: &str, text: String) -> AgentCliEventPayload {
         kind: "delta".into(),
         text: Some(text),
         tool_name: None,
+        tool_activity: None,
         provider_session_id: None,
     }
 }
@@ -274,6 +286,7 @@ fn thinking_event(request_id: &str, text: String) -> AgentCliEventPayload {
         kind: "thinking".into(),
         text: Some(text),
         tool_name: None,
+        tool_activity: None,
         provider_session_id: None,
     }
 }
@@ -285,6 +298,7 @@ fn tool_event(request_id: &str, tool_name: String) -> AgentCliEventPayload {
         kind: "tool".into(),
         text: None,
         tool_name: Some(tool_name),
+        tool_activity: None,
         provider_session_id: None,
     }
 }
@@ -776,9 +790,66 @@ fn parse_claude_json(
             kind: "done".into(),
             text: Some(result_text.into()),
             tool_name: None,
+            tool_activity: None,
             provider_session_id: None,
         });
     }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn codex_tool_event(
+    request_id: &str,
+    item: &serde_json::Value,
+    completed: bool,
+) -> Option<AgentCliEventPayload> {
+    let category = item.get("type").and_then(serde_json::Value::as_str)?;
+    let label = match category {
+        "command_execution" => item.get("command").and_then(serde_json::Value::as_str),
+        "mcp_tool_call" => item.get("tool").and_then(serde_json::Value::as_str),
+        "web_search" => item.get("query").and_then(serde_json::Value::as_str),
+        "file_change" => None,
+        _ => return None,
+    }
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .unwrap_or(category);
+    let server = item
+        .get("server")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let label = match (category, server) {
+        ("mcp_tool_call", Some(server))
+            if label != server && !label.starts_with(&format!("{server}.")) =>
+        {
+            format!("{server}.{label}")
+        }
+        _ => label.to_owned(),
+    };
+    let phase = if !completed {
+        "running"
+    } else if item.get("status").and_then(serde_json::Value::as_str) == Some("failed")
+        || item
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code != 0)
+    {
+        "failed"
+    } else {
+        "completed"
+    };
+    let mut event = tool_event(request_id, label.chars().take(240).collect());
+    event.tool_activity = item
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| AgentCliToolActivity {
+            id: id.chars().take(128).collect(),
+            category: category.to_owned(),
+            phase,
+        });
+    Some(event)
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -823,43 +894,36 @@ fn parse_codex_json(
             && !text.is_empty()
         {
             events.push(delta_event(request_id, format!("{text}\n")));
-        } else if matches!(
-            item_type,
-            "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
-        ) {
-            let label = item
-                .get("command")
-                .or_else(|| item.get("tool"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(item_type);
-            events.push(tool_event(request_id, label.chars().take(60).collect()));
+        } else if let Some(event) = codex_tool_event(request_id, item, true) {
+            events.push(event);
         }
     } else if kind == "item.started"
         && let Some(item) = val.get("item")
+        && let Some(event) = codex_tool_event(request_id, item, false)
     {
-        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if matches!(
-            item_type,
-            "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
-        ) {
-            let label = item
-                .get("command")
-                .or_else(|| item.get("tool"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(item_type);
-            events.push(tool_event(request_id, label.chars().take(60).collect()));
-        }
+        events.push(event);
     } else if kind == "error" || kind == "turn.failed" {
         let msg = val
             .get("message")
             .or_else(|| val.get("error").and_then(|e| e.get("message")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("Codex turn failed.");
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
         events.push(AgentCliEventPayload {
             request_id: request_id.into(),
-            kind: "error".into(),
-            text: Some(msg.into()),
+            kind: if kind == "turn.failed" {
+                "turn_failed"
+            } else {
+                "error"
+            }
+            .into(),
+            text: if kind == "turn.failed" {
+                msg.map(ToOwned::to_owned)
+            } else {
+                Some(msg.unwrap_or("Codex turn failed.").into())
+            },
             tool_name: None,
+            tool_activity: None,
             provider_session_id: None,
         });
     }
@@ -964,6 +1028,7 @@ fn parse_antigravity_json(
                 kind: "error".into(),
                 text: Some(msg.into()),
                 tool_name: None,
+                tool_activity: None,
                 provider_session_id: None,
             });
         } else if let Some(response) = result.get("response").and_then(|v| v.as_str())
@@ -974,6 +1039,7 @@ fn parse_antigravity_json(
                 kind: "done".into(),
                 text: Some(response.into()),
                 tool_name: None,
+                tool_activity: None,
                 provider_session_id: None,
             });
         }
@@ -1011,6 +1077,7 @@ fn parse_cli_output_line_with_state(
             kind: "session".into(),
             text: None,
             tool_name: None,
+            tool_activity: None,
             provider_session_id: Some(session_id.into()),
         });
     }
@@ -1291,6 +1358,8 @@ pub(crate) async fn execute_cli_turn_internal(
     let mut accumulated_thinking_chars: usize = 0;
     let mut tools_used: Vec<String> = Vec::new();
     let mut fallback_done_text: Option<String> = None;
+    let mut turn_failed = false;
+    let mut turn_failure: Option<String> = None;
     let mut latest_session_id = provider_session_id;
     let mut parse_state = CliParseState::default();
     let mut timeout_fut =
@@ -1308,6 +1377,7 @@ pub(crate) async fn execute_cli_turn_internal(
                         kind: "error".into(),
                         text: Some("Cancelled by user.".into()),
                         tool_name: None,
+                        tool_activity: None,
                         provider_session_id: latest_session_id,
                     },
                 );
@@ -1329,6 +1399,7 @@ pub(crate) async fn execute_cli_turn_internal(
                         kind: "error".into(),
                         text: Some("Specialist execution timed out.".into()),
                         tool_name: None,
+                        tool_activity: None,
                         provider_session_id: latest_session_id,
                     },
                 );
@@ -1338,6 +1409,15 @@ pub(crate) async fn execute_cli_turn_internal(
                 match next_line {
                     Ok(Some(line)) => {
                         for ev in parse_cli_output_line_with_state(&request_id, tool, &line, &mut parse_state) {
+                            if ev.kind == "turn_failed" {
+                                turn_failed = true;
+                                if let Some(ref text) = ev.text
+                                    && !text.trim().is_empty()
+                                {
+                                    turn_failure.clone_from(&ev.text);
+                                }
+                                continue;
+                            }
                             if let Some(ref sid) = ev.provider_session_id {
                                 latest_session_id = Some(sid.clone());
                             }
@@ -1350,9 +1430,12 @@ pub(crate) async fn execute_cli_turn_internal(
                                     txt,
                                 );
                             } else if ev.kind == "tool" && let Some(ref name) = ev.tool_name {
-                                if !tools_used.contains(name) && tools_used.len() < MAX_TURN_TOOLS {
-                                    tools_used.push(name.clone());
+                                if let Some(index) = tools_used.iter().position(|existing| existing == name) {
+                                    tools_used.remove(index);
+                                } else if tools_used.len() == MAX_TURN_TOOLS {
+                                    tools_used.remove(0);
                                 }
+                                tools_used.push(name.clone());
                             } else if ev.kind == "done" && let Some(ref txt) = ev.text {
                                 fallback_done_text = Some(txt.clone());
                             }
@@ -1382,12 +1465,16 @@ pub(crate) async fn execute_cli_turn_internal(
         accumulated
     };
 
-    if !status.success() {
-        let reason = if stderr_text.is_empty() {
-            format!("CLI exited with status {:?}", status.code())
-        } else {
-            stderr_text
-        };
+    if !status.success() || turn_failed {
+        let reason = turn_failure.unwrap_or_else(|| {
+            if !stderr_text.is_empty() {
+                stderr_text
+            } else if turn_failed {
+                "Codex turn failed.".to_owned()
+            } else {
+                format!("CLI exited with status {:?}", status.code())
+            }
+        });
         let _ = app.emit(
             CLI_TURN_EVENT_NAME,
             AgentCliEventPayload {
@@ -1395,6 +1482,7 @@ pub(crate) async fn execute_cli_turn_internal(
                 kind: "error".into(),
                 text: Some(reason.clone()),
                 tool_name: None,
+                tool_activity: None,
                 provider_session_id: latest_session_id,
             },
         );
@@ -1408,6 +1496,7 @@ pub(crate) async fn execute_cli_turn_internal(
             kind: "done".into(),
             text: None,
             tool_name: None,
+            tool_activity: None,
             provider_session_id: latest_session_id.clone(),
         },
     );
@@ -2011,6 +2100,68 @@ mod tests {
                 "-p=- review diff",
             ]
         );
+    }
+
+    #[test]
+    fn tracks_codex_tool_lifecycle_and_turn_failure() {
+        let started = parse_cli_output_line(
+            "req",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"item.started","item":{"id":"item_7","type":"mcp_tool_call","server":"github","tool":"fetch_workflow_job_logs"}}"#,
+        );
+        assert_eq!(
+            started[0].tool_name.as_deref(),
+            Some("github.fetch_workflow_job_logs")
+        );
+        let running = started[0].tool_activity.as_ref().unwrap();
+        assert_eq!(running.id, "item_7");
+        assert_eq!(running.phase, "running");
+
+        let completed = parse_cli_output_line(
+            "req",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"item.completed","item":{"id":"item_7","type":"mcp_tool_call","server":"github","tool":"fetch_workflow_job_logs","status":"failed"}}"#,
+        );
+        let failed = completed[0].tool_activity.as_ref().unwrap();
+        assert_eq!(failed.id, running.id);
+        assert_eq!(failed.phase, "failed");
+
+        let failure = parse_cli_output_line(
+            "req",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"turn.failed","error":{"message":"Conversation is open in another app"}}"#,
+        );
+        assert_eq!(failure[0].kind, "turn_failed");
+        assert_eq!(
+            failure[0].text.as_deref(),
+            Some("Conversation is open in another app")
+        );
+
+        let empty_cmd = parse_cli_output_line(
+            "req",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"item.started","item":{"id":"   ","type":"command_execution","command":"  "}}"#,
+        );
+        assert_eq!(empty_cmd[0].tool_name.as_deref(), Some("command_execution"));
+        assert!(empty_cmd[0].tool_activity.is_none());
+
+        let mcp_prefix_boundary = parse_cli_output_line(
+            "req",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"item.started","item":{"id":"item_9","type":"mcp_tool_call","server":"git","tool":"github_status"}}"#,
+        );
+        assert_eq!(
+            mcp_prefix_boundary[0].tool_name.as_deref(),
+            Some("git.github_status")
+        );
+
+        let empty_failure = parse_cli_output_line(
+            "req",
+            AgentNativeToolKind::Codex,
+            r#"{"type":"turn.failed","error":{"message":"   "}}"#,
+        );
+        assert_eq!(empty_failure[0].kind, "turn_failed");
+        assert!(empty_failure[0].text.is_none());
     }
 
     #[test]

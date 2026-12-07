@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { useI18n } from "../../../i18n";
 import { ActionIcon } from "../../ActionIcon";
-import type { AgentNativeTool, AgentRunRecord } from "../../code-view/agents/agent-types";
+import type { AgentRunRecord } from "../../code-view/agents/agent-types";
 import { AgentUserPromptContent } from "../AgentUserPromptContent";
 import {
   AgentTurnRenderer,
@@ -15,7 +15,6 @@ export interface AgentTurnBubbleProps {
   repoKey: string;
   sessionId: string;
   turnsStore: AgentTurnsStore;
-  toolLabels: Record<AgentNativeTool, string>;
   knownTables: readonly AgentTableRef[];
   activeWorktreePath: string;
   forwardMenuReplyText: string | null;
@@ -25,6 +24,7 @@ export interface AgentTurnBubbleProps {
   onOpenSqlInQuery?: (sql: string) => void;
   onRunInTerminal?: (command: string) => void;
   onToggleForwardMenu: (replyText: string, anchor: HTMLButtonElement) => void;
+  onEditFailedPrompt?: () => void;
 }
 
 /**
@@ -37,7 +37,6 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   repoKey,
   sessionId,
   turnsStore,
-  toolLabels,
   knownTables,
   activeWorktreePath,
   forwardMenuReplyText,
@@ -47,6 +46,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   onOpenSqlInQuery,
   onRunInTerminal,
   onToggleForwardMenu,
+  onEditFailedPrompt,
 }: AgentTurnBubbleProps) {
   const { t } = useI18n();
   const liveTurn = useLiveTurnForRun(turnsStore, run.id, repoKey, sessionId);
@@ -62,7 +62,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
     : null;
   const replyText = liveSnapshot ? liveSnapshot.text : (run.responseText ?? "");
   const turnBlocks = buildTurnMessageBlocks(run, liveSnapshot);
-  const isCompactReceipt = turnBlocks.length === 0 && !isLiveThisRun;
+  const isCompactReceipt = turnBlocks.length === 0 && !isLiveThisRun && run.status !== "failed" && run.status !== "cancelled";
 
   if (isCompactReceipt) {
     return (
@@ -76,7 +76,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
     );
   }
 
-  const showInlineStatus = isLiveThisRun || run.status !== "completed";
+  const showInlineStatus = !isLiveThisRun && run.status !== "completed";
 
   return (
     <div className="agents-chat-turn">
@@ -113,33 +113,44 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
             worktreePath={activeWorktreePath}
             markdownClassName="agents-chat-markdown"
           />
-        ) : isLiveThisRun && liveTurn ? (
-          <p className="agents-chat-thinking">
-            {t("agentsWorkspace.streamingThinking", { tool: toolLabels[liveTurn.tool] })}
-          </p>
         ) : null}
-        {replyText.trim() && !isLiveThisRun && (
-          <div className="agents-chat-reply-actions">
-            <button
-              type="button"
-              className="agents-chat-reply-action"
-              onClick={() => onCopy(replyText, t("codeReview.agents.responseCopied"))}
-            >
-              <ActionIcon name="copy" />
-              <span>{t("codeReview.copy")}</span>
-            </button>
-            <button
-              type="button"
-              className="agents-chat-reply-action"
-              aria-haspopup="menu"
-              aria-expanded={forwardMenuReplyText === replyText}
-              onClick={(event) => onToggleForwardMenu(replyText, event.currentTarget)}
-            >
-              <ActionIcon name="chevronRight" />
-              <span>{t("agentsWorkspace.forwardReply")}</span>
-            </button>
-          </div>
-        )}
+        {(() => {
+          const canEditFailed = !isLiveThisRun && (run.status === "failed" || run.status === "cancelled") && Boolean(onEditFailedPrompt);
+          const canCopyReply = Boolean(replyText.trim()) && !isLiveThisRun;
+          if (!canEditFailed && !canCopyReply) return null;
+          return (
+            <div className="agents-chat-reply-actions">
+              {canEditFailed && onEditFailedPrompt && (
+                <button type="button" className="agents-chat-reply-action" onClick={onEditFailedPrompt}>
+                  <ActionIcon name="edit" />
+                  <span>{t("agentsWorkspace.progress.editAndRetry")}</span>
+                </button>
+              )}
+              {canCopyReply && (
+                <>
+                  <button
+                    type="button"
+                    className="agents-chat-reply-action"
+                    onClick={() => onCopy(replyText, t("codeReview.agents.responseCopied"))}
+                  >
+                    <ActionIcon name="copy" />
+                    <span>{t("codeReview.copy")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="agents-chat-reply-action"
+                    aria-haspopup="menu"
+                    aria-expanded={forwardMenuReplyText === replyText}
+                    onClick={(event) => onToggleForwardMenu(replyText, event.currentTarget)}
+                  >
+                    <ActionIcon name="chevronRight" />
+                    <span>{t("agentsWorkspace.forwardReply")}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

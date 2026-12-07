@@ -8,6 +8,7 @@ import type {
 } from "../../platform/agent-cli-driver";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import type { CodeReviewPlatform } from "../../platform/code-review";
+import type { TerminalPlatform } from "../../platform/terminal";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { clearWorkingSet, recordWorkingTable } from "../../platform/working-set";
@@ -22,6 +23,7 @@ import {
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import { ALL_AVATAR_PORTRAIT_REGISTRY, HIDDEN_AVATAR_PORTRAIT_REGISTRY } from "./avatar";
 import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
+import type { ManagedWorktreeItem, WorktreeInspectRequest } from "./managed-worktree-items";
 
 const driverMocks = vi.hoisted(() => ({
   runAgentCliTurn: vi.fn(),
@@ -125,7 +127,11 @@ const mockSemantics: SemanticBundle = {
 function renderWorkspace(props?: {
   sidebarOpen?: boolean;
   contextDockOpen?: boolean;
+  managedWorktrees?: readonly ManagedWorktreeItem[];
+  worktreeInspectRequest?: WorktreeInspectRequest;
+  onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
   codeReview?: CodeReviewPlatform;
+  terminal?: TerminalPlatform;
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
   localAdaptationEnabled?: boolean;
@@ -142,6 +148,7 @@ function renderWorkspace(props?: {
       <QueryClientProvider client={queryClient}>
         <AgentsWorkspace
           codeReview={props?.codeReview}
+          terminal={props?.terminal}
           snapshot={mockSnapshot}
           offlineMode={props?.offlineMode ?? false}
           remoteAiAllowed={props?.remoteAiAllowed ?? true}
@@ -151,6 +158,9 @@ function renderWorkspace(props?: {
           ontologyDefinitions={[]}
           sidebarOpen={props?.sidebarOpen ?? true}
           contextDockOpen={props?.contextDockOpen ?? true}
+          managedWorktrees={props?.managedWorktrees}
+          worktreeInspectRequest={props?.worktreeInspectRequest}
+          onOpenWorktreeChanges={props?.onOpenWorktreeChanges}
           promptRequest={props?.promptRequest}
           onConsumePromptRequest={props?.onConsumePromptRequest}
           onOpenModelSettings={vi.fn()}
@@ -669,6 +679,131 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
     const allowedCall = driverMocks.runAgentCliTurn.mock.calls[0]?.[0] as { attachedDatabaseSourceId?: string | null } | undefined;
     expect(allowedCall?.attachedDatabaseSourceId).toBe("src-1");
+  });
+
+  it("focuses the requested Worktree, distinguishes the saved project, and opens changes on demand", async () => {
+    const project = { id: "review", key: "repo-review", name: "pr-297-review", git: "ready", baseline: "base", savedProjectId: "saved" } as const;
+    const switchWorktree = vi.fn();
+    const reviewPath = "/tmp/pr-297-review";
+    const warningPath = "/tmp/pr-293-review";
+    const codeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(project), choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({ files: [], limited: false, git: {
+        branch: null, head: "fd8c0304", baseline: "base", baselineChanged: false, indexRevision: "review",
+        worktrees: [{ name: "pr-297-review", path: reviewPath, current: true, branch: null, head: "fd8c0304", primary: false }],
+      } }),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+      file: vi.fn(), switchWorktree,
+      projects: {
+        list: () => Promise.resolve({ projects: [{ id: "saved", name: "Opsique", path: "/tmp/opsique", pinned: false, missing: false }], groups: [] }),
+        open: vi.fn(), relocate: vi.fn(), remove: vi.fn(), pin: vi.fn(), editGroups: vi.fn(),
+      },
+    };
+    const linked = createSpecialistAgent({ repoKey: "repo-review", label: "PR reviewer", nativeTool: "codex", mandate: "Review PRs" });
+    await saveAgentRole(linked);
+    const entry = {
+      name: "pr-293-review", path: warningPath, branch: null, headSha: "38d1554e",
+      exists: true, dirtyFiles: 0, untrackedFiles: 0, unpushedCommits: 1,
+      activeCliSessions: 0, activeTerminalSessions: 0, safeToClean: false, needsAttention: true,
+      blockReasons: ["unpushed_commits"],
+    };
+    const onOpenWorktreeChanges = vi.fn();
+    renderWorkspace({
+      codeReview, onOpenWorktreeChanges,
+      managedWorktrees: [{ entry, reference: "PR #293", agents: [{ id: linked.id, label: linked.label }] }],
+      worktreeInspectRequest: { repoKey: "repo-review", path: warningPath, nonce: 1 },
+    });
+
+    const row = await screen.findByRole("article", { name: "pr-293-review" });
+    await waitFor(() => expect(row).toHaveFocus());
+    expect(screen.getByRole("tab", { name: "Context" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("button", { name: /Opsique/ })).toBeVisible();
+    expect(await screen.findByText("Worktree · pr-297-review · fd8c0304", { exact: false })).toBeVisible();
+    expect(switchWorktree).not.toHaveBeenCalled();
+    fireEvent.click(await within(row).findByRole("button", { name: "Open linked agent PR reviewer" }));
+    expect(screen.getByRole("tab", { name: /PR reviewer/ })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(within(row).getByRole("button", { name: "View changes" }));
+    expect(onOpenWorktreeChanges).toHaveBeenCalledWith(warningPath, "branch");
+  });
+
+  it("shows live and failed run activity in Terminal without resuming the in-flight session", async () => {
+    const project = { id: "review", key: "repo-review", name: "Review", git: "ready", baseline: "base" } as const;
+    const codeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(project), choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({ files: [], limited: false, git: {
+        branch: null, head: "head", baseline: "base", baselineChanged: false, indexRevision: "review",
+        worktrees: [{ name: "pr-297-review", path: "/tmp/pr-297-review", current: true, branch: null, head: "head", primary: false }],
+      } }),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+      file: vi.fn(),
+    };
+    const spawn = vi.fn<TerminalPlatform["spawn"]>().mockResolvedValue({
+      sessionId: "interactive-review", shellName: "zsh", initialCwd: "/tmp/pr-297-review",
+    });
+    const kill = vi.fn<TerminalPlatform["kill"]>().mockResolvedValue(undefined);
+    const terminal: TerminalPlatform = {
+      listProfiles: () => Promise.resolve([]), spawn, write: vi.fn().mockResolvedValue(undefined), resize: vi.fn(), ack: vi.fn(), kill,
+      getCwd: () => Promise.resolve(null), openUrl: vi.fn(),
+    };
+    let fail: ((reason: string) => void) | undefined;
+    driverMocks.runAgentCliTurn.mockImplementationOnce(() => new Promise<never>((_, reject) => { fail = reject; }));
+    renderWorkspace({ codeReview, terminal });
+
+    const prompt = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.change(prompt, { target: { value: "Audit the PR" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Starting Codex and waiting for its first event")).toBeVisible();
+    const { requestId } = driverMocks.runAgentCliTurn.mock.calls[0][0] as { requestId: string };
+    act(() => {
+      for (const listen of driverMocks.cliTurnListeners) {
+        listen({ requestId, kind: "session", providerSessionId: "session-297" });
+        listen({ requestId, kind: "delta", text: "Fetched the changed files." });
+        listen({ requestId, kind: "tool", toolName: "/bin/zsh -lc 'git --no-pager diff base...HEAD'",
+          toolActivity: { id: "item_1", category: "command_execution", phase: "running" } });
+      }
+    });
+    expect(screen.getByText("Checking the Git diff")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(screen.getByText("Run activity")).toBeVisible();
+    expect(screen.getByText("Checking the Git diff")).toBeVisible();
+    const transcript = within(screen.getByText("Run activity").closest<HTMLElement>(".agents-chat-studio")!);
+    expect(transcript.getByText("Fetched the changed files.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open interactive terminal" })).toBeNull();
+    expect(spawn).not.toHaveBeenCalled();
+
+    act(() => { fail?.("cli_failed::This conversation is open in another app"); });
+    expect(await transcript.findByText(/Close it there, then return to Chat/)).toBeVisible();
+    expect(transcript.getByText("Fetched the changed files.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open interactive terminal" })).toBeEnabled();
+    expect(spawn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Edit and retry" }));
+    expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Audit the PR");
+    expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    try {
+      fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+      fireEvent.click(screen.getByRole("button", { name: "Open interactive terminal" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Close interactive terminal" })).toBeEnabled());
+      const toolbar = screen.getByRole("tab", { name: "Terminal" }).closest("header")!;
+      expect(within(toolbar).getByRole("button", { name: "Close interactive terminal" })).toBeVisible();
+
+      fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
+      expect(within(toolbar).getByRole("status")).toHaveTextContent("Interactive terminal open");
+      expect(screen.queryByRole("button", { name: "Terminal" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+      fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+      fireEvent.click(within(toolbar).getByRole("button", { name: "Close interactive terminal" }));
+      await waitFor(() => expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true"));
+      expect(kill).toHaveBeenCalledWith("interactive-review");
+      expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Audit the PR");
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("binds delegation providerSessionId to the event worktreePath even after switching active worktrees, and marks expired decisions interrupted", async () => {

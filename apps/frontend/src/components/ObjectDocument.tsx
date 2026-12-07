@@ -5,6 +5,7 @@ import { defaultKeymap } from "@codemirror/commands";
 import { syntaxHighlighting } from "@codemirror/language";
 import { sqlLanguage } from "./query/sql-validation";
 import { sqlHighlightStyle } from "../design-system/sql-highlight";
+import { EmptyState } from "../design-system/EmptyState";
 import { useI18n } from "../i18n";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform/types";
 import { ActionIcon } from "./ActionIcon";
@@ -52,7 +53,7 @@ export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTa
       {section === "definition" ? <div className="object-document-actions"><button type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t("document.wrap")}</button><button type="button" disabled={!definition} onClick={() => { void Promise.resolve().then(() => navigator.clipboard.writeText(definition ?? "")).then(() => setCopyStatus(t("document.copied")), () => setCopyStatus(t("document.copyFailed"))); }}>{t("document.copy")}</button></div> : null}
     </div>
     {copyStatus ? <p className="object-document-status" role="status">{copyStatus}</p> : null}
-    {section === "definition" ? definition ? <DefinitionReader value={definition} wrap={wrap} dialect={snapshot.database.databaseType} /> : <p className="object-document-empty">{t("objects.unavailable")}</p> : <div className="object-document-content">
+    {section === "definition" ? definition ? <DefinitionReader value={definition} wrap={wrap} dialect={snapshot.database.databaseType} /> : <EmptyState compact title={t("objects.unavailable")} icon={<ActionIcon name="document" />} /> : <div className="object-document-content">
       {section === "dependencies" ? <ObjectDependencies snapshot={snapshot} objectKey={object.key} onSelect={onSelect} onSelectTable={onSelectTable} /> : <>
         <ObjectDocumentProperties object={object} />
       </>}

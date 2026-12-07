@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
+import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n } from "../../i18n";
 import type { DatabaseSnapshot, NodalStudioPlatform, ObjectKey, SchemaChangeSet } from "../../platform";
 import type { ChangeReviewEvent, ChangeReviewItem, ChangeReviewRequest, ChangeReviewWorkspace as Workspace } from "../../platform/change-review-types";
@@ -218,13 +219,12 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
                 <div className="review-actions">{item.actions.map(action => <button key={action} disabled={busy || (action === "confirm" && !draft.trim()) || (reasonRequired(action) && !reason.trim())} onClick={() => prepare(action, item)}>{labels[action] ?? action}</button>)}</div>
               </>}
             </article></div>
-        </> : <div className="review-empty">
-          <p>{data.completed ? tr("This round is complete. You can revisit decisions in Decision history.", "本轮已完成，可在「处理记录」中回看决定。")
+        </> : <EmptyState compact className="review-empty"
+          title={data.completed ? tr("This round is complete. You can revisit decisions in Decision history.", "本轮已完成，可在「处理记录」中回看决定。")
             : noBusinessImpact ? tr("No business impact items in this round.", "本轮没有待查看的业务影响事项。")
-              : tr("No matching items.", "没有匹配事项。")}</p>
-          {!data.completed && noBusinessImpact && data.structureCount > 0
-            ? <Button disabled={busy} onClick={() => changeTab("structure")}>{tr("View structure changes", "查看结构变化")}</Button> : null}
-        </div>}
+              : tr("No matching items.", "没有匹配事项。")}
+          actions={!data.completed && noBusinessImpact && data.structureCount > 0
+            ? <Button disabled={busy} onClick={() => changeTab("structure")}>{tr("View structure changes", "查看结构变化")}</Button> : undefined} />}
         <details className="review-restart"><summary>{tr("Comparison scope or identity changed?", "比较范围或身份发生变化？")}</summary><p>{tr("Restart preserves history and invalidates earlier confirmations. It does not mark this round complete.", "重新建立起点会保留历史，并要求重新复核旧说明，不会将本轮标为完成。")}</p><label>{tr("Reason", "理由")}<input value={reason} onChange={e => setReason(e.target.value)} /></label><button disabled={busy || !reason.trim()} onClick={() => prepare("restart")}>{labels.restart}</button></details>
       </>}
     </> : null}

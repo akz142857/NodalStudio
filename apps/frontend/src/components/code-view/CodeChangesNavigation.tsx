@@ -42,14 +42,14 @@ export function CodeWorktreeSwitcher({ worktrees, busy, onSwitch, onRevealInFind
         if (isCodeContextMenuKey(event)) contextMenu.showFinder(event, current.name, () => onRevealInFinder(current.path));
       } : undefined}
       aria-busy={busy || undefined}>
+      <ActionIcon name="folder" />
       <span className="code-worktree-label">
-        <span><ActionIcon name="folder" /><strong>{current.name}</strong>
-          {current.primary && <small>{t("codeReview.worktrees.primary")}</small>}</span>
-        <span className="code-worktree-branch"><ActionIcon name="git" /><span>{revision(current)}</span></span>
+        <strong>{current.name}</strong>
+        <span className="code-worktree-branch">{revision(current)}</span>
       </span>
       <ActionIcon name="chevronDown" />
     </summary>
-    <div className="code-worktree-menu ds-surface" role="group" aria-label={t("codeReview.worktrees.title")}>
+    <div className="code-worktree-menu ds-menu-surface" role="group" aria-label={t("codeReview.worktrees.title")}>
       <span className="code-worktree-menu-title">{t("codeReview.worktrees.title")}</span>
       {worktrees.map((worktree) => <button key={worktree.path} type="button" aria-current={worktree.current || undefined}
         aria-haspopup={onRevealInFinder ? "menu" : undefined} aria-keyshortcuts={onRevealInFinder ? "Shift+F10" : undefined}

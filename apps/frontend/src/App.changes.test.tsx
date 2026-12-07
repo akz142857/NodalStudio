@@ -87,7 +87,7 @@ describe("App schema changes", () => {
     const save = vi.spyOn(platform, "saveSchemaReport").mockResolvedValue({ path: "/Downloads/report.html" });
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
     await screen.findByText("Desktop runtime");
-    expect(openStructureTools().queryByRole("menuitem", { name: "Export structure document…" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Structure tools" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
     expect(openStructureTools().getByRole("menuitem", { name: "Export structure document…" })).toBeDisabled();
     await act(() => Promise.resolve(finish(semantics)));

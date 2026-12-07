@@ -5,6 +5,8 @@ import type { AgentNativeTool } from "../../code-view/agents/agent-types";
 export const MAX_LIVE_THINKING_CHARS = 24_000;
 export const MAX_LIVE_TOOLS = 20;
 
+export type LiveToolActivity = NonNullable<AgentCliTurnEvent["toolActivity"]> & { label: string };
+
 export interface LiveTurnStream {
   requestId: string;
   runId: string;
@@ -18,6 +20,9 @@ export interface LiveTurnStream {
   thinkingText: string;
   toolsUsed: string[];
   startedAtMs: number;
+  lastEventAtMs?: number;
+  lastSignal?: AgentCliTurnEvent["kind"];
+  activities?: LiveToolActivity[];
 }
 
 export interface AgentTurnsState {
@@ -58,69 +63,24 @@ export function createAgentTurnsStore(): AgentTurnsStore {
     applyCliEvent: (ev) => {
       const current = get().byRequestId[ev.requestId];
       if (!current) return false;
-
-      if (ev.kind === "delta" && ev.text) {
-        const nextText = current.text + ev.text;
-        set((state) => {
-          const latest = state.byRequestId[ev.requestId];
-          if (!latest) return state;
-          return {
-            byRequestId: {
-              ...state.byRequestId,
-              [ev.requestId]: { ...latest, text: nextText },
-            },
-          };
-        });
-        return true;
-      }
-
-      if (ev.kind === "thinking" && ev.text) {
-        const nextThinking = appendBoundedThinking(current.thinkingText, ev.text);
-        if (nextThinking === current.thinkingText) return true;
-        set((state) => {
-          const latest = state.byRequestId[ev.requestId];
-          if (!latest) return state;
-          return {
-            byRequestId: {
-              ...state.byRequestId,
-              [ev.requestId]: { ...latest, thinkingText: nextThinking },
-            },
-          };
-        });
-        return true;
-      }
-
-      if (ev.kind === "done" && ev.text) {
-        const finalText = ev.text;
-        set((state) => {
-          const latest = state.byRequestId[ev.requestId];
-          if (!latest) return state;
-          return {
-            byRequestId: {
-              ...state.byRequestId,
-              [ev.requestId]: { ...latest, text: finalText },
-            },
-          };
-        });
-        return true;
-      }
-
+      const next = { ...current, lastEventAtMs: Date.now(), lastSignal: ev.kind };
+      if (ev.kind === "delta" && ev.text) next.text += ev.text;
+      if (ev.kind === "thinking" && ev.text) next.thinkingText = appendBoundedThinking(current.thinkingText, ev.text);
+      if (ev.kind === "done" && ev.text) next.text = ev.text;
       if (ev.kind === "tool" && ev.toolName) {
-        if (current.toolsUsed.includes(ev.toolName)) return true;
-        const nextTools = [...current.toolsUsed.slice(-(MAX_LIVE_TOOLS - 1)), ev.toolName];
-        set((state) => {
-          const latest = state.byRequestId[ev.requestId];
-          if (!latest) return state;
-          return {
-            byRequestId: {
-              ...state.byRequestId,
-              [ev.requestId]: { ...latest, toolsUsed: nextTools },
-            },
-          };
-        });
-        return true;
+        const recentTools = current.toolsUsed.filter((name) => name !== ev.toolName);
+        next.toolsUsed = [...recentTools.slice(-(MAX_LIVE_TOOLS - 1)), ev.toolName];
+        if (ev.toolActivity) {
+          const activity = ev.toolActivity;
+          const otherCalls = (current.activities ?? []).filter((call) => call.id !== activity.id);
+          const calls = [...otherCalls, { ...activity, label: ev.toolName }];
+          if (calls.length > MAX_LIVE_TOOLS) {
+            calls.splice(Math.max(0, calls.findIndex((call) => call.phase !== "running")), 1);
+          }
+          next.activities = calls;
+        }
       }
-
+      set((state) => ({ byRequestId: { ...state.byRequestId, [ev.requestId]: next } }));
       return true;
     },
     finishTurn: (requestId) => {

@@ -9,7 +9,7 @@
   align-items: center;
   gap: var(--ds-space-2);
   row-gap: var(--ds-space-1);
-  min-height: var(--ds-toolbar-height);
+  min-height: var(--ds-workspace-toolbar-height);
   padding: var(--ds-space-1) var(--ds-space-3);
   border-bottom: 1px solid var(--ds-separator);
   background: var(--ds-surface);
@@ -20,11 +20,19 @@
 
 .active-task-bar-identity {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-1) var(--ds-space-2);
+  flex: 1 1 21rem;
+  min-width: 0;
+}
+
+.active-task-bar-heading {
+  display: flex;
   align-items: center;
   gap: var(--ds-space-2);
-  flex: 1 1 0;
+  flex: 1 1 9rem;
   min-width: 0;
-  overflow: hidden;
 }
 
 .active-task-bar-icon {
@@ -36,7 +44,7 @@
 }
 
 .active-task-bar-icon[data-kind="pr"] {
-  color: var(--ds-logical);
+  color: var(--ds-secondary);
 }
 
 .active-task-bar-number {
@@ -52,7 +60,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--ds-text-control);
-  font-weight: var(--ds-weight-medium);
+  font-weight: var(--ds-weight-emphasis);
   color: var(--ds-text);
 }
 
@@ -71,8 +79,8 @@
 }
 
 .active-task-bar-pill[data-mode="review"] {
-  background: var(--ds-logical-soft);
-  color: var(--ds-logical);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
 }
 
 .active-task-bar-status-pill {
@@ -96,12 +104,13 @@
   color: var(--ds-danger);
 }
 
-.active-task-bar-ci-pill {
+.active-task-bar .active-task-bar-ci-pill {
   display: inline-flex;
   align-items: center;
   gap: var(--ds-space-1);
   flex: 0 0 auto;
   padding: 2px var(--ds-space-2);
+  min-height: 0;
   border: 0;
   border-radius: var(--ds-radius-pill);
   background: var(--ds-subtle);
@@ -192,17 +201,15 @@
   align-items: center;
   gap: var(--ds-space-1);
   flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-inline-start: auto;
 }
 
-@container app-shell (max-width: 720px) {
-  .active-task-bar-identity {
-    flex: 1 1 100%;
-  }
+.active-task-bar-actions > button { white-space: nowrap; }
 
-  .active-task-bar-actions {
-    flex: 1 1 100%;
-    justify-content: flex-end;
-  }
+@container app-shell (max-width: 32rem) {
+  .active-task-bar-heading { flex-basis: 100%; }
 }
 
 .active-task-bar-ext-link {
@@ -226,10 +233,15 @@
   outline-offset: var(--ds-focus-offset);
 }
 
-.active-task-bar-dismiss {
-  flex: 0 0 auto;
-  padding-inline: var(--ds-space-1);
+.active-task-bar .active-task-bar-tool {
+  width: var(--ds-control-height-small);
+  height: var(--ds-control-height-small);
+  min-height: 0;
+  padding: 0;
+  color: var(--ds-secondary);
 }
+
+.active-task-bar-tool::before { inset: 2px; border-radius: var(--ds-radius-control); }
 
 /* ── GitHub Integration Settings ─────────────────────────────────────────── */
 

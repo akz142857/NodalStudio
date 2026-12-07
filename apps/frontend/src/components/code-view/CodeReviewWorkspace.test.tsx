@@ -206,21 +206,32 @@ it.each([
   });
 });
 
-it("keeps the expanded Code sidebar at least 280 pixels wide", async () => {
-  const project = { id: "sidebar-width", key: "sidebar-width", name: "Sidebar width", git: "ready", baseline: "abc" } as const;
-  renderWorkspace({
-    current: () => Promise.resolve(project), choose: vi.fn(),
-    changes: () => Promise.resolve({ files: [], limited: false }), file: vi.fn(),
-    directory: () => Promise.resolve({ entries: [], limited: false }),
-  });
-  const divider = await screen.findByRole("separator", { name: "Resize left sidebar" });
-  expect(divider).toHaveAttribute("aria-valuenow", "280");
-  fireEvent.keyDown(divider, { key: "ArrowLeft" });
-  expect(divider).toHaveAttribute("aria-valuenow", "280");
-  fireEvent.keyDown(divider, { key: "ArrowRight" });
-  expect(Number(divider.getAttribute("aria-valuenow"))).toBeGreaterThan(280);
-  fireEvent.keyDown(divider, { key: "Home" });
-  expect(divider).toHaveAttribute("aria-valuenow", "280");
+it("aligns the default Code sidebar and remembers a custom width after leaving the workspace", async () => {
+  const storageKey = "nodalstudio:code:layout:sidebar";
+  window.localStorage.removeItem(storageKey);
+  try {
+    const project = { id: "sidebar-width", key: "sidebar-width", name: "Sidebar width", git: "ready", baseline: "abc" } as const;
+    const api = {
+      current: () => Promise.resolve(project), choose: vi.fn(),
+      changes: () => Promise.resolve({ files: [], limited: false }), file: vi.fn(),
+      directory: () => Promise.resolve({ entries: [], limited: false }),
+    };
+    const first = renderWorkspace(api);
+    const divider = await screen.findByRole("separator", { name: "Resize left sidebar" });
+    expect(divider).toHaveAttribute("aria-valuenow", "282");
+    fireEvent.keyDown(divider, { key: "ArrowLeft" });
+    expect(divider).toHaveAttribute("aria-valuenow", "280");
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    expect(divider).toHaveAttribute("aria-valuenow", "296");
+    first.unmount();
+    renderWorkspace(api);
+    const restored = await screen.findByRole("separator", { name: "Resize left sidebar" });
+    expect(restored).toHaveAttribute("aria-valuenow", "296");
+    fireEvent.keyDown(restored, { key: "Home" });
+    expect(restored).toHaveAttribute("aria-valuenow", "280");
+  } finally {
+    window.localStorage.removeItem(storageKey);
+  }
 });
 
 it("creates entries inline in the Files tree through the toolbar and file or folder context menus", async () => {
@@ -615,6 +626,43 @@ it("switches the viewed worktree, preserves local review and staging, and shows 
   expect(changeIndex).toHaveBeenCalledTimes(1);
 });
 
+it("opens the requested managed Worktree in its committed changes view", async () => {
+  const main = { id: "main-view", key: "main", repoKey: "repo", name: "Main", git: "ready", baseline: "base" } as const;
+  const review = { ...main, id: "review-view", name: "pr-293-review" };
+  const reviewedPath = "/demo/.nodalstudio-worktrees/pr-293-review";
+  const switchWorktree = vi.fn().mockResolvedValue(review);
+  const consume = vi.fn();
+  const branchFile = vi.fn().mockResolvedValue({
+    before: { state: "text", text: "before" }, after: { state: "text", text: "after" }, indexOnly: false,
+  });
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(main), choose: vi.fn(), file: vi.fn(), switchWorktree, branchFile,
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    changes: (id) => {
+      const isReview = id === review.id;
+      return Promise.resolve({
+        files: [], limited: false,
+        git: { branch: isReview ? null : "main", baseline: "base", baselineChanged: false, indexRevision: id,
+          worktrees: [
+            { path: "/demo", name: "Main", current: !isReview, primary: true, branch: "main", head: "base" },
+            { path: reviewedPath, name: review.name, current: isReview, primary: false, branch: null, head: "review" },
+          ] },
+        branchChanges: { target: "origin/main", base: "base", head: isReview ? "review" : "base", limited: false,
+          files: isReview ? [{ path: "review.sql", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "review-sha" }] : [] },
+      });
+    },
+  };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <CodeReviewWorkspace api={api} outlineId="code-outline" outlineOpen={false} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+      externalModalRequest={{ kind: "worktreeChanges", worktree: { repoKey: main.repoKey, path: reviewedPath, view: "branch" }, nonce: 1 }}
+      onConsumeExternalModalRequest={consume} />
+  </QueryClientProvider>);
+  expect(await screen.findByRole("button", { name: /review\.sql.*Pending review/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Against origin\/main/ })).toHaveAttribute("aria-pressed", "true");
+  expect(switchWorktree).toHaveBeenCalledExactlyOnceWith(main.id, reviewedPath);
+  expect(consume).toHaveBeenCalledTimes(1);
+});
+
 it("hides the virtual Worktrees section when only the primary worktree exists", async () => {
   const main = { id: "single-wt", key: "single-wt", name: "solo", git: "ready", baseline: "head" } as const;
   renderWorkspace({
@@ -631,6 +679,8 @@ it("hides the virtual Worktrees section when only the primary worktree exists", 
   });
   await screen.findByLabelText(/Switch worktree · solo/);
   expect(screen.queryByRole("region", { name: "Worktrees" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Review status" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Next to review" })).toBeNull();
 });
 
 it("checks the full local diff of a partially staged file in the worktree view", async () => {

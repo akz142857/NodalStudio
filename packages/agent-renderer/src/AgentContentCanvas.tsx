@@ -98,6 +98,7 @@ export interface AgentContentCanvasProps {
   onRunInTerminal?: (command: string) => void;
   worktreePath?: string | null;
   allowRemoteImages?: boolean;
+  renderBlockedImage?: (image: { src: string; alt: string }) => ReactNode;
   headingPrefix?: string;
   generateHeadingIds?: boolean;
   enableCitations?: boolean;
@@ -259,6 +260,7 @@ interface InlineHandlers {
   tableLookup: TableLookup | null;
   renderIcon: (name: RendererIconName) => ReactNode;
   allowRemoteImages: boolean;
+  renderBlockedImage?: AgentContentCanvasProps["renderBlockedImage"];
   headingPrefix?: string;
   generateHeadingIds: boolean;
   enableCitations: boolean;
@@ -335,7 +337,8 @@ function renderInline(
                 />,
               );
             } else {
-              nodes.push(alt || rawUrl);
+              const replacement = handlers.renderBlockedImage?.({ src: remoteImg, alt });
+              nodes.push(<Fragment key={`${keyPrefix}-imgb-${tokenIndex++}`}>{replacement ?? (alt || rawUrl)}</Fragment>);
             }
             cursor = closeParen + 1;
             continue;
@@ -633,8 +636,8 @@ function renderInline(
         const attrs = imgMatch[1] ?? "";
         const rawSrc = readHtmlAttribute(attrs, "src") ?? "";
         const alt = readHtmlAttribute(attrs, "alt") ?? "";
-        const src = handlers.allowRemoteImages ? safeImageSrc(rawSrc) : undefined;
-        if (src) {
+        const src = safeImageSrc(rawSrc);
+        if (src && handlers.allowRemoteImages) {
           nodes.push(
             <img
               key={`${keyPrefix}-himg-${tokenIndex++}`}
@@ -645,8 +648,9 @@ function renderInline(
               className="agent-renderer-inline-img"
             />,
           );
-        } else if (alt) {
-          nodes.push(alt);
+        } else {
+          const replacement = src && handlers.renderBlockedImage?.({ src, alt });
+          nodes.push(<Fragment key={`${keyPrefix}-himg-${tokenIndex++}`}>{replacement ?? alt}</Fragment>);
         }
         cursor += imgMatch[0].length;
         continue;
@@ -999,9 +1003,11 @@ function renderBlock(
       );
     case "image":
       if (!handlers.allowRemoteImages && /^https?:\/\//i.test(block.src.trim())) {
+        const src = safeImageSrc(block.src);
+        const replacement = src && handlers.renderBlockedImage?.({ src, alt: block.alt });
         return (
           <p key={key} className="agent-renderer-p">
-            {block.alt || block.src}
+            {replacement ?? (block.alt || block.src)}
           </p>
         );
       }
@@ -1150,6 +1156,7 @@ export function AgentContentCanvas({
   onRunInTerminal,
   worktreePath,
   allowRemoteImages = true,
+  renderBlockedImage,
   headingPrefix,
   generateHeadingIds = false,
   enableCitations = true,
@@ -1169,6 +1176,7 @@ export function AgentContentCanvas({
       tableLookup,
       renderIcon,
       allowRemoteImages,
+      renderBlockedImage,
       headingPrefix,
       generateHeadingIds,
       enableCitations,
@@ -1183,6 +1191,7 @@ export function AgentContentCanvas({
       onLocateTable,
       onOpenFilePath,
       renderIcon,
+      renderBlockedImage,
       tableLookup,
       useNativeCheckboxes,
     ],

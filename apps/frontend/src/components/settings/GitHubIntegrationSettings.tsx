@@ -582,7 +582,7 @@ export function GitHubIntegrationSettings({
         description={t("settings.github.patDescription")}
       >
         <TextRow
-          label={t("settings.github.hostLabel")}
+          searchKey="settings.github.hostLabel" label={t("settings.github.hostLabel")}
           value={patHost}
           placeholder="github.com"
           onChange={setPatHost}
@@ -619,7 +619,7 @@ export function GitHubIntegrationSettings({
         description={t("settings.github.oauthDescription")}
       >
         <TextRow
-          label={t("settings.github.hostLabel")}
+          searchKey="settings.github.hostLabel" label={t("settings.github.hostLabel")}
           value={oauthHost}
           placeholder="github.com"
           onChange={setOauthHost}

@@ -2148,10 +2148,24 @@ fn parse_comment_item(entry: &Value, is_review_comment: bool) -> Option<GitHubCo
         .unwrap_or_default()
         .to_owned();
     let hidden = has_hidden_html_comments(&body);
-    let line = entry
-        .get("line")
-        .and_then(Value::as_u64)
-        .or_else(|| entry.get("original_line").and_then(Value::as_u64));
+    let current_line = entry.get("line").and_then(Value::as_u64);
+    let original_line = entry.get("original_line").and_then(Value::as_u64);
+    let line = current_line.or(original_line);
+    let diff_hunk = if is_review_comment {
+        entry
+            .get("diff_hunk")
+            .and_then(Value::as_str)
+            .filter(|hunk| !hunk.is_empty() && hunk.len() <= 64 * 1024)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let original_start_line = entry.get("original_start_line").and_then(Value::as_u64);
+    let start_line = if current_line.is_some() {
+        entry.get("start_line").and_then(Value::as_u64)
+    } else {
+        original_start_line
+    };
     Some(GitHubCommentItem {
         id,
         author: entry
@@ -2183,6 +2197,15 @@ fn parse_comment_item(entry: &Value, is_review_comment: bool) -> Option<GitHubCo
             .to_owned(),
         path: entry.get("path").and_then(Value::as_str).map(str::to_owned),
         line,
+        start_line,
+        original_line,
+        original_start_line,
+        side: entry.get("side").and_then(Value::as_str).map(str::to_owned),
+        start_side: entry
+            .get("start_side")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        diff_hunk,
         is_review_comment,
     })
 }
@@ -3339,7 +3362,7 @@ mod tests {
             (
                 "/repos/org/app/pulls/42/comments",
                 &per_100[..],
-                serde_json::json!([{"id": 101, "body": "Nit", "path": "src/lib.rs", "line": 12, "user": {"login": "bob"}, "created_at": "2026-12-06T03:02:00Z"}]),
+                serde_json::json!([{"id": 101, "body": "Nit", "path": "src/lib.rs", "line": 13, "start_line": 12, "side": "RIGHT", "start_side": "RIGHT", "diff_hunk": "@@ -12,1 +12,2 @@\n-old()\n+new()\n+render()", "user": {"login": "bob"}, "created_at": "2026-12-06T03:02:00Z"}]),
             ),
             (
                 "/repos/org/app/commits/abcdef12/check-runs",
@@ -3374,6 +3397,18 @@ mod tests {
             .unwrap();
         assert!(pr_detail.from_cache);
         assert_eq!(pr_detail.comments.len(), 2);
+        let comment = pr_detail
+            .comments
+            .iter()
+            .find(|comment| comment.is_review_comment)
+            .unwrap();
+        assert_eq!(
+            comment.diff_hunk.as_deref(),
+            Some("@@ -12,1 +12,2 @@\n-old()\n+new()\n+render()")
+        );
+        assert_eq!(comment.start_line, Some(12));
+        assert_eq!(comment.start_side.as_deref(), Some("RIGHT"));
+        assert_eq!(comment.side.as_deref(), Some("RIGHT"));
         assert_eq!(pr_detail.checks.len(), 1);
         assert_eq!(pr_detail.item.check_state.as_deref(), Some("success"));
     }

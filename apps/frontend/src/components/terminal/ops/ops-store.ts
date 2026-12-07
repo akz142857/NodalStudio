@@ -7,6 +7,7 @@ import type {
   SshHostProfile,
 } from "../../../platform/ops";
 import type { TerminalTabColor } from "../terminal-types";
+import { readPanelWidth, WORKSPACE_DETAIL_WIDTH, writePanelWidth } from "../../../design-system/workspace-layout";
 
 export type OpsFilter =
   | { kind: "all" }
@@ -14,30 +15,9 @@ export type OpsFilter =
   | { kind: "tag"; tagId: string };
 
 const SIDEBAR_WIDTH_KEY = "nodalstudio:terminal:ops-sidebar-width";
-export const OPS_SIDEBAR_DEFAULT_WIDTH = 322;
+export const OPS_SIDEBAR_DEFAULT_WIDTH = WORKSPACE_DETAIL_WIDTH;
 export const OPS_SIDEBAR_MIN_WIDTH = 216;
 export const OPS_SIDEBAR_MAX_WIDTH = 420;
-
-function loadSidebarWidth(): number {
-  try {
-    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
-    const parsed = raw ? Number(raw) : NaN;
-    if (Number.isFinite(parsed)) {
-      return Math.min(OPS_SIDEBAR_MAX_WIDTH, Math.max(OPS_SIDEBAR_MIN_WIDTH, Math.round(parsed)));
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return OPS_SIDEBAR_DEFAULT_WIDTH;
-}
-
-function saveSidebarWidth(width: number): void {
-  try {
-    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(Math.round(width)));
-  } catch {
-    // ignore storage errors
-  }
-}
 
 export interface OpsStoreState {
   loaded: boolean;
@@ -68,7 +48,7 @@ export function createOpsStore() {
     runtimes: {},
     filter: { kind: "all" },
     search: "",
-    sidebarWidth: loadSidebarWidth(),
+    sidebarWidth: readPanelWidth(SIDEBAR_WIDTH_KEY, OPS_SIDEBAR_DEFAULT_WIDTH, OPS_SIDEBAR_MIN_WIDTH, OPS_SIDEBAR_MAX_WIDTH),
     expandedHostIds: {},
 
     hydrate(snapshot) {
@@ -154,7 +134,7 @@ export function createOpsStore() {
         OPS_SIDEBAR_MAX_WIDTH,
         Math.max(OPS_SIDEBAR_MIN_WIDTH, Math.round(width)),
       );
-      saveSidebarWidth(clamped);
+      writePanelWidth(SIDEBAR_WIDTH_KEY, clamped);
       set({ sidebarWidth: clamped });
     },
 

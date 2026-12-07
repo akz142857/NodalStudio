@@ -1,3 +1,4 @@
+import { readPanelWidth, WORKSPACE_DETAIL_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -10,7 +11,7 @@ import {
   inspectCompareWorktreesDiff,
   inspectWorktreeBootstrapConfig,
   listAgentOrchestratorPlans,
-  listManagedWorktreeHygiene,
+  preserveManagedWorktreeHead,
   listenAgentCliTurnEvents,
   listenAgentOrchestratorEvents,
   prepareResumeAgentOrchestratorPlan,
@@ -51,6 +52,7 @@ import {
   type AgentTableRef,
 } from "./renderer";
 import { AgentTurnBubble } from "./sections/AgentTurnBubble";
+import { ActiveAgentRunProgress } from "./sections/AgentRunProgress";
 import { AgentRosterRowSnippet } from "./sections/AgentRosterRowSnippet";
 import {
   createAgentTurnsStore,
@@ -75,8 +77,10 @@ import {
   githubTaskSessionId,
   listAgentRoles,
   listAgentRuns,
+  listAgentTasks,
   saveAgentRole,
   saveAgentRun,
+  saveAgentTask,
 } from "../code-view/agents/agent-storage";
 import {
   AGENT_NATIVE_TOOLS,
@@ -88,6 +92,11 @@ import {
   type AgentWorkspaceDefaults,
   type GitHubExternalRef,
 } from "../code-view/agents/agent-types";
+import { githubDeleteManagedWorktreeRecord } from "../../platform/github";
+import {
+  buildManagedWorktreeItems, managedWorktreeHygieneKey, managedWorktreeLinksKey, useManagedWorktreeHygiene,
+  worktreePathKey, type ManagedWorktreeItem, type WorktreeInspectRequest,
+} from "./managed-worktree-items";
 import { useActiveTask } from "../github/ActiveTaskContext";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import {
@@ -341,6 +350,10 @@ export function AgentsWorkspace({
   contextDockId,
   contextDockOpen = true,
   setContextDockOpen,
+  managedWorktrees,
+  worktreeInspectRequest,
+  onConsumeWorktreeInspect,
+  onOpenWorktreeChanges,
   onOpenInTerminal,
   onOpenSqlInQuery,
   onRunInTerminal,
@@ -376,6 +389,10 @@ export function AgentsWorkspace({
   contextDockId?: string;
   contextDockOpen?: boolean;
   setContextDockOpen?: (open: boolean) => void;
+  managedWorktrees?: readonly ManagedWorktreeItem[];
+  worktreeInspectRequest?: WorktreeInspectRequest | null;
+  onConsumeWorktreeInspect?: (nonce: number) => void;
+  onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onOpenSqlInQuery?: (sql: string) => void;
@@ -393,8 +410,8 @@ export function AgentsWorkspace({
   const colorMode = useResolvedTheme();
   const queryClient = useQueryClient();
   const [sidebarView, setSidebarView] = useState<"projects" | "sessions">("sessions");
-  const [leftWidth, setLeftWidth] = useState(280);
-  const [dockWidth, setDockWidth] = useState(280);
+  const [leftWidth, setLeftWidth] = useState(() => readPanelWidth("nodalstudio:agents:sidebar-width", WORKSPACE_DETAIL_WIDTH, 220, 420));
+  const [dockWidth, setDockWidth] = useState(() => readPanelWidth("nodalstudio:agents:dock-width", 280, 220, 480));
   const [projectFilter, setProjectFilter] = useState("");
   const projectScrollTopRef = useRef(0);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
@@ -419,6 +436,9 @@ export function AgentsWorkspace({
   const [launchingCompare, setLaunchingCompare] = useState(false);
   const fetchedModelToolsRef = useRef<Set<AgentNativeTool>>(new Set());
   const [viewMode, setViewMode] = useState<"chat" | "terminal">("chat");
+  const [terminalToolbar, setTerminalToolbar] = useState<HTMLDivElement | null>(null);
+  const [worktreeActionPath, setWorktreeActionPath] = useState<string | null>(null);
+  const worktreeActionRef = useRef<string | null>(null);
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
@@ -446,7 +466,6 @@ export function AgentsWorkspace({
     saveLeadOrchestratorPrefs({ mode: orchestratorMode, autonomy: nextLevel });
   }, [orchestratorMode]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mission");
-  const [, setCliStatusBySession] = useState<Record<string, "starting" | "running" | "exited" | "error">>({});
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
   const chatStreamRef = useRef<HTMLDivElement>(null);
@@ -481,10 +500,20 @@ export function AgentsWorkspace({
   const loadSeqRef = useRef(0);
   const selectedSessionIdRef = useRef(selectedSessionId);
   const workspaceScopeKeyRef = useRef("");
+  const viewModeRef = useRef(viewMode);
+  const visibleRef = useRef(visible);
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
+
+  useEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
 
   useEffect(() => () => {
     window.clearTimeout(toastTimerRef.current);
@@ -633,13 +662,10 @@ export function AgentsWorkspace({
     codeReview && activeProject && activeProject.git !== "folder" && changesQuery.isPending,
   );
   const activeWorktreePath = waitingForWorktree ? null : (currentWorktreePath ?? savedProjectPath);
-  const worktreeHygieneQuery = useQuery({
-    queryKey: ["managed-worktree-hygiene", activeWorktreePath],
-    queryFn: () => listManagedWorktreeHygiene(activeWorktreePath ?? ""),
-    enabled: Boolean(activeWorktreePath && activeProject && activeProject.git !== "folder"),
-    staleTime: 30_000,
-    retry: false,
-  });
+  const worktreeHygieneQuery = useManagedWorktreeHygiene(
+    activeWorktreePath,
+    managedWorktrees === undefined && Boolean(activeProject && activeProject.git !== "folder"),
+  );
   const worktreeBootstrapQuery = useQuery({
     queryKey: ["worktree-bootstrap-config", activeWorktreePath],
     queryFn: () => inspectWorktreeBootstrapConfig(activeWorktreePath ?? ""),
@@ -648,6 +674,24 @@ export function AgentsWorkspace({
     retry: false,
   });
   const repoKey = resolveCodeProjectRepoKey(activeProject) ?? "global-workspace";
+  const pendingWorktreeInspect = worktreeInspectRequest?.repoKey === repoKey ? worktreeInspectRequest : null;
+  const worktreeItems = useMemo(() => managedWorktrees
+    ?? buildManagedWorktreeItems(worktreeHygieneQuery.data?.entries ?? [], repoKey),
+    [managedWorktrees, repoKey, worktreeHygieneQuery.data]);
+  const agentWorktreeAlerts = useMemo(() => {
+    const alerts = new Map<string, string[]>();
+    for (const { entry, agents } of worktreeItems) {
+      if (!entry.needsAttention) continue;
+      for (const agent of agents) alerts.set(agent.id, [...(alerts.get(agent.id) ?? []), entry.name]);
+    }
+    return alerts;
+  }, [worktreeItems]);
+  const inspectNonce = pendingWorktreeInspect?.nonce;
+  const [lastWorktreeInspectNonce, setLastWorktreeInspectNonce] = useState<number>();
+  if (inspectNonce !== undefined && inspectNonce !== lastWorktreeInspectNonce) {
+    setLastWorktreeInspectNonce(inspectNonce);
+    setInspectorTab("context");
+  }
   const activeCompareRunId = activeCompareRunEntry?.repoKey === repoKey ? activeCompareRunEntry.id : null;
   const setActiveCompareRunId = useCallback(
     (id: string | null) => {
@@ -705,18 +749,62 @@ export function AgentsWorkspace({
     }
     return map;
   }, [compareDiffsQuery.data]);
-  const handleCleanupManagedWorktree = useCallback(async (targetWorktreePath: string, force = false) => {
-    if (!activeWorktreePath) return;
+  const runWorktreeAction = async (path: string, action: () => Promise<string>) => {
+    if (worktreeActionRef.current) return;
+    worktreeActionRef.current = path;
+    setWorktreeActionPath(path);
     try {
-      await cleanupManagedWorktree(activeWorktreePath, targetWorktreePath, force);
-      showToast(t("agentsWorkspace.worktreeHygieneCleaned"), "ok");
-      void worktreeHygieneQuery.refetch();
-      void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
+      showToast(await action(), "ok");
     } catch (err) {
-      const parsed = parseAgentError(err);
-      showToast(parsed.message, "error");
+      showToast(parseAgentError(err).message, "error");
+    } finally {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey }),
+        queryClient.invalidateQueries({ queryKey: managedWorktreeLinksKey }),
+      ]);
+      worktreeActionRef.current = null;
+      setWorktreeActionPath(null);
     }
-  }, [activeWorktreePath, queryClient, showToast, t, worktreeHygieneQuery]);
+  };
+
+  function handleCleanupManagedWorktree(path: string, force = false) {
+    if (!activeWorktreePath || !activeProject) return;
+    void runWorktreeAction(path, async () => {
+      await cleanupManagedWorktree(activeWorktreePath, path, force);
+      const cleanedPathKey = worktreePathKey(path);
+      setSessionWorktreePathByKey((prev) => {
+        const prefix = `${repoKey}:`;
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith(prefix) && worktreePathKey(v) === cleanedPathKey) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
+      void queryClient.invalidateQueries({ queryKey: codeReviewKeys.changes(activeProject.id) });
+      await githubDeleteManagedWorktreeRecord(repoKey, path);
+      const tasks = await listAgentTasks(repoKey);
+      for (const task of tasks) {
+        if (task.deviceWorktreePath && worktreePathKey(task.deviceWorktreePath) === worktreePathKey(path)) {
+          await saveAgentTask({ ...task, deviceWorktreePath: null });
+        }
+      }
+      return t("agentsWorkspace.worktreeHygieneCleaned");
+    });
+  }
+
+  function handlePreserveManagedWorktree(path: string, head: string) {
+    if (!activeWorktreePath) return;
+    void runWorktreeAction(path, async () => {
+      const branch = await preserveManagedWorktreeHead(activeWorktreePath, path, head);
+      return t("agentsWorkspace.worktreeBranchSaved", { branch });
+    });
+  }
 
   const changedPaths = useMemo(
     () => (changesQuery.data?.files ?? []).map((f) => f.path),
@@ -729,7 +817,9 @@ export function AgentsWorkspace({
     },
     [repoKey],
   );
-  const projectName = activeProject?.name ?? t("agentsWorkspace.globalScope");
+  const projectName = savedProjects.find((project) => project.id === activeProject?.savedProjectId)?.name
+    ?? changesQuery.data?.git?.worktrees?.find((worktree) => worktree.primary)?.name
+    ?? activeProject?.name ?? t("agentsWorkspace.globalScope");
   const baseCommit = changesQuery.data?.git?.baseline ?? activeProject?.baseline ?? null;
   const targetCommit = changesQuery.data?.git?.head ?? activeProject?.baseline ?? null;
 
@@ -767,7 +857,18 @@ export function AgentsWorkspace({
         ]);
         if (!active || seq !== loadSeqRef.current) return;
         setSessions(roleList);
-        setRuns(runList);
+        setRuns((previous) => {
+          const liveRuns = turnsStore.getState().byRequestId;
+          const localRuns = new Map(previous.map((run) => [run.id, run]));
+          const records = new Set(runList.map((run) => run.id));
+          const pending = previous.filter((run) => run.repoKey === repoKey && !records.has(run.id)
+            && Object.values(liveRuns).some((turn) => turn.runId === run.id));
+          const history = runList.map((run) => {
+            const local = localRuns.get(run.id);
+            return run.status === "running" && local && local.status !== "running" ? local : run;
+          });
+          return [...history, ...pending];
+        });
         setCompareRuns(compareList);
         if (compareList.length > 0) {
           setSessionWorktreePathByKey((prev) => {
@@ -802,7 +903,7 @@ export function AgentsWorkspace({
       active = false;
       window.removeEventListener(AGENT_RECORDS_CHANGED_EVENT, onChange);
     };
-  }, [repoKey]);
+  }, [repoKey, turnsStore]);
 
   const repoKeyRef = useRef(repoKey);
   const baseCommitRef = useRef(baseCommit);
@@ -821,6 +922,7 @@ export function AgentsWorkspace({
     let unlisten: (() => void) | null = null;
     void listenAgentCliTurnEvents((ev) => {
       if (disposed) return;
+      turnsStore.getState().applyCliEvent(ev);
       if (ev.kind === "session" && ev.providerSessionId) {
         const sid = ev.providerSessionId;
         const current = turnsStore.getState().byRequestId[ev.requestId];
@@ -837,7 +939,6 @@ export function AgentsWorkspace({
         });
         return;
       }
-      turnsStore.getState().applyCliEvent(ev);
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -1124,48 +1225,10 @@ export function AgentsWorkspace({
     ? rawSessionGitHubTaskMeta
     : null;
   const activeDraft = draftBySession[activeSessionKey] ?? "";
-  const activeTerminalEntry = useMemo<MountedTerminalEntry | null>(() => {
-    if (!activeSessionWorktreePath) return null;
-    const sessionToolKey = `${activeSessionKey}:${activeTool}`;
-    return {
-      key: `${sessionToolKey}:${activeSessionWorktreePath}`,
-      repoKey,
-      sessionId: activeSession.id,
-      sessionKey: activeSessionKey,
-      sessionToolKey,
-      tool: activeTool,
-      runtime: activeRuntime,
-      cwd: activeSessionWorktreePath,
-    };
-  }, [activeRuntime, activeSession.id, activeSessionKey, activeSessionWorktreePath, activeTool, repoKey]);
-
-  const rememberTerminal = useCallback((entry: MountedTerminalEntry | null) => {
-    if (!entry) return;
-    setKeptTerminals((prev) => {
-      if (prev.some((item) => item.key === entry.key)) return prev;
-      const next = [...prev, entry];
-      return next.length > MAX_KEPT_TERMINALS ? next.slice(next.length - MAX_KEPT_TERMINALS) : next;
-    });
-  }, []);
-
   const switchViewMode = useCallback((nextMode: "chat" | "terminal") => {
-    if (viewMode === "terminal" || nextMode === "terminal") {
-      rememberTerminal(activeTerminalEntry);
-    }
     setCapabilityPickerOpen(false);
     setViewMode(nextMode);
-  }, [activeTerminalEntry, rememberTerminal, viewMode]);
-
-  const terminalsToRender = useMemo(() => {
-    if (
-      viewMode === "terminal"
-      && activeTerminalEntry
-      && !keptTerminals.some((item) => item.key === activeTerminalEntry.key)
-    ) {
-      return [...keptTerminals, activeTerminalEntry];
-    }
-    return keptTerminals;
-  }, [activeTerminalEntry, keptTerminals, viewMode]);
+  }, []);
 
   useEffect(() => {
     workspaceScopeKeyRef.current = workspaceScopeKey;
@@ -1193,6 +1256,10 @@ export function AgentsWorkspace({
   );
   const activeSessionLiveTurn = liveTurnForSession(activeSession.id);
   const isLiveActiveSession = activeSessionLiveTurn !== null;
+  const liveWorktreePath = useAgentTurns(turnsStore, (state) => {
+    const scope = findLiveTurnInMap(state.byRequestId, repoKey, activeSession.id)?.workspaceScopeKey;
+    return scope?.slice(repoKey.length + 1) || null;
+  });
 
   const latestRunBySessionId = useMemo(() => {
     const map = new Map<string, AgentRunRecord>();
@@ -1204,6 +1271,58 @@ export function AgentsWorkspace({
     }
     return map;
   }, [runs]);
+
+  const mountedActiveTerminal = keptTerminals.find((entry) => entry.repoKey === repoKey && entry.sessionId === activeSession.id);
+  const displayedWorktreePath = (viewMode === "terminal" ? mountedActiveTerminal?.cwd : null)
+    ?? liveWorktreePath
+    ?? activeSessionWorktreePath;
+  const sessionGitWorktree = displayedWorktreePath
+    ? changesQuery.data?.git?.worktrees?.find((worktree) => worktreePathKey(worktree.path) === worktreePathKey(displayedWorktreePath))
+    : null;
+  const sessionWorktreeName = activeProject?.git !== "folder" && displayedWorktreePath
+    ? sessionGitWorktree?.name ?? worktreePathKey(displayedWorktreePath).split("/").at(-1)
+    : null;
+  const sessionWorktreeHead = sessionGitWorktree?.head
+    ?? (displayedWorktreePath === activeWorktreePath ? targetCommit : null);
+  const terminalPreview = viewMode === "terminal" && (!mountedActiveTerminal || isLiveActiveSession);
+  const showTranscript = viewMode === "chat" || terminalPreview;
+
+  function openInteractiveTerminal() {
+    if (!terminal || !activeSessionWorktreePath || remoteAiBlocked || mountedActiveTerminal
+      || findLiveTurnInMap(turnsStore.getState().byRequestId, repoKey, activeSession.id)) return;
+
+    const sessionKey = `${repoKey}:${activeSessionWorktreePath}:${activeSession.id}`;
+    const sessionToolKey = `${sessionKey}:${activeTool}`;
+    const readOnlyReview = activeSessionGitHubTaskMeta?.interactionMode === "review"
+      || (activeSessionGitHubTaskMeta?.interactionMode !== "develop" && activeSession.externalRef?.kind === "pr"
+        && latestRunBySessionId.get(activeSession.id)?.cliSandbox === "plan_readonly");
+    const entry: MountedTerminalEntry = {
+      key: sessionToolKey,
+      repoKey,
+      sessionId: activeSession.id,
+      sessionKey,
+      sessionToolKey,
+      tool: activeTool,
+      runtime: readOnlyReview ? { ...activeRuntime, cliSandbox: "plan_readonly" } : activeRuntime,
+      cwd: activeSessionWorktreePath,
+    };
+    setKeptTerminals((prev) => {
+      if (prev.some((current) => current.repoKey === repoKey && current.sessionId === activeSession.id)
+        || prev.length >= MAX_KEPT_TERMINALS) return prev;
+      return [...prev, entry];
+    });
+  }
+
+  async function stopLiveTurn(requestId: string) {
+    try {
+      const accepted = await cancelAgentCliTurn(requestId);
+      if (!accepted && turnsStore.getState().byRequestId[requestId]) {
+        showToast(t("agentsWorkspace.progress.stopNotAccepted"), "error");
+      }
+    } catch (error) {
+      showToast(parseAgentError(error).message, "error");
+    }
+  }
 
   const filteredSessions = useMemo(() => {
     const q = rosterQuery.trim().toLowerCase();
@@ -1245,7 +1364,7 @@ export function AgentsWorkspace({
 
   // Snap chat canvas to the latest bottom message when entering/returning to Chat, switching sessions, or loading runs.
   useLayoutEffect(() => {
-    if (!visible || viewMode !== "chat") return;
+    if (!visible || !showTranscript) return;
     const snapToBottom = () => {
       const container = chatStreamRef.current;
       if (!container) return;
@@ -1254,7 +1373,7 @@ export function AgentsWorkspace({
     snapToBottom();
     const raf = window.requestAnimationFrame(snapToBottom);
     return () => window.cancelAnimationFrame(raf);
-  }, [activeSessionKey, sessionRuns.length, viewMode, visible]);
+  }, [activeSessionKey, sessionRuns.length, showTranscript, viewMode, visible]);
 
   const logicalDbName = useMemo(
     () => (snapshot ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType) : null),
@@ -1296,7 +1415,7 @@ export function AgentsWorkspace({
     [activePlan?.id, repoOrchestration.decisions],
   );
   const humanQuestions = useMemo(
-    () => repoOrchestration.decisions.filter((d) => d.kind === "human_question"),
+    () => repoOrchestration.decisions.filter((d) => d.kind === "human_question" && !d.resolved),
     [repoOrchestration.decisions],
   );
   const activeVerdict = activePlan ? repoOrchestration.verdictsByPlanId[activePlan.id] ?? null : null;
@@ -1360,6 +1479,14 @@ export function AgentsWorkspace({
   }, [orchestrationStore, repoKey, showToast, t]);
 
   const remoteAiBlocked = offlineMode || !remoteAiAllowed;
+  const terminalStatusHint = isLiveActiveSession
+    ? pendingPlanApproval || humanQuestions.length > 0
+      ? t("agentsWorkspace.progress.terminalDecision")
+      : t("agentsWorkspace.progress.terminalObserving", { tool: NATIVE_TOOL_LABELS[activeTool] })
+    : remoteAiBlocked ? (offlineMode ? t("settings.modelConnections.offlineWarning") : t("agentsWorkspace.remoteAiBlockedPolicy"))
+    : !terminal ? t("agentsWorkspace.terminalUnavailableHint")
+    : keptTerminals.length >= MAX_KEPT_TERMINALS ? t("agentsWorkspace.progress.terminalLimit")
+    : t("agentsWorkspace.progress.terminalReady", { tool: NATIVE_TOOL_LABELS[activeTool] });
   const dbContextAllowed = !remoteAiBlocked && databaseRemoteAiAllowed;
   const dbMcpAllowed = !remoteAiBlocked && (databaseProjectRemoteAiAllowed ?? databaseRemoteAiAllowed);
   const remoteAiBlockMessage = remoteAiBlocked
@@ -1713,7 +1840,6 @@ export function AgentsWorkspace({
   }
 
   async function handleChangeCapability(update: AgentCapabilityUpdate) {
-    if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
     await saveAgentRole({
       ...activeSession,
       mode: "native_agent",
@@ -1736,7 +1862,6 @@ export function AgentsWorkspace({
   }
 
   function handleSelectSession(sessionId: string) {
-    if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
     setEditingRole(null);
     setSelectedSessionId(sessionId);
     setUnreadSessionIds((prev) => {
@@ -1770,7 +1895,6 @@ export function AgentsWorkspace({
 
   async function handleSwitchEmptySessionEngine(nextTool: AgentNativeTool) {
     if (sessionRuns.length > 0 || activeSessionLiveTurn || !installedTools.includes(nextTool)) return;
-    if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
     const nextEffortStops = getEffortStopsForSelection(modelCatalogs, nextTool, null);
     const nextSupportsFast = supportsFastForSelection(modelCatalogs, nextTool, null);
     const clampedEffort = clampEffortForSelection(
@@ -1826,7 +1950,7 @@ export function AgentsWorkspace({
     const closedSessionKey = sessionScopeKey(sessionId);
     const closedScopePrefix = `${closedSessionKey}:`;
     updateSessionGitHubTaskMeta(closedSessionKey, null);
-    setKeptTerminals((prev) => prev.filter((item) => item.sessionId !== sessionId));
+    setKeptTerminals((prev) => prev.filter((item) => !(item.repoKey === repoKey && item.sessionId === sessionId)));
     setProviderSessionIdBySession((prev) => {
       let changed = false;
       const next: Record<string, string> = {};
@@ -1853,7 +1977,6 @@ export function AgentsWorkspace({
   function openAgentPass(role: AgentRoleRecord) {
     setCapabilityPickerOpen(false);
     if (role.id !== activeSession.id) {
-      if (viewMode === "terminal") rememberTerminal(activeTerminalEntry);
       setSelectedSessionId(role.id);
       setUnreadSessionIds((prev) => {
         if (!prev[role.id]) return prev;
@@ -1939,6 +2062,17 @@ export function AgentsWorkspace({
     }
     const cleanPrompt = params.userMessage.trim();
     if (!cleanPrompt || liveTurnForSession(params.session.id)) return;
+    if (keptTerminals.some((entry) => entry.repoKey === repoKey && entry.sessionId === params.session.id)) {
+      const scopedKey = `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
+      const activeScopedKey = sessionScopeKey(params.session.id);
+      setDraftBySession((prev) => ({
+        ...prev,
+        [scopedKey]: prev[scopedKey] || cleanPrompt,
+        ...(activeScopedKey !== scopedKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
+      }));
+      showToast(t("agentsWorkspace.progress.terminalOwns"), "error");
+      return;
+    }
 
     // Auto-title a brand-new unnamed agent from its first message (Apple Notes style)
     let activeRole = params.session;
@@ -1994,7 +2128,9 @@ Task: `
     const turnEffortStops = getEffortStopsForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model);
     const effectiveReasoningEffort = clampEffortForSelection(turnRuntime.reasoningEffort, turnEffortStops);
     const effectiveFastMode = supportsFastForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model) && turnRuntime.fastMode;
-    const effectiveCliSandbox = params.forceReadOnlySandbox || turnGitHubMeta?.interactionMode === "review"
+    const continuingReadOnlyReview = !turnGitHubMeta && activeRole.externalRef?.kind === "pr"
+      && latestRunBySessionId.get(activeRole.id)?.cliSandbox === "plan_readonly";
+    const effectiveCliSandbox = params.forceReadOnlySandbox || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
     const isLeadRole = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID);
@@ -2075,6 +2211,19 @@ Task: `
       toolsUsed: [],
       startedAtMs: turnStartedAtMs,
     });
+    setRuns((prev) => [...prev, initialRun]);
+    async function persistResult(run: AgentRunRecord) {
+      if (repoKeyRef.current === run.repoKey) {
+        setRuns((prev) => [...prev.filter((entry) => entry.id !== run.id), run]);
+      }
+      try {
+        await saveAgentRun(run);
+      } catch (error) {
+        if (parseAgentError(error).code !== "factory_reset") {
+          showToast(t("agentsWorkspace.progress.saveFailed"), "error");
+        }
+      }
+    }
     try {
       await saveAgentRun(initialRun);
 
@@ -2100,7 +2249,7 @@ Task: `
       const attachedDatabaseSourceId = (hasStaticDbContext || dynamicDbMcpEnabled) && snapshot?.sourceId
         ? snapshot.sourceId
         : null;
-      void queryClient.invalidateQueries({ queryKey: ["managed-worktree-hygiene"] });
+      void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
       const result = await runAgentCliTurn({
         requestId,
         tool: effectiveTurnTool,
@@ -2147,7 +2296,7 @@ Task: `
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       if (result.exitCode !== null && result.exitCode !== 0) {
         const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
-        await saveAgentRun({
+        await persistResult({
           ...initialRun,
           status: "failed",
           responseText: result.content || liveSnapshotAtEnd?.text || null,
@@ -2161,8 +2310,8 @@ Task: `
         if (!params.compareBaseCommit) {
           setDraftBySession((prev) => ({
             ...prev,
-            [scopedSessionKey]: cleanPrompt,
-            ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
+            [scopedSessionKey]: prev[scopedSessionKey] || cleanPrompt,
+            ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
           }));
           if (submittedBrowserEvidence.length > 0) {
             setPendingBrowserEvidence((prev) => (prev.length === 0 ? submittedBrowserEvidence : prev));
@@ -2171,7 +2320,7 @@ Task: `
         showToast(message, "error");
         return;
       }
-      await saveAgentRun({
+      await persistResult({
         ...initialRun,
         status: "completed",
         responseText: result.content,
@@ -2185,26 +2334,28 @@ Task: `
       }
     } catch (error) {
       const parsed = parseAgentError(error);
-      if (parsed.code === "factory_reset") return;
+      if (parsed.code === "factory_reset") {
+        setRuns((prev) => prev.filter((entry) => entry.id !== initialRun.id));
+        return;
+      }
       const liveSnapshotOnErr = turnsStore.getState().byRequestId[requestId];
       const capturedThinking = (liveSnapshotOnErr?.thinkingText ?? "").trim() || null;
       const capturedTools = liveSnapshotOnErr?.toolsUsed ?? [];
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
-      try {
-        await saveAgentRun({
-          ...initialRun,
-          status: parsed.code === "cancelled" ? "cancelled" : "failed",
-          responseText: liveSnapshotOnErr?.text || null,
-          thinkingText: capturedThinking,
-          toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
-          durationMs,
-          errorCode: parsed.code,
-          errorMessage: parsed.message,
-          completedAt: new Date().toISOString(),
-        });
-      } catch {
-        // Persistence errors must not prevent finally cleanup or draft recovery.
-      }
+      const errorMessage = /conversation is open in another app|thread (?:is )?(?:already open|locked)/i.test(parsed.message)
+        ? t("agentsWorkspace.progress.sessionLocked")
+        : parsed.message;
+      await persistResult({
+        ...initialRun,
+        status: parsed.code === "cancelled" ? "cancelled" : "failed",
+        responseText: liveSnapshotOnErr?.text || null,
+        thinkingText: capturedThinking,
+        toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+        durationMs,
+        errorCode: parsed.code,
+        errorMessage,
+        completedAt: new Date().toISOString(),
+      });
       // Compare prompts are already saved in the board.
       if (!params.compareBaseCommit) {
         if (submittedBrowserEvidence.length > 0) {
@@ -2212,15 +2363,15 @@ Task: `
         }
         setDraftBySession((prev) => ({
           ...prev,
-          [scopedSessionKey]: cleanPrompt,
-          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
+          [scopedSessionKey]: prev[scopedSessionKey] || cleanPrompt,
+          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
         }));
       }
-      showToast(parsed.message, "error");
+      showToast(errorMessage, "error");
     } finally {
       activeLeadRunsRef.current.delete(runId);
       turnsStore.getState().finishTurn(requestId);
-      void queryClient.invalidateQueries({ queryKey: ["managed-worktree-hygiene"] });
+      void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
       void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
       window.clearTimeout(scrollTimerRef.current);
       scrollTimerRef.current = window.setTimeout(() => {
@@ -2238,7 +2389,7 @@ Task: `
     executeStreamingTurnRef.current = executeStreamingTurn;
   });
 
-  const handleLaunchCompare = useCallback(async (request: AgentCompareLaunchRequest): Promise<string | null> => {
+  async function handleLaunchCompare(request: AgentCompareLaunchRequest): Promise<string | null> {
     if (launchingCompare) return null;
     if (!activeWorktreePath || !activeProject || activeProject.git === "folder") {
       return t("agentsWorkspace.selectProjectTitle");
@@ -2365,25 +2516,7 @@ Task: `
       setLaunchingCompare(false);
     }
     return null;
-  }, [
-    activeProject,
-    activeWorktreePath,
-    compareAgents,
-    defaultNativeTool,
-    launchingCompare,
-    modelCatalogs,
-    remoteAiBlockMessage,
-    remoteAiBlocked,
-    repoKey,
-    setActiveCompareRunId,
-    setCompareModalOpen,
-    showToast,
-    t,
-    targetCommit,
-    workspaceDefaults,
-    workspaceScopeKey,
-    worktreeHygieneQuery,
-  ]);
+  }
 
   const handleReviewCompareCandidateInCode = useCallback(async (candidate: CompareCandidateSlot) => {
     if (!activeProject || !codeReview?.switchWorktree) {
@@ -2592,6 +2725,7 @@ Task: `
     handleOrchestratorDecision,
     handleQuickCreateAgent,
     executeStreamingTurn,
+    stopLiveTurn,
     effectiveSessions,
     onSwitchToAgentsMode,
   });
@@ -2601,6 +2735,7 @@ Task: `
       handleOrchestratorDecision,
       handleQuickCreateAgent,
       executeStreamingTurn,
+      stopLiveTurn,
       effectiveSessions,
       onSwitchToAgentsMode,
     };
@@ -2614,7 +2749,7 @@ Task: `
         presenceActionsRef.current.onSwitchToAgentsMode?.();
       },
       cancelTurn: (requestId) => {
-        void cancelAgentCliTurn(requestId);
+        void presenceActionsRef.current.stopLiveTurn(requestId);
       },
       resolveDecision: (decisionId, approved, answer) => {
         void presenceActionsRef.current.handleOrchestratorDecision(decisionId, approved, answer);
@@ -2645,17 +2780,10 @@ Task: `
     const interruptedPlanCount = Object.values(repoOrchestration.plansById).filter(
       (p) => p.status === "interrupted",
     ).length;
-    const activeTurnMap = new Map<string, { requestId: string; prompt: string }>();
+    const activeTurnMap = new Map<string, LiveTurnStream>();
     for (const turn of Object.values(turnsStore.getState().byRequestId)) {
       if (turn.repoKey === repoKey) {
-        activeTurnMap.set(turn.sessionId, { requestId: turn.requestId, prompt: turn.prompt });
-      }
-    }
-
-    const latestRunByRole = new Map<string, AgentRunRecord>();
-    for (const run of runs) {
-      if (!latestRunByRole.has(run.roleId)) {
-        latestRunByRole.set(run.roleId, run);
+        activeTurnMap.set(turn.sessionId, turn);
       }
     }
 
@@ -2679,7 +2807,7 @@ Task: `
       const avatar = resolveAgentIdentity(session);
       const resolved = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
       const live = activeTurnMap.get(session.id);
-      const latestRun = latestRunByRole.get(session.id);
+      const latestRun = latestRunBySessionId.get(session.id);
       const isLeadRole = Boolean(session.isLead || session.id === LEAD_AGENT_ID);
       const isUnread = Boolean(unreadSessionIds[session.id]);
       const isFailed = !live && latestRun?.status === "failed";
@@ -2719,6 +2847,9 @@ Task: `
         status,
         statusSnippet,
         activeRequestId: live?.requestId ?? null,
+        worktreePath: (live?.workspaceScopeKey.startsWith(`${repoKey}:`)
+          ? live.workspaceScopeKey.slice(repoKey.length + 1) : null)
+          || sessionWorktreePathByKey[`${repoKey}:${session.id}`] || null,
       };
     });
 
@@ -2732,7 +2863,6 @@ Task: `
       unreadCount: sortedMembers.filter((m) => m.status === "unread").length,
       errorCount: sortedMembers.filter((m) => m.status === "error").length,
       interruptedPlanCount,
-      hygieneWarningCount: worktreeHygieneQuery.data?.warningCount ?? 0,
     });
   }, [
     activeSession.id,
@@ -2744,13 +2874,13 @@ Task: `
     repoOrchestration.decisions,
     repoOrchestration.plansById,
     runningBySessionKey,
-    runs,
+    latestRunBySessionId,
     t,
     turnsStore,
     unreadSessionIds,
     workspaceDefaults,
     workspaceScopeKey,
-    worktreeHygieneQuery.data?.warningCount,
+    sessionWorktreePathByKey,
   ]);
 
   const handleToggleForwardMenu = useCallback((replyText: string, anchor: HTMLButtonElement) => {
@@ -2797,10 +2927,13 @@ Task: `
   }).trim(), [changedPaths, compiledDbContext.markdown, includeChangedSummary]);
 
   function handleInjectIntoTerminal() {
-    if (!compiledContextPayload) return;
+    if (!compiledContextPayload || !mountedActiveTerminal || isLiveActiveSession) return;
     const seq = injectSeqRef.current + 1;
     injectSeqRef.current = seq;
-    setInjectBySession((prev) => ({ ...prev, [activeSessionKey]: { seq, text: compiledContextPayload } }));
+    setInjectBySession((prev) => ({
+      ...prev,
+      [mountedActiveTerminal.sessionKey]: { seq, text: compiledContextPayload },
+    }));
     handleCopy(compiledContextPayload, t("agentsWorkspace.injectedContext"));
   }
 
@@ -2933,7 +3066,7 @@ Task: `
               <header className="code-review-header">
                 {library ? (
                   <CodeProjectSwitcher
-                    name={activeProject?.name ?? t("agentsWorkspace.selectProjectShort")}
+                    name={activeProject ? projectName : t("agentsWorkspace.selectProjectShort")}
                     currentId={activeProject?.savedProjectId ?? null}
                     projects={savedProjects}
                     busy={projectBusy}
@@ -3058,6 +3191,13 @@ Task: `
                             <span className="agents-workspace-roster-content">
                               <span className="agents-workspace-roster-top">
                                 <span className="agents-workspace-roster-title">{session.label}</span>
+                                {agentWorktreeAlerts.has(session.id) && (
+                                  <span className="agents-worktree-roster-indicator"
+                                    title={agentWorktreeAlerts.get(session.id)?.join(", ")}>
+                                    <ActionIcon name="warning" />
+                                    <span className="visually-hidden">{t("agentsWorkspace.worktreeNeedsInspection")}</span>
+                                  </span>
+                                )}
                                 <span className="agents-workspace-roster-tool">{NATIVE_TOOL_SHORT_LABELS[tool]}</span>
                               </span>
                               <AgentRosterRowSnippet
@@ -3109,7 +3249,7 @@ Task: `
             width={leftWidth}
             minWidth={220}
             maxWidth={420}
-            onResize={setLeftWidth}
+            onResize={(width) => { writePanelWidth("nodalstudio:agents:sidebar-width", width); setLeftWidth(width); }}
             onToggle={() => setSidebarOpen?.(false)}
           />
         )}
@@ -3141,14 +3281,14 @@ Task: `
               <ActionIcon name="chevronDown" />
             </button>}
             <span className="agents-workspace-toolbar-context">
-              {projectName}
-              {targetCommit ? ` · ${targetCommit.slice(0, 8)}` : ""}
+              {sessionWorktreeName ? t("agentsWorkspace.worktreeToolbarContext", { name: sessionWorktreeName }) : projectName}
+              {sessionWorktreeHead ? ` · ${sessionWorktreeHead.slice(0, 8)}` : ""}
               {logicalDbName ? ` · ${logicalDbName}` : ""}
             </span>
           </div>
 
           <div className="agents-workspace-toolbar-actions">
-            {hasActiveAgent && (!activeWorktreePath || viewMode === "terminal") && (
+            {hasActiveAgent && (!activeWorktreePath || (viewMode === "terminal" && !mountedActiveTerminal && !isLiveActiveSession)) && (
               <AgentCapabilityPicker
                 open={(!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
                 onOpenChange={(nextOpen) => {
@@ -3167,6 +3307,14 @@ Task: `
                 placement="down"
               />
             )}
+            {mountedActiveTerminal && viewMode === "chat" && (
+              <span id={`${contextDockId ?? "agents"}-terminal-status`} role="status"
+                className="agents-terminal-open-status" title={t("agentsWorkspace.progress.terminalDraftHint")}>
+                <ActionIcon name="terminal" />
+                {t("agentsWorkspace.progress.terminalOpenStatus")}
+              </span>
+            )}
+            <div className="agents-terminal-toolbar" ref={setTerminalToolbar} />
             {hasActiveAgent && <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
               <button
                 type="button"
@@ -3180,6 +3328,7 @@ Task: `
                 type="button"
                 role="tab"
                 aria-selected={viewMode === "terminal"}
+                aria-describedby={mountedActiveTerminal && viewMode === "chat" ? `${contextDockId ?? "agents"}-terminal-status` : undefined}
                 onClick={() => switchViewMode("terminal")}
               >
                 {t("agentsWorkspace.viewModeTerminal")}
@@ -3298,8 +3447,32 @@ Task: `
           ) : (
             <>
               {/* Streaming Apple-Native Chat Mode (kept mounted while hidden to preserve DOM & scroll state) */}
-              <div className="agents-chat-studio" hidden={viewMode !== "chat"}>
-                {activeCompareRun && (
+              <div className="agents-chat-studio" hidden={!showTranscript}>
+                {terminalPreview && (
+                  <div className="agents-terminal-activity-bar">
+                    <div>
+                      <strong>{t("agentsWorkspace.progress.terminalActivityTitle")}</strong>
+                      <span>{terminalStatusHint}</span>
+                    </div>
+                    {activeSessionLiveTurn ? (
+                      <div className="agents-terminal-activity-actions">
+                        <Button variant="ghost" size="small" onClick={() => switchViewMode("chat")}>
+                          {t("agentsWorkspace.progress.backToChat")}
+                        </Button>
+                        <Button variant="danger" size="small" onClick={() => void stopLiveTurn(activeSessionLiveTurn.requestId)}>
+                          {t("agentsWorkspace.stopRun")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button size="small" disabled={!terminal || !activeSessionWorktreePath || remoteAiBlocked
+                        || keptTerminals.length >= MAX_KEPT_TERMINALS} onClick={openInteractiveTerminal}>
+                        {t("agentsWorkspace.progress.openInteractive")}
+                      </Button>
+                    )}
+                  </div>
+                )}
+                <ActiveAgentRunProgress store={turnsStore} repoKey={repoKey} sessionId={activeSession.id} toolLabels={NATIVE_TOOL_LABELS} />
+                {viewMode === "chat" && activeCompareRun && (
                   <AgentComparePanel
                     key={activeCompareRun.id}
                     compareRun={activeCompareRun}
@@ -3319,7 +3492,7 @@ Task: `
                     onRefreshDiff={() => { void compareDiffsQuery.refetch(); }}
                     onSelectSession={(sessionId) => handleSelectSession(sessionId)}
                     onCopy={(text) => handleCopy(text)}
-                    onStopCandidate={(requestId) => void cancelAgentCliTurn(requestId)}
+                    onStopCandidate={(requestId) => void stopLiveTurn(requestId)}
                     onReviewInCode={
                       onOpenCodeMode
                         ? (candidate) => void handleReviewCompareCandidateInCode(candidate)
@@ -3339,6 +3512,7 @@ Task: `
                     <div className="agents-chat-stream-body">
                       <div className="agents-chat-stream-inner">
                         {sessionRuns.length === 0 && !isLiveActiveSession ? (
+                          terminalPreview ? null :
                         <div className="agents-chat-hero">
                           <button
                             type="button"
@@ -3422,7 +3596,6 @@ Task: `
                               repoKey={repoKey}
                               sessionId={activeSession.id}
                               turnsStore={turnsStore}
-                              toolLabels={NATIVE_TOOL_LABELS}
                               knownTables={knownTables}
                               activeWorktreePath={activeWorktreePath}
                               forwardMenuReplyText={forwardMenu?.replyText ?? null}
@@ -3432,6 +3605,18 @@ Task: `
                               onOpenSqlInQuery={onOpenSqlInQuery}
                               onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
                               onToggleForwardMenu={handleToggleForwardMenu}
+                              onEditFailedPrompt={
+                                (run.status === "failed" || run.status === "cancelled")
+                                && run === sessionRuns.at(-1)
+                                && !isLiveActiveSession
+                                && !mountedActiveTerminal
+                                  ? () => {
+                                    switchViewMode("chat");
+                                    setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: prev[activeSessionKey] || run.prompt }));
+                                    setComposerFocusTick((tick) => tick + 1);
+                                  }
+                                  : undefined
+                              }
                             />
                           ))}
                           {isLeadActiveSession && (
@@ -3453,7 +3638,7 @@ Task: `
                     </div>
 
                     {/* Docked Apple Composer (shares scroll container width for exact edge alignment) */}
-                    <div className="agents-chat-composer-wrap">
+                    <div className="agents-chat-composer-wrap" hidden={viewMode !== "chat"}>
                       <OrchestratorDecisionDock
                         plan={activePlan}
                         toolLabels={NATIVE_TOOL_LABELS}
@@ -3632,7 +3817,10 @@ Task: `
                         className="agents-chat-input"
                         rows={1}
                         value={activeDraft}
-                        placeholder={t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                        placeholder={mountedActiveTerminal
+                          ? t("agentsWorkspace.progress.terminalDraftHint")
+                          : t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                        title={mountedActiveTerminal ? t("agentsWorkspace.progress.terminalDraftHint") : undefined}
                         onChange={(e) => {
                           const value = e.currentTarget.value;
                           setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: value }));
@@ -3647,7 +3835,7 @@ Task: `
                           if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
                             const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
-                            if ((activeDraft.trim() || activeQuote) && !activeSessionLiveTurn && !remoteAiBlocked) {
+                            if ((activeDraft.trim() || activeQuote) && !activeSessionLiveTurn && !mountedActiveTerminal && !remoteAiBlocked) {
                               const userMessage = activeQuote
                                 ? buildForwardedQuotePrompt({
                                   instruction: activeDraft.trim() || t("agentsWorkspace.forwardPromptLead", {
@@ -3738,7 +3926,7 @@ Task: `
                               type="button"
                               variant="danger"
                               size="small"
-                              onClick={() => void cancelAgentCliTurn(activeSessionLiveTurn.requestId)}
+                              onClick={() => void stopLiveTurn(activeSessionLiveTurn.requestId)}
                             >
                               {t("agentsWorkspace.stopRun")}
                             </Button>
@@ -3749,7 +3937,7 @@ Task: `
                               size="small"
                               disabled={
                                 remoteAiBlocked
-                                || Boolean(activeSessionLiveTurn)
+                                || Boolean(activeSessionLiveTurn || mountedActiveTerminal)
                                 || (!activeDraft.trim() && !forwardedQuoteBySession[activeSessionKey])
                               }
                               onClick={() => {
@@ -3784,15 +3972,8 @@ Task: `
               </div>
 
               {/* Embedded Live Terminal Mode (lazy-mounted & kept alive across Chat <-> Terminal and agent switches) */}
-              {terminalsToRender.map((entry) => {
-                const isActiveTerminal = visible && viewMode === "terminal" && activeTerminalEntry?.key === entry.key;
-                const session = entry.repoKey === repoKey
-                  ? effectiveSessions.find((candidate) => candidate.id === entry.sessionId)
-                  : undefined;
-                if (entry.repoKey === repoKey && !session) return null;
-                const terminalRuntime = session
-                  ? resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool)
-                  : entry.runtime;
+              {keptTerminals.map((entry) => {
+                const isActiveTerminal = visible && viewMode === "terminal" && !terminalPreview && mountedActiveTerminal?.key === entry.key;
                 return (
                   <AgentSessionTerminal
                     key={entry.key}
@@ -3800,19 +3981,33 @@ Task: `
                     tool={entry.tool}
                     cwd={entry.cwd}
                     visible={isActiveTerminal}
+                    toolbar={terminalToolbar}
                     offlineMode={offlineMode}
                     remoteAiAllowed={remoteAiAllowed}
                     settings={terminalSettings}
                     colorMode={colorMode}
                     codeNavigation={codeNavigation}
                     providerSessionId={providerSessionIdBySession[entry.sessionToolKey] ?? null}
-                    runtime={terminalRuntime}
+                    runtime={entry.runtime}
                     pendingInject={injectBySession[entry.sessionKey] ?? null}
                     canInjectContext={Boolean(compiledContextPayload)}
                     onInjectContext={handleInjectIntoTerminal}
-                    onStatusChange={(nextStatus) =>
-                      setCliStatusBySession((prev) => ({ ...prev, [entry.sessionKey]: nextStatus }))
-                    }
+                    onStatusChange={(status) => {
+                      if (status !== "starting") void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+                    }}
+                    onClose={() => {
+                      void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+                      setKeptTerminals((prev) => prev.filter((current) => current.key !== entry.key));
+                      if (
+                        visibleRef.current
+                        && viewModeRef.current === "terminal"
+                        && repoKeyRef.current === entry.repoKey
+                        && selectedSessionIdRef.current === entry.sessionId
+                      ) {
+                        switchViewMode("chat");
+                        requestAnimationFrame(() => composerRef.current?.focus());
+                      }
+                    }}
                     onCopyFallback={(cmd) => handleCopy(cmd, t("codeReview.copied"))}
                   />
                 );
@@ -3831,7 +4026,7 @@ Task: `
             width={dockWidth}
             minWidth={220}
             maxWidth={480}
-            onResize={setDockWidth}
+            onResize={(width) => { writePanelWidth("nodalstudio:agents:dock-width", width); setDockWidth(width); }}
             onToggle={() => setContextDockOpen?.(false)}
           />
           <AgentRightInspector
@@ -3881,7 +4076,7 @@ Task: `
             artifacts={sessionArtifacts}
             viewMode={viewMode}
             hasMountedContext={Boolean(compiledContextPayload)}
-            onInjectIntoTerminal={activeWorktreePath ? handleInjectIntoTerminal : undefined}
+            onInjectIntoTerminal={mountedActiveTerminal && !isLiveActiveSession ? handleInjectIntoTerminal : undefined}
             onCopyContext={compiledContextPayload ? () => handleCopy(compiledContextPayload, t("codeReview.copied")) : undefined}
             onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
             onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
@@ -3892,7 +4087,21 @@ Task: `
             onOpenDatabaseMode={onOpenDatabaseMode}
             onOpenCodeMode={onOpenCodeMode}
             onRefreshChanges={activeProject ? () => { void changesQuery.refetch(); } : undefined}
-            worktreeHygiene={worktreeHygieneQuery.data ?? null}
+            managedWorktrees={worktreeItems}
+            worktreeInspectRequest={pendingWorktreeInspect}
+            onConsumeWorktreeInspect={onConsumeWorktreeInspect}
+            worktreeActionPath={worktreeActionPath}
+            onOpenWorktreeChanges={onOpenWorktreeChanges}
+            onPreserveWorktreeHead={handlePreserveManagedWorktree}
+            linkedAgentIds={effectiveSessions.map((session) => session.id)}
+            onOpenLinkedWorktreeAgent={(id) => {
+              if (!effectiveSessions.some((session) => session.id === id)) return;
+              setSidebarOpen?.(true);
+              setSidebarView("sessions");
+              setRosterQuery("");
+              switchViewMode("chat");
+              handleSelectSession(id);
+            }}
             worktreeBootstrapConfig={worktreeBootstrapQuery.data ?? null}
             activeCompareRunCount={compareRuns.length}
             onOpenCompareBoard={compareRuns.length > 0 ? () => {
@@ -3900,7 +4109,8 @@ Task: `
               setActiveCompareRunId(compareRuns[0].id);
             } : undefined}
             onRefreshWorktreeHygiene={() => {
-              void worktreeHygieneQuery.refetch();
+              void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+              void queryClient.invalidateQueries({ queryKey: managedWorktreeLinksKey });
               void worktreeBootstrapQuery.refetch();
             }}
             onCleanupManagedWorktree={(wtPath, force) => void handleCleanupManagedWorktree(wtPath, force)}

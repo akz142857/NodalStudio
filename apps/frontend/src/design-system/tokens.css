@@ -21,6 +21,21 @@
   --ds-text-hero: 3.231rem;
   /* Glyphs inside fixed-size count/status badges; everything else stays at caption or larger. */
   --ds-text-badge: 9px;
+  --ds-activity-width: 40px;
+  --ds-activity-button-size: 32px;
+  --ds-activity-icon-size: 18px;
+  --ds-activity-icon-stroke: 1.5;
+  --ds-activity-selected: color-mix(in srgb, var(--ds-text) 8%, var(--ds-window));
+  --ds-workspace-toolbar-padding: 6px;
+  --ds-workspace-toolbar-height: max(36px, 2.77rem);
+  --ds-workspace-toolbar-gap: var(--ds-space-1);
+  --ds-menu-padding: 5px;
+  --ds-menu-row-height: 25px;
+  --ds-menu-row-padding: 3px 9px;
+  --ds-menu-edge: color-mix(in srgb, var(--ds-text) 12%, var(--ds-border));
+  --ds-menu-fill: var(--ds-surface);
+  --ds-menu-filter: none;
+  --ds-menu-focus-outline: none;
   /* Canvas text lives inside zoomed nodes whose geometry is laid out in px, so it
      stays in px and scales with canvas zoom instead of the UI font size. */
   --ds-canvas-text-xs: 8px;
@@ -369,6 +384,8 @@
 :root[data-density="compact"] { --ds-row-height: 44px; }
 @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
   :root {
+    --ds-menu-fill: color-mix(in srgb, var(--ds-surface) 90%, transparent);
+    --ds-menu-filter: blur(24px) saturate(180%);
     --ds-glass-fill: linear-gradient(to bottom, color-mix(in srgb, var(--ds-text) 6%, transparent), transparent),
       color-mix(in srgb, var(--ds-sidebar) 88%, transparent);
     --ds-glass-edge: color-mix(in srgb, var(--ds-text) 17%, var(--ds-border));
@@ -377,6 +394,8 @@
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
   :root {
+    --ds-menu-fill: var(--ds-surface);
+    --ds-menu-filter: none;
     --ds-glass-fill: var(--ds-sidebar);
     --ds-glass-edge: var(--ds-border);
     --ds-glass-filter: none;
@@ -425,7 +444,7 @@
   }
 }
 @media (forced-colors: active) {
-  :root { --ds-list-focus-outline: var(--ds-focus-ring); }
+  :root { --ds-list-focus-outline: var(--ds-focus-ring); --ds-menu-focus-outline: 2px solid Highlight; }
   :root[data-theme], :root:not([data-theme]) { --ds-focus-color: Highlight; }
   :root[data-theme], :root:not([data-theme]) { --ds-chart-mark: CanvasText; --ds-chart-highlight: CanvasText; }
 }

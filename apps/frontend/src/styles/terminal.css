@@ -1,6 +1,6 @@
 /* Integrated Terminal workspace: Ops Activity Rail + SSH Sidebar + tab bar, split panes, xterm host. */
 .terminal-workspace {
-  --terminal-header-height: max(36px, 2.77rem);
+  --terminal-header-height: var(--ds-workspace-toolbar-height);
 
   display: flex;
   flex-direction: row;
@@ -457,16 +457,6 @@
   max-width: min(280px, calc(var(--ds-viewport-width) - 16px));
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 5px;
-  border: 1px solid color-mix(in srgb, var(--ds-text) 12%, var(--ds-border));
-  border-radius: var(--ds-radius-group);
-  background: color-mix(in srgb, var(--ds-surface) 90%, transparent);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: var(--ds-shadow-popover);
-  color: var(--ds-text);
-  font-size: var(--ds-text-body);
-  line-height: 1.35;
   outline: none;
 }
 
@@ -479,8 +469,8 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 25px;
-  padding: 3px 9px;
+  min-height: var(--ds-menu-row-height);
+  padding: var(--ds-menu-row-padding);
   border: 0;
   border-radius: var(--ds-radius-control);
   background: transparent;
@@ -495,7 +485,7 @@
 .terminal-menu-item:focus-visible:not(:disabled) {
   color: var(--ds-on-accent);
   background: var(--ds-accent-fill);
-  outline: none;
+  outline: var(--ds-menu-focus-outline);
 }
 
 .terminal-menu-item:hover:not(:disabled) :is(.terminal-menu-leading, .terminal-menu-trailing, .terminal-menu-shortcut),
@@ -1238,10 +1228,9 @@
 
 /* Ops Activity Rail (unified with Code mode .code-review-activity) */
 .ops-activity-rail {
-  --ops-activity-width: 40px;
   position: relative;
   z-index: 20;
-  width: var(--ops-activity-width);
+  width: var(--ds-activity-width);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1271,12 +1260,12 @@
   background: var(--ds-separator);
 }
 
-.ops-rail-button {
+.ops-activity-rail .ops-rail-button {
   position: relative;
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: var(--ds-activity-button-size);
+  height: var(--ds-activity-button-size);
   min-width: 0;
   min-height: 0;
   padding: 0;
@@ -1292,36 +1281,40 @@
     opacity var(--ds-motion-fast) ease;
 }
 
-.ops-rail-button > svg {
-  width: 18px;
-  height: 18px;
-  stroke-width: 1.5;
+.ops-activity-rail .ops-rail-button::before {
+  inset: 0;
+  border-radius: var(--ds-radius-pill);
 }
 
-.ops-rail-button:hover {
+.ops-rail-button > svg {
+  width: var(--ds-activity-icon-size);
+  height: var(--ds-activity-icon-size);
+  stroke-width: var(--ds-activity-icon-stroke);
+}
+
+.ops-activity-rail .ops-rail-button:hover {
   background: var(--ds-hover);
   color: var(--ds-text);
 }
 
-.ops-rail-button:focus-visible {
-  outline: var(--ds-soft-focus-ring);
-  outline-offset: var(--ds-focus-inset);
+.ops-activity-rail .ops-rail-button:is(:hover, :active, [aria-pressed="true"])::before {
+  background: transparent;
 }
 
-.ops-rail-button[aria-pressed="true"] {
-  --ds-icon-cutout: color-mix(in srgb, var(--ds-text) 8%, var(--ds-window));
+.ops-activity-rail .ops-rail-button[aria-pressed="true"] {
+  --ds-icon-cutout: var(--ds-activity-selected);
   background: var(--ds-icon-cutout);
   color: var(--ds-text);
 }
 
 @media (forced-colors: active) {
-  .ops-rail-button[aria-pressed="true"] {
+  .ops-activity-rail .ops-rail-button[aria-pressed="true"] {
     outline: 1px solid Highlight;
     outline-offset: -2px;
   }
 }
 
-.ops-rail-button[data-has-active] {
+.ops-activity-rail .ops-rail-button[data-has-active] {
   color: var(--ds-positive);
 }
 
@@ -1385,32 +1378,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Apple-style floating hover tooltip (mirrors Code mode rail tooltip) */
-.ops-rail-tooltip {
-  position: absolute;
-  left: calc(100% + 7px);
-  top: 50%;
-  transform: translateY(-50%) translateX(-2px);
-  z-index: var(--ds-layer-tooltip);
-  padding: 5px 10px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-menu);
-  background: var(--ds-control);
-  color: var(--ds-text);
-  box-shadow: var(--ds-shadow-popover);
-  font-size: var(--ds-text-caption);
-  font-weight: var(--ds-weight-medium);
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--ds-motion-fast) ease, transform var(--ds-motion-fast) ease;
-}
-
-.ops-rail-button:hover .ops-rail-tooltip,
-.ops-rail-button:focus-visible .ops-rail-tooltip {
-  opacity: 1;
-  transform: translateY(-50%) translateX(0);
-}
+.ops-activity-rail .icon-action-tooltip { inset: 0 auto auto calc(100% + 5px); padding: 5px 8px; font-size: var(--ds-text-caption); }
 
 /* Ops SSH Sidebar */
 .ops-ssh-sidebar {
@@ -1425,39 +1393,7 @@
   user-select: none;
 }
 
-.ops-sidebar-resizer {
-  position: relative;
-  width: 5px;
-  margin-left: -2px;
-  margin-right: -2px;
-  z-index: 5;
-  flex: none;
-  cursor: col-resize;
-  background: transparent;
-}
-
-.ops-sidebar-resizer::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 1px;
-  transform: translateX(-50%);
-  background: var(--ds-separator);
-  transition: background-color var(--ds-motion-fast) ease;
-}
-
-.ops-sidebar-resizer:hover::before,
-.ops-sidebar-resizer[data-resizing="true"]::before,
-.ops-sidebar-resizer:focus-visible::before {
-  width: 2px;
-  background: var(--ds-accent);
-}
-
-.ops-sidebar-resizer:focus-visible {
-  outline: none;
-}
+.terminal-workspace > .sidebar-rail { flex: 0 0 1px; width: 1px; }
 
 .ops-sidebar-header {
   display: flex;

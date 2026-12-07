@@ -76,7 +76,7 @@ export function QueryRunControls(props: Actions) {
         {props.blockedReason || props.cancelling ? null : <> <kbd>{props.executing ? queryKeys.stop : queryKeys.run}</kbd></>}
       </button>
       <button ref={trigger} type="button" className="query-execution-disclosure" aria-label={bt("business.queryExecutionOptions")} aria-haspopup="menu" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); } }}><ActionIcon name="chevronDown" /></button>
-      {open ? <div ref={menu} id={id} role="menu" aria-label={bt("business.queryExecution")} className="query-execution-menu" onKeyDown={handleMenuNavigation}><QueryExecutionItems {...props} onRun={() => perform(props.onRun)} onRunCurrent={() => perform(props.onRunCurrent)} onExplain={onExplain ? () => perform(onExplain) : undefined} onReview={onReview ? () => perform(onReview) : undefined} onStop={() => perform(props.onStop)} /></div> : null}
+      {open ? <div ref={menu} id={id} role="menu" aria-label={bt("business.queryExecution")} className="query-execution-menu ds-menu-surface" onKeyDown={handleMenuNavigation}><QueryExecutionItems {...props} onRun={() => perform(props.onRun)} onRunCurrent={() => perform(props.onRunCurrent)} onExplain={onExplain ? () => perform(onExplain) : undefined} onReview={onReview ? () => perform(onReview) : undefined} onStop={() => perform(props.onStop)} /></div> : null}
     </div>
   </>;
 }

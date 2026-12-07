@@ -88,16 +88,18 @@ export function CodeAgentDispatchModal({
     const selectedSet = new Set(selectedCommentKeys);
     let included = 0;
     let excludedExternal = 0;
+    let includesHiddenHtml = detail.hasHiddenHtmlComments || detail.item.title.includes("<!--");
     for (const comment of detail.comments) {
       const key = commentSelectionKey(comment);
       if (selectedSet.has(key)) {
         included += 1;
+        includesHiddenHtml ||= comment.hasHiddenHtmlComments;
       } else if (!isTrustedCommenter(comment.authorAssociation)) {
         excludedExternal += 1;
       }
     }
-    return { included, excludedExternal };
-  }, [detail.comments, selectedCommentKeys]);
+    return { included, excludedExternal, includesHiddenHtml };
+  }, [detail.comments, detail.hasHiddenHtmlComments, detail.item.title, selectedCommentKeys]);
 
   const modalTitle = isPr
     ? t("codeReview.tasks.dispatchModalTitlePr", { number: detail.item.number })
@@ -282,7 +284,7 @@ export function CodeAgentDispatchModal({
           </>
         )}
 
-        {detail.hasHiddenHtmlComments && (
+        {commentCounts.includesHiddenHtml && (
           <div className="code-tasks-banner" data-tone="warning" role="status">
             <ActionIcon name="warning" />
             <div className="code-tasks-banner-body">

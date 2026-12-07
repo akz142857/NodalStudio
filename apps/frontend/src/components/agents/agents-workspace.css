@@ -30,7 +30,6 @@
 }
 
 .agents-workspace-left.code-review {
-  --code-activity-width: 40px;
   container-type: normal;
   display: flex;
   flex-direction: row;
@@ -42,8 +41,8 @@
 }
 
 .agents-workspace-left > .code-review-activity {
-  flex: 0 0 var(--code-activity-width);
-  width: var(--code-activity-width);
+  flex: 0 0 var(--ds-activity-width);
+  width: var(--ds-activity-width);
   box-sizing: border-box;
 }
 
@@ -58,7 +57,7 @@
 .agents-workspace-sidebar {
   display: flex;
   flex-direction: column;
-  width: 280px;
+  width: calc(322px - var(--ds-activity-width));
   min-width: 0;
   min-height: 0;
   padding: 0;
@@ -337,7 +336,7 @@
 }
 
 .agents-workspace-toolbar {
-  --agents-topbar-height: max(35px, calc(2.62rem + 1px));
+  --agents-topbar-height: var(--ds-workspace-toolbar-height);
   position: relative;
   z-index: 31;
   box-sizing: border-box;
@@ -1660,6 +1659,8 @@
 /* Embedded live CLI terminal (Codex / Claude Code / OpenCode) */
 .agent-session-terminal-wrap {
   position: relative;
+  display: flex;
+  flex-direction: column;
   flex: 1 1 0;
   min-height: 0;
   width: 100%;
@@ -1674,8 +1675,38 @@
 }
 
 .agent-session-xterm {
+  flex: 1;
+  min-height: 0;
   width: 100%;
-  height: 100%;
+}
+
+.agents-terminal-activity-bar,
+.agents-run-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-1) var(--ds-space-2);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border-bottom: 1px solid var(--ds-separator);
+  background: var(--ds-sidebar);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-terminal-activity-bar { justify-content: space-between; }
+.agents-terminal-activity-bar > div { display: grid; gap: 2px; }
+.agents-terminal-activity-bar > .agents-terminal-activity-actions { display: flex; flex-wrap: wrap; gap: var(--ds-space-1); }
+.agents-terminal-activity-bar strong,
+.agents-run-progress-label { color: var(--ds-text); font-weight: var(--ds-weight-emphasis); }
+.agents-run-progress-time { display: flex; flex-wrap: wrap; gap: var(--ds-space-1) var(--ds-space-2); }
+.agents-run-progress code {
+  flex: 1 1 24ch;
+  min-width: 0;
+  overflow: hidden;
+  font: inherit;
+  font-family: var(--ds-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-session-overlay {
@@ -1799,7 +1830,8 @@
   background: var(--ds-surface);
 }
 
-.agents-chat-studio[hidden] {
+.agents-chat-studio[hidden],
+.agents-chat-composer-wrap[hidden] {
   display: none;
 }
 
@@ -5537,4 +5569,78 @@ a.agents-user-brief-ref:hover {
   padding: 12px 18px;
   border-top: 1px solid var(--ds-separator);
   background: color-mix(in srgb, var(--ds-text) 2.5%, var(--ds-surface));
+}
+
+.agents-managed-worktree-list {
+  display: grid;
+}
+
+.agents-managed-worktree-item {
+  display: grid;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-2) var(--ds-space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  scroll-margin-block: var(--ds-space-2);
+}
+
+.agents-managed-worktree-item + .agents-managed-worktree-item {
+  border-top: 1px solid var(--ds-separator);
+}
+
+.agents-managed-worktree-item:focus,
+.agents-managed-worktree-list:focus {
+  position: relative;
+  outline: var(--ds-focus-ring);
+  outline-offset: -2px;
+  border-radius: var(--ds-radius-control);
+}
+
+.agents-managed-worktree-item p {
+  margin: 0;
+}
+
+.agents-managed-worktree-item p,
+.agents-managed-worktree-item header > span:not(.agents-worktree-roster-indicator),
+.agents-managed-worktree-links {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-managed-worktree-item p code {
+  margin-inline-start: var(--ds-space-2);
+}
+
+.agents-managed-worktree-item header,
+.agents-managed-worktree-actions,
+.agents-managed-worktree-links,
+.agents-terminal-open-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-1) var(--ds-space-2);
+}
+
+.agents-managed-worktree-item header > svg,
+.agents-managed-worktree-links svg,
+.agents-terminal-open-status svg,
+.agents-worktree-roster-indicator svg {
+  width: 1em;
+  height: 1em;
+  flex: none;
+}
+
+.agents-worktree-roster-indicator {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ds-warning);
+}
+
+.agents-terminal-open-status {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-terminal-toolbar:empty {
+  display: none;
 }

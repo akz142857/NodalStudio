@@ -23,6 +23,23 @@
 .ds-modal-root::backdrop { background: transparent; }
 .ds-modal-root:focus { outline: none; }
 
+.ds-menu-surface {
+  padding: var(--ds-menu-padding);
+  border: 1px solid var(--ds-menu-edge);
+  border-radius: var(--ds-radius-group);
+  color: var(--ds-text);
+  background: var(--ds-menu-fill);
+  -webkit-backdrop-filter: var(--ds-menu-filter);
+  backdrop-filter: var(--ds-menu-filter);
+  box-shadow: var(--ds-shadow-popover);
+  font: var(--ds-text-body)/1.35 var(--ds-font-ui);
+}
+
+@media (forced-colors: active) {
+  .ds-menu-surface { border-color: CanvasText; }
+  .ds-menu-surface button:focus-visible { outline-offset: -2px; }
+}
+
 /* Opt-in control primitives. Native semantics and keyboard behavior are kept. */
 .ds-surface {
   color-scheme: var(--ds-color-scheme);

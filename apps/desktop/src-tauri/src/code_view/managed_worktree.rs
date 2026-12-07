@@ -52,6 +52,7 @@ pub(crate) struct ManagedWorktreeHygieneEntry {
     pub name: String,
     pub path: String,
     pub branch: Option<String>,
+    pub head_sha: Option<String>,
     pub exists: bool,
     pub dirty_files: usize,
     pub untracked_files: usize,
@@ -78,6 +79,73 @@ fn path_is_inside_or_equal(candidate: &Path, root: &Path) -> bool {
     let norm_cand = canonicalize_or_normalize(candidate);
     let norm_root = canonicalize_or_normalize(root);
     norm_cand == norm_root || norm_cand.starts_with(&norm_root)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn build_hygiene_entry(
+    name: &str,
+    report: super::github_git::WorktreeSafetyReport,
+    wt_path: &Path,
+    active_workspace_dir: &Path,
+    active_cli_paths: &[PathBuf],
+    active_terminal_cwds: &[PathBuf],
+) -> ManagedWorktreeHygieneEntry {
+    let is_active_workspace = wt_path == active_workspace_dir;
+    let active_cli_sessions = active_cli_paths
+        .iter()
+        .filter(|p| path_is_inside_or_equal(p, wt_path))
+        .count();
+    let active_terminal_sessions = active_terminal_cwds
+        .iter()
+        .filter(|cwd| path_is_inside_or_equal(cwd, wt_path))
+        .count();
+
+    let mut block_reasons = Vec::new();
+    if is_active_workspace {
+        block_reasons.push("active_workspace".to_string());
+    }
+    if !report.exists && !report.safe_to_remove && report.head_sha.is_none() {
+        block_reasons.push("unverified_head".to_string());
+    }
+    if report.dirty_files > 0 {
+        block_reasons.push("dirty_files".to_string());
+    }
+    if report.untracked_files > 0 {
+        block_reasons.push("untracked_files".to_string());
+    }
+    if report.unpushed_commits > 0 {
+        block_reasons.push("unpushed_commits".to_string());
+    }
+    if active_cli_sessions > 0 {
+        block_reasons.push("active_cli_session".to_string());
+    }
+    if active_terminal_sessions > 0 {
+        block_reasons.push("active_terminal_session".to_string());
+    }
+
+    let safe_to_clean = !is_active_workspace
+        && report.safe_to_remove
+        && active_cli_sessions == 0
+        && active_terminal_sessions == 0;
+    let has_git_warning =
+        report.dirty_files > 0 || report.untracked_files > 0 || report.unpushed_commits > 0;
+    let needs_attention = has_git_warning || !report.exists;
+
+    ManagedWorktreeHygieneEntry {
+        name: name.to_string(),
+        path: report.path,
+        branch: report.branch,
+        head_sha: report.head_sha,
+        exists: report.exists,
+        dirty_files: report.dirty_files,
+        untracked_files: report.untracked_files,
+        unpushed_commits: report.unpushed_commits,
+        active_cli_sessions,
+        active_terminal_sessions,
+        safe_to_clean,
+        needs_attention,
+        block_reasons,
+    }
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -127,58 +195,14 @@ pub(crate) fn inspect_managed_worktree_hygiene_in_repo(
             continue;
         }
 
-        let is_active_workspace = wt_path == active_workspace_dir;
-        let active_cli_sessions = active_cli_paths
-            .iter()
-            .filter(|p| path_is_inside_or_equal(p, &wt_path))
-            .count();
-        let active_terminal_sessions = active_terminal_cwds
-            .iter()
-            .filter(|cwd| path_is_inside_or_equal(cwd, &wt_path))
-            .count();
-
-        let mut block_reasons = Vec::new();
-        if is_active_workspace {
-            block_reasons.push("active_workspace".to_string());
-        }
-        if report.dirty_files > 0 {
-            block_reasons.push("dirty_files".to_string());
-        }
-        if report.untracked_files > 0 {
-            block_reasons.push("untracked_files".to_string());
-        }
-        if report.unpushed_commits > 0 {
-            block_reasons.push("unpushed_commits".to_string());
-        }
-        if active_cli_sessions > 0 {
-            block_reasons.push("active_cli_session".to_string());
-        }
-        if active_terminal_sessions > 0 {
-            block_reasons.push("active_terminal_session".to_string());
-        }
-
-        let safe_to_clean = !is_active_workspace
-            && report.safe_to_remove
-            && active_cli_sessions == 0
-            && active_terminal_sessions == 0;
-        let has_git_warning =
-            report.dirty_files > 0 || report.untracked_files > 0 || report.unpushed_commits > 0;
-        let needs_attention = has_git_warning || !report.exists;
-
-        entries.push(ManagedWorktreeHygieneEntry {
-            name: name.to_string(),
-            path: report.path,
-            branch: report.branch,
-            exists: report.exists,
-            dirty_files: report.dirty_files,
-            untracked_files: report.untracked_files,
-            unpushed_commits: report.unpushed_commits,
-            active_cli_sessions,
-            active_terminal_sessions,
-            safe_to_clean,
-            needs_attention,
-            block_reasons,
-        });
+        entries.push(build_hygiene_entry(
+            name,
+            report,
+            &wt_path,
+            &active_workspace_dir,
+            active_cli_paths,
+            active_terminal_cwds,
+        ));
     }
 
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -281,6 +305,42 @@ pub(crate) async fn list_managed_worktree_hygiene(
         })
         .await
         .map_err(|_| "internal::Worktree hygiene task failed.".to_string())?
+    }
+}
+
+/// Save a detached managed Worktree HEAD as a local branch without switching workspaces.
+#[tauri::command]
+pub(crate) async fn preserve_managed_worktree_head(
+    repo_path: String,
+    worktree_path: String,
+    expected_head: String,
+) -> Result<String, String> {
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (repo_path, worktree_path, expected_head);
+        Err("sandbox_restricted::Managed Worktrees are unavailable in the Mac App Store edition.".into())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let repo_trimmed = repo_path.trim().to_string();
+        let wt_trimmed = worktree_path.trim().to_string();
+        let head_trimmed = expected_head.trim().to_string();
+        if repo_trimmed.is_empty() || wt_trimmed.is_empty() || head_trimmed.is_empty() {
+            return Err("invalid_input::Repository path, worktree path, and expected HEAD are required.".into());
+        }
+        let gate = WORKTREE_ACTIVITY_GATE.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let repo = git2::Repository::discover(Path::new(&repo_trimmed))
+                .map_err(|err| format!("git_open_failed::{err}"))?;
+            super::github_git::preserve_managed_worktree_head_in_repo(
+                &repo,
+                Path::new(&wt_trimmed),
+                &head_trimmed,
+            )
+        })
+        .await
+        .map_err(|_| "internal::Worktree preservation task failed.".to_string())?
     }
 }
 
@@ -894,6 +954,156 @@ mod tests {
         repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
             .unwrap();
         (parent, repo_dir)
+    }
+
+    #[test]
+    fn preserve_detached_head_before_pruning_missing_worktree() {
+        let (_parent, repo_dir) = init_temp_git_repo();
+        let repo = git2::Repository::open(&repo_dir).unwrap();
+        let created = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                worktree_name: "pr-293-review".into(),
+                branch_name: None,
+                base_ref: Some("HEAD".into()),
+                target_sha: None,
+                detached: true,
+            },
+        ).unwrap();
+        let path = Path::new(&created.path);
+        let detached = git2::Repository::open(path).unwrap();
+        let parent = detached.head().unwrap().peel_to_commit().unwrap();
+        let tree = parent.tree().unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let oid = detached.commit(Some("HEAD"), &signature, &signature, "Review revision", &tree, &[&parent]).unwrap();
+        let unique = inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap();
+        assert_eq!(unique.warning_count, 1);
+        assert_eq!(unique.entries[0].head_sha, Some(oid.to_string()));
+
+        std::fs::remove_dir_all(path).unwrap();
+        let missing = inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap();
+        assert!(!missing.entries[0].exists);
+        assert!(!missing.entries[0].safe_to_clean);
+        assert_eq!(missing.entries[0].unpushed_commits, 1);
+        assert!(cleanup_managed_worktree_checked(&repo_dir, path, &[], &[], true).is_err());
+
+        let preserve = super::super::github_git::preserve_managed_worktree_head_in_repo;
+        assert!(preserve(&repo, path, &parent.id().to_string()).is_err());
+        let branch = preserve(&repo, path, &oid.to_string()).unwrap();
+        assert_eq!(preserve(&repo, path, &oid.to_string()).unwrap(), branch);
+        assert!(inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap().entries[0].safe_to_clean);
+
+        cleanup_managed_worktree_checked(&repo_dir, path, &[], &[], false).unwrap();
+        assert_eq!(repo.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(oid));
+        assert!(inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn missing_managed_root_and_stale_or_corrupt_head_worktrees_remain_recoverable() {
+        let (_parent, repo_dir) = init_temp_git_repo();
+        let repo = git2::Repository::open(&repo_dir).unwrap();
+
+        // 1) Detached worktree whose entire `.nodalstudio-worktrees/<repo>` parent directory is deleted.
+        let detached = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                worktree_name: "pr-501-review".into(),
+                branch_name: None,
+                base_ref: Some("HEAD".into()),
+                target_sha: None,
+                detached: true,
+            },
+        )
+        .unwrap();
+        let detached_path = PathBuf::from(&detached.path);
+        let detached_repo = git2::Repository::open(&detached_path).unwrap();
+        let parent = detached_repo.head().unwrap().peel_to_commit().unwrap();
+        let tree = parent.tree().unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let oid = detached_repo
+            .commit(Some("HEAD"), &sig, &sig, "Unpreserved review commit", &tree, &[&parent])
+            .unwrap();
+        // Delete the entire managed root directory.
+        std::fs::remove_dir_all(detached_path.parent().unwrap()).unwrap();
+
+        // Recreating the same worktree name must not silently prune unpreserved detached commits.
+        let recreate = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                worktree_name: "pr-501-review".into(),
+                branch_name: None,
+                base_ref: Some("HEAD".into()),
+                target_sha: None,
+                detached: true,
+            },
+        );
+        assert!(recreate.unwrap_err().starts_with("worktree_head_unverified::"));
+
+        // Preserving and removing must succeed even though `.nodalstudio-worktrees/<repo>` no longer exists.
+        let branch = super::super::github_git::preserve_managed_worktree_head_in_repo(
+            &repo,
+            &detached_path,
+            &oid.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            repo.find_reference(&format!("refs/heads/{branch}"))
+                .unwrap()
+                .target(),
+            Some(oid)
+        );
+        cleanup_managed_worktree_checked(&repo_dir, &detached_path, &[], &[], false).unwrap();
+
+        // 2) Branch worktree whose directory AND local branch were both deleted is safe to prune.
+        let branch_wt = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                worktree_name: "stale-branch-wt".into(),
+                branch_name: Some("feat/stale-cleanup".into()),
+                base_ref: Some("HEAD".into()),
+                target_sha: None,
+                detached: false,
+            },
+        )
+        .unwrap();
+        let branch_wt_path = PathBuf::from(&branch_wt.path);
+        std::fs::remove_dir_all(&branch_wt_path).unwrap();
+        repo.find_reference("refs/heads/feat/stale-cleanup")
+            .unwrap()
+            .delete()
+            .unwrap();
+        let stale_summary = inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[]).unwrap();
+        assert_eq!(stale_summary.entries.len(), 1);
+        assert!(stale_summary.entries[0].safe_to_clean);
+        cleanup_managed_worktree_checked(&repo_dir, &branch_wt_path, &[], &[], false).unwrap();
+
+        // 3) Missing worktree with corrupt HEAD is blocked on normal clean, removable with force.
+        let corrupt_wt = create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                worktree_name: "corrupt-head-wt".into(),
+                branch_name: None,
+                base_ref: Some("HEAD".into()),
+                target_sha: None,
+                detached: true,
+            },
+        )
+        .unwrap();
+        let corrupt_wt_path = PathBuf::from(&corrupt_wt.path);
+        std::fs::remove_dir_all(&corrupt_wt_path).unwrap();
+        std::fs::write(
+            repo.commondir().join("worktrees").join("corrupt-head-wt").join("HEAD"),
+            "not-a-valid-oid\n",
+        )
+        .unwrap();
+        assert!(cleanup_managed_worktree_checked(&repo_dir, &corrupt_wt_path, &[], &[], false).is_err());
+        cleanup_managed_worktree_checked(&repo_dir, &corrupt_wt_path, &[], &[], true).unwrap();
+        assert!(
+            inspect_managed_worktree_hygiene_in_repo(&repo_dir, &[], &[])
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]

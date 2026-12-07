@@ -9,12 +9,14 @@ export function MarkdownContent({
   onCopy,
   className = "",
   allowRemoteImages = true,
+  renderBlockedImage,
   headingPrefix,
 }: {
   text: string;
   onCopy: (text: string) => void;
   className?: string;
   allowRemoteImages?: boolean;
+  renderBlockedImage?: (image: { src: string; alt: string }) => ReactNode;
   headingPrefix?: string;
 }) {
   return (
@@ -22,6 +24,7 @@ export function MarkdownContent({
       text={text}
       onCopy={onCopy}
       allowRemoteImages={allowRemoteImages}
+      renderBlockedImage={renderBlockedImage}
       headingPrefix={headingPrefix}
       generateHeadingIds
       enableCitations={false}

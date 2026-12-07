@@ -400,7 +400,7 @@ export function AgentModelConnectionsSettings({ offlineMode }: { offlineMode: bo
                   : t("settings.modelConnections.keychainNotice")}
               </span>
             </div>
-            <Button type="button" variant="primary" size="small" onClick={() => startCreate("openai")}>
+            <Button type="button" variant="primary" size="small" data-setting-key="settings.modelConnections.add" onClick={() => startCreate("openai")}>
               {t("settings.modelConnections.add")}
             </Button>
           </div>

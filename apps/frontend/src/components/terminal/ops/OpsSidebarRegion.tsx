@@ -8,6 +8,7 @@ import type {
   SshHostProfile,
 } from "../../../platform/ops";
 import { SchemaObjectMenu } from "../../SchemaObjectMenu";
+import { SidebarRail } from "../../SidebarRail";
 import { OpsActivityRail } from "./OpsActivityRail";
 import { OpsHostEditorModal } from "./OpsHostEditorModal";
 import { OpsSshImportModal } from "./OpsSshImportModal";
@@ -86,9 +87,6 @@ export function OpsSidebarRegion({
     tag: OpsTag;
   } | null>(null);
 
-  const resizeRef = useRef<{ pointerId: number; startX: number; startWidth: number } | undefined>(
-    undefined,
-  );
   const onNotifyRef = useRef(onNotify);
   const tRef = useRef(t);
   useEffect(() => {
@@ -372,47 +370,9 @@ export function OpsSidebarRegion({
       />
 
       {sidebarOpen && (
-        <div
-          role="separator"
-          tabIndex={0}
-          className="ops-sidebar-resizer"
-          aria-orientation="vertical"
-          aria-label={t("ops.resizeSidebar")}
-          aria-valuemin={OPS_SIDEBAR_MIN_WIDTH}
-          aria-valuemax={OPS_SIDEBAR_MAX_WIDTH}
-          aria-valuenow={sidebarWidth}
-          onPointerDown={(event) => {
-            if (event.button !== 0 || event.isPrimary === false) return;
-            event.preventDefault();
-            event.currentTarget.setPointerCapture(event.pointerId);
-            event.currentTarget.dataset.resizing = "true";
-            resizeRef.current = {
-              pointerId: event.pointerId,
-              startX: event.clientX,
-              startWidth: sidebarWidth,
-            };
-          }}
-          onPointerMove={(event) => {
-            const drag = resizeRef.current;
-            if (!drag || drag.pointerId !== event.pointerId) return;
-            store.getState().setSidebarWidth(drag.startWidth + (event.clientX - drag.startX));
-          }}
-          onLostPointerCapture={(event) => {
-            if (resizeRef.current?.pointerId === event.pointerId) {
-              resizeRef.current = undefined;
-              delete event.currentTarget.dataset.resizing;
-            }
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowLeft") {
-              event.preventDefault();
-              store.getState().setSidebarWidth(sidebarWidth - 16);
-            } else if (event.key === "ArrowRight") {
-              event.preventDefault();
-              store.getState().setSidebarWidth(sidebarWidth + 16);
-            }
-          }}
-        />
+        <SidebarRail side="left" expanded label={t("ops.resizeSidebar")} width={sidebarWidth}
+          minWidth={OPS_SIDEBAR_MIN_WIDTH} maxWidth={OPS_SIDEBAR_MAX_WIDTH}
+          onResize={store.getState().setSidebarWidth} onToggle={() => setSidebarOpen(false)} />
       )}
 
       {hostModal && (

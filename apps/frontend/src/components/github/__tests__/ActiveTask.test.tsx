@@ -69,7 +69,7 @@ describe("ActiveTaskBar & ActiveTaskContext", () => {
   });
 
   it("applies ds-surface to ActiveTaskBar and shows Clean Worktree only when handler and deviceWorktreePath exist", async () => {
-    const task = makeTask();
+    const task = makeTask({ title: "#42 Add GitHub task bar polish" });
     await saveAgentTask(task);
     const onCleanWorktree = vi.fn();
 
@@ -81,6 +81,8 @@ describe("ActiveTaskBar & ActiveTaskContext", () => {
 
     const region = await screen.findByRole("region", { name: "Active Task" });
     expect(region).toHaveClass("active-task-bar", "ds-surface");
+    expect(screen.getByText("Add GitHub task bar polish")).toBeVisible();
+    expect(screen.getByText("#42")).toBeVisible();
 
     const cleanButton = screen.getByRole("button", { name: "Clean Worktree" });
     fireEvent.click(cleanButton);

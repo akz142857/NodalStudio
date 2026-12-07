@@ -24,6 +24,7 @@ import {
 } from "../../github/github-evidence";
 import type { AgentTaskRecord } from "../agents/agent-types";
 import { MarkdownContent } from "../CodeMarkdownPreview";
+import { CodeTaskReviewContext } from "./CodeTaskReviewContext";
 import "./code-tasks.css";
 
 export interface CodeTaskDetailProps {
@@ -73,6 +74,22 @@ function stateBadgeTone(item: GitHubTaskItem): "positive" | "logical" | "danger"
   if (item.state !== "open") return "danger";
   if (item.isDraft) return undefined;
   return "positive";
+}
+
+// Render the known Codex priority labels locally so review cards need no image request.
+function renderReviewPriorityBadge({ src, alt }: { src: string; alt: string }) {
+  const priority = /^(P[0-3]) Badge$/i.exec(alt.trim())?.[1].toUpperCase();
+  if (!priority) return undefined;
+  let image: URL;
+  try {
+    image = new URL(src);
+  } catch {
+    return undefined;
+  }
+  const badge = /^\/badge\/(P[0-3])-(?:red|orange|yellow|green|blue|blueviolet|critical|important|informational)(?:\.svg)?$/i.exec(image.pathname);
+  if (image.origin !== "https://img.shields.io" || image.username || image.password || badge?.[1].toUpperCase() !== priority) return undefined;
+
+  return <span className="code-task-priority-badge" data-priority={priority} role="img" aria-label={alt}>{priority}</span>;
 }
 
 function formatDateTime(iso: string, locale: string): string {
@@ -643,14 +660,6 @@ export function CodeTaskDetail({
                     </div>
                   )}
                 </div>
-                {currentDetail.hasHiddenHtmlComments && (
-                  <div className="code-tasks-banner" data-tone="warning" role="status">
-                    <ActionIcon name="warning" />
-                    <div className="code-tasks-banner-body">
-                      <span>{t("codeReview.tasks.hiddenHtmlWarning")}</span>
-                    </div>
-                  </div>
-                )}
                 <div className="code-task-brief-card" onClick={handleMarkdownLinkClick}>
                   {!briefBody ? (
                     <p className="code-task-brief-empty">{t("codeReview.tasks.noDescription")}</p>
@@ -750,7 +759,9 @@ export function CodeTaskDetail({
                       {t("codeReview.tasks.comments", { count: currentDetail.comments.length })}
                     </h2>
                     <span className="code-task-detail-section-hint">
-                      {t("codeReview.tasks.commentsSelectHint")}
+                      {t(currentDetail.comments.some((comment) => !isTrustedCommenter(comment.authorAssociation))
+                        ? "codeReview.tasks.commentsSelectExternalHint"
+                        : "codeReview.tasks.commentsSelectHint")}
                     </span>
                   </div>
                   <ul className="code-task-comments-list">
@@ -758,28 +769,41 @@ export function CodeTaskDetail({
                       const trusted = isTrustedCommenter(comment.authorAssociation);
                       const commentKey = commentSelectionKey(comment);
                       const checked = selectedCommentKeys.has(commentKey);
+                      const location = comment.path ? `${comment.path}${comment.line ? `:${comment.line}` : ""}` : undefined;
                       const jumpLabel = comment.path
                         ? t("codeReview.tasks.jumpToFileLine", { path: comment.path, line: comment.line ?? 1 })
                         : undefined;
                       return (
-                        <li
-                          key={commentKey}
-                          className="code-task-comment-card"
-                          data-external={!trusted || undefined}
-                        >
+                        <li key={commentKey} className="code-task-comment-card">
                           <div className="code-task-comment-header">
-                            <label className="code-task-comment-select">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleCommentSelection(commentKey)}
-                              />
-                              <span>@{comment.author}</span>
-                            </label>
-                            <span className="code-tasks-pill" data-tone={trusted ? "accent" : "warning"}>
-                              {roleLabel(comment.authorAssociation)}
-                            </span>
-                            {comment.isReviewComment && comment.path && (
+                            <div className="code-task-comment-author">
+                              <label className="code-task-comment-select" title={`@${comment.author}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleCommentSelection(commentKey)}
+                                />
+                                <span>@{comment.author}</span>
+                              </label>
+                              <span className="code-tasks-pill" data-tone={trusted ? "accent" : undefined}>
+                                {roleLabel(comment.authorAssociation)}
+                              </span>
+                            </div>
+                            <div className="code-task-comment-meta">
+                              <span className="code-task-comment-time">{formatDateTime(comment.createdAt, locale)}</span>
+                              {comment.url && (
+                                <button
+                                  type="button"
+                                  className="code-tasks-icon-btn"
+                                  title={t("codeReview.tasks.openCommentOnGitHub")}
+                                  aria-label={t("codeReview.tasks.openCommentOnGitHub")}
+                                  onClick={() => openExternal(comment.url)}
+                                >
+                                  <ActionIcon name="externalLink" />
+                                </button>
+                              )}
+                            </div>
+                            {comment.isReviewComment && location && (
                               isRepoMatched && onOpenFileAtLine ? (
                                 <button
                                   type="button"
@@ -788,45 +812,20 @@ export function CodeTaskDetail({
                                   aria-label={jumpLabel}
                                   onClick={() => onOpenFileAtLine(comment.path!, comment.line)}
                                 >
-                                  {comment.path}
-                                  {comment.line ? `:${comment.line}` : ""}
+                                  {location}
                                 </button>
                               ) : (
-                                <span className="code-task-comment-location">
-                                  {comment.path}
-                                  {comment.line ? `:${comment.line}` : ""}
-                                </span>
+                                <span className="code-task-comment-location" title={location}>{location}</span>
                               )
                             )}
-                            <span className="code-task-comment-time">{formatDateTime(comment.createdAt, locale)}</span>
-                            {comment.url && (
-                              <button
-                                type="button"
-                                className="code-tasks-icon-btn"
-                                title={t("codeReview.tasks.openCommentOnGitHub")}
-                                aria-label={t("codeReview.tasks.openCommentOnGitHub")}
-                                onClick={() => openExternal(comment.url)}
-                              >
-                                <ActionIcon name="externalLink" />
-                              </button>
-                            )}
                           </div>
+                          {comment.isReviewComment && comment.diffHunk ? <CodeTaskReviewContext comment={comment} /> : null}
                           <div className="code-task-comment-content" onClick={handleMarkdownLinkClick}>
-                            {!trusted && (
-                              <p className="code-task-comment-hint">{t("codeReview.tasks.externalCommentHint")}</p>
-                            )}
-                            {comment.hasHiddenHtmlComments && (
-                              <div className="code-tasks-banner" data-tone="warning" role="status">
-                                <ActionIcon name="warning" />
-                                <div className="code-tasks-banner-body">
-                                  <span>{t("codeReview.tasks.hiddenHtmlWarning")}</span>
-                                </div>
-                              </div>
-                            )}
                             <MarkdownContent
                               text={comment.body}
                               onCopy={(code) => copyPlainText(code)}
                               allowRemoteImages={false}
+                              renderBlockedImage={renderReviewPriorityBadge}
                               className="code-task-markdown"
                             />
                           </div>

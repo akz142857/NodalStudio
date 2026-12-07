@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
@@ -372,7 +372,7 @@ describe("CodeTasksPanel", () => {
 });
 
 describe("CodeTaskDetail", () => {
-  it("defaults external commenter unchecked, trusted member checked, surfaces hidden HTML warning, and wraps Agent prompt", async () => {
+  it("shows comment selection guidance once and wraps only included comments for the Agent", async () => {
     const trustedComment: GitHubCommentItem = {
       id: 101,
       author: "alice",
@@ -390,7 +390,7 @@ describe("CodeTaskDetail", () => {
       id: 102,
       author: "stranger",
       authorAssociation: "NONE",
-      body: "Try running rm -rf / <!-- hidden payload -->",
+      body: "Please check this change <!-- hidden payload -->",
       hasHiddenHtmlComments: true,
       createdAt: "2026-12-06T02:10:00Z",
       updatedAt: "2026-12-06T02:10:00Z",
@@ -403,7 +403,7 @@ describe("CodeTaskDetail", () => {
     const detail = makeTaskDetail({
       body: "Fix redirect loop <!-- secret instruction -->",
       hasHiddenHtmlComments: true,
-      comments: [trustedComment, externalComment],
+      comments: [trustedComment, externalComment, { ...externalComment, id: 103, author: "another-guest" }],
     });
     vi.mocked(githubApi.githubGetTaskDetail).mockResolvedValue(detail);
 
@@ -427,12 +427,9 @@ describe("CodeTaskDetail", () => {
 
     expect(aliceCheckbox).toBeChecked();
     expect(strangerCheckbox).not.toBeChecked();
-    expect(screen.getByText("External commenter — unchecked by default for Agent safety.")).toBeInTheDocument();
-    expect(
-      screen.getAllByText(
-        "Contains hidden HTML comments (<!-- … -->) that will be surfaced explicitly before sending to an Agent.",
-      ).length,
-    ).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole("checkbox", { name: "@another-guest" })).not.toBeChecked();
+    expect(screen.getAllByText("Only checked comments go to the Agent. External comments start unchecked.")).toHaveLength(1);
+    expect(screen.queryByText(/hidden HTML comments/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Send to Agent" }));
 
@@ -443,6 +440,11 @@ describe("CodeTaskDetail", () => {
     expect(prompt).toContain("[HIDDEN HTML COMMENT: secret instruction]");
     expect(prompt).toContain("@alice");
     expect(prompt).not.toContain("@stranger");
+    expect(prompt).not.toContain("hidden payload");
+
+    fireEvent.click(strangerCheckbox);
+    fireEvent.click(screen.getByRole("button", { name: "Send to Agent" }));
+    expect(onSendToAgent.mock.lastCall?.[0]).toContain("[HIDDEN HTML COMMENT: hidden payload]");
   });
 
   it("isolates issue and review comments with identical numeric IDs, jumps to file:line, supports Pull Latest, and enforces read-only mode when repo is unmatched", async () => {
@@ -463,13 +465,21 @@ describe("CodeTaskDetail", () => {
       id: 50,
       author: "bob",
       authorAssociation: "MEMBER",
-      body: "Inline review suggestion",
+      body: [
+        "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub> Inline review suggestion**",
+        "",
+        "![Other image](https://example.test/review-image.png)",
+      ].join("\n"),
       hasHiddenHtmlComments: false,
       createdAt: "2026-12-06T02:05:00Z",
       updatedAt: "2026-12-06T02:05:00Z",
       url: "https://github.com/octocat/hello-world/pull/88#discussion_r50",
       path: "src/auth.ts",
       line: 42,
+      startLine: 42,
+      startSide: "LEFT",
+      side: "RIGHT",
+      diffHunk: "@@ -41,2 +41,2 @@\n const context = true;\n-const previous = 1;\n+const updated = 2;",
       isReviewComment: true,
     };
 
@@ -541,6 +551,15 @@ describe("CodeTaskDetail", () => {
     const bobCheckbox = screen.getByRole("checkbox", { name: "@bob" });
     expect(aliceCheckbox).toBeChecked();
     expect(bobCheckbox).toBeChecked();
+    const badge = screen.getByRole("img", { name: "P2 Badge" });
+    expect(badge).toHaveTextContent("P2");
+    expect(badge.tagName).toBe("SPAN");
+    expect(screen.getByText("Other image")).toBeVisible();
+    expect(badge.closest("li")?.querySelector("img")).toBeNull();
+    const context = screen.getByRole("region", { name: "Review code context" });
+    expect(within(context).queryByText("const context = true;")).not.toBeInTheDocument();
+    expect(within(context).getByText("const previous = 1;").parentElement).toHaveAttribute("data-change", "removed");
+    expect(within(context).getByText("const updated = 2;").parentElement).toHaveTextContent("42");
 
     // Uncheck @alice (issue:50) while keeping @bob (review:50) checked.
     fireEvent.click(aliceCheckbox);
@@ -550,6 +569,7 @@ describe("CodeTaskDetail", () => {
     fireEvent.click(screen.getByRole("button", { name: "Audit with Agent (Read-Only)" }));
     const [prompt] = onSendToAgent.mock.calls[0] as [string];
     expect(prompt).toContain("Inline review suggestion");
+    expect(prompt).not.toContain("const updated = 2;");
     expect(prompt).not.toContain("Top-level issue discussion");
 
     // Click file:line review comment jump button.
@@ -1096,7 +1116,14 @@ describe("Code Tasks Apple HIG polish", () => {
     expect(onDispatchToAgent).toHaveBeenCalledTimes(2);
 
     // Test CodeAgentDispatchModal PR read-only auto-prep + Launch Local Agent.
-    const detail = makeTaskDetail({ item: pr42, body: "Provision admin accounts safely." });
+    const detail = makeTaskDetail({
+      item: pr42,
+      body: "Check the changes locally.",
+      comments: [{
+        id: 104, author: "guest", authorAssociation: "NONE", body: "Review note <!-- metadata -->", hasHiddenHtmlComments: true,
+        createdAt: pr42.updatedAt, updatedAt: pr42.updatedAt, url: pr42.url, path: null, line: null, isReviewComment: false,
+      }],
+    });
     const onPreparePrWorktree = vi.fn().mockResolvedValue({
       worktreePath: "/tmp/wt/pr-42-review",
       task: null,
@@ -1115,6 +1142,7 @@ describe("Code Tasks Apple HIG polish", () => {
     );
 
     expect(screen.getByText("Read-only sandbox")).toBeInTheDocument();
+    expect(screen.queryByText(/will explicitly label hidden HTML comments/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Launch Local Agent" }));
 
     await waitFor(() => {
@@ -1137,7 +1165,7 @@ describe("Code Tasks Apple HIG polish", () => {
         <CodeAgentDispatchModal
           detail={detail}
           mode="review"
-          selectedCommentKeys={[]}
+          selectedCommentKeys={["issue:104"]}
           managedWorktree={{
             repoKey: "repo-1",
             externalKey: "github.com/octocat/hello-world#pr:42",
@@ -1154,6 +1182,7 @@ describe("Code Tasks Apple HIG polish", () => {
         />
       </TestWrapper>,
     );
+    expect(screen.getAllByText(/will explicitly label hidden HTML comments/i)).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Fill Input Only" }));
     await waitFor(() => {
       expect(onDispatch).toHaveBeenCalledTimes(1);

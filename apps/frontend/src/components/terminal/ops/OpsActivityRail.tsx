@@ -1,7 +1,7 @@
 import type { KeyboardEvent, MouseEvent } from "react";
 import { useI18n } from "../../../i18n";
 import type { HostTunnelRuntime, OpsTag, SshHostProfile } from "../../../platform/ops";
-import { ActionIcon } from "../../ActionIcon";
+import { IconButton } from "../../IconButton";
 import { isTunnelActive, type OpsFilter } from "./ops-store";
 
 export interface OpsActivityRailProps {
@@ -39,37 +39,30 @@ export function OpsActivityRail({
   return (
     <aside className="ops-activity-rail" aria-label={t("ops.railLabel")}>
       <div className="ops-rail-group">
-        <button
-          type="button"
+        <IconButton
+          icon="server"
+          iconFilled={isAllSelected}
           className="ops-rail-button"
           aria-pressed={isAllSelected}
-          aria-label={t("ops.allHostsCount", { value0: hosts.length })}
+          label={t("ops.allHostsCount", { value0: hosts.length })}
           onClick={() => onSelectFilter({ kind: "all" })}
-        >
-          <ActionIcon name="server" filled={isAllSelected} />
-          <span className="ops-rail-tooltip" role="tooltip">
-            {t("ops.allHostsCount", { value0: hosts.length })}
-          </span>
-        </button>
+        />
 
-        <button
-          type="button"
+        <IconButton
+          icon="tunnel"
+          iconFilled={isActiveSelected}
           className="ops-rail-button"
           data-has-active={activeTunnelHosts > 0 || undefined}
           aria-pressed={isActiveSelected}
-          aria-label={t("ops.activeTunnelsCount", { value0: activeTunnelRules })}
+          label={t("ops.activeTunnelsCount", { value0: activeTunnelRules })}
           onClick={() => onSelectFilter({ kind: "active" })}
         >
-          <ActionIcon name="tunnel" filled={isActiveSelected} />
           {activeTunnelRules > 0 && (
             <span className="ops-rail-badge" aria-hidden="true">
               {activeTunnelRules > 99 ? "99+" : activeTunnelRules}
             </span>
           )}
-          <span className="ops-rail-tooltip" role="tooltip">
-            {t("ops.activeTunnelsCount", { value0: activeTunnelRules })}
-          </span>
-        </button>
+        </IconButton>
       </div>
 
       <div className="ops-rail-separator" role="separator" />
@@ -80,14 +73,16 @@ export function OpsActivityRail({
           const selected = sidebarOpen && filter.kind === "tag" && filter.tagId === tag.id;
           const tooltip = t("ops.tagTooltip", { value0: tag.name, value1: count });
           return (
-            <button
+            <IconButton
               key={tag.id}
-              type="button"
+              icon={tag.icon}
+              iconFilled={selected}
               className="ops-rail-button ops-rail-tag-button"
               data-color={tag.color !== "none" ? tag.color : undefined}
               aria-pressed={selected}
-              aria-label={tooltip}
+              label={tooltip}
               aria-haspopup="menu"
+              aria-keyshortcuts="Shift+F10"
               onClick={() => onSelectFilter({ kind: "tag", tagId: tag.id })}
               onContextMenu={(event) => onTagContextMenu(event, tag)}
               onKeyDown={(event) => {
@@ -95,26 +90,16 @@ export function OpsActivityRail({
                   onTagContextMenu(event, tag);
                 }
               }}
-            >
-              <ActionIcon name={tag.icon} filled={selected} />
-              <span className="ops-rail-tooltip" role="tooltip">
-                {tooltip}
-              </span>
-            </button>
+            />
           );
         })}
 
-        <button
-          type="button"
+        <IconButton
+          icon="add"
           className="ops-rail-button ops-rail-add-button"
-          aria-label={t("ops.newTag")}
+          label={t("ops.newTag")}
           onClick={onCreateTag}
-        >
-          <ActionIcon name="add" />
-          <span className="ops-rail-tooltip" role="tooltip">
-            {t("ops.newTag")}
-          </span>
-        </button>
+        />
       </div>
     </aside>
   );

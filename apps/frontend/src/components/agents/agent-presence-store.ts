@@ -26,6 +26,7 @@ export interface AgentPresenceMember {
   status: AgentPresenceStatus;
   statusSnippet: string | null;
   activeRequestId: string | null;
+  worktreePath?: string | null;
 }
 
 export interface AgentPresencePendingDecision {
@@ -60,7 +61,6 @@ export interface AgentPresenceSnapshot {
   unreadCount: number;
   errorCount: number;
   interruptedPlanCount?: number;
-  hygieneWarningCount?: number;
 }
 
 export interface AgentPresenceState extends AgentPresenceSnapshot {
@@ -100,7 +100,6 @@ const INITIAL_SNAPSHOT: AgentPresenceSnapshot = {
   unreadCount: 0,
   errorCount: 0,
   interruptedPlanCount: 0,
-  hygieneWarningCount: 0,
 };
 
 export function createAgentPresenceStore(): AgentPresenceStore {

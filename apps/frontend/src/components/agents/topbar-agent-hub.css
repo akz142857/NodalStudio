@@ -739,3 +739,70 @@
   height: 12px;
   color: var(--ds-tertiary);
 }
+
+.topbar-agent-hub-worktree-badge,
+.topbar-agent-hub-worktrees > header {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  color: var(--ds-warning);
+}
+
+.topbar-agent-hub-worktree-badge {
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.topbar-agent-hub-worktree-badge svg,
+.topbar-agent-hub-worktrees > header svg {
+  width: 1em;
+  height: 1em;
+}
+
+.topbar-agent-hub-worktrees {
+  display: grid;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-3);
+  border-bottom: 1px solid var(--ds-separator);
+}
+
+.topbar-agent-hub-worktrees ul {
+  display: grid;
+  gap: var(--ds-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.topbar-agent-hub-worktrees li > button {
+  display: grid;
+  gap: var(--ds-space-1);
+  width: 100%;
+  padding: var(--ds-space-2);
+  text-align: start;
+  color: var(--ds-text);
+  background: var(--ds-warning-soft);
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-control);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.topbar-agent-hub-worktrees li > button:hover {
+  border-color: color-mix(in srgb, var(--ds-warning) 45%, transparent);
+}
+
+.topbar-agent-hub-worktrees li > button span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ds-space-1) var(--ds-space-2);
+}
+
+.topbar-agent-hub-worktrees small {
+  color: var(--ds-secondary);
+}
+
+.topbar-agent-hub-worktrees > .topbar-agent-hub-inline-action {
+  justify-self: end;
+}

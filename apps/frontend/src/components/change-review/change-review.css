@@ -29,9 +29,7 @@
 .review-evidence summary { cursor:pointer; }
 .review-detail > .review-actions { position:sticky; bottom:0; padding:12px 0; background:var(--ds-surface); border-top:1px solid var(--ds-border); }
 .review-pagination { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:12px 0; }
-.review-empty { padding:16px; border:1px solid var(--ds-border); border-radius:var(--ds-radius-group); background:var(--ds-surface); }
-.review-empty p { margin:0; color:var(--ds-secondary); }
-.review-empty button { margin-top:var(--ds-space-3); }
+.review-empty { border: 1px solid var(--ds-separator); border-radius: var(--ds-radius-group); background: var(--ds-surface); }
 .review-row { display:flex; gap:8px; align-items:center; min-width:0; padding:2px; }
 .review-row button { flex:1; min-width:0; }
 .review-row input[type=checkbox] { flex:0 0 auto; width:18px; height:18px; }

@@ -8,7 +8,6 @@ import { loadStoredOrchestrationByRepo } from "../agent-orchestration";
 
 export interface PremountAgentAwareness {
   interruptedPlanCount: number;
-  hygieneWarningCount: number;
 }
 
 /**
@@ -19,7 +18,6 @@ export interface PremountAgentAwareness {
 export function usePremountAgentAwareness(enabled: boolean): PremountAgentAwareness {
   const [counts, setCounts] = useState<PremountAgentAwareness>({
     interruptedPlanCount: 0,
-    hygieneWarningCount: 0,
   });
 
   useEffect(() => {

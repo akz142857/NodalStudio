@@ -79,6 +79,12 @@ export interface GitHubCommentItem {
   url: string;
   path: string | null;
   line: number | null;
+  startLine?: number;
+  originalLine?: number;
+  originalStartLine?: number;
+  side?: string;
+  startSide?: string;
+  diffHunk?: string;
   isReviewComment: boolean;
 }
 
@@ -202,6 +208,7 @@ export interface WorktreeSafetyReport {
   unpushedCommits: number;
   safeToRemove: boolean;
   branch: string | null;
+  headSha: string | null;
 }
 
 export interface PrDiffFileEntry {
@@ -431,15 +438,21 @@ export function githubListManagedWorktrees(repoKey: string): Promise<GitHubManag
   return invoke<GitHubManagedWorktreeRecord[]>("github_list_managed_worktrees", { repoKey });
 }
 
-export function githubRecordManagedWorktree(
+export const GITHUB_MANAGED_WORKTREES_CHANGED_EVENT = "nodalstudio:github-managed-worktrees-changed";
+
+export async function githubRecordManagedWorktree(
   input: GitHubManagedWorktreeRecord,
 ): Promise<GitHubManagedWorktreeRecord> {
-  return invoke<GitHubManagedWorktreeRecord>("github_record_managed_worktree", { input });
+  const record = await invoke<GitHubManagedWorktreeRecord>("github_record_managed_worktree", { input });
+  window.dispatchEvent(new Event(GITHUB_MANAGED_WORKTREES_CHANGED_EVENT));
+  return record;
 }
 
-export function githubDeleteManagedWorktreeRecord(repoKey: string, worktreePath: string): Promise<number> {
-  if (!isGitHubDesktopAvailable()) return Promise.resolve(0);
-  return invoke<number>("github_delete_managed_worktree_record", { repoKey, worktreePath });
+export async function githubDeleteManagedWorktreeRecord(repoKey: string, worktreePath: string): Promise<number> {
+  if (!isGitHubDesktopAvailable()) return 0;
+  const deleted = await invoke<number>("github_delete_managed_worktree_record", { repoKey, worktreePath });
+  window.dispatchEvent(new Event(GITHUB_MANAGED_WORKTREES_CHANGED_EVENT));
+  return deleted;
 }
 
 export function codeReviewListGitRemotes(projectId: string): Promise<GitRemoteInfo[]> {

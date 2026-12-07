@@ -8,6 +8,7 @@ import {
 import { isGitHubDesktopAvailable } from "../../platform/github";
 import { sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import { ActionIcon } from "../ActionIcon";
+import { IconButton } from "../IconButton";
 import { useActiveTask } from "./ActiveTaskContext";
 import "./github.css";
 
@@ -46,6 +47,11 @@ export function ActiveTaskBar() {
   }
 
   const isReviewMode = activeTask.interactionMode === "review";
+  const taskNumber = `#${ref.number}`;
+  const titlePrefix = `${taskNumber} `;
+  const taskTitle = activeTask.title.startsWith(titlePrefix)
+    ? activeTask.title.slice(titlePrefix.length).trimStart()
+    : activeTask.title;
   const hasModelEvidence = Boolean(activeTask.attachedEvidence?.modelMigrationMarkdown);
   const showDraftPr = ref.kind === "issue" && !ref.linkedPrNumber;
   const showReviewSummary = ref.kind === "pr";
@@ -72,13 +78,13 @@ export function ActiveTaskBar() {
       aria-label={t("activeTask.label")}
     >
       <div className="active-task-bar-identity">
-        <span className="active-task-bar-icon" data-kind={ref.kind} aria-hidden="true">
-          <ActionIcon name={ref.kind === "pr" ? "pullRequest" : "issueOpen"} />
-        </span>
-        <span className="active-task-bar-number">{`#${ref.number}`}</span>
-        <span className="active-task-bar-title" title={activeTask.title}>
-          {activeTask.title}
-        </span>
+        <div className="active-task-bar-heading">
+          <span className="active-task-bar-icon" data-kind={ref.kind} aria-hidden="true">
+            <ActionIcon name={ref.kind === "pr" ? "pullRequest" : "issueOpen"} />
+          </span>
+          <span className="active-task-bar-number">{taskNumber}</span>
+          <span className="active-task-bar-title" title={taskTitle}>{taskTitle}</span>
+        </div>
         <span
           className="active-task-bar-pill"
           data-mode={isReviewMode ? "review" : "develop"}
@@ -158,13 +164,13 @@ export function ActiveTaskBar() {
           </Button>
         )}
         {showCleanWorktree && (
-          <Button
-            size="small"
-            variant="ghost"
+          <IconButton
+            className="active-task-bar-tool"
+            icon="trash"
+            label={t("codeReview.tasks.cleanWorktree")}
+            floatingTooltip={t("codeReview.tasks.cleanWorktree")}
             onClick={() => cleanWorktree(activeTask)}
-          >
-            {t("codeReview.tasks.cleanWorktree")}
-          </Button>
+          />
         )}
         {(() => {
           const safeRefUrl = sanitizeExternalHttpUrl(ref.url);
@@ -186,16 +192,13 @@ export function ActiveTaskBar() {
             </a>
           );
         })()}
-        <Button
-          size="small"
-          variant="ghost"
-          className="active-task-bar-dismiss"
-          aria-label={t("activeTask.dismiss")}
-          title={t("activeTask.dismiss")}
+        <IconButton
+          className="active-task-bar-tool"
+          icon="close"
+          label={t("activeTask.dismiss")}
+          floatingTooltip={t("activeTask.dismiss")}
           onClick={dismissActiveTask}
-        >
-          <ActionIcon name="close" />
-        </Button>
+        />
       </div>
     </div>
   );

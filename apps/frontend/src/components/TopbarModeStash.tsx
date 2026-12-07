@@ -238,7 +238,7 @@ export function TopbarModeContextMenu<T extends string>({
   return (
     <div
       ref={menuRef}
-      className="schema-object-menu topbar-mode-context-menu"
+      className="schema-object-menu ds-menu-surface topbar-mode-context-menu"
       role="menu"
       tabIndex={-1}
       aria-label={t("navigation.stashContextMenuLabel", { name: menu.label })}

@@ -531,7 +531,7 @@ export function ConnectionFolderSettings({
         onChange={(checked) => updateScope("globalNote", checked)}
       />
       <SelectRow
-        label={t("connectionFolder.conflictStrategy")}
+        searchKey="connectionFolder.conflictStrategy" label={t("connectionFolder.conflictStrategy")}
         description={t("connectionFolder.conflictStrategyDescription")}
         value={conflictStrategy}
         disabled={busy}
@@ -544,7 +544,7 @@ export function ConnectionFolderSettings({
       />
     </SettingsGroup> : null}
     {!inReviewView ? <SettingsGroup title={t("connectionFolder.syncFolder")}>
-      <SelectRow label={t("connectionFolder.provider")} value={provider} options={providerOptions} disabled={uiLocked}
+      <SelectRow searchKey="connectionFolder.provider" label={t("connectionFolder.provider")} value={provider} options={providerOptions} disabled={uiLocked}
         onChange={(value) => setProvider(value as ConnectionFolderProvider)} />
       {status?.folder ? <div className="setting-row connection-folder-location">
         <span><strong>{t("connectionFolder.currentFolder")}</strong>

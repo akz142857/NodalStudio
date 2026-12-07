@@ -1,9 +1,17 @@
 import { useOntologyDefinitions } from "./components/ontology/use-ontology-definitions";
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
+import { createCodeReviewStore } from "./components/code-view/code-review-store";
+import { WORKSPACE_LEFT_WIDTH } from "./design-system/workspace-layout";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
+import {
+  buildManagedWorktreeItems, managedWorktreeHygieneKey, managedWorktreeLinksKey,
+  useManagedWorktreeHygiene, useManagedWorktreeLinks, type WorktreeInspectRequest,
+} from "./components/agents/managed-worktree-items";
+import { AGENT_RECORDS_CHANGED_EVENT } from "./components/code-view/agents/agent-storage";
+import { GITHUB_MANAGED_WORKTREES_CHANGED_EVENT } from "./platform/github";
 import { openPlatformExternalUrl } from "./platform/open-external-url";
 import { resolveCodeProjectRepoKey, type CodeFileOpenRequest, type CodeReviewProject } from "./platform/code-review";
 import { findDocumentObject } from "./components/object-document-model";
@@ -59,7 +67,7 @@ import { StructureTools } from "./components/StructureTools";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
 import { useResolvedTheme } from "./design-system/theme";
-import type { SettingsCategory } from "./components/SettingsPage";
+import type { SettingsCategory, SettingsLeaveRequest } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
 import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
@@ -86,7 +94,7 @@ import { aliasQueryKey, deletePersonalAlias, savePersonalAlias, SearchAliasesCon
 import { formatTableId } from "./components/agents/agent-db-context";
 import { saveStoredOrchestrationByRepo } from "./components/agents/agent-orchestration";
 import { createSchemaSearchStore, DeferredSearchQuery } from "./components/schema-search-store";
-import { createAgentPresenceStore } from "./components/agents/agent-presence-store";
+import { createAgentPresenceStore, useAgentPresence } from "./components/agents/agent-presence-store";
 import { TopbarAgentHub, type TopbarAgentContextChip } from "./components/agents/TopbarAgentHub";
 import { domainMembershipAddition } from "./graph/table-selection";
 import { collectModelTableChanges, modelTableKey } from "./graph/model-table-changes";
@@ -147,7 +155,7 @@ type PanelPreference = {
   width: number;
 };
 
-const LEFT_PANEL_DEFAULT: PanelPreference = { expanded: true, width: 322 };
+const LEFT_PANEL_DEFAULT: PanelPreference = { expanded: true, width: WORKSPACE_LEFT_WIDTH };
 const RIGHT_PANEL_DEFAULT: PanelPreference = { expanded: false, width: 280 };
 const LEFT_PANEL_LIMITS = { min: 220, max: 480 };
 const RIGHT_PANEL_LIMITS = { min: 240, max: 520 };
@@ -315,6 +323,7 @@ export function App() {
   const runRefresh = refreshOperation.run;
   const refreshState = refreshOperation.busy ? "refreshing" : refreshOperation.state?.phase === "error" ? "error" : "idle";
   const [leftPanel, setLeftPanel] = useState(LEFT_PANEL_DEFAULT);
+  const [codeLayoutStore] = useState(createCodeReviewStore);
   const [codeSidebarExpanded, setCodeSidebarExpanded] = useState(true);
   const codeSidebarId = useId();
   const [codeOutlineExpanded, setCodeOutlineExpanded] = useState(false);
@@ -353,6 +362,18 @@ export function App() {
   const [settingsAvailable, setSettingsAvailable] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("general");
+  const settingsLeave = useRef<SettingsLeaveRequest>(null);
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (window.location.hash.startsWith("#/settings/")) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+  }, []);
+  const leaveSettings = useCallback((onLeave: () => void) => {
+    const leave = () => { closeSettings(); onLeave(); };
+    if (settingsLeave.current) settingsLeave.current(leave);
+    else leave();
+  }, [closeSettings]);
   const [dataSources, setDataSources] = useState<DataSourceProfile[]>([]);
   const [activeConnectionId, setActiveConnectionId] = useState<string>();
   const [sourcesRevision, setSourcesRevision] = useState(0);
@@ -649,11 +670,11 @@ export function App() {
     setTableDdlTarget(undefined);
   }
   const ontologySnapshot = runtime.data?.kind === "desktop" && !historyPreview ? snapshot : undefined;
-  const showStructureTools = mode === "database" || mode === "explore" || mode === "changes";
+  const inStructureWorkspace = mode === "database" || mode === "explore" || mode === "changes";
   const reviewSummary = useQuery({
     queryKey: ["change-review-summary", ontologySnapshot?.sourceId, ontologySnapshot?.id],
     queryFn: ontologySnapshot ? () => platform.getChangeReviewSummary(ontologySnapshot.sourceId) : skipToken,
-    enabled: showStructureTools,
+    enabled: inStructureWorkspace,
     networkMode: "always",
     staleTime: 30_000,
     retry: false,
@@ -784,14 +805,15 @@ export function App() {
   const historicalSelection = Boolean(snapshot && selectedTable && !currentTable);
 
   const openSchemaSearch = useCallback(() => {
-    setSettingsOpen(false);
-    setPreflightOpen(false);
-    setSearchOpen(true);
-    window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
+    leaveSettings(() => {
+      setPreflightOpen(false);
+      setSearchOpen(true);
+      window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
     });
-  }, [setPreflightOpen, setSearchOpen]);
+  }, [leaveSettings, setPreflightOpen, setSearchOpen]);
 
   const locateTable = useCallback((table: TableDefinition) => {
     if (!snapshot) return;
@@ -994,6 +1016,7 @@ export function App() {
 
   const clearOpenDatabase = useCallback(() => {
     setSnapshot(undefined);
+    setToolsOpen(false);
     setChangeSet(undefined);
     setHistoryPreview(false);
     setModelSubView("er");
@@ -1871,9 +1894,64 @@ export function App() {
     enabled: hasCodeWorkspace,
     staleTime: 5_000,
   });
+  const managedRepoKey = resolveCodeProjectRepoKey(activeCodeProject.data ?? null);
+  const managedProjectId = activeCodeProject.data?.id;
+  const showManagedWorktrees = Boolean(managedRepoKey && managedProjectId && activeCodeProject.data?.git !== "folder"
+    && runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore");
+  const managedProjectChanges = useQuery({
+    queryKey: codeReviewKeys.changes(managedProjectId ?? "none"),
+    queryFn: () => platform.codeReview!.changes(managedProjectId!),
+    enabled: showManagedWorktrees,
+    networkMode: "always",
+    retry: false,
+  });
+  const managedWorktreePath = managedProjectChanges.data?.git?.worktrees?.find((worktree) => worktree.current)?.path ?? null;
+  const managedWorktrees = useManagedWorktreeHygiene(managedWorktreePath, showManagedWorktrees);
+  const managedLinks = useManagedWorktreeLinks(managedRepoKey, showManagedWorktrees && Boolean(managedWorktrees.data?.entries.length));
+  const worktreeMembers = useAgentPresence(agentPresenceStore, (state) => state.members);
+  const projectManagedWorktrees = useMemo(
+    () => buildManagedWorktreeItems(managedWorktrees.data?.entries ?? [], managedRepoKey, managedLinks.data, worktreeMembers),
+    [managedLinks.data, managedRepoKey, managedWorktrees.data, worktreeMembers],
+  );
+  const [worktreeInspectRequest, setWorktreeInspectRequest] = useState<WorktreeInspectRequest | null>(null);
+  const worktreeInspectNonce = useRef(0);
+  const watchManagedWorktrees = platform.codeReview?.subscribeWorkspaceChanges;
+  useEffect(() => {
+    if (!showManagedWorktrees) return;
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    let timer: number | undefined;
+    const refreshInventory = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+      }, 250);
+    };
+    const refreshLinks = () => {
+      void queryClient.invalidateQueries({ queryKey: managedWorktreeLinksKey });
+    };
+    const refreshInventoryAndLinks = () => { refreshLinks(); refreshInventory(); };
+    window.addEventListener(AGENT_RECORDS_CHANGED_EVENT, refreshLinks);
+    window.addEventListener(GITHUB_MANAGED_WORKTREES_CHANGED_EVENT, refreshInventoryAndLinks);
+    void watchManagedWorktrees?.((event) => {
+      if (event.projectId === managedProjectId && (event.gitChanged || event.worktreesChanged)) refreshInventory();
+    }).then((stop) => {
+      if (disposed) stop();
+      else unsubscribe = stop;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      unsubscribe?.();
+      window.removeEventListener(AGENT_RECORDS_CHANGED_EVENT, refreshLinks);
+      window.removeEventListener(GITHUB_MANAGED_WORKTREES_CHANGED_EVENT, refreshInventoryAndLinks);
+    };
+  }, [managedProjectId, queryClient, showManagedWorktrees, watchManagedWorktrees]);
+
   const [pendingGitHubTaskUrl, setPendingGitHubTaskUrl] = useState<ParsedGitHubUrl | null>(null);
   const [externalTaskModalRequest, setExternalTaskModalRequest] = useState<{
-    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree";
+    kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
+    worktree?: { repoKey: string; path: string; view: "local" | "branch" };
     task?: AgentTaskRecord;
     nonce: number;
   } | null>(null);
@@ -1918,6 +1996,23 @@ export function App() {
     setExternalTaskModalRequest({
       kind,
       task,
+      nonce: externalTaskModalNonceRef.current,
+    });
+    openCodeReview();
+  }
+  function inspectManagedWorktree(path: string | null) {
+    if (!managedRepoKey) return;
+    worktreeInspectNonce.current += 1;
+    setWorktreeInspectRequest({ repoKey: managedRepoKey, path, nonce: worktreeInspectNonce.current });
+    setAgentsContextDockExpanded(true);
+    switchWorkspace("agents");
+  }
+  function openManagedWorktreeChanges(path: string, view: "local" | "branch") {
+    if (!managedRepoKey || !hasCodeWorkspace) return;
+    externalTaskModalNonceRef.current += 1;
+    setExternalTaskModalRequest({
+      kind: "worktreeChanges",
+      worktree: { repoKey: managedRepoKey, path, view },
       nonce: externalTaskModalNonceRef.current,
     });
     openCodeReview();
@@ -2029,17 +2124,18 @@ export function App() {
   const commands: AppCommand<WorkspaceCommandId>[] = [
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
       available: mode === "code" || Boolean(snapshot), shortcut: appShortcut(bindings.focusSearch) },
-    { id: "open-code", group: "view", icon: "codeDocument", label: t("codeReview.title"), keywords: "repository source SQL changes review 仓库 代码 审阅",
-      available: hasCodeWorkspace, shortcut: modeShortcut("code") },
-    { id: "open-agents", group: "view", icon: "ai", label: t(agentsLabel), keywords: "agent ai codex claude antigravity opencode 智能体 助手",
-      shortcut: modeShortcut("agents") },
-    { id: "open-terminal", group: "view", icon: "terminal", label: t("terminal.title"), keywords: "shell console zsh bash powershell cli 终端 命令行",
-      available: hasTerminalWorkspace, shortcut: modeShortcut("terminal") },
-    { id: "open-model", group: "view", icon: "canvas", label: t(modelLabel), keywords: "ER diagram 关系图",
-      shortcut: modeShortcut("explore") },
+    ...modeOptions.map(({ command, icon, shortcutLabel, available, value }): AppCommand<WorkspaceCommandId> => ({
+      id: command, group: "view", icon, label: t(value === "code" ? "codeReview.title" : value === "terminal" ? "terminal.title" : shortcutLabel),
+      available, shortcut: modeShortcut(value), keywords: {
+        code: "repository source SQL changes review 仓库 代码 审阅",
+        agents: "agent ai codex claude antigravity opencode 智能体 助手",
+        terminal: "shell console zsh bash powershell cli 终端 命令行",
+        explore: "ER diagram 关系图",
+        database: "browse table rows SQL query editor 浏览数据 查询 编辑器",
+      }[value],
+    })),
     { id: "open-ontology", group: "view", icon: "relationships", label: t("navigation.openOntology"), keywords: "business definitions 业务口径",
       available: Boolean(ontologySnapshot) },
-    { id: "open-database", group: "view", icon: "database", label: t(databaseLabel), keywords: "browse table rows SQL query editor 浏览数据 查询 编辑器", shortcut: modeShortcut("database") },
     { id: "open-note", group: "view", icon: "stickyNote", label: t("globalNote.title"), keywords: "sticky scratchpad markdown notes 便签 临时 笔记",
       available: desktopShortcuts, shortcut: GLOBAL_NOTE_SHORTCUT },
     { id: "new-sql-tab", group: "structure", icon: "codeDocument", label: t("databaseWorkbench.newSqlCommand"), keywords: "SQL query new tab editor 新建 查询 标签页",
@@ -2136,8 +2232,7 @@ export function App() {
       case "focus-selected": window.dispatchEvent(new Event("nodalstudio:focus-selected-table")); return;
       case "relayout": window.dispatchEvent(new Event("nodalstudio:relayout-canvas")); return;
       case "ddl-preview":
-        setSettingsOpen(false);
-        setDdlPreviewOpen(true, commandPaletteTrigger.current);
+        leaveSettings(() => setDdlPreviewOpen(true, commandPaletteTrigger.current));
         return;
       case "refresh":
         if (mode === "code") { window.dispatchEvent(new Event("nodalstudio:code-refresh")); return; }
@@ -2519,9 +2614,9 @@ export function App() {
                 y,
               });
             }}
-            options={orderedModes.map(({ value, label, shortcutLabel, shortcut }) => {
+            options={orderedModes.map(({ value, label, icon, shortcutLabel, shortcut }) => {
               const hint = workspaceShortcutHint(t(shortcutLabel), shortcut);
-              return { value, label: t(label), ...hint, title: hint && `${hint.title} · ${t("navigation.reorderHelp", {
+              return { value, label: t(label), icon, ...hint, title: hint && `${hint.title} · ${t("navigation.reorderHelp", {
                 shortcut: `${formatCommandShortcut("Alt+Shift+ArrowLeft")} / ${formatCommandShortcut("Alt+Shift+ArrowRight")}`,
               })}` };
             })}
@@ -2620,6 +2715,9 @@ export function App() {
                 return chips;
               })()}
               onOpenAgentsWorkspace={() => switchWorkspace("agents")}
+              managedWorktrees={projectManagedWorktrees}
+              onInspectWorktrees={inspectManagedWorktree}
+              onRefreshWorktrees={managedWorktreePath ? () => void managedWorktrees.refetch() : undefined}
               onDispatchFallback={({ prompt, switchToAgents }) => {
                 setAgentsMounted(true);
                 const source = mode === "database"
@@ -3115,6 +3213,10 @@ export function App() {
                 setSidebarOpen={setAgentsSidebarExpanded}
                 contextDockId={agentsContextDockId}
                 contextDockOpen={agentsContextDockExpanded}
+                managedWorktrees={projectManagedWorktrees}
+                worktreeInspectRequest={worktreeInspectRequest}
+                onConsumeWorktreeInspect={(nonce) => setWorktreeInspectRequest((request) => request?.nonce === nonce ? null : request)}
+                onOpenWorktreeChanges={platform.codeReview?.switchWorktree ? openManagedWorktreeChanges : undefined}
                 setContextDockOpen={setAgentsContextDockExpanded}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
@@ -3183,7 +3285,7 @@ export function App() {
           />
           </LocalAdaptationEnabled.Provider>
           {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
-          {(mode === "explore" || mode === "changes") && !preflightOpen && !documentVisible ? (
+          {snapshot && (mode === "explore" || mode === "changes") && !preflightOpen && !documentVisible ? (
             <div className="model-subview-toolbar">
               {ontologySnapshot ? (
                 <Segmented<"er" | "ontology" | "changes">
@@ -3252,7 +3354,7 @@ export function App() {
             }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
           ) : mode === "agents" || mode === "terminal" || mode === "database" ? null : mode === "code" ? (
             hasCodeWorkspace && platform.codeReview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
-              <CodeReviewWorkspace api={platform.codeReview} sidebarId={codeSidebarId} searchAnchor={codeSearchAnchor}
+              <CodeReviewWorkspace api={platform.codeReview} layoutStore={codeLayoutStore} sidebarId={codeSidebarId} searchAnchor={codeSearchAnchor}
                 sidebarOpen={codeSidebarExpanded} setSidebarOpen={setCodeSidebarExpanded}
                 outlineId={codeOutlineId} outlineOpen={codeInspectorAvailable && codeOutlineExpanded}
                 eslintAvailability={!runtime.data?.localEslint ? "eslintUnavailable"
@@ -3498,7 +3600,6 @@ export function App() {
       ) : null}
       {settingsOpen ? (
         <Suspense fallback={<div className="page-loading-overlay" role="status">{t("navigation.loadingWorkspace")}</div>}><SettingsPage
-          key={settingsCategory}
           platform={platform}
           settings={settings}
           runtime={runtime.data}
@@ -3517,10 +3618,9 @@ export function App() {
           activeRepoName={activeCodeProject.data?.name}
           onOpenExternalUrl={openExternalUrl}
           initialCategory={settingsCategory}
-          onClose={() => {
-            setSettingsOpen(false);
-            window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-          }}
+          onCategoryChange={setSettingsCategory}
+          leaveRef={settingsLeave}
+          onClose={closeSettings}
           onUpdateApp={updateAppSettings}
           onCheckForUpdates={checkForUpdates}
           onUpdateSource={updateSourceSettings}
@@ -3584,7 +3684,7 @@ export function App() {
             setSemantics(emptySemantics);
             setDataSources([]);
             setSettings(defaultEffectiveSettings());
-            setSettingsOpen(false);
+            closeSettings();
             return Promise.resolve();
           }}
         /></Suspense>

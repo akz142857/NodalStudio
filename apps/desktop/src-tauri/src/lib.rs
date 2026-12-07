@@ -2595,6 +2595,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    | tauri::WindowEvent::Focused(_)
+                    | tauri::WindowEvent::ThemeChanged(_)
+            ) {
+                startup_window::restore_titlebar_controls(window);
+            }
             if matches!(event, tauri::WindowEvent::Focused(true)) {
                 purchase::start(window.app_handle().clone());
             }
@@ -2736,6 +2747,7 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::prepare_resume_agent_orchestrator_plan,
                 commands::agent_orchestrator_mcp::compute_workspace_diff_fingerprint,
                 code_view::managed_worktree::list_managed_worktree_hygiene,
+                code_view::managed_worktree::preserve_managed_worktree_head,
                 code_view::managed_worktree::cleanup_managed_worktree,
                 code_view::managed_worktree::create_compare_worktrees,
                 code_view::managed_worktree::inspect_compare_worktrees_diff,
