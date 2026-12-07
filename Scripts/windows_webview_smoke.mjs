@@ -52,7 +52,7 @@ async function evaluate(expression) {
 const invoke = (name, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(name)}, ${JSON.stringify(args)})`);
 try {
   const workspaceReady = `(() => {
-    const selected = document.querySelector('#root .app-shell > .topbar > .segmented button[aria-pressed="true"]');
+    const selected = document.querySelector('#root .app-shell > .topbar .segmented button[data-navigation-item][aria-pressed="true"]');
     const workspace = document.querySelector('#root .app-shell > .workspace');
     const visible = element => Boolean(element?.getClientRects().length && getComputedStyle(element).visibility === 'visible');
     return visible(selected) && visible(workspace) && Boolean(selected.innerText.trim() && workspace.innerText.trim());
