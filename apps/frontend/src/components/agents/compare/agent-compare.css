@@ -662,10 +662,12 @@
   color: var(--ds-danger);
 }
 
+.ds-surface .agents-composer-compare-trigger,
 .agents-composer-compare-trigger {
   display: inline-flex;
   align-items: center;
   gap: var(--ds-space-1);
+  min-height: var(--ds-control-height-small);
   height: var(--ds-control-height-small);
   padding: 0 var(--ds-space-2);
   border: 1px solid var(--ds-border);

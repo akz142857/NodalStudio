@@ -197,6 +197,12 @@ export interface RunAgentCliTurnInput {
   allowDynamicDbTools?: boolean;
   allowFullSchemaDbMcp?: boolean;
   selectedDbTableKeys?: string[];
+  enableBrowserMcp?: boolean;
+  browserMcpMode?: "observe_only" | "interactive";
+  defaultPreviewUrl?: string | null;
+  browserProfileMode?: "ephemeral" | "project";
+  browserRepoKey?: string | null;
+  browserBinaryPath?: string | null;
 }
 
 export interface AgentCliTurnResult {

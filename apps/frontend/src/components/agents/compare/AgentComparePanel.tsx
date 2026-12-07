@@ -1,7 +1,9 @@
 import { memo, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { useI18n } from "../../../i18n";
+import { getPlatform } from "../../../platform";
 import type { CompareWorktreeDiffEntry } from "../../../platform/agent-cli-driver";
+import { useLocalPreviewPorts } from "../../terminal/terminal-preview-ports";
 import { ActionIcon } from "../../ActionIcon";
 import { MarkdownContent } from "../../code-view/CodeMarkdownPreview";
 import type { AgentNativeTool, AgentRunRecord } from "../../code-view/agents/agent-types";
@@ -69,6 +71,12 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
   onKeepAndCleanOthers: (winner: CompareCandidateSlot) => void;
 }) {
   const { t } = useI18n();
+  const candidatePreviewPorts = useLocalPreviewPorts(candidate.worktreePath).filter(
+    (entry) =>
+      entry.alive &&
+      entry.worktreePath !== null &&
+      candidate.worktreePath.replace(/\\/g, "/").replace(/\/+$/, "") === entry.worktreePath,
+  );
   const storeLiveTurn = useLiveTurnForSession(
     turnsStore ?? FALLBACK_TURNS_STORE,
     repoKey ?? "",
@@ -230,6 +238,29 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
       ) : <p className="agents-compare-preview">{previewText}</p>)}
 
       <div className="agents-compare-card-actions">
+        {!isCleaned && candidatePreviewPorts.length > 0 && (
+          <button
+            type="button"
+            className="agents-compare-action-btn"
+            title={t("agentsWorkspace.browserBridge.openUrlTitle", {
+              url: candidatePreviewPorts[0].url,
+            })}
+            onClick={() => {
+              const target = candidatePreviewPorts[0];
+              const platform = getPlatform();
+              if (platform.browserBridge) {
+                void platform.browserBridge
+                  .openUrl({ url: target.url, profileMode: "ephemeral", repoKey })
+                  .catch(() => platform.terminal?.openUrl(target.url).catch(() => {}));
+              } else {
+                void platform.terminal?.openUrl(target.url).catch(() => {});
+              }
+            }}
+          >
+            :{candidatePreviewPorts[0].port}
+          </button>
+        )}
+
         {!candidate.agentId && (
           <button
             type="button"

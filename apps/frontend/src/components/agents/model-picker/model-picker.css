@@ -12,8 +12,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 26px;
-  height: 26px;
+  min-height: var(--ds-control-height-small);
+  height: var(--ds-control-height-small);
   max-width: 240px;
   padding: 0 9px;
   border-radius: var(--ds-radius-pill);

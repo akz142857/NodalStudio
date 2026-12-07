@@ -26,6 +26,8 @@ pub struct AppSettings {
     pub updates: UpdateSettings,
     #[serde(default)]
     pub terminal: TerminalSettings,
+    #[serde(default)]
+    pub browser_bridge: BrowserBridgeSettings,
     pub advanced: AdvancedSettings,
 }
 
@@ -44,9 +46,34 @@ impl Default for AppSettings {
             shortcuts: ShortcutSettings::default(),
             updates: UpdateSettings::default(),
             terminal: TerminalSettings::default(),
+            browser_bridge: BrowserBridgeSettings::default(),
             advanced: AdvancedSettings::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserBridgeProfileMode {
+    #[default]
+    Ephemeral,
+    Project,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserBridgeMcpMode {
+    #[default]
+    ObserveOnly,
+    Interactive,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserBridgeSettings {
+    pub custom_binary_path: String,
+    pub profile_mode: BrowserBridgeProfileMode,
+    pub default_mcp_mode: BrowserBridgeMcpMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,6 +1012,8 @@ pub enum SettingsValidationError {
     InvalidRetention,
     #[error("project settings require a project identifier")]
     InvalidProjectId,
+    #[error("browser binary path must not exceed 1024 characters or contain control characters")]
+    InvalidBrowserBinaryPath,
 }
 
 impl AppSettings {
@@ -1015,6 +1044,15 @@ impl AppSettings {
             || !is_optional_hex_color(&self.terminal.cursor_text_color)
         {
             return Err(SettingsValidationError::InvalidTerminalCursorColor);
+        }
+        if self.browser_bridge.custom_binary_path.len() > 1024
+            || self
+                .browser_bridge
+                .custom_binary_path
+                .chars()
+                .any(char::is_control)
+        {
+            return Err(SettingsValidationError::InvalidBrowserBinaryPath);
         }
         Ok(())
     }
@@ -1454,6 +1492,31 @@ mod reply_preferences_tests {
         assert!(
             serde_json::from_value::<ReplyPreferences>(serde_json::json!({"language":"arbitrary"}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_bridge_defaults_ephemeral_and_validates_binary_path() {
+        let legacy_json = serde_json::to_value(AppSettings::default()).unwrap();
+        let mut without_bridge = legacy_json.as_object().unwrap().clone();
+        without_bridge.remove("browserBridge");
+        let restored: AppSettings =
+            serde_json::from_value(serde_json::Value::Object(without_bridge)).unwrap();
+        assert_eq!(
+            restored.browser_bridge.profile_mode,
+            BrowserBridgeProfileMode::Ephemeral
+        );
+        assert_eq!(
+            restored.browser_bridge.default_mcp_mode,
+            BrowserBridgeMcpMode::ObserveOnly
+        );
+        assert!(restored.validate().is_ok());
+
+        let mut invalid = AppSettings::default();
+        invalid.browser_bridge.custom_binary_path = "/Applications/Chrome\n--evil".into();
+        assert_eq!(
+            invalid.validate(),
+            Err(SettingsValidationError::InvalidBrowserBinaryPath)
         );
     }
 }

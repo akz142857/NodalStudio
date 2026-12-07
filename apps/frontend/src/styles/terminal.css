@@ -343,6 +343,41 @@
   margin-left: -2px;
 }
 
+.terminal-preview-ports {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  margin-right: var(--ds-space-1);
+}
+
+.terminal-preview-port-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  height: var(--ds-control-height-small);
+  padding: 0 var(--ds-space-2);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast) ease, border-color var(--ds-motion-fast) ease;
+}
+
+.terminal-preview-port-pill:hover {
+  background: var(--ds-hover);
+  border-color: var(--ds-accent);
+}
+
+.terminal-preview-port-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-positive);
+}
+
 .schema-object-menu.terminal-profile-popover {
   width: max-content;
   min-width: min(190px, calc(var(--ds-viewport-width) - 12px));

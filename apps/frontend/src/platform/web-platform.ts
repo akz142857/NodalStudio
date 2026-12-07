@@ -24,6 +24,7 @@ import type {
   IgnoredRelationshipInference,
   RelationshipValidation,
 } from "./types";
+import { createWebBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
 import { defaultAppSettings, defaultDataSourceSettings } from "./settings-defaults";
 import type {
   AppSettings,
@@ -73,6 +74,9 @@ function readAppSettings(): AppSettings {
     notifications: { ...defaults.notifications, ...stored.notifications },
     shortcuts: { bindings: { ...defaults.shortcuts.bindings, ...stored.shortcuts?.bindings } },
     updates: { ...defaults.updates, ...stored.updates },
+    browserBridge: defaults.browserBridge
+      ? { ...defaults.browserBridge, ...stored.browserBridge }
+      : stored.browserBridge,
     advanced: {
       ...defaults.advanced,
       ...stored.advanced,
@@ -116,6 +120,7 @@ function downloadFile(blob: Blob, fileName: string): Promise<FileExportReceipt> 
 }
 
 export class WebPlatform implements NodalStudioPlatform {
+  readonly browserBridge: BrowserBridgePlatform = createWebBrowserBridgePlatform();
   listOntology(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
   confirmOntology(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
   saveOntologySample(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }

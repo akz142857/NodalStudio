@@ -37,7 +37,7 @@ import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
-import type { TerminalSettings } from "../../platform/settings-types";
+import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
@@ -120,6 +120,15 @@ import {
   type AgentPresenceStore,
 } from "./agent-presence-store";
 import { AgentMissionReader } from "./AgentMissionReader";
+import type { BrowserBridgeMcpMode } from "../../platform/browser-bridge";
+import {
+  BrowserPreviewPopoverButton,
+  type BrowserBridgeEvidenceItem,
+} from "./BrowserBridgeCard";
+import {
+  filterPreviewPortsForWorktree,
+  useLocalPreviewPorts,
+} from "../terminal/terminal-preview-ports";
 import { AgentRightInspector, type InspectorTab } from "./AgentRightInspector";
 import {
   AgentProfileSheet,
@@ -312,6 +321,7 @@ export function AgentsWorkspace({
   codeReview,
   terminal,
   terminalSettings,
+  browserBridgeSettings,
   codeNavigation,
   offlineMode = false,
   remoteAiAllowed = true,
@@ -346,6 +356,7 @@ export function AgentsWorkspace({
   codeReview?: CodeReviewPlatform;
   terminal?: TerminalPlatform;
   terminalSettings?: TerminalSettings;
+  browserBridgeSettings?: BrowserBridgeSettings;
   codeNavigation?: TerminalCodeNavigation;
   offlineMode?: boolean;
   remoteAiAllowed?: boolean;
@@ -537,6 +548,11 @@ export function AgentsWorkspace({
   // Right Shared Context Dock state
   const [dbSelectionBySource, setDbSelectionBySource] = useState<Record<string, AgentDbContextSelection>>({});
   const [allowDynamicDbToolsBySource, setAllowDynamicDbToolsBySource] = useState<Record<string, boolean>>({});
+  const [enableBrowserMcp, setEnableBrowserMcp] = useState(false);
+  const [browserMcpModeOverride, setBrowserMcpModeOverride] = useState<BrowserBridgeMcpMode | null>(null);
+  const browserMcpMode: BrowserBridgeMcpMode = browserMcpModeOverride ?? browserBridgeSettings?.defaultMcpMode ?? "observe_only";
+  const [pendingBrowserEvidence, setPendingBrowserEvidence] = useState<BrowserBridgeEvidenceItem[]>([]);
+  const detectedPreviewPorts = useLocalPreviewPorts();
   const [allowFullSchemaDbMcpBySource, setAllowFullSchemaDbMcpBySource] = useState<Record<string, boolean>>({});
   const [tableFilter, setTableFilter] = useState("");
   const [includeChangedSummary, setIncludeChangedSummary] = useState(true);
@@ -1951,7 +1967,15 @@ export function AgentsWorkspace({
 
 Task: `
       : "";
-    const fullPrompt = roleContext + cleanPrompt + mentionHint + buildContextPromptSuffix({
+    const submittedBrowserEvidence =
+      !params.compareBaseCommit && pendingBrowserEvidence.length > 0
+        ? pendingBrowserEvidence
+        : [];
+    const browserEvidenceSuffix =
+      submittedBrowserEvidence.length > 0
+        ? `\n\n## Browser Preview Evidence\n\n${submittedBrowserEvidence.map((item) => item.markdown).join("\n")}`
+        : "";
+    const fullPrompt = roleContext + cleanPrompt + mentionHint + browserEvidenceSuffix + buildContextPromptSuffix({
       changedPaths,
       includeChanged: includeChangedSummary,
       databaseContextMarkdown: compiledDbContext.markdown,
@@ -2026,6 +2050,9 @@ Task: `
     }
     const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
     setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
+    if (submittedBrowserEvidence.length > 0) {
+      setPendingBrowserEvidence([]);
+    }
     setForwardedQuoteBySession((prev) => {
       if (!prev[scopedSessionKey] && !prev[submittedDraftKey]) return prev;
       const next = { ...prev };
@@ -2090,6 +2117,15 @@ Task: `
         allowDynamicDbTools: dynamicDbMcpEnabled,
         allowFullSchemaDbMcp: dynamicDbMcpEnabled && allowFullSchemaDbMcp,
         selectedDbTableKeys: compiledDbContext.resolvedTableKeys,
+        enableBrowserMcp: enableBrowserMcp && !params.compareBaseCommit,
+        browserMcpMode,
+        defaultPreviewUrl:
+          filterPreviewPortsForWorktree(detectedPreviewPorts, effectiveWorktreePath).find(
+            (item) => item.alive,
+          )?.url ?? null,
+        browserProfileMode: browserBridgeSettings?.profileMode ?? "ephemeral",
+        browserRepoKey: repoKey || null,
+        browserBinaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
       });
       if (result.providerSessionId) {
         setProviderSessionIdBySession((prev) => {
@@ -2128,6 +2164,9 @@ Task: `
             [scopedSessionKey]: cleanPrompt,
             ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: cleanPrompt } : {}),
           }));
+          if (submittedBrowserEvidence.length > 0) {
+            setPendingBrowserEvidence((prev) => (prev.length === 0 ? submittedBrowserEvidence : prev));
+          }
         }
         showToast(message, "error");
         return;
@@ -2168,6 +2207,9 @@ Task: `
       }
       // Compare prompts are already saved in the board.
       if (!params.compareBaseCommit) {
+        if (submittedBrowserEvidence.length > 0) {
+          setPendingBrowserEvidence((prev) => (prev.length === 0 ? submittedBrowserEvidence : prev));
+        }
         setDraftBySession((prev) => ({
           ...prev,
           [scopedSessionKey]: cleanPrompt,
@@ -3453,7 +3495,7 @@ Task: `
                         </div>
                       )}
                       <div className="agents-chat-composer-card">
-                      {(activeSessionGitHubTaskMeta?.interactionMode === "review" || compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0)) && (
+                      {(activeSessionGitHubTaskMeta?.interactionMode === "review" || compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0) || enableBrowserMcp) && (
                         <div className="agents-workspace-context-pills">
                           {activeSessionGitHubTaskMeta?.interactionMode === "review" && (
                             <span className="agents-workspace-context-pill" data-mode="review">
@@ -3476,6 +3518,45 @@ Task: `
                               {t("codeReview.agents.changedFilesSummary", { count: changedPaths.length })}
                             </span>
                           )}
+                          {enableBrowserMcp && (
+                            <span className="agents-workspace-context-pill">
+                              {browserMcpMode === "interactive"
+                                ? t("agentsWorkspace.browserBridge.pillInteractive")
+                                : t("agentsWorkspace.browserBridge.pillObserveOnly")}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {pendingBrowserEvidence.length > 0 && (
+                        <div className="browser-bridge-evidence-strip">
+                          {pendingBrowserEvidence.map((item) => (
+                            <span key={item.id} className="browser-bridge-evidence-chip">
+                              {item.thumbnailDataUri && (
+                                <img
+                                  src={item.thumbnailDataUri}
+                                  alt={item.label}
+                                  className="browser-bridge-evidence-thumb"
+                                />
+                              )}
+                              <span>
+                                {item.label}
+                                {item.detail ? ` · ${item.detail}` : ""}
+                              </span>
+                              <button
+                                type="button"
+                                className="browser-bridge-evidence-remove"
+                                aria-label={t("agentsWorkspace.rosterClose")}
+                                onClick={() =>
+                                  setPendingBrowserEvidence((prev) =>
+                                    prev.filter((entry) => entry.id !== item.id),
+                                  )
+                                }
+                              >
+                                <ActionIcon name="close" />
+                              </button>
+                            </span>
+                          ))}
                         </div>
                       )}
 
@@ -3624,6 +3705,20 @@ Task: `
                               <span>{t("agentsWorkspace.compare.launchButton")}</span>
                             </button>
                           )}
+                          <BrowserPreviewPopoverButton
+                            repoKey={repoKey}
+                            worktreePath={activeWorktreePath}
+                            enableBrowserMcp={enableBrowserMcp}
+                            onEnableBrowserMcpChange={setEnableBrowserMcp}
+                            browserMcpMode={browserMcpMode}
+                            onBrowserMcpModeChange={setBrowserMcpModeOverride}
+                            defaultProfileMode={browserBridgeSettings?.profileMode ?? "ephemeral"}
+                            customBinaryPath={browserBridgeSettings?.customBinaryPath?.trim() || null}
+                            onAttachEvidence={(item) => {
+                              setPendingBrowserEvidence((prev) => [...prev.slice(-5), item]);
+                              showToast(t("agentsWorkspace.browserBridge.evidenceAttached"), "ok");
+                            }}
+                          />
                           {remoteAiBlocked && (
                             <span className="agents-chat-sub-hint">
                               {remoteAiBlockMessage}

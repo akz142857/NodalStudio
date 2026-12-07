@@ -13,6 +13,7 @@ import type { TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { collectPaneIds, formatTabTitle } from "./terminal-tree";
+import { useLocalPreviewPorts } from "./terminal-preview-ports";
 import type { TerminalPaneModel, TerminalTabModel } from "./terminal-types";
 
 export interface TerminalTabBarProps {
@@ -33,6 +34,7 @@ export interface TerminalTabBarProps {
   onSplitRight: () => void;
   onSplitDown: () => void;
   onOpenSearch: () => void;
+  onOpenPreviewUrl?: (url: string) => void;
 }
 
 function TabRenameInput({
@@ -108,8 +110,11 @@ export function TerminalTabBar({
   onSplitRight,
   onSplitDown,
   onOpenSearch,
+  onOpenPreviewUrl,
 }: TerminalTabBarProps) {
   const { t } = useI18n();
+  const previewPorts = useLocalPreviewPorts();
+  const visiblePreviewPorts = previewPorts.filter((item) => item.alive).slice(0, 3);
   const [profileMenuAnchor, setProfileMenuAnchor] = useState<HTMLButtonElement>();
   const [dragGhost, setDragGhost] = useState<DragGhostState | undefined>(undefined);
   const barRef = useRef<HTMLDivElement>(null);
@@ -432,6 +437,23 @@ export function TerminalTabBar({
             </>
           )}
         </div>
+
+        {onOpenPreviewUrl && visiblePreviewPorts.length > 0 && (
+          <div className="terminal-preview-ports" aria-label={t("agentsWorkspace.browserBridge.detectedPorts")}>
+            {visiblePreviewPorts.map((entry) => (
+              <button
+                key={entry.key}
+                type="button"
+                className="terminal-preview-port-pill"
+                title={t("agentsWorkspace.browserBridge.openUrlTitle", { url: entry.url })}
+                onClick={() => onOpenPreviewUrl(entry.url)}
+              >
+                <span className="terminal-preview-port-dot" aria-hidden="true" />
+                <span>:{entry.port}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         <button
           type="button"

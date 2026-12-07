@@ -3,6 +3,7 @@ compile_error!("Syntax-only builds cannot enable the full Code extension host.")
 #[cfg(all(not(target_os = "macos"), feature = "code-extensions"))]
 compile_error!("The full Code extension host is supported only on macOS.");
 
+mod browser;
 mod mysql_events;
 mod network_table_edit;
 mod object_ddl;
@@ -2554,6 +2555,7 @@ pub fn run() {
                 semantic_enabled,
             ));
             app.manage(github::GitHubState::new(&cache_dir));
+            app.manage(browser::BrowserBridgeState::new(&cache_dir));
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
             sessions.start_reaper();
@@ -2717,6 +2719,16 @@ pub fn run() {
                 commands::agent_cli_driver::run_agent_cli_turn,
                 commands::agent_cli_driver::cancel_agent_cli_turn,
                 commands::agent_cli_driver::read_agent_preview_image,
+                browser::probe_local_preview_ports,
+                browser::browser_bridge_status,
+                browser::browser_bridge_launch,
+                browser::browser_bridge_attach,
+                browser::browser_bridge_stop,
+                browser::browser_bridge_open_url,
+                browser::browser_bridge_set_allowed_origins,
+                browser::browser_bridge_capture_screenshot,
+                browser::browser_bridge_capture_diagnostics,
+                browser::browser_bridge_pick_element,
                 commands::agent_orchestrator_mcp::respond_agent_orchestrator_decision,
                 commands::agent_orchestrator_mcp::get_agent_orchestrator_artifact,
                 commands::agent_orchestrator_mcp::list_agent_orchestrator_plans,
@@ -3007,6 +3019,7 @@ pub fn run() {
                 terminal::close_on_exit(app);
                 commands::agent_cli_driver::close_on_exit(app);
                 commands::agent_orchestrator_mcp::close_on_exit(app);
+                browser::close_on_exit(app);
             }
             database_export::handle_app_event(app, event);
         });

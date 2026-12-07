@@ -1155,6 +1155,7 @@ export interface NodalStudioPlatform {
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
   readonly terminal?: import("./terminal").TerminalPlatform;
   readonly ops?: import("./ops").OpsPlatform;
+  readonly browserBridge?: import("./browser-bridge").BrowserBridgePlatform;
   listOntology(scope: import("./ontology-types").OntologyScope): Promise<import("./ontology-types").ConfirmedDefinition[]>;
   confirmOntology(input: import("./ontology-types").ConfirmOntologyInput): Promise<import("./ontology-types").ConfirmedDefinition>;
   saveOntologySample(input: import("./ontology-types").SaveOntologySampleInput): Promise<import("./ontology-types").ConfirmedDefinition>;

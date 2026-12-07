@@ -7,7 +7,7 @@ import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { OpsPlatform } from "../../platform/ops";
-import type { TerminalSettings } from "../../platform/settings-types";
+import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
@@ -16,6 +16,7 @@ import { tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } fr
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
 import { TerminalSplitTree } from "./TerminalSplitTree";
+import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
@@ -44,6 +45,7 @@ export interface TerminalWorkspaceProps {
   onOpenTerminalSettings?: () => void;
   visible: boolean;
   settings?: TerminalSettings;
+  browserBridgeSettings?: BrowserBridgeSettings;
   activeProjectName?: string;
   codeNavigation?: TerminalCodeNavigation;
   codeReview?: Pick<CodeReviewPlatform, "file">;
@@ -66,6 +68,7 @@ export function TerminalWorkspace({
   onOpenTerminalSettings,
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
+  browserBridgeSettings,
   activeProjectName,
   codeNavigation,
   codeReview,
@@ -613,6 +616,20 @@ export function TerminalWorkspace({
         onOpenSearch={() => {
           const tab = store.getState().tabs.find((item) => item.id === activeTabId);
           if (tab?.kind === "terminal") store.getState().setSearchPaneId(tab.activePaneId);
+        }}
+        onOpenPreviewUrl={(url) => {
+          const bridge = getPlatform().browserBridge;
+          if (bridge) {
+            void bridge
+              .openUrl({
+                url,
+                profileMode: browserBridgeSettings?.profileMode ?? "ephemeral",
+                binaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
+              })
+              .catch(() => api.openUrl(url).catch(() => {}));
+          } else {
+            void api.openUrl(url).catch(() => {});
+          }
         }}
       />
 

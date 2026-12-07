@@ -4823,7 +4823,8 @@ a.agents-user-brief-ref:hover {
 
 .ds-surface .agents-composer-mode-trigger,
 .ds-surface .agents-composer-autonomy-trigger {
-  height: 26px;
+  min-height: var(--ds-control-height-small);
+  height: var(--ds-control-height-small);
   padding: 0 9px;
   display: inline-flex;
   align-items: center;

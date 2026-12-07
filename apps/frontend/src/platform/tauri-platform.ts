@@ -11,6 +11,7 @@ const terminalTextEncoder = new TextEncoder();
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DatabaseExportProgress, DatabaseExportReceipt, DatabaseExportRequest } from "./database-export";
+import { createTauriBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
 import { invoke } from "./desktop-invoke";
 import type { SchemaDdlInput, SchemaDdlReceipt } from "./schema-ddl";
 import type { SaveSqliteTableInput, SqliteTableData, SqliteTableReadOptions, SqliteTableTarget } from "./sqlite-table";
@@ -257,6 +258,8 @@ export class TauriPlatform implements NodalStudioPlatform {
         callback(event.payload),
       ),
   };
+
+  readonly browserBridge: BrowserBridgePlatform = createTauriBrowserBridgePlatform();
 
   listOntology(scope: import("./ontology-types").OntologyScope): Promise<import("./ontology-types").ConfirmedDefinition[]> { return invoke("list_ontology", { scope }); }
   confirmOntology(input: import("./ontology-types").ConfirmOntologyInput): Promise<import("./ontology-types").ConfirmedDefinition> { return invoke("confirm_ontology", { input }); }

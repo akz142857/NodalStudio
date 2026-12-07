@@ -16,6 +16,10 @@ import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
+import {
+  createLocalPreviewStreamScanner,
+  localPreviewPortsStore,
+} from "./terminal-preview-ports";
 import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
@@ -752,12 +756,28 @@ export function TerminalPane({
       ? undefined
       : (pane.requestedCwd || initialSettings.defaultCwd?.trim() || undefined);
 
+    const previewTextDecoder = new TextDecoder("utf-8", { fatal: false });
+    const previewScanner = createLocalPreviewStreamScanner();
     const startupEvents: TerminalStreamEvent[] = [];
     const handleStreamEvent = (event: TerminalStreamEvent) => {
       if (event.kind === "data") {
         const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
         term.write(bytes, () => queueAck(bytes.length));
+        if (bytes.length > 0 && bytes.length <= 65536) {
+          const decoded = previewTextDecoder.decode(bytes, { stream: true });
+          const detected = previewScanner.push(decoded);
+          if (detected.length > 0 && sessionIdRef.current) {
+            localPreviewPortsStore.recordDetectedUrls(detected, {
+              terminalSessionId: sessionIdRef.current,
+              worktreePath: effectiveCwd ?? null,
+            });
+          }
+        }
       } else if (event.kind === "exit") {
+        previewScanner.reset();
+        if (sessionIdRef.current) {
+          localPreviewPortsStore.removeSession(sessionIdRef.current);
+        }
         onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, Date.now() - spawnedAt);
       } else if (event.kind === "error") {
         onUpdatePaneRef.current(paneIdRef.current, { status: "error", errorMessage: event.message });
@@ -850,6 +870,7 @@ export function TerminalPane({
       sessionKindRef.current = undefined;
       lastSentSizeRef.current = null;
       if (sid) {
+        localPreviewPortsStore.removeSession(sid);
         void api.kill(sid).catch(() => {});
       }
       for (const disposable of disposables) {

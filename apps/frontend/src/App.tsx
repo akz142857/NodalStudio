@@ -2948,6 +2948,7 @@ export function App() {
                 onOpenTerminalSettings={() => openSettings("terminal")}
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
+                browserBridgeSettings={settings.app.browserBridge}
                 activeProjectName={activeCodeProject.data?.name}
                 codeReview={platform.codeReview}
                 codeNavigation={terminalCodeNavigation}
@@ -2966,6 +2967,7 @@ export function App() {
                 codeReview={platform.codeReview}
                 terminal={hasTerminalWorkspace ? platform.terminal : undefined}
                 terminalSettings={settings.app.terminal}
+                browserBridgeSettings={settings.app.browserBridge}
                 codeNavigation={terminalCodeNavigation}
                 offlineMode={settings.app.privacy.offlineMode}
                 remoteAiAllowed={!settings.app.privacy.offlineMode && settings.remoteAiAllowed !== false}

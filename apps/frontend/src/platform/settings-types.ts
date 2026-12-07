@@ -33,6 +33,13 @@ export interface TerminalSettings {
   customHomeDir?: string;
   useUserShellConfig?: boolean;
 }
+export type BrowserBridgeProfileMode = "ephemeral" | "project";
+export type BrowserBridgeMcpMode = "observe_only" | "interactive";
+export interface BrowserBridgeSettings {
+  customBinaryPath: string;
+  profileMode: BrowserBridgeProfileMode;
+  defaultMcpMode: BrowserBridgeMcpMode;
+}
 export type AiProviderKind = "offline" | "openAiCompatible";
 export interface AiReplyPreferences {
   language: "interface" | "english" | "chinese";
@@ -135,6 +142,7 @@ export interface AppSettings {
     customFeedUrl: string | null;
   };
   terminal?: TerminalSettings;
+  browserBridge?: BrowserBridgeSettings;
   advanced: {
     performanceMetrics: boolean;
     layoutWorkerTimeoutMs: number;
