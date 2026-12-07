@@ -5,6 +5,7 @@ import {
   databaseNewTabShortcut,
   formatCommandShortcut,
   GLOBAL_NOTE_SHORTCUT,
+  isRightShiftKeyEvent,
   matchesCodeShortcut,
   matchesDatabaseNewSqlShortcut,
   matchesGlobalNoteShortcut,
@@ -80,5 +81,12 @@ describe("command-shortcuts", () => {
     const windows = { code: "KeyN", key: "n", ctrlKey: true, altKey: true };
     expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", windows), false)).toBe(true);
     expect(matchesGlobalNoteShortcut(new KeyboardEvent("keydown", { ...windows, modifierAltGraph: true }), false)).toBe(false);
+  });
+
+  it("matches only the right Shift key for double-tap search gestures", () => {
+    expect(isRightShiftKeyEvent(new KeyboardEvent("keydown", { key: "Shift", code: "ShiftRight", shiftKey: true }))).toBe(true);
+    expect(isRightShiftKeyEvent(new KeyboardEvent("keydown", { key: "Shift", location: KeyboardEvent.DOM_KEY_LOCATION_RIGHT, shiftKey: true }))).toBe(true);
+    expect(isRightShiftKeyEvent(new KeyboardEvent("keydown", { key: "Shift", code: "ShiftLeft", shiftKey: true }))).toBe(false);
+    expect(isRightShiftKeyEvent(new KeyboardEvent("keydown", { key: "A", code: "KeyA", shiftKey: true }))).toBe(false);
   });
 });

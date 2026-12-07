@@ -3122,3 +3122,69 @@ it("allows creating, editing, switching, searching, and closing temporary Cmd+N 
   expect(restoredTabs.queryByRole("button", { name: "Untitled-1" })).toBeNull();
   expect(screen.getByText("Select a saved project or add a local folder.")).toBeVisible();
 });
+
+it("opens project content search popup on two quick Right Shift taps without false triggers", async () => {
+  const project: CodeReviewProject = { id: "shift-search", key: "/repo/shift-search", name: "shift-search", git: "folder", baseline: null };
+  renderWorkspace({
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    paths: () => Promise.resolve({ paths: ["src/app.ts"], limited: false }),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [{ name: "src", path: "src", directory: true }], limited: false }),
+    searchContent: () => Promise.resolve({ files: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "text", text: "export const ok = true;\n" }, evidence: null, indexOnly: false }),
+  });
+
+  await screen.findByRole("treeitem", { name: "src" });
+
+  const shiftKey = (type: "keydown" | "keyup", at: number, code = "ShiftRight") => {
+    const event = new KeyboardEvent(type, { key: "Shift", code, shiftKey: type === "keydown", bubbles: true, cancelable: true });
+    Object.defineProperty(event, "timeStamp", { value: at });
+    fireEvent(window, event);
+  };
+  const tap = (at: number, code = "ShiftRight") => {
+    shiftKey("keydown", at, code);
+    shiftKey("keyup", at + 35, code);
+  };
+
+  // Left Shift twice does not trigger
+  tap(10, "ShiftLeft");
+  tap(120, "ShiftLeft");
+  expect(screen.queryByRole("combobox", { name: "Project Content" })).toBeNull();
+
+  // Long hold (> 240ms) + tap does not trigger
+  shiftKey("keydown", 400);
+  shiftKey("keyup", 720);
+  tap(800);
+  expect(screen.queryByRole("combobox", { name: "Project Content" })).toBeNull();
+
+  // Typing an uppercase letter with Right Shift resets the sequence
+  shiftKey("keydown", 950);
+  fireEvent.keyDown(window, { key: "A", code: "KeyA", shiftKey: true });
+  shiftKey("keyup", 1000);
+  tap(1060);
+  expect(screen.queryByRole("combobox", { name: "Project Content" })).toBeNull();
+
+  // Pointer click between taps resets the sequence
+  fireEvent.pointerDown(document.body);
+  tap(1150);
+  expect(screen.queryByRole("combobox", { name: "Project Content" })).toBeNull();
+
+  // Slow interval (> 350ms) does not trigger, followed by a fast second tap DOES trigger
+  tap(1600);
+  expect(screen.queryByRole("combobox", { name: "Project Content" })).toBeNull();
+  tap(1750);
+  const contentInput = await screen.findByRole("combobox", { name: "Project Content" });
+  expect(contentInput).toHaveFocus();
+
+  // Dismiss and open in Files mode (Cmd+P), then Right Shift twice switches directly to Project Content
+  fireEvent.keyDown(contentInput, { key: "Escape" });
+  expect(screen.queryByRole("combobox", { name: "Project Content" })).toBeNull();
+
+  act(() => { window.dispatchEvent(new Event("nodalstudio:code-quick-open")); });
+  expect(await screen.findByRole("combobox", { name: "Open File Quickly" })).toHaveFocus();
+
+  tap(2200);
+  tap(2320);
+  expect(await screen.findByRole("combobox", { name: "Project Content" })).toHaveFocus();
+});

@@ -97,6 +97,12 @@ export interface AgentContentCanvasProps {
   onOpenSqlInQuery?: (sql: string) => void;
   onRunInTerminal?: (command: string) => void;
   worktreePath?: string | null;
+  allowRemoteImages?: boolean;
+  headingPrefix?: string;
+  generateHeadingIds?: boolean;
+  enableCitations?: boolean;
+  useNativeCheckboxes?: boolean;
+  useHostExternalUrl?: boolean;
   className?: string;
 }
 
@@ -159,6 +165,7 @@ function matchKnownTable(raw: string, lookup: TableLookup | null): AgentTableRef
 function safeHref(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  if (trimmed.startsWith("#")) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
@@ -170,12 +177,92 @@ function safeHref(raw: string): string | undefined {
   return undefined;
 }
 
+function safeImageSrc(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.href;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function slugifyHeading(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .replace(/\s+/g, "-");
+}
+
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&nbsp;/gi, "\u00A0");
+}
+
+function readHtmlAttribute(attrs: string, name: string): string | undefined {
+  const pattern = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const match = pattern.exec(attrs);
+  const raw = match?.[1] ?? match?.[2] ?? match?.[3];
+  return raw !== undefined ? decodeHtmlEntities(raw) : undefined;
+}
+
+function formatInlineTimestamp(raw: string): string {
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(parsed);
+  } catch {
+    return parsed.toISOString().slice(0, 16).replace("T", " ");
+  }
+}
+
+function findMatchingCloseTag(text: string, start: number, tagName: string): { contentEnd: number; tagEnd: number } | null {
+  const lowerTag = tagName.toLowerCase();
+  const tagPattern = new RegExp(`<(\\/)?${lowerTag}(?=\\s|\\/|>)[^>]*>`, "gi");
+  tagPattern.lastIndex = start;
+  let depth = 1;
+  let match: RegExpExecArray | null;
+  while ((match = tagPattern.exec(text)) !== null) {
+    const isClose = Boolean(match[1]);
+    const selfClosing = !isClose && match[0].endsWith("/>");
+    if (isClose) {
+      depth -= 1;
+      if (depth === 0) {
+        return { contentEnd: match.index, tagEnd: match.index + match[0].length };
+      }
+    } else if (!selfClosing) {
+      depth += 1;
+    }
+  }
+  return null;
+}
+
 interface InlineHandlers {
   onOpenFilePath?: AgentContentCanvasProps["onOpenFilePath"];
   onOpenExternalUrl?: (url: string) => void;
   onLocateTable?: AgentContentCanvasProps["onLocateTable"];
   tableLookup: TableLookup | null;
   renderIcon: (name: RendererIconName) => ReactNode;
+  allowRemoteImages: boolean;
+  headingPrefix?: string;
+  generateHeadingIds: boolean;
+  enableCitations: boolean;
+  useNativeCheckboxes: boolean;
 }
 
 function renderInline(
@@ -234,8 +321,27 @@ function renderInline(
             cursor = closeParen + 1;
             continue;
           }
+          const remoteImg = safeImageSrc(rawUrl);
+          if (remoteImg) {
+            if (handlers.allowRemoteImages) {
+              nodes.push(
+                <img
+                  key={`${keyPrefix}-imgr-${tokenIndex++}`}
+                  src={remoteImg}
+                  alt={alt}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  className="agent-renderer-inline-img"
+                />,
+              );
+            } else {
+              nodes.push(alt || rawUrl);
+            }
+            cursor = closeParen + 1;
+            continue;
+          }
           const href = safeHref(rawUrl);
-          if (href) {
+          if (href && !href.startsWith("#")) {
             const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
             nodes.push(
               <a
@@ -321,15 +427,19 @@ function renderInline(
           const rawUrl = rawDest.startsWith("<") && rawDest.includes(">")
             ? rawDest.slice(1, rawDest.indexOf(">"))
             : (rawDest.split(/\s+/)[0] ?? "");
-          const href = safeHref(rawUrl);
+          const rawSafeLink = safeHref(rawUrl);
+          const href = rawSafeLink?.startsWith("#") && handlers.headingPrefix
+            ? `#${handlers.headingPrefix}${rawSafeLink.slice(1)}`
+            : rawSafeLink;
           if (href) {
-            const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
+            const external = !href.startsWith("#");
+            const interceptExternal = Boolean(external && onOpenExternalUrl && /^https?:\/\//i.test(href));
             nodes.push(
               <a
                 key={`${keyPrefix}-a-${tokenIndex++}`}
                 href={href}
-                target="_blank"
-                rel="noopener noreferrer"
+                target={external ? "_blank" : undefined}
+                rel={external ? "noopener noreferrer" : undefined}
                 className="agent-renderer-link"
                 onClick={interceptExternal ? (event) => {
                   event.preventDefault();
@@ -471,7 +581,7 @@ function renderInline(
     }
 
     // Inline numeric citation badge ([1], [2], etc.; excludes [0], array indexing, and reference links)
-    if (text[cursor] === "[") {
+    if (handlers.enableCitations && text[cursor] === "[") {
       const prevChar = cursor > 0 ? text[cursor - 1] : "";
       if (!/[A-Za-z0-9_$\])]/.test(prevChar)) {
         const citeMatch = /^\[([1-9]\d?)\](?!\(|\[|:|\.[A-Za-z_]|[A-Za-z0-9_=])/.exec(text.slice(cursor));
@@ -501,9 +611,184 @@ function renderInline(
       }
     }
 
+    // Safe GitHub-flavored inline HTML tags & autolinks (<https://...>)
+    if (text[cursor] === "<") {
+      const slice = text.slice(cursor);
+
+      const brMatch = /^<br\s*\/?>/i.exec(slice);
+      if (brMatch) {
+        nodes.push(<br key={`${keyPrefix}-br-${tokenIndex++}`} />);
+        cursor += brMatch[0].length;
+        continue;
+      }
+
+      const skipTagMatch = /^<(?:\/?picture|source\b[^>]*|wbr)\s*\/?>/i.exec(slice);
+      if (skipTagMatch) {
+        cursor += skipTagMatch[0].length;
+        continue;
+      }
+
+      const imgMatch = /^<img\b([^>]*?)\/?>/i.exec(slice);
+      if (imgMatch) {
+        const attrs = imgMatch[1] ?? "";
+        const rawSrc = readHtmlAttribute(attrs, "src") ?? "";
+        const alt = readHtmlAttribute(attrs, "alt") ?? "";
+        const src = handlers.allowRemoteImages ? safeImageSrc(rawSrc) : undefined;
+        if (src) {
+          nodes.push(
+            <img
+              key={`${keyPrefix}-himg-${tokenIndex++}`}
+              src={src}
+              alt={alt}
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              className="agent-renderer-inline-img"
+            />,
+          );
+        } else if (alt) {
+          nodes.push(alt);
+        }
+        cursor += imgMatch[0].length;
+        continue;
+      }
+
+      const openTagMatch = /^<(strong|b|em|i|del|s|strike|code|kbd|sub|sup|u|ins|mark|span|a|time|relative-time)(\b[^>]*)?>/i.exec(slice);
+      if (openTagMatch && !openTagMatch[0].endsWith("/>")) {
+        const tag = openTagMatch[1].toLowerCase();
+        const attrs = openTagMatch[2] ?? "";
+        const innerStart = cursor + openTagMatch[0].length;
+        const closing = findMatchingCloseTag(text, innerStart, tag);
+        if (closing) {
+          const inner = text.slice(innerStart, closing.contentEnd);
+          const key = `${keyPrefix}-html-${tag}-${tokenIndex++}`;
+          if (tag === "code") {
+            nodes.push(<code key={key} className="agent-renderer-inline-code">{decodeHtmlEntities(inner)}</code>);
+          } else if (tag === "relative-time" || tag === "time") {
+            const datetime = readHtmlAttribute(attrs, "datetime");
+            const trimmedInner = inner.trim();
+            const display = datetime && (!trimmedInner || trimmedInner === datetime)
+              ? formatInlineTimestamp(datetime)
+              : renderInline(inner, `${key}-in`, handlers, depth + 1);
+            nodes.push(<time key={key} dateTime={datetime} title={datetime} className="agent-renderer-time">{display}</time>);
+          } else if (tag === "a") {
+            const rawHref = readHtmlAttribute(attrs, "href") ?? "";
+            const rawSafe = safeHref(rawHref);
+            const href = rawSafe?.startsWith("#") && handlers.headingPrefix
+              ? `#${handlers.headingPrefix}${rawSafe.slice(1)}`
+              : rawSafe;
+            const children = renderInline(inner, `${key}-in`, handlers, depth + 1);
+            if (href) {
+              const external = !href.startsWith("#");
+              const interceptExternal = Boolean(external && onOpenExternalUrl && /^https?:\/\//i.test(href));
+              nodes.push(
+                <a
+                  key={key}
+                  href={href}
+                  target={external ? "_blank" : undefined}
+                  rel={external ? "noopener noreferrer" : undefined}
+                  className="agent-renderer-link"
+                  onClick={interceptExternal ? (event) => {
+                    event.preventDefault();
+                    onOpenExternalUrl?.(href);
+                  } : undefined}
+                >
+                  {children}
+                </a>,
+              );
+            } else {
+              nodes.push(<Fragment key={key}>{children}</Fragment>);
+            }
+          } else {
+            const children = renderInline(inner, `${key}-in`, handlers, depth + 1);
+            if (tag === "strong" || tag === "b") nodes.push(<strong key={key}>{children}</strong>);
+            else if (tag === "em" || tag === "i") nodes.push(<em key={key}>{children}</em>);
+            else if (tag === "del" || tag === "s" || tag === "strike") nodes.push(<del key={key}>{children}</del>);
+            else if (tag === "kbd") nodes.push(<kbd key={key} className="agent-renderer-kbd">{children}</kbd>);
+            else if (tag === "sub") nodes.push(<sub key={key}>{children}</sub>);
+            else if (tag === "sup") nodes.push(<sup key={key}>{children}</sup>);
+            else if (tag === "u" || tag === "ins") nodes.push(<u key={key}>{children}</u>);
+            else if (tag === "mark") nodes.push(<mark key={key}>{children}</mark>);
+            else nodes.push(<Fragment key={key}>{children}</Fragment>);
+          }
+          cursor = closing.tagEnd;
+          continue;
+        }
+      }
+
+      const close = text.indexOf(">", cursor + 1);
+      if (close !== -1) {
+        const candidate = text.slice(cursor + 1, close);
+        const href = safeHref(candidate);
+        if (href && !href.startsWith("#")) {
+          const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
+          nodes.push(
+            <a
+              key={`${keyPrefix}-auto-${tokenIndex++}`}
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="agent-renderer-link"
+              onClick={interceptExternal ? (event) => {
+                event.preventDefault();
+                onOpenExternalUrl?.(href);
+              } : undefined}
+            >
+              {candidate}
+            </a>,
+          );
+          cursor = close + 1;
+          continue;
+        }
+      }
+    }
+
+    // Bare URL autolink https://... or http://...
+    if (text.startsWith("https://", cursor) || text.startsWith("http://", cursor)) {
+      let end = cursor;
+      while (end < text.length && !/[\s<>"'`]/.test(text[end])) end += 1;
+      let rawUrl = text.slice(cursor, end);
+      while (rawUrl.length > 0 && /[.,;:!?。，；：！？）】》\]]$/.test(rawUrl)) {
+        rawUrl = rawUrl.slice(0, -1);
+      }
+      while (rawUrl.endsWith(")")) {
+        const opens = (rawUrl.match(/\(/g) ?? []).length;
+        const closes = (rawUrl.match(/\)/g) ?? []).length;
+        if (closes > opens) {
+          rawUrl = rawUrl.slice(0, -1);
+        } else {
+          break;
+        }
+      }
+      const href = safeHref(rawUrl);
+      if (href && !href.startsWith("#")) {
+        const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
+        nodes.push(
+          <a
+            key={`${keyPrefix}-url-${tokenIndex++}`}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="agent-renderer-link"
+            onClick={interceptExternal ? (event) => {
+              event.preventDefault();
+              onOpenExternalUrl?.(href);
+            } : undefined}
+          >
+            {rawUrl}
+          </a>,
+        );
+        cursor += rawUrl.length;
+        continue;
+      }
+    }
+
     // Consume plain text until next potential marker
     let next = cursor + 1;
-    while (next < text.length && !/[\\`*_[~$!]/.test(text[next])) {
+    while (
+      next < text.length
+      && !/[\\`*_[~$!<]/.test(text[next])
+      && !(text[next] === "h" && (text.startsWith("https://", next) || text.startsWith("http://", next)))
+    ) {
       next += 1;
     }
     nodes.push(text.slice(cursor, next));
@@ -615,13 +900,24 @@ function renderListGroup(
         >
           <span className="agent-renderer-list-item-row">
             {entry.checked !== undefined && (
-              <span
-                className="agent-renderer-task-box"
-                data-checked={entry.checked ? "true" : "false"}
-                aria-hidden="true"
-              >
-                {entry.checked && handlers.renderIcon("check")}
-              </span>
+              handlers.useNativeCheckboxes ? (
+                <input
+                  type="checkbox"
+                  className="agent-renderer-task-input"
+                  checked={entry.checked}
+                  readOnly
+                  tabIndex={-1}
+                  aria-hidden="true"
+                />
+              ) : (
+                <span
+                  className="agent-renderer-task-box"
+                  data-checked={entry.checked ? "true" : "false"}
+                  aria-hidden="true"
+                >
+                  {entry.checked && handlers.renderIcon("check")}
+                </span>
+              )
             )}
             <span>{renderInline(entry.text, `${keyPrefix}-it-${idx}`, handlers)}</span>
           </span>
@@ -650,8 +946,10 @@ function renderBlock(
   switch (block.type) {
     case "heading": {
       const Tag = `h${block.level}` as const;
+      const slug = (handlers.generateHeadingIds || handlers.headingPrefix) ? slugifyHeading(block.text) : "";
+      const id = slug ? `${handlers.headingPrefix ?? ""}${slug}` : undefined;
       return (
-        <Tag key={key} className={`agent-renderer-h agent-renderer-h${block.level}`}>
+        <Tag key={key} id={id} className={`agent-renderer-h agent-renderer-h${block.level}`}>
           {renderInline(block.text, key, handlers)}
         </Tag>
       );
@@ -662,7 +960,7 @@ function renderBlock(
           {block.lines.map((line, lineIdx) => (
             <Fragment key={`${key}-l-${lineIdx}`}>
               {lineIdx > 0 && <br />}
-              {renderInline(line.replace(/\s{2,}$/, ""), `${key}-${lineIdx}`, handlers)}
+              {renderInline(line.replace(/(?: {2,}|\\)$/, ""), `${key}-${lineIdx}`, handlers)}
             </Fragment>
           ))}
         </p>
@@ -700,6 +998,13 @@ function renderBlock(
         />
       );
     case "image":
+      if (!handlers.allowRemoteImages && /^https?:\/\//i.test(block.src.trim())) {
+        return (
+          <p key={key} className="agent-renderer-p">
+            {block.alt || block.src}
+          </p>
+        );
+      }
       return (
         <ImageBlockCard
           key={key}
@@ -719,7 +1024,7 @@ function renderBlock(
       const label = block.summary
         || (block.kind === "thinking" ? disclosureLabels.thinking : disclosureLabels.details);
       const renderedBody = block.body
-        ? block.kind === "details" && nestingDepth < 2
+        ? block.kind === "details" && nestingDepth < 6
           ? parseAgentDocument(block.body).map((nestedBlock, nestedIdx) =>
               renderBlock(
                 nestedBlock,
@@ -754,10 +1059,10 @@ function renderBlock(
           key={key}
           className="agent-renderer-disclosure"
           data-kind={block.kind}
-          open={block.unclosed || undefined}
+          open={block.defaultOpen || block.unclosed || undefined}
         >
           <summary className="agent-renderer-disclosure-summary">
-            <span>{label}</span>
+            <span>{renderInline(label, `${key}-sum`, handlers)}</span>
           </summary>
           {renderedBody && (
             <div className="agent-renderer-disclosure-body">
@@ -844,10 +1149,16 @@ export function AgentContentCanvas({
   onOpenSqlInQuery,
   onRunInTerminal,
   worktreePath,
+  allowRemoteImages = true,
+  headingPrefix,
+  generateHeadingIds = false,
+  enableCitations = true,
+  useNativeCheckboxes = false,
+  useHostExternalUrl = true,
   className,
 }: AgentContentCanvasProps) {
   const { messages, renderIcon, openExternalUrl } = useAgentRendererHost();
-  const effectiveOpenExternalUrl = onOpenExternalUrl ?? openExternalUrl;
+  const effectiveOpenExternalUrl = onOpenExternalUrl ?? (useHostExternalUrl ? openExternalUrl : undefined);
   const blocks = useMemo(() => parseAgentDocument(text), [text]);
   const tableLookup = useMemo(() => buildTableLookup(knownTables), [knownTables]);
   const handlers = useMemo<InlineHandlers>(
@@ -857,8 +1168,24 @@ export function AgentContentCanvas({
       onLocateTable,
       tableLookup,
       renderIcon,
+      allowRemoteImages,
+      headingPrefix,
+      generateHeadingIds,
+      enableCitations,
+      useNativeCheckboxes,
     }),
-    [effectiveOpenExternalUrl, onLocateTable, onOpenFilePath, renderIcon, tableLookup],
+    [
+      allowRemoteImages,
+      effectiveOpenExternalUrl,
+      enableCitations,
+      generateHeadingIds,
+      headingPrefix,
+      onLocateTable,
+      onOpenFilePath,
+      renderIcon,
+      tableLookup,
+      useNativeCheckboxes,
+    ],
   );
   const calloutLabels: Record<CalloutKind, string> = messages.callout;
   const disclosureLabels = useMemo(() => ({

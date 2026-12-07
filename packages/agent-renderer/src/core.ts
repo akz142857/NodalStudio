@@ -7,6 +7,7 @@ export {
 export {
   estimateTextWidth,
   parseMermaidDiagram,
+  splitLabelLines,
   truncateSvgLabel,
   type ErDiagramModel,
   type ErEntity,
@@ -15,6 +16,7 @@ export {
   type FlowchartNodeShape,
   type LayoutEdge,
   type LayoutNode,
+  type LayoutSubgraph,
   type MermaidDiagramKind,
   type ParsedMermaidDiagram,
   type SequenceDiagramModel,

@@ -614,11 +614,13 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   return inPopup ? body : <div className="code-content-pane">{body}</div>;
 }
 
-export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, workingSetScores, onOpen, onHit, onFind, onDismiss, onRevealInFinder, onOpenGitHubUrl, searchVersion = 0 }: {
+export function CodeQuickOpen({ api, projectId, repoKey, visible, initialMode = "files", openRequestId = 0, anchor, contentQuery, onContentQuery, recent, untracked, unavailable, workingSetScores, onOpen, onHit, onFind, onDismiss, onRevealInFinder, onOpenGitHubUrl, searchVersion = 0 }: {
   api: CodeReviewPlatform;
   projectId: string;
   repoKey?: string;
   visible: boolean;
+  initialMode?: "files" | "content";
+  openRequestId?: number;
   anchor?: RefObject<HTMLButtonElement | null>;
   contentQuery: string;
   onContentQuery: (query: string) => void;
@@ -640,15 +642,28 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
   const popup = useRef<HTMLDivElement>(null);
   const fileResults = useRef<HTMLUListElement>(null);
   const contextMenu = useCodeContextMenu();
-  const [mode, setMode] = useState<"files" | "content">("files");
+  const canSearchContent = api.searchContent !== undefined || api.streamSearchContent !== undefined;
+  const resolvedInitialMode: "files" | "content" =
+    initialMode === "content" && canSearchContent ? "content" : "files";
+  const [modeSelection, setModeSelection] = useState<{ requestId: number; mode: "files" | "content" }>({
+    requestId: openRequestId,
+    mode: resolvedInitialMode,
+  });
+  const mode = modeSelection.requestId === openRequestId ? modeSelection.mode : resolvedInitialMode;
+  const setMode = (nextMode: "files" | "content") =>
+    setModeSelection({ requestId: openRequestId, mode: nextMode });
   const [fileQuery, setFileQuery] = useState("");
   const [selectedFile, setSelectedFile] = useState(0);
   const searchingContent = mode === "content";
   usePopupPointerFocus(visible && !searchingContent, field, fileResults);
 
   useLayoutEffect(() => {
-    if (visible) field.current?.focus({ preventScroll: true });
-  }, [mode, visible]);
+    if (!visible) return;
+    field.current?.focus({ preventScroll: true });
+    if (searchingContent && field.current?.value) {
+      field.current.select();
+    }
+  }, [mode, openRequestId, searchingContent, visible]);
 
   useLayoutEffect(() => {
     const panel = popup.current;
@@ -780,7 +795,7 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, anchor, conten
   if (!visible) return null;
   return <ModalSurface label={t("codeReview.quickOpen")} onDismiss={closePopup}>
     <div className="code-quick-open-overlay" onClick={(event) => { if (event.target === event.currentTarget) closePopup(); }}>
-      <div ref={popup} className="code-quick-open ds-surface">
+      <div ref={popup} className="code-quick-open ds-surface" data-code-quick-open-modal="true">
         {searchingContent ? <>
           {(api.searchContent || api.streamSearchContent) && <Segmented className="code-quick-open-scope" label={t("codeReview.searchScope")} value={mode}
             options={[{ value: "files", label: t("codeReview.searchFilesScope") }, { value: "content", label: t("codeReview.projectContent") }]}

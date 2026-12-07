@@ -7,6 +7,13 @@ export const WORKSPACE_SHORTCUTS = [
 ] as const;
 export const GLOBAL_NOTE_SHORTCUT = "Mod+Alt+N";
 export const DESKTOP_SHORTCUTS = [...WORKSPACE_SHORTCUTS, ["globalNote.title", GLOBAL_NOTE_SHORTCUT]] as const;
+export const DOUBLE_TAP_MAX_HOLD_MS = 240;
+export const DOUBLE_TAP_MAX_INTERVAL_MS = 350;
+
+export function isRightShiftKeyEvent(event: KeyboardEvent): boolean {
+  return event.key === "Shift"
+    && (event.code === "ShiftRight" || event.location === KeyboardEvent.DOM_KEY_LOCATION_RIGHT);
+}
 
 export function shortcutBindingId(binding: string) {
   return binding.trim().toLowerCase().split("+").sort().join("+");

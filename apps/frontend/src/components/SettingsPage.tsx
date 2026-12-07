@@ -1056,9 +1056,15 @@ function SettingsContent({
                   ...(runtime.codeExtensions === "full" || runtime.codeExtensions === "syntax"
                     ? [["codeReview.extensions.title", CODE_SHORTCUTS.extensions] as const] : []),
                   ...(runtime.codeExtensions === "full" ? debugShortcutRows : []),
-                ].filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
+                ].filter(([label, ...keys]) => {
+                  const extra = label === "codeReview.searchProject" ? ` ${t("codeReview.rightShiftTwice")} shift` : "";
+                  return `${t(label)} ${keys.join(" ")}${extra}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase());
+                })
                   .map(([label, ...keys], index) => <div className="setting-row setting-static settings-workspace-shortcut" key={`${label}-${index}`}>
-                    <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
+                    <span>{t(label)}</span><span>
+                      {keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}
+                      {label === "codeReview.searchProject" && <>{" "}<kbd>{t("codeReview.rightShiftTwice")}</kbd></>}
+                    </span>
                   </div>)}
               </SettingsGroup>}
               {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.queryShortcuts")}>

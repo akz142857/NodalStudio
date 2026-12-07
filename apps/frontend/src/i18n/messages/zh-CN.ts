@@ -3466,6 +3466,7 @@ export const zhCN = {
   "codeReview.searchFiles": "搜索项目文件…",
   "codeReview.searchFilesScope": "文件",
   "codeReview.searchProject": "搜索项目文件和内容…",
+  "codeReview.rightShiftTwice": "轻按右侧 ⇧ 两次",
   "codeReview.searchScope": "搜索范围",
   "codeReview.projectContent": "项目内容",
   "codeReview.searchResults": "搜索",

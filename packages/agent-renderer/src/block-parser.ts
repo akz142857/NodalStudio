@@ -15,7 +15,7 @@ export type AgentDocBlock =
   | { type: "diagram"; kind: "mermaid"; code: string; unclosed: boolean }
   | { type: "image"; alt: string; src: string }
   | { type: "math"; expression: string; unclosed: boolean }
-  | { type: "disclosure"; summary: string; body: string; kind: "thinking" | "details"; unclosed: boolean }
+  | { type: "disclosure"; summary: string; body: string; kind: "thinking" | "details"; unclosed: boolean; defaultOpen?: boolean }
   | { type: "callout"; kind: CalloutKind; lines: string[] }
   | { type: "blockquote"; lines: string[] }
   | { type: "list"; ordered: boolean; start: number; items: ListItemNode[] }
@@ -25,15 +25,94 @@ export type AgentDocBlock =
 const CALLOUT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i;
 const HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)(.*)$/;
-const HR_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const HR_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|<hr\b[^>]*\/?>[ \t]*)$/i;
 const UL_RE = /^(\s*)[-*+]\s+(.*)$/;
 const OL_RE = /^(\s*)(\d+)\.\s+(.*)$/;
 const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
 const MATH_SINGLE_LINE_RE = /^\$\$((?:(?!\$\$).)+)\$\$$/;
 const MATH_FENCE_RE = /^\$\$\s*$/;
 const THINKING_OPEN_RE = /^<(thinking|thought)>\s*(.*)$/i;
-const DETAILS_OPEN_RE = /^<details(?:\s+[^>]*)?>\s*(.*)$/i;
-const SUMMARY_TAG_RE = /^<summary>(.*?)<\/summary>\s*(.*)$/i;
+const DETAILS_OPEN_RE = /^<details(\b[^>]*)?>\s*(.*)$/i;
+const HTML_WRAPPER_ONLY_RE = /^\s*(?:<\/?(?:div|p|picture|center|section|article)\b[^>]*>|<source\b[^>]*\/?>|<br\s*\/?>|<\/details>)\s*$/i;
+
+export function stripHtmlCommentsOutsideCode(text: string): string {
+  if (!text.includes("<!--")) return text;
+  const lines = text.split("\n");
+  const outLines: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let inComment = false;
+
+  const lineOffsets: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineOffsets.push(offset);
+    offset += line.length + 1;
+  }
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
+    if (fenceChar) {
+      outLines.push(line);
+      if (new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`).test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (!inComment) {
+      const fenceMatch = matchFenceOpen(line);
+      if (fenceMatch) {
+        fenceChar = fenceMatch.fenceChar;
+        fenceLen = fenceMatch.marker.length;
+        outLines.push(line);
+        continue;
+      }
+    }
+
+    let out = "";
+    let i = 0;
+    while (i < line.length) {
+      if (inComment) {
+        const end = line.indexOf("-->", i);
+        if (end === -1) {
+          i = line.length;
+        } else {
+          inComment = false;
+          i = end + 3;
+        }
+        continue;
+      }
+      if (line[i] === "`") {
+        let ticks = 1;
+        while (line[i + ticks] === "`") ticks += 1;
+        const fence = "`".repeat(ticks);
+        const close = line.indexOf(fence, i + ticks);
+        if (close !== -1) {
+          out += line.slice(i, close + ticks);
+          i = close + ticks;
+          continue;
+        }
+      }
+      if (line.startsWith("<!--", i)) {
+        const sameLineEnd = line.indexOf("-->", i + 4);
+        if (sameLineEnd !== -1) {
+          i = sameLineEnd + 3;
+          continue;
+        }
+        if (text.indexOf("-->", lineOffsets[lineIdx] + i + 4) !== -1) {
+          inComment = true;
+          i = line.length;
+          continue;
+        }
+      }
+      out += line[i];
+      i += 1;
+    }
+    outLines.push(out);
+  }
+  return outLines.join("\n");
+}
 
 function leadingIndentColumns(leadingWhitespace: string): number {
   let cols = 0;
@@ -189,6 +268,15 @@ function parseTableDivider(line: string): Array<"left" | "center" | "right"> | n
   return alignments;
 }
 
+function isStandaloneImageLine(lines: readonly string[], index: number): { alt: string; src: string } | null {
+  const line = lines[index] ?? "";
+  // Keep hard-break image lines (`![alt](url)  \nNext line`) inside the paragraph
+  if (/(?: {2}|\\)$/.test(line) && (lines[index + 1]?.trim().length ?? 0) > 0) {
+    return null;
+  }
+  return parseStandaloneImage(line.trim());
+}
+
 function isBlockStarter(lines: readonly string[], index: number): boolean {
   const line = lines[index] ?? "";
   const trimmed = line.trim();
@@ -196,9 +284,9 @@ function isBlockStarter(lines: readonly string[], index: number): boolean {
   if (matchFenceOpen(line)) return true;
   if (HEADING_RE.test(line)) return true;
   if (HR_RE.test(line)) return true;
-  if (parseStandaloneImage(trimmed)) return true;
+  if (isStandaloneImageLine(lines, index)) return true;
   if (MATH_FENCE_RE.test(trimmed) || MATH_SINGLE_LINE_RE.test(trimmed)) return true;
-  if (THINKING_OPEN_RE.test(trimmed) || DETAILS_OPEN_RE.test(trimmed)) return true;
+  if (THINKING_OPEN_RE.test(trimmed) || DETAILS_OPEN_RE.test(trimmed) || HTML_WRAPPER_ONLY_RE.test(trimmed)) return true;
   if (trimmed.startsWith(">")) return true;
   if (UL_RE.test(line) || OL_RE.test(line)) return true;
   if (line.includes("|") && index + 1 < lines.length) {
@@ -212,10 +300,10 @@ function isBlockStarter(lines: readonly string[], index: number): boolean {
 
 /**
  * Streaming-safe Markdown block parser producing a strongly-typed AST
- * for the Agent Canvas Rendering Engine.
+ * for the unified Nodal Studio rendering engine.
  */
 export function parseAgentDocument(raw: string): AgentDocBlock[] {
-  const normalized = raw.replace(/\r\n?/g, "\n");
+  const normalized = stripHtmlCommentsOutsideCode(raw.replace(/\r\n?/g, "\n"));
   const lines = normalized.split("\n");
   const blocks: AgentDocBlock[] = [];
   let i = 0;
@@ -327,111 +415,94 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
       continue;
     }
 
-    // HTML <details><summary>...</summary>...</details> disclosure block
+    // HTML <details><summary>...</summary>...</details> disclosure block (supports nested disclosures & open attr)
     const detailsOpen = DETAILS_OPEN_RE.exec(trimmed);
     if (detailsOpen) {
-      let summary = "";
-      const bodyLines: string[] = [];
+      const attrs = detailsOpen[1] ?? "";
+      const defaultOpen = /\bopen(?:\s*=|\s*$)/i.test(attrs);
+      const collected: string[] = [];
+      let depth = 0;
       let unclosed = true;
-      const closeDetailsToken = "</details>";
-      let openRest = (detailsOpen[1] ?? "").trim();
-      if (openRest) {
-        const sumMatch = SUMMARY_TAG_RE.exec(openRest);
-        if (sumMatch) {
-          summary = sumMatch[1].trim();
-          openRest = (sumMatch[2] ?? "").trim();
-        }
-      }
-      if (openRest) {
-        const inlineCloseIdx = openRest.toLowerCase().indexOf(closeDetailsToken);
-        if (inlineCloseIdx !== -1) {
-          const before = openRest.slice(0, inlineCloseIdx).trim();
-          if (before) bodyLines.push(before);
-          const after = openRest.slice(inlineCloseIdx + closeDetailsToken.length).trim();
-          blocks.push({
-            type: "disclosure",
-            kind: "details",
-            summary,
-            body: bodyLines.join("\n").trim(),
-            unclosed: false,
-          });
-          if (after) {
-            lines[i] = after;
-          } else {
-            i += 1;
-          }
-          continue;
-        }
-        bodyLines.push(openRest);
-      }
-
       let activeFence: { fenceChar: string; len: number } | null = null;
-      i += 1;
+      let trailingAfterClose = "";
+
       while (i < lines.length) {
         const cur = lines[i];
-        const curTrim = cur.trim();
-        if (!activeFence) {
-          const innerFence = matchFenceOpen(cur);
-          if (innerFence) {
-            activeFence = { fenceChar: innerFence.fenceChar, len: innerFence.marker.length };
-            bodyLines.push(cur);
-            i += 1;
-            continue;
-          }
-          if (!summary) {
-            const sumMatch = SUMMARY_TAG_RE.exec(curTrim);
-            if (sumMatch) {
-              summary = sumMatch[1].trim();
-              const sumRest = (sumMatch[2] ?? "").trim();
-              if (sumRest) {
-                const closeIdx = sumRest.toLowerCase().indexOf(closeDetailsToken);
-                if (closeIdx !== -1) {
-                  const before = sumRest.slice(0, closeIdx).trim();
-                  if (before) bodyLines.push(before);
-                  const after = sumRest.slice(closeIdx + closeDetailsToken.length).trim();
-                  unclosed = false;
-                  if (after) {
-                    lines[i] = after;
-                  } else {
-                    i += 1;
-                  }
-                  break;
-                }
-                bodyLines.push(sumRest);
-              }
-              i += 1;
-              continue;
-            }
-          }
-          const closeIdx = cur.toLowerCase().indexOf(closeDetailsToken);
-          if (closeIdx !== -1) {
-            const before = cur.slice(0, closeIdx);
-            if (before.trim()) bodyLines.push(before);
-            const after = cur.slice(closeIdx + closeDetailsToken.length).trim();
-            unclosed = false;
-            if (after) {
-              lines[i] = after;
-            } else {
-              i += 1;
-            }
-            break;
-          }
-        } else {
+        if (activeFence) {
+          collected.push(cur);
           const closeFenceRe = new RegExp(`^ {0,3}${activeFence.fenceChar}{${activeFence.len},}[ \\t]*$`);
           if (closeFenceRe.test(cur)) {
             activeFence = null;
           }
+          i += 1;
+          continue;
         }
-        bodyLines.push(cur);
+        const innerFence = matchFenceOpen(cur);
+        if (innerFence) {
+          activeFence = { fenceChar: innerFence.fenceChar, len: innerFence.marker.length };
+          collected.push(cur);
+          i += 1;
+          continue;
+        }
+
+        const tokenRe = /<(\/)?details(?:\b[^>]*)?>/gi;
+        let match: RegExpExecArray | null;
+        let closedAt = -1;
+        let closeEnd = -1;
+        while ((match = tokenRe.exec(cur)) !== null) {
+          if (match[1]) {
+            depth -= 1;
+            if (depth === 0) {
+              closedAt = match.index;
+              closeEnd = match.index + match[0].length;
+              break;
+            }
+          } else {
+            depth += 1;
+          }
+        }
+
+        if (closedAt !== -1) {
+          collected.push(cur.slice(0, closedAt));
+          trailingAfterClose = cur.slice(closeEnd).trim();
+          unclosed = false;
+          if (trailingAfterClose) {
+            lines[i] = trailingAfterClose;
+          } else {
+            i += 1;
+          }
+          break;
+        }
+        collected.push(cur);
         i += 1;
       }
+
+      collected[0] = (collected[0] ?? "").replace(/^\s*<details(?:\b[^>]*)?>/i, "");
+      const innerRaw = collected.join("\n");
+      let summary = "";
+      let bodyRaw = innerRaw;
+      const summaryMatch = /<summary(?:\b[^>]*)?>([\s\S]*?)<\/summary>/i.exec(innerRaw);
+      if (summaryMatch) {
+        summary = summaryMatch[1].replace(/\s*\n\s*/g, " ").trim();
+        const before = innerRaw.slice(0, summaryMatch.index).trim();
+        const after = innerRaw.slice(summaryMatch.index + summaryMatch[0].length).replace(/^\s*(?:<br\s*\/?>\s*)+/i, "");
+        bodyRaw = before ? `${before}\n${after}` : after;
+      }
+
       blocks.push({
         type: "disclosure",
         kind: "details",
         summary,
-        body: bodyLines.join("\n").trim(),
+        body: bodyRaw.trim(),
         unclosed,
+        ...(defaultOpen ? { defaultOpen: true } : {}),
       });
+      continue;
+    }
+
+    // Harmless structural HTML wrapper lines (e.g. <div align="center">, </p>, <br/>, stray </details>)
+    if (HTML_WRAPPER_ONLY_RE.test(trimmed)) {
+      i += 1;
       continue;
     }
 
@@ -460,7 +531,7 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
     }
 
     // Standalone image block (![alt](src))
-    const imageMatch = parseStandaloneImage(trimmed);
+    const imageMatch = isStandaloneImageLine(lines, i);
     if (imageMatch) {
       blocks.push({
         type: "image",

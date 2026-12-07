@@ -3464,6 +3464,7 @@ export const en = {
   "codeReview.searchFiles": "Search project files…",
   "codeReview.searchFilesScope": "Files",
   "codeReview.searchProject": "Search project files and content…",
+  "codeReview.rightShiftTwice": "Right ⇧ twice",
   "codeReview.searchScope": "Search scope",
   "codeReview.projectContent": "Project Content",
   "codeReview.searchResults": "Search",

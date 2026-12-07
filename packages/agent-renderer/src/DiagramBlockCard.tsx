@@ -1,10 +1,13 @@
 import { useId, useMemo, useState } from "react";
+import "./agent-renderer.css";
 import { CodeBlockCard } from "./CodeBlockCard";
 import { ModalSurface } from "./ModalSurface";
 import { useAgentRendererHost } from "./host-adapter";
 import {
   estimateTextWidth,
+  isFlowchartEdgeObstructed,
   parseMermaidDiagram,
+  splitLabelLines,
   truncateSvgLabel,
   type ErDiagramModel,
   type ErEntity,
@@ -13,6 +16,37 @@ import {
   type ParsedMermaidDiagram,
   type SequenceDiagramModel,
 } from "./mermaid-parser";
+
+function renderCenteredLabel(label: string, cx: number, cy: number, budget: number) {
+  const lines = splitLabelLines(label);
+  if (lines.length <= 1) {
+    const displayLabel = truncateSvgLabel(lines[0] ?? label, budget);
+    return (
+      <>
+        <text x={cx} y={cy} dominantBaseline="central" textAnchor="middle">
+          {displayLabel}
+        </text>
+        {displayLabel !== label && <title>{label}</title>}
+      </>
+    );
+  }
+  const lineHeight = 16;
+  const startY = cy - ((lines.length - 1) * lineHeight) / 2;
+  const displayLines = lines.map((line) => truncateSvgLabel(line, budget));
+  const truncated = displayLines.some((line, idx) => line !== lines[idx]);
+  return (
+    <>
+      <text x={cx} y={startY} dominantBaseline="central" textAnchor="middle">
+        {displayLines.map((line, idx) => (
+          <tspan key={idx} x={cx} dy={idx === 0 ? 0 : lineHeight}>
+            {line}
+          </tspan>
+        ))}
+      </text>
+      {truncated && <title>{label}</title>}
+    </>
+  );
+}
 
 function renderFlowchartNode(node: LayoutNode) {
   const cx = node.x + node.width / 2;
@@ -29,17 +63,13 @@ function renderFlowchartNode(node: LayoutNode) {
   const labelBudget = node.shape === "diamond"
     ? Math.max(40, node.width * 0.68 - 12)
     : Math.max(44, node.width - 20);
-  const displayLabel = truncateSvgLabel(node.label, labelBudget);
 
   if (node.shape === "diamond") {
     const pts = `${cx},${node.y} ${node.x + node.width},${cy} ${cx},${node.y + node.height} ${node.x},${cy}`;
     return (
       <g key={node.id} className="agent-diagram-node agent-diagram-node--decision">
         <polygon points={pts} />
-        <text x={cx} y={cy} dominantBaseline="central" textAnchor="middle">
-          {displayLabel}
-        </text>
-        {displayLabel !== node.label && <title>{node.label}</title>}
+        {renderCenteredLabel(node.label, cx, cy, labelBudget)}
       </g>
     );
   }
@@ -57,10 +87,7 @@ function renderFlowchartNode(node: LayoutNode) {
       <g key={node.id} className="agent-diagram-node agent-diagram-node--db">
         <path d={bodyPath} />
         <ellipse cx={cx} cy={topY} rx={node.width / 2} ry={ry} />
-        <text x={cx} y={cy + 3} dominantBaseline="central" textAnchor="middle">
-          {displayLabel}
-        </text>
-        {displayLabel !== node.label && <title>{node.label}</title>}
+        {renderCenteredLabel(node.label, cx, cy + 3, labelBudget)}
       </g>
     );
   }
@@ -74,10 +101,7 @@ function renderFlowchartNode(node: LayoutNode) {
   return (
     <g key={node.id} className="agent-diagram-node">
       <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={rx} />
-      <text x={cx} y={cy} dominantBaseline="central" textAnchor="middle">
-        {displayLabel}
-      </text>
-      {displayLabel !== node.label && <title>{node.label}</title>}
+      {renderCenteredLabel(node.label, cx, cy, labelBudget)}
     </g>
   );
 }
@@ -105,6 +129,9 @@ function FlowchartSvg({
   }
 
   const edgeLabels: Array<{ x: number; y: number; text: string; key: string }> = [];
+  const subgraphs = model.subgraphs ?? [];
+  let backChannelCount = 0;
+  let jumpChannelCount = 0;
 
   return (
     <svg
@@ -128,6 +155,19 @@ function FlowchartSvg({
         </marker>
       </defs>
 
+      {subgraphs.map((sg) => {
+        const displayTitle = truncateSvgLabel(sg.label, sg.width - 24);
+        return (
+          <g key={`sg-${sg.id}`} className="agent-diagram-subgraph">
+            <rect x={sg.x} y={sg.y} width={sg.width} height={sg.height} rx={10} />
+            <text x={sg.x + 12} y={sg.y + 17} dominantBaseline="central">
+              {displayTitle}
+              {displayTitle !== sg.label && <title>{sg.label}</title>}
+            </text>
+          </g>
+        );
+      })}
+
       {model.edges.map((edge, idx) => {
         const from = byId.get(edge.from);
         const to = byId.get(edge.to);
@@ -136,6 +176,11 @@ function FlowchartSvg({
         let pathD: string;
         let labelX: number;
         let labelY: number;
+
+        const geomBack = Boolean(edge.isBackEdge)
+          || (model.direction === "TD"
+            ? to.y + to.height / 2 <= from.y + from.height / 2
+            : to.x + to.width / 2 <= from.x + from.width / 2);
 
         if (edge.from === edge.to) {
           // Explicit self-loop arc extending outside the right side of the node
@@ -146,14 +191,25 @@ function FlowchartSvg({
           pathD = `M ${sx} ${sy1} C ${sx + loopOut} ${sy1 - 12}, ${sx + loopOut} ${sy2 + 12}, ${sx + 2} ${sy2}`;
           labelX = sx + loopOut + 14;
           labelY = from.y + from.height / 2;
-        } else if (edge.isBackEdge) {
-          // Route cycle back-edges outside the node column/row so they never cut through boxes
+        } else if (geomBack) {
+          // Route cycle / upward return edges outside the node & subgraph channel so they never cut through boxes
+          const channelOffset = backChannelCount * 14;
+          backChannelCount += 1;
           if (model.direction === "TD") {
             const x1 = from.x + from.width;
             const y1 = from.y + from.height / 2;
             const x2 = to.x + to.width;
             const y2 = to.y + to.height / 2;
-            const outerX = Math.max(x1, x2) + 34;
+            const spanMinY = Math.min(y1, y2);
+            const spanMaxY = Math.max(y1, y2);
+            let maxRight = Math.max(x1, x2);
+            for (const n of model.nodes) {
+              if (n.y + n.height >= spanMinY && n.y <= spanMaxY) maxRight = Math.max(maxRight, n.x + n.width);
+            }
+            for (const sg of subgraphs) {
+              if (sg.y + sg.height >= spanMinY && sg.y <= spanMaxY) maxRight = Math.max(maxRight, sg.x + sg.width);
+            }
+            const outerX = Math.min(model.width - 10, maxRight + 24 + channelOffset);
             pathD = `M ${x1} ${y1} C ${outerX} ${y1}, ${outerX} ${y2}, ${x2 + 2} ${y2}`;
             labelX = outerX - 4;
             labelY = (y1 + y2) / 2;
@@ -162,10 +218,60 @@ function FlowchartSvg({
             const y1 = from.y + from.height;
             const x2 = to.x + to.width / 2;
             const y2 = to.y + to.height;
-            const outerY = Math.max(y1, y2) + 32;
+            const spanMinX = Math.min(x1, x2);
+            const spanMaxX = Math.max(x1, x2);
+            let maxBottom = Math.max(y1, y2);
+            for (const n of model.nodes) {
+              if (n.x + n.width >= spanMinX && n.x <= spanMaxX) maxBottom = Math.max(maxBottom, n.y + n.height);
+            }
+            for (const sg of subgraphs) {
+              if (sg.x + sg.width >= spanMinX && sg.x <= spanMaxX) maxBottom = Math.max(maxBottom, sg.y + sg.height);
+            }
+            const outerY = Math.min(model.height - 10, maxBottom + 24 + channelOffset);
             pathD = `M ${x1} ${y1} C ${x1} ${outerY}, ${x2} ${outerY}, ${x2} ${y2 + 2}`;
             labelX = (x1 + x2) / 2;
             labelY = outerY - 4;
+          }
+        } else if (isFlowchartEdgeObstructed(from, to, model.nodes, model.direction)) {
+          // Route long-span forward jumps cleanly along the opposite outer channel so they skip intermediate boxes
+          const channelOffset = jumpChannelCount * 14;
+          jumpChannelCount += 1;
+          if (model.direction === "TD") {
+            const x1 = from.x;
+            const y1 = from.y + from.height / 2;
+            const x2 = to.x;
+            const y2 = to.y + to.height / 2;
+            const spanMinY = Math.min(y1, y2);
+            const spanMaxY = Math.max(y1, y2);
+            let minLeft = Math.min(x1, x2);
+            for (const n of model.nodes) {
+              if (n.y + n.height >= spanMinY && n.y <= spanMaxY) minLeft = Math.min(minLeft, n.x);
+            }
+            for (const sg of subgraphs) {
+              if (sg.y + sg.height >= spanMinY && sg.y <= spanMaxY) minLeft = Math.min(minLeft, sg.x);
+            }
+            const outerX = Math.max(10, minLeft - 24 - channelOffset);
+            pathD = `M ${x1} ${y1} C ${outerX} ${y1}, ${outerX} ${y2}, ${x2 - 2} ${y2}`;
+            labelX = outerX + 4;
+            labelY = (y1 + y2) / 2;
+          } else {
+            const x1 = from.x + from.width / 2;
+            const y1 = from.y;
+            const x2 = to.x + to.width / 2;
+            const y2 = to.y;
+            const spanMinX = Math.min(x1, x2);
+            const spanMaxX = Math.max(x1, x2);
+            let minTop = Math.min(y1, y2);
+            for (const n of model.nodes) {
+              if (n.x + n.width >= spanMinX && n.x <= spanMaxX) minTop = Math.min(minTop, n.y);
+            }
+            for (const sg of subgraphs) {
+              if (sg.x + sg.width >= spanMinX && sg.x <= spanMaxX) minTop = Math.min(minTop, sg.y);
+            }
+            const outerY = Math.max(10, minTop - 24 - channelOffset);
+            pathD = `M ${x1} ${y1} C ${x1} ${outerY}, ${x2} ${outerY}, ${x2} ${y2 - 2}`;
+            labelX = (x1 + x2) / 2;
+            labelY = outerY + 4;
           }
         } else {
           const pairKey = edge.from < edge.to ? `${edge.from}\0${edge.to}` : `${edge.to}\0${edge.from}`;

@@ -22,7 +22,8 @@ import type { SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { SidebarRail } from "../SidebarRail";
 import { Segmented } from "../Segmented";
 import { useNavigationReorder } from "../use-navigation-reorder";
-import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
+import { CODE_SHORTCUTS, codeShortcutEvent, DOUBLE_TAP_MAX_HOLD_MS, DOUBLE_TAP_MAX_INTERVAL_MS, formatCommandShortcut, isRightShiftKeyEvent, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { CodeFileIcon, CodeReviewDraft, CodeReviewReader, type CodeReaderHandle, type DefinitionArrival, type ReadingPosition } from "./CodeReviewReader";
 import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "./CodeProjectsPanel";
 import { CodeReviewChecks } from "./CodeReviewChecks";
@@ -1448,7 +1449,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [contentQuery, setContentQuery] = useState(remembered?.contentQuery ?? "");
   const [searchVersion, setSearchVersion] = useState(0);
   const [notice, setNotice] = useState("");
-  const [quickOpen, setQuickOpen] = useState<{ findInFile: boolean } | undefined>(quickOpenInitially ? { findInFile: false } : undefined);
+  const quickOpenRequestId = useRef(1);
+  const [quickOpen, setQuickOpen] = useState<{ findInFile: boolean; mode: "files" | "content"; requestId: number } | undefined>(
+    quickOpenInitially ? { findInFile: false, mode: "files", requestId: 1 } : undefined,
+  );
   const workingSetFiles = useWorkingSetFiles(
     project.id,
     activeDatabaseSourceId,
@@ -1643,11 +1647,79 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     return new Map(current).set(path, mode);
   });
 
+  const openContentQuickOpen = useEffectEvent(() => {
+    if (!api.paths && !canSearchContent) return;
+    const modals = document.querySelectorAll("dialog[open], [aria-modal='true']");
+    if (modals.length > 0) {
+      if (!quickOpen) return;
+      if (Array.from(modals).some((el) => !el.querySelector("[data-code-quick-open-modal]"))) return;
+    }
+    const nextRequestId = quickOpenRequestId.current + 1;
+    quickOpenRequestId.current = nextRequestId;
+    setQuickOpen({
+      findInFile: Boolean(readerRef.current || detail.current?.querySelector("[data-code-find]")),
+      mode: canSearchContent ? "content" : "files",
+      requestId: nextRequestId,
+    });
+  });
+
+  useEffect(() => {
+    let pressedAt: number | undefined;
+    let lastTapAt: number | undefined;
+    const reset = () => { pressedAt = undefined; lastTapAt = undefined; };
+    const handleRightShiftTap = (event: globalThis.KeyboardEvent) => {
+      if (
+        !isRightShiftKeyEvent(event)
+        || event.defaultPrevented
+        || event.metaKey
+        || event.ctrlKey
+        || event.altKey
+        || isKeyboardComposing(event)
+      ) {
+        reset();
+        return;
+      }
+      if (event.type === "keydown") {
+        if (!event.repeat && event.shiftKey) pressedAt = event.timeStamp;
+        return;
+      }
+      if (pressedAt === undefined || event.shiftKey || event.timeStamp - pressedAt > DOUBLE_TAP_MAX_HOLD_MS) {
+        reset();
+        return;
+      }
+      pressedAt = undefined;
+      if (lastTapAt !== undefined && event.timeStamp - lastTapAt <= DOUBLE_TAP_MAX_INTERVAL_MS) {
+        reset();
+        openContentQuickOpen();
+      } else {
+        lastTapAt = event.timeStamp;
+      }
+    };
+    window.addEventListener("keydown", handleRightShiftTap, true);
+    window.addEventListener("keyup", handleRightShiftTap, true);
+    window.addEventListener("pointerdown", reset, true);
+    window.addEventListener("blur", reset);
+    document.addEventListener("visibilitychange", reset);
+    return () => {
+      window.removeEventListener("keydown", handleRightShiftTap, true);
+      window.removeEventListener("keyup", handleRightShiftTap, true);
+      window.removeEventListener("pointerdown", reset, true);
+      window.removeEventListener("blur", reset);
+      document.removeEventListener("visibilitychange", reset);
+    };
+  }, []);
+
   useEffect(() => {
     let frame = 0;
     const showQuickOpen = () => {
       if (api.paths) {
-        setQuickOpen({ findInFile: Boolean(readerRef.current || detail.current?.querySelector("[data-code-find]")) });
+        const nextRequestId = quickOpenRequestId.current + 1;
+        quickOpenRequestId.current = nextRequestId;
+        setQuickOpen({
+          findInFile: Boolean(readerRef.current || detail.current?.querySelector("[data-code-find]")),
+          mode: "files",
+          requestId: nextRequestId,
+        });
       } else if (view === "projects") {
         setSidebarOpen(true);
         cancelAnimationFrame(frame);
@@ -4724,7 +4796,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         </div>
       </div>
     </ModalSurface>}
-    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} repoKey={project.key} visible={Boolean(quickOpen)} anchor={searchAnchor}
+    {(api.paths || canSearchContent) && <CodeQuickOpen api={api} projectId={project.id} repoKey={project.key} visible={Boolean(quickOpen)}
+      initialMode={quickOpen?.mode ?? "files"} openRequestId={quickOpen?.requestId ?? 0} anchor={searchAnchor}
       searchVersion={searchVersion}
       workingSetScores={workingSetFiles}
       contentQuery={contentQuery} onContentQuery={setContentQuery}
