@@ -518,7 +518,7 @@
 }
 @container app-shell (max-width: 640px) {
   .topbar { grid-template-columns: auto max-content; gap: 6px 12px; padding-block: 6px; }
-  .topbar > .segmented { grid-column: 1; grid-row: 1; justify-self: start; }
+  .topbar > :is(.segmented, .topbar-mode-dock) { grid-column: 1; grid-row: 1; justify-self: start; }
   .runtime-actions { grid-column: 2; grid-row: 1; }
   .global-search, .global-search[data-mode="code"] { grid-column: 1 / -1; grid-row: 2; width: 100%; }
   .header-sidebar-toggle { top: calc(6px + var(--ds-toolbar-height) / 2); }
@@ -526,7 +526,7 @@
 @container app-shell (max-width: 500px) {
   .topbar { grid-template-columns: minmax(0, 1fr); }
   .runtime-actions { grid-column: 1; grid-row: 1; }
-  .topbar > .segmented { grid-column: 1; grid-row: 2; justify-self: stretch; }
+  .topbar > :is(.segmented, .topbar-mode-dock) { grid-column: 1; grid-row: 2; justify-self: stretch; }
   .global-search { grid-column: 1; grid-row: 3; }
 }
 @media (prefers-contrast: more) {

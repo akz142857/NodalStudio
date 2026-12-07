@@ -117,6 +117,8 @@ export const NAVIGATION_ORDER_KEYS = {
 
 export const NAVIGATION_ORDER_SCOPE = "nodalstudio:navigation-order";
 export const NAVIGATION_ORDER_CHANGED = "nodalstudio:navigation-order-changed";
+export const NAVIGATION_STASH_KEY = "nodalstudio:navigation-stash:modes";
+export const NAVIGATION_STASH_CHANGED = "nodalstudio:navigation-stash-changed";
 export type NavigationOrderGroup = keyof typeof NAVIGATION_ORDER_KEYS;
 
 type NavigationOrderWrite = {
@@ -195,6 +197,8 @@ async function listWorkspaceRecordsForHydration() {
 
 const PREF_KEYS = [
   "nodalstudio.code.markdownPreview",
+  "nodalstudio.code.yamlPreview",
+  NAVIGATION_STASH_KEY,
   "nodalstudio:code-review:compact-folders",
   "nodalstudio:code-review:last-project-id",
   "nodalstudio:code-review:preview-tab",
@@ -435,6 +439,7 @@ export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     }
 
     window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
+    window.dispatchEvent(new Event(NAVIGATION_STASH_CHANGED));
     if (ghostGlobalNotes.length > 0) {
       await Promise.allSettled(
         ghostGlobalNotes.map((ghost) =>
@@ -520,6 +525,7 @@ export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
     window.dispatchEvent(new Event("nodalstudio:code-line-comments-changed"));
     window.dispatchEvent(new Event("nodalstudio:code-review-notes-changed"));
     window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
+    window.dispatchEvent(new Event(NAVIGATION_STASH_CHANGED));
   } catch {
     // Non-fatal: keep UI responsive.
   }

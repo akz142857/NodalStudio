@@ -22,13 +22,18 @@ export function NavigationReorderToast() {
 
   const summary = feedback?.kind === "moved"
     ? t("navigation.reorderMoved", { name: feedback.label, position: feedback.position, count: feedback.count })
-    : feedback ? t("navigation.reorderUndone") : "";
+    : feedback?.kind === "stashed"
+      ? t("navigation.stashMoved", { name: feedback.label })
+      : feedback?.kind === "restored"
+        ? t("navigation.stashRestored", { name: feedback.label })
+        : feedback ? t("navigation.reorderUndone") : "";
+  const hasUndo = feedback && feedback.kind !== "undone";
   return <>
     <span aria-live="polite" aria-atomic="true" className="visually-hidden">{summary}</span>
     {feedback && <div className="navigation-reorder-feedback operation-feedback" role="group" aria-label={t("navigation.reorderTitle")}
       onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}>
       <span aria-hidden="true">{summary}</span>
-      {feedback.kind === "moved" && <button type="button" onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} onClick={() => {
+      {hasUndo && <button type="button" onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} onClick={() => {
         setFocused(false);
         if (!feedback.undo()) { setHovered(false); setFeedback(null); }
       }}>{t("navigation.reorderUndo")}</button>}

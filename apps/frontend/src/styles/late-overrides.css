@@ -51,7 +51,7 @@
   background: var(--ds-field);
   box-shadow: none;
 }
-.topbar > .segmented {
+:is(.topbar > .segmented, .topbar-mode-dock > .segmented) {
   display: flex;
   align-items: stretch;
   min-height: var(--ds-toolbar-height);
@@ -62,7 +62,7 @@
   -webkit-backdrop-filter: var(--ds-glass-filter);
   backdrop-filter: var(--ds-glass-filter);
 }
-.topbar > .segmented button {
+:is(.topbar > .segmented, .topbar-mode-dock > .segmented) button {
   flex: 1 0 auto;
   min-height: calc(var(--ds-toolbar-height) - 6px);
   padding: 0 var(--ds-space-2);
@@ -71,15 +71,15 @@
   font: var(--ds-weight-emphasis) var(--ds-text-control)/1 var(--ds-font-ui);
   white-space: nowrap;
 }
-.topbar > .segmented button.active {
+:is(.topbar > .segmented, .topbar-mode-dock > .segmented) button.active {
   color: var(--ds-selection-text);
   background: var(--ds-selection);
   box-shadow: var(--ds-selection-underline);
 }
-.topbar > .segmented button:not(.active):not(:disabled):is(:hover, :focus-visible) { color: var(--ds-text); background: var(--ds-hover); }
+:is(.topbar > .segmented, .topbar-mode-dock > .segmented) button:not(.active):not(:disabled):is(:hover, :focus-visible) { color: var(--ds-text); background: var(--ds-hover); }
 .segmented button:focus-visible { outline-offset: var(--ds-focus-inset); }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  .topbar > .segmented button.active {
+  :is(.topbar > .segmented, .topbar-mode-dock > .segmented) button.active {
     color: var(--ds-selection-text);
     background: var(--ds-selection);
     box-shadow: none;

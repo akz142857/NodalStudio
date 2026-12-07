@@ -1,3 +1,4 @@
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import type { NavigationReorderProps } from "./use-navigation-reorder";
 
@@ -23,6 +24,7 @@ interface SegmentedProps<T extends string> {
   /** Shows floating keycap shortcut badges (e.g. when holding Command/Ctrl). */
   showShortcutBadges?: boolean;
   reorderProps?: NavigationReorderProps;
+  onOptionContextMenu?: (option: SegmentedOption<T>, event: ReactMouseEvent<HTMLButtonElement>) => void;
 }
 
 /**
@@ -39,6 +41,7 @@ export function Segmented<T extends string>({
   className,
   showShortcutBadges = false,
   reorderProps,
+  onOptionContextMenu,
 }: SegmentedProps<T>) {
   const enabled = options.filter((option) => !option.disabled);
   const focusValue = enabled.some((option) => option.value === value) ? value : enabled[0]?.value;
@@ -61,6 +64,7 @@ export function Segmented<T extends string>({
           data-navigation-item={reorderProps ? option.value : undefined}
           aria-keyshortcuts={option.ariaKeyShortcuts}
           onClick={() => onChange(option.value)}
+          onContextMenu={onOptionContextMenu ? (event) => onOptionContextMenu(option, event) : undefined}
           onKeyDown={(event) => {
             const { key } = event;
             if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;

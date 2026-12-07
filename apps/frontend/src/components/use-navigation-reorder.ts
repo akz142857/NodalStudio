@@ -8,6 +8,7 @@ const holdMs = 350;
 const movementSlop = 6;
 const holdSlop = 12;
 const dropMargin = 12;
+const externalDropMargin = 20;
 const itemSelector = "button[data-navigation-item]:not(:disabled)";
 type Axis = "horizontal" | "vertical";
 type Drop = { item: HTMLButtonElement; after: boolean };
@@ -18,9 +19,18 @@ type Geometry = ReturnType<typeof measureDrag>;
 export const navigationReorderFeedbackEvent = "nodalstudio:navigation-reorder-feedback";
 export type NavigationReorderFeedback =
   | { kind: "moved"; label: string; position: number; count: number; undo: () => boolean }
+  | { kind: "stashed"; label: string; undo: () => boolean }
+  | { kind: "restored"; label: string; undo: () => boolean }
   | { kind: "undone" };
 
-function announce(feedback: NavigationReorderFeedback) {
+export interface NavigationExternalDropTarget {
+  getElement: () => HTMLElement | null;
+  canDrop?: (sourceId: string) => boolean;
+  onDragStateChange?: (state: { dragging: boolean; sourceId?: string; overTarget: boolean }) => void;
+  onDrop: (sourceId: string, label: string) => void;
+}
+
+export function announceNavigationFeedback(feedback: NavigationReorderFeedback) {
   window.dispatchEvent(new CustomEvent(navigationReorderFeedbackEvent, { detail: feedback }));
 }
 
@@ -81,7 +91,26 @@ function animateArrival(button: HTMLButtonElement, from: Point) {
   });
 }
 
-export function useNavigationReorder<T extends string>(group: NavigationOrderGroup, axis: Axis, available: readonly T[], enabled = true) {
+function isOverExternalTarget(target: NavigationExternalDropTarget | undefined, sourceId: string, point: Point): boolean {
+  if (!target) return false;
+  if (target.canDrop && !target.canDrop(sourceId)) return false;
+  const element = target.getElement();
+  if (!element) return false;
+  const rect = element.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  return point.x >= rect.left - externalDropMargin
+    && point.x <= rect.right + externalDropMargin
+    && point.y >= rect.top - externalDropMargin
+    && point.y <= rect.bottom + externalDropMargin;
+}
+
+export function useNavigationReorder<T extends string>(
+  group: NavigationOrderGroup,
+  axis: Axis,
+  available: readonly T[],
+  enabled = true,
+  externalDropTarget?: NavigationExternalDropTarget,
+) {
   const raw = useSyncExternalStore(subscribeNavigationOrder, () => readNavigationOrder(group), () => null);
   const order = normalizeNavigationOrder(group, raw).filter((id): id is T => available.some((item) => item === id));
   const visibleOrder = order.join(",");
@@ -90,6 +119,10 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
   const restoreFocus = useRef<HTMLButtonElement | null>(null);
   const landing = useRef<Landing | null>(null);
   const undoLatest = useRef<(() => boolean) | null>(null);
+  const externalTargetRef = useRef(externalDropTarget);
+  useLayoutEffect(() => {
+    externalTargetRef.current = externalDropTarget;
+  });
 
   useEffect(() => () => cancelPress.current?.(), [enabled]);
   useLayoutEffect(() => {
@@ -124,12 +157,12 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
       if (button.isConnected && !button.closest("[hidden]")) restoreFocus.current = button;
       if (!undoNavigationOrder(group, previous, applied)) return false;
       undoLatest.current = null;
-      announce({ kind: "undone" });
+      announceNavigationFeedback({ kind: "undone" });
       return true;
     };
     undoLatest.current = undo;
     const position = normalizeNavigationOrder(group, applied).filter((item) => visible.includes(item)).indexOf(itemId(button)) + 1;
-    announce({ kind: "moved", label: button.getAttribute("aria-label") ?? button.textContent ?? "", position, count: visible.length, undo });
+    announceNavigationFeedback({ kind: "moved", label: button.getAttribute("aria-label") ?? button.textContent ?? "", position, count: visible.length, undo });
     return true;
   }
 
@@ -148,6 +181,11 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
       let offset = 0;
       let frame: number | undefined;
       let drop: Drop | undefined;
+      let overExternal = false;
+      const sourceId = itemId(button);
+      const notifyExternal = (dragging: boolean, overTarget: boolean) => {
+        externalTargetRef.current?.onDragStateChange?.(dragging ? { dragging: true, sourceId, overTarget } : { dragging: false, overTarget: false });
+      };
       const setDrop = (next: Drop | undefined) => {
         if (!geometry || (drop?.item === next?.item && drop?.after === next?.after)) return;
         drop?.item.removeAttribute("data-navigation-drop");
@@ -176,6 +214,8 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
         cancelPress.current = null;
         if (!geometry) return;
         setDrop(undefined);
+        if (overExternal) overExternal = false;
+        notifyExternal(false, false);
         button.removeAttribute("data-navigation-drag-source");
         container.removeAttribute("data-navigation-dragging");
         container.style.removeProperty("--navigation-drag-offset");
@@ -193,7 +233,12 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
         const next = pixels / geometry.scale;
         if (next !== offset) container.style.setProperty("--navigation-drag-offset", `${next}px`);
         offset = next;
-        setDrop(findDrop(geometry, point));
+        const nextOverExternal = isOverExternalTarget(externalTargetRef.current, sourceId, point);
+        if (nextOverExternal !== overExternal) {
+          overExternal = nextOverExternal;
+          notifyExternal(true, overExternal);
+        }
+        setDrop(overExternal ? undefined : findDrop(geometry, point));
       };
       const pointerMove = (next: PointerEvent) => {
         if (next.pointerId !== pointerId) return;
@@ -213,9 +258,16 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
       };
       const pointerUp = (next: PointerEvent) => {
         if (next.pointerId !== pointerId) return;
-        const destination = geometry && container.getAttribute("data-navigation-dragging") === "moving"
-          ? findDrop(geometry, { x: next.clientX, y: next.clientY }) : undefined;
+        const moving = Boolean(geometry && container.getAttribute("data-navigation-dragging") === "moving");
+        const releasePoint = { x: next.clientX, y: next.clientY };
+        const droppedOnExternal = moving && isOverExternalTarget(externalTargetRef.current, sourceId, releasePoint);
+        const destination = moving && !droppedOnExternal && geometry ? findDrop(geometry, releasePoint) : undefined;
+        const label = button.getAttribute("aria-label") ?? button.textContent ?? "";
         finish();
+        if (droppedOnExternal) {
+          externalTargetRef.current?.onDrop(sourceId, label);
+          return;
+        }
         if (destination && geometry && move(container, button, destination, {
           button, scale: geometry.scale,
           origin: { x: geometry.source.left + (geometry.horizontal ? offset * geometry.scale : 0), y: geometry.source.top + (geometry.horizontal ? 0 : offset * geometry.scale) },
@@ -240,6 +292,7 @@ export function useNavigationReorder<T extends string>(group: NavigationOrderGro
         try { container.setPointerCapture?.(pointerId); } catch { finish(); return; }
         container.setAttribute("data-navigation-dragging", "ready");
         button.setAttribute("data-navigation-drag-source", "");
+        notifyExternal(true, false);
       }, holdMs);
       cancelPress.current = finish;
       window.addEventListener("pointermove", pointerMove, true);

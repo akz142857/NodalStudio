@@ -10,7 +10,7 @@ import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { I18nProvider, useI18n, useEventTranslator } from "./i18n";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { ModelViewNavigation } from "./components/ModelViewNavigation";
 import { ConnectionPanel } from "./components/ConnectionPanel";
 import { ConnectionEnvironmentBadge } from "./components/ConnectionEnvironmentBadge";
@@ -21,8 +21,13 @@ import { ConfirmQuitShortcut } from "./components/ConfirmQuitShortcut";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
 import { Segmented } from "./components/Segmented";
-import { useNavigationReorder } from "./components/use-navigation-reorder";
+import { announceNavigationFeedback, useNavigationReorder } from "./components/use-navigation-reorder";
 import { NavigationReorderToast } from "./components/NavigationReorderToast";
+import { TopbarModeContextMenu, TopbarModeStash, type TopbarModeContextMenuState, type TopbarStashDragState } from "./components/TopbarModeStash";
+import {
+  normalizeNavigationStash, readNavigationStash, restoreAllNavigationModes, restoreNavigationMode,
+  stashNavigationMode, subscribeNavigationStash, undoNavigationStash,
+} from "./platform/navigation-stash";
 import { SchemaPreflightPanel } from "./components/SchemaPreflightPanel";
 import { OperationFeedback } from "./components/OperationFeedback";
 import { ActionIcon } from "./components/ActionIcon";
@@ -1723,14 +1728,76 @@ export function App() {
   const [[codeLabel, codeKey], [agentsLabel, agentsKey], [terminalLabel, terminalKey],
     [modelLabel, modelKey], [databaseLabel, databaseKey]] = WORKSPACE_SHORTCUTS;
   const modeOptions = [
-    { value: "code", command: "open-code", label: "codeView.title", shortcutLabel: codeLabel, available: hasCodeWorkspace },
-    { value: "agents", command: "open-agents", label: "agentsWorkspace.title", shortcutLabel: agentsLabel, available: true },
-    { value: "terminal", command: "open-terminal", label: "terminal.title", shortcutLabel: terminalLabel, available: hasTerminalWorkspace },
-    { value: "explore", command: "open-model", label: "navigation.model", shortcutLabel: modelLabel, available: true },
-    { value: "database", command: "open-database", label: "navigation.database", shortcutLabel: databaseLabel, available: true },
+    { value: "code", command: "open-code", label: "codeView.title", icon: "codeDocument", shortcutLabel: codeLabel, available: hasCodeWorkspace },
+    { value: "agents", command: "open-agents", label: "agentsWorkspace.title", icon: "agent", shortcutLabel: agentsLabel, available: true },
+    { value: "terminal", command: "open-terminal", label: "terminal.title", icon: "terminal", shortcutLabel: terminalLabel, available: hasTerminalWorkspace },
+    { value: "explore", command: "open-model", label: "navigation.model", icon: "canvas", shortcutLabel: modelLabel, available: true },
+    { value: "database", command: "open-database", label: "navigation.database", icon: "database", shortcutLabel: databaseLabel, available: true },
   ] as const;
-  const modeNavigation = useNavigationReorder("modes", "horizontal", modeOptions.filter((option) => option.available).map((option) => option.value), desktopShortcuts);
-  const orderedModes = modeNavigation.order.map((value, index) => ({
+  type TopbarModeValue = typeof modeOptions[number]["value"];
+  const availableModeValues = modeOptions.filter((option) => option.available).map((option) => option.value);
+  const rawStashedModes = useSyncExternalStore(subscribeNavigationStash, readNavigationStash, () => null);
+  const stashedModeValues = normalizeNavigationStash(rawStashedModes, availableModeValues);
+  const stashedModeSet = new Set<TopbarModeValue>(stashedModeValues);
+  const stashDropRef = useRef<HTMLButtonElement>(null);
+  const [stashDragState, setStashDragState] = useState<TopbarStashDragState>({ dragging: false, overTarget: false });
+  const [modeContextMenu, setModeContextMenu] = useState<TopbarModeContextMenuState<TopbarModeValue> | null>(null);
+  const stashMode = (value: TopbarModeValue, label: string) => {
+    const result = stashNavigationMode(value, availableModeValues);
+    if (!result.changed) return;
+    announceNavigationFeedback({
+      kind: "stashed",
+      label,
+      undo: () => {
+        const undone = undoNavigationStash(result.previous, result.applied);
+        if (undone) announceNavigationFeedback({ kind: "undone" });
+        return undone;
+      },
+    });
+  };
+  const restoreMode = (value: TopbarModeValue, label: string) => {
+    const result = restoreNavigationMode(value, availableModeValues);
+    if (!result.changed) return;
+    announceNavigationFeedback({
+      kind: "restored",
+      label,
+      undo: () => {
+        const undone = undoNavigationStash(result.previous, result.applied);
+        if (undone) announceNavigationFeedback({ kind: "undone" });
+        return undone;
+      },
+    });
+  };
+  const restoreAllModes = () => {
+    const result = restoreAllNavigationModes(availableModeValues);
+    if (!result.changed) return;
+    announceNavigationFeedback({
+      kind: "restored",
+      label: t("navigation.stashAllLabel"),
+      undo: () => {
+        const undone = undoNavigationStash(result.previous, result.applied);
+        if (undone) announceNavigationFeedback({ kind: "undone" });
+        return undone;
+      },
+    });
+  };
+  const modeNavigation = useNavigationReorder("modes", "horizontal", availableModeValues, desktopShortcuts, {
+    getElement: () => stashDropRef.current,
+    canDrop: () => availableModeValues.length - stashedModeValues.length > 1,
+    onDragStateChange: (nextState) => {
+      if (nextState.dragging) setModeContextMenu(null);
+      setStashDragState(nextState);
+    },
+    onDrop: (sourceId, label) => {
+      const matched = modeOptions.find((option) => option.value === sourceId);
+      if (matched) stashMode(matched.value, label || t(matched.label));
+    },
+  });
+  const pinnedModeValues = modeNavigation.order.filter((value) => !stashedModeSet.has(value));
+  const stashedOrderedModes = modeNavigation.order
+    .filter((value) => stashedModeSet.has(value))
+    .map((value) => modeOptions.find((option) => option.value === value)!);
+  const orderedModes = pinnedModeValues.map((value, index) => ({
     ...modeOptions.find((option) => option.value === value)!,
     shortcut: desktopShortcuts ? [codeKey, agentsKey, terminalKey, modelKey, databaseKey][index] : undefined,
   }));
@@ -2403,19 +2470,42 @@ export function App() {
           title={runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}>
           {runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}
         </span>
-        <Segmented
-          label={t("navigation.viewMode")}
-          value={viewMode}
-          reorderProps={modeNavigation.reorderProps}
-          showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
-          onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
-          options={orderedModes.map(({ value, label, shortcutLabel, shortcut }) => {
-            const hint = workspaceShortcutHint(t(shortcutLabel), shortcut);
-            return { value, label: t(label), ...hint, title: hint && `${hint.title} · ${t("navigation.reorderHelp", {
-              shortcut: `${formatCommandShortcut("Alt+Shift+ArrowLeft")} / ${formatCommandShortcut("Alt+Shift+ArrowRight")}`,
-            })}` };
-          })}
-        />
+        <div className="topbar-mode-dock">
+          <Segmented
+            label={t("navigation.viewMode")}
+            value={viewMode}
+            reorderProps={modeNavigation.reorderProps}
+            showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
+            onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
+            onOptionContextMenu={(option, event) => {
+              event.preventDefault();
+              const rect = event.currentTarget.getBoundingClientRect();
+              const x = event.clientX || rect.left;
+              const y = event.clientY || rect.bottom + 4;
+              setModeContextMenu({
+                value: option.value,
+                label: option.label,
+                x,
+                y,
+              });
+            }}
+            options={orderedModes.map(({ value, label, shortcutLabel, shortcut }) => {
+              const hint = workspaceShortcutHint(t(shortcutLabel), shortcut);
+              return { value, label: t(label), ...hint, title: hint && `${hint.title} · ${t("navigation.reorderHelp", {
+                shortcut: `${formatCommandShortcut("Alt+Shift+ArrowLeft")} / ${formatCommandShortcut("Alt+Shift+ArrowRight")}`,
+              })}` };
+            })}
+          />
+          <TopbarModeStash
+            items={stashedOrderedModes.map(({ value, label, icon }) => ({ value, label: t(label), icon }))}
+            activeValue={viewMode}
+            dragState={stashDragState}
+            dropTargetRef={stashDropRef}
+            onSelect={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
+            onRestore={restoreMode}
+            onRestoreAll={restoreAllModes}
+          />
+        </div>
         {mode === "terminal" || mode === "agents" ? null : mode === "code" ? platform.codeReview?.paths && <div className="global-search" data-mode="code">
           <ActionIcon name="search" />
           <button ref={codeSearchAnchor} type="button" className="code-toolbar-search" aria-haspopup="dialog"
@@ -3472,7 +3562,15 @@ export function App() {
       {commandPaletteOpen ? <CommandPalette commands={commands} onRun={runWorkspaceCommand} onClose={() => setCommandPaletteOpen(false)} /> : null}
       {desktopShortcuts && appleKeyboard && platform.quitFromKeyboard &&
         <ConfirmQuitShortcut confirm={settings.app.general.confirmBeforeQuit} onQuit={quitFromKeyboard} />}
-      {desktopShortcuts && <NavigationReorderToast />}
+      <TopbarModeContextMenu
+        menu={modeContextMenu}
+        canStash={orderedModes.length > 1}
+        stashedCount={stashedOrderedModes.length}
+        onStash={stashMode}
+        onRestoreAll={restoreAllModes}
+        onClose={() => setModeContextMenu(null)}
+      />
+      <NavigationReorderToast />
     </main>
     </ActiveTaskProvider>
     {ddlMounted ? <div ref={ddlHost} className="ddl-session-host" hidden={!ddlPreviewOpen}><Suspense fallback={<div role="status">{t("navigation.loadingWorkspace")}</div>}><DdlImportPanel active={ddlPreviewOpen} canvasSettings={settings.app.canvas} runtimeKind={runtime.data?.kind} onReturn={() => setDdlPreviewOpen(false)} onClose={() => { setDdlPreviewOpen(false); setDdlMounted(false); }} /></Suspense></div> : null}

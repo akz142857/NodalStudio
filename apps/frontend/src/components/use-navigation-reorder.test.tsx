@@ -186,4 +186,53 @@ describe("navigation reordering", () => {
     expect(rail).not.toHaveAttribute("data-navigation-dragging");
     expect(within(rail).getAllByRole("button")).toEqual([target, projects]);
   });
+
+  it("supports dropping a dragged mode onto an external stash target without reordering", () => {
+    const onDragStateChange = vi.fn();
+    const onDrop = vi.fn();
+    let stashEl: HTMLButtonElement | null = null;
+
+    function DockWithStash() {
+      const { order, reorderProps } = useNavigationReorder("modes", "horizontal", ["code", "agents", "terminal", "database"], true, {
+        getElement: () => stashEl,
+        canDrop: () => true,
+        onDragStateChange,
+        onDrop,
+      });
+      return (
+        <div>
+          <div role="group" aria-label="Modes" {...reorderProps}>
+            {order.map((item) => <button key={item} data-navigation-item={item}>{item}</button>)}
+          </div>
+          <button ref={(el) => { stashEl = el; }} type="button" aria-label="Stash target">stash</button>
+        </div>
+      );
+    }
+
+    render(<DockWithStash />);
+    const group = screen.getByRole("group", { name: "Modes" });
+    const buttons = within(group).getAllByRole("button");
+    vi.spyOn(group, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 40));
+    buttons.forEach((button, index) => {
+      vi.spyOn(button, "getBoundingClientRect").mockReturnValue(new DOMRect(index * 100, 0, 100, 40));
+    });
+    const stashButton = screen.getByRole("button", { name: "Stash target" });
+    vi.spyOn(stashButton, "getBoundingClientRect").mockReturnValue(new DOMRect(420, 0, 44, 40));
+
+    const database = within(group).getByRole("button", { name: "database" });
+    const pointer = { pointerId: 1, button: 0, isPrimary: true, clientX: 350, clientY: 20 };
+
+    fireEvent.pointerDown(database, pointer);
+    void act(() => { vi.advanceTimersByTime(350); });
+    expect(onDragStateChange).toHaveBeenLastCalledWith({ dragging: true, sourceId: "database", overTarget: false });
+
+    fireEvent.pointerMove(window, { ...pointer, clientX: 435, clientY: 20 });
+    void act(() => { vi.advanceTimersByTime(20); });
+    expect(onDragStateChange).toHaveBeenLastCalledWith({ dragging: true, sourceId: "database", overTarget: true });
+
+    fireEvent.pointerUp(window, { ...pointer, clientX: 435, clientY: 20 });
+    expect(onDrop).toHaveBeenCalledWith("database", "database");
+    expect(onDragStateChange).toHaveBeenLastCalledWith({ dragging: false, overTarget: false });
+    expect(readNavigationOrder("modes")).toBeNull();
+  });
 });
