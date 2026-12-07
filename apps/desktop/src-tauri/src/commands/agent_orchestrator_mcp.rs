@@ -2874,8 +2874,8 @@ async fn handle_tool_plan_upsert(
         persist_plan(state, &plan).await;
     }
 
-    let context_still_active =
-        !ctx.cancel_token.is_cancelled() && state.contexts.read().await.contains_key(&ctx.context_id);
+    let context_still_active = !ctx.cancel_token.is_cancelled()
+        && state.contexts.read().await.contains_key(&ctx.context_id);
     if !was_interrupted || context_still_active {
         let mut resolved = base_event(ctx, "decision_resolved");
         resolved.decision_id = Some(decision_id);
@@ -3924,8 +3924,8 @@ async fn handle_tool_ask_human(
         ),
     };
 
-    let context_still_active =
-        !ctx.cancel_token.is_cancelled() && state.contexts.read().await.contains_key(&ctx.context_id);
+    let context_still_active = !ctx.cancel_token.is_cancelled()
+        && state.contexts.read().await.contains_key(&ctx.context_id);
     if !was_interrupted || context_still_active {
         let mut resolved = base_event(ctx, "decision_resolved");
         resolved.decision_id = Some(decision_id);
@@ -4291,7 +4291,13 @@ fn compute_workspace_fingerprint_sync(worktree_path: &str) -> WorkspaceFingerpri
         .filter(|s| !s.is_empty());
 
     let status_output = std::process::Command::new("git")
-        .args(["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+        ])
         .current_dir(root)
         .output();
     let Ok(status_res) = status_output else {

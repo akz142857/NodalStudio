@@ -735,26 +735,26 @@ pub(crate) fn inspect_compare_worktrees_diff_in_repo(
         let diff = match wt_repo
             .diff_tree_to_workdir_with_index(Some(&wt_base_tree), Some(&mut diff_opts))
         {
-                Ok(d) => d,
-                Err(err) => {
-                    entries.push(CompareWorktreeDiffEntry {
-                        worktree_path: canonical.to_string_lossy().into_owned(),
-                        exists: true,
-                        branch,
-                        head_commit,
-                        commits_ahead,
-                        changed_files: 0,
-                        additions: 0,
-                        deletions: 0,
-                        files: Vec::new(),
-                        active_cli_sessions,
-                        active_terminal_sessions,
-                        safe_to_clean,
-                        error: Some(format!("git_diff_failed::{err}")),
-                    });
-                    continue;
-                }
-            };
+            Ok(d) => d,
+            Err(err) => {
+                entries.push(CompareWorktreeDiffEntry {
+                    worktree_path: canonical.to_string_lossy().into_owned(),
+                    exists: true,
+                    branch,
+                    head_commit,
+                    commits_ahead,
+                    changed_files: 0,
+                    additions: 0,
+                    deletions: 0,
+                    files: Vec::new(),
+                    active_cli_sessions,
+                    active_terminal_sessions,
+                    safe_to_clean,
+                    error: Some(format!("git_diff_failed::{err}")),
+                });
+                continue;
+            }
+        };
 
         let changed_files = diff.deltas().len();
         let mut total_additions = 0usize;

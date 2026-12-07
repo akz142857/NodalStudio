@@ -351,9 +351,9 @@ fn resolve_allowed_table<'a>(
     {
         return Some(*exact);
     }
-    let mut qualified_ci = allowed_tables
-        .iter()
-        .filter(|t| normalize_table_lookup(&canonical_table_key(&t.key.schema, &t.key.name)) == needle);
+    let mut qualified_ci = allowed_tables.iter().filter(|t| {
+        normalize_table_lookup(&canonical_table_key(&t.key.schema, &t.key.name)) == needle
+    });
     if let Some(first_qualified) = qualified_ci.next() {
         if qualified_ci.next().is_none() {
             return Some(*first_qualified);

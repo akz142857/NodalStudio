@@ -268,7 +268,8 @@ pub fn validate_read_only_sqlite(sql: &str) -> Result<(), QueryError> {
         .map_err(|_| QueryError::Validation("SQLite SQL could not be parsed.".into()))?;
     if statements.len() != 1 {
         return Err(QueryError::Validation(
-            "Exactly one read-only SELECT, WITH, or EXPLAIN QUERY PLAN statement is allowed.".into(),
+            "Exactly one read-only SELECT, WITH, or EXPLAIN QUERY PLAN statement is allowed."
+                .into(),
         ));
     }
     let target_query = match &statements[0] {
