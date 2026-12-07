@@ -300,7 +300,7 @@ export function TopbarAgentHub({
               >
                 <AgentAvatar
                   portraitId={member.portraitId}
-                  size="sm"
+                  size="xs"
                   badge={
                     member.status === "running"
                       ? "running"
@@ -315,7 +315,7 @@ export function TopbarAgentHub({
             ))
             : fallbackPortraits.map((portraitId) => (
               <span key={portraitId} className="topbar-agent-avatar-slot" data-status="idle">
-                <AgentAvatar portraitId={portraitId} size="sm" />
+                <AgentAvatar portraitId={portraitId} size="xs" />
               </span>
             ))}
           {overflowCount > 0 && (

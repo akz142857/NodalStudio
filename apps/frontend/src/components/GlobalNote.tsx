@@ -416,7 +416,7 @@ export function GlobalNote({ note }: {
   }
 
   return <>
-    <IconButton id={triggerId} icon="stickyNoteStack" className="global-note-toggle" label={t("globalNote.title")}
+    <IconButton id={triggerId} icon="stickyNote" className="global-note-toggle" label={t("globalNote.title")}
       description={apple ? `${shortcut} · ${t("globalNote.rightCommandTwice")}` : shortcut}
       aria-keyshortcuts={apple ? "Alt+Meta+N" : "Control+Alt+N"} aria-expanded={note.open} aria-controls={panelId}
       onClick={(event) => {

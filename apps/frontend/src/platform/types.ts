@@ -1151,6 +1151,7 @@ export interface NodalStudioPlatform {
   quitFromKeyboard?(): Promise<void>;
   onNativeNewTabShortcut?(callback: () => void): Promise<() => void>;
   setWindowThemeBackground?(light: boolean): Promise<void>;
+  onWindowFullscreenChange?(callback: (fullscreen: boolean) => void): Promise<() => void>;
   readonly codeView?: CodeViewPlatform;
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
   readonly terminal?: import("./terminal").TerminalPlatform;

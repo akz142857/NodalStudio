@@ -1189,7 +1189,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     {panel ? <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}>
       {(rail) => <>
         <nav className="code-review-activity" aria-label={t("codeReview.navigatorMode")}>
-          <IconButton className="code-review-tool code-review-activity-button" icon="folder"
+          <IconButton className="code-review-tool code-review-activity-button" icon="folder" iconFilled={sidebarOpen}
             label={t("codeReview.projects.title")} aria-pressed={sidebarOpen} aria-controls={sidebarId}
             onClick={() => setSidebarOpen(!sidebarOpen)} />
         </nav>
@@ -4188,7 +4188,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               : target === "comments" && count !== undefined
                 ? t("codeReview.commentsPanel.countLabel", { count })
                 : viewLabels[target];
-            return <IconButton key={target} className="code-review-tool code-review-activity-button" icon={icon}
+            return <IconButton key={target} className="code-review-tool code-review-activity-button" icon={icon} iconFilled={isActive}
               data-navigation-item={target}
               label={buttonLabel}
               description={[

@@ -9,6 +9,8 @@
 .settings-page small { font-size: var(--ds-text-caption); }
 .settings-page svg { flex: 0 0 auto; width: var(--ds-icon-size); height: var(--ds-icon-size); }
 .settings-header { display: flex; flex: 0 0 auto; align-items: center; gap: var(--ds-space-3); min-height: 54px; padding: var(--ds-space-2) var(--ds-space-5); border-bottom: 1px solid var(--ds-separator); background: var(--ds-sidebar); }
+html[data-macos-titlebar="overlay"] .settings-header { --ds-control-height: calc(30px / var(--ui-scale, 1)); min-height: var(--ds-titlebar-height, 44px); padding-block: calc(4px / var(--ui-scale, 1)); padding-inline-start: calc(var(--ds-titlebar-inset-start, 0px) + var(--ds-space-4)); -webkit-user-select: none; user-select: none; }
+html[data-macos-titlebar="overlay"] .settings-header input { -webkit-user-select: text; user-select: text; }
 .settings-header .settings-back { background: transparent; border-color: transparent; }
 .settings-search { position: relative; width: min(280px, 30vw); margin-left: auto; }
 .settings-search > svg { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--ds-secondary); pointer-events: none; width: 14px; height: 14px; }

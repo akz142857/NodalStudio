@@ -2,8 +2,6 @@ import type { ReactNode } from "react";
 
 const documentOutline = <path d="M13.5 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10A1.5 1.5 0 0 0 18.5 19V8.5Zm0 0v5h5" />;
 const sidebarOutline = <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />;
-const frontNote = "M9 9h8a2 2 0 0 1 2 2v7l-3.5 3.5H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2Z";
-const frontNoteDetails = "M10.5 13h5m-5 3.5H13m2.5 5V20a2 2 0 0 1 2-2H19";
 
 const paths = {
   extensions: <><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="3.5" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /><path d="m17.5 2.5 4.5 4.5-4.5 4.5L13 7Z" /></>,
@@ -51,20 +49,7 @@ const paths = {
   preflight: <>{documentOutline}<path d="m8.75 13.25 2.25 2.25 4.25-4.25" /></>,
   report: <>{documentOutline}<path d="M9 12.5h6M9 16h4.5" /></>,
   eye: <><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" /><circle cx="12" cy="12" r="2.5" /></>,
-  stickyNote: <><path d="M5.5 4h13a2 2 0 0 1 2 2v8.5L15 20H5.5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" /><path d="M15 20v-4a1.5 1.5 0 0 1 1.5-1.5h4M8 9h8m-8 4h4" /></>,
-  stickyNoteStack: <>
-    <g data-note-stack-outline="" strokeWidth="1.5">
-      <path d="M12 2.5h8a2 2 0 0 1 2 2v9a2 2 0 0 1-.5 1.3M4.5 17H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2" />
-      <path d={frontNote} />
-      <path d={frontNoteDetails} />
-    </g>
-    <g data-note-stack-colors="" strokeWidth="1">
-      <rect x="10" y="2.5" width="12" height="13" rx="2" fill="#ee9cc7" stroke="#ad477a" />
-      <rect x="2" y="5" width="11" height="12" rx="2" fill="#9acd76" stroke="#538543" />
-      <path d={frontNote} fill="#f6cf50" stroke="#996707" />
-      <path d={frontNoteDetails} stroke="#885b04" />
-    </g>
-  </>,
+  stickyNote: <><path d="M5.5 4h13A1.5 1.5 0 0 1 20 5.5v9.25L14.75 20H5.5A1.5 1.5 0 0 1 4 18.5v-13A1.5 1.5 0 0 1 5.5 4Z" /><path d="M14.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4" /></>,
   folder: <path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h4l2 2h8A1.5 1.5 0 0 1 20.5 8.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18Z" />,
   folderAdd: <><path d="M3.5 8V6.5A1.5 1.5 0 0 1 5 5h4l2 2h8A1.5 1.5 0 0 1 20.5 8.5V18A1.5 1.5 0 0 1 19 19.5H5A1.5 1.5 0 0 1 3.5 18Z" /><path d="M9.5 13h5M12 10.5v5" /></>,
   folderOpen: <path d="M3.5 18V6.5A1.5 1.5 0 0 1 5 5h4l2 2h7a1.5 1.5 0 0 1 1.5 1.5V11M3.5 18l2.6-6.1a1.5 1.5 0 0 1 1.4-.9h13a1 1 0 0 1 .9 1.4l-2.6 6.2a1.5 1.5 0 0 1-1.4.9H5A1.5 1.5 0 0 1 3.5 18Z" />,
@@ -142,6 +127,135 @@ const paths = {
 
 export type ActionIconName = keyof typeof paths;
 
-export function ActionIcon({ name, className }: { name: ActionIconName; className?: string }) {
-  return <svg className={className} aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
+const solidPaths: Partial<Record<ActionIconName, ReactNode>> = {
+  folder: (
+    <path
+      d="M2.75 7.5A2.25 2.25 0 0 1 5 5.25h4.1c.48 0 .93.19 1.27.53L11.6 7H19a2.25 2.25 0 0 1 2.25 2.25v8.5A2.25 2.25 0 0 1 19 20H5a2.25 2.25 0 0 1-2.25-2.25V7.5Z"
+      fill="currentColor"
+      stroke="none"
+    />
+  ),
+  documents: (
+    <>
+      <path
+        d="M5 6.5A1.5 1.5 0 0 0 3.5 8v10.5A2.5 2.5 0 0 0 6 21h9.5a1.5 1.5 0 0 0 1.5-1.5V19H8.5A3 3 0 0 1 5.5 16V6.5H5Z"
+        fill="currentColor"
+        stroke="none"
+        opacity="0.72"
+      />
+      <path
+        d="M8.5 3A2 2 0 0 0 6.5 5v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9.5h-4.75A1.75 1.75 0 0 1 14 7.75V3H8.5Zm7 .25v4.5c0 .14.11.25.25.25h4.5L15.5 3.25Z"
+        fill="currentColor"
+        stroke="none"
+      />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="10.5" cy="10.5" r="6.5" fill="currentColor" fillOpacity="0.22" strokeWidth="2.35" />
+      <path d="m15.75 15.75 4.5 4.5" strokeWidth="2.55" />
+    </>
+  ),
+  git: (
+    <>
+      <circle cx="6" cy="5" r="2.75" fill="currentColor" stroke="none" />
+      <circle cx="6" cy="19" r="2.75" fill="currentColor" stroke="none" />
+      <circle cx="18" cy="5" r="2.75" fill="currentColor" stroke="none" />
+      <path d="M6 7.5v9m12-9c0 5.5-12 2.8-12 8.5" strokeWidth="2.2" />
+    </>
+  ),
+  taskCheck: (
+    <>
+      <rect x="3" y="3.5" width="18" height="17" rx="3" fill="currentColor" stroke="none" />
+      <path d="m7.25 10 1.65 1.65 3.1-3.15M14.25 10h2.75M7.25 15h9.75" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.9" />
+    </>
+  ),
+  comment: (
+    <>
+      <path
+        d="M12.5 3A8.5 8.5 0 0 0 4 11.5c0 1.6.44 3.09 1.21 4.37L3.7 20.3a.5.5 0 0 0 .64.63l4.38-1.46A8.5 8.5 0 1 0 12.5 3Z"
+        fill="currentColor"
+        stroke="none"
+      />
+      <path d="M8.5 10.5h7M8.5 14h4.5" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.9" />
+    </>
+  ),
+  extensions: (
+    <>
+      <rect x="3.25" y="3.25" width="7.25" height="7.25" rx="1.75" fill="currentColor" stroke="none" />
+      <rect x="3.25" y="13.75" width="7.25" height="7.25" rx="1.75" fill="currentColor" stroke="none" />
+      <rect x="13.75" y="13.75" width="7.25" height="7.25" rx="1.75" fill="currentColor" stroke="none" />
+      <path d="m17.5 2.1 4.9 4.9-4.9 4.9L12.6 7Z" fill="currentColor" stroke="none" />
+    </>
+  ),
+  agent: (
+    <>
+      <path d="M12 7.5V4.8M2.2 12.6v2.6M21.8 12.6v2.6" strokeWidth="2" />
+      <circle cx="12" cy="3.4" r="1.45" fill="currentColor" stroke="none" />
+      <rect x="3.75" y="7.25" width="16.5" height="13" rx="4.75" fill="currentColor" stroke="none" />
+      <circle cx="9.2" cy="13.1" r="1.3" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
+      <path d="M13.4 13.4c.55-.85 1.85-.85 2.4 0M9.7 16.5c.72.68 1.5.98 2.3.98s1.58-.3 2.3-.98" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.8" />
+    </>
+  ),
+  server: (
+    <>
+      <rect x="3" y="3.75" width="18" height="7" rx="2" fill="currentColor" stroke="none" />
+      <rect x="3" y="13.25" width="18" height="7" rx="2" fill="currentColor" stroke="none" />
+      <circle cx="7.25" cy="7.25" r="1.05" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
+      <circle cx="7.25" cy="16.75" r="1.05" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
+      <path d="M11 7.25h5.5M11 16.75h5.5" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.85" />
+    </>
+  ),
+  tunnel: (
+    <>
+      <path d="M4 9h14m-3.5-3.5L18 9l-3.5 3.5" strokeWidth="2.25" />
+      <path d="M20 15H6m3.5-3.5L6 15l3.5 3.5" strokeWidth="2.25" />
+    </>
+  ),
+  shield: (
+    <>
+      <path d="m12 2.5 8.5 3.2v6.2c0 5.3-8.5 9.6-8.5 9.6S3.5 17.2 3.5 11.9V5.7L12 2.5Z" fill="currentColor" stroke="none" />
+      <path d="m8.25 12 2.75 2.75 5-5.5" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="2.1" />
+    </>
+  ),
+  flask: (
+    <>
+      <path d="M9.5 3.5h5M10.5 3.5v5.2L5.3 17.8A1.8 1.8 0 0 0 6.9 20.5h10.2a1.8 1.8 0 0 0 1.6-2.7l-5.2-9.1V3.5" strokeWidth="1.9" />
+      <path d="M7.6 14h8.8l2.1 3.7a1.5 1.5 0 0 1-1.3 2.3H6.8a1.5 1.5 0 0 1-1.3-2.3L7.6 14Z" fill="currentColor" stroke="none" />
+    </>
+  ),
+  rocket: (
+    <>
+      <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09Z" fill="currentColor" stroke="none" />
+      <path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2Z" fill="currentColor" stroke="none" />
+      <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5" fill="currentColor" stroke="none" opacity="0.72" />
+    </>
+  ),
+  code: <path d="m8 8-4 4 4 4m8-8 4 4-4 4m-5.5 2 3-12" strokeWidth="2.35" />,
+  database: (
+    <>
+      <ellipse cx="12" cy="5.5" rx="8" ry="3.2" fill="currentColor" stroke="none" />
+      <path d="M4 7.5V12c0 2.1 3.6 3.5 8 3.5s8-1.4 8-3.5V7.5c-1.8 1.5-4.7 2.2-8 2.2S5.8 9 4 7.5Z" fill="currentColor" stroke="none" />
+      <path d="M4 14v4.5c0 2.1 3.6 3.5 8 3.5s8-1.4 8-3.5V14c-1.8 1.5-4.7 2.2-8 2.2S5.8 15.5 4 14Z" fill="currentColor" stroke="none" />
+    </>
+  ),
+  cloud: <path d="M6 19.5a4.8 4.8 0 0 1-1.1-9.4 7.3 7.3 0 0 1 14-1.7A5.6 5.6 0 0 1 18 19.5H6Z" fill="currentColor" stroke="none" />,
+  flame: <path d="M12 2.5c.55 3.1-1.5 4.9-1.5 7.2 0 1.2.8 2 1.8 2 1.3 0 2.2-1.1 2.2-2.6 0-.7-.1-1.4-.4-2.1 2.9 2 4.6 4.5 4.6 7.2a6.75 6.75 0 1 1-13.5 0c0-3.3 2.1-5.8 4.2-7.8 1.1-1 2.1-2 2.6-3.9Z" fill="currentColor" stroke="none" />,
+  globe: (
+    <>
+      <circle cx="12" cy="12" r="9.25" fill="currentColor" stroke="none" />
+      <path d="M3.25 9.25h17.5M3.25 14.75h17.5M12 2.75a13.5 13.5 0 0 1 0 18.5M12 2.75a13.5 13.5 0 0 0 0 18.5" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.45" />
+    </>
+  ),
+  terminal: (
+    <>
+      <rect x="2.75" y="3.75" width="18.5" height="16.5" rx="2.75" fill="currentColor" stroke="none" />
+      <path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="2" />
+    </>
+  ),
+};
+
+export function ActionIcon({ name, className, filled = false }: { name: ActionIconName; className?: string; filled?: boolean }) {
+  const glyph = (filled && solidPaths[name]) || paths[name];
+  return <svg className={className} data-filled={filled && solidPaths[name] ? "true" : undefined} aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">{glyph}</svg>;
 }

@@ -206,4 +206,53 @@ describe("startup workspace restoration", () => {
       Reflect.deleteProperty(platform, "codeReview");
     }
   });
+
+  it("enables compact macOS overlay titlebar inset and clears it in fullscreen", async () => {
+    const { mount } = setup();
+    const platform = getPlatform();
+    const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(window.navigator, "platform");
+    let emitFullscreen: ((fullscreen: boolean) => void) | undefined;
+    const unlisten = vi.fn();
+    Object.defineProperty(window.navigator, "platform", { configurable: true, value: "MacIntel" });
+    Object.defineProperty(platform, "onWindowFullscreenChange", {
+      configurable: true,
+      value: vi.fn((callback: (fullscreen: boolean) => void) => {
+        emitFullscreen = callback;
+        callback(false);
+        return Promise.resolve(unlisten);
+      }),
+    });
+    try {
+      const view = mount();
+      const topbar = document.querySelector<HTMLElement>(".app-shell > .topbar");
+      expect(topbar).toHaveAttribute("data-macos-titlebar", "overlay");
+      expect(topbar).toHaveAttribute("data-tauri-drag-region", "");
+      expect(document.documentElement.dataset.macosTitlebar).toBe("overlay");
+      expect(document.documentElement.dataset.macosFullscreen).toBeUndefined();
+
+      await act(async () => {
+        emitFullscreen?.(true);
+        await Promise.resolve();
+      });
+      expect(document.documentElement.dataset.macosFullscreen).toBe("true");
+
+      await act(async () => {
+        emitFullscreen?.(false);
+        await Promise.resolve();
+      });
+      expect(document.documentElement.dataset.macosFullscreen).toBeUndefined();
+
+      view.unmount();
+      expect(unlisten).toHaveBeenCalledOnce();
+      expect(document.documentElement.dataset.macosTitlebar).toBeUndefined();
+      expect(document.documentElement.dataset.macosFullscreen).toBeUndefined();
+    } finally {
+      Reflect.deleteProperty(platform, "onWindowFullscreenChange");
+      if (originalPlatformDescriptor) {
+        Object.defineProperty(window.navigator, "platform", originalPlatformDescriptor);
+      } else {
+        Reflect.deleteProperty(window.navigator, "platform");
+      }
+    }
+  });
 });

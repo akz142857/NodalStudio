@@ -13,6 +13,13 @@
     "windows": [
       {
         "title": "Nodal Studio",
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 24
+        },
         "width": 1440,
         "height": 920,
         "minWidth": 960,

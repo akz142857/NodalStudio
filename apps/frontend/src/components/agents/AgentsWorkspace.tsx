@@ -2863,6 +2863,7 @@ Task: `
                 data-navigation-item={id}
                 className="code-review-tool code-review-activity-button"
                 icon={item.icon}
+                iconFilled={isActive}
                 label={item.label}
                 description={t("navigation.reorderHelp", {
                   shortcut: `${formatCommandShortcut("Alt+Shift+ArrowUp")} / ${formatCommandShortcut("Alt+Shift+ArrowDown")}`,

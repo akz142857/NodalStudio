@@ -1,5 +1,5 @@
 /* DDL sessions reuse the shared controls, navigation tree, canvas and inspector. */
-.ddl-session-host { position: fixed; inset: max(64px, var(--ddl-workspace-top, 64px)) 0 0; z-index: var(--ds-layer-settings); pointer-events: none; }
+.ddl-session-host { position: fixed; inset: max(var(--ds-titlebar-height, 64px), var(--ddl-workspace-top, 64px)) 0 0; z-index: var(--ds-layer-settings); pointer-events: none; }
 .ddl-session-host[hidden], .ddl-session[hidden] { display: none; }
 .ddl-session { height: 100%; min-height: 0; }
 .ddl-session-host > [role="status"] { margin: var(--ds-space-4); padding: var(--ds-space-4); background: var(--ds-surface); border-radius: var(--ds-radius-control); }

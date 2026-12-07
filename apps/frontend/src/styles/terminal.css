@@ -1238,7 +1238,7 @@
 
 /* Ops Activity Rail (unified with Code mode .code-review-activity) */
 .ops-activity-rail {
-  --ops-activity-width: max(42px, 3.23rem);
+  --ops-activity-width: 40px;
   position: relative;
   z-index: 20;
   width: var(--ops-activity-width);
@@ -1247,7 +1247,7 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 8px 0;
+  padding: 11px 0 8px;
   background: var(--ds-window);
   border-right: 1px solid var(--ds-separator);
   box-sizing: border-box;
@@ -1265,7 +1265,7 @@
 }
 
 .ops-rail-separator {
-  width: 22px;
+  width: 20px;
   height: 1px;
   margin: 2px 0;
   background: var(--ds-separator);
@@ -1275,25 +1275,27 @@
   position: relative;
   display: grid;
   place-items: center;
-  width: calc(var(--ops-activity-width) - 8px);
-  height: calc(var(--ops-activity-width) - 8px);
+  width: 32px;
+  height: 32px;
   min-width: 0;
   min-height: 0;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--ds-radius-menu);
+  border-radius: var(--ds-radius-pill);
   background: transparent;
-  color: var(--ds-secondary);
+  color: var(--ds-tertiary);
   cursor: pointer;
   transition:
     background-color var(--ds-motion-fast) ease,
     color var(--ds-motion-fast) ease,
-    border-color var(--ds-motion-fast) ease;
+    border-color var(--ds-motion-fast) ease,
+    opacity var(--ds-motion-fast) ease;
 }
 
 .ops-rail-button > svg {
-  width: max(20px, 1.54rem);
-  height: max(20px, 1.54rem);
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.5;
 }
 
 .ops-rail-button:hover {
@@ -1301,9 +1303,22 @@
   color: var(--ds-text);
 }
 
+.ops-rail-button:focus-visible {
+  outline: var(--ds-soft-focus-ring);
+  outline-offset: var(--ds-focus-inset);
+}
+
 .ops-rail-button[aria-pressed="true"] {
-  background: var(--ds-selection);
-  color: var(--ds-selection-text);
+  --ds-icon-cutout: color-mix(in srgb, var(--ds-text) 8%, var(--ds-window));
+  background: var(--ds-icon-cutout);
+  color: var(--ds-text);
+}
+
+@media (forced-colors: active) {
+  .ops-rail-button[aria-pressed="true"] {
+    outline: 1px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .ops-rail-button[data-has-active] {
@@ -1322,16 +1337,20 @@
 
 .ops-rail-tag-button[data-color] {
   color: var(--ops-tag-accent);
+  opacity: 0.82;
 }
 
 .ops-rail-tag-button[data-color]:hover {
-  background: color-mix(in srgb, var(--ops-tag-accent) 12%, transparent);
+  opacity: 1;
+  background: color-mix(in srgb, var(--ops-tag-accent) 11%, transparent);
   color: var(--ops-tag-accent);
 }
 
 .ops-rail-tag-button[data-color][aria-pressed="true"] {
-  background: color-mix(in srgb, var(--ops-tag-accent) 16%, transparent);
-  border-color: color-mix(in srgb, var(--ops-tag-accent) 34%, transparent);
+  --ds-icon-cutout: color-mix(in srgb, var(--ops-tag-accent) 14%, var(--ds-window));
+  opacity: 1;
+  background: var(--ds-icon-cutout);
+  border-color: transparent;
   color: var(--ops-tag-accent);
 }
 
@@ -1343,6 +1362,7 @@
 .ops-rail-add-button > svg {
   width: 17px;
   height: 17px;
+  stroke-width: 1.5;
 }
 
 .ops-rail-badge {

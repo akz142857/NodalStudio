@@ -30,6 +30,15 @@
   min-width: 0;
 }
 
+html[data-macos-titlebar="overlay"] {
+  --ds-titlebar-height: calc(44px / var(--ui-scale, 1));
+  --ds-titlebar-inset-start: calc(82px / var(--ui-scale, 1));
+}
+
+html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
+  --ds-titlebar-inset-start: 0px;
+}
+
 .topbar {
   --ds-toolbar-height: max(36px, 2.769rem);
   --toolbar-icon-button-size: calc(var(--ds-toolbar-height) - 2px);
@@ -44,6 +53,98 @@
   z-index: 85;
   border-bottom: 1px solid var(--ds-separator);
   background: var(--ds-sidebar);
+}
+
+.topbar[data-macos-titlebar="overlay"] {
+  --ds-toolbar-height: calc(32px / var(--ui-scale, 1));
+  --ds-icon-size: calc(15px / var(--ui-scale, 1));
+  --toolbar-icon-button-size: calc(var(--ds-toolbar-height) - 2px);
+  min-height: var(--ds-titlebar-height, 44px);
+  padding-inline: calc(var(--ds-titlebar-inset-start, 0px) + 40px / var(--ui-scale, 1)) calc(40px / var(--ui-scale, 1));
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.topbar[data-macos-titlebar="overlay"] input {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.topbar[data-macos-titlebar="overlay"] :is(.icon-button, .header-sidebar-toggle) {
+  color: var(--ds-tertiary);
+}
+
+.topbar[data-macos-titlebar="overlay"] .icon-button:is(:hover, :focus-visible, [aria-pressed="true"], [aria-expanded="true"]),
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle:is(:hover, :focus-visible) {
+  color: var(--ds-text);
+}
+
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle[aria-expanded="false"] {
+  color: var(--ds-tertiary);
+}
+
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle[aria-expanded="false"]:is(:hover, :focus-visible) {
+  color: var(--ds-text);
+}
+
+.topbar[data-macos-titlebar="overlay"] :is(.icon-button, .header-sidebar-toggle) > svg,
+.topbar[data-macos-titlebar="overlay"] .global-search > svg,
+.topbar[data-macos-titlebar="overlay"] .topbar-mode-stash-icon {
+  width: var(--ds-icon-size);
+  height: var(--ds-icon-size);
+  stroke-width: 1.55;
+}
+
+.topbar[data-macos-titlebar="overlay"] .global-search :is(input, .code-toolbar-search) {
+  padding-block: 0;
+}
+
+.topbar[data-macos-titlebar="overlay"] .runtime-actions .icon-button {
+  padding: 0;
+}
+
+.topbar[data-macos-titlebar="overlay"] :is(.app-tools, .refresh-tool) {
+  padding-inline: calc(3px / var(--ui-scale, 1));
+}
+
+.topbar[data-macos-titlebar="overlay"] .connection-folder-badge {
+  inset: calc(2px / var(--ui-scale, 1)) calc(2px / var(--ui-scale, 1)) auto auto;
+  width: calc(10px / var(--ui-scale, 1));
+  height: calc(10px / var(--ui-scale, 1));
+}
+
+.topbar[data-macos-titlebar="overlay"] .connection-folder-badge:not([data-tone]) {
+  color: var(--ds-tertiary);
+}
+
+.topbar[data-macos-titlebar="overlay"] .notification-button b {
+  top: calc(2px / var(--ui-scale, 1));
+  right: calc(2px / var(--ui-scale, 1));
+  min-width: calc(13px / var(--ui-scale, 1));
+  height: calc(13px / var(--ui-scale, 1));
+}
+
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle {
+  width: calc(34px / var(--ui-scale, 1));
+  height: calc(34px / var(--ui-scale, 1));
+  border-radius: var(--ds-radius-pill);
+}
+
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle::before {
+  inset: calc(3px / var(--ui-scale, 1));
+  border-radius: var(--ds-radius-pill);
+}
+
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle-left {
+  left: calc(var(--ds-titlebar-inset-start, 0px) + 4px / var(--ui-scale, 1));
+}
+
+.topbar[data-macos-titlebar="overlay"] .header-sidebar-toggle-right {
+  right: calc(4px / var(--ui-scale, 1));
+}
+
+.topbar[data-macos-titlebar="overlay"] .segmented-shortcut-badge {
+  top: -4px;
 }
 
 .topbar[data-connection-environment="production"] {

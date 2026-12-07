@@ -74,6 +74,10 @@
   font-size: var(--ds-text-caption);
   font-weight: var(--ds-weight-medium);
 }
+html[data-macos-titlebar="overlay"] .global-note-panel[data-fullscreen] .global-note-header {
+  min-height: var(--ds-titlebar-height, 44px);
+  padding-inline: calc(var(--ds-titlebar-inset-start, 0px) + var(--ds-space-3));
+}
 .global-note-panel:not([data-fullscreen]) .global-note-header[data-moving] { cursor: grabbing; }
 .global-note-header:focus-visible { outline-offset: var(--ds-focus-inset); }
 .global-note-clip {
@@ -431,20 +435,6 @@
 .global-note-panel .global-note-resize:is(:hover, :active):not(:disabled) { color: var(--ds-text); background: transparent; }
 .global-note-resize:focus-visible { outline-offset: var(--ds-focus-inset); }
 
-.topbar .runtime-actions .icon-button.global-note-toggle > svg {
-  width: max(var(--ds-icon-size), 18px);
-  height: max(var(--ds-icon-size), 18px);
-  color: var(--ds-secondary);
-}
-.global-note-toggle [data-note-stack-colors] { display: none; }
-
-@media (hover: hover) {
-  .global-note-toggle:hover [data-note-stack-outline] { display: none; }
-  .global-note-toggle:hover [data-note-stack-colors] { display: inline; }
-}
-
 @media (forced-colors: active) {
   .global-note-resize::before { background: none; border-inline-start: 1px solid; border-block-end: 1px solid; }
-  .global-note-toggle:hover [data-note-stack-outline] { display: inline; }
-  .global-note-toggle:hover [data-note-stack-colors] { display: none; }
 }

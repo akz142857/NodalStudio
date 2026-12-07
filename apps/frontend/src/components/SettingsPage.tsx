@@ -451,7 +451,7 @@ function SettingsContent({
   return (
     <ModalSurface label={t("settings.settings")} onDismiss={onClose}>
     <section className="ds-surface settings-page">
-      <header className="settings-header">
+      <header className="settings-header" data-tauri-drag-region="">
         <Button variant="ghost" className="settings-back" onClick={onClose}>{t("settings.back")}</Button>
         <h1>{t("settings.settings")}</h1>
         <div className="settings-save-state" role="status">

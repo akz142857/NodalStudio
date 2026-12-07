@@ -84,7 +84,7 @@
 .code-review .icon-action-tooltip { padding: 5px 8px; font-size: var(--ds-text-caption); }
 
 .code-review-workspace {
-  --code-activity-width: max(42px, 3.23rem);
+  --code-activity-width: 40px;
   display: grid;
   flex: 1 1 auto;
   grid-template-columns: var(--code-activity-width) min(var(--code-sidebar-width), max(var(--code-sidebar-min-width), 44%)) 1px minmax(0, 1fr);
@@ -103,28 +103,36 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding-block: 8px;
+  padding-block: 11px 8px;
   border-inline: 1px solid transparent;
   border-inline-end-color: var(--ds-separator);
   background: var(--ds-window);
 }
 
 .code-review .code-review-activity-button {
-  --code-tool-size: calc(var(--code-activity-width) - 8px);
+  --code-tool-size: 32px;
   min-height: var(--code-tool-size);
-  border-radius: var(--ds-radius-menu);
+  border-radius: var(--ds-radius-pill);
+  color: var(--ds-tertiary);
+}
+
+.code-review .code-review-activity-button::before {
+  inset: 0;
+  border-radius: var(--ds-radius-pill);
 }
 
 .code-review-activity .code-review-activity-button > svg {
-  width: max(22px, 1.692rem);
-  height: max(22px, 1.692rem);
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.5;
 }
 
 .code-review.ds-surface .code-review-activity-button[aria-pressed="true"],
 .code-review.ds-surface .code-review-activity-button[aria-pressed="true"]:hover:not(:disabled),
 .code-review.ds-surface .code-review-activity-button[aria-pressed="true"]:active:not(:disabled) {
-  color: var(--ds-selection-text);
-  background: var(--ds-selection);
+  --ds-icon-cutout: color-mix(in srgb, var(--ds-text) 8%, var(--ds-window));
+  color: var(--ds-text);
+  background: var(--ds-icon-cutout);
 }
 
 .code-review .code-review-activity-button[aria-pressed="true"]::before { background: transparent; }
@@ -135,8 +143,8 @@
   min-inline-size: 1.45em;
   min-block-size: 1.45em;
   place-items: center;
-  inset-inline-end: 0;
-  inset-block-end: 0;
+  inset-inline-end: -2px;
+  inset-block-end: -2px;
   padding-inline: 2px;
   border: 1px solid var(--ds-window);
   border-radius: var(--ds-radius-pill);
@@ -150,8 +158,8 @@
 
 .code-review-activity-live-dot {
   position: absolute;
-  inset-inline-end: 4px;
-  inset-block-start: 4px;
+  inset-inline-end: 3px;
+  inset-block-start: 3px;
   inline-size: 7px;
   block-size: 7px;
   border: 1.5px solid var(--ds-window);

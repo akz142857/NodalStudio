@@ -194,6 +194,35 @@ export function App() {
   useEffect(() => {
     void platform.setWindowThemeBackground?.(resolvedColorMode === "light");
   }, [resolvedColorMode]);
+  const appleKeyboard = usesAppleKeyboard();
+  const macosTitlebarOverlay = appleKeyboard && platform.onWindowFullscreenChange !== undefined;
+  const [macosWindowFullscreen, setMacosWindowFullscreen] = useState(false);
+  useEffect(() => {
+    if (!macosTitlebarOverlay || !platform.onWindowFullscreenChange) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void platform.onWindowFullscreenChange((fullscreen) => {
+      if (active) setMacosWindowFullscreen(fullscreen);
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [macosTitlebarOverlay]);
+  useEffect(() => {
+    const root = document.documentElement;
+    if (macosTitlebarOverlay) root.dataset.macosTitlebar = "overlay";
+    else delete root.dataset.macosTitlebar;
+    if (macosTitlebarOverlay && macosWindowFullscreen) root.dataset.macosFullscreen = "true";
+    else delete root.dataset.macosFullscreen;
+    return () => {
+      delete root.dataset.macosTitlebar;
+      delete root.dataset.macosFullscreen;
+    };
+  }, [macosTitlebarOverlay, macosWindowFullscreen]);
   const queryClient = useQueryClient();
   const [snapshot, setSnapshot] = useState<DatabaseSnapshot>();
   const [historyPreview, setHistoryPreview] = useState(false);
@@ -1716,7 +1745,6 @@ export function App() {
   const activeRelationshipSearch = relationshipSearch?.snapshot === snapshot && relationshipSearch?.mode === mode
     && !historyPreview ? relationshipSearch : undefined;
   const bindings = settings.app.shortcuts.bindings;
-  const appleKeyboard = usesAppleKeyboard();
   const desktopShortcuts = runtime.data?.kind === "desktop";
   const quitFromKeyboard = async () => {
     if (!(await globalNote.prepareToQuit())) return t("globalNote.quitPending");
@@ -2442,6 +2470,8 @@ export function App() {
         data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
         data-connection-environment={mode !== "code" && mode !== "terminal" && mode !== "agents" ? headerEnvironment : undefined}
         data-glass={runtime.data?.kind === "desktop" && appleKeyboard || undefined}
+        data-macos-titlebar={macosTitlebarOverlay ? "overlay" : undefined}
+        data-tauri-drag-region={macosTitlebarOverlay ? "" : undefined}
       >
         {(mode !== "terminal" || terminalOps) && (
           <HeaderSidebarToggle
@@ -2470,7 +2500,7 @@ export function App() {
           title={runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}>
           {runtime.isPending ? t("navigation.detectingRuntime") : runtime.data?.label}
         </span>
-        <div className="topbar-mode-dock">
+        <div className="topbar-mode-dock" data-tauri-drag-region={macosTitlebarOverlay ? "" : undefined}>
           <Segmented
             label={t("navigation.viewMode")}
             value={viewMode}
@@ -2524,7 +2554,7 @@ export function App() {
             setSearchOpen(false);
             setAliasDialog({ snapshot, term });
           } : undefined} /></LocalAdaptationEnabled.Provider>}
-        <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")}>
+        <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")} data-tauri-drag-region={macosTitlebarOverlay ? "" : undefined}>
           {mode !== "code" && mode !== "terminal" && mode !== "agents" && hasGlobalReadOnlyApi ? (
             <GlobalReadOnlyControl
               status={globalReadOnlyStatus}

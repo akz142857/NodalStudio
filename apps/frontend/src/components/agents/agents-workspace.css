@@ -30,7 +30,7 @@
 }
 
 .agents-workspace-left.code-review {
-  --code-activity-width: max(42px, 3.23rem);
+  --code-activity-width: 40px;
   container-type: normal;
   display: flex;
   flex-direction: row;

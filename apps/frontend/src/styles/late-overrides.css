@@ -319,6 +319,7 @@
 .workspace-loading { flex: 1; display: grid; place-items: center; min-width: 0; min-height: 0; color: var(--ds-secondary); }
 .page-loading-overlay { position: fixed; inset: 0; z-index: var(--ds-layer-settings); overflow: auto; background: var(--ds-window); }
 .page-loading-overlay > [role="status"] { padding: var(--ds-space-5); color: var(--ds-secondary); }
+html[data-macos-titlebar="overlay"] .page-loading-overlay > [role="status"] { padding-inline-start: calc(var(--ds-titlebar-inset-start, 0px) + var(--ds-space-5)); }
 
 /* Catalog object details share the inspector's semantic tokens and focus rules. */
 .schema-program-preview .snapshot-summary { display: grid; grid-template-columns: minmax(0, 1fr); }

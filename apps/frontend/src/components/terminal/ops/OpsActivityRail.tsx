@@ -46,7 +46,7 @@ export function OpsActivityRail({
           aria-label={t("ops.allHostsCount", { value0: hosts.length })}
           onClick={() => onSelectFilter({ kind: "all" })}
         >
-          <ActionIcon name="server" />
+          <ActionIcon name="server" filled={isAllSelected} />
           <span className="ops-rail-tooltip" role="tooltip">
             {t("ops.allHostsCount", { value0: hosts.length })}
           </span>
@@ -60,7 +60,7 @@ export function OpsActivityRail({
           aria-label={t("ops.activeTunnelsCount", { value0: activeTunnelRules })}
           onClick={() => onSelectFilter({ kind: "active" })}
         >
-          <ActionIcon name="tunnel" />
+          <ActionIcon name="tunnel" filled={isActiveSelected} />
           {activeTunnelRules > 0 && (
             <span className="ops-rail-badge" aria-hidden="true">
               {activeTunnelRules > 99 ? "99+" : activeTunnelRules}
@@ -96,7 +96,7 @@ export function OpsActivityRail({
                 }
               }}
             >
-              <ActionIcon name={tag.icon} />
+              <ActionIcon name={tag.icon} filled={selected} />
               <span className="ops-rail-tooltip" role="tooltip">
                 {tooltip}
               </span>

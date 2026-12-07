@@ -117,6 +117,30 @@ export class TauriPlatform implements NodalStudioPlatform {
   setWindowThemeBackground(light: boolean): Promise<void> {
     return invoke<void>("set_window_theme_background", { light }).catch(() => {});
   }
+  async onWindowFullscreenChange(callback: (fullscreen: boolean) => void): Promise<() => void> {
+    const appWindow = getCurrentWindow();
+    let disposed = false;
+    let lastFullscreen: boolean | undefined;
+    const syncFullscreen = async () => {
+      try {
+        const fullscreen = await appWindow.isFullscreen();
+        if (!disposed && fullscreen !== lastFullscreen) {
+          lastFullscreen = fullscreen;
+          callback(fullscreen);
+        }
+      } catch {
+        // Ignore transient window state query errors during teardown.
+      }
+    };
+    void syncFullscreen();
+    const unlisten = await appWindow.onResized(() => {
+      void syncFullscreen();
+    });
+    return () => {
+      disposed = true;
+      unlisten();
+    };
+  }
   readonly codeReview: CodeReviewPlatform = {
     current: () => invoke("get_code_review_project"),
     choose: () => invoke("choose_code_review_project"),

@@ -8,11 +8,12 @@ interface IconButtonProps extends Omit<ComponentPropsWithRef<"button">, "childre
   description?: string;
   floatingTooltip?: string;
   icon: ActionIconName;
+  iconFilled?: boolean;
   children?: ReactNode;
 }
 
 /** A named action with a tooltip for both pointer and keyboard users, including when disabled. */
-export function IconButton({ label, description, floatingTooltip, icon, className = "", children, onFocus, onBlur, onKeyDown, onClick, ...props }: IconButtonProps) {
+export function IconButton({ label, description, floatingTooltip, icon, iconFilled, className = "", children, onFocus, onBlur, onKeyDown, onClick, ...props }: IconButtonProps) {
   const tooltipId = useId();
   const anchor = useRef<HTMLSpanElement>(null);
   const tooltip = useRef<HTMLSpanElement>(null);
@@ -69,7 +70,7 @@ export function IconButton({ label, description, floatingTooltip, icon, classNam
       onBlur={(event) => { setFocused(false); onBlur?.(event); }}
       onKeyDown={(event) => { if (event.key === "Escape") setDismissed(true); onKeyDown?.(event); }}
       onClick={(event) => { cancelHover(); onClick?.(event); setDismissed(true); }}>
-      <ActionIcon name={icon} />{children}
+      <ActionIcon name={icon} filled={iconFilled} />{children}
     </button>
     {floatingTooltip ? showTooltip && createPortal(hint, document.body) : hint}
   </span>;
