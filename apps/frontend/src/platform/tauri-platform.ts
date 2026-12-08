@@ -114,8 +114,8 @@ export class TauriPlatform implements NodalStudioPlatform {
   onSyncAutoMerged(callback: (count: number) => void): Promise<() => void> {
     return listen<number>("nodalstudio:sync-auto-merged", (event) => callback(event.payload));
   }
-  setWindowThemeBackground(light: boolean): Promise<void> {
-    return invoke<void>("set_window_theme_background", { light }).catch(() => {});
+  setWindowThemeBackground(theme: import("./settings-types").Theme): Promise<void> {
+    return invoke<void>("set_window_theme_background", { theme }).catch(() => {});
   }
   async onWindowFullscreenChange(callback: (fullscreen: boolean) => void): Promise<() => void> {
     const appWindow = getCurrentWindow();
@@ -262,6 +262,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     revokeFolderAccess: (path) => invoke("terminal_revoke_folder_access", { path }),
     pickFolder: () => invoke("pick_workspace_path", { kind: "terminalFolder" }),
     openUrl: (url) => invoke("terminal_open_url", { url }),
+    writeClipboardText: (text) => invoke("terminal_write_clipboard", { text }),
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
     openLocalPath: (sessionId, path) => invoke("terminal_open_local_path", { sessionId, path }),
   };

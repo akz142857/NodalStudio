@@ -22,7 +22,8 @@ import {
   localPreviewPortsStore,
 } from "./terminal-preview-ports";
 import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
-import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
+import { writeTerminalClipboard } from "./terminal-clipboard";
+import { applyOsc6, parseOsc52, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalCellAtPoint, terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
@@ -451,6 +452,17 @@ export function TerminalPane({
       }),
     );
 
+    // OSC 52: write-only clipboard protocol (SSH / tmux / Codex / Claude Code / Neovim)
+    disposables.push(
+      term.parser.registerOscHandler(52, (payload) => {
+        const parsed = parseOsc52(payload);
+        if (parsed) {
+          void writeTerminalClipboard(parsed.text, api);
+        }
+        return true;
+      }),
+    );
+
     // OSC 777: rxvt / Ghostty / Claude Code notifications
     disposables.push(
       term.parser.registerOscHandler(777, (payload) => {
@@ -506,8 +518,8 @@ export function TerminalPane({
         if (!selectingFindMatchRef.current && !copyModeRef.current) setFindMatch(undefined);
         if (copyModeRef.current || !settingsRef.current.copyOnSelect) return;
         const selected = term.getSelection();
-        if (selected && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(selected).catch(() => {});
+        if (selected) {
+          void writeTerminalClipboard(selected, api);
         }
       }),
     );
@@ -625,8 +637,8 @@ export function TerminalPane({
             event.preventDefault();
             if (term.hasSelection()) {
               const selection = term.getSelection();
-              if (selection && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(selection).catch(() => {});
+              if (selection) {
+                void writeTerminalClipboard(selection, api);
               }
             }
             return false;
@@ -660,9 +672,9 @@ export function TerminalPane({
         if (event.code === "Digit0") { event.preventDefault(); adjustFontSize("reset"); return false; }
         if (key === "c" && term.hasSelection()) {
           const selection = term.getSelection();
-          if (selection && navigator.clipboard?.writeText) {
+          if (selection) {
             event.preventDefault();
-            void navigator.clipboard.writeText(selection).catch(() => {});
+            void writeTerminalClipboard(selection, api);
             return false;
           }
         }
@@ -696,9 +708,7 @@ export function TerminalPane({
         if (!term.hasSelection()) return false;
         const text = term.getSelection();
         if (!text) return false;
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(text).catch(() => {});
-        }
+        void writeTerminalClipboard(text, api);
         return true;
       },
       pasteText: (text: string) => {
@@ -1089,13 +1099,11 @@ export function TerminalPane({
     const text = readCopyModeSelection();
     if (!text) {
       if (copyModeRef.current) setCopyFeedback("empty");
-    } else if (navigator.clipboard?.writeText) {
+    } else {
       const finish = (feedback: "copied" | "failed") => {
         if (copyModeRef.current === mode) setCopyFeedback(feedback);
       };
-      void navigator.clipboard.writeText(text).then(() => finish("copied"), () => finish("failed"));
-    } else {
-      setCopyFeedback("failed");
+      void writeTerminalClipboard(text, api).then((ok) => finish(ok ? "copied" : "failed"));
     }
   }
 
@@ -1229,7 +1237,7 @@ export function TerminalPane({
   }
 
   const copyText = (text: string | undefined) => {
-    if (text && navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).catch(() => {});
+    if (text) void writeTerminalClipboard(text, api);
   };
   const canSendAgent = Boolean(onSendAttachmentToAgent || onSendToAgent);
   const sendOutputToAgent = (

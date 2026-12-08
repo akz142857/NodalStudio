@@ -1,5 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useResolvedTheme } from "../../design-system/theme";
@@ -13,7 +14,9 @@ import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
 import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { IconButton } from "../IconButton";
-import { tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
+import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
+import { formatCommandShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
+import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
 import type { TerminalCommandSummary } from "./terminal-command-history";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
@@ -331,9 +334,7 @@ export function TerminalWorkspace({
         timer = window.setTimeout(tryDeliver, 180);
       } else {
         setPendingCommand(null);
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(pendingCommand.command).catch(() => {});
-        }
+        void writeTerminalClipboard(pendingCommand.command, api);
         showToast(t("terminal.multilineCommandCopied"));
       }
     };
@@ -342,7 +343,7 @@ export function TerminalWorkspace({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
+  }, [api, pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
 
   // Clear attention badge when returning to Terminal mode on the active tab
   useEffect(() => {
@@ -471,6 +472,15 @@ export function TerminalWorkspace({
     [killSessions, showToast, store, t],
   );
 
+  const [pinnedCloseConfirm, setPinnedCloseConfirm] = useState<{ tabId: string; hint: string } | null>(null);
+  const pinnedCloseConfirmRef = useRef<{ tabId: string; expiresAt: number; timer?: number } | null>(null);
+  const clearPinnedCloseConfirm = useCallback(() => {
+    const pending = pinnedCloseConfirmRef.current;
+    if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+    pinnedCloseConfirmRef.current = null;
+    setPinnedCloseConfirm(null);
+  }, []);
+
   const handleCloseTab = useCallback(
     (tabId: string, includePinned = false) => {
       const tab = store.getState().tabs.find((item) => item.id === tabId);
@@ -479,18 +489,99 @@ export function TerminalWorkspace({
         showToast(t("terminal.pinnedCloseGuard"));
         return;
       }
+      if (pinnedCloseConfirmRef.current?.tabId === tabId) {
+        clearPinnedCloseConfirm();
+      }
       const toKill = store.getState().closeTab(tabId, { includePinned });
       killSessions(toKill);
     },
-    [killSessions, showToast, store, t],
+    [clearPinnedCloseConfirm, killSessions, showToast, store, t],
   );
+
+  const activeTabPinned = Boolean(activeTab?.pinned);
+  const pinnedCloseScope = visible && activeTabPinned ? activeTabId : undefined;
+  const [prevPinnedCloseScope, setPrevPinnedCloseScope] = useState<string | undefined>(pinnedCloseScope);
+  if (pinnedCloseScope !== prevPinnedCloseScope) {
+    setPrevPinnedCloseScope(pinnedCloseScope);
+    if (pinnedCloseConfirm) {
+      setPinnedCloseConfirm(null);
+    }
+  }
+  const visiblePinnedCloseHint = pinnedCloseScope && pinnedCloseConfirm && pinnedCloseConfirm.tabId === pinnedCloseScope
+    ? pinnedCloseConfirm.hint
+    : undefined;
+
+  useEffect(() => {
+    if (pinnedCloseConfirm) return;
+    const pending = pinnedCloseConfirmRef.current;
+    if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+    pinnedCloseConfirmRef.current = null;
+  }, [pinnedCloseConfirm]);
+
+  useEffect(() => () => {
+    const pending = pinnedCloseConfirmRef.current;
+    if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+    pinnedCloseConfirmRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!visiblePinnedCloseHint) return;
+    const cancel = () => clearPinnedCloseConfirm();
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Meta" || event.key === "Control" || event.key === "Shift") return;
+      const apple = usesAppleKeyboard();
+      const key = event.key.toLowerCase();
+      const isCloseChord = apple
+        ? key === "w" && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+        : key === "w" && event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
+      if (!isCloseChord) cancel();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("pointerdown", cancel, true);
+    document.addEventListener("visibilitychange", cancel);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("pointerdown", cancel, true);
+      document.removeEventListener("visibilitychange", cancel);
+    };
+  }, [clearPinnedCloseConfirm, visiblePinnedCloseHint]);
 
   const handleCloseActive = useCallback(() => {
     const state = store.getState();
     const tab = state.tabs.find((item) => item.id === state.activeTabId);
-    if (tab?.kind === "terminal") handleClosePane(tab.id, tab.activePaneId);
-    if (tab?.kind === "markdown") handleCloseTab(tab.id);
-  }, [handleClosePane, handleCloseTab, store]);
+    if (!tab) return;
+    const closesPinnedTab = tab.pinned && (
+      tab.kind === "markdown" ||
+      (tab.kind === "terminal" && collectPaneIds(tab.root).length === 1)
+    );
+    if (closesPinnedTab) {
+      const now = Date.now();
+      const pending = pinnedCloseConfirmRef.current;
+      if (pending && pending.tabId === tab.id && now < pending.expiresAt) {
+        clearPinnedCloseConfirm();
+        handleCloseTab(tab.id, true);
+        return;
+      }
+      if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+      const apple = usesAppleKeyboard();
+      const shortcut = formatCommandShortcut(apple ? "Mod+W" : "Ctrl+Shift+W", apple);
+      const hint = t("terminal.pressClosePinnedAgain", { shortcut });
+      setPinnedCloseConfirm({ tabId: tab.id, hint });
+      const timer = window.setTimeout(() => {
+        if (pinnedCloseConfirmRef.current?.tabId === tab.id) {
+          pinnedCloseConfirmRef.current = null;
+          setPinnedCloseConfirm(null);
+        }
+      }, QUIT_CONFIRM_MS);
+      pinnedCloseConfirmRef.current = { tabId: tab.id, expiresAt: now + QUIT_CONFIRM_MS, timer };
+      return;
+    }
+    clearPinnedCloseConfirm();
+    if (tab.kind === "terminal") handleClosePane(tab.id, tab.activePaneId);
+    if (tab.kind === "markdown") handleCloseTab(tab.id);
+  }, [clearPinnedCloseConfirm, handleClosePane, handleCloseTab, store, t]);
 
   const handlePaneExit = useCallback(
     (tabId: string, paneId: string, exitCode: number | null, livedMs: number) => {
@@ -942,8 +1033,8 @@ export function TerminalWorkspace({
                             onClick={() => {
                               const ctrl = controllersRef.current.get(activePane.paneId);
                               const read = ctrl?.readCommandOutput?.(cmd.id);
-                              if (read?.ok && navigator.clipboard?.writeText) {
-                                void navigator.clipboard.writeText(read.text).catch(() => {});
+                              if (read?.ok) {
+                                void writeTerminalClipboard(read.text, api);
                                 showToast(t("terminal.history.copied"));
                               } else {
                                 showToast(t("terminal.history.outputEvicted"));
@@ -981,9 +1072,7 @@ export function TerminalWorkspace({
           }}
           onTogglePin={() => store.getState().togglePinTab(menuTab.id)}
           onCopyTabId={() => {
-            if (navigator.clipboard?.writeText) {
-              void navigator.clipboard.writeText(menuTab.id).catch(() => {});
-            }
+            void writeTerminalClipboard(menuTab.id, api);
             showToast(t("terminal.copiedTabId", { value0: menuTab.id }));
           }}
           onClose={() => handleCloseTab(menuTab.id, true)}
@@ -1001,6 +1090,13 @@ export function TerminalWorkspace({
             }
           }}
         />
+      )}
+
+      {visiblePinnedCloseHint && createPortal(
+        <div className="quit-shortcut-hint" role="status">
+          {visiblePinnedCloseHint}
+        </div>,
+        document.body,
       )}
     </section>
   );

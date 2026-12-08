@@ -102,3 +102,48 @@ export function parseOsc777(payload: string): { title: string; body: string } | 
     body: rest.slice(sep + 1),
   };
 }
+
+/** ~1 MiB decoded UTF-8 text cap to prevent runaway remote clipboard writes. */
+export const MAX_OSC52_BASE64_LENGTH = 1_400_000;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const OSC52_TARGET_PATTERN = /^[cpsq0-7]*$/;
+const osc52TextDecoder = new TextDecoder("utf-8", { fatal: false });
+
+/**
+ * Parses write-only OSC 52 clipboard payloads:
+ * `52;<target>;<base64>` (xterm.js passes `<target>;<base64>`).
+ *
+ * Security: clipboard read queries (`?`) and oversized or malformed payloads
+ * are rejected and return `undefined`. Empty payloads are ignored so noisy
+ * TUIs cannot wipe the user's clipboard on selection clear.
+ */
+export function parseOsc52(payload: string): { text: string } | undefined {
+  if (payload.length > MAX_OSC52_BASE64_LENGTH * 2) return undefined;
+  const sep = payload.indexOf(";");
+  if (sep < 0) return undefined;
+  const target = payload.slice(0, sep).trim();
+  if (!OSC52_TARGET_PATTERN.test(target)) return undefined;
+  // Accept default target ("") and standard clipboard/primary targets (c, p, s, 0).
+  if (target !== "" && !/[cps0]/.test(target)) return undefined;
+
+  const rawData = payload.slice(sep + 1).replace(/[\t\n\r ]+/g, "");
+  if (!rawData || rawData === "?") return undefined;
+  if (rawData.length > MAX_OSC52_BASE64_LENGTH) return undefined;
+
+  const remainder = rawData.length % 4;
+  if (remainder === 1) return undefined;
+  const padded = remainder === 0 ? rawData : `${rawData}${"=".repeat(4 - remainder)}`;
+  if (!BASE64_PATTERN.test(padded)) return undefined;
+
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const text = osc52TextDecoder.decode(bytes);
+    return text ? { text } : undefined;
+  } catch {
+    return undefined;
+  }
+}

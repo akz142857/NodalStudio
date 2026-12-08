@@ -766,4 +766,89 @@ describe("TerminalWorkspace", () => {
       platform.mockRestore();
     }
   });
+
+  it("requires pressing Cmd+W twice within the confirmation window to close a pinned tab", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      render(<Harness api={api} />);
+
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+
+      // Pin the active (second) tab
+      const secondTab = screen.getAllByRole("tab")[1];
+      fireEvent.contextMenu(secondTab);
+      fireEvent.click(screen.getByRole("menuitem", { name: /Pin Tab/i }));
+      expect(screen.getAllByRole("tab")[0].getAttribute("data-pinned")).toBe("true");
+
+      // First Cmd+W shows the confirmation HUD and keeps the pinned tab open
+      act(() => {
+        window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Press ⌘W again to close pinned tab");
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
+      expect(mocks.kill).not.toHaveBeenCalled();
+
+      // Pressing another key cancels the pending confirmation
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByText("Press ⌘W again to close pinned tab")).toBeNull();
+
+      // Re-arm and press a second time immediately to confirm closing the pinned tab
+      act(() => {
+        window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Press ⌘W again to close pinned tab");
+      act(() => {
+        window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      });
+
+      expect(screen.queryByText("Press ⌘W again to close pinned tab")).toBeNull();
+      expect(screen.getAllByRole("tab")).toHaveLength(1);
+      expect(mocks.kill).toHaveBeenCalledWith("session-2");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("clears the pinned-tab close confirmation when visibility changes or the tab is unpinned", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      const view = render(<Harness api={api} visible={true} />);
+
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+      const tab = screen.getByRole("tab");
+      fireEvent.contextMenu(tab);
+      fireEvent.click(screen.getByRole("menuitem", { name: /Pin Tab/i }));
+      expect(screen.getByRole("tab").getAttribute("data-pinned")).toBe("true");
+
+      // Arm close confirmation, then hide and re-show the terminal workspace
+      act(() => {
+        window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Press ⌘W again to close pinned tab");
+
+      view.rerender(<Harness api={api} visible={false} />);
+      expect(screen.queryByText("Press ⌘W again to close pinned tab")).toBeNull();
+
+      view.rerender(<Harness api={api} visible={true} />);
+      expect(screen.queryByText("Press ⌘W again to close pinned tab")).toBeNull();
+
+      // Re-arming after returning still requires a fresh two-step press
+      act(() => {
+        window.dispatchEvent(new Event("nodalstudio:terminal-close"));
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Press ⌘W again to close pinned tab");
+      expect(mocks.kill).not.toHaveBeenCalled();
+
+      // Unpinning the tab clears the confirmation HUD immediately
+      fireEvent.contextMenu(screen.getByRole("tab"));
+      fireEvent.click(screen.getByRole("menuitem", { name: /Unpin Tab/i }));
+      expect(screen.queryByText("Press ⌘W again to close pinned tab")).toBeNull();
+    } finally {
+      platform.mockRestore();
+    }
+  });
 });

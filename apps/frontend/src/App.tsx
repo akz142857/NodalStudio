@@ -66,7 +66,6 @@ import { createDatabaseWorkbenchStore, useDatabaseWorkbenchStore } from "./compo
 import { StructureTools } from "./components/StructureTools";
 import { HeaderSidebarToggle, SidebarRail } from "./components/SidebarRail";
 import { useSystemAccent } from "./design-system/system-accent";
-import { useResolvedTheme } from "./design-system/theme";
 import type { SettingsCategory, SettingsLeaveRequest } from "./components/SettingsPage";
 import { CommandPalette, type AppCommand } from "./components/CommandPalette";
 import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, formatCommandShortcut, GLOBAL_NOTE_SHORTCUT, matchesCodeShortcut, matchesDatabaseNewSqlShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard, WORKSPACE_SHORTCUTS, type CodeShortcut } from "./components/command-shortcuts";
@@ -198,10 +197,6 @@ const emptySemantics: SemanticBundle = {
 
 export function App() {
   useSystemAccent();
-  const resolvedColorMode = useResolvedTheme();
-  useEffect(() => {
-    void platform.setWindowThemeBackground?.(resolvedColorMode === "light");
-  }, [resolvedColorMode]);
   const appleKeyboard = usesAppleKeyboard();
   const macosTitlebarOverlay = appleKeyboard && platform.onWindowFullscreenChange !== undefined;
   const [macosWindowFullscreen, setMacosWindowFullscreen] = useState(false);
@@ -1216,6 +1211,10 @@ export function App() {
     }, 300);
     return () => window.clearTimeout(timer);
   }, [leftPanel, rightPanel, settings.app, settingsLoaded]);
+
+  useEffect(() => {
+    void platform.setWindowThemeBackground?.(settings.app.general.theme);
+  }, [settings.app.general.theme]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = settings.app.general.theme;

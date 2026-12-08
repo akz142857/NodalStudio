@@ -406,6 +406,7 @@
 }
 
 .topbar-agent-hub-inline-action {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -417,6 +418,7 @@
   color: var(--ds-accent);
   font-size: var(--ds-text-caption);
   font-weight: var(--ds-weight-medium);
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -434,6 +436,10 @@
   padding: 10px 6px;
   font-size: var(--ds-text-caption);
   color: var(--ds-tertiary);
+}
+
+.topbar-agent-hub-empty-standalone {
+  padding: 12px 14px;
 }
 
 .topbar-agent-hub-list {
@@ -626,10 +632,23 @@
   border-top: 1px solid var(--ds-separator);
 }
 
+.topbar-agent-hub-dispatch:first-child {
+  padding-top: 12px;
+  border-top: 0;
+}
+
 .topbar-agent-hub-dispatch-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.topbar-agent-hub-dispatch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 
 .topbar-agent-hub-target-label {
@@ -826,6 +845,10 @@
 .topbar-agent-hub-footer {
   padding: 5px 6px;
   border-top: 1px solid var(--ds-separator);
+}
+
+.topbar-agent-hub-footer:first-child {
+  border-top: 0;
 }
 
 .topbar-agent-hub-open-workspace {

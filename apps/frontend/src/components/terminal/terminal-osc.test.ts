@@ -1,5 +1,13 @@
-import { describe, expect, it } from "vitest";
-import { applyOsc6, parseOsc777, parseOsc9 } from "./terminal-osc";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { writeTerminalClipboard } from "./terminal-clipboard";
+import { applyOsc6, MAX_OSC52_BASE64_LENGTH, parseOsc52, parseOsc777, parseOsc9 } from "./terminal-osc";
+
+function toBase64Utf8(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
 
 describe("terminal-osc", () => {
   it("parses OSC 9;4 progress states and OSC 9 notifications", () => {
@@ -50,5 +58,51 @@ describe("terminal-osc", () => {
       body: "Waiting for approval",
     });
     expect(parseOsc777("other;foo")).toBeUndefined();
+  });
+
+  it("parses write-only OSC 52 clipboard payloads including UTF-8 CJK and unpadded base64", () => {
+    expect(parseOsc52(`c;${toBase64Utf8("的设计")}`)).toEqual({ text: "的设计" });
+    expect(parseOsc52(`;${toBase64Utf8("hello world")}`)).toEqual({ text: "hello world" });
+    expect(parseOsc52(`cp;${toBase64Utf8("line 1\nline 2").replace(/=+$/, "")}`)).toEqual({
+      text: "line 1\nline 2",
+    });
+    expect(parseOsc52(`p;${toBase64Utf8("abc").slice(0, 2)}\r\n${toBase64Utf8("abc").slice(2)}`)).toEqual({
+      text: "abc",
+    });
+  });
+
+  it("rejects OSC 52 read queries, empty clears, malformed base64, and oversized payloads", () => {
+    expect(parseOsc52("c;?")).toBeUndefined();
+    expect(parseOsc52(";?")).toBeUndefined();
+    expect(parseOsc52("c;")).toBeUndefined();
+    expect(parseOsc52("c;not!valid*base64")).toBeUndefined();
+    expect(parseOsc52("c;a")).toBeUndefined();
+    expect(parseOsc52("z;aGVsbG8=")).toBeUndefined();
+    expect(parseOsc52("no-semicolon")).toBeUndefined();
+    expect(parseOsc52(`c;${"A".repeat(MAX_OSC52_BASE64_LENGTH + 4)}`)).toBeUndefined();
+    expect(parseOsc52(`c;${" ".repeat(MAX_OSC52_BASE64_LENGTH * 2 + 1)}aGVsbG8=`)).toBeUndefined();
+  });
+});
+
+describe("writeTerminalClipboard", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("prefers the native desktop clipboard bridge and falls back to navigator.clipboard", async () => {
+    const nativeWrite = vi.fn().mockResolvedValue(undefined);
+    const webWrite = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText: webWrite } });
+
+    expect(await writeTerminalClipboard("的设计", { writeClipboardText: nativeWrite })).toBe(true);
+    expect(nativeWrite).toHaveBeenCalledWith("的设计");
+    expect(webWrite).not.toHaveBeenCalled();
+
+    nativeWrite.mockRejectedValueOnce(new Error("unavailable"));
+    expect(await writeTerminalClipboard("fallback", { writeClipboardText: nativeWrite })).toBe(true);
+    expect(webWrite).toHaveBeenCalledWith("fallback");
+
+    expect(await writeTerminalClipboard("", { writeClipboardText: nativeWrite })).toBe(false);
   });
 });

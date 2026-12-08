@@ -22,8 +22,10 @@ import {
   type InteractiveCliRuntimeOptions,
 } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
+import { writeTerminalClipboard } from "../terminal/terminal-clipboard";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
+import { parseOsc52 } from "../terminal/terminal-osc";
 import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
 import { terminalPathAtPoint, type TerminalPath } from "../terminal/terminal-paths";
 import {
@@ -311,11 +313,19 @@ export function AgentSessionTerminal({
       if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
     });
 
+    const osc52Disposable = term.parser?.registerOscHandler(52, (payload) => {
+      const parsed = parseOsc52(payload);
+      if (parsed) {
+        void writeTerminalClipboard(parsed.text, terminalApi);
+      }
+      return true;
+    });
+
     const selectionDisposable = term.onSelectionChange(() => {
       if (!settingsRef.current.copyOnSelect || !term.hasSelection()) return;
       const selection = term.getSelection();
-      if (selection && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(selection).catch(() => {});
+      if (selection) {
+        void writeTerminalClipboard(selection, terminalApi);
       }
     });
 
@@ -359,8 +369,8 @@ export function AgentSessionTerminal({
             event.preventDefault();
             if (term.hasSelection()) {
               const selection = term.getSelection();
-              if (selection && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(selection).catch(() => {});
+              if (selection) {
+                void writeTerminalClipboard(selection, terminalApi);
               }
             }
             return false;
@@ -385,8 +395,8 @@ export function AgentSessionTerminal({
           event.preventDefault();
           if (term.hasSelection()) {
             const selection = term.getSelection();
-            if (selection && navigator.clipboard?.writeText) {
-              void navigator.clipboard.writeText(selection).catch(() => {});
+            if (selection) {
+              void writeTerminalClipboard(selection, terminalApi);
             }
           }
           return false;
@@ -515,6 +525,7 @@ export function AgentSessionTerminal({
       }
       container.removeEventListener("mousedown", preserveSelectionOnRightClick, true);
       resizeObserver.disconnect();
+      osc52Disposable?.dispose();
       selectionDisposable.dispose();
       inputDisposable.dispose();
       inputWriter.dispose();
@@ -689,8 +700,8 @@ export function AgentSessionTerminal({
 
   const menuActions = useMemo<SchemaObjectMenuAction[]>(() => {
     const copyText = (text: string | undefined) => {
-      if (text && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(text).catch(() => {});
+      if (text) {
+        void writeTerminalClipboard(text, terminalApi ?? undefined);
       }
     };
     const menuPath = paneMenu?.path;
@@ -741,7 +752,7 @@ export function AgentSessionTerminal({
         run: () => setRestartToken((n) => n + 1),
       },
     ];
-  }, [canInjectContext, clearTerminal, codeNavigation, inputPaused, onInjectContext, paneMenu, pasteFromClipboard, t]);
+  }, [canInjectContext, clearTerminal, codeNavigation, inputPaused, onInjectContext, paneMenu, pasteFromClipboard, t, terminalApi]);
 
   if (!terminalApi) {
     return (

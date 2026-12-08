@@ -1712,8 +1712,59 @@
 .code-review-document-path .code-review-document-overflow { display: none; flex: none; color: var(--ds-secondary); }
 .code-review-document-path .code-review-document-file { flex: 0 0 auto; max-width: 100%; }
 .code-review-document-folder + .code-review-document-file { max-width: clamp(min(100%, 8rem), 70%, 100%); }
+
+.code-review .code-review-crumb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 1px 5px;
+  border: 0;
+  border-radius: var(--ds-radius-small);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.3;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--ds-motion-fast), color var(--ds-motion-fast);
+}
+
+.code-review .code-review-crumb-btn:hover:not(:disabled) {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.code-review .code-review-crumb-btn:hover:not(:disabled) > span,
+.code-review .code-review-crumb-btn:hover:not(:disabled) > strong {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.code-review .code-review-crumb-btn:active:not(:disabled) {
+  background: var(--ds-selection);
+  color: var(--ds-selection-text);
+}
+
+.code-review .code-review-crumb-btn:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: -1px;
+}
+
+.code-review-crumb-file-static {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .code-review-document-folder > span,
-.code-review-document-path h2 {
+.code-review-crumb-btn > span,
+.code-review-crumb-btn > strong,
+.code-review-crumb-file-static > span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1721,9 +1772,14 @@
 }
 
 .code-review-document-path svg { flex: none; width: 12px; height: 12px; color: var(--ds-tertiary); }
-.code-review-document-path li + li > svg:first-child { margin-inline-start: 3px; }
-.code-review-document-file svg:nth-last-child(2) { width: 14px; height: 14px; color: var(--ds-accent); }
+.code-review-document-path li + li > svg:first-child { margin-inline-start: 1px; }
+.code-review-crumb-file-btn svg,
+.code-review-crumb-file-static svg { width: 14px; height: 14px; color: var(--ds-accent); }
 .code-review-document-path h2 {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   color: var(--ds-text);
   font: inherit;
@@ -2327,8 +2383,10 @@
   color: var(--ds-secondary);
 }
 .code-review-note-target svg { flex: none; width: 14px; height: 14px; }
-.code-review-note-target > :is(strong, span) { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.code-review-note-target strong { max-inline-size: 65%; color: var(--ds-text); font-weight: var(--ds-weight-emphasis); }
+.code-review-note-target > :is(strong, span, .code-review-crumb-btn) { flex: 0 1 auto; min-width: 0; }
+.code-review-note-target > :is(strong, span) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.code-review-note-target > :is(strong, .code-review-crumb-file-btn) { max-inline-size: 65%; }
+.code-review-note-target strong { color: var(--ds-text); font-weight: var(--ds-weight-emphasis); }
 .code-review-note-badge {
   flex: none;
   padding: 2px var(--ds-space-2);

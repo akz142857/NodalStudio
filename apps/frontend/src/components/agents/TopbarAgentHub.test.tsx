@@ -245,9 +245,9 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     expect(screen.queryByRole("button", { name: "View all 2" })).toBeNull();
   });
 
-  it("hides duplicate quick-dispatch input when already in Agents mode", () => {
+  it("hides duplicate quick-dispatch input when already in Agents mode and avoids an empty popover", () => {
     const store = createAgentPresenceStore();
-    renderHub({
+    const view = renderHub({
       store,
       inAgentsMode: true,
       compact: false,
@@ -256,5 +256,78 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     fireEvent.click(screen.getByRole("button", { name: "Active agents squad" }));
     expect(screen.queryByPlaceholderText(/Run in background/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Open Agents Workspace" })).toBeNull();
+    expect(screen.getByText("Open Agents Workspace to configure your squad.")).toBeVisible();
+
+    const createNewAgent = vi.fn();
+    store.getState().setActions({ createNewAgent });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={true} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.queryByText("Open Agents Workspace to configure your squad.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New Agent" }));
+    expect(createNewAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the Active Squad section unless more than one agent exists while keeping stop control for a single running agent", () => {
+    const store = createAgentPresenceStore();
+    const createNewAgent = vi.fn();
+    const cancelTurn = vi.fn();
+    store.getState().setActions({ createNewAgent, cancelTurn });
+    const baseMember: AgentPresenceMember = {
+      id: "lead",
+      repoKey: "repo_1",
+      label: "Taoist Brows",
+      portraitId: "taoist-brows",
+      isLead: true,
+      pinned: true,
+      tool: "codex",
+      toolLabel: "Codex",
+      modelLabel: "GPT-5.4",
+      effortLabel: "High",
+      fastMode: false,
+      status: "idle",
+      statusSnippet: null,
+      activeRequestId: null,
+    };
+
+    // 0 members -> squad section hidden
+    const view = renderHub({
+      store,
+      inAgentsMode: false,
+      compact: false,
+      onOpenAgentsWorkspace: vi.fn(),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Active agents squad" }));
+    expect(screen.queryByText("Active Squad")).toBeNull();
+    expect(screen.getByRole("button", { name: "New Agent" })).toBeVisible();
+
+    // 1 running member -> squad section still hidden, but stop button remains reachable in quick dispatch
+    store.getState().setSnapshot({
+      members: [{ ...baseMember, status: "running", activeRequestId: "req_solo" }],
+      pendingDecisions: [],
+      activeRoleId: "lead",
+      runningCount: 1,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+    });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.queryByText("Active Squad")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop: Taoist Brows" }));
+    expect(cancelTurn).toHaveBeenCalledWith("req_solo");
+
+    // 2 members -> squad section shown
+    store.getState().setSnapshot({
+      members: [
+        baseMember,
+        { ...baseMember, id: "dev", label: "Builder", isLead: false, pinned: false },
+      ],
+      pendingDecisions: [],
+      activeRoleId: "lead",
+      runningCount: 0,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+    });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.getByText("Active Squad")).toBeVisible();
   });
 });

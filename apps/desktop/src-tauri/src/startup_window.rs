@@ -4,6 +4,14 @@ use tauri::{
     App, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Theme, WebviewWindow,
 };
 
+fn parse_window_theme(theme: &str) -> Option<Theme> {
+    match theme {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
 fn theme_background_color(theme: Option<Theme>) -> Color {
     // Match the shared --ds-sidebar surface while the webview is loading.
     match theme {
@@ -12,17 +20,22 @@ fn theme_background_color(theme: Option<Theme>) -> Color {
     }
 }
 
-pub(crate) fn apply_window_background(window: &WebviewWindow, theme: Option<Theme>) {
-    let color = theme_background_color(theme);
-    let _ = window.set_theme(theme);
-    let _ = window.set_background_color(Some(color));
+pub(crate) fn apply_window_background(window: &WebviewWindow, theme_override: Option<Theme>) {
+    // Pass `None` when following the system so the native window clears any prior
+    // explicit appearance override and lets AppKit / WKWebView track OS changes.
+    let _ = window.set_theme(theme_override);
+    let effective_theme = theme_override.or_else(|| window.theme().ok());
+    let _ = window.set_background_color(Some(theme_background_color(effective_theme)));
+}
+
+pub(crate) fn sync_window_background_for_theme(window: &tauri::Window, theme: Theme) {
+    let _ = window.set_background_color(Some(theme_background_color(Some(theme))));
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn set_window_theme_background(window: WebviewWindow, light: bool) {
-    let theme = if light { Theme::Light } else { Theme::Dark };
-    apply_window_background(&window, Some(theme));
+pub(crate) fn set_window_theme_background(window: WebviewWindow, theme: String) {
+    apply_window_background(&window, parse_window_theme(&theme));
     #[cfg(target_os = "macos")]
     restore_titlebar_controls(&window.as_ref().window());
 }
@@ -31,7 +44,9 @@ pub(super) fn show_main_window(app: &App) -> tauri::Result<()> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
-    apply_window_background(&window, window.theme().ok());
+    // Match the current OS appearance for the initial backing color without
+    // overriding `window.set_theme`, so "Follow system" keeps working.
+    let _ = window.set_background_color(Some(theme_background_color(window.theme().ok())));
     if let Some(config) = app
         .config()
         .app
@@ -266,5 +281,13 @@ mod tests {
         let (size, position) = launch_layout(&area, PhysicalSize::new(0, 56), preferred);
         assert_eq!(size, PhysicalSize::new(3456, 1840));
         assert_eq!(position, PhysicalPosition::new(192, 156));
+    }
+
+    #[test]
+    fn parses_system_theme_as_unpinned_window_override() {
+        assert_eq!(parse_window_theme("light"), Some(Theme::Light));
+        assert_eq!(parse_window_theme("dark"), Some(Theme::Dark));
+        assert_eq!(parse_window_theme("system"), None);
+        assert_eq!(parse_window_theme("unknown"), None);
     }
 }

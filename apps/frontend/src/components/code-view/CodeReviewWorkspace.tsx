@@ -49,7 +49,7 @@ import {
 import { DirectoryTree, FileViewOptions, type InlineEntryEdit } from "./CodeDirectoryTree";
 import { CodeFinderPasteDialog } from "./CodeFinderPasteDialog";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
-import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
+import { CodeDocumentBreadcrumb, FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
 import { normalizeReviewText, type CheckFinding, type EslintAvailability, type ReadingMode } from "./code-review-checks";
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
@@ -2509,9 +2509,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <h3>{dockLabel}</h3>
         {dock === "note" && note && <>
           <div className="code-review-note-target" title={note.path}>
-            <CodeFileIcon path={note.path} />
-            <strong>{basename(note.path)}</strong>
-            {folderName(note.path) && <span>{folderName(note.path)}</span>}
+            <button
+              type="button"
+              className="code-review-crumb-btn code-review-crumb-file-btn"
+              title={t("codeReview.revealFileInFiles", { path: note.path })}
+              onClick={() => revealFile(note.path)}
+            >
+              <CodeFileIcon path={note.path} />
+              <strong>{basename(note.path)}</strong>
+            </button>
+            {folderName(note.path) && (
+              <button
+                type="button"
+                className="code-review-crumb-btn"
+                title={t("codeReview.revealFolderInFiles", { path: folderName(note.path) })}
+                onClick={() => revealFolder(folderName(note.path))}
+              >
+                <span>{folderName(note.path)}</span>
+              </button>
+            )}
           </div>
           <span className="code-review-note-status code-review-note-badge" data-status={note.status}
             role="status">{t(`codeReview.${note.status}`)}</span>
@@ -2892,12 +2908,22 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(noticeText ?? t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
   };
   const revealFile = (path: string) => {
-    const segments = path.split("/");
+    const segments = path.replaceAll("\\", "/").split("/").filter(Boolean);
+    if (segments.length === 0) return;
     if (segments.some((part) => part.startsWith("."))) setShowHidden(true);
     setExpanded((current) => new Set([...current, ...segments.slice(0, -1).map((_, index) => segments.slice(0, index + 1).join("/"))]));
     setSidebarOpen(true);
     setView("files");
-    setReveal({ path });
+    setReveal({ path: segments.join("/") });
+  };
+  const revealFolder = (folderPath: string) => {
+    const segments = folderPath.replaceAll("\\", "/").split("/").filter(Boolean);
+    if (segments.length === 0) return;
+    if (segments.some((part) => part.startsWith("."))) setShowHidden(true);
+    setExpanded((current) => new Set([...current, ...segments.map((_, index) => segments.slice(0, index + 1).join("/"))]));
+    setSidebarOpen(true);
+    setView("files");
+    setReveal({ path: segments.join("/") });
   };
   const copyAbsolutePath = (relPath: string) => {
     if (!api.entryAbsolutePath) {
@@ -4922,10 +4948,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 onCopy={copy}
                 heading={
                   <div className="code-review-document-heading">
-                    <span className="code-review-document-path" title={activePrDiffEntry.path}>
-                      <CodeFileIcon path={activePrDiffEntry.path} />
-                      <strong>{activePrDiffEntry.path}</strong>
-                    </span>
+                    <CodeDocumentBreadcrumb
+                      displayPath={activePrDiffEntry.path}
+                      onRevealFolderInTree={revealFolder}
+                      onRevealFileInTree={revealFile}
+                      onRevealInFinder={revealFileInFinder(activePrDiffEntry.path, undefined)}
+                      onRevealFolderInFinder={revealEntry}
+                    />
                   </div>
                 }
                 comparison={t("codeReview.tasks.prDiffBanner", {
@@ -4960,6 +4989,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             })}
             branchReviewKey={change ? branchReviewKey : undefined} previousReview={historical && Boolean(change)}
             onRevealInFinder={revealFileInFinder(active, dependency)} onRevealFolderInFinder={dependency ? undefined : revealEntry}
+            onRevealFolderInTree={dependency ? undefined : revealFolder}
+            onRevealFileInTree={dependency ? undefined : revealFile}
             allowLanguageTools={allowDefinitions} eslintAvailability={eslintAvailability}
             showOutline={outlineOpen} renderOutline={renderOutline} renderDock={renderDock} renderStatus={renderStatus}
             checkFiles={checkRun?.status === "running" ? undefined : checkRun?.files}
