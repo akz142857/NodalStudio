@@ -43,8 +43,10 @@ export function deriveRoleCapabilities(role: AgentRoleRecord): RoleCapabilitySpe
 }
 
 export function buildOrchestratorTurnConfig(params: {
+  taskId?: string | null;
   repoKey: string;
   leadSession: AgentRoleRecord;
+  leadConversationId?: string;
   sessions: readonly AgentRoleRecord[];
   nativeTools: readonly NativeAgentToolStatus[];
   defaultNativeTool: AgentNativeTool;
@@ -93,8 +95,9 @@ export function buildOrchestratorTurnConfig(params: {
   });
 
   return {
+    taskId: params.taskId ?? null,
     repoKey: params.repoKey,
-    leadSessionId: params.leadSession.id,
+    leadSessionId: params.leadConversationId ?? params.leadSession.id,
     leadRoleId: params.leadSession.id,
     leadLabel: params.leadSession.label,
     orchestratorMode: params.orchestratorMode,
@@ -106,6 +109,7 @@ export function buildOrchestratorTurnConfig(params: {
 }
 
 export interface ActiveDelegationEntry {
+  taskId?: string | null;
   delegationId: string;
   requestId: string;
   repoKey: string;
@@ -130,6 +134,7 @@ export interface ActiveDelegationEntry {
 }
 
 export interface PendingHumanDecision {
+  taskId?: string | null;
   decisionId: string;
   repoKey: string;
   kind: "plan_approval" | "human_question";
@@ -298,6 +303,7 @@ export function reduceOrchestratorEvent(
         const exists = next.decisions.some((d) => d.decisionId === event.decisionId);
         if (!exists) {
           next.decisions.push({
+            taskId: event.taskId,
             decisionId: event.decisionId,
             repoKey: event.repoKey,
             kind: "plan_approval",
@@ -316,6 +322,7 @@ export function reduceOrchestratorEvent(
     case "delegation_started": {
       if (event.delegationId && event.requestId && event.targetRoleId && event.targetTool && event.mode) {
         next.delegations.push({
+          taskId: event.taskId,
           delegationId: event.delegationId,
           requestId: event.requestId,
           repoKey: event.repoKey,
@@ -372,6 +379,7 @@ export function reduceOrchestratorEvent(
         const exists = next.decisions.some((d) => d.decisionId === event.decisionId);
         if (!exists) {
           next.decisions.push({
+            taskId: event.taskId,
             decisionId: event.decisionId,
             repoKey: event.repoKey,
             kind: "human_question",

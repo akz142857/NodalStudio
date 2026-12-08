@@ -26,6 +26,7 @@ import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
 import type { ManagedWorktreeItem, WorktreeInspectRequest } from "./managed-worktree-items";
 
 const driverMocks = vi.hoisted(() => ({
+  computeWorkspaceDiffFingerprint: vi.fn((path: string) => Promise.resolve({ headCommit: path.endsWith("review") ? "review-head" : "task-head", fingerprint: "task-file-diff", dirtyFiles: ["migration.sql"] })),
   runAgentCliTurn: vi.fn(),
   createCompareWorktrees: vi.fn(),
   respondAgentOrchestratorDecision: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock("../../platform/agent-cli-driver", async () => {
   );
   return {
     ...actual,
+    computeWorkspaceDiffFingerprint: driverMocks.computeWorkspaceDiffFingerprint,
     runAgentCliTurn: driverMocks.runAgentCliTurn,
     createCompareWorktrees: driverMocks.createCompareWorktrees,
     respondAgentOrchestratorDecision: driverMocks.respondAgentOrchestratorDecision,
@@ -1183,6 +1185,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     const rendered = render(
       renderWithReq({
         id: 50,
+        taskId: "task-pr-42",
         source: "github-task",
         prompt: "Review PR #42 in isolated worktree",
         sessionLabel: "#42 feat(auth): Global provisioning",
@@ -1204,6 +1207,7 @@ describe("AgentsWorkspace Agent Roster", () => {
       prompt: string;
     };
     expect(cliTurnCall.worktreePath).toBe("/tmp/wt-pr-42-review");
+    expect(driverMocks.computeWorkspaceDiffFingerprint).toHaveBeenCalledWith("/tmp/wt-pr-42-review");
     expect(cliTurnCall.cliSandbox).toBe("plan_readonly");
     expect(cliTurnCall.prompt).toContain("Review PR #42 in isolated worktree");
 

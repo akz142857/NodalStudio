@@ -196,6 +196,7 @@ fn send_stream_event(events: &Channel<InvokeResponseBody>, event: TerminalStream
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalSpawnInput {
     pub cwd: Option<String>,
+    pub agent: Option<TerminalAgentLaunch>,
     #[cfg(not(feature = "mac-app-store"))]
     pub relative_path: Option<String>,
     pub shell: Option<String>,
@@ -214,9 +215,26 @@ pub(crate) struct TerminalSpawnInput {
     pub fallback_to_container: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalAgentLaunch {
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(default)]
+    runtime: crate::commands::agent_cli_driver::CliRuntimeLaunchOptions,
+    #[cfg(not(feature = "mac-app-store"))]
+    tool: crate::commands::agent_tools::AgentNativeToolKind,
+    #[cfg(not(feature = "mac-app-store"))]
+    provider_session_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    local_session_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    native_session: Option<crate::commands::agent_cli_driver::NativeSessionExecution>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalSpawnResult {
+    pub agent_started: bool,
     pub session_id: Uuid,
     pub shell_name: String,
     pub initial_cwd: String,
@@ -283,6 +301,84 @@ pub(crate) async fn terminal_spawn(
     }
 
     let session_id = Uuid::new_v4();
+    #[cfg(feature = "mac-app-store")]
+    if input.agent.is_some() {
+        return Err(
+            "sandbox_restricted::Agent CLI execution requires the direct desktop edition.".into(),
+        );
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    let (agent_cwd, agent_writer, codex_args) = if let Some(agent) = &input.agent {
+        if input.ssh_host_id.is_some() || input.relative_path.is_some() {
+            return Err(
+                "invalid_input::A local conversation requires its original directory.".into(),
+            );
+        }
+        crate::commands::agent_cli_driver::ensure_remote_ai_allowed(
+            &app.state::<crate::AppState>().store,
+            None,
+        )
+        .await?;
+        let cwd = input
+            .cwd
+            .as_deref()
+            .ok_or("invalid_input::Missing agent directory.")?;
+        let path = std::fs::canonicalize(cwd)
+            .map_err(|_| "invalid_input::Agent directory is unavailable.")?;
+        if !path.is_dir() {
+            return Err("invalid_input::Agent directory is unavailable.".into());
+        }
+        let verified_profile = if let Some(target) = &agent.native_session {
+            Some(
+                target
+                    .validate(&app, agent.tool, cwd, agent.provider_session_id.as_deref())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let writer = agent
+            .provider_session_id
+            .as_deref()
+            .map(|id| {
+                use crate::commands::agent_cli_driver::SessionWriter;
+                match verified_profile.as_deref() {
+                    Some(profile) => SessionWriter::acquire_for_profile(agent.tool, profile, id),
+                    None => SessionWriter::acquire(agent.tool, id),
+                }
+            })
+            .transpose()?;
+        let local_writer = agent
+            .local_session_id
+            .as_deref()
+            .map(|id| {
+                crate::commands::agent_cli_driver::SessionWriter::acquire_local(agent.tool, id)
+            })
+            .transpose()?;
+        let codex_args = match (
+            verified_profile,
+            agent.tool,
+            agent.provider_session_id.as_deref(),
+        ) {
+            (Some(profile), crate::commands::agent_tools::AgentNativeToolKind::Codex, Some(id)) => {
+                Some((
+                    profile,
+                    crate::commands::agent_cli_driver::codex_interactive_resume_args(
+                        id,
+                        &agent.runtime,
+                    )?,
+                ))
+            }
+            _ => None,
+        };
+        (Some(path), Some((local_writer, writer)), codex_args)
+    } else {
+        (None, None, None)
+    };
+    #[cfg(not(feature = "mac-app-store"))]
+    let agent_started = codex_args.is_some();
+    #[cfg(feature = "mac-app-store")]
+    let agent_started = false;
     #[cfg(not(feature = "mac-app-store"))]
     let _worktree_gate = if input.ssh_host_id.is_none() {
         Some(
@@ -426,6 +522,14 @@ pub(crate) async fn terminal_spawn(
                     input.relative_path.as_deref(),
                     active_project_root,
                 );
+                if agent_cwd
+                    .as_ref()
+                    .is_some_and(|path| cwd.canonicalize().as_ref().ok() != Some(path))
+                {
+                    return Err(
+                        "session_mismatch::The agent directory is no longer available.".into(),
+                    );
+                }
                 let metadata = SessionMetadata {
                     session_kind: TerminalSessionKind::Local,
                     cwd_source,
@@ -435,6 +539,40 @@ pub(crate) async fn terminal_spawn(
                     authorized_roots: Vec::new(),
                     access_guards: Vec::new(),
                 };
+                let emit = move |event| send_stream_event(&events, event);
+                let finished = move |finished_id| {
+                    drop(agent_writer);
+                    if let Ok(mut guard) = sessions_ref.lock() {
+                        guard.remove(&finished_id);
+                    }
+                };
+                if let Some((profile, args)) = codex_args {
+                    use crate::commands::agent_tools::{
+                        AgentNativeToolKind, resolve_native_tool_binary,
+                    };
+                    let binary = resolve_native_tool_binary(AgentNativeToolKind::Codex)
+                        .ok_or("tool_not_found::Codex was not found.")?;
+                    let command = bound_codex_command(
+                        &binary,
+                        &args,
+                        &cwd,
+                        &version,
+                        input.env.as_ref(),
+                        &profile,
+                    )?;
+                    return PtySession::spawn_command(
+                        session_id,
+                        cwd,
+                        "codex".into(),
+                        command,
+                        input.cols,
+                        input.rows,
+                        None,
+                        metadata,
+                        emit,
+                        finished,
+                    );
+                }
                 PtySession::spawn(
                     session_id,
                     cwd,
@@ -445,12 +583,8 @@ pub(crate) async fn terminal_spawn(
                     input.env.as_ref(),
                     None,
                     metadata,
-                    move |event| send_stream_event(&events, event),
-                    move |finished_id| {
-                        if let Ok(mut guard) = sessions_ref.lock() {
-                            guard.remove(&finished_id);
-                        }
-                    },
+                    emit,
+                    finished,
                 )
             }
             #[cfg(feature = "mac-app-store")]
@@ -510,6 +644,7 @@ pub(crate) async fn terminal_spawn(
     }
 
     Ok(TerminalSpawnResult {
+        agent_started,
         session_id,
         shell_name: outcome.shell_name,
         initial_cwd: outcome.initial_cwd,
@@ -519,6 +654,27 @@ pub(crate) async fn terminal_spawn(
         interrupt_mode: outcome.interrupt_mode,
         job_control: outcome.job_control,
     })
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn bound_codex_command(
+    binary: &std::path::Path,
+    args: &[String],
+    cwd: &std::path::Path,
+    version: &str,
+    extra_env: Option<&HashMap<String, String>>,
+    profile: &str,
+) -> Result<portable_pty::CommandBuilder, String> {
+    let program = binary
+        .to_str()
+        .ok_or("tool_not_found::Unsupported Codex executable path.")?;
+    let mut command = build_command(program, args, cwd, version, extra_env, None);
+    // A login shell or a user-supplied environment must not redirect a verified thread to another profile.
+    command.env("CODEX_HOME", profile);
+    if let Some(path) = crate::commands::agent_tools::resolved_shell_path_env() {
+        command.env("PATH", path);
+    }
+    Ok(command)
 }
 
 fn parse_terminal_write_request(
@@ -798,6 +954,59 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use uuid::Uuid;
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn bound_codex_terminal_uses_verified_profile_and_direct_runtime_argv() {
+        use crate::commands::agent_cli_driver::{
+            CliRuntimeLaunchOptions, codex_interactive_resume_args,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("worktree with spaces");
+        let binary = dir.path().join("local codex");
+        let profile = dir.path().join("verified profile");
+        let runtime: CliRuntimeLaunchOptions = serde_json::from_value(serde_json::json!({
+            "model": "fixture-model", "reasoningEffort": "max", "cliSandbox": "plan_readonly", "fastMode": true,
+        })).unwrap();
+        let args = codex_interactive_resume_args("native-123", &runtime).unwrap();
+        let env = std::collections::HashMap::from([("CODEX_HOME".into(), "other-profile".into())]);
+        let cmd = super::bound_codex_command(
+            &binary,
+            &args,
+            &cwd,
+            "test",
+            Some(&env),
+            profile.to_str().unwrap(),
+        )
+        .unwrap();
+        let command_line: Vec<_> = cmd
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            command_line,
+            [
+                binary.to_str().unwrap(),
+                "resume",
+                "native-123",
+                "-c",
+                "model=\"fixture-model\"",
+                "-c",
+                "model_reasoning_effort=\"xhigh\"",
+                "-c",
+                "service_tier=\"fast\"",
+                "-c",
+                "sandbox_mode=\"read-only\""
+            ]
+        );
+        assert_eq!(
+            cmd.get_cwd().map(std::ffi::OsString::as_os_str),
+            Some(cwd.as_os_str())
+        );
+        assert_eq!(cmd.get_env("CODEX_HOME"), Some(profile.as_os_str()));
+        assert!(codex_interactive_resume_args("--bad", &runtime).is_err());
+    }
 
     #[test]
     fn terminal_input_accepts_binary_and_both_json_transports() {

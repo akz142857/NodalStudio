@@ -115,12 +115,6 @@ export interface CodeGitSyncResult {
   output: string;
 }
 
-export interface CodeGitCommitResult {
-  commitSha: string;
-  branch: string | null;
-  summary: string;
-}
-
 export interface CodeGitSwitchBranchResult {
   branch: string;
   headSha: string;
@@ -328,7 +322,6 @@ export interface CodeReviewPlatform {
   gitFetch?(projectId: string, remote?: string): Promise<CodeGitSyncResult>;
   gitPull?(projectId: string, strategy?: "ff_only" | "rebase"): Promise<CodeGitSyncResult>;
   gitPush?(projectId: string, remote: string, branch: string, setUpstream?: boolean): Promise<CodeGitSyncResult>;
-  gitCommit?(projectId: string, message: string, stageAll?: boolean): Promise<CodeGitCommitResult>;
   gitSwitchBranch?(projectId: string, branch: string, create?: boolean, startPoint?: string): Promise<CodeGitSwitchBranchResult>;
   directory(projectId: string, path: string, compact?: CodeReviewCompactFolders): Promise<CodeReviewDirectory>;
   createEntry?(projectId: string, directory: string, name: string, kind: CodeNewEntryKind): Promise<string>;

@@ -5,8 +5,16 @@ import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
 import { useI18n } from "../../i18n";
 import {
+  findTaskLocalSession, getLegacySessionEngines, listCompareCandidateSessions, validateLocalSessionExecution, saveLocalAgentSession, type LocalAgentSession, type LocalAgentSessionInput,
+} from "../../platform/local-agent-sessions";
+import { ConversationList } from "./ConversationList";
+import { useProjectConversations, useConversationHistory, useLinkedRunHistory, sessionHistoryKey, sessionRunsKey } from "./use-project-conversations";
+import { validateCodexSessionExecution } from "./native-codex-reader";
+import { buildInteractiveCliCommand } from "./agent-cli-command";
+import {
   cancelAgentCliTurn,
   cleanupManagedWorktree,
+  computeWorkspaceDiffFingerprint,
   createCompareWorktrees,
   inspectCompareWorktreesDiff,
   inspectWorktreeBootstrapConfig,
@@ -89,6 +97,7 @@ import {
   type AgentNativeTool,
   type AgentRoleRecord,
   type AgentRunRecord,
+  type AgentTaskRecord,
   type AgentWorkspaceDefaults,
   type GitHubExternalRef,
 } from "../code-view/agents/agent-types";
@@ -141,6 +150,10 @@ import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
+import { TaskReviewHandoff } from "./TaskReviewHandoff";
+import { TaskMission } from "./TaskMission";
+import { findSessionTask } from "./task-session";
+import { taskGoalPrompt } from "./task-evidence";
 import { AgentRightInspector, type InspectorTab } from "./AgentRightInspector";
 import {
   AgentProfileSheet,
@@ -190,6 +203,7 @@ import {
   buildCompareRunSlug,
   createCompareRunId,
   listCompareRuns,
+  listLinkedCompareRuns,
   saveCompareRun,
   type CompareCandidateSlot,
   type CompareRunRecord,
@@ -250,6 +264,7 @@ interface SessionGitHubTaskMeta {
 }
 
 interface ActiveLeadRunMeta {
+  projectRoot?: string;
   runId: string;
   repoKey: string;
   worktreePath: string;
@@ -262,6 +277,15 @@ interface ActiveLeadRunMeta {
 type GitHubLinkedAgentRunRecord = AgentRunRecord & {
   externalRef?: GitHubExternalRef | null;
 };
+
+function latestRunsByRole(runs: readonly AgentRunRecord[]): Map<string, AgentRunRecord> {
+  const latest = new Map<string, AgentRunRecord>();
+  for (const run of runs) {
+    const previous = latest.get(run.roleId);
+    if (!previous || run.startedAt >= previous.startedAt) latest.set(run.roleId, run);
+  }
+  return latest;
+}
 
 function buildContextPromptSuffix(params: {
   changedPaths: readonly string[];
@@ -299,6 +323,14 @@ interface MountedTerminalEntry {
   tool: AgentNativeTool;
   runtime: ReturnType<typeof resolveEffectiveAgentRuntime>;
   cwd: string;
+  localSessionId?: string;
+  providerId?: string | null;
+  nativeSession?: import("../../platform/agent-cli-driver").NativeSessionExecution;
+}
+
+function codexTarget(session: LocalAgentSession | null) {
+  if (session?.engine !== "codex" || !session.providerSessionId || !session.cwd || !session.worktreePath) return undefined;
+  return { providerSessionId: session.providerSessionId, cwd: session.cwd, profile: session.profile, worktreePath: session.worktreePath };
 }
 
 function loadStoredProviderSessions(): Record<string, string> {
@@ -332,6 +364,7 @@ function saveStoredProviderSessions(map: Record<string, string>): void {
 }
 
 export function AgentsWorkspace({
+  nativeSessionsEnabled = false,
   codeReview,
   terminal,
   terminalSettings,
@@ -371,6 +404,7 @@ export function AgentsWorkspace({
   presenceStore,
   onSwitchToAgentsMode,
 }: {
+  nativeSessionsEnabled?: boolean;
   codeReview?: CodeReviewPlatform;
   terminal?: TerminalPlatform;
   terminalSettings?: TerminalSettings;
@@ -427,6 +461,13 @@ export function AgentsWorkspace({
   const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
   const [loadedRolesRepoKey, setLoadedRolesRepoKey] = useState<string | null>(null);
   const [runs, setRuns] = useState<AgentRunRecord[]>([]);
+  const [allWorktrees, setAllWorktrees] = useState(false);
+  const [listLimit, setListLimit] = useState(50);
+  const [expandedRunRecord, setExpandedRunRecord] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ root: string; session: LocalAgentSession; writable: boolean } | null>(null);
+  const currentConversation = useRef<LocalAgentSession | null>(null);
+  const runBindings = useRef(new Map<string, { root: string; input: LocalAgentSessionInput }>());
+  const submittingDrafts = useRef(new Set<string>());
   const { nativeTools, nativeToolsLoaded, redetectTools } = useNativeAgentTools(visible);
   const installedTools = useMemo(
     () => AGENT_NATIVE_TOOLS.filter((id) => nativeTools.some((tool) => tool.id === id && isInstalledAgentCli(tool))),
@@ -481,7 +522,7 @@ export function AgentsWorkspace({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [composerFocusTick, setComposerFocusTick] = useState(0);
   const consumedPromptIdRef = useRef<number | undefined>(undefined);
-  const { tasks: activeRepoTasks, activeTask: activeGitHubTask } = useActiveTask();
+  const { tasks: activeRepoTasks, activeTask: activeGitHubTask, setActiveTaskId, selectTask } = useActiveTask();
   const [githubTaskMetaBySession, setGithubTaskMetaBySession] = useState<
     Record<string, SessionGitHubTaskMeta>
   >({});
@@ -683,6 +724,54 @@ export function AgentsWorkspace({
     retry: false,
   });
   const repoKey = resolveCodeProjectRepoKey(activeProject) ?? "global-workspace";
+  const sessionProjectRoot = savedProjectPath ?? activeWorktreePath ?? "";
+  const useSessionList = nativeSessionsEnabled && Boolean(activeWorktreePath && sessionProjectRoot);
+  const legacyEngines = useQuery({ queryKey: ["legacy-agent-engines"], queryFn: getLegacySessionEngines,
+    enabled: nativeSessionsEnabled, staleTime: Infinity, retry: false });
+  const readerAvailable = !offlineMode && remoteAiAllowed && installedTools.includes("codex")
+    && legacyEngines.isSuccess && !legacyEngines.data.includes("codex");
+  const conversations = useProjectConversations({
+    root: sessionProjectRoot, repoKey, enabled: useSessionList && visible, canReadCodex: readerAvailable,
+    scope: allWorktrees ? null : activeWorktreePath, roleIds: [...new Set([LEAD_AGENT_ID, ...sessions.map(s => s.id)])],
+    paths: [...new Set([...(changesQuery.data?.git?.worktrees ?? []).map(w => w.path), ...(activeWorktreePath ? [activeWorktreePath] : [])])],
+    runs, ready: loadedRolesRepoKey === repoKey,
+  });
+  const sessionRows = useMemo(() => [...new Map((conversations.local.data?.pages.flat() ?? []).map(row => [row.localSessionId, row])).values()], [conversations.local.data]);
+  const savedSelection = selection && worktreePathKey(selection.root) === worktreePathKey(sessionProjectRoot)
+    ? selection.session : null;
+  const indexedSelection = savedSelection && sessionRows.find(row => row.localSessionId === savedSelection.localSessionId);
+  const latestSelection = indexedSelection && (indexedSelection.source === "history" || indexedSelection.updatedAt >= savedSelection.updatedAt)
+    ? indexedSelection : savedSelection;
+  const selectedLocalSession = useSessionList && latestSelection && (allWorktrees
+    || Boolean(indexedSelection) || (latestSelection.worktreePath && activeWorktreePath
+      && worktreePathKey(latestSelection.worktreePath) === worktreePathKey(activeWorktreePath))) ? latestSelection : null;
+  useLayoutEffect(() => { currentConversation.current = selectedLocalSession; }, [selectedLocalSession]);
+  const localTask = activeRepoTasks.find(task => task.id === selectedLocalSession?.taskId);
+  const recoveredTask = useQuery({
+    queryKey: ["session-task", sessionProjectRoot, repoKey, selectedLocalSession?.localSessionId, selectedLocalSession?.taskId],
+    queryFn: () => findSessionTask(sessionProjectRoot, repoKey, selectedLocalSession!.taskId!, selectedLocalSession!.localSessionId),
+    enabled: Boolean(selectedLocalSession?.taskId && !localTask), retry: false, networkMode: "always",
+  });
+  const selectedTask = localTask ?? recoveredTask.data ?? null;
+  useEffect(() => {
+    if (!localTask && recoveredTask.data) selectTask(recoveredTask.data);
+  }, [localTask, recoveredTask.data, selectTask]);
+  const planRepoKey = selectedTask?.repoKey ?? repoKey;
+  const localCodexTarget = codexTarget(selectedLocalSession);
+  const nativeHistory = useConversationHistory(sessionProjectRoot, selectedLocalSession, useSessionList && visible && readerAvailable);
+  const linkedHistory = useLinkedRunHistory(sessionProjectRoot, selectedLocalSession?.localSessionId);
+  const historicalOnly = selectedLocalSession?.source === "history" || selectedLocalSession?.worktreeId === null;
+  const readonlyConversation = selectedLocalSession && (!selection?.writable || historicalOnly || offlineMode || !remoteAiAllowed
+    || selectedLocalSession.engine === "model_api" || !installedTools.includes(selectedLocalSession.engine));
+  const localHistoryItems = useMemo(() => {
+    const items = new Map<string, import("./native-codex-reader").CodexPreviewItem>();
+    for (const page of [...(nativeHistory.data?.pages ?? [])].reverse()) {
+      for (const turn of page.turns) {
+        for (const item of turn.items) items.set(`${turn.id}/${item.id}`, item);
+      }
+    }
+    return items;
+  }, [nativeHistory.data]);
   const pendingWorktreeInspect = worktreeInspectRequest?.repoKey === repoKey ? worktreeInspectRequest : null;
   const worktreeItems = useMemo(() => managedWorktrees
     ?? buildManagedWorktreeItems(worktreeHygieneQuery.data?.entries ?? [], repoKey),
@@ -715,14 +804,25 @@ export function AgentsWorkspace({
     },
     [repoKey],
   );
-  const repoCompareRuns = useMemo(
-    () => compareRuns.filter((run) => run.repoKey === repoKey),
-    [compareRuns, repoKey],
-  );
+  const linkedComparisons = useQuery({
+    queryKey: ["local-agent-sessions", sessionProjectRoot, "linked-comparisons", repoKey],
+    queryFn: () => listLinkedCompareRuns(sessionProjectRoot, repoKey), enabled: useSessionList && visible,
+    retry: false, networkMode: "always",
+  });
+  const repoCompareRuns = useMemo(() => {
+    const current = compareRuns.filter(run => run.repoKey === repoKey);
+    const ids = new Set(current.map(run => run.id));
+    return [...current, ...(linkedComparisons.data ?? []).filter(run => !ids.has(run.id))];
+  }, [compareRuns, linkedComparisons.data, repoKey]);
   const activeCompareRun = useMemo(
     () => repoCompareRuns.find((run) => run.id === activeCompareRunId) ?? null,
     [activeCompareRunId, repoCompareRuns],
   );
+  const sourceCompareRuns = useQuery({
+    queryKey: ["compare-original-runs", activeCompareRun?.repoKey, activeCompareRun?.id],
+    queryFn: () => listAgentRuns(activeCompareRun!.repoKey),
+    enabled: Boolean(activeCompareRun && activeCompareRun.repoKey !== repoKey), retry: false, networkMode: "always",
+  });
   const activeCompareWorktreePaths = useMemo(
     () => (activeCompareRun ? activeCompareRun.candidates.map((c) => c.worktreePath) : []),
     [activeCompareRun],
@@ -960,15 +1060,19 @@ export function AgentsWorkspace({
   }, [repoKey, turnsStore]);
 
   const repoKeyRef = useRef(repoKey);
-  const baseCommitRef = useRef(baseCommit);
-  const targetCommitRef = useRef(targetCommit);
+  const bindProvider = useCallback(async (runId: string, providerSessionId: string) => {
+    const binding = runBindings.current.get(runId);
+    if (!binding) return;
+    binding.input = { ...binding.input, providerSessionId, updatedAt: Date.now() };
+    const saved = await saveLocalAgentSession(binding.root, binding.input);
+    setSelection(prev => prev?.root === binding.root && prev.session.localSessionId === binding.input.localSessionId
+      ? { ...prev, session: saved } : prev);
+  }, []);
   const leadLabelRef = useRef("");
 
   useEffect(() => {
     repoKeyRef.current = repoKey;
-    baseCommitRef.current = baseCommit;
-    targetCommitRef.current = targetCommit;
-  }, [baseCommit, repoKey, targetCommit]);
+  }, [repoKey]);
 
   // Subscribe to real-time NDJSON streaming events from Rust CLI driver (supports concurrent Lead + Specialist turns).
   useEffect(() => {
@@ -982,6 +1086,10 @@ export function AgentsWorkspace({
         const current = turnsStore.getState().byRequestId[ev.requestId];
         if (!current) return;
         const toolKey = current.sessionToolKey;
+        if (runBindings.current.has(current.runId)) {
+          void bindProvider(current.runId, sid).catch(err => showToast(parseAgentError(err).message, "error"));
+          return;
+        }
         queueMicrotask(() => {
           if (disposed) return;
           setProviderSessionIdBySession((stored) => {
@@ -1004,17 +1112,17 @@ export function AgentsWorkspace({
       disposed = true;
       unlisten?.();
     };
-  }, [turnsStore]);
+  }, [bindProvider, showToast, turnsStore]);
 
   // Hydrate locally persisted SQLite orchestrator plans for the current repository on mount / repo switch.
   useEffect(() => {
-    if (!repoKey || !isDesktopRecordStoreAvailable()) return;
+    if (!planRepoKey || !isDesktopRecordStoreAvailable()) return;
     let disposed = false;
-    const sinceRevision = orchestrationStore.getState().liveRevisionByRepo[repoKey] ?? 0;
-    void listAgentOrchestratorPlans(repoKey)
+    const sinceRevision = orchestrationStore.getState().liveRevisionByRepo[planRepoKey] ?? 0;
+    void listAgentOrchestratorPlans(planRepoKey)
       .then((plans) => {
         if (!disposed) {
-          orchestrationStore.getState().hydrateRepoPlans(repoKey, plans, {
+          orchestrationStore.getState().hydrateRepoPlans(planRepoKey, plans, {
             authoritative: true,
             sinceRevision,
           });
@@ -1024,7 +1132,7 @@ export function AgentsWorkspace({
     return () => {
       disposed = true;
     };
-  }, [orchestrationStore, repoKey]);
+  }, [orchestrationStore, planRepoKey]);
 
   // Subscribe to real-time Multi-Agent MCP Orchestrator events from Rust backend.
   useEffect(() => {
@@ -1067,13 +1175,14 @@ export function AgentsWorkspace({
         for (const leadMeta of activeLeadRunsRef.current.values()) {
           if (leadMeta.repoKey !== ev.repoKey) continue;
           if (ev.leadSessionId && leadMeta.leadSessionId !== ev.leadSessionId) continue;
+          if (ev.taskId && leadMeta.taskId !== ev.taskId) continue;
           if (ev.worktreePath !== undefined && leadMeta.worktreePath !== ev.worktreePath) continue;
           originatingLeadMeta = leadMeta;
         }
         const initialRun: GitHubLinkedAgentRunRecord = {
           id: runId,
           repoKey: ev.repoKey,
-          taskId: originatingLeadMeta?.taskId ?? null,
+          taskId: ev.taskId ?? originatingLeadMeta?.taskId ?? null,
           taskRevision: originatingLeadMeta?.taskRevision ?? null,
           ...(originatingLeadMeta?.externalRef ? { externalRef: originatingLeadMeta.externalRef } : {}),
           roleId,
@@ -1086,8 +1195,9 @@ export function AgentsWorkspace({
           provider: null,
           model: null,
           endpointHost: null,
-          baseCommit: baseCommitRef.current,
-          targetCommit: targetCommitRef.current,
+          baseCommit: ev.headCommit ?? null,
+          targetCommit: ev.headCommit ?? null,
+          worktreePath: ev.worktreePath ?? originatingLeadMeta?.worktreePath ?? null,
           diffFingerprint: ev.beforeFingerprint ?? null,
           prompt: delegatedPrompt,
           contextSummary: [],
@@ -1099,6 +1209,12 @@ export function AgentsWorkspace({
           completedAt: null,
         };
         delegatedRunByRequestIdRef.current[reqId] = initialRun;
+        if (originatingLeadMeta?.projectRoot && initialRun.worktreePath) {
+          const input: LocalAgentSessionInput = { localSessionId: crypto.randomUUID(), engine: tool,
+            source: "nodal", title: ev.title || initialRun.roleLabel, roleId, taskId: initialRun.taskId,
+            cwd: initialRun.worktreePath, worktreePath: initialRun.worktreePath, repoKey: ev.repoKey, runId, updatedAt: Date.now() };
+          runBindings.current.set(runId, { root: originatingLeadMeta.projectRoot, input });
+        }
         liveTurnScopeByRequestIdRef.current[reqId] = eventScopeKey;
         turnsStore.getState().startTurn({
           requestId: reqId,
@@ -1126,7 +1242,7 @@ export function AgentsWorkspace({
         const streamedThinking = (finishedTurn?.thinkingText ?? "").trim() || null;
         const streamedTools = finishedTurn?.toolsUsed ?? [];
 
-        if (ev.providerSessionId && ev.targetRoleId && ev.targetTool) {
+        if (ev.providerSessionId && ev.targetRoleId && ev.targetTool && !(existingRun && runBindings.current.has(existingRun.id))) {
           const eventScopeKey = ev.worktreePath !== undefined
             ? `${ev.repoKey}:${ev.worktreePath}`
             : (existingTurnScopeKey ?? workspaceScopeKeyRef.current);
@@ -1141,6 +1257,17 @@ export function AgentsWorkspace({
         }
 
         if (existingRun) {
+          const binding = runBindings.current.get(existingRun.id);
+          if (binding) {
+            const input = { ...binding.input, providerSessionId: ev.providerSessionId ?? binding.input.providerSessionId };
+            void saveLocalAgentSession(binding.root, input)
+              .then(() => Promise.all([
+                queryClient.invalidateQueries({ queryKey: ["local-agent-sessions", binding.root] }),
+                queryClient.invalidateQueries({ queryKey: ["local-agent-run-links", binding.root] }),
+              ]))
+              .catch(err => showToast(parseAgentError(err).message, "error"))
+              .finally(() => runBindings.current.delete(existingRun.id));
+          }
           const finalText = ev.artifact?.content || streamedText || null;
           const isFailed = ev.status === "failed" || Boolean(ev.contractViolation);
           const completedAt = new Date().toISOString();
@@ -1152,6 +1279,13 @@ export function AgentsWorkspace({
             thinkingText: streamedThinking,
             toolsUsed: streamedTools.length > 0 ? streamedTools : undefined,
             durationMs: Number.isFinite(durationMs) ? durationMs : null,
+            targetCommit: ev.headCommit ?? existingRun.targetCommit,
+            changedFilesSummary: ev.dirtyFilesDelta ?? undefined,
+            testEvidence: ev.artifact?.mode === "verify" ? {
+              command: ev.artifact.title,
+              passed: !isFailed && ev.artifact.specialistVerdict === "PASS",
+              summary: ev.artifact.content,
+            } : null,
             diffFingerprint: ev.afterFingerprint ?? existingRun.diffFingerprint ?? null,
             errorCode: ev.contractViolation ? "provider_error" : isFailed ? "provider_error" : null,
             errorMessage: ev.violationReason ?? null,
@@ -1174,7 +1308,7 @@ export function AgentsWorkspace({
       disposed = true;
       unlisten?.();
     };
-  }, [orchestrationStore, turnsStore]);
+  }, [orchestrationStore, queryClient, showToast, turnsStore]);
 
   const defaultNativeTool = useMemo<AgentNativeTool>(() => {
     const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "opencode"];
@@ -1221,19 +1355,45 @@ export function AgentsWorkspace({
     const runtime = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
     return installedTools.includes(runtime.tool);
   }), [allSessions, defaultNativeTool, installedTools, workspaceDefaults]);
-  const hasActiveAgent = effectiveSessions.length > 0;
-  const compareAgents = useMemo(
-    () => effectiveSessions.filter((agent) => !agent.isLead && agent.id !== LEAD_AGENT_ID),
-    [effectiveSessions],
+
+  const teamRoles = useMemo(() => {
+    const candidates = new Set(repoCompareRuns.flatMap(run => run.candidates
+      .filter(candidate => candidate.sessionId !== candidate.agentId).map(candidate => candidate.sessionId)));
+    return allSessions.filter(role => role.isLead || (!role.externalRef && !candidates.has(role.id)));
+  }, [allSessions, repoCompareRuns]);
+  const availableTeam = useMemo(() => teamRoles.filter(role => effectiveSessions.includes(role)), [teamRoles, effectiveSessions]);
+  const availableSpecialists = useMemo(
+    () => availableTeam.filter((agent) => !agent.isLead && agent.id !== LEAD_AGENT_ID),
+    [availableTeam],
   );
+  const conversationOwner = selectedLocalSession ? allSessions.find(role => role.id === selectedLocalSession.roleId) : undefined;
+  const canEditConversationRuntime = !selectedLocalSession || (conversationOwner &&
+    resolveEffectiveAgentRuntime(conversationOwner, workspaceDefaults, defaultNativeTool).tool === selectedLocalSession.engine);
   const activeSession = useMemo<AgentRoleRecord>(
-    () => effectiveSessions.find((s) => s.id === selectedSessionId) ?? effectiveSessions[0] ?? allSessions[0],
-    [allSessions, effectiveSessions, selectedSessionId],
+    () => {
+      if (selectedLocalSession) {
+        const role = conversationOwner;
+        const tool = selectedLocalSession.engine === "model_api" ? defaultNativeTool : selectedLocalSession.engine;
+        if (role) {
+          const runtime = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool);
+          if (runtime.tool === tool) return role;
+          // A historical chat stays with its original engine after the agent is reconfigured.
+          return { ...role, nativeTool: tool, model: null, runtime: { cliSandbox: runtime.cliSandbox } };
+        }
+        return { id: selectedLocalSession.localSessionId, repoKey, roleKey: selectedLocalSession.localSessionId,
+          label: selectedLocalSession.title, mode: "native_agent", nativeTool: tool, isLead: false,
+          connectionId: null, model: null, updatedAt: new Date(selectedLocalSession.updatedAt).toISOString() };
+      }
+      const roster = useSessionList ? allSessions : effectiveSessions;
+      return roster.find(s => s.id === selectedSessionId) ?? effectiveSessions[0] ?? allSessions[0];
+    },
+    [allSessions, conversationOwner, defaultNativeTool, effectiveSessions, repoKey, selectedLocalSession, selectedSessionId, useSessionList, workspaceDefaults],
   );
   const activeRuntime = useMemo(
     () => resolveEffectiveAgentRuntime(activeSession, workspaceDefaults, defaultNativeTool),
     [activeSession, defaultNativeTool, workspaceDefaults],
   );
+  const hasActiveAgent = Boolean(selectedLocalSession) || installedTools.includes(activeRuntime.tool);
   const activeAvatar = useMemo(() => resolveAgentIdentity(activeSession), [activeSession]);
   const workspaceScopeKey = `${repoKey}:${activeWorktreePath ?? ""}`;
   const sessionScopeKey = (sessionId: string) => `${workspaceScopeKey}:${sessionId}`;
@@ -1272,8 +1432,9 @@ export function AgentsWorkspace({
     },
     [activeRepoTasks, activeWorktreePath, repoKey, sessionWorktreePathByKey],
   );
-  const activeSessionWorktreePath = resolveSessionWorktreePath(activeSession);
-  const activeSessionKey = sessionScopeKey(activeSession.id);
+  const activeSessionWorktreePath = selectedLocalSession ? selectedLocalSession.cwd : resolveSessionWorktreePath(activeSession);
+  const activeConversationId = selectedLocalSession?.localSessionId ?? activeSession.id;
+  const activeSessionKey = selectedLocalSession ? `${repoKey}:session:${activeConversationId}` : sessionScopeKey(activeSession.id);
   const rawSessionGitHubTaskMeta = githubTaskMetaBySession[activeSessionKey] ?? null;
   const activeSessionGitHubTaskMeta = rawSessionGitHubTaskMeta?.repoKey === repoKey
     ? rawSessionGitHubTaskMeta
@@ -1304,30 +1465,25 @@ export function AgentsWorkspace({
     [repoKey, runningBySessionKey, turnsStore],
   );
 
-  const isLiveForSession = useCallback(
-    (sessionId: string) => liveTurnForSession(sessionId) !== null,
-    [liveTurnForSession],
-  );
-  const activeSessionLiveTurn = liveTurnForSession(activeSession.id);
+  const liveRoles = useMemo(() => {
+    void runningBySessionKey;
+    return new Set(Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey).map(turn => turn.roleId ?? turn.sessionId));
+  }, [repoKey, runningBySessionKey, turnsStore]);
+  const activeSessionLiveTurn = liveTurnForSession(activeConversationId);
   const isLiveActiveSession = activeSessionLiveTurn !== null;
   const liveWorktreePath = useAgentTurns(turnsStore, (state) => {
-    const scope = findLiveTurnInMap(state.byRequestId, repoKey, activeSession.id)?.workspaceScopeKey;
+    const scope = findLiveTurnInMap(state.byRequestId, repoKey, activeConversationId)?.workspaceScopeKey;
     return scope?.slice(repoKey.length + 1) || null;
   });
 
-  const latestRunBySessionId = useMemo(() => {
-    const map = new Map<string, AgentRunRecord>();
-    for (const run of runs) {
-      const existing = map.get(run.roleId);
-      if (!existing || run.startedAt.localeCompare(existing.startedAt) >= 0) {
-        map.set(run.roleId, run);
-      }
-    }
-    return map;
-  }, [runs]);
+  const latestRunBySessionId = useMemo(() => latestRunsByRole(runs), [runs]);
+  const compareResultsByRole = useMemo(() => sourceCompareRuns.data
+    ? latestRunsByRole(sourceCompareRuns.data) : latestRunBySessionId, [latestRunBySessionId, sourceCompareRuns.data]);
 
-  const mountedActiveTerminal = keptTerminals.find((entry) => entry.repoKey === repoKey && entry.sessionId === activeSession.id);
-  const displayedWorktreePath = (viewMode === "terminal" ? mountedActiveTerminal?.cwd : null)
+  const mountedActiveTerminal = keptTerminals.find((entry) => entry.repoKey === repoKey
+    && (selectedLocalSession ? entry.localSessionId === activeConversationId : entry.sessionId === activeSession.id && !entry.localSessionId));
+  const displayedWorktreePath = selectedLocalSession?.worktreePath
+    ?? (viewMode === "terminal" ? mountedActiveTerminal?.cwd : null)
     ?? liveWorktreePath
     ?? activeSessionWorktreePath;
   const sessionGitWorktree = displayedWorktreePath
@@ -1341,13 +1497,28 @@ export function AgentsWorkspace({
   const terminalPreview = viewMode === "terminal" && (!mountedActiveTerminal || isLiveActiveSession);
   const showTranscript = viewMode === "chat" || terminalPreview;
 
-  function openInteractiveTerminal() {
+  async function openInteractiveTerminal() {
     if (!terminal || !activeSessionWorktreePath || remoteAiBlocked || mountedActiveTerminal
-      || findLiveTurnInMap(turnsStore.getState().byRequestId, repoKey, activeSession.id)) return;
+      || findLiveTurnInMap(turnsStore.getState().byRequestId, repoKey, activeConversationId)
+      || historicalOnly) return;
+    if (selectedLocalSession?.taskId && (!selectedTask?.deviceWorktreePath ||
+      worktreePathKey(selectedTask.deviceWorktreePath) !== worktreePathKey(selectedLocalSession.worktreePath ?? ""))) {
+      showToast(t(selectedTask ? "taskEvidence.missingTree" : "taskEvidence.missingTask"), "error");
+      return;
+    }
+    if (selectedLocalSession && (selectedLocalSession.providerSessionId || selectedLocalSession.taskId)) {
+      const ticket = selectedLocalSession;
+      try {
+        await validateLocalSessionExecution(sessionProjectRoot, selectedLocalSession.localSessionId);
+        if (localCodexTarget && selectedLocalSession.source === "codex") await validateCodexSessionExecution(sessionProjectRoot, localCodexTarget);
+      }
+      catch (err) { showToast(parseAgentError(err).message, "error"); return; }
+      if (ticket.localSessionId !== currentConversation.current?.localSessionId) return;
+    }
 
-    const sessionKey = `${repoKey}:${activeSessionWorktreePath}:${activeSession.id}`;
+    const sessionKey = selectedLocalSession ? activeSessionKey : `${repoKey}:${activeSessionWorktreePath}:${activeSession.id}`;
     const sessionToolKey = `${sessionKey}:${activeTool}`;
-    const readOnlyReview = activeSessionGitHubTaskMeta?.interactionMode === "review"
+    const readOnlyReview = selectedTask?.interactionMode === "review" || activeSessionGitHubTaskMeta?.interactionMode === "review"
       || (activeSessionGitHubTaskMeta?.interactionMode !== "develop" && activeSession.externalRef?.kind === "pr"
         && latestRunBySessionId.get(activeSession.id)?.cliSandbox === "plan_readonly");
     const entry: MountedTerminalEntry = {
@@ -1359,9 +1530,13 @@ export function AgentsWorkspace({
       tool: activeTool,
       runtime: readOnlyReview ? { ...activeRuntime, cliSandbox: "plan_readonly" } : activeRuntime,
       cwd: activeSessionWorktreePath,
+      localSessionId: selectedLocalSession?.localSessionId,
+      providerId: selectedLocalSession?.providerSessionId,
+      nativeSession: selectedLocalSession && (selectedLocalSession.providerSessionId || selectedLocalSession.taskId) ? { projectPath: sessionProjectRoot, localSessionId: selectedLocalSession.localSessionId } : undefined,
     };
     setKeptTerminals((prev) => {
-      if (prev.some((current) => current.repoKey === repoKey && current.sessionId === activeSession.id)
+      if (prev.some((current) => current.repoKey === repoKey && current.sessionId === activeSession.id
+        && current.localSessionId === entry.localSessionId)
         || prev.length >= MAX_KEPT_TERMINALS) return prev;
       return [...prev, entry];
     });
@@ -1380,9 +1555,10 @@ export function AgentsWorkspace({
 
   const filteredSessions = useMemo(() => {
     const q = rosterQuery.trim().toLowerCase();
-    if (!q) return effectiveSessions;
-    return effectiveSessions.filter((session) => {
-      const tool = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool).tool;
+    const roster = useSessionList ? allSessions : effectiveSessions;
+    if (!q) return roster;
+    return roster.filter((session) => {
+      const { tool, model } = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
       const sessionLive = liveTurnForSession(session.id);
       const liveToolName = sessionLive
         ? sessionLive.toolsUsed[sessionLive.toolsUsed.length - 1] ?? null
@@ -1402,19 +1578,22 @@ export function AgentsWorkspace({
         },
       });
       return session.label.toLowerCase().includes(q)
+        || Boolean(formatModelDisplayName(modelCatalogs, tool, model)?.toLowerCase().includes(q))
         || (session.mandate ?? "").toLowerCase().includes(q)
         || NATIVE_TOOL_LABELS[tool].toLowerCase().includes(q)
         || NATIVE_TOOL_SHORT_LABELS[tool].toLowerCase().includes(q)
         || preview.toLowerCase().includes(q);
     });
-  }, [defaultNativeTool, effectiveSessions, latestRunBySessionId, liveTurnForSession, rosterQuery, t, workspaceDefaults]);
+  }, [allSessions, defaultNativeTool, effectiveSessions, latestRunBySessionId, liveTurnForSession, modelCatalogs, rosterQuery, t, useSessionList, workspaceDefaults]);
 
-  const sessionRuns = useMemo(
-    () => runs
-      .filter((r) => r.roleId === activeSession.id)
-      .sort((a, b) => a.startedAt.localeCompare(b.startedAt)),
-    [activeSession.id, runs],
-  );
+  const sessionRuns = useMemo(() => {
+    const matching = selectedLocalSession ? runs.filter(run => conversations.links.data?.[run.id] === selectedLocalSession.localSessionId)
+      : runs.filter(r => r.roleId === activeSession.id && (!useSessionList || legacyEngines.data?.includes(activeTool)
+        || Boolean(r.worktreePath === activeSessionWorktreePath && !conversations.links.data?.[r.id])));
+    const byId = new Map((linkedHistory.data?.pages.flat() ?? []).map(run => [run.id, run]));
+    for (const run of matching) byId.set(run.id, run);
+    return [...byId.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }, [activeSession.id, activeSessionWorktreePath, activeTool, conversations.links.data, legacyEngines.data, linkedHistory.data, runs, selectedLocalSession, useSessionList]);
 
   // Snap chat canvas to the latest bottom message when entering/returning to Chat, switching sessions, or loading runs.
   useLayoutEffect(() => {
@@ -1458,10 +1637,15 @@ export function AgentsWorkspace({
     return extractSessionArtifacts(texts, knownTables);
   }, [activeSessionLiveTurn, isLiveActiveSession, knownTables, sessionRuns]);
 
-  const repoOrchestration = useRepoOrchestrationState(orchestrationStore, repoKey);
-  const activePlan = repoOrchestration.activePlanId
-    ? repoOrchestration.plansById[repoOrchestration.activePlanId] ?? null
-    : null;
+  const repoOrchestration = useRepoOrchestrationState(orchestrationStore, planRepoKey);
+  const missionTaskId = selectedLocalSession?.taskId;
+  const activePlan = missionTaskId
+    ? Object.values(repoOrchestration.plansById).filter((plan) => plan.taskId === missionTaskId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0] ?? null
+    : repoOrchestration.activePlanId ? repoOrchestration.plansById[repoOrchestration.activePlanId] ?? null : null;
+  const missionDelegations = missionTaskId
+    ? repoOrchestration.delegations.filter((entry) => entry.planId === activePlan?.id || entry.taskId === missionTaskId)
+    : repoOrchestration.delegations;
   const pendingPlanApproval = useMemo(
     () => repoOrchestration.decisions.find(
       (d) => d.kind === "plan_approval" && !d.resolved && d.planId === activePlan?.id,
@@ -1469,8 +1653,9 @@ export function AgentsWorkspace({
     [activePlan?.id, repoOrchestration.decisions],
   );
   const humanQuestions = useMemo(
-    () => repoOrchestration.decisions.filter((d) => d.kind === "human_question" && !d.resolved),
-    [repoOrchestration.decisions],
+    () => repoOrchestration.decisions.filter((d) => d.kind === "human_question" && !d.resolved
+      && (!missionTaskId || d.taskId === missionTaskId || (Boolean(d.planId) && d.planId === activePlan?.id))),
+    [activePlan?.id, missionTaskId, repoOrchestration.decisions],
   );
   const activeVerdict = activePlan ? repoOrchestration.verdictsByPlanId[activePlan.id] ?? null : null;
 
@@ -1484,11 +1669,10 @@ export function AgentsWorkspace({
   const mentionCandidates = useMemo(() => {
     if (!activeMention) return [];
     const q = activeMention.query.trim().toLowerCase();
-    return effectiveSessions
-      .filter((s) => s.id !== LEAD_AGENT_ID && !s.isLead)
+    return availableSpecialists
       .filter((s) => !q || s.label.toLowerCase().includes(q) || (s.presetKey ?? "").toLowerCase().includes(q))
       .slice(0, 6);
-  }, [activeMention, effectiveSessions]);
+  }, [activeMention, availableSpecialists]);
 
   const handleInsertMention = useCallback((role: AgentRoleRecord) => {
     if (!activeMention) return;
@@ -1592,14 +1776,28 @@ export function AgentsWorkspace({
       || !workspaceDefaultsLoaded
       || loadedRolesRepoKey !== repoKey,
   );
+  const selectConversation = useCallback((session: LocalAgentSession, writable = session.source === "nodal") => {
+    if (session.taskId) setActiveTaskId(session.taskId);
+    setSelection({ root: sessionProjectRoot, session, writable });
+    setSelectedSessionId(session.roleId ?? session.localSessionId);
+    setEditingRole(null);
+    setCapabilityPickerOpen(false);
+    setActiveCompareRunId(null);
+    setViewMode("chat");
+    if (!session.worktreePath || !activeWorktreePath || worktreePathKey(session.worktreePath) !== worktreePathKey(activeWorktreePath)) setAllWorktrees(true);
+  }, [setActiveTaskId, activeWorktreePath, sessionProjectRoot, setActiveCompareRunId]);
+
   const executeStreamingTurnRef = useRef<
     ((params: {
       session: AgentRoleRecord;
       userMessage: string;
+      conversation?: LocalAgentSession | null;
+      taskMeta?: SessionGitHubTaskMeta;
       worktreePathOverride?: string | null;
       forceReadOnlySandbox?: boolean;
       orchestratorModeOverride?: OrchestratorMode;
       compareBaseCommit?: string;
+      compareRunId?: string;
     }) => Promise<void>) | null
   >(null);
 
@@ -1668,6 +1866,7 @@ export function AgentsWorkspace({
         if (boundSession) {
           targetSession = boundSession;
           setSelectedSessionId(boundSession.id);
+          setSelection(null);
         }
       }
       if (source === "github-task" && resolvedExternalRef) {
@@ -1705,6 +1904,7 @@ export function AgentsWorkspace({
           setSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
         }
         setSelectedSessionId(targetSession.id);
+        setSelection(null);
       }
 
       if (matchedCwdWorktree && deliveryMode !== "attach") {
@@ -1715,7 +1915,18 @@ export function AgentsWorkspace({
         ));
       }
 
-      const targetSessionKey = deliveryMode === "attach"
+      let existingTaskConversation: LocalAgentSession | null = null;
+      if (useSessionList && taskId && effectiveTargetWorktree && source === "github-task") {
+        try {
+          existingTaskConversation = await findTaskLocalSession(sessionProjectRoot, taskId, targetSession.id, effectiveTargetWorktree);
+          if (existingTaskConversation) selectConversation(existingTaskConversation, true);
+        } catch (error) {
+          showToast(parseAgentError(error).message, "error");
+          onConsumePromptRequest?.(id);
+          return;
+        }
+      }
+      const targetSessionKey = existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}` : deliveryMode === "attach"
         ? `${targetRepoKey}:${sessionWorktreePathByKey[`${targetRepoKey}:${targetSession.id}`] ?? activeWorktreePath ?? ""}:${targetSession.id}`
         : `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
       const currentScopeSessionKey = `${targetRepoKey}:${activeWorktreePath ?? ""}:${targetSession.id}`;
@@ -1770,6 +1981,8 @@ export function AgentsWorkspace({
           session: targetSession,
           userMessage: prompt,
           worktreePathOverride: effectiveTargetWorktree,
+          conversation: existingTaskConversation,
+          taskMeta: { repoKey: targetRepoKey, taskId: taskId ?? null, taskRevision, interactionMode: interactionMode ?? "develop", externalRef: resolvedExternalRef },
           forceReadOnlySandbox: interactionMode === "review",
         });
         return;
@@ -1805,6 +2018,7 @@ export function AgentsWorkspace({
       onConsumePromptRequest?.(id);
     })();
   }, [
+    selectConversation, sessionProjectRoot, useSessionList,
     activeAvatar,
     activeGitHubTask,
     activeRepoTasks,
@@ -1832,18 +2046,18 @@ export function AgentsWorkspace({
     const { relativePath, line, column } = target;
     const absolute = relativePath.startsWith("/") || /^[a-z]:[\\/]/iu.test(relativePath);
     void codeNavigation
-      .resolve({ path: relativePath, absolute, line, column }, activeWorktreePath ?? undefined)
+      .resolve({ path: relativePath, absolute, line, column }, activeSessionWorktreePath ?? undefined)
       .then((resolved) => {
         if (resolved) {
           codeNavigation.open(resolved);
         }
       });
-  }, [activeWorktreePath, codeNavigation]);
+  }, [activeSessionWorktreePath, codeNavigation]);
 
   const handleRunCommandInTerminal = useCallback((command: string) => {
     if (!onRunInTerminal) return;
-    onRunInTerminal({ command, cwd: activeWorktreePath ?? undefined });
-  }, [activeWorktreePath, onRunInTerminal]);
+    onRunInTerminal({ command, cwd: activeSessionWorktreePath ?? undefined });
+  }, [activeSessionWorktreePath, onRunInTerminal]);
 
   const syncComposerHeight = useCallback(() => {
     const el = composerRef.current;
@@ -1979,6 +2193,7 @@ export function AgentsWorkspace({
   }
 
   async function handleChangeCapability(update: AgentCapabilityUpdate) {
+    if (!canEditConversationRuntime || (selectedLocalSession && selectedLocalSession.engine !== update.nativeTool)) return;
     await saveAgentRole({
       ...activeSession,
       mode: "native_agent",
@@ -2001,6 +2216,9 @@ export function AgentsWorkspace({
   }
 
   function handleSelectSession(sessionId: string) {
+    setActiveCompareRunId(null);
+    setCapabilityPickerOpen(false);
+    setSelection(null);
     setEditingRole(null);
     setSelectedSessionId(sessionId);
     setUnreadSessionIds((prev) => {
@@ -2011,9 +2229,52 @@ export function AgentsWorkspace({
     });
   }
 
+  async function continueConversation() {
+    if (!selectedLocalSession || remoteAiBlocked || historicalOnly) return;
+    const ticket = selectedLocalSession;
+    try {
+      await validateLocalSessionExecution(sessionProjectRoot, selectedLocalSession.localSessionId);
+      if (localCodexTarget && selectedLocalSession.source === "codex") await validateCodexSessionExecution(sessionProjectRoot, localCodexTarget);
+      if (ticket.localSessionId === currentConversation.current?.localSessionId) {
+        selectConversation(selectedLocalSession, true);
+        setComposerFocusTick(tick => tick + 1);
+      }
+    } catch (error) { showToast(parseAgentError(error).message, "error"); }
+  }
+
+  async function createConversation(role: AgentRoleRecord, cwd: string, task?: AgentTaskRecord) {
+    const engine = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
+    if (legacyEngines.data?.includes(engine)) { handleSelectSession(role.id); return null; }
+    const session = await saveLocalAgentSession(sessionProjectRoot, { source: "nodal", title: task?.title ?? t("agentsWorkspace.sessions.new"),
+      engine, roleId: role.id, cwd, worktreePath: cwd, taskId: task?.id, updatedAt: Date.now() });
+    selectConversation(session, true);
+    void conversations.reloadLocal();
+    return session;
+  }
+
+  async function workerProviderIds(taskId: string | null, path: string, scope: string) {
+    const ids: Record<string, string> = {};
+    if (!taskId) return ids;
+    await Promise.all(availableSpecialists.map(async role => {
+      const worker = await findTaskLocalSession(sessionProjectRoot, taskId, role.id, path);
+      const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
+      if (worker?.engine === tool && worker.providerSessionId) {
+        ids[`${scope}:${role.id}:${tool}`] = worker.providerSessionId;
+      }
+    }));
+    return ids;
+  }
+
+  async function handleStartTaskConversation(task: AgentTaskRecord, leadRole: AgentRoleRecord) {
+    if (!task.deviceWorktreePath || !useSessionList) return null;
+    const existing = await findTaskLocalSession(sessionProjectRoot, task.id, leadRole.id, task.deviceWorktreePath);
+    if (existing) { selectConversation(existing, true); return existing; }
+    return createConversation(leadRole, task.deviceWorktreePath, task);
+  }
+
   async function handleQuickCreateAgent(tool = defaultNativeTool) {
     if (!installedTools.includes(tool)) return;
-    const usedPortraitIds = effectiveSessions.map((session) => resolveAgentIdentity(session).portraitId);
+    const usedPortraitIds = allSessions.map((session) => resolveAgentIdentity(session).portraitId);
     const identity = randomizeAgentIdentity(activeAvatar, usedPortraitIds, { rareHiddenChance: 0.18 });
     const created = createSpecialistAgent({
       repoKey,
@@ -2109,21 +2370,13 @@ export function AgentsWorkspace({
       setEditingRole(null);
     }
     if (selectedSessionId === sessionId) {
-      setSelectedSessionId(LEAD_AGENT_ID);
+      handleSelectSession(LEAD_AGENT_ID);
     }
   }
 
   function openAgentPass(role: AgentRoleRecord) {
     setCapabilityPickerOpen(false);
-    if (role.id !== activeSession.id) {
-      setSelectedSessionId(role.id);
-      setUnreadSessionIds((prev) => {
-        if (!prev[role.id]) return prev;
-        const next = { ...prev };
-        delete next[role.id];
-        return next;
-      });
-    }
+    if (role.id !== activeSession.id) handleSelectSession(role.id);
     setEditingRole(role);
   }
 
@@ -2184,24 +2437,37 @@ export function AgentsWorkspace({
 
   async function executeStreamingTurn(params: {
     session: AgentRoleRecord;
+    conversation?: LocalAgentSession | null;
+    taskMeta?: SessionGitHubTaskMeta;
     userMessage: string;
     worktreePathOverride?: string | null;
     forceReadOnlySandbox?: boolean;
     orchestratorModeOverride?: OrchestratorMode;
     consumeComposerDraft?: boolean;
+    reviewHandoff?: boolean;
+    boundTask?: AgentTaskRecord;
     compareBaseCommit?: string;
+    compareRunId?: string;
   }) {
     const turnRuntime = resolveEffectiveAgentRuntime(params.session, workspaceDefaults, defaultNativeTool);
     if (!installedTools.includes(turnRuntime.tool)) return;
-    const effectiveWorktreePath = params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
+    const conversation = params.conversation !== undefined ? params.conversation
+      : params.consumeComposerDraft ? selectedLocalSession : null;
+    if (conversation?.source === "history" || (conversation && params.consumeComposerDraft && readonlyConversation)) return;
+    const effectiveWorktreePath = conversation ? conversation.cwd : params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
     if (!effectiveWorktreePath) return;
     if (remoteAiBlocked) {
       showToast(remoteAiBlockMessage, "error");
       return;
     }
     const cleanPrompt = params.userMessage.trim();
-    if (!cleanPrompt || liveTurnForSession(params.session.id)) return;
-    if (keptTerminals.some((entry) => entry.repoKey === repoKey && entry.sessionId === params.session.id)) {
+    const useIndex = useSessionList && !legacyEngines.data?.includes(turnRuntime.tool);
+    const liveId = conversation?.localSessionId ?? (useIndex ? crypto.randomUUID() : params.session.id);
+    const newDraftKey = useIndex && !conversation && params.consumeComposerDraft ? sessionScopeKey(params.session.id) : null;
+    if (newDraftKey && submittingDrafts.current.has(newDraftKey)) return;
+    if (!cleanPrompt || liveTurnForSession(liveId)) return;
+    if (keptTerminals.some((entry) => entry.repoKey === repoKey
+      && (conversation ? entry.localSessionId === liveId : !entry.localSessionId && entry.sessionId === params.session.id))) {
       const scopedKey = `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
       const activeScopedKey = sessionScopeKey(params.session.id);
       setDraftBySession((prev) => ({
@@ -2215,7 +2481,7 @@ export function AgentsWorkspace({
 
     // Auto-title a brand-new unnamed agent from its first message (Apple Notes style)
     let activeRole = params.session;
-    if (!params.compareBaseCommit && !activeRole.isLead && activeRole.label === t("agentsWorkspace.newAgentName")) {
+    if (!useIndex && !params.compareBaseCommit && !activeRole.isLead && activeRole.label === t("agentsWorkspace.newAgentName")) {
       const autoTitle = extractRosterSnippet(cleanPrompt, 20);
       if (autoTitle) {
         activeRole = { ...activeRole, label: autoTitle };
@@ -2230,19 +2496,19 @@ export function AgentsWorkspace({
     const isLeadOrchestrated = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID)
       && effectiveOrchestratorMode !== "direct";
     const mentionedSpecialists = isLeadOrchestrated
-      ? extractMentionedSpecialists(cleanPrompt, effectiveSessions)
+      ? extractMentionedSpecialists(cleanPrompt, availableTeam)
       : [];
     const mentionHint = mentionedSpecialists.length > 0
       ? `\n\n[Explicit target specialist(s) requested via @mention: ${mentionedSpecialists.map((m) => `${m.label} (id=${m.id})`).join(", ")}. You MUST dispatch to them via nodal_step_dispatch.]`
       : "";
-    const roleContext = params.compareBaseCommit && activeRole.mandate?.trim()
+    const roleContext = (params.compareBaseCommit || (useIndex && !isLeadOrchestrated && (!conversation || conversation.roleId))) && activeRole.mandate?.trim()
       ? `Agent role: ${activeRole.mandate.trim()}
 
 Task: `
       : "";
     const effectiveScopeKey = `${repoKey}:${effectiveWorktreePath}`;
-    const scopedSessionKey = `${effectiveScopeKey}:${params.session.id}`;
-    const activeScopedKey = sessionScopeKey(params.session.id);
+    const scopedSessionKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : `${effectiveScopeKey}:${params.session.id}`;
+    const activeScopedKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : sessionScopeKey(params.session.id);
     const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
     const submittedAttachments: AgentDraftAttachment[] = params.consumeComposerDraft && !params.compareBaseCommit
       ? (
@@ -2254,25 +2520,25 @@ Task: `
       )
       : [];
     const attachmentsSuffix = formatAttachmentsForPrompt(submittedAttachments);
-    const fullPrompt = roleContext + cleanPrompt + mentionHint + attachmentsSuffix + buildContextPromptSuffix({
-      changedPaths,
-      includeChanged: includeChangedSummary,
-      databaseContextMarkdown: compiledDbContext.markdown,
-      databaseSourceLabel: compiledDbContext.logicalDatabaseName,
-    });
-    const rawTurnGitHubMeta = githubTaskMetaBySession[scopedSessionKey]
+    const rawTurnGitHubMeta = params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
       ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
       ?? githubTaskMetaBySession[sessionScopeKey(params.session.id)]
       ?? githubTaskMetaBySessionRef.current[sessionScopeKey(params.session.id)]
       ?? null;
     const turnGitHubMeta = rawTurnGitHubMeta?.repoKey === repoKey ? rawTurnGitHubMeta : null;
+    const turnTaskId = conversation?.taskId ?? turnGitHubMeta?.taskId ?? null;
+    let turnTask = turnTaskId
+      ? [params.boundTask, selectedTask, ...activeRepoTasks].find(task => task?.id === turnTaskId)
+      : null;
+    // Model, terminal and Code may each be looking at a different checkout.
+    const sameCheckout = Boolean(activeWorktreePath && worktreePathKey(activeWorktreePath) === worktreePathKey(effectiveWorktreePath));
     const effectiveTurnTool = turnRuntime.tool;
     const turnEffortStops = getEffortStopsForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model);
     const effectiveReasoningEffort = clampEffortForSelection(turnRuntime.reasoningEffort, turnEffortStops);
     const effectiveFastMode = supportsFastForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model) && turnRuntime.fastMode;
     const continuingReadOnlyReview = !turnGitHubMeta && activeRole.externalRef?.kind === "pr"
       && latestRunBySessionId.get(activeRole.id)?.cliSandbox === "plan_readonly";
-    const effectiveCliSandbox = params.forceReadOnlySandbox || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
+    let effectiveCliSandbox = params.forceReadOnlySandbox || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
     const isLeadRole = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID);
@@ -2280,10 +2546,10 @@ Task: `
     const initialRun: GitHubLinkedAgentRunRecord = {
       id: runId,
       repoKey,
-      taskId: turnGitHubMeta?.taskId ?? null,
-      taskRevision: turnGitHubMeta?.taskRevision ?? null,
+      taskId: turnTaskId,
+      taskRevision: turnTask?.revision ?? turnGitHubMeta?.taskRevision ?? null,
       ...(effectiveExternalRef ? { externalRef: effectiveExternalRef } : {}),
-      roleId: activeRole.id,
+      roleId: conversation && !conversation.roleId ? "native-conversation" : activeRole.id,
       roleLabel: activeRole.label,
       mode: "native_agent",
       nativeTool: effectiveTurnTool,
@@ -2296,14 +2562,14 @@ Task: `
       fastMode: effectiveFastMode || undefined,
       cliSandbox: effectiveCliSandbox,
       endpointHost: null,
-      baseCommit: params.compareBaseCommit ?? baseCommit,
-      targetCommit,
-      worktreePath: effectiveWorktreePath,
+      baseCommit: params.compareBaseCommit ?? turnTask?.baseCommit ?? (sameCheckout ? baseCommit : null),
+      targetCommit: sameCheckout ? targetCommit : null,
+      worktreePath: conversation?.worktreePath ?? effectiveWorktreePath,
       attachedEvidenceSummaries: submittedAttachments.length > 0
         ? submittedAttachments.map((item) => ({ kind: item.kind, title: item.title }))
         : undefined,
       prompt: cleanPrompt,
-      contextSummary: compiledDbContext.summary,
+      contextSummary: params.reviewHandoff ? [] : compiledDbContext.summary,
       responseText: null,
       status: "running",
       errorCode: null,
@@ -2312,16 +2578,18 @@ Task: `
       completedAt: null,
     };
 
-    const sessionToolKey = `${scopedSessionKey}:${effectiveTurnTool}`;
+    const sessionToolKey = `${conversation ? activeScopedKey : scopedSessionKey}:${effectiveTurnTool}`;
+    if (newDraftKey) submittingDrafts.current.add(newDraftKey);
     const turnStartedAtMs = Date.now();
     if (isLeadRole) {
       activeLeadRunsRef.current.set(runId, {
+        projectRoot: useIndex ? sessionProjectRoot : undefined,
         runId,
         repoKey,
         worktreePath: effectiveWorktreePath,
-        leadSessionId: activeRole.id,
-        taskId: turnGitHubMeta?.taskId ?? null,
-        taskRevision: turnGitHubMeta?.taskRevision ?? null,
+        leadSessionId: liveId,
+        taskId: turnTaskId,
+        taskRevision: turnTask?.revision ?? turnGitHubMeta?.taskRevision ?? null,
         externalRef: turnGitHubMeta?.externalRef ?? null,
       });
     }
@@ -2355,7 +2623,7 @@ Task: `
       runId,
       repoKey,
       workspaceScopeKey: effectiveScopeKey,
-      sessionId: params.session.id,
+      sessionId: liveId, roleId: activeRole.id,
       sessionToolKey,
       tool: effectiveTurnTool,
       prompt: cleanPrompt,
@@ -2365,8 +2633,9 @@ Task: `
       startedAtMs: turnStartedAtMs,
     });
     setRuns((prev) => [...prev, initialRun]);
+    let waitingForCliResult = false;
     async function persistResult(run: AgentRunRecord) {
-      if (repoKeyRef.current === run.repoKey) {
+      if (repoKeyRef.current === repoKey) {
         setRuns((prev) => [...prev.filter((entry) => entry.id !== run.id), run]);
       }
       try {
@@ -2378,27 +2647,75 @@ Task: `
       }
     }
     try {
+      if (conversation?.taskId) {
+        turnTask = await findSessionTask(sessionProjectRoot, turnTask?.repoKey ?? repoKey, conversation.taskId, conversation.localSessionId);
+        if (!turnTask) throw new Error(t("taskEvidence.missingTask"));
+      }
+      if (turnTask) {
+        initialRun.repoKey = turnTask.repoKey;
+        initialRun.taskRevision = turnTask.revision ?? null;
+        initialRun.baseCommit = turnTask.baseCommit ?? null;
+        if (turnTask.interactionMode === "review") effectiveCliSandbox = initialRun.cliSandbox = "plan_readonly";
+        const lead = activeLeadRunsRef.current.get(runId);
+        if (lead) { lead.repoKey = turnTask.repoKey; lead.taskRevision = initialRun.taskRevision; }
+      }
+      const taskPath = turnTask?.deviceWorktreePath;
+      if (turnTask && (!taskPath || (worktreePathKey(taskPath) !== worktreePathKey(effectiveWorktreePath)
+        && worktreePathKey(taskPath) !== worktreePathKey(conversation?.worktreePath ?? "")))) {
+        throw new Error(t("taskEvidence.missingTree"));
+      }
+      const treeBefore = turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath) : null;
+      if (treeBefore?.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
+      if (treeBefore) {
+        initialRun.targetCommit = treeBefore.headCommit;
+        initialRun.diffFingerprint = treeBefore.fingerprint;
+        initialRun.isWorktreeSnapshot = treeBefore.dirtyFiles.length > 0;
+      }
+      if (useIndex) {
+        const input: LocalAgentSessionInput = {
+          localSessionId: liveId, engine: effectiveTurnTool, profile: conversation?.profile,
+          providerSessionId: conversation?.providerSessionId, source: conversation?.source === "codex" ? "codex" : "nodal",
+          title: conversation?.providerSessionId ? conversation.title : extractRosterSnippet(cleanPrompt, 80),
+          cwd: effectiveWorktreePath, worktreePath: conversation?.worktreePath ?? effectiveWorktreePath,
+          taskId: initialRun.taskId, roleId: conversation ? conversation.roleId : activeRole.id,
+          compareRunId: conversation?.compareRunId ?? params.compareRunId ?? repoCompareRuns.find(run => run.candidates.some(c => c.sessionId === activeRole.id))?.id,
+          repoKey: initialRun.repoKey, runId, updatedAt: turnStartedAtMs,
+        };
+        const saved = await saveLocalAgentSession(sessionProjectRoot, input);
+        input.localSessionId = saved.localSessionId;
+        runBindings.current.set(runId, { root: sessionProjectRoot, input });
+        if (!conversation && params.consumeComposerDraft && repoKeyRef.current === repoKey) selectConversation(saved, true);
+        await conversations.reloadLocal();
+      }
       await saveAgentRun(initialRun);
-
+      const contextPaths = treeBefore?.dirtyFiles ?? (sameCheckout ? changedPaths : []);
+      const taskContext = turnTask ? taskGoalPrompt(turnTask) : "";
+      const fullPrompt = params.reviewHandoff ? cleanPrompt : (taskContext && taskContext !== cleanPrompt ? taskContext + "\n\n" : "")
+        + roleContext + cleanPrompt + mentionHint + attachmentsSuffix + buildContextPromptSuffix({
+          changedPaths: contextPaths, includeChanged: includeChangedSummary,
+          databaseContextMarkdown: compiledDbContext.markdown, databaseSourceLabel: compiledDbContext.logicalDatabaseName,
+        });
       const orchestrationConfig = isLeadOrchestrated
         ? buildOrchestratorTurnConfig({
-          repoKey,
+          repoKey: initialRun.repoKey,
+          taskId: turnTaskId,
           leadSession: activeRole,
-          sessions: effectiveSessions,
+          leadConversationId: liveId,
+          sessions: availableTeam,
           nativeTools,
           defaultNativeTool,
           workspaceDefaults,
-          providerSessionIdBySession,
-          sessionScopeKey,
+          providerSessionIdBySession: useIndex ? await workerProviderIds(turnTaskId, effectiveWorktreePath, effectiveScopeKey) : providerSessionIdBySession,
+          sessionScopeKey: (id) => `${effectiveScopeKey}:${id}`,
           orchestratorMode: effectiveOrchestratorMode,
           autonomyLevel,
           preferCrossEngineReview: true,
-          contextFiles: includeChangedSummary ? changedPaths : [],
+          contextFiles: includeChangedSummary ? contextPaths : [],
         })
         : null;
 
-      const hasStaticDbContext = Boolean(compiledDbContext.markdown.trim() && snapshot?.sourceId);
-      const dynamicDbMcpEnabled = Boolean(allowDynamicDbTools && dbMcpAllowed && snapshot?.sourceId);
+      const hasStaticDbContext = !params.reviewHandoff && Boolean(compiledDbContext.markdown.trim() && snapshot?.sourceId);
+      const dynamicDbMcpEnabled = !params.reviewHandoff && Boolean(allowDynamicDbTools && dbMcpAllowed && snapshot?.sourceId);
       const attachedDatabaseSourceId = (hasStaticDbContext || dynamicDbMcpEnabled) && snapshot?.sourceId
         ? snapshot.sourceId
         : null;
@@ -2419,12 +2736,15 @@ Task: `
         ? await codeReview.changes(activeProject.id).catch(() => null)
         : null;
       const preChangeFingerprint = preChanges ? fingerprintChanges(preChanges.files) : null;
+      waitingForCliResult = true;
       const result = await runAgentCliTurn({
+        localSessionId: useIndex ? liveId : undefined,
         requestId,
         tool: effectiveTurnTool,
         worktreePath: effectiveWorktreePath,
         prompt: fullPrompt,
-        providerSessionId: providerSessionIdBySession[sessionToolKey] ?? null,
+        providerSessionId: useIndex ? conversation?.providerSessionId ?? null : providerSessionIdBySession[`${scopedSessionKey}:${effectiveTurnTool}`] ?? null,
+        nativeSession: conversation && (conversation.providerSessionId || conversation.taskId) ? { projectPath: sessionProjectRoot, localSessionId: conversation.localSessionId } : undefined,
         model: turnRuntime.model,
         reasoningEffort: effectiveReasoningEffort !== "default" ? effectiveReasoningEffort : null,
         fastMode: effectiveFastMode,
@@ -2435,7 +2755,7 @@ Task: `
         allowDynamicDbTools: dynamicDbMcpEnabled,
         allowFullSchemaDbMcp: dynamicDbMcpEnabled && allowFullSchemaDbMcp,
         selectedDbTableKeys: compiledDbContext.resolvedTableKeys,
-        enableBrowserMcp: enableBrowserMcp && !params.compareBaseCommit,
+        enableBrowserMcp: enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff,
         browserMcpMode,
         defaultPreviewUrl:
           filterPreviewPortsForWorktree(detectedPreviewPorts, effectiveWorktreePath).find(
@@ -2445,7 +2765,10 @@ Task: `
         browserRepoKey: repoKey || null,
         browserBinaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
       });
-      if (result.providerSessionId) {
+      waitingForCliResult = false;
+      if (result.providerSessionId && useIndex) {
+        await bindProvider(runId, result.providerSessionId);
+      } else if (result.providerSessionId) {
         setProviderSessionIdBySession((prev) => {
           const next = {
             ...prev,
@@ -2498,6 +2821,7 @@ Task: `
         showToast(message, "error");
         return;
       }
+      const treeAfter = turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath).catch(() => null) : null;
       const postChanges = canTrackWorktreeDiff && activeProject && codeReview
         ? await codeReview.changes(activeProject.id).catch(() => null)
         : null;
@@ -2513,7 +2837,9 @@ Task: `
         responseText: result.content,
         thinkingText: capturedThinking,
         toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
-        changedFilesSummary: postChangedFiles.length > 0 ? postChangedFiles : undefined,
+        targetCommit: treeAfter ? treeAfter.headCommit : initialRun.targetCommit,
+        diffFingerprint: turnTaskId ? treeAfter?.fingerprint ?? null : initialRun.diffFingerprint,
+        changedFilesSummary: treeAfter ? treeAfter.dirtyFiles.slice(0, 60) : postChangedFiles.length > 0 ? postChangedFiles : undefined,
         durationMs,
         completedAt: result.completedAt,
       });
@@ -2530,7 +2856,12 @@ Task: `
       const capturedThinking = (liveSnapshotOnErr?.thinkingText ?? "").trim() || null;
       const capturedTools = liveSnapshotOnErr?.toolsUsed ?? [];
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
-      const errorMessage = /conversation is open in another app|thread (?:is )?(?:already open|locked)/i.test(parsed.message)
+      const deliveryUnknown = waitingForCliResult && useIndex && /stream_failed|timeout|network|connection.*(lost|closed)|channel.*closed/i.test(String(error));
+      if (deliveryUnknown && conversation?.engine === "codex" && readerAvailable) {
+        await queryClient.invalidateQueries({ queryKey: sessionHistoryKey(conversation) });
+      }
+      const errorMessage = deliveryUnknown ? `${t("agentsWorkspace.sessions.uncertain")} ${parsed.message}`
+        : /conversation is open in another app|thread (?:is )?(?:already open|locked)/i.test(parsed.message)
         ? t("agentsWorkspace.progress.sessionLocked")
         : parsed.message;
       await persistResult({
@@ -2567,7 +2898,16 @@ Task: `
       showToast(errorMessage, "error");
     } finally {
       activeLeadRunsRef.current.delete(runId);
+      if (newDraftKey) submittingDrafts.current.delete(newDraftKey);
       turnsStore.getState().finishTurn(requestId);
+      if (useSessionList) {
+        void conversations.reloadLocal();
+        void queryClient.invalidateQueries({ queryKey: sessionRunsKey(sessionProjectRoot, liveId) });
+        if (conversation?.engine === "codex" && readerAvailable) {
+          void queryClient.invalidateQueries({ queryKey: sessionHistoryKey(conversation) });
+        }
+        runBindings.current.delete(runId);
+      }
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
       void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
       window.clearTimeout(scrollTimerRef.current);
@@ -2593,7 +2933,7 @@ Task: `
     }
     if (remoteAiBlocked) return remoteAiBlockMessage;
     const selectedAgents = new Map(request.agents.map((agent) => [agent.id, agent.overrides]));
-    const agents = compareAgents.filter((agent) => selectedAgents.has(agent.id));
+    const agents = availableSpecialists.filter((agent) => selectedAgents.has(agent.id));
     if (agents.length !== request.agents.length || agents.length < COMPARE_RUN_MIN_CANDIDATES
       || agents.length > COMPARE_RUN_MAX_CANDIDATES || !request.prompt.trim()) {
       return t("agentsWorkspace.compare.needAgents");
@@ -2699,6 +3039,7 @@ Task: `
           worktreePathOverride: slot.worktreePath,
           orchestratorModeOverride: "direct",
           compareBaseCommit: created.baseCommitSha,
+          compareRunId: runId,
         });
       }
     } catch (err) {
@@ -2713,6 +3054,25 @@ Task: `
       setLaunchingCompare(false);
     }
     return null;
+  }
+
+  async function openCompareCandidate(candidate: CompareCandidateSlot) {
+    if (!activeCompareRun || candidate.cleaned || compareDiffsByPath[candidate.worktreePath]?.exists === false) return;
+    if (!useSessionList) {
+      if (!candidate.agentId && effectiveSessions.some(role => role.id === candidate.sessionId)) {
+        setSessionWorktreePathByKey(prev => ({ ...prev, [`${repoKey}:${candidate.sessionId}`]: candidate.worktreePath }));
+        handleSelectSession(candidate.sessionId);
+      }
+      return;
+    }
+    try {
+      const rows = await listCompareCandidateSessions(sessionProjectRoot, activeCompareRun.id, candidate.sessionId);
+      const matches = rows.filter(row => row.engine === candidate.tool
+        && worktreePathKey(row.worktreePath ?? "") === worktreePathKey(candidate.worktreePath));
+      if (matches.length !== 1) throw new Error(t("taskEvidence.candidateUnavailable"));
+      const session = matches[0];
+      selectConversation(session, false);
+    } catch (err) { showToast(parseAgentError(err).message, "error"); }
   }
 
   const handleReviewCompareCandidateInCode = useCallback(async (candidate: CompareCandidateSlot) => {
@@ -2735,6 +3095,13 @@ Task: `
     }
   }, [activeProject, codeReview, onOpenCodeMode, queryClient, showToast, t]);
 
+  const markCleaned = useCallback((candidate: CompareCandidateSlot): CompareCandidateSlot => {
+    const diff = compareDiffsByPath[candidate.worktreePath];
+    if (!diff?.exists || diff.error) return { ...candidate, cleaned: true };
+    const { changedFiles, additions, deletions, headCommit, commitsAhead } = diff;
+    return { ...candidate, cleaned: true, lastDiff: { changedFiles, additions, deletions, headCommit, commitsAhead } };
+  }, [compareDiffsByPath]);
+
   const handleCleanCompareCandidate = useCallback(async (
     candidate: CompareCandidateSlot,
     force: boolean,
@@ -2750,11 +3117,12 @@ Task: `
       const updated: CompareRunRecord = {
         ...latestRun,
         candidates: latestRun.candidates.map((c) =>
-          c.id === candidate.id ? { ...c, cleaned: true } : c,
+          c.id === candidate.id ? markCleaned(c) : c,
         ),
         updatedAt: new Date().toISOString(),
       };
       await saveCompareRun(updated);
+      if (targetRepoKey !== repoKey) await linkedComparisons.refetch();
       if (repoKeyRef.current === targetRepoKey) {
         setCompareRuns((prev) =>
           prev.map((r) =>
@@ -2762,7 +3130,7 @@ Task: `
               ? {
                   ...r,
                   candidates: r.candidates.map((c) =>
-                    c.id === candidate.id ? { ...c, cleaned: true } : c,
+                    c.id === candidate.id ? markCleaned(c) : c,
                   ),
                   updatedAt: updated.updatedAt,
                 }
@@ -2777,7 +3145,7 @@ Task: `
       const parsed = parseAgentError(err);
       showToast(parsed.message, "error");
     }
-  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, showToast, t, worktreeHygieneQuery]);
+  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, linkedComparisons, markCleaned, repoKey, showToast, t, worktreeHygieneQuery]);
 
   const handleKeepWinnerAndCleanOthers = useCallback(async (winner: CompareCandidateSlot) => {
     if (!activeWorktreePath || !activeCompareRun) return;
@@ -2805,12 +3173,13 @@ Task: `
       ...latestRun,
       selectedWinnerId: winner.id,
       candidates: latestRun.candidates.map((c) =>
-        cleanedIds.has(c.id) ? { ...c, cleaned: true } : c,
+        cleanedIds.has(c.id) ? markCleaned(c) : c,
       ),
       updatedAt: new Date().toISOString(),
     };
     try {
       await saveCompareRun(updated);
+      if (targetRepoKey !== repoKey) await linkedComparisons.refetch();
       if (repoKeyRef.current === targetRepoKey) {
         setCompareRuns((prev) =>
           prev.map((r) =>
@@ -2819,7 +3188,7 @@ Task: `
                   ...r,
                   selectedWinnerId: winner.id,
                   candidates: r.candidates.map((c) =>
-                    cleanedIds.has(c.id) ? { ...c, cleaned: true } : c,
+                    cleanedIds.has(c.id) ? markCleaned(c) : c,
                   ),
                   updatedAt: updated.updatedAt,
                 }
@@ -2843,19 +3212,29 @@ Task: `
     }
     void worktreeHygieneQuery.refetch();
     void compareDiffsQuery.refetch();
-  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, showToast, t, worktreeHygieneQuery]);
+  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, linkedComparisons, markCleaned, repoKey, showToast, t, worktreeHygieneQuery]);
 
   async function handleResumeInterruptedPlan(planId: string) {
     try {
+      if (!leadSession) throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
       const prep = await prepareResumeAgentOrchestratorPlan(planId, false);
-      orchestrationStore.getState().hydrateRepoPlans(repoKey, [prep.plan]);
+      orchestrationStore.getState().hydrateRepoPlans(prep.plan.repoKey, [prep.plan]);
       if (prep.workspaceDrifted) {
         showToast(t("agentsWorkspace.orchestrator.resumeDriftNotice"), "ok");
       }
-      const leadSession = effectiveSessions.find((s) => s.isLead || s.id === LEAD_AGENT_ID) ?? activeSession;
-      handleSelectSession(leadSession.id);
+      const task = prep.plan.taskId ? await findSessionTask(sessionProjectRoot, prep.plan.repoKey, prep.plan.taskId,
+        selectedLocalSession?.taskId === prep.plan.taskId ? selectedLocalSession.localSessionId : undefined) : null;
+      if (prep.plan.taskId && !task) throw new Error(t("taskEvidence.missingTask"));
+      if (prep.plan.taskId && (!task?.deviceWorktreePath || worktreePathKey(task.deviceWorktreePath) !== worktreePathKey(prep.plan.worktreePath ?? ""))) {
+        throw new Error(t("taskEvidence.missingTree"));
+      }
+      const conversation = task ? await handleStartTaskConversation(task, leadSession) : null;
+      if (task && !conversation) return;
+      if (!conversation) handleSelectSession(leadSession.id);
       await executeStreamingTurn({
         session: leadSession,
+        conversation,
+        boundTask: task ?? undefined,
         userMessage: prep.checkpointPrompt,
         worktreePathOverride: prep.plan.worktreePath || resolveSessionWorktreePath(leadSession),
         orchestratorModeOverride: orchestratorMode === "direct" ? "orchestrate" : orchestratorMode,
@@ -2951,7 +3330,7 @@ Task: `
     handleQuickCreateAgent,
     executeStreamingTurn,
     stopLiveTurn,
-    effectiveSessions,
+    availableTeam,
     onSwitchToAgentsMode,
     onOpenWorktreeChanges,
   });
@@ -2962,7 +3341,7 @@ Task: `
       handleQuickCreateAgent,
       executeStreamingTurn,
       stopLiveTurn,
-      effectiveSessions,
+      availableTeam,
       onSwitchToAgentsMode,
       onOpenWorktreeChanges,
     };
@@ -2983,7 +3362,7 @@ Task: `
       },
       dispatchQuickPrompt: ({ roleId, prompt, switchToAgents }) => {
         const cur = presenceActionsRef.current;
-        const target = cur.effectiveSessions.find((s) => s.id === roleId) ?? cur.effectiveSessions[0];
+        const target = roleId ? cur.availableTeam.find((s) => s.id === roleId) : cur.availableTeam.find(s => s.isLead);
         if (!target) return;
         if (switchToAgents) {
           cur.handleSelectSession(target.id);
@@ -3015,12 +3394,12 @@ Task: `
     const activeTurnMap = new Map<string, LiveTurnStream>();
     for (const turn of Object.values(turnsStore.getState().byRequestId)) {
       if (turn.repoKey === repoKey) {
-        activeTurnMap.set(turn.sessionId, turn);
+        activeTurnMap.set(turn.roleId ?? turn.sessionId, turn);
       }
     }
 
     const pendingDecisions: AgentPresencePendingDecision[] = unresolvedDecisions.map((d) => {
-      const lead = effectiveSessions.find((s) => s.isLead || s.id === LEAD_AGENT_ID) ?? effectiveSessions[0];
+      const lead = allSessions.find(s => s.isLead);
       const leadAvatar = lead ? resolveAgentIdentity(lead) : PRESET_AVATAR_IDENTITIES.lead;
       return {
         decisionId: d.decisionId,
@@ -3035,7 +3414,7 @@ Task: `
     });
 
     const hasPendingLeadDecision = unresolvedDecisions.length > 0;
-    const rawMembers: AgentPresenceMember[] = effectiveSessions.map((session) => {
+    const rawMembers: AgentPresenceMember[] = availableTeam.map((session) => {
       const avatar = resolveAgentIdentity(session);
       const resolved = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
       const live = activeTurnMap.get(session.id);
@@ -3127,6 +3506,8 @@ Task: `
     activeSession.id,
     canOpenWorktreeChanges,
     defaultNativeTool,
+    allSessions,
+    availableTeam,
     effectiveSessions,
     modelCatalogs,
     presenceStore,
@@ -3151,7 +3532,7 @@ Task: `
   }, []);
 
   function buildForwardMenuActions(replyText: string): SchemaObjectMenuAction[] {
-    const otherAgents = effectiveSessions.filter((item) => item.id !== activeSession.id);
+    const otherAgents = availableTeam.filter((item) => item.id !== activeSession.id);
     const actions: SchemaObjectMenuAction[] = otherAgents.map((role) => {
       const avatar = resolveAgentIdentity(role);
       const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
@@ -3223,6 +3604,113 @@ Task: `
         ? prev.selectedOntologyIds.filter((v) => v !== id)
         : [...prev.selectedOntologyIds, id],
     }));
+  }
+
+  function renderRoleCard(session: AgentRoleRecord, expanded?: boolean, onClick?: () => void) {
+    const isSelected = session.id === activeSession.id && !activeCompareRunId;
+    const runtime = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
+    const tool = runtime.tool;
+    const model = formatModelDisplayName(modelCatalogs, tool, runtime.model) ?? t("agentsWorkspace.modelPicker.engineDefaultModel");
+    const liveRunning = liveRoles.has(session.id);
+    const isUnread = Boolean(unreadSessionIds[session.id]) && !isSelected;
+    const latestRun = latestRunBySessionId.get(session.id);
+    const avatar = resolveAgentIdentity(session);
+    const badge = liveRunning
+      ? "running"
+      : isUnread
+        ? "unread"
+        : latestRun?.status === "failed"
+          ? "error"
+          : (session.isLead || session.pinned)
+            ? "star"
+            : null;
+    const isMenuOpen = rosterMenu?.role.id === session.id;
+    const isPassOpen = editingRole?.id === session.id;
+    return (
+      <div
+        className="agents-workspace-roster-row"
+        data-selected={isSelected ? "true" : "false"}
+        data-unread={isUnread ? "true" : "false"}
+        data-menu-open={isMenuOpen ? "true" : "false"}
+        data-pass-open={isPassOpen ? "true" : "false"}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setRosterMenu({ role: session, x: event.clientX, y: event.clientY });
+        }}
+      >
+        <button
+          type="button"
+          role={expanded === undefined ? "tab" : undefined}
+          aria-selected={expanded === undefined ? isSelected : undefined}
+          aria-expanded={expanded}
+          className="agents-workspace-roster-btn"
+          onClick={onClick ?? (() => handleSelectSession(session.id))}
+          onDoubleClick={() => openAgentPass(session)}
+        >
+          {expanded !== undefined && <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />}
+          <span
+            className="agents-workspace-roster-avatar-hit"
+            onClick={(event) => {
+              if (!isSelected) return;
+              event.stopPropagation();
+              setCapabilityPickerOpen(false);
+              setEditingRole((current) => (current?.id === session.id ? null : session));
+            }}
+          >
+            <AgentAvatar
+              portraitId={avatar.portraitId}
+              size="md"
+              rollTick={rosterRollTickById[session.id]}
+              badge={badge}
+            />
+          </span>
+          <span className="agents-workspace-roster-content">
+            <span className="agents-workspace-roster-top">
+              <span className="agents-workspace-roster-title">{session.label}</span>
+              {agentWorktreeAlerts.has(session.id) && (
+                <span className="agents-worktree-roster-indicator"
+                  title={agentWorktreeAlerts.get(session.id)?.join(", ")}>
+                  <ActionIcon name="warning" />
+                  <span className="visually-hidden">{t("agentsWorkspace.worktreeNeedsInspection")}</span>
+                </span>
+              )}
+              <span className="agents-workspace-roster-tool">{NATIVE_TOOL_SHORT_LABELS[tool]}</span>
+            </span>
+            {expanded !== undefined ? <>
+              <span className="agents-workspace-roster-snippet" title={session.mandate}>{session.mandate || t("agentsWorkspace.sessions.noMandate")}</span>
+              <small className="agents-role-model" title={model}>{[session.isLead && t("agentsWorkspace.leadAgent"), model,
+                !installedTools.includes(tool) && t("agentsWorkspace.sessions.engineMissing")].filter(Boolean).join(" · ")}</small>
+            </> : (
+              <AgentRosterRowSnippet
+                role={session}
+                latestRun={latestRun}
+                repoKey={repoKey}
+                turnsStore={turnsStore}
+              />
+            )}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="agents-workspace-roster-pass-btn"
+          aria-label={`${t("agentsWorkspace.rosterViewPass")}: ${session.label}`}
+          aria-haspopup="dialog"
+          aria-expanded={isPassOpen}
+          data-active={isPassOpen ? "true" : "false"}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (isPassOpen) {
+              setEditingRole(null);
+            } else {
+              openAgentPass(session);
+            }
+          }}
+        >
+          <ActionIcon name="badge" />
+          <span>{t("agentsWorkspace.rosterPassPill")}</span>
+        </button>
+      </div>
+    );
   }
 
   const savedViews = semantics?.savedViews ?? [];
@@ -3354,107 +3842,42 @@ Task: `
               )}
 
               <div className="agents-workspace-sessions-body">
-                {filteredSessions.length === 0 ? (
+                {useSessionList ? (
+                  <ConversationList key={repoKey} root={sessionProjectRoot} excludedEngines={legacyEngines.data} roles={teamRoles}
+                    matchingRoles={new Set(filteredSessions.map(role => role.id))} renderRole={renderRoleCard}
+                    onOpenRole={role => { handleSelectSession(role.id); setViewMode("chat"); }}
+                    canCreate={role => {
+                      const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
+                      return Boolean(activeWorktreePath && installedTools.includes(tool) && !legacyEngines.data?.includes(tool));
+                    }}
+                    onCreate={role => { if (activeWorktreePath) void createConversation(role, activeWorktreePath)
+                      .catch(error => showToast(parseAgentError(error).message, "error")); }}
+                    sessions={sessionRows.filter(s => s.engine === "model_api" || !legacyEngines.data?.includes(s.engine))} comparisons={repoCompareRuns}
+                    currentPath={activeWorktreePath ?? ""} all={allWorktrees}
+                    currentBranch={changesQuery.data?.git?.worktrees?.find(w => w.current)?.branch}
+                    onScopeChange={all => { setAllWorktrees(all); setListLimit(50); }}
+                    search={rosterQuery} selectedId={selectedLocalSession?.localSessionId}
+                    selectedRoleId={selectedLocalSession ? selectedLocalSession.roleId ?? undefined : activeSession.id} compareId={activeCompareRunId}
+                    taskTitles={new Map(activeRepoTasks.map(task => [task.id, task.title]))}
+                    pendingTaskIds={new Set(repoOrchestration.decisions.flatMap(d => {
+                      const taskId = !d.resolved && d.planId && repoOrchestration.plansById[d.planId]?.taskId;
+                      return taskId ? [taskId] : [];
+                    }))}
+                    onSelect={session => selectConversation(session)}
+                    onCompare={id => { setActiveCompareRunId(id); setViewMode("chat"); }}
+                    refresh={() => { void conversations.reloadLocal(); if (readerAvailable) void conversations.refreshDiscovery().catch(err => showToast(parseAgentError(err).message, "error")); }}
+                    more={conversations.local.hasNextPage || conversations.discovery.hasNextPage && readerAvailable ? () => {
+                      if (conversations.local.hasNextPage) void conversations.local.fetchNextPage();
+                      if (readerAvailable && conversations.discovery.hasNextPage) void conversations.discovery.fetchNextPage();
+                    } : undefined}
+                    busy={conversations.local.isFetching || conversations.discovery.isFetching}
+                    error={[conversations.local.error, conversations.migration.error, conversations.discovery.error].filter(Boolean).map(String).join(" · ")}
+                    limit={listLimit} onExpand={() => setListLimit(limit => limit + 50)} />
+                ) : filteredSessions.length === 0 ? (
                   <p className="agents-workspace-roster-empty">{t("agentsWorkspace.rosterNoMatches")}</p>
                 ) : (
                   <ul className="agents-workspace-roster-list" role="tablist" aria-label={t("agentsWorkspace.rolePipeline")}>
-                    {filteredSessions.map((session) => {
-                      const isSelected = session.id === activeSession.id;
-                      const tool = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool).tool;
-                      const liveRunning = isLiveForSession(session.id);
-                      const isUnread = Boolean(unreadSessionIds[session.id]) && !isSelected;
-                      const latestRun = latestRunBySessionId.get(session.id);
-                      const avatar = resolveAgentIdentity(session);
-                      const badge = liveRunning
-                        ? "running"
-                        : isUnread
-                          ? "unread"
-                          : latestRun?.status === "failed"
-                            ? "error"
-                            : (session.isLead || session.pinned)
-                              ? "star"
-                              : null;
-                      const isMenuOpen = rosterMenu?.role.id === session.id;
-                      const isPassOpen = editingRole?.id === session.id;
-                      return (
-                        <li
-                          key={session.id}
-                          className="agents-workspace-roster-row"
-                          data-selected={isSelected ? "true" : "false"}
-                          data-unread={isUnread ? "true" : "false"}
-                          data-menu-open={isMenuOpen ? "true" : "false"}
-                          data-pass-open={isPassOpen ? "true" : "false"}
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            setRosterMenu({ role: session, x: event.clientX, y: event.clientY });
-                          }}
-                        >
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={isSelected}
-                            className="agents-workspace-roster-btn"
-                            onClick={() => handleSelectSession(session.id)}
-                            onDoubleClick={() => openAgentPass(session)}
-                          >
-                            <span
-                              className="agents-workspace-roster-avatar-hit"
-                              onClick={(event) => {
-                                if (!isSelected) return;
-                                event.stopPropagation();
-                                setCapabilityPickerOpen(false);
-                                setEditingRole((current) => (current?.id === session.id ? null : session));
-                              }}
-                            >
-                              <AgentAvatar
-                                portraitId={avatar.portraitId}
-                                size="md"
-                                rollTick={rosterRollTickById[session.id]}
-                                badge={badge}
-                              />
-                            </span>
-                            <span className="agents-workspace-roster-content">
-                              <span className="agents-workspace-roster-top">
-                                <span className="agents-workspace-roster-title">{session.label}</span>
-                                {agentWorktreeAlerts.has(session.id) && (
-                                  <span className="agents-worktree-roster-indicator"
-                                    title={agentWorktreeAlerts.get(session.id)?.join(", ")}>
-                                    <ActionIcon name="warning" />
-                                    <span className="visually-hidden">{t("agentsWorkspace.worktreeNeedsInspection")}</span>
-                                  </span>
-                                )}
-                                <span className="agents-workspace-roster-tool">{NATIVE_TOOL_SHORT_LABELS[tool]}</span>
-                              </span>
-                              <AgentRosterRowSnippet
-                                role={session}
-                                latestRun={latestRun}
-                                repoKey={repoKey}
-                                turnsStore={turnsStore}
-                              />
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            className="agents-workspace-roster-pass-btn"
-                            aria-label={`${t("agentsWorkspace.rosterViewPass")}: ${session.label}`}
-                            aria-haspopup="dialog"
-                            aria-expanded={isPassOpen}
-                            data-active={isPassOpen ? "true" : "false"}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              if (isPassOpen) {
-                                setEditingRole(null);
-                              } else {
-                                openAgentPass(session);
-                              }
-                            }}
-                          >
-                            <ActionIcon name="badge" />
-                            <span>{t("agentsWorkspace.rosterPassPill")}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
+                    {filteredSessions.map(role => <li key={role.id}>{renderRoleCard(role)}</li>)}
                   </ul>
                 )}
               </div>
@@ -3484,7 +3907,8 @@ Task: `
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
-            {hasActiveAgent && <button
+            {selectedLocalSession && <strong>{selectedLocalSession.title}</strong>}
+            {hasActiveAgent && !selectedLocalSession && <button
               type="button"
               className="agents-workspace-identity-trigger"
               aria-label={`${t("agentsWorkspace.rosterEditAgent")}: ${activeSession.label}`}
@@ -3528,6 +3952,7 @@ Task: `
                 refreshingTool={refreshingModelTool}
                 onRefreshModels={(toolId) => void handleRefreshModelCatalog(toolId)}
                 onRedetectTools={() => void redetectTools()}
+                disabled={!canEditConversationRuntime}
                 onChange={(update) => void handleChangeCapability(update)}
                 placement="down"
               />
@@ -3564,7 +3989,7 @@ Task: `
 
         {/* Session Canvas */}
         <div className="agents-workspace-session-canvas">
-          {editingRole && effectiveSessions.some((session) => session.id === editingRole.id) && (
+          {editingRole && allSessions.some((session) => session.id === editingRole.id) && (
             <AgentProfileSheet
               key={editingRole.id}
               role={editingRole}
@@ -3584,7 +4009,7 @@ Task: `
               baseCommit={targetCommit}
               baseBranch={changesQuery.data?.git?.branch ?? null}
               bootstrapConfig={worktreeBootstrapQuery.data ?? null}
-              agents={compareAgents.map((agent) => {
+              agents={availableSpecialists.map((agent) => {
                 const runtime = resolveEffectiveAgentRuntime(agent, workspaceDefaults, defaultNativeTool);
                 return {
                   id: agent.id,
@@ -3610,7 +4035,7 @@ Task: `
               onChangeTarget={setMissionReader}
               onDismiss={() => setMissionReader(null)}
               plan={activePlan}
-              delegations={repoOrchestration.delegations}
+              delegations={missionDelegations}
               sessions={effectiveSessions}
               toolLabels={NATIVE_TOOL_LABELS}
               pendingPlanApproval={pendingPlanApproval}
@@ -3690,13 +4115,13 @@ Task: `
                       </div>
                     ) : (
                       <Button size="small" disabled={!terminal || !activeSessionWorktreePath || remoteAiBlocked
-                        || keptTerminals.length >= MAX_KEPT_TERMINALS} onClick={openInteractiveTerminal}>
+                        || keptTerminals.length >= MAX_KEPT_TERMINALS} onClick={() => void openInteractiveTerminal()}>
                         {t("agentsWorkspace.progress.openInteractive")}
                       </Button>
                     )}
                   </div>
                 )}
-                <ActiveAgentRunProgress store={turnsStore} repoKey={repoKey} sessionId={activeSession.id} toolLabels={NATIVE_TOOL_LABELS} />
+                <ActiveAgentRunProgress store={turnsStore} repoKey={repoKey} sessionId={activeConversationId} toolLabels={NATIVE_TOOL_LABELS} />
                 {viewMode === "chat" && activeCompareRun && (
                   <AgentComparePanel
                     key={activeCompareRun.id}
@@ -3708,14 +4133,16 @@ Task: `
                     liveTurnsBySessionId={Object.fromEntries(
                       activeCompareRun.candidates.map((cand) => [
                         cand.sessionId,
-                        liveTurnForSession(cand.sessionId) ?? undefined,
+                        Object.values(turnsStore.getState().byRequestId).find(turn => turn.repoKey === repoKey &&
+                          (turn.sessionId === cand.sessionId || turn.roleId === cand.sessionId)),
                       ]),
                     )}
-                    latestRunBySessionId={latestRunBySessionId}
+                    latestRunBySessionId={compareResultsByRole}
                     toolLabels={NATIVE_TOOL_LABELS}
                     refreshingDiff={compareDiffsQuery.isFetching}
                     onRefreshDiff={() => { void compareDiffsQuery.refetch(); }}
-                    onSelectSession={(sessionId) => handleSelectSession(sessionId)}
+                    indexedCandidates={useSessionList}
+                    onSelectSession={candidate => void openCompareCandidate(candidate)}
                     onCopy={(text) => handleCopy(text)}
                     onStopCandidate={(requestId) => void stopLiveTurn(requestId)}
                     onReviewInCode={
@@ -3736,7 +4163,37 @@ Task: `
                 <div ref={chatStreamRef} className="agents-chat-stream">
                     <div className="agents-chat-stream-body">
                       <div className="agents-chat-stream-inner">
-                        {sessionRuns.length === 0 && !isLiveActiveSession ? (
+                        {selectedLocalSession && <section className="agents-conversation-preview" aria-label={t("agentsWorkspace.sessions.title")}>
+                          {readonlyConversation && <strong>{t("agentsWorkspace.sessions.preview")}</strong>}
+                          <small>{[selectedLocalSession.branch, selectedLocalSession.cwd,
+                            selectedLocalSession.updatedAt > 0 && new Date(selectedLocalSession.updatedAt).toLocaleString(locale)].filter(Boolean).join(" · ")}</small>
+                          {nativeHistory.hasNextPage && readerAvailable && <Button size="small" onClick={() => void nativeHistory.fetchNextPage()}>
+                            {t("agentsWorkspace.sessions.earlier")}</Button>}
+                          {nativeHistory.resumeBookmark && readerAvailable && <Button size="small" onClick={nativeHistory.resumeBookmark}>
+                            {t("agentsWorkspace.sessions.lastPosition")}</Button>}
+                          {linkedHistory.hasNextPage && !localHistoryItems.size && <Button size="small" onClick={() => void linkedHistory.fetchNextPage()}>
+                            {t("agentsWorkspace.sessions.earlier")}</Button>}
+                          {[...localHistoryItems].map(([key, item]) => <article key={key} className="agents-native-message" data-role={item.role}>
+                            <strong>{item.role === "user" ? t("agentsWorkspace.sessions.user") : "Codex"}</strong>
+                            <div>{item.text}</div>
+                          </article>)}
+                          {historicalOnly && <p>{t("agentsWorkspace.sessions.historyReason")}</p>}
+                          {selectedLocalSession.providerSessionId && (selectedLocalSession.engine !== "codex" || !readerAvailable || nativeHistory.isError) && <p role="status">
+                            {t(localHistoryItems.size || sessionRuns.length ? "agentsWorkspace.sessions.partial" : "agentsWorkspace.sessions.summary")}
+                            {nativeHistory.error && ` ${parseAgentError(nativeHistory.error).message}`}
+                          </p>}
+                          <div className="agents-conversation-actions">
+                            {localCodexTarget && readerAvailable && <Button size="small" disabled={nativeHistory.isFetching}
+                              onClick={() => void nativeHistory.refreshLatest()}>{t("agentsWorkspace.sessions.refresh")}</Button>}
+                            {readonlyConversation && !historicalOnly && <Button size="small" variant="primary"
+                              disabled={remoteAiBlocked || selectedLocalSession.engine === "model_api" || !installedTools.includes(selectedLocalSession.engine)}
+                              onClick={() => void continueConversation()}>{t("agentsWorkspace.sessions.resume")}</Button>}
+                            {!historicalOnly && selectedLocalSession.providerSessionId && selectedLocalSession.engine !== "model_api" && <Button size="small" variant="ghost"
+                              onClick={() => { if (selectedLocalSession.engine !== "model_api") handleCopy(buildInteractiveCliCommand(selectedLocalSession.engine, selectedLocalSession.providerSessionId)); }}>
+                              {t("agentsWorkspace.sessions.copy")}</Button>}
+                          </div>
+                        </section>}
+                        {!selectedLocalSession && sessionRuns.length === 0 && !isLiveActiveSession ? (
                           terminalPreview ? null :
                         <div className="agents-chat-hero">
                           <button
@@ -3814,12 +4271,20 @@ Task: `
                         </div>
                       ) : (
                         <div className="agents-chat-messages">
-                          {sessionRuns.map((run) => (
+                          {localHistoryItems.size > 0 && sessionRuns.some(run => run.status === "completed") && <div className="agents-conversation-source">
+                            <strong>{t("agentsWorkspace.sessions.records")}</strong>
+                            {sessionRuns.filter(run => run.status === "completed").map(run => <button key={run.id} type="button"
+                              aria-expanded={expandedRunRecord === run.id}
+                              onClick={() => setExpandedRunRecord(current => current === run.id ? null : run.id)}>
+                              {run.roleLabel} · {new Date(run.startedAt).toLocaleString(locale)}
+                            </button>)}
+                          </div>}
+                          {sessionRuns.filter(run => !localHistoryItems.size || run.status !== "completed" || run.id === expandedRunRecord).map((run) => (
                             <AgentTurnBubble
                               key={run.id}
                               run={run}
                               repoKey={repoKey}
-                              sessionId={activeSession.id}
+                              sessionId={activeConversationId}
                               turnsStore={turnsStore}
                               knownTables={knownTables}
                               activeWorktreePath={activeWorktreePath}
@@ -3855,7 +4320,7 @@ Task: `
                           {isLeadActiveSession && (
                             <OrchestratorChatStrip
                               plan={activePlan}
-                              delegations={repoOrchestration.delegations}
+                              delegations={missionDelegations}
                               sessions={effectiveSessions}
                               toolLabels={NATIVE_TOOL_LABELS}
                               verdict={activeVerdict}
@@ -3871,7 +4336,7 @@ Task: `
                     </div>
 
                     {/* Docked Apple Composer (shares scroll container width for exact edge alignment) */}
-                    <div className="agents-chat-composer-wrap" hidden={viewMode !== "chat"}>
+                    <div className="agents-chat-composer-wrap" hidden={viewMode !== "chat" || Boolean(readonlyConversation)}>
                       <OrchestratorDecisionDock
                         plan={activePlan}
                         toolLabels={NATIVE_TOOL_LABELS}
@@ -4167,7 +4632,8 @@ Task: `
                             refreshingTool={refreshingModelTool}
                             onRefreshModels={(toolId) => void handleRefreshModelCatalog(toolId)}
                             onRedetectTools={() => void redetectTools()}
-                            onChange={(update) => void handleChangeCapability(update)}
+                            disabled={!canEditConversationRuntime}
+                onChange={(update) => void handleChangeCapability(update)}
                             placement="up"
                           />
                           {isLeadActiveSession && (
@@ -4299,13 +4765,19 @@ Task: `
                     settings={terminalSettings}
                     colorMode={colorMode}
                     codeNavigation={codeNavigation}
-                    providerSessionId={providerSessionIdBySession[entry.sessionToolKey] ?? null}
+                    providerSessionId={entry.localSessionId ? entry.providerId : providerSessionIdBySession[entry.sessionToolKey] ?? null}
+                    nativeSession={entry.nativeSession}
+                    localSessionId={entry.localSessionId}
                     runtime={entry.runtime}
                     pendingInject={injectBySession[entry.sessionKey] ?? null}
                     canInjectContext={Boolean(compiledContextPayload)}
                     onInjectContext={handleInjectIntoTerminal}
                     onStatusChange={(status) => {
                       if (status !== "starting") void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+                      if (status === "exited") {
+                        setKeptTerminals(prev => prev.filter(current => current.key !== entry.key));
+                        if (isActiveTerminal) switchViewMode("chat");
+                      }
                     }}
                     onClose={() => {
                       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
@@ -4343,6 +4815,68 @@ Task: `
           />
           <AgentRightInspector
             id={contextDockId ?? "agents-context-dock"}
+            sessionSource={selectedLocalSession && <div className="agents-conversation-source">
+              <strong>{selectedLocalSession.engine === "model_api" ? "API" : NATIVE_TOOL_LABELS[selectedLocalSession.engine]}
+                {" · "}{t(`agentsWorkspace.sessions.source.${selectedLocalSession.source}`)}</strong>
+              <small>{selectedLocalSession.worktreePath ?? t("agentsWorkspace.sessions.history")}</small>
+              <div className="agents-conversation-actions">
+                {selectedLocalSession.worktreePath && onOpenWorktreeChanges && <Button size="small" variant="ghost"
+                  onClick={() => onOpenWorktreeChanges(selectedLocalSession.worktreePath!, "local")}>{t("agentsWorkspace.sessions.code")}</Button>}
+                {terminal && !historicalOnly && selectedLocalSession.engine !== "model_api" && <Button size="small" variant="ghost"
+                  disabled={remoteAiBlocked || !installedTools.includes(selectedLocalSession.engine)}
+                  onClick={() => { switchViewMode("terminal"); void openInteractiveTerminal(); }}>{t("agentsWorkspace.sessions.terminal")}</Button>}
+              </div>
+            </div>}
+            taskMission={useSessionList && activeProject && activeProject.git !== "folder" ? (
+              <>{leadSession && <TaskMission key={repoKey} repoKey={repoKey} projectId={activeProject.id} projectRoot={sessionProjectRoot}
+                worktrees={changesQuery.data?.git?.worktrees ?? []} runs={runs}
+                sessionTaskId={selectedLocalSession?.taskId} onOpenChanges={onOpenWorktreeChanges}
+                onOpenSession={session => selectConversation(session)}
+                onStart={async (task) => {
+                  const role = task.externalRef
+                    ? effectiveSessions.find((item) => item.id === githubTaskSessionId(task.externalRef!)) ?? leadSession
+                    : leadSession;
+                  const conversation = await handleStartTaskConversation(task, role);
+                  if (!conversation) throw new Error(t("taskEvidence.missingTree"));
+                  if (!conversation.providerSessionId) {
+                    const draftKey = `${repoKey}:session:${conversation.localSessionId}`;
+                    setDraftBySession((prev) => ({ ...prev, [draftKey]: prev[draftKey] || taskGoalPrompt(task) }));
+                  }
+                  switchViewMode("chat");
+                  setComposerFocusTick((tick) => tick + 1);
+                }} />}
+              {selectedLocalSession?.cwd && selectedLocalSession.worktreePath && selectedLocalSession.source !== "history"
+                && selectedLocalSession.engine !== "model_api" && (!selectedLocalSession.taskId || selectedTask) && !remoteAiBlocked && (
+                <TaskReviewHandoff key={selectedLocalSession.localSessionId}
+                  repoKey={repoKey} title={selectedLocalSession.title} path={selectedLocalSession.worktreePath}
+                  task={selectedTask ?? undefined}
+                  sourceSummary={Array.from(localHistoryItems.values()).reverse().find(item => item.role === "assistant")?.text
+                    ?? [...sessionRuns].reverse().find(run => run.responseText)?.responseText ?? ""}
+                  engines={installedTools.filter((engine): engine is "codex" | "claude_code" =>
+                    (engine === "codex" || engine === "claude_code") && engine !== selectedLocalSession.engine)}
+                  onReview={async (task, engine, prompt) => {
+                    if (!selectedLocalSession.taskId) {
+                      await saveLocalAgentSession(sessionProjectRoot, {
+                        ...selectedLocalSession, cwd: selectedLocalSession.cwd!, worktreePath: selectedLocalSession.worktreePath!,
+                        engine: selectedLocalSession.engine, source: selectedLocalSession.source === "codex" ? "codex" : "nodal",
+                        taskId: task.id, updatedAt: Date.now(),
+                      });
+                    }
+                    let reviewer = effectiveSessions.find(role => role.presetKey === "reviewer" && !role.externalRef
+                      && role.runtime?.cliSandbox === "plan_readonly"
+                      && resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool === engine);
+                    if (!reviewer) {
+                      reviewer = createSpecialistAgent({ repoKey, label: `${NATIVE_TOOL_LABELS[engine]} · ${t("taskEvidence.reviewer")}`,
+                        presetKey: "reviewer", nativeTool: engine, runtime: { useWorkspaceDefault: false, cliSandbox: "plan_readonly" } });
+                      await saveAgentRole(reviewer);
+                    }
+                    const conversation = await handleStartTaskConversation(task, reviewer);
+                    if (!conversation) throw new Error(t("taskEvidence.missingTree"));
+                    await executeStreamingTurn({ session: reviewer, conversation, boundTask: task, userMessage: prompt,
+                      forceReadOnlySandbox: true, orchestratorModeOverride: "direct", reviewHandoff: true });
+                  }} />
+              )}</>
+            ) : undefined}
             width={dockWidth}
             activeTab={inspectorTab}
             onActiveTabChange={setInspectorTab}
@@ -4356,7 +4890,7 @@ Task: `
             sessions={effectiveSessions}
             toolLabels={NATIVE_TOOL_LABELS}
             activePlan={activePlan}
-            delegations={repoOrchestration.delegations}
+            delegations={missionDelegations}
             pendingPlanApproval={pendingPlanApproval}
             humanQuestions={humanQuestions}
             activeVerdict={activeVerdict}
@@ -4379,10 +4913,10 @@ Task: `
             onAllowDynamicDbToolsChange={setAllowDynamicDbTools}
             onAllowFullSchemaDbMcpChange={setAllowFullSchemaDbMcp}
             projectName={projectName}
-            worktreePath={activeWorktreePath}
-            branchName={changesQuery.data?.git?.branch ?? null}
-            targetCommit={targetCommit}
-            changedFiles={changesQuery.data?.files ?? []}
+            worktreePath={selectedLocalSession?.worktreePath ?? activeSessionWorktreePath}
+            branchName={sessionGitWorktree?.branch ?? selectedLocalSession?.branch ?? null}
+            targetCommit={sessionGitWorktree?.head ?? (displayedWorktreePath === activeWorktreePath ? targetCommit : null)}
+            changedFiles={displayedWorktreePath === activeWorktreePath ? changesQuery.data?.files ?? [] : []}
             includeChangedSummary={includeChangedSummary}
             onIncludeChangedSummaryChange={setIncludeChangedSummary}
             artifacts={sessionArtifacts}
@@ -4455,21 +4989,12 @@ Task: `
       )}
 
       {createAgentMenuAnchor && installedTools.length > 0 && (
-        <SchemaObjectMenu
-          anchor={createAgentMenuAnchor}
-          align="end"
-          name={t("agentsWorkspace.addAgent")}
-          showName={false}
-          actions={installedTools.map((toolId) => ({
-            label: NATIVE_TOOL_LABELS[toolId],
-            leading: <AgentEngineBrandIcon tool={toolId} />,
-            run: () => {
-              setCreateAgentMenuAnchor(null);
-              void handleQuickCreateAgent(toolId);
-            },
-          }))}
+        <SchemaObjectMenu anchor={createAgentMenuAnchor} align="end" name={t("agentsWorkspace.addAgent")} showName={false}
           onClose={() => setCreateAgentMenuAnchor(null)}
-        />
+          actions={installedTools.map(tool => ({
+            label: NATIVE_TOOL_LABELS[tool], leading: <AgentEngineBrandIcon tool={tool} />,
+            run: () => { setCreateAgentMenuAnchor(null); void handleQuickCreateAgent(tool).catch(err => showToast(parseAgentError(err).message, "error")); },
+          }))} />
       )}
 
       {forwardMenu && (

@@ -73,6 +73,8 @@ export function AgentSessionTerminal({
   codeNavigation,
   pendingInject,
   providerSessionId = null,
+  nativeSession,
+  localSessionId,
   runtime = null,
   canInjectContext = false,
   onInjectContext,
@@ -92,6 +94,8 @@ export function AgentSessionTerminal({
   codeNavigation?: TerminalCodeNavigation;
   pendingInject?: PendingTerminalInject | null;
   providerSessionId?: string | null;
+  nativeSession?: import("../../platform/agent-cli-driver").NativeSessionExecution;
+  localSessionId?: string;
   runtime?: InteractiveCliRuntimeOptions | null;
   canInjectContext?: boolean;
   onInjectContext?: () => void;
@@ -119,13 +123,17 @@ export function AgentSessionTerminal({
   const codeNavRef = useRef(codeNavigation);
   const statusCallbackRef = useRef(onStatusChange);
   const providerSessionIdRef = useRef(providerSessionId);
+  const nativeSessionRef = useRef(nativeSession);
+  const localSessionIdRef = useRef(localSessionId);
 
   useEffect(() => {
     settingsRef.current = settings;
     codeNavRef.current = codeNavigation;
     statusCallbackRef.current = onStatusChange;
     providerSessionIdRef.current = providerSessionId;
-  }, [codeNavigation, onStatusChange, providerSessionId, settings]);
+    nativeSessionRef.current = nativeSession;
+    localSessionIdRef.current = localSessionId;
+  }, [codeNavigation, localSessionId, nativeSession, onStatusChange, providerSessionId, settings]);
 
   const [restartToken, setRestartToken] = useState(0);
   const [closing, setClosing] = useState(false);
@@ -461,9 +469,12 @@ export function AgentSessionTerminal({
       statusCallbackRef.current?.("starting");
       try {
         const launchCommand = buildInteractiveCliCommand(tool, providerSessionIdRef.current, runtimeRef.current);
+        let stoppedDuringSpawn = false;
         const result = await terminalApi.spawn(
           {
             cwd,
+            agent: { tool, localSessionId: localSessionIdRef.current, providerSessionId: providerSessionIdRef.current,
+              nativeSession: nativeSessionRef.current, runtime: runtimeRef.current ?? undefined },
             cols: Math.max(40, term.cols || 100),
             rows: Math.max(12, term.rows || 28),
             shell: initialSettings.defaultShell || undefined,
@@ -480,10 +491,12 @@ export function AgentSessionTerminal({
                 queueAck(bytes.length);
               });
             } else if (event.kind === "exit") {
+              stoppedDuringSpawn = true;
               sessionIdRef.current = null;
               setStatus("exited");
               statusCallbackRef.current?.("exited");
             } else if (event.kind === "error") {
+              stoppedDuringSpawn = true;
               setErrorMessage(event.message);
               setStatus("error");
               statusCallbackRef.current?.("error");
@@ -494,12 +507,17 @@ export function AgentSessionTerminal({
           void terminalApi.kill(result.sessionId).catch(() => undefined);
           return;
         }
+        if (stoppedDuringSpawn) {
+          void terminalApi.kill(result.sessionId).catch(() => undefined);
+          return;
+        }
         sessionIdRef.current = result.sessionId;
         if (pendingAckBytes > 0) flushPendingAck();
         setStatus("running");
         statusCallbackRef.current?.("running");
         safeFit();
-        // Auto-launch the selected CLI coding agent inside the session (resuming the shared chat session when available).
+        if (result.agentStarted) return;
+        // Shell-backed terminals receive their launch command after the prompt is ready.
         window.setTimeout(() => {
           if (disposed || sessionIdRef.current !== result.sessionId) return;
           inputWriter.write(`${launchCommand}\r`);

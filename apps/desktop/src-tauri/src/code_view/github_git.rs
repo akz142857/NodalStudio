@@ -152,15 +152,6 @@ pub(crate) struct GitSyncResult {
     pub output: String,
 }
 
-/// Output metadata from committing changes in the active workspace.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GitCommitResult {
-    pub commit_sha: String,
-    pub branch: Option<String>,
-    pub summary: String,
-}
-
 /// Output metadata from switching or creating a local Git branch.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1305,24 +1296,34 @@ pub(crate) async fn code_review_create_managed_worktree(
     app: AppHandle,
     project_id: String,
     input: CreateManagedWorktreeInput,
+    authorize_created_checkout: Option<bool>,
     state: State<'_, ReviewState>,
 ) -> Result<ManagedWorktreeResult, String> {
-    drop(app);
     #[cfg(feature = "mac-app-store")]
     {
-        drop((project_id, input, state));
+        drop((app, project_id, input, state, authorize_created_checkout));
         Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
         let project = resolve_active_project(&state, &project_id)?;
-        tokio::task::spawn_blocking(move || {
+        let originating_project = Arc::clone(&project);
+        let result = tokio::task::spawn_blocking(move || {
             let directory = project.directory()?;
             let repo = open_git(&directory, &project.root)?;
             create_managed_worktree_in_repo(&repo, &input)
         })
         .await
-        .map_err(|_| UNAVAILABLE.to_owned())?
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+        if authorize_created_checkout == Some(true) {
+            super::review::register_created_task_checkout(
+                app,
+                originating_project,
+                PathBuf::from(&result.path),
+            )
+            .await?;
+        }
+        Ok(result)
     }
 }
 
@@ -2662,105 +2663,6 @@ fn ensure_branch_not_checked_out_in_other_worktree(
     Ok(())
 }
 
-fn commit_workspace_in_repo(
-    repo: &git2::Repository,
-    message: &str,
-    stage_all: bool,
-) -> Result<GitCommitResult, String> {
-    let trimmed = message.trim();
-    if trimmed.is_empty() {
-        return Err("git_commit_message_empty::Enter a commit message".to_owned());
-    }
-    if trimmed.chars().count() > 4096 {
-        return Err("git_commit_message_too_long::Commit message is too long".to_owned());
-    }
-    if repo.state() != git2::RepositoryState::Clean {
-        return Err(
-            "git_repo_state_dirty::Finish or abort the active merge/rebase in Terminal before committing."
-                .to_owned(),
-        );
-    }
-    let mut index = repo
-        .index()
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    index
-        .read(true)
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    if index.has_conflicts() {
-        return Err("git_index_conflicts::Resolve merge conflicts before committing.".to_owned());
-    }
-    let sig = repo.signature().map_err(|_| {
-        "git_identity_missing::Configure git user.name and user.email before committing".to_owned()
-    })?;
-    if stage_all {
-        super::review_index::stage_all(repo, &mut index)
-            .map_err(|err| format!("git_stage_failed::{err}"))?;
-    }
-
-    let head_commit = match repo.head() {
-        Ok(head) => Some(
-            head.peel_to_commit()
-                .map_err(|err| format!("git_commit_failed::{err}"))?,
-        ),
-        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => None,
-        Err(err) => return Err(format!("git_commit_failed::{err}")),
-    };
-    let head_tree = head_commit
-        .as_ref()
-        .map(git2::Commit::tree)
-        .transpose()
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    let staged_diff = repo
-        .diff_tree_to_index(head_tree.as_ref(), Some(&index), None)
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    if staged_diff.deltas().len() == 0 {
-        return Err("git_nothing_to_commit::No staged changes to commit".to_owned());
-    }
-
-    let tree_oid = index
-        .write_tree()
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    let tree = repo
-        .find_tree(tree_oid)
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    if stage_all {
-        index
-            .write()
-            .map_err(|err| format!("git_stage_failed::{err}"))?;
-    }
-    let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
-    let commit_oid = repo
-        .commit(Some("HEAD"), &sig, &sig, trimmed, &tree, &parents)
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-
-    let (branch, _) = read_head_branch_and_sha(repo);
-    let summary = trimmed.lines().next().unwrap_or(trimmed).to_owned();
-    Ok(GitCommitResult {
-        commit_sha: commit_oid.to_string(),
-        branch,
-        summary,
-    })
-}
-
-/// Commits staged changes (or all changes when `stage_all` is true) using pure `git2`.
-/// Works identically in both GitHub notarized and Mac App Store sandboxed builds.
-#[tauri::command]
-pub(crate) async fn code_review_git_commit(
-    project_id: String,
-    message: String,
-    stage_all: bool,
-    state: State<'_, ReviewState>,
-) -> Result<GitCommitResult, String> {
-    let project = resolve_active_project(&state, &project_id)?;
-    tokio::task::spawn_blocking(move || {
-        let directory = project.directory()?;
-        let repo = open_git(&directory, &project.root)?;
-        commit_workspace_in_repo(&repo, &message, stage_all)
-    })
-    .await
-    .map_err(|_| UNAVAILABLE.to_owned())?
-}
-
 fn switch_branch_in_repo(
     repo: &git2::Repository,
     branch: &str,
@@ -4079,29 +3981,11 @@ mod tests {
     }
 
     #[test]
-    fn commits_staged_or_all_and_switches_branches_safely() {
+    fn switches_branches_only_after_tracked_changes_are_cleared() {
         let sandbox = tempfile::tempdir().unwrap();
         let repo_root = sandbox.path().join("sync-repo");
         fs::create_dir(&repo_root).unwrap();
         let (repo, _) = init_repo_with_commit(&repo_root, &[("README.md", "v1\n")], "init");
-        let mut cfg = repo.config().unwrap();
-        cfg.set_str("user.name", "Test User").unwrap();
-        cfg.set_str("user.email", "test@example.com").unwrap();
-        drop(cfg);
-
-        // Empty message rejected
-        assert!(
-            commit_workspace_in_repo(&repo, "   ", true)
-                .unwrap_err()
-                .starts_with("git_commit_message_empty::")
-        );
-        // Nothing to commit rejected
-        assert!(
-            commit_workspace_in_repo(&repo, "empty", false)
-                .unwrap_err()
-                .starts_with("git_nothing_to_commit::")
-        );
-
         // Modify file and verify dirty check blocks branch switch
         fs::write(repo_root.join("README.md"), "v2\n").unwrap();
         assert!(has_dirty_tracked_changes(&repo).unwrap());
@@ -4111,9 +3995,7 @@ mod tests {
                 .starts_with("git_dirty_worktree::")
         );
 
-        // Commit all changes
-        let committed = commit_workspace_in_repo(&repo, "feat: update readme", true).unwrap();
-        assert_eq!(committed.summary, "feat: update readme");
+        fs::write(repo_root.join("README.md"), "v1\n").unwrap();
         assert!(!has_dirty_tracked_changes(&repo).unwrap());
 
         // Create and switch branch

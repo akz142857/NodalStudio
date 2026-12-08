@@ -99,6 +99,7 @@ describe("startup workspace restoration", () => {
     mount();
     expect(await screen.findByTestId("loaded-source")).toHaveTextContent(saved.sourceId);
     fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    await act(async () => { await import("./components/SettingsPage"); });
     fireEvent.click(await screen.findByRole("button", { name: "Data Sources" }));
     fireEvent.click(screen.getByText("Connection maintenance"));
     fireEvent.click(screen.getByRole("button", { name: "Remove connection…" }));

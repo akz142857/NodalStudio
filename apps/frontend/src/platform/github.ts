@@ -468,8 +468,9 @@ export function codeReviewReadPrTemplate(projectId: string): Promise<PrTemplateI
 export function codeReviewCreateManagedWorktree(
   projectId: string,
   input: CreateManagedWorktreeInput,
+  authorizeCreatedCheckout?: boolean,
 ): Promise<ManagedWorktreeResult> {
-  return invoke<ManagedWorktreeResult>("code_review_create_managed_worktree", { projectId, input });
+  return invoke<ManagedWorktreeResult>("code_review_create_managed_worktree", { projectId, input, authorizeCreatedCheckout });
 }
 
 export function codeReviewInspectWorktreeSafety(

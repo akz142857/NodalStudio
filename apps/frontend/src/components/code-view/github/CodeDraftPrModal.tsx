@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getPlatform } from "../../../platform";
+import { computeWorkspaceDiffFingerprint, type WorkspaceFingerprint } from "../../../platform/agent-cli-driver";
+import { schemaEvidenceStatus } from "../../agents/task-evidence";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -16,8 +19,8 @@ import {
 import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import { composeDraftPrBody } from "../../github/github-evidence";
-import { saveAgentTask } from "../agents/agent-storage";
-import type { AgentTaskRecord, GitHubExternalRef } from "../agents/agent-types";
+import { listAgentRuns, saveAgentTask } from "../agents/agent-storage";
+import type { AgentRunRecord, AgentTaskRecord, GitHubExternalRef } from "../agents/agent-types";
 import "./code-tasks.css";
 
 export interface CodeDraftPrModalProps {
@@ -93,6 +96,30 @@ export function CodeDraftPrModal({
   const [pushBeforeCreate, setPushBeforeCreate] = useState(gitNetworkCliAvailable);
   const [sandboxPushRequired, setSandboxPushRequired] = useState(!gitNetworkCliAvailable);
   const [bodyEdited, setBodyEdited] = useState(false);
+  const [proof, setProof] = useState<{ task: AgentTaskRecord; test?: AgentRunRecord; checkout?: WorkspaceFingerprint; staleSchema: boolean }>();
+  useEffect(() => {
+    if (!task || !task.deviceWorktreePath) return;
+    let active = true;
+    const comparison = task.attachedEvidence?.schemaComparison;
+    const platform = getPlatform();
+    void Promise.all([
+      listAgentRuns(task.repoKey).catch(() => []),
+      computeWorkspaceDiffFingerprint(task.deviceWorktreePath).catch(() => undefined),
+      comparison ? platform.getSnapshot(comparison.beforeId).catch(() => undefined) : undefined,
+      comparison ? platform.getSnapshot(comparison.afterId).catch(() => undefined) : undefined,
+    ]).then(([runs, checkout, before, after]) => {
+      if (!active) return;
+      const test = runs.filter(run => run.taskId === task.id && run.testEvidence)
+        .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+      setProof({ task, test, checkout, staleSchema: schemaEvidenceStatus(comparison, checkout, before, after) === "review" });
+    });
+    return () => { active = false; };
+  }, [task]);
+  const current = proof?.task === task ? proof : undefined;
+  const latestTest = current?.test;
+  const staleTest = latestTest && (!current?.checkout || !latestTest.diffFingerprint
+    || current.checkout.fingerprint !== latestTest.diffFingerprint || current.checkout.headCommit !== latestTest.targetCommit);
+  const schema = task?.attachedEvidence?.schemaComparison;
 
   const composeBody = useCallback(
     (nextTemplate: string | null, nextClosesIssue: boolean) =>
@@ -101,15 +128,23 @@ export function CodeDraftPrModal({
         summary: initialSummary,
         issueRef,
         closesIssue: nextClosesIssue,
-        commitSha: task?.attachedEvidence?.testedCommitSha ?? task?.targetCommit ?? task?.baseCommit ?? null,
-        testSummary: task?.attachedEvidence?.testSummary ?? null,
-        unverifiedItems: task?.attachedEvidence?.unverifiedItems ?? [],
+        commitSha: latestTest?.targetCommit ?? task?.attachedEvidence?.testedCommitSha ?? task?.targetCommit ?? task?.baseCommit ?? null,
+        testSummary: latestTest?.testEvidence
+          ? `${latestTest.testEvidence.passed ? "PASS" : "FAIL"} · ${latestTest.testEvidence.command}
+${latestTest.testEvidence.summary}`.trim()
+          : task?.attachedEvidence?.testSummary ?? null,
+        unverifiedItems: [
+          ...(task?.attachedEvidence?.unverifiedItems ?? []),
+          ...(schema && (!current || current.staleSchema) ? [t("taskEvidence.review")] : []),
+          ...(staleTest ? [t("taskEvidence.staleTest")] : []),
+        ],
         modelEvidenceMarkdown: task?.attachedEvidence?.modelMigrationMarkdown ?? null,
       }),
-    [initialSummary, issueRef, task],
+    [current, initialSummary, issueRef, latestTest, schema, staleTest, t, task],
   );
 
-  const [body, setBody] = useState(() => composeBody(null, Boolean(issueRef)));
+  const [editedBody, setBody] = useState("");
+  const body = bodyEdited ? editedBody : composeBody(templateInfo?.content ?? null, closesIssue);
   const [copiedPushCmd, setCopiedPushCmd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<ParsedGitHubError | null>(null);
@@ -118,16 +153,6 @@ export function CodeDraftPrModal({
 
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
-  const bodyEditedRef = useRef(bodyEdited);
-  const closesIssueRef = useRef(closesIssue);
-  const composeBodyRef = useRef(composeBody);
-
-  useLayoutEffect(() => {
-    bodyEditedRef.current = bodyEdited;
-    closesIssueRef.current = closesIssue;
-    composeBodyRef.current = composeBody;
-  }, [bodyEdited, closesIssue, composeBody]);
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -141,9 +166,6 @@ export function CodeDraftPrModal({
       .then((loaded) => {
         if (!active || !loaded) return;
         setTemplateInfo(loaded);
-        if (!bodyEditedRef.current) {
-          setBody(composeBodyRef.current(loaded.content, closesIssueRef.current));
-        }
       })
       .catch(() => {
         // Template is optional; ignore read errors.
@@ -199,9 +221,6 @@ export function CodeDraftPrModal({
 
   const handleToggleClosesIssue = (checked: boolean) => {
     setClosesIssue(checked);
-    if (!bodyEdited) {
-      setBody(composeBody(templateInfo?.content ?? null, checked));
-    }
   };
 
   const handleSubmit = async () => {

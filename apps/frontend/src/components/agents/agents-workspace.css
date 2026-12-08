@@ -686,6 +686,41 @@
   flex: none;
 }
 
+.agents-conversation-source,
+.agents-conversation-preview {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.agents-conversation-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px;
+}
+
+.agents-native-message {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ds-border);
+}
+
+.agents-native-message div {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.agents-native-message strong,
+.agents-conversation-source small,
+.agents-conversation-preview small {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
 .ds-surface .agents-inspector-tab {
   display: inline-flex;
   align-items: center;
@@ -5824,4 +5859,110 @@ a.agents-user-brief-ref:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.task-mission-evidence {
+  gap: 6px;
+  padding: 10px;
+  overflow-wrap: anywhere;
+}
+
+.task-mission-evidence p {
+  margin: 0;
+}
+
+.task-mission-evidence pre,
+.task-review-preview {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.85em;
+}
+
+.agents-workspace-roster-btn[aria-expanded] {
+  gap: 7px;
+}
+
+.agents-workspace-roster-btn[aria-expanded] > svg,
+.agents-session-section > button svg,
+.agents-session-branch > button svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--ds-secondary);
+}
+
+.agents-role-model,
+.agents-session-children small {
+  overflow: hidden;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-session-branch {
+  margin: 2px 5px 6px 24px;
+  border-inline-start: 1px solid var(--ds-border);
+  padding-inline-start: 8px;
+}
+
+.agents-session-children {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agents-session-children button,
+.agents-session-section > button {
+  width: 100%;
+  border: 0;
+  border-radius: var(--ds-radius-group);
+  background: transparent;
+  color: var(--ds-text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.agents-session-children button {
+  display: grid;
+  gap: 2px;
+  padding: 5px 8px;
+}
+
+.agents-session-children button:hover,
+.agents-session-section > button:hover {
+  background: var(--ds-hover);
+}
+
+.agents-session-children li[data-selected="true"] button {
+  background: var(--ds-agent-roster-selection);
+}
+
+.agents-session-child-title {
+  overflow: hidden;
+  font-size: var(--ds-text-control);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-session-section {
+  margin: 6px 0 0;
+}
+
+.agents-session-section > button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-session-section .agents-session-children {
+  margin-inline-start: 14px;
 }

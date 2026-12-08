@@ -38,6 +38,13 @@ export interface TerminalShellProfile {
 }
 
 export interface TerminalSpawnInput {
+  agent?: {
+    localSessionId?: string;
+    tool: import("../components/code-view/agents/agent-types").AgentNativeTool;
+    providerSessionId?: string | null;
+    nativeSession?: import("./agent-cli-driver").NativeSessionExecution;
+    runtime?: import("../components/agents/agent-cli-command").InteractiveCliRuntimeOptions;
+  };
   cwd?: string;
   relativePath?: string;
   shell?: string;
@@ -51,6 +58,8 @@ export interface TerminalSpawnInput {
 }
 
 export interface TerminalSpawnResult {
+  /** The native PTY started the verified agent executable directly. */
+  agentStarted?: boolean;
   sessionId: string;
   shellName: string;
   initialCwd: string;

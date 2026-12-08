@@ -472,6 +472,12 @@ export function CodeTaskDetail({
               )}
             </div>
 
+            {existingLocalTask?.attachedEvidence?.modelMigrationMarkdown && (
+              <details className="code-task-detail-section">
+                <summary>{existingLocalTask.attachedEvidence.modelSummaryLabel || t("activeTask.modelEvidenceAttached")}</summary>
+                <pre>{existingLocalTask.attachedEvidence.modelMigrationMarkdown}</pre>
+              </details>
+            )}
             {currentDetail && isRepoMatched && (
               <div className="code-task-detail-actions">
                 {currentDetail.item.kind === "issue" ? (

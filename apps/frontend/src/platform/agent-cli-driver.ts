@@ -29,6 +29,7 @@ export interface OrchestratorRosterMember {
 }
 
 export interface OrchestratorTurnConfig {
+  taskId?: string | null;
   repoKey: string;
   leadSessionId: string;
   leadRoleId: string;
@@ -67,6 +68,7 @@ export interface OrchestratorPlanStep {
 }
 
 export interface OrchestratorPlan {
+  taskId?: string | null;
   id: string;
   repoKey: string;
   worktreePath?: string;
@@ -129,6 +131,7 @@ export interface VerifiedCriterion {
 }
 
 export interface AgentOrchestratorEvent {
+  taskId?: string | null;
   contextId: string;
   repoKey: string;
   worktreePath?: string;
@@ -161,6 +164,7 @@ export interface AgentOrchestratorEvent {
   crossEngine?: boolean | null;
   contractViolation?: boolean | null;
   violationReason?: string | null;
+  headCommit?: string | null;
   beforeFingerprint?: string | null;
   afterFingerprint?: string | null;
   dirtyFilesDelta?: string[] | null;
@@ -186,6 +190,8 @@ export interface AgentCliTurnEvent {
 }
 
 export interface RunAgentCliTurnInput {
+  localSessionId?: string;
+  nativeSession?: NativeSessionExecution;
   requestId: string;
   tool: AgentNativeTool;
   worktreePath: string;
@@ -208,6 +214,11 @@ export interface RunAgentCliTurnInput {
   browserProfileMode?: "ephemeral" | "project";
   browserRepoKey?: string | null;
   browserBinaryPath?: string | null;
+}
+
+export interface NativeSessionExecution {
+  projectPath: string;
+  localSessionId: string;
 }
 
 export interface AgentCliTurnResult {

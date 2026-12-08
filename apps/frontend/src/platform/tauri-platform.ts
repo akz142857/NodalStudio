@@ -13,6 +13,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DatabaseExportProgress, DatabaseExportReceipt, DatabaseExportRequest } from "./database-export";
 import { createTauriBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
 import { invoke } from "./desktop-invoke";
+import { discardLegacyAgentSnapshot } from "./local-agent-sessions";
 import type { SchemaDdlInput, SchemaDdlReceipt } from "./schema-ddl";
 import type { SaveSqliteTableInput, SqliteTableData, SqliteTableReadOptions, SqliteTableTarget } from "./sqlite-table";
 import type {
@@ -170,7 +171,6 @@ export class TauriPlatform implements NodalStudioPlatform {
     gitFetch: (projectId, remote) => invoke("code_review_git_fetch", { projectId, remote: remote ?? null }),
     gitPull: (projectId, strategy) => invoke("code_review_git_pull", { projectId, strategy: strategy ?? "ff_only" }),
     gitPush: (projectId, remote, branch, setUpstream = true) => invoke("code_review_git_push_branch", { projectId, remote, branch, setUpstream }),
-    gitCommit: (projectId, message, stageAll = false) => invoke("code_review_git_commit", { projectId, message, stageAll }),
     gitSwitchBranch: (projectId, branch, create = false, startPoint) => invoke("code_review_git_switch_branch", { projectId, branch, create, startPoint: startPoint ?? null }),
     directory: (projectId, path, compact) => invoke("list_code_review_directory", { projectId, path, compact }),
     createEntry: (projectId, directory, name, kind) => invoke("create_code_review_entry", { projectId, directory, name, kind }),
@@ -941,7 +941,9 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke("rotate_cloud_share", { input: { sourceId, shareId, expiresAt: expiresAt ?? null } });
   }
 
-  factoryReset(confirmation: string): Promise<number> {
-    return invoke<number>("factory_reset", { input: { confirmation } });
+  async factoryReset(confirmation: string): Promise<number> {
+    const affected = await invoke<number>("factory_reset", { input: { confirmation } });
+    discardLegacyAgentSnapshot();
+    return affected;
   }
 }

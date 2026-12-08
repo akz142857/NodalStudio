@@ -56,7 +56,7 @@ import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
 import { CodeDefinitionPicker } from "./CodeDefinitionPicker";
 import { CodePanelDivider } from "./CodePanelDivider";
 import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
-import { CodeChangesNavigation, CodeGitCommitBox, CodeGitSyncBar, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
+import { CodeChangesNavigation, CodeGitSyncBar, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -1945,7 +1945,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       void client.invalidateQueries({ queryKey: codeReviewKeys.paths(projectId) });
     },
   });
-  const [gitSyncAction, setGitSyncAction] = useState<"fetch" | "pull" | "push" | "commit" | "branch" | null>(null);
+  const [gitSyncAction, setGitSyncAction] = useState<"fetch" | "pull" | "push" | "branch" | null>(null);
   const [gitDivergedNotice, setGitDivergedNotice] = useState<string | null>(null);
   const gitSyncInFlightRef = useRef(false);
   const workspaceDisposedRef = useRef(false);
@@ -2050,33 +2050,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
   }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, git?.upstream, onGlobalNotice, projectId, refetch, t]);
-
-  const handleGitCommit = useCallback(async (message: string, stageAll: boolean): Promise<boolean> => {
-    if (!api.gitCommit || gitSyncInFlightRef.current) return false;
-    gitSyncInFlightRef.current = true;
-    setGitSyncAction("commit");
-    try {
-      const result = await api.gitCommit(projectId, message, stageAll);
-      if (workspaceDisposedRef.current) return true;
-      setGitDivergedNotice(null);
-      await invalidateAfterGitChange();
-      if (!workspaceDisposedRef.current) {
-        onGlobalNotice?.({
-          text: t("codeReview.gitSync.committed", { sha: result.commitSha.slice(0, 7), summary: result.summary }),
-        });
-      }
-      return true;
-    } catch (err) {
-      if (!workspaceDisposedRef.current) {
-        const parsed = formatGitSyncError(err);
-        onGlobalNotice?.({ text: parsed.text, error: true });
-      }
-      return false;
-    } finally {
-      gitSyncInFlightRef.current = false;
-      if (!workspaceDisposedRef.current) setGitSyncAction(null);
-    }
-  }, [api, formatGitSyncError, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
 
   const handleGitSwitchBranch = useCallback(async (branchName: string, create = false) => {
     if (!api.gitSwitchBranch || gitSyncInFlightRef.current) return;
@@ -4706,14 +4679,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             worktrees={worktrees} worktreeBusy={worktreeBusy || gitBusy}
             onSwitchWorktree={onSwitchWorktree}
             onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
-          {view === "changes" && !activePrDiff && !branchView && !historical && api.gitCommit && allScoped.length > 0 && (
-            <CodeGitCommitBox
-              stagedCount={changes.data?.staged?.length ?? 0}
-              totalCount={allScoped.length}
-              busy={gitBusy || worktreeBusy}
-              onCommit={handleGitCommit}
-            />
-          )}
           {view === "changes" && !activePrDiff && git && <CodeGitReviewControls git={git} scope={gitScope} filter={reviewFilter} counts={reviewStates}
             canAdvance={Boolean(nextReviewEntry)} canUpdateBaseline={Boolean(api.updateBaseline)} busy={gitBusy}
             showNavigation={!modernChanges} previous={historical} onPrevious={previousAvailable && !branchView ? () => {

@@ -13,6 +13,7 @@ export interface LiveTurnStream {
   repoKey: string;
   workspaceScopeKey: string;
   sessionId: string;
+  roleId?: string;
   sessionToolKey: string;
   tool: AgentNativeTool;
   prompt: string;
@@ -149,10 +150,11 @@ export function useLiveTurnForSession(
   store: AgentTurnsStore,
   repoKey: string,
   sessionId: string,
+  matchCandidateRole = false,
 ): LiveTurnStream | null {
   return useStore(store, (state) => {
     for (const turn of Object.values(state.byRequestId)) {
-      if (turn.repoKey === repoKey && turn.sessionId === sessionId) {
+      if (turn.repoKey === repoKey && (turn.sessionId === sessionId || (matchCandidateRole && turn.roleId === sessionId))) {
         return turn;
       }
     }
