@@ -232,6 +232,12 @@ export interface AgentRunRecord {
   targetCommit: string | null;
   isWorktreeSnapshot?: boolean;
   diffFingerprint?: string | null;
+  /** Local device worktree path where this run executed (never cloud-synced). */
+  worktreePath?: string | null;
+  /** Snapshot of modified file paths observed when this run finished. */
+  changedFilesSummary?: string[];
+  /** Compact summary of evidence attachments submitted with this run. */
+  attachedEvidenceSummaries?: { kind: string; title: string }[];
   prompt: string;
   contextSummary: AgentContextItemSummary[];
   responseText: string | null;

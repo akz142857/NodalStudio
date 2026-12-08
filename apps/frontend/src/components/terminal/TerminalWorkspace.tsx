@@ -1,5 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useResolvedTheme } from "../../design-system/theme";
@@ -11,9 +12,13 @@ import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/set
 import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
+import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { IconButton } from "../IconButton";
-import { tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
+import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
+import { formatCommandShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
+import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
+import type { TerminalCommandSummary } from "./terminal-command-history";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { getPlatform } from "../../platform";
@@ -50,6 +55,7 @@ export interface TerminalWorkspaceProps {
   codeNavigation?: TerminalCodeNavigation;
   codeReview?: Pick<CodeReviewPlatform, "file">;
   onSendToAgent?: (prompt: string, notice?: string) => void;
+  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => void;
   openRequest?: TerminalOpenRequest;
   onConsumeOpenRequest?: (id: number) => void;
 }
@@ -73,6 +79,7 @@ export function TerminalWorkspace({
   codeNavigation,
   codeReview,
   onSendToAgent,
+  onSendAttachmentToAgent,
   openRequest,
   onConsumeOpenRequest,
 }: TerminalWorkspaceProps) {
@@ -98,6 +105,8 @@ export function TerminalWorkspace({
 
   const [profiles, setProfiles] = useState<TerminalShellProfile[]>([]);
   const [toast, setToast] = useState<string | undefined>(undefined);
+  const [commandsByPane, setCommandsByPane] = useState<Record<string, TerminalCommandSummary[]>>({});
+  const [failuresOnly, setFailuresOnly] = useState(false);
   const [tabMenu, setTabMenu] = useState<{
     x: number;
     y: number;
@@ -117,12 +126,91 @@ export function TerminalWorkspace({
 
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
+  const syncPaneCommandHistory = useCallback((paneId: string) => {
+    const controller = controllersRef.current.get(paneId);
+    if (!controller) {
+      setCommandsByPane((prev) => {
+        if (!(paneId in prev)) return prev;
+        const next = { ...prev };
+        delete next[paneId];
+        return next;
+      });
+      return;
+    }
+    const list = controller.listCommands?.() ?? [];
+    setCommandsByPane((prev) => ({ ...prev, [paneId]: list }));
+  }, []);
+
+  const handleSendHistoryCommand = useCallback((
+    pane: NonNullable<typeof activePane>,
+    cmd: TerminalCommandSummary,
+    switchToWorkspace: boolean,
+  ) => {
+    const ctrl = controllersRef.current.get(pane.paneId);
+    const read = ctrl?.readCommandOutput?.(cmd.id);
+    if (!read?.ok) {
+      showToast(t("terminal.history.outputEvicted"));
+      return;
+    }
+    const isRemote = Boolean(pane.sshHostId || pane.sessionKind === "ssh");
+    const attachment = buildTerminalAttachment({
+      kind: "terminal_command",
+      rawText: read.text,
+      paneId: pane.paneId,
+      commandId: cmd.id,
+      commandText: cmd.commandText,
+      cwd: cmd.cwd ?? pane.cwd,
+      isRemote,
+      exitCode: cmd.exitCode,
+      titleFallback: `#${cmd.seq}`,
+    });
+    const meta = [
+      attachment.meta.commandText ? `\`${attachment.meta.commandText}\`` : "",
+      (cmd.cwd ?? pane.cwd) ? `${t("terminal.detailsDirectory")}: \`${cmd.cwd ?? pane.cwd}\`` : "",
+      cmd.exitCode !== undefined ? `${t("terminal.detailsCommandExitCode")}: \`${cmd.exitCode}\`` : "",
+    ].filter(Boolean).join(" · ");
+    const prompt = `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}\n\n\`\`\`text\n${attachment.excerpt}\n\`\`\``;
+    const notice = switchToWorkspace
+      ? t("terminal.paneMenu.sentToAgent")
+      : t("terminal.paneMenu.addedToAgentDraft");
+    if (onSendAttachmentToAgent) {
+      onSendAttachmentToAgent({
+        attachment,
+        prompt,
+        notice,
+        switchToWorkspace,
+        cwd: isRemote ? undefined : (cmd.cwd ?? pane.cwd),
+      });
+      if (!switchToWorkspace) showToast(notice);
+    } else {
+      onSendToAgent?.(prompt, notice);
+    }
+  }, [onSendAttachmentToAgent, onSendToAgent, showToast, t]);
+
+  const activePaneCommands = useMemo(
+    () => (activePane ? [...(commandsByPane[activePane.paneId] ?? [])].reverse() : []),
+    [activePane, commandsByPane],
+  );
+  const visiblePaneCommands = useMemo(
+    () => (failuresOnly
+      ? activePaneCommands.filter((cmd) => cmd.exitCode !== undefined && cmd.exitCode !== 0)
+      : activePaneCommands
+    ).slice(0, 12),
+    [activePaneCommands, failuresOnly],
+  );
+
   const registerController = useCallback(
     (paneId: string, controller: TerminalPaneController | null) => {
       if (controller) {
         controllersRef.current.set(paneId, controller);
       } else {
         controllersRef.current.delete(paneId);
+        setCommandsByPane((prev) => {
+          if (!(paneId in prev)) return prev;
+          const next = { ...prev };
+          delete next[paneId];
+          return next;
+        });
       }
     },
     [],
@@ -246,9 +334,7 @@ export function TerminalWorkspace({
         timer = window.setTimeout(tryDeliver, 180);
       } else {
         setPendingCommand(null);
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(pendingCommand.command).catch(() => {});
-        }
+        void writeTerminalClipboard(pendingCommand.command, api);
         showToast(t("terminal.multilineCommandCopied"));
       }
     };
@@ -257,7 +343,7 @@ export function TerminalWorkspace({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
+  }, [api, pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
 
   // Clear attention badge when returning to Terminal mode on the active tab
   useEffect(() => {
@@ -386,6 +472,15 @@ export function TerminalWorkspace({
     [killSessions, showToast, store, t],
   );
 
+  const [pinnedCloseConfirm, setPinnedCloseConfirm] = useState<{ tabId: string; hint: string } | null>(null);
+  const pinnedCloseConfirmRef = useRef<{ tabId: string; expiresAt: number; timer?: number } | null>(null);
+  const clearPinnedCloseConfirm = useCallback(() => {
+    const pending = pinnedCloseConfirmRef.current;
+    if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+    pinnedCloseConfirmRef.current = null;
+    setPinnedCloseConfirm(null);
+  }, []);
+
   const handleCloseTab = useCallback(
     (tabId: string, includePinned = false) => {
       const tab = store.getState().tabs.find((item) => item.id === tabId);
@@ -394,18 +489,99 @@ export function TerminalWorkspace({
         showToast(t("terminal.pinnedCloseGuard"));
         return;
       }
+      if (pinnedCloseConfirmRef.current?.tabId === tabId) {
+        clearPinnedCloseConfirm();
+      }
       const toKill = store.getState().closeTab(tabId, { includePinned });
       killSessions(toKill);
     },
-    [killSessions, showToast, store, t],
+    [clearPinnedCloseConfirm, killSessions, showToast, store, t],
   );
+
+  const activeTabPinned = Boolean(activeTab?.pinned);
+  const pinnedCloseScope = visible && activeTabPinned ? activeTabId : undefined;
+  const [prevPinnedCloseScope, setPrevPinnedCloseScope] = useState<string | undefined>(pinnedCloseScope);
+  if (pinnedCloseScope !== prevPinnedCloseScope) {
+    setPrevPinnedCloseScope(pinnedCloseScope);
+    if (pinnedCloseConfirm) {
+      setPinnedCloseConfirm(null);
+    }
+  }
+  const visiblePinnedCloseHint = pinnedCloseScope && pinnedCloseConfirm && pinnedCloseConfirm.tabId === pinnedCloseScope
+    ? pinnedCloseConfirm.hint
+    : undefined;
+
+  useEffect(() => {
+    if (pinnedCloseConfirm) return;
+    const pending = pinnedCloseConfirmRef.current;
+    if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+    pinnedCloseConfirmRef.current = null;
+  }, [pinnedCloseConfirm]);
+
+  useEffect(() => () => {
+    const pending = pinnedCloseConfirmRef.current;
+    if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+    pinnedCloseConfirmRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!visiblePinnedCloseHint) return;
+    const cancel = () => clearPinnedCloseConfirm();
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Meta" || event.key === "Control" || event.key === "Shift") return;
+      const apple = usesAppleKeyboard();
+      const key = event.key.toLowerCase();
+      const isCloseChord = apple
+        ? key === "w" && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+        : key === "w" && event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
+      if (!isCloseChord) cancel();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("pointerdown", cancel, true);
+    document.addEventListener("visibilitychange", cancel);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("pointerdown", cancel, true);
+      document.removeEventListener("visibilitychange", cancel);
+    };
+  }, [clearPinnedCloseConfirm, visiblePinnedCloseHint]);
 
   const handleCloseActive = useCallback(() => {
     const state = store.getState();
     const tab = state.tabs.find((item) => item.id === state.activeTabId);
-    if (tab?.kind === "terminal") handleClosePane(tab.id, tab.activePaneId);
-    if (tab?.kind === "markdown") handleCloseTab(tab.id);
-  }, [handleClosePane, handleCloseTab, store]);
+    if (!tab) return;
+    const closesPinnedTab = tab.pinned && (
+      tab.kind === "markdown" ||
+      (tab.kind === "terminal" && collectPaneIds(tab.root).length === 1)
+    );
+    if (closesPinnedTab) {
+      const now = Date.now();
+      const pending = pinnedCloseConfirmRef.current;
+      if (pending && pending.tabId === tab.id && now < pending.expiresAt) {
+        clearPinnedCloseConfirm();
+        handleCloseTab(tab.id, true);
+        return;
+      }
+      if (pending?.timer !== undefined) window.clearTimeout(pending.timer);
+      const apple = usesAppleKeyboard();
+      const shortcut = formatCommandShortcut(apple ? "Mod+W" : "Ctrl+Shift+W", apple);
+      const hint = t("terminal.pressClosePinnedAgain", { shortcut });
+      setPinnedCloseConfirm({ tabId: tab.id, hint });
+      const timer = window.setTimeout(() => {
+        if (pinnedCloseConfirmRef.current?.tabId === tab.id) {
+          pinnedCloseConfirmRef.current = null;
+          setPinnedCloseConfirm(null);
+        }
+      }, QUIT_CONFIRM_MS);
+      pinnedCloseConfirmRef.current = { tabId: tab.id, expiresAt: now + QUIT_CONFIRM_MS, timer };
+      return;
+    }
+    clearPinnedCloseConfirm();
+    if (tab.kind === "terminal") handleClosePane(tab.id, tab.activePaneId);
+    if (tab.kind === "markdown") handleCloseTab(tab.id);
+  }, [clearPinnedCloseConfirm, handleClosePane, handleCloseTab, store, t]);
 
   const handlePaneExit = useCallback(
     (tabId: string, paneId: string, exitCode: number | null, livedMs: number) => {
@@ -698,6 +874,8 @@ export function TerminalWorkspace({
                         codeNavigation={codeNavigation}
                         onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
                         onSendToAgent={onSendToAgent}
+                        onSendAttachmentToAgent={onSendAttachmentToAgent}
+                        onCommandHistoryChange={syncPaneCommandHistory}
                         hostActions={hostActions}
                         registerController={registerController}
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
@@ -746,29 +924,139 @@ export function TerminalWorkspace({
             <dd><code>{activePane.cwd}</code></dd>
           </>}
         </dl> : <p>{t("terminal.emptyTitle")}</p>}
-        {onSendToAgent && activePane && activePane.lastCommandExitCode !== undefined && activePane.lastCommandExitCode !== 0 && (
+        {(onSendAttachmentToAgent || onSendToAgent) && activePane && activePane.lastCommandExitCode !== undefined && activePane.lastCommandExitCode !== 0 && (
           <div className="terminal-details-agent-action">
             <Button
               type="button"
               variant="secondary"
               size="small"
               onClick={() => {
-                const raw = controllersRef.current.get(activePane.paneId)?.getLastCommandOutput?.()?.trim() ?? "";
-                const clipped = raw.length > 8000 ? `…\n${raw.slice(-8000)}` : raw;
+                const ctrl = controllersRef.current.get(activePane.paneId);
+                const latestCmd = ctrl?.listCommands?.().at(-1);
+                const readResult = latestCmd ? ctrl?.readCommandOutput?.(latestCmd.id) : undefined;
+                const raw = readResult?.ok
+                  ? readResult.text.trim()
+                  : (ctrl?.getLastCommandOutput?.()?.trim() ?? "");
+                const effectiveCwd = latestCmd?.cwd ?? activePane.cwd;
+                const effectiveExit = latestCmd?.exitCode ?? activePane.lastCommandExitCode;
+                const attachment = buildTerminalAttachment({
+                  kind: "terminal_command",
+                  rawText: raw || `(exit ${effectiveExit})`,
+                  paneId: activePane.paneId,
+                  commandId: latestCmd?.id,
+                  commandText: latestCmd?.commandText,
+                  cwd: effectiveCwd,
+                  isRemote: remotePane,
+                  exitCode: effectiveExit,
+                  titleFallback: latestCmd ? `#${latestCmd.seq}` : t("terminal.history.commandFallback"),
+                });
                 const meta = [
-                  activePane.cwd ? `${t("terminal.detailsDirectory")}: \`${activePane.cwd}\`` : "",
-                  `${t("terminal.detailsCommandExitCode")}: \`${activePane.lastCommandExitCode}\``,
+                  latestCmd?.commandText ? `\`${latestCmd.commandText}\`` : "",
+                  effectiveCwd ? `${t("terminal.detailsDirectory")}: \`${effectiveCwd}\`` : "",
+                  `${t("terminal.detailsCommandExitCode")}: \`${effectiveExit}\``,
                 ].filter(Boolean).join(" · ");
-                const prompt = clipped
-                  ? `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}\n\n\`\`\`text\n${clipped}\n\`\`\``
+                const prompt = raw
+                  ? `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}\n\n\`\`\`text\n${attachment.excerpt}\n\`\`\``
                   : `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}`;
-                onSendToAgent(prompt, t("terminal.paneMenu.sentToAgent"));
+                if (onSendAttachmentToAgent) {
+                  onSendAttachmentToAgent({
+                    attachment,
+                    prompt,
+                    notice: t("terminal.paneMenu.sentToAgent"),
+                    switchToWorkspace: true,
+                    cwd: remotePane ? undefined : effectiveCwd,
+                  });
+                } else {
+                  onSendToAgent?.(prompt, t("terminal.paneMenu.sentToAgent"));
+                }
               }}
             >
               <ActionIcon name="ai" />
               <span>{t("terminal.paneMenu.sendCommandOutputToAgent")}</span>
             </Button>
           </div>
+        )}
+        {activePane && activePaneCommands.length > 0 && (
+          <section className="terminal-command-history" aria-label={t("terminal.history.title")}>
+            <div className="terminal-command-history-head">
+              <h3>{t("terminal.history.title")}</h3>
+              <button
+                type="button"
+                className="terminal-command-history-filter"
+                aria-pressed={failuresOnly}
+                onClick={() => setFailuresOnly((prev) => !prev)}
+              >
+                {t("terminal.history.failuresOnly")}
+              </button>
+            </div>
+            {visiblePaneCommands.length === 0 ? (
+              <p className="terminal-command-history-empty">{t("terminal.history.empty")}</p>
+            ) : (
+              <ul className="terminal-command-history-list">
+                {visiblePaneCommands.map((cmd) => {
+                  const isFailed = cmd.exitCode !== undefined && cmd.exitCode !== 0;
+                  const label = cmd.commandText || `#${cmd.seq}`;
+                  const canJump = cmd.canJump ?? cmd.hasLiveOutput;
+                  const canSend = Boolean(onSendAttachmentToAgent || onSendToAgent);
+                  return (
+                    <li key={cmd.id} className="terminal-command-history-item" data-failed={isFailed || undefined}>
+                      <button
+                        type="button"
+                        className="terminal-command-history-main"
+                        disabled={!canJump}
+                        title={canJump
+                          ? `${t("terminal.history.jumpToCommand")} · ${label}${cmd.cwd ? ` · ${cmd.cwd}` : ""}`
+                          : t("terminal.history.outputEvicted")}
+                        onClick={() => {
+                          const ctrl = controllersRef.current.get(activePane.paneId);
+                          if (ctrl?.selectCommand?.(cmd.id)) ctrl.focus();
+                        }}
+                      >
+                        <span className="terminal-command-history-label">{label}</span>
+                        <span className="terminal-command-history-meta">
+                          {cmd.exitCode !== undefined && (
+                            <span className="terminal-command-exit-pill" data-failed={isFailed || undefined}>
+                              {cmd.exitCode}
+                            </span>
+                          )}
+                          {cmd.evicted && (
+                            <span className="terminal-command-evicted">{t("terminal.history.outputEvicted")}</span>
+                          )}
+                        </span>
+                      </button>
+                      {cmd.hasLiveOutput && (
+                        <div className="terminal-command-history-actions">
+                          <IconButton
+                            icon="copy"
+                            className="terminal-header-tool"
+                            label={t("terminal.history.copyOutput")}
+                            onClick={() => {
+                              const ctrl = controllersRef.current.get(activePane.paneId);
+                              const read = ctrl?.readCommandOutput?.(cmd.id);
+                              if (read?.ok) {
+                                void writeTerminalClipboard(read.text, api);
+                                showToast(t("terminal.history.copied"));
+                              } else {
+                                showToast(t("terminal.history.outputEvicted"));
+                              }
+                            }}
+                          />
+                          {canSend && (
+                            <IconButton
+                              icon="ai"
+                              className="terminal-header-tool"
+                              label={t("terminal.paneMenu.sendCommandOutputToAgent")}
+                              onClick={() => handleSendHistoryCommand(activePane, cmd, true)}
+                            />
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
         )}
       </aside>}
 
@@ -784,9 +1072,7 @@ export function TerminalWorkspace({
           }}
           onTogglePin={() => store.getState().togglePinTab(menuTab.id)}
           onCopyTabId={() => {
-            if (navigator.clipboard?.writeText) {
-              void navigator.clipboard.writeText(menuTab.id).catch(() => {});
-            }
+            void writeTerminalClipboard(menuTab.id, api);
             showToast(t("terminal.copiedTabId", { value0: menuTab.id }));
           }}
           onClose={() => handleCloseTab(menuTab.id, true)}
@@ -804,6 +1090,13 @@ export function TerminalWorkspace({
             }
           }}
         />
+      )}
+
+      {visiblePinnedCloseHint && createPortal(
+        <div className="quit-shortcut-hint" role="status">
+          {visiblePinnedCloseHint}
+        </div>,
+        document.body,
       )}
     </section>
   );

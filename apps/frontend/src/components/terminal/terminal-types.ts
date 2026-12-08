@@ -5,6 +5,7 @@ import type {
   TerminalSessionKind,
 } from "../../platform/terminal";
 import type { CodeFileOpenRequest } from "../../platform/code-review";
+import type { TerminalCommandOutputResult, TerminalCommandSummary } from "./terminal-command-history";
 import type { TerminalProgress } from "./terminal-osc";
 
 export const TERMINAL_TAB_COLORS = [
@@ -108,4 +109,7 @@ export interface TerminalPaneController {
   selectAll(): void;
   openSearch(): void;
   getLastCommandOutput?(): string | undefined;
+  listCommands?(): TerminalCommandSummary[];
+  selectCommand?(id: string): boolean;
+  readCommandOutput?(id: string): TerminalCommandOutputResult;
 }

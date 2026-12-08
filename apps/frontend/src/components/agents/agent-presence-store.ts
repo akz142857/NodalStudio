@@ -40,6 +40,15 @@ export interface AgentPresencePendingDecision {
   options: string[];
 }
 
+export interface AgentPresenceReviewItem {
+  runId: string;
+  roleId: string;
+  roleLabel: string;
+  worktreePath: string;
+  changedCount: number;
+  summary: string;
+}
+
 export interface AgentPresenceActions {
   focusAgent?: (roleId: string) => void;
   cancelTurn?: (requestId: string) => void;
@@ -50,11 +59,13 @@ export interface AgentPresenceActions {
     switchToAgents: boolean;
   }) => void;
   createNewAgent?: () => void;
+  openRunDiff?: (item: AgentPresenceReviewItem) => void;
 }
 
 export interface AgentPresenceSnapshot {
   members: AgentPresenceMember[];
   pendingDecisions: AgentPresencePendingDecision[];
+  reviewItems?: AgentPresenceReviewItem[];
   activeRoleId: string | null;
   runningCount: number;
   pendingDecisionCount: number;
@@ -73,8 +84,8 @@ export type AgentPresenceStore = StoreApi<AgentPresenceState>;
 
 const STATUS_PRIORITY: Record<AgentPresenceStatus, number> = {
   needs_attention: 0,
-  running: 1,
-  error: 2,
+  error: 1,
+  running: 2,
   unread: 3,
   idle: 4,
 };
@@ -94,6 +105,7 @@ export function sortPresenceMembers(
 const INITIAL_SNAPSHOT: AgentPresenceSnapshot = {
   members: [],
   pendingDecisions: [],
+  reviewItems: [],
   activeRoleId: null,
   runningCount: 0,
   pendingDecisionCount: 0,
@@ -106,7 +118,7 @@ export function createAgentPresenceStore(): AgentPresenceStore {
   return createStore<AgentPresenceState>()((set) => ({
     ...INITIAL_SNAPSHOT,
     actions: {},
-    setSnapshot: (snapshot) => set(snapshot),
+    setSnapshot: (snapshot) => set({ ...INITIAL_SNAPSHOT, ...snapshot }),
     setActions: (actions) => set({ actions }),
   }));
 }

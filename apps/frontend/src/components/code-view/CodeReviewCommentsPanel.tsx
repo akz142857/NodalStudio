@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
+import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { CodeFileIcon } from "./CodeFileIcon";
 import {
   deleteLineComment,
@@ -32,20 +33,28 @@ export function CodeReviewCommentsPanel({
   reviewKey,
   reviewNotes,
   lineCommentsByPath,
+  worktreePath,
+  changesView = "local",
+  headSha,
   onOpenLineComment,
   onOpenReviewNote,
   onOpenFile,
   onCopy,
   onSendToAgent,
+  onSendAttachmentToAgent,
 }: {
   reviewKey: string;
   reviewNotes: readonly ProjectReviewNoteEntry[];
   lineCommentsByPath: Record<string, LineComment[]>;
+  worktreePath?: string | null;
+  changesView?: "local" | "branch";
+  headSha?: string | null;
   onOpenLineComment: (path: string, line: number) => void;
   onOpenReviewNote: (path: string) => void;
   onOpenFile: (path: string) => void;
   onCopy: (text: string, notice?: string) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
+  onSendAttachmentToAgent?: (payload: CodeReviewAgentHandoffPayload) => void;
 }) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<CommentsFilter>("all");
@@ -144,12 +153,42 @@ export function CodeReviewCommentsPanel({
   }
 
   function sendAllToAgent() {
-    if (!visibleGroups.length || !onSendToAgent) return;
-    const prompt = `${t("codeReview.commentsPanel.agentPromptLead", { count: visibleCount })}\n\n${buildCommentsMarkdown()}`;
-    onSendToAgent(
-      prompt,
-      t("codeReview.commentsPanel.sentToAgent", { count: visibleCount }),
-    );
+    if (!visibleGroups.length || (!onSendAttachmentToAgent && !onSendToAgent)) return;
+    const markdown = buildCommentsMarkdown();
+    const prompt = `${t("codeReview.commentsPanel.agentPromptLead", { count: visibleCount })}\n\n${markdown}`;
+    const notice = t("codeReview.commentsPanel.sentToAgent", { count: visibleCount });
+    if (onSendAttachmentToAgent) {
+      const commentIds = visibleGroups.flatMap((group) => group.comments.map((comment) => comment.id));
+      const filePaths = visibleGroups.map((group) => group.path);
+      onSendAttachmentToAgent({
+        attachment: {
+          id: `code_review_batch:${reviewKey}:${commentIds.join(",") || filePaths.join(",")}`,
+          kind: "code_review_batch",
+          title: t("codeReview.commentsPanel.attachmentTitle", {
+            count: visibleCount,
+            files: filePaths.length,
+          }),
+          excerpt: markdown,
+          truncated: false,
+          redactedCount: 0,
+          meta: {
+            reviewKey,
+            worktreePath: worktreePath ?? null,
+            changesView,
+            headSha: headSha ?? null,
+            commentIds,
+            filePaths,
+            staleCount: 0,
+          },
+        },
+        prompt,
+        notice,
+        switchToWorkspace: true,
+        worktreePath: worktreePath ?? null,
+      });
+      return;
+    }
+    onSendToAgent?.(prompt, notice);
   }
 
   const filterOptions: { value: CommentsFilter; label: string }[] = [
@@ -168,7 +207,7 @@ export function CodeReviewCommentsPanel({
     <section className="code-comments-panel" aria-label={title}>
       <header className="code-review-header">
         <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: title })}>
-          {onSendToAgent && (
+          {(onSendAttachmentToAgent || onSendToAgent) && (
             <IconButton
               icon="ai"
               className="code-review-tool"

@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "rea
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { listAgentRoles } from "../code-view/agents/agent-storage";
 import {
   LEAD_AGENT_ID,
@@ -15,6 +16,7 @@ import {
 import {
   useAgentPresence,
   type AgentPresenceMember,
+  type AgentPresenceReviewItem,
   type AgentPresenceStore,
 } from "./agent-presence-store";
 import { usePremountAgentAwareness } from "./state/use-premount-agent-awareness";
@@ -46,6 +48,7 @@ export interface TopbarAgentHubProps {
 const DEFAULT_FALLBACK_AVATARS: readonly AgentAvatarPortraitId[] = [
   PRESET_AVATAR_IDENTITIES.lead.portraitId,
 ];
+const EMPTY_REVIEW_ITEMS: readonly AgentPresenceReviewItem[] = [];
 
 export function TopbarAgentHub({
   store,
@@ -62,6 +65,7 @@ export function TopbarAgentHub({
   const appleKeyboard = usesAppleKeyboard();
   const members = useAgentPresence(store, (s) => s.members);
   const pendingDecisions = useAgentPresence(store, (s) => s.pendingDecisions);
+  const reviewItems = useAgentPresence(store, (s) => s.reviewItems ?? EMPTY_REVIEW_ITEMS);
   const activeRoleId = useAgentPresence(store, (s) => s.activeRoleId);
   const runningCount = useAgentPresence(store, (s) => s.runningCount);
   const pendingDecisionCount = useAgentPresence(store, (s) => s.pendingDecisionCount);
@@ -82,22 +86,37 @@ export function TopbarAgentHub({
   const [fallbackPortraits, setFallbackPortraits] = useState<readonly AgentAvatarPortraitId[]>(
     DEFAULT_FALLBACK_AVATARS,
   );
-  const [customTargetId, setCustomTargetId] = useState<string | null>(null);
+  const [customTarget, setCustomTarget] = useState<{ scopeKey: string; memberId: string } | null>(null);
   const [quickPrompt, setQuickPrompt] = useState("");
   const [dismissedChipIds, setDismissedChipIds] = useState<Record<string, boolean>>({});
   const [decisionReplies, setDecisionReplies] = useState<Record<string, string>>({});
 
+  // Scope manual target override to the current squad/activeRole and ignore while in Agents mode.
+  const squadScopeKey = `${inAgentsMode ? "agents" : "other"}:${activeRoleId ?? ""}:${members.map((m) => m.id).join("|")}`;
+
   const selectedTargetId = useMemo(() => {
-    if (customTargetId && members.some((m) => m.id === customTargetId)) {
-      return customTargetId;
+    if (!inAgentsMode && customTarget && customTarget.scopeKey === squadScopeKey && members.some((m) => m.id === customTarget.memberId)) {
+      return customTarget.memberId;
     }
     if (activeRoleId && members.some((m) => m.id === activeRoleId)) {
       return activeRoleId;
     }
     return members[0]?.id ?? LEAD_AGENT_ID;
-  }, [activeRoleId, customTargetId, members]);
+  }, [activeRoleId, customTarget, inAgentsMode, members, squadScopeKey]);
 
   const refreshWorktrees = useEffectEvent(() => onRefreshWorktrees?.());
+
+  const selectedTargetMember = useMemo(
+    () => members.find((m) => m.id === selectedTargetId) ?? members[0] ?? null,
+    [members, selectedTargetId],
+  );
+
+  function handleSelectDispatchTarget(memberId: string) {
+    setCustomTarget({ scopeKey: squadScopeKey, memberId });
+    window.requestAnimationFrame(() => {
+      quickInputRef.current?.focus();
+    });
+  }
 
   function toggleHubOpen(nextOpen?: boolean) {
     setOpen((prev) => {
@@ -192,38 +211,54 @@ export function TopbarAgentHub({
   );
   const overflowCount = Math.max(0, members.length - 3);
 
-  const hubUrgency: "approval" | "running" | "error" | "unread" | "idle" =
+  const hubUrgency: "approval" | "error" | "review" | "running" | "unread" | "idle" =
     pendingDecisionCount > 0
       ? "approval"
-      : runningCount > 0
-        ? "running"
-        : errorCount > 0
-          ? "error"
-          : unreadCount > 0 || effectiveInterruptedPlans > 0
-            ? "unread"
-            : "idle";
+      : errorCount > 0
+        ? "error"
+        : reviewItems.length > 0
+          ? "review"
+          : runningCount > 0
+            ? "running"
+            : unreadCount > 0 || effectiveInterruptedPlans > 0
+              ? "unread"
+              : "idle";
 
   const statusPillText =
     hubUrgency === "approval"
       ? (compact
         ? String(pendingDecisionCount)
         : t("agentsWorkspace.topbarHub.approvalBadge", { count: pendingDecisionCount }))
-      : hubUrgency === "running"
+      : hubUrgency === "error"
         ? (compact
-          ? String(runningCount)
-          : t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount }))
-        : unreadCount > 0 && !compact
-          ? t("agentsWorkspace.topbarHub.unreadBadge", { count: unreadCount })
-          : effectiveInterruptedPlans > 0
+          ? String(errorCount)
+          : t("agentsWorkspace.topbarHub.errorBadge", { count: errorCount }))
+        : hubUrgency === "review"
+          ? (compact
+            ? String(reviewItems.length)
+            : t("agentsWorkspace.topbarHub.reviewBadge", { count: reviewItems.length }))
+          : hubUrgency === "running"
             ? (compact
-              ? String(effectiveInterruptedPlans)
-              : t("agentsWorkspace.topbarHub.attentionBadge", { count: effectiveInterruptedPlans }))
-            : null;
+              ? String(runningCount)
+              : t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount }))
+            : unreadCount > 0 && !compact
+              ? t("agentsWorkspace.topbarHub.unreadBadge", { count: unreadCount })
+              : effectiveInterruptedPlans > 0
+                ? (compact
+                  ? String(effectiveInterruptedPlans)
+                  : t("agentsWorkspace.topbarHub.attentionBadge", { count: effectiveInterruptedPlans }))
+                : null;
 
   const tooltipSummary = [
     t("agentsWorkspace.topbarHub.ariaLabel"),
     pendingDecisionCount > 0
       ? t("agentsWorkspace.topbarHub.approvalBadge", { count: pendingDecisionCount })
+      : null,
+    errorCount > 0
+      ? t("agentsWorkspace.topbarHub.errorBadge", { count: errorCount })
+      : null,
+    reviewItems.length > 0
+      ? t("agentsWorkspace.topbarHub.reviewBadge", { count: reviewItems.length })
       : null,
     runningCount > 0
       ? t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount })
@@ -406,6 +441,37 @@ export function TopbarAgentHub({
             </section>
           )}
 
+          {/* Block 1A: Ready-to-Review Runs (Jump directly to target Worktree Diff) */}
+          {reviewItems.length > 0 && (
+            <section className="topbar-agent-hub-approvals" data-tone="review" aria-label={t("agentsWorkspace.topbarHub.reviewSectionTitle")}>
+              {reviewItems.map((item) => (
+                <div key={item.runId} className="topbar-agent-hub-approval-card">
+                  <div className="topbar-agent-hub-approval-head">
+                    <span className="topbar-agent-hub-review-dot" aria-hidden="true" />
+                    <strong>
+                      {t("agentsWorkspace.topbarHub.reviewSectionTitle")} · {item.roleLabel}
+                    </strong>
+                  </div>
+                  <p className="topbar-agent-hub-approval-question">
+                    {item.summary} ({item.changedCount})
+                  </p>
+                  <div className="topbar-agent-hub-approval-actions">
+                    <button
+                      type="button"
+                      className="topbar-agent-hub-btn topbar-agent-hub-btn-primary"
+                      onClick={() => {
+                        setOpen(false);
+                        actions.openRunDiff?.(item);
+                      }}
+                    >
+                      {t("agentsWorkspace.topbarHub.reviewOpenDiff")}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+
           {/* Block 1B: 0-Token Awareness Notices (Interrupted Plans & Worktree Hygiene) */}
           {effectiveInterruptedPlans > 0 && (
             <section className="topbar-agent-hub-approvals">
@@ -467,30 +533,26 @@ export function TopbarAgentHub({
             </section>
           )}
 
-          {/* Block 2: Active Squad Monitor, Stop & Direct Focus (Read-only Capability Tags) */}
-          <section className="topbar-agent-hub-squad">
-            <header className="topbar-agent-hub-section-header">
-              <span>{t("agentsWorkspace.topbarHub.squadTitle")}</span>
-              {actions.createNewAgent && (
-                <button
-                  type="button"
-                  className="topbar-agent-hub-inline-action"
-                  onClick={() => {
-                    setOpen(false);
-                    actions.createNewAgent?.();
-                  }}
-                >
-                  <ActionIcon name="add" />
-                  <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
-                </button>
-              )}
-            </header>
+          {/* Block 2: Active Squad Monitor, Stop & Direct Focus — only shown when squad has > 1 agent */}
+          {members.length > 1 && (
+            <section className="topbar-agent-hub-squad">
+              <header className="topbar-agent-hub-section-header">
+                <span>{t("agentsWorkspace.topbarHub.squadTitle")}</span>
+                {actions.createNewAgent && (
+                  <button
+                    type="button"
+                    className="topbar-agent-hub-inline-action"
+                    onClick={() => {
+                      setOpen(false);
+                      actions.createNewAgent?.();
+                    }}
+                  >
+                    <ActionIcon name="add" />
+                    <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
+                  </button>
+                )}
+              </header>
 
-            {members.length === 0 ? (
-              <p className="topbar-agent-hub-empty">
-                {t("agentsWorkspace.topbarHub.emptySquad")}
-              </p>
-            ) : (
               <ul className="topbar-agent-hub-list">
                 {members.map((member) => {
                   const capTag = [
@@ -500,11 +562,13 @@ export function TopbarAgentHub({
                   ]
                     .filter(Boolean)
                     .join(" · ");
+                  const isAssignedTarget = !inAgentsMode && member.id === selectedTargetId;
                   return (
                     <li
                       key={member.id}
                       className="topbar-agent-hub-member"
                       data-status={member.status}
+                      data-assigned={isAssignedTarget ? "true" : undefined}
                     >
                       <button
                         type="button"
@@ -550,49 +614,99 @@ export function TopbarAgentHub({
                         </span>
                       </button>
 
-                      {member.status === "running" && member.activeRequestId && actions.cancelTurn && (
-                        <button
-                          type="button"
-                          className="topbar-agent-hub-stop-btn"
-                          aria-label={`${t("agentsWorkspace.topbarHub.stopAgent")}: ${member.label}`}
-                          title={t("agentsWorkspace.topbarHub.stopAgent")}
-                          onClick={() => actions.cancelTurn?.(member.activeRequestId!)}
-                        >
-                          <ActionIcon name="stop" />
-                        </button>
-                      )}
+                      <div className="topbar-agent-hub-member-actions">
+                        {!inAgentsMode && (
+                          <button
+                            type="button"
+                            className="topbar-agent-hub-assign-btn"
+                            data-selected={isAssignedTarget ? "true" : undefined}
+                            aria-pressed={isAssignedTarget}
+                            aria-label={`${t("agentsWorkspace.topbarHub.assignAction")}: ${member.label}`}
+                            title={t(
+                              isAssignedTarget
+                                ? "agentsWorkspace.topbarHub.assignedTargetTitle"
+                                : "agentsWorkspace.topbarHub.assignActionTitle",
+                              { name: member.label },
+                            )}
+                            onClick={() => handleSelectDispatchTarget(member.id)}
+                          >
+                            {isAssignedTarget ? (
+                              <>
+                                <ActionIcon name="check" />
+                                <span>{t("agentsWorkspace.topbarHub.assignedBadge")}</span>
+                              </>
+                            ) : (
+                              <span>{t("agentsWorkspace.topbarHub.assignAction")}</span>
+                            )}
+                          </button>
+                        )}
+
+                        {member.status === "running" && member.activeRequestId && actions.cancelTurn && (
+                          <button
+                            type="button"
+                            className="topbar-agent-hub-stop-btn"
+                            aria-label={`${t("agentsWorkspace.topbarHub.stopAgent")}: ${member.label}`}
+                            title={t("agentsWorkspace.topbarHub.stopAgent")}
+                            onClick={() => actions.cancelTurn?.(member.activeRequestId!)}
+                          >
+                            <ActionIcon name="stop" />
+                          </button>
+                        )}
+                      </div>
                     </li>
                   );
                 })}
               </ul>
-            )}
-          </section>
+            </section>
+          )}
 
           {/* Block 3: Context-Aware Background Quick Dispatch (Apple Unified Composer Card) */}
           {!inAgentsMode && (
             <section className="topbar-agent-hub-dispatch">
               <div className="topbar-agent-hub-dispatch-head">
-                <label className="topbar-agent-hub-target-label">
+                <div className="topbar-agent-hub-target-label">
                   <span>{t("agentsWorkspace.topbarHub.quickDispatchLabel")}</span>
-                  <span className="topbar-agent-hub-select-wrap">
-                    <select
-                      className="topbar-agent-hub-select"
-                      value={selectedTargetId}
-                      onChange={(event) => setCustomTargetId(event.currentTarget.value)}
-                    >
-                      {members.length > 0 ? (
-                        members.map((member) => (
-                          <option key={member.id} value={member.id}>
-                            {member.label}
-                          </option>
-                        ))
-                      ) : (
-                        <option value={LEAD_AGENT_ID}>{t("agentsWorkspace.leadAgent")}</option>
-                      )}
-                    </select>
-                    <ActionIcon name="chevronDown" className="topbar-agent-hub-select-caret" />
+                  <span className="topbar-agent-hub-target-pill">
+                    <AgentAvatar
+                      portraitId={selectedTargetMember?.portraitId ?? fallbackPortraits[0] ?? PRESET_AVATAR_IDENTITIES.lead.portraitId}
+                      size="xs"
+                    />
+                    <span className="topbar-agent-hub-target-name">
+                      {selectedTargetMember?.label ?? t("agentsWorkspace.leadAgent")}
+                    </span>
+                    {selectedTargetMember?.toolLabel && (
+                      <span className="topbar-agent-hub-target-tool">
+                        {selectedTargetMember.toolLabel}
+                      </span>
+                    )}
                   </span>
-                </label>
+                </div>
+                <div className="topbar-agent-hub-dispatch-actions">
+                  {members.length <= 1 && selectedTargetMember?.status === "running" && selectedTargetMember.activeRequestId && actions.cancelTurn && (
+                    <button
+                      type="button"
+                      className="topbar-agent-hub-stop-btn"
+                      aria-label={`${t("agentsWorkspace.topbarHub.stopAgent")}: ${selectedTargetMember.label}`}
+                      title={t("agentsWorkspace.topbarHub.stopAgent")}
+                      onClick={() => actions.cancelTurn?.(selectedTargetMember.activeRequestId!)}
+                    >
+                      <ActionIcon name="stop" />
+                    </button>
+                  )}
+                  {members.length <= 1 && actions.createNewAgent && (
+                    <button
+                      type="button"
+                      className="topbar-agent-hub-inline-action"
+                      onClick={() => {
+                        setOpen(false);
+                        actions.createNewAgent?.();
+                      }}
+                    >
+                      <ActionIcon name="add" />
+                      <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {visibleContextChips.length > 0 && (
@@ -623,7 +737,7 @@ export function TopbarAgentHub({
                   placeholder={t("agentsWorkspace.topbarHub.quickDispatchPlaceholder")}
                   onChange={(event) => setQuickPrompt(event.currentTarget.value)}
                   onKeyDown={(event) => {
-                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                    if (isKeyboardComposing(event.nativeEvent, event.currentTarget)) return;
                     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                       event.preventDefault();
                       handleSendQuickPrompt(true);
@@ -648,6 +762,34 @@ export function TopbarAgentHub({
                 </div>
               </div>
             </section>
+          )}
+
+          {inAgentsMode && members.length <= 1 && actions.createNewAgent && (
+            <footer className="topbar-agent-hub-footer">
+              <button
+                type="button"
+                className="topbar-agent-hub-open-workspace"
+                onClick={() => {
+                  setOpen(false);
+                  actions.createNewAgent?.();
+                }}
+              >
+                <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
+                <ActionIcon name="add" />
+              </button>
+            </footer>
+          )}
+
+          {inAgentsMode
+            && members.length <= 1
+            && !actions.createNewAgent
+            && pendingDecisions.length === 0
+            && reviewItems.length === 0
+            && effectiveInterruptedPlans === 0
+            && !(worktreeNotice && onInspectWorktrees) && (
+            <p className="topbar-agent-hub-empty topbar-agent-hub-empty-standalone">
+              {t("agentsWorkspace.topbarHub.emptySquad")}
+            </p>
           )}
 
           {!inAgentsMode && (

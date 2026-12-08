@@ -30,7 +30,92 @@ export type NoteStatus = ReviewNote["status"] | "recheck" | "pending";
 export type RenderDock = (current?: DisplayedCheckTarget, note?: { path: string; status: NoteStatus; body: ReactNode }) => ReactNode;
 export type RenderStatus = (status?: NoteStatus) => ReactNode;
 
-export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, onRevealInFinder, onRevealFolderInFinder, gitControls,
+export function CodeDocumentBreadcrumb({
+  displayPath,
+  onRevealFolderInTree,
+  onRevealFileInTree,
+  onRevealInFinder,
+  onRevealFolderInFinder,
+}: {
+  displayPath: string;
+  onRevealFolderInTree?: (folderPath: string) => void;
+  onRevealFileInTree?: (filePath: string) => void;
+  onRevealInFinder?: () => void;
+  onRevealFolderInFinder?: (folderPath: string) => void;
+}) {
+  const { t } = useI18n();
+  const contextMenu = useCodeContextMenu();
+  const normalizedPath = displayPath.replaceAll("\\", "/");
+  const parts = normalizedPath.split("/").filter(Boolean);
+  const filename = parts.pop() ?? displayPath;
+
+  const finderMenu = <T extends HTMLElement>(name: string, reveal?: () => void, addTabIndex = false) => reveal ? {
+    ...(addTabIndex ? { tabIndex: 0 } : {}),
+    "aria-haspopup": "menu" as const,
+    "aria-keyshortcuts": "Shift+F10",
+    onContextMenu: (event: React.MouseEvent<T>) => contextMenu.showFinder(event, name, reveal),
+    onKeyDown: (event: React.KeyboardEvent<T>) => {
+      if (isCodeContextMenuKey(event)) contextMenu.showFinder(event, name, reveal);
+    },
+  } : {};
+
+  return (
+    <>
+      <nav className="code-review-document-path" aria-label={t("codeReview.filePath")} title={displayPath}>
+        <ol role="list">
+          {parts.length > 1 && <li className="code-review-document-overflow" aria-hidden="true">…</li>}
+          {parts.map((part, index) => {
+            const folderPath = parts.slice(0, index + 1).join("/");
+            const revealInFinder = onRevealFolderInFinder ? () => onRevealFolderInFinder(folderPath) : undefined;
+            return (
+              <li key={folderPath} className="code-review-document-folder">
+                {index > 0 && <ActionIcon name="chevronRight" />}
+                {onRevealFolderInTree ? (
+                  <button
+                    type="button"
+                    className="code-review-crumb-btn"
+                    title={t("codeReview.revealFolderInFiles", { path: folderPath })}
+                    onClick={() => onRevealFolderInTree(folderPath)}
+                    {...finderMenu<HTMLButtonElement>(part, revealInFinder)}
+                  >
+                    <span>{part}</span>
+                  </button>
+                ) : (
+                  <span {...finderMenu<HTMLSpanElement>(part, revealInFinder, true)}>{part}</span>
+                )}
+              </li>
+            );
+          })}
+          <li className="code-review-document-file" aria-current="page">
+            {parts.length > 0 && <ActionIcon name="chevronRight" />}
+            <h2>
+              {onRevealFileInTree ? (
+                <button
+                  type="button"
+                  className="code-review-crumb-btn code-review-crumb-file-btn"
+                  title={t("codeReview.revealFileInFiles", { path: normalizedPath })}
+                  onClick={() => onRevealFileInTree(normalizedPath)}
+                  {...finderMenu<HTMLButtonElement>(filename, onRevealInFinder)}
+                >
+                  <CodeFileIcon path={displayPath} />
+                  <span>{filename}</span>
+                </button>
+              ) : (
+                <span className="code-review-crumb-file-static" {...finderMenu<HTMLSpanElement>(filename, onRevealInFinder, true)}>
+                  <CodeFileIcon path={displayPath} />
+                  <span>{filename}</span>
+                </span>
+              )}
+            </h2>
+          </li>
+        </ol>
+      </nav>
+      {contextMenu.surface}
+    </>
+  );
+}
+
+export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, onRevealInFinder, onRevealFolderInFinder, onRevealFolderInTree, onRevealFileInTree, gitControls,
   onDefinition, allowLanguageTools, eslintAvailability, onBack, arrival, onArrival, showOutline, locateOutline, renderOutline, renderDock, renderStatus,
   checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview, markdownPreviewEnabled = true, yamlPreviewEnabled = true, markdownView: controlledMarkdownView, onMarkdownViewChange }: {
   api: CodeReviewPlatform;
@@ -56,6 +141,8 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   onCopy: (text: string) => void;
   onRevealInFinder?: () => void;
   onRevealFolderInFinder?: (path: string) => void;
+  onRevealFolderInTree?: (folderPath: string) => void;
+  onRevealFileInTree?: (filePath: string) => void;
   onDefinition?: (gesture: DefinitionGesture, mode: ReadingMode) => void;
   allowLanguageTools: boolean;
   eslintAvailability: EslintAvailability;
@@ -77,7 +164,6 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
 }) {
   const { t } = useI18n();
   const client = useQueryClient();
-  const contextMenu = useCodeContextMenu();
   const lastPosition = useRef<{ key: string; position: ReadingPosition } | undefined>(undefined);
   const [localMarkdownView, setLocalMarkdownView] = useState<"preview" | "source">("preview");
   const markdownView = controlledMarkdownView ?? localMarkdownView;
@@ -144,34 +230,16 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const isTextEncodedPdf = mediaKind === "pdf" && source.state === "text" && source.text.startsWith("%PDF-");
   const canPreviewMedia = Boolean(mediaKind && api.readMedia && !diff && (isTextEncodedPdf
     || (fullText === undefined && (source.state === "binary" || source.state === "encoding" || source.state === "tooLarge"))));
-  const parts = displayPath.replaceAll("\\", "/").split("/").filter(Boolean);
-  const filename = parts.pop() ?? displayPath;
+  const filename = displayPath.replaceAll("\\", "/").split("/").filter(Boolean).pop() ?? displayPath;
   const positionKey = JSON.stringify([path, diff ? scope ?? "diff" : "source", ...(branchReviewKey ? [branchReviewKey] : previousReview && diff ? ["previous"] : [])]);
-  const finderMenu = (name: string, reveal?: () => void) => reveal ? {
-    tabIndex: 0,
-    "aria-haspopup": "menu" as const,
-    "aria-keyshortcuts": "Shift+F10",
-    onContextMenu: (event: React.MouseEvent<HTMLLIElement>) => contextMenu.showFinder(event, name, reveal),
-    onKeyDown: (event: React.KeyboardEvent<HTMLLIElement>) => {
-      if (isCodeContextMenuKey(event)) contextMenu.showFinder(event, name, reveal);
-    },
-  } : {};
   const heading = <div className="code-review-document-heading">
-    <nav className="code-review-document-path" aria-label={t("codeReview.filePath")} title={displayPath}>
-      <ol role="list">
-        {parts.length > 1 && <li className="code-review-document-overflow" aria-hidden="true">…</li>}
-        {parts.map((part, index) => <li key={index} className="code-review-document-folder"
-          {...finderMenu(part, onRevealFolderInFinder && (() => onRevealFolderInFinder(parts.slice(0, index + 1).join("/"))))}>
-          {index > 0 && <ActionIcon name="chevronRight" />}
-          <span>{part}</span>
-        </li>)}
-        <li className="code-review-document-file" aria-current="page" {...finderMenu(filename, onRevealInFinder)}>
-          {parts.length > 0 && <ActionIcon name="chevronRight" />}
-          <CodeFileIcon path={displayPath} />
-          <h2>{filename}</h2>
-        </li>
-      </ol>
-    </nav>
+    <CodeDocumentBreadcrumb
+      displayPath={displayPath}
+      onRevealFolderInTree={onRevealFolderInTree}
+      onRevealFileInTree={onRevealFileInTree}
+      onRevealInFinder={onRevealInFinder}
+      onRevealFolderInFinder={onRevealFolderInFinder}
+    />
     {gitControls?.(!file.isPlaceholderData && !file.isError)}
   </div>;
   const reviewKey = branchReviewKey ?? project.key;
@@ -280,7 +348,6 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
         {inspector}
       </div>{dock}<div className="code-review-reading-status">{status}</div></>}
     {change && !diffAvailable && fullText !== undefined && <p className="code-review-status" role="status">{t("codeReview.diffUnavailable")}</p>}
-    {contextMenu.surface}
   </>;
 }
 

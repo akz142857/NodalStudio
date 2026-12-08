@@ -687,6 +687,54 @@ pub(crate) async fn terminal_open_url(url: String) -> Result<(), String> {
         .map_err(|error| format!("Could not open URL: {error}"))?
 }
 
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+async fn write_system_clipboard_text(app: &AppHandle, text: String) -> Result<(), String> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::{NSArray, NSString};
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let clipboard = NSPasteboard::generalPasteboard();
+        clipboard.clearContents();
+        let value = NSString::from_str(&text);
+        let object = ProtocolObject::from_ref(&*value);
+        let outcome = if clipboard.writeObjects(&NSArray::from_slice(&[object])) {
+            Ok(())
+        } else {
+            Err("Failed to write text to macOS clipboard.".to_owned())
+        };
+        let _ = sender.send(outcome);
+    })
+    .map_err(|error| format!("Failed to schedule clipboard write: {error}"))?;
+    receiver
+        .await
+        .map_err(|_| "Clipboard write task was cancelled.".to_owned())?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn write_system_clipboard_text(_app: &AppHandle, _text: String) -> Result<(), String> {
+    Err("Native clipboard write is not implemented on this platform.".to_owned())
+}
+
+fn validate_clipboard_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err("Clipboard payload exceeds maximum allowed size.".to_owned());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn terminal_write_clipboard(app: AppHandle, text: String) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    validate_clipboard_text(&text)?;
+    write_system_clipboard_text(&app, text).await
+}
+
 #[derive(Serialize)]
 pub(crate) struct TerminalLocalPath {
     path: String,
@@ -768,6 +816,16 @@ mod tests {
         assert!(super::parse_terminal_write_request(&body, &HeaderMap::new()).is_err());
         let invalid = InvokeBody::Json(serde_json::json!([256]));
         assert!(super::parse_terminal_write_request(&invalid, &headers).is_err());
+    }
+
+    #[test]
+    fn clipboard_write_validation_enforces_size_limit() {
+        assert!(super::validate_clipboard_text("的设计").is_ok());
+        assert!(super::validate_clipboard_text(&"a".repeat(super::MAX_CLIPBOARD_TEXT_BYTES)).is_ok());
+        assert!(
+            super::validate_clipboard_text(&"a".repeat(super::MAX_CLIPBOARD_TEXT_BYTES + 1))
+                .is_err()
+        );
     }
 
     #[test]

@@ -114,8 +114,8 @@ export class TauriPlatform implements NodalStudioPlatform {
   onSyncAutoMerged(callback: (count: number) => void): Promise<() => void> {
     return listen<number>("nodalstudio:sync-auto-merged", (event) => callback(event.payload));
   }
-  setWindowThemeBackground(light: boolean): Promise<void> {
-    return invoke<void>("set_window_theme_background", { light }).catch(() => {});
+  setWindowThemeBackground(theme: import("./settings-types").Theme): Promise<void> {
+    return invoke<void>("set_window_theme_background", { theme }).catch(() => {});
   }
   async onWindowFullscreenChange(callback: (fullscreen: boolean) => void): Promise<() => void> {
     const appWindow = getCurrentWindow();
@@ -167,6 +167,11 @@ export class TauriPlatform implements NodalStudioPlatform {
     changeAllIndex: (projectId, comparison, indexRevision) => invoke("change_all_code_review_index", { projectId, comparison, indexRevision }),
     changeIndex: (projectId, input) => invoke("change_code_review_index", { projectId, input }),
     restoreFiles: (projectId, input) => invoke("restore_code_review_files", { projectId, input }),
+    gitFetch: (projectId, remote) => invoke("code_review_git_fetch", { projectId, remote: remote ?? null }),
+    gitPull: (projectId, strategy) => invoke("code_review_git_pull", { projectId, strategy: strategy ?? "ff_only" }),
+    gitPush: (projectId, remote, branch, setUpstream = true) => invoke("code_review_git_push_branch", { projectId, remote, branch, setUpstream }),
+    gitCommit: (projectId, message, stageAll = false) => invoke("code_review_git_commit", { projectId, message, stageAll }),
+    gitSwitchBranch: (projectId, branch, create = false, startPoint) => invoke("code_review_git_switch_branch", { projectId, branch, create, startPoint: startPoint ?? null }),
     directory: (projectId, path, compact) => invoke("list_code_review_directory", { projectId, path, compact }),
     createEntry: (projectId, directory, name, kind) => invoke("create_code_review_entry", { projectId, directory, name, kind }),
     renameEntry: (projectId, path, newName) => invoke("rename_code_review_entry", { projectId, path, newName }),
@@ -257,6 +262,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     revokeFolderAccess: (path) => invoke("terminal_revoke_folder_access", { path }),
     pickFolder: () => invoke("pick_workspace_path", { kind: "terminalFolder" }),
     openUrl: (url) => invoke("terminal_open_url", { url }),
+    writeClipboardText: (text) => invoke("terminal_write_clipboard", { text }),
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
     openLocalPath: (sessionId, path) => invoke("terminal_open_local_path", { sessionId, path }),
   };

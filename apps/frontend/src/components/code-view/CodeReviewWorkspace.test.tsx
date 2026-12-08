@@ -3238,3 +3238,45 @@ it("opens project content search popup on two quick Right Shift taps without fal
   tap(2320);
   expect(await screen.findByRole("combobox", { name: "Project Content" })).toHaveFocus();
 });
+
+it("clicks a breadcrumb folder segment from Changes to open and expand that folder in Files", async () => {
+  const project = { id: "crumb-nav", key: "crumb-nav", name: "Breadcrumb project", git: "ready", baseline: "abc123" } as const;
+  const path = "apps/desktop/src/main.rs";
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project),
+    choose: () => Promise.resolve(null),
+    changes: () => Promise.resolve({
+      limited: false,
+      files: [{ path, previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "rs-1" }],
+    }),
+    paths: () => Promise.resolve({ limited: false, paths: [path] }),
+    directory: (_, dirPath) => {
+      if (dirPath === "") return Promise.resolve({ limited: false, entries: [{ name: "apps", path: "apps", directory: true }, { name: "README.md", path: "README.md", directory: false }] });
+      if (dirPath === "apps") return Promise.resolve({ limited: false, entries: [{ name: "desktop", path: "apps/desktop", directory: true }, { name: "frontend", path: "apps/frontend", directory: true }] });
+      if (dirPath === "apps/desktop") return Promise.resolve({ limited: false, entries: [{ name: "src", path: "apps/desktop/src", directory: true }, { name: "Cargo.toml", path: "apps/desktop/Cargo.toml", directory: false }] });
+      if (dirPath === "apps/desktop/src") return Promise.resolve({ limited: false, entries: [{ name: "main.rs", path, directory: false }] });
+      return Promise.resolve({ limited: false, entries: [] });
+    },
+    file: () => Promise.resolve({
+      before: { state: "text", text: "fn main() {}" },
+      after: { state: "text", text: "fn main() { println!(\"hi\"); }" },
+      evidence: "rs-1",
+      indexOnly: false,
+    }),
+  };
+  renderWorkspace(api);
+  expect(await screen.findByRole("textbox", { name: path })).toBeVisible();
+  const breadcrumbs = screen.getByRole("navigation", { name: "File path" });
+  const desktopCrumb = within(breadcrumbs).getByRole("button", { name: "desktop" });
+  fireEvent.click(desktopCrumb);
+
+  const filesSidebar = within(await screen.findByRole("complementary", { name: "Project files" }));
+  const desktopRow = await filesSidebar.findByRole("button", { name: "desktop" });
+  expect(desktopRow).toHaveAttribute("aria-expanded", "true");
+  expect(await filesSidebar.findByRole("button", { name: "src" })).toBeVisible();
+
+  const fileHeading = within(breadcrumbs).getByRole("heading", { level: 2, name: "main.rs" });
+  const fileCrumb = within(fileHeading).getByRole("button", { name: "main.rs" });
+  fireEvent.click(fileCrumb);
+  expect(await filesSidebar.findByRole("button", { name: "main.rs" })).toHaveFocus();
+});

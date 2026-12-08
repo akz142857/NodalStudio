@@ -92,6 +92,7 @@ export interface TerminalPlatform {
   revokeFolderAccess?(path: string): Promise<TerminalRevokeFolderResult>;
   pickFolder?(): Promise<string | null>;
   openUrl(url: string): Promise<void>;
+  writeClipboardText?(text: string): Promise<void>;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;
 }

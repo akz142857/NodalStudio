@@ -10,9 +10,10 @@ import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, ty
 import { ActionIcon } from "../ActionIcon";
 import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view/code-review-file-types";
 import { stripTerminalControlChars } from "../agents/renderer";
+import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
-import { createTerminalCommandHistory } from "./terminal-command-history";
+import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
@@ -21,8 +22,9 @@ import {
   localPreviewPortsStore,
 } from "./terminal-preview-ports";
 import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
-import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
-import { terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
+import { writeTerminalClipboard } from "./terminal-clipboard";
+import { applyOsc6, parseOsc52, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
+import { terminalCellAtPoint, terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
 import { TerminalInputPausedBanner } from "./TerminalInputPausedBanner";
@@ -71,6 +73,8 @@ export interface TerminalPaneProps {
   codeNavigation?: TerminalCodeNavigation;
   onOpenMarkdown?: (target: CodeFileOpenRequest) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
+  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => void;
+  onCommandHistoryChange?: (paneId: string) => void;
   hostActions: TerminalHostActions;
   registerController: (paneId: string, controller: TerminalPaneController | null) => void;
   onFocusPane: (paneId: string) => void;
@@ -95,6 +99,8 @@ export function TerminalPane({
   codeNavigation,
   onOpenMarkdown,
   onSendToAgent,
+  onSendAttachmentToAgent,
+  onCommandHistoryChange,
   hostActions,
   registerController,
   onFocusPane,
@@ -224,7 +230,13 @@ export function TerminalPane({
   const [paneMenu, setPaneMenu] = useState<{
     x: number; y: number; selection: string; path?: TerminalPath; canResolveCodeFile: boolean; codeFile?: CodeFileOpenRequest;
     canStartCopyMode: boolean;
-    commandActions?: { previous: boolean; next: boolean; copy: boolean };
+    commandActions?: {
+      previous: boolean;
+      next: boolean;
+      copy: boolean;
+      targetCommand?: TerminalCommandSummary;
+      isLatestTarget?: boolean;
+    };
   } | null>(null);
 
   const hostActionsRef = useRef(hostActions);
@@ -234,6 +246,10 @@ export function TerminalPane({
   const onPaneExitRef = useRef(onPaneExit);
   const onFocusPaneRef = useRef(onFocusPane);
   const onSearchOpenChangeRef = useRef(onSearchOpenChange);
+  const onCommandHistoryChangeRef = useRef(onCommandHistoryChange);
+  useLayoutEffect(() => {
+    onCommandHistoryChangeRef.current = onCommandHistoryChange;
+  }, [onCommandHistoryChange]);
   const paneIdRef = useRef(pane.paneId);
   const stopCopyMode = useCallback((restoreFocus: boolean) => {
     const copyMode = copyModeRef.current;
@@ -299,9 +315,15 @@ export function TerminalPane({
     disposables.push({
       dispose: () => container.removeEventListener("mousedown", preserveSelectionOnRightClick, true),
     });
-    const history = createTerminalCommandHistory(term, (lastCommandExitCode) => {
-      onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode });
-    });
+    const history = createTerminalCommandHistory(
+      term,
+      (lastCommandExitCode) => {
+        onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode });
+      },
+      () => {
+        onCommandHistoryChangeRef.current?.(paneIdRef.current);
+      },
+    );
     commandHistoryRef.current = history;
     const links = attachTerminalLinks(container, term, apple, linkContext);
     linksRef.current = links;
@@ -430,6 +452,17 @@ export function TerminalPane({
       }),
     );
 
+    // OSC 52: write-only clipboard protocol (SSH / tmux / Codex / Claude Code / Neovim)
+    disposables.push(
+      term.parser.registerOscHandler(52, (payload) => {
+        const parsed = parseOsc52(payload);
+        if (parsed) {
+          void writeTerminalClipboard(parsed.text, api);
+        }
+        return true;
+      }),
+    );
+
     // OSC 777: rxvt / Ghostty / Claude Code notifications
     disposables.push(
       term.parser.registerOscHandler(777, (payload) => {
@@ -485,8 +518,8 @@ export function TerminalPane({
         if (!selectingFindMatchRef.current && !copyModeRef.current) setFindMatch(undefined);
         if (copyModeRef.current || !settingsRef.current.copyOnSelect) return;
         const selected = term.getSelection();
-        if (selected && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(selected).catch(() => {});
+        if (selected) {
+          void writeTerminalClipboard(selected, api);
         }
       }),
     );
@@ -604,8 +637,8 @@ export function TerminalPane({
             event.preventDefault();
             if (term.hasSelection()) {
               const selection = term.getSelection();
-              if (selection && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(selection).catch(() => {});
+              if (selection) {
+                void writeTerminalClipboard(selection, api);
               }
             }
             return false;
@@ -639,9 +672,9 @@ export function TerminalPane({
         if (event.code === "Digit0") { event.preventDefault(); adjustFontSize("reset"); return false; }
         if (key === "c" && term.hasSelection()) {
           const selection = term.getSelection();
-          if (selection && navigator.clipboard?.writeText) {
+          if (selection) {
             event.preventDefault();
-            void navigator.clipboard.writeText(selection).catch(() => {});
+            void writeTerminalClipboard(selection, api);
             return false;
           }
         }
@@ -675,9 +708,7 @@ export function TerminalPane({
         if (!term.hasSelection()) return false;
         const text = term.getSelection();
         if (!text) return false;
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(text).catch(() => {});
-        }
+        void writeTerminalClipboard(text, api);
         return true;
       },
       pasteText: (text: string) => {
@@ -699,6 +730,10 @@ export function TerminalPane({
       selectAll: () => term.selectAll(),
       openSearch: () => onSearchOpenChangeRef.current(paneIdRef.current, true),
       getLastCommandOutput: () => commandHistoryRef.current?.copyLastOutput(),
+      listCommands: () => commandHistoryRef.current?.listCommands() ?? [],
+      selectCommand: (id: string) => Boolean(commandHistoryRef.current?.selectCommand(id)),
+      readCommandOutput: (id: string) =>
+        commandHistoryRef.current?.readCommandOutput(id) ?? { ok: false, reason: "not_found" },
     };
     registerController(pane.paneId, controller);
 
@@ -881,7 +916,7 @@ export function TerminalPane({
       returnViewportRef.current = undefined;
       stopCopyMode(false);
       setPaneMenu(null);
-      history.clear();
+      history.clear({ silent: true });
       commandHistoryRef.current = null;
       webglAddonRef.current?.dispose();
       webglAddonRef.current = null;
@@ -1064,13 +1099,11 @@ export function TerminalPane({
     const text = readCopyModeSelection();
     if (!text) {
       if (copyModeRef.current) setCopyFeedback("empty");
-    } else if (navigator.clipboard?.writeText) {
+    } else {
       const finish = (feedback: "copied" | "failed") => {
         if (copyModeRef.current === mode) setCopyFeedback(feedback);
       };
-      void navigator.clipboard.writeText(text).then(() => finish("copied"), () => finish("failed"));
-    } else {
-      setCopyFeedback("failed");
+      void writeTerminalClipboard(text, api).then((ok) => finish(ok ? "copied" : "failed"));
     }
   }
 
@@ -1122,7 +1155,21 @@ export function TerminalPane({
     const path = hit?.reference.kind === "path" ? hit.reference.path : undefined;
     const history = commandHistoryRef.current;
     const canResolveCodeFile = Boolean(local && codeNavigation);
-    const commandActions = history ? { previous: history.canNavigate(-1), next: history.canNavigate(1), copy: history.canCopy() } : undefined;
+    const cell = terminal && screen ? terminalCellAtPoint(terminal, screen, event) : undefined;
+    const hitCommand = cell ? history?.commandAtRow(cell.row) : undefined;
+    const selectedCommand = history?.selectedCommand();
+    const latestCommand = history?.latestCommand();
+    const targetCommand = hitCommand ?? selectedCommand ?? latestCommand;
+    const isLatestTarget = Boolean(targetCommand && latestCommand && targetCommand.id === latestCommand.id);
+    const commandActions = history
+      ? {
+          previous: history.canNavigate(-1),
+          next: history.canNavigate(1),
+          copy: targetCommand ? targetCommand.hasLiveOutput : history.canCopy(),
+          targetCommand,
+          isLatestTarget,
+        }
+      : undefined;
     const menu = {
       x: event.clientX,
       y: event.clientY,
@@ -1190,20 +1237,42 @@ export function TerminalPane({
   }
 
   const copyText = (text: string | undefined) => {
-    if (text && navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).catch(() => {});
+    if (text) void writeTerminalClipboard(text, api);
   };
-  const sendOutputToAgent = (rawText: string, kind: "selection" | "command") => {
-    if (!onSendToAgent) return;
+  const canSendAgent = Boolean(onSendAttachmentToAgent || onSendToAgent);
+  const sendOutputToAgent = (
+    rawText: string,
+    kind: "selection" | "command",
+    options?: {
+      command?: TerminalCommandSummary;
+      switchToWorkspace?: boolean;
+    },
+  ) => {
+    if (!canSendAgent) return;
     const trimmed = rawText.trim();
     if (!trimmed) return;
-    const MAX_LOG_CHARS = 8000;
-    const clipped = trimmed.length > MAX_LOG_CHARS
-      ? `…\n${trimmed.slice(-MAX_LOG_CHARS)}`
-      : trimmed;
+    const cmd = options?.command;
+    const effectiveCwd = cmd?.cwd ?? pane.cwd;
+    const effectiveExitCode = kind === "command" ? (cmd?.exitCode ?? pane.lastCommandExitCode) : undefined;
+    const isRemote = Boolean(pane.sshHostId || pane.sessionKind === "ssh");
+    const attachment = buildTerminalAttachment({
+      kind: kind === "command" ? "terminal_command" : "terminal_selection",
+      rawText: trimmed,
+      paneId: pane.paneId,
+      commandId: cmd?.id,
+      commandText: cmd?.commandText,
+      cwd: effectiveCwd,
+      isRemote,
+      exitCode: effectiveExitCode,
+      titleFallback: kind === "command"
+        ? (cmd ? `#${cmd.seq}` : t("terminal.history.commandFallback"))
+        : t("terminal.history.selectionFallback"),
+    });
     const metaParts: string[] = [];
-    if (pane.cwd) metaParts.push(`${t("terminal.detailsDirectory")}: \`${pane.cwd}\``);
-    if (kind === "command" && pane.lastCommandExitCode !== undefined) {
-      metaParts.push(`${t("terminal.detailsCommandExitCode")}: \`${pane.lastCommandExitCode}\``);
+    if (cmd?.commandText) metaParts.push(`\`${cmd.commandText}\``);
+    if (effectiveCwd) metaParts.push(`${t("terminal.detailsDirectory")}: \`${effectiveCwd}\``);
+    if (effectiveExitCode !== undefined) {
+      metaParts.push(`${t("terminal.detailsCommandExitCode")}: \`${effectiveExitCode}\``);
     }
     const lead = t(
       kind === "command"
@@ -1211,10 +1280,21 @@ export function TerminalPane({
         : "terminal.paneMenu.agentSelectionLead",
     );
     const metaBlock = metaParts.length > 0 ? `\n\n${metaParts.join(" · ")}` : "";
-    onSendToAgent(
-      `${lead}${metaBlock}\n\n\`\`\`text\n${clipped}\n\`\`\``,
-      t("terminal.paneMenu.sentToAgent"),
-    );
+    const prompt = `${lead}${metaBlock}\n\n\`\`\`text\n${attachment.excerpt}\n\`\`\``;
+    const notice = options?.switchToWorkspace === false
+      ? t("terminal.paneMenu.addedToAgentDraft")
+      : t("terminal.paneMenu.sentToAgent");
+    if (onSendAttachmentToAgent) {
+      onSendAttachmentToAgent({
+        attachment,
+        prompt,
+        notice,
+        switchToWorkspace: options?.switchToWorkspace ?? true,
+        cwd: isRemote ? undefined : effectiveCwd,
+      });
+      return;
+    }
+    onSendToAgent?.(prompt, notice);
   };
   const menuPath = paneMenu?.path;
   const menuCodeFile = paneMenu?.codeFile;
@@ -1233,11 +1313,11 @@ export function TerminalPane({
       disabled: !paneMenu?.selection,
       run: () => copyText(paneMenu?.selection),
     },
-    ...(onSendToAgent && paneMenu?.selection?.trim() ? [{
+    ...(canSendAgent && paneMenu?.selection?.trim() ? [{
       label: t("terminal.paneMenu.sendSelectionToAgent"),
       leading: <ActionIcon name="ai" />,
       run: () => {
-        if (paneMenu.selection) sendOutputToAgent(paneMenu.selection, "selection");
+        if (paneMenu.selection) sendOutputToAgent(paneMenu.selection, "selection", { switchToWorkspace: true });
       },
     }] : []),
     ...(menuPath ? [{
@@ -1308,20 +1388,56 @@ export function TerminalPane({
         run: () => commandHistoryRef.current?.navigate(1),
       },
       {
-        label: t("terminal.paneMenu.copyCommandOutput"),
+        label: commandActions.targetCommand && !commandActions.isLatestTarget
+          ? t("terminal.paneMenu.copySelectedCommandOutput")
+          : t("terminal.paneMenu.copyCommandOutput"),
+        description: commandActions.targetCommand?.commandText
+          ? `${commandActions.targetCommand.commandText.slice(0, 36)}${commandActions.targetCommand.exitCode !== undefined ? ` · exit ${commandActions.targetCommand.exitCode}` : ""}`
+          : undefined,
         leading: <ActionIcon name="copy" />,
         disabled: !commandActions.copy,
-        run: () => copyText(commandHistoryRef.current?.copyLastOutput()),
-      },
-      ...(onSendToAgent ? [{
-        label: t("terminal.paneMenu.sendCommandOutputToAgent"),
-        leading: <ActionIcon name="ai" />,
-        disabled: !commandActions.copy,
         run: () => {
-          const out = commandHistoryRef.current?.copyLastOutput();
-          if (out) sendOutputToAgent(out, "command");
+          const target = commandActions.targetCommand;
+          if (target) {
+            const read = commandHistoryRef.current?.readCommandOutput(target.id);
+            if (read?.ok) copyText(read.text);
+          } else {
+            copyText(commandHistoryRef.current?.copyLastOutput());
+          }
         },
-      }] : []),
+      },
+      ...(canSendAgent ? [
+        {
+          label: t("terminal.paneMenu.sendCommandOutputToAgent"),
+          leading: <ActionIcon name="ai" />,
+          disabled: !commandActions.copy,
+          run: () => {
+            const target = commandActions.targetCommand;
+            if (target) {
+              const read = commandHistoryRef.current?.readCommandOutput(target.id);
+              if (read?.ok) sendOutputToAgent(read.text, "command", { command: read.summary, switchToWorkspace: true });
+            } else {
+              const out = commandHistoryRef.current?.copyLastOutput();
+              if (out) sendOutputToAgent(out, "command", { switchToWorkspace: true });
+            }
+          },
+        },
+        ...(onSendAttachmentToAgent ? [{
+          label: t("terminal.paneMenu.addCommandToAgentDraft"),
+          leading: <ActionIcon name="add" />,
+          disabled: !commandActions.copy,
+          run: () => {
+            const target = commandActions.targetCommand;
+            if (target) {
+              const read = commandHistoryRef.current?.readCommandOutput(target.id);
+              if (read?.ok) sendOutputToAgent(read.text, "command", { command: read.summary, switchToWorkspace: false });
+            } else {
+              const out = commandHistoryRef.current?.copyLastOutput();
+              if (out) sendOutputToAgent(out, "command", { switchToWorkspace: false });
+            }
+          },
+        }] : []),
+      ] : []),
     ] : []),
     {
       label: t("terminal.menu.splitRight"),
