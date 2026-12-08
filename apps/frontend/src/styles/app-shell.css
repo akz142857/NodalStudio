@@ -499,10 +499,15 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
   text-align: start;
 }
 .structure-tools-menu > button:disabled { color: var(--ds-tertiary); }
-.structure-tools-menu > button:not(:disabled):is(:hover, :focus-visible) {
-  outline: none;
-  color: var(--ds-on-accent);
-  background: var(--ds-accent-fill);
+.structure-tools-menu > button:not(:disabled):hover {
+  color: var(--ds-menu-item-hover-text);
+  background: var(--ds-menu-item-hover-bg);
+}
+.structure-tools-menu > button:not(:disabled):focus-visible {
+  outline: var(--ds-menu-focus-outline);
+  color: var(--ds-menu-item-focus-text);
+  background: var(--ds-menu-item-focus-bg);
+  box-shadow: none;
 }
 .structure-tools-menu > button > svg { flex: none; width: var(--ds-icon-size); height: var(--ds-icon-size); }
 .structure-tools-menu > [role="separator"] { margin: 4px 8px; border-top: 1px solid var(--ds-separator); }

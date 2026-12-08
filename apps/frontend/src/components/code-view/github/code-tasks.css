@@ -187,21 +187,27 @@
   color: var(--ds-tertiary);
 }
 
-.ds-surface .code-tasks-popover-link:hover:not(:disabled),
-.ds-surface .code-tasks-popover-link:focus-visible:not(:disabled) {
-  background: var(--ds-accent-fill);
-  color: var(--ds-on-accent);
+.ds-surface .code-tasks-popover-link:hover:not(:disabled) {
+  background: var(--ds-menu-item-hover-bg);
+  color: var(--ds-menu-item-hover-text);
   outline: none;
 }
 
+.ds-surface .code-tasks-popover-link:focus-visible:not(:disabled) {
+  background: var(--ds-menu-item-focus-bg);
+  color: var(--ds-menu-item-focus-text);
+  outline: var(--ds-menu-focus-outline);
+  box-shadow: none;
+}
+
 .ds-surface .code-tasks-popover-link:active:not(:disabled) {
-  background: var(--ds-accent-hover);
-  color: var(--ds-on-accent);
+  background: var(--ds-menu-item-selected-bg);
+  color: var(--ds-menu-item-selected-text);
 }
 
 .ds-surface .code-tasks-popover-link:hover:not(:disabled) > svg,
 .ds-surface .code-tasks-popover-link:focus-visible:not(:disabled) > svg {
-  color: var(--ds-on-accent);
+  color: var(--ds-menu-item-hover-icon);
 }
 
 /* Compact top controls: Search + Native macOS Recessed Segmented Control */
@@ -812,37 +818,43 @@
   color: var(--ds-danger);
 }
 
-.ds-surface .code-tasks-context-item:hover:not(:disabled),
-.ds-surface .code-tasks-context-item:focus-visible:not(:disabled) {
-  background: var(--ds-accent-fill);
-  color: var(--ds-on-accent);
+.ds-surface .code-tasks-context-item:hover:not(:disabled) {
+  background: var(--ds-menu-item-hover-bg);
+  color: var(--ds-menu-item-hover-text);
   box-shadow: none;
   outline: none;
 }
 
+.ds-surface .code-tasks-context-item:focus-visible:not(:disabled) {
+  background: var(--ds-menu-item-focus-bg);
+  color: var(--ds-menu-item-focus-text);
+  box-shadow: none;
+  outline: var(--ds-menu-focus-outline);
+}
+
 .ds-surface .code-tasks-context-item:active:not(:disabled) {
-  background: var(--ds-accent-hover);
-  color: var(--ds-on-accent);
+  background: var(--ds-menu-item-selected-bg);
+  color: var(--ds-menu-item-selected-text);
 }
 
 .ds-surface .code-tasks-context-item:hover:not(:disabled) > svg,
 .ds-surface .code-tasks-context-item:focus-visible:not(:disabled) > svg,
 .ds-surface .code-tasks-context-item:active:not(:disabled) > svg {
-  color: var(--ds-on-accent);
+  color: var(--ds-menu-item-hover-icon);
   opacity: 1;
 }
 
 .ds-surface .code-tasks-context-item[data-destructive="true"]:hover:not(:disabled),
 .ds-surface .code-tasks-context-item[data-destructive="true"]:focus-visible:not(:disabled),
 .ds-surface .code-tasks-context-item[data-destructive="true"]:active:not(:disabled) {
-  background: var(--ds-danger-fill);
-  color: var(--ds-on-accent);
+  background: var(--ds-menu-item-danger-hover-bg);
+  color: var(--ds-menu-item-danger-hover-text);
 }
 
 .ds-surface .code-tasks-context-item[data-destructive="true"]:hover:not(:disabled) > svg,
 .ds-surface .code-tasks-context-item[data-destructive="true"]:focus-visible:not(:disabled) > svg,
 .ds-surface .code-tasks-context-item[data-destructive="true"]:active:not(:disabled) > svg {
-  color: var(--ds-on-accent);
+  color: var(--ds-menu-item-danger-hover-text);
   opacity: 1;
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
@@ -50,6 +50,7 @@ export function TerminalTabMenu({
   const originBounds = useRef<DOMRect>(undefined);
   const splitBounds = useRef<DOMRect>(undefined);
   const closeSubTimer = useRef<number | undefined>(undefined);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [splitSubOpen, setSplitSubOpen] = useState(false);
 
   useLayoutEffect(() => {
@@ -177,6 +178,18 @@ export function TerminalTabMenu({
   const splitRightShortcut = formatCommandShortcut(apple ? "Mod+D" : "Ctrl+Shift+D", apple);
   const splitDownShortcut = formatCommandShortcut(apple ? "Mod+Shift+D" : "Ctrl+Shift+E", apple);
 
+  function syncPointerFocus(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "touch") return;
+    const prev = lastPointerRef.current;
+    if (prev && prev.x === event.clientX && prev.y === event.clientY) return;
+    lastPointerRef.current = { x: event.clientX, y: event.clientY };
+    if (event.currentTarget === rootRef.current && subRef.current?.contains(document.activeElement)) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== event.currentTarget && event.currentTarget.contains(active)) {
+      event.currentTarget.focus({ preventScroll: true });
+    }
+  }
+
   return createPortal(
     <div className="terminal-menu-layer">
       <div
@@ -185,6 +198,7 @@ export function TerminalTabMenu({
         role="menu"
         tabIndex={-1}
         aria-label={t("terminal.menu.tabActions")}
+        onPointerMove={syncPointerFocus}
         onKeyDown={handleMenuKeyDown}
       >
         {tab.kind === "terminal" && <><button
@@ -339,6 +353,7 @@ export function TerminalTabMenu({
           aria-label={t("terminal.menu.splitTerminal")}
           onMouseEnter={openSubmenu}
           onMouseLeave={scheduleCloseSubmenu}
+          onPointerMove={syncPointerFocus}
           onKeyDown={handleMenuKeyDown}
         >
           <button

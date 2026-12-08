@@ -13,7 +13,7 @@ function renderHub(props: Parameters<typeof TopbarAgentHub>[0]) {
 }
 
 describe("TopbarAgentHub & agent-presence-store", () => {
-  it("prioritizes needs_attention > running > error > unread > idle members", () => {
+  it("prioritizes needs_attention > error > running > unread > idle members", () => {
     const base: Omit<AgentPresenceMember, "id" | "status" | "isLead"> = {
       repoKey: "repo",
       label: "Agent",
@@ -31,9 +31,75 @@ describe("TopbarAgentHub & agent-presence-store", () => {
       { ...base, id: "idle", status: "idle", isLead: true },
       { ...base, id: "unread", status: "unread", isLead: false },
       { ...base, id: "running", status: "running", isLead: false },
+      { ...base, id: "failed", status: "error", isLead: false },
       { ...base, id: "approval", status: "needs_attention", isLead: false },
     ]);
-    expect(sorted.map((m) => m.id)).toEqual(["approval", "running", "unread", "idle"]);
+    expect(sorted.map((m) => m.id)).toEqual(["approval", "failed", "running", "unread", "idle"]);
+  });
+
+  it("highlights error urgency above running and exposes ready-to-review diff jumps", () => {
+    const store = createAgentPresenceStore();
+    const openRunDiff = vi.fn();
+    store.getState().setActions({ openRunDiff });
+    store.getState().setSnapshot({
+      members: [],
+      pendingDecisions: [],
+      reviewItems: [
+        {
+          runId: "run_1",
+          roleId: "dev",
+          roleLabel: "Builder",
+          worktreePath: "/tmp/wt-fix",
+          changedCount: 3,
+          summary: "Fix failing unit tests",
+        },
+      ],
+      activeRoleId: null,
+      runningCount: 1,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 1,
+    });
+
+    const view = renderHub({
+      store,
+      inAgentsMode: false,
+      compact: false,
+      onOpenAgentsWorkspace: vi.fn(),
+    });
+    const trigger = screen.getByRole("button", { name: "Active agents squad" });
+    expect(trigger).toHaveAttribute("data-urgency", "error");
+    expect(trigger.textContent).toContain("1 failed");
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Diff" }));
+    expect(openRunDiff).toHaveBeenCalledWith(expect.objectContaining({
+      runId: "run_1",
+      worktreePath: "/tmp/wt-fix",
+    }));
+
+    // When errors clear, review urgency surfaces above running.
+    store.getState().setSnapshot({
+      members: [],
+      pendingDecisions: [],
+      reviewItems: [
+        {
+          runId: "run_1",
+          roleId: "dev",
+          roleLabel: "Builder",
+          worktreePath: "/tmp/wt-fix",
+          changedCount: 3,
+          summary: "Fix failing unit tests",
+        },
+      ],
+      activeRoleId: null,
+      runningCount: 1,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+    });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Active agents squad" })).toHaveAttribute("data-urgency", "review");
   });
 
   it("renders approval status, resolves pending decisions in place, and dispatches background prompts without jumping", () => {
@@ -121,16 +187,19 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve & continue" }));
     expect(resolveDecision).toHaveBeenCalledWith("dec_1", true, undefined);
 
-    // Block 2: stop running agent directly
+    // Block 2: stop running agent directly & switch assign target in one click from squad list
     fireEvent.click(screen.getByRole("button", { name: "Stop: Builder" }));
     expect(cancelTurn).toHaveBeenCalledWith("req_42");
 
-    // Block 3: quick dispatch with Enter stays on current mode (switchToAgents: false)
+    fireEvent.click(screen.getByRole("button", { name: "Assign: Builder" }));
+    expect(screen.getByRole("button", { name: "Assign: Builder" })).toHaveAttribute("aria-pressed", "true");
+
+    // Block 3: quick dispatch with Enter stays on current mode (switchToAgents: false) and targets Builder
     const textarea = screen.getByPlaceholderText(/Run in background/);
     fireEvent.change(textarea, { target: { value: "Review indexes" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(dispatchQuickPrompt).toHaveBeenCalledWith({
-      roleId: "lead",
+      roleId: "dev",
       prompt: "[Context Table: public.orders]\n\nReview indexes",
       switchToAgents: false,
     });

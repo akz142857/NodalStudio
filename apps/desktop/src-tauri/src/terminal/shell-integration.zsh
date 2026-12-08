@@ -37,9 +37,66 @@ if [[ -o interactive ]]; then
     builtin printf '\e]133;A\a'
   }
 
+  function __nodal_encode_command_summary() {
+    builtin emulate -L zsh
+    builtin setopt no_multibyte
+    builtin local LC_ALL=C raw=${1[1,140]} encoded= byte hex
+    builtin local -i idx cont ord expected
+    raw=${raw%%$'\n'*}
+    raw=${raw//$'\r'/ }
+    idx=${#raw}
+    cont=0
+    while (( idx > 0 )); do
+      byte=${raw[idx]}
+      ord=$(( #byte ))
+      if (( ord < 128 )); then
+        break
+      elif (( ord < 192 )); then
+        (( cont++ ))
+        (( idx-- ))
+      else
+        if (( ord >= 240 )); then
+          expected=3
+        elif (( ord >= 224 )); then
+          expected=2
+        else
+          expected=1
+        fi
+        if (( cont < expected )); then
+          raw=${raw[1,$(( idx - 1 ))]}
+        fi
+        break
+      fi
+    done
+    if (( idx == 0 && cont > 0 )); then
+      raw=
+    fi
+    if [[ $raw != *[^a-zA-Z0-9._~/@:+-]* ]]; then
+      REPLY=$raw
+      return
+    fi
+    for byte in "${(s::)raw}"; do
+      if [[ $byte == [a-zA-Z0-9._~/@:+-] ]]; then
+        encoded+=$byte
+      else
+        builtin printf -v hex '%%%02X' "'$byte"
+        encoded+=$hex
+      fi
+    done
+    REPLY=$encoded
+  }
+
   function __nodal_preexec() {
     __nodal_track_directory
-    builtin printf '\e]133;C\a'
+    builtin local REPLY=
+    if [[ -n ${1:-} ]]; then
+      __nodal_encode_command_summary "$1"
+    fi
+    if [[ -n $REPLY ]]; then
+      builtin printf '\e]133;C;cmd=%s\a' "$REPLY"
+    else
+      builtin printf '\e]133;C\a'
+    fi
     __nodal_running=1
   }
 

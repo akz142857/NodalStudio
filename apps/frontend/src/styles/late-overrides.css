@@ -154,23 +154,27 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.schema-object-menu > button:hover:not(:disabled),
+.schema-object-menu > button:hover:not(:disabled) {
+  color: var(--ds-menu-item-hover-text);
+  background: var(--ds-menu-item-hover-bg);
+  box-shadow: none;
+}
 .schema-object-menu > button:focus-visible:not(:disabled) {
-  color: var(--ds-on-accent);
-  background: var(--ds-accent-fill);
+  color: var(--ds-menu-item-focus-text);
+  background: var(--ds-menu-item-focus-bg);
   box-shadow: none;
   outline: var(--ds-menu-focus-outline);
 }
 .schema-object-menu > button:hover:not(:disabled) .schema-menu-chevron,
 .schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-chevron {
-  color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent);
+  color: var(--ds-menu-item-hover-meta);
 }
 .schema-object-menu .schema-menu-leading {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  opacity: 0.78;
+  color: var(--ds-secondary);
 }
 .schema-object-menu .schema-menu-leading svg {
   width: 14px;
@@ -191,19 +195,30 @@
 }
 .schema-object-menu > button:hover:not(:disabled) .schema-menu-leading,
 .schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-leading {
-  opacity: 1;
+  color: var(--ds-menu-item-hover-icon);
 }
 .schema-object-menu > button:hover:not(:disabled) .schema-menu-shortcut,
 .schema-object-menu > button:focus-visible:not(:disabled) .schema-menu-shortcut {
-  color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent);
+  color: var(--ds-menu-item-hover-meta);
 }
 .schema-object-menu > button[data-danger="true"] {
   color: var(--ds-danger);
 }
+.schema-object-menu > button[data-danger="true"] .schema-menu-leading {
+  color: var(--ds-danger);
+}
 .schema-object-menu > button[data-danger="true"]:hover:not(:disabled),
 .schema-object-menu > button[data-danger="true"]:focus-visible:not(:disabled) {
-  color: var(--ds-on-accent);
-  background: var(--ds-danger-fill);
+  color: var(--ds-menu-item-danger-hover-text);
+  background: var(--ds-menu-item-danger-hover-bg);
+}
+.schema-object-menu > button[data-danger="true"]:hover:not(:disabled) .schema-menu-leading,
+.schema-object-menu > button[data-danger="true"]:focus-visible:not(:disabled) .schema-menu-leading {
+  color: var(--ds-menu-item-danger-hover-text);
+}
+.schema-object-menu > button[data-danger="true"]:hover:not(:disabled) .schema-menu-shortcut,
+.schema-object-menu > button[data-danger="true"]:focus-visible:not(:disabled) .schema-menu-shortcut {
+  color: var(--ds-menu-item-danger-hover-text);
 }
 .schema-menu-check { display: inline-block; width: 16px; flex: none; }
 .schema-menu-leading { display: inline-flex; margin-inline-end: 2px; align-items: center; vertical-align: middle; flex: none; }

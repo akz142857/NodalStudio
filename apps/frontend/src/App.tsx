@@ -341,7 +341,8 @@ export function App() {
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
-  const [agentPromptRequest, setAgentPromptRequest] = useState<AgentPromptRequest | undefined>(undefined);
+  const [agentPromptQueue, setAgentPromptQueue] = useState<AgentPromptRequest[]>([]);
+  const agentPromptRequest = agentPromptQueue[0];
   const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
   const terminalRequestSeq = useRef(0);
   const agentPromptSeq = useRef(0);
@@ -2046,10 +2047,13 @@ export function App() {
   }
   function sendPromptToAgent(request: Omit<AgentPromptRequest, "id">) {
     agentPromptSeq.current += 1;
-    setAgentPromptRequest({ id: agentPromptSeq.current, ...request });
+    const item: AgentPromptRequest = { id: agentPromptSeq.current, ...request };
+    setAgentPromptQueue((prev) => [...prev.slice(-15), item]);
     setToolsOpen(false);
     setAgentsMounted(true);
-    switchWorkspace("agents");
+    if (request.switchToWorkspace !== false) {
+      switchWorkspace("agents");
+    }
   }
   function findSnapshotTableByRef(ref: { schema: string; name: string }): TableDefinition | undefined {
     return snapshot?.schemas
@@ -2727,7 +2731,8 @@ export function App() {
                     : mode === "terminal"
                       ? "terminal-output"
                       : "model";
-                setAgentPromptRequest({ id: Date.now(), source, prompt });
+                agentPromptSeq.current += 1;
+                setAgentPromptQueue((prev) => [...prev.slice(-15), { id: agentPromptSeq.current, source, prompt }]);
                 if (switchToAgents) {
                   switchWorkspace("agents");
                 }
@@ -3171,6 +3176,15 @@ export function App() {
                 codeReview={platform.codeReview}
                 codeNavigation={terminalCodeNavigation}
                 onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "terminal-output", prompt, notice }) : undefined}
+                onSendAttachmentToAgent={desktopShortcuts ? (payload) => sendPromptToAgent({
+                  source: "terminal-output",
+                  deliveryMode: "attach",
+                  prompt: payload.prompt,
+                  notice: payload.notice,
+                  switchToWorkspace: payload.switchToWorkspace,
+                  sourceCwd: payload.cwd ?? null,
+                  attachments: [payload.attachment],
+                }) : undefined}
                 openRequest={terminalOpenRequest}
                 onConsumeOpenRequest={(id) =>
                   setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
@@ -3228,7 +3242,7 @@ export function App() {
                 onOpenTableInDatabase={snapshot && querySupported && !historyPreview ? openTableInDatabaseFromAgents : undefined}
                 promptRequest={agentPromptRequest}
                 onConsumePromptRequest={(id) =>
-                  setAgentPromptRequest((current) => (current?.id === id ? undefined : current))
+                  setAgentPromptQueue((current) => current.filter((entry) => entry.id !== id))
                 }
                 presenceStore={agentPresenceStore}
                 onSwitchToAgentsMode={() => switchWorkspace("agents")}
@@ -3370,6 +3384,15 @@ export function App() {
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                 onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "code-comments", prompt, notice }) : undefined}
+                onSendAttachmentToAgent={desktopShortcuts ? (payload) => sendPromptToAgent({
+                  source: "code-comments",
+                  deliveryMode: "attach",
+                  prompt: payload.prompt,
+                  notice: payload.notice,
+                  switchToWorkspace: payload.switchToWorkspace,
+                  worktreePath: payload.worktreePath ?? null,
+                  attachments: [payload.attachment],
+                }) : undefined}
                 offlineMode={Boolean(settings.app.privacy.offlineMode)}
                 gitNetworkCliAvailable={runtime.data?.gitNetworkCliAvailable}
                 pendingTaskUrl={pendingGitHubTaskUrl}
@@ -3660,7 +3683,7 @@ export function App() {
             } catch {
               // Ignore storage unavailable errors.
             }
-            setAgentPromptRequest(undefined);
+            setAgentPromptQueue([]);
             setAgentsMounted(false);
             setAgentPresenceStore(createAgentPresenceStore());
             setAgentResetVersion((version) => version + 1);

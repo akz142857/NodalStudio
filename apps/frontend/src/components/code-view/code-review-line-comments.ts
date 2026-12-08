@@ -12,6 +12,58 @@ export interface LineComment {
   status?: LineCommentStatus;
   committedSha?: string;
   resolvedAt?: string;
+  /** Trimmed source line snapshot captured when commenting, used for drift detection & relocation. */
+  lineText?: string;
+  /** HEAD commit SHA when this comment was anchored. */
+  anchoredHeadSha?: string | null;
+}
+
+export interface LineCommentRelocationResult {
+  status: "exact" | "relocated" | "stale";
+  line: number;
+}
+
+const MAX_ANCHOR_LINE_LEN = 240;
+
+function normalizeAnchorLine(line: string | undefined): string {
+  return (line ?? "").trim().slice(0, MAX_ANCHOR_LINE_LEN);
+}
+
+/** Verifies a line comment's anchor against current file lines and attempts a ±15 line relocation. */
+export function relocateLineComment(
+  comment: Pick<LineComment, "line" | "lineText">,
+  fileLines: readonly string[],
+  searchRadius = 15,
+): LineCommentRelocationResult {
+  if (!Number.isInteger(comment.line) || comment.line < 1) {
+    return { status: "stale", line: comment.line };
+  }
+  const expected = normalizeAnchorLine(comment.lineText);
+  if (!expected) {
+    return comment.line <= fileLines.length
+      ? { status: "exact", line: comment.line }
+      : { status: "stale", line: comment.line };
+  }
+  const currentAtLine = normalizeAnchorLine(fileLines[comment.line - 1]);
+  if (currentAtLine === expected) {
+    return { status: "exact", line: comment.line };
+  }
+  for (let offset = 1; offset <= searchRadius; offset += 1) {
+    const down = comment.line + offset;
+    const up = comment.line - offset;
+    const downMatches = down <= fileLines.length && normalizeAnchorLine(fileLines[down - 1]) === expected;
+    const upMatches = up >= 1 && normalizeAnchorLine(fileLines[up - 1]) === expected;
+    if (downMatches && upMatches) {
+      return { status: "stale", line: comment.line };
+    }
+    if (downMatches) {
+      return { status: "relocated", line: down };
+    }
+    if (upMatches) {
+      return { status: "relocated", line: up };
+    }
+  }
+  return { status: "stale", line: comment.line };
 }
 
 export function lineCommentStatus(comment: LineComment): LineCommentStatus {
@@ -95,6 +147,7 @@ export function addLineComment(
   line: number,
   text: string,
   scope: LineCommentScope = "worktree",
+  anchor?: { lineText?: string; anchoredHeadSha?: string | null },
 ): LineComment[] {
   const trimmed = text.trim();
   if (!reviewKey || !path || !trimmed) return loadLineComments(reviewKey, path);
@@ -110,6 +163,8 @@ export function addLineComment(
       createdAt: new Date().toISOString(),
       scope,
       status: "open",
+      ...(anchor?.lineText ? { lineText: normalizeAnchorLine(anchor.lineText) } : {}),
+      ...(anchor?.anchoredHeadSha ? { anchoredHeadSha: anchor.anchoredHeadSha } : {}),
     },
   ];
   store[reviewKey] = { ...project, [path]: next };

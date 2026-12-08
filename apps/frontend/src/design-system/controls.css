@@ -192,7 +192,8 @@ select.ds-select:disabled { opacity: .5; cursor: default; }
   background-color: var(--ds-editor-focus-fill);
 }
 
-:is(.query-composer, .quick-query-editor, .ds-composite-field) > textarea:focus,
+:is(.query-composer, .quick-query-editor, .ds-composite-field, .topbar-agent-hub-composer) > textarea:focus,
+.agents-chat-composer-card > textarea:focus,
 .ds-editor-frame .cm-content:focus {
   background-color: transparent;
   outline: none;
@@ -200,17 +201,23 @@ select.ds-select:disabled { opacity: .5; cursor: default; }
 
 .ds-editor-frame .cm-editor.cm-focused { outline: none; }
 
-/* A focused row gets a fill and a leading marker. Selection uses its own tint. */
+/* Floating menu items follow the unified neutral menu token contract (no left bar).
+ * Keep base specificity low via :where() so danger/selected states override cleanly. */
+:where([role="menu"] button:is([role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"])):focus-visible:not(:disabled) {
+  outline: var(--ds-menu-focus-outline);
+  outline-offset: -2px;
+  color: var(--ds-menu-item-focus-text);
+  background: var(--ds-menu-item-focus-bg);
+  box-shadow: none;
+}
+
+/* A focused list row gets a fill and a leading marker. Selection uses its own tint. */
 :is(
-  button[role="menuitem"],
-  button[role="menuitemradio"],
-  button[role="menuitemcheckbox"],
   button[role="option"],
   .tree-row,
   .model-view-navigation button,
   .review-list button,
-  .ontology-workspace .ontology-list .ontology-definition-row,
-  .data-source-menu-actions > button
+  .ontology-workspace .ontology-list .ontology-definition-row
 ):focus-visible,
 :is(.command-results, .global-search-results, .relationship-target-picker, .relationship-search-results, .code-quick-open > ul, .code-content-results) [role="option"][aria-selected="true"] {
   outline: var(--ds-list-focus-outline);

@@ -335,6 +335,14 @@ struct GitComparison {
     baseline_changed: bool,
     index_revision: String,
     worktrees: Vec<ReviewWorktree>,
+    upstream: Option<String>,
+    ahead: usize,
+    behind: usize,
+    main_ref: Option<String>,
+    behind_main: usize,
+    last_fetched_at_ms: Option<u64>,
+    can_sync_remote: bool,
+    local_branches: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -346,6 +354,8 @@ struct ReviewWorktree {
     head: Option<String>,
     primary: bool,
     current: bool,
+    ahead: usize,
+    behind: usize,
 }
 
 #[derive(Serialize)]
@@ -945,6 +955,7 @@ impl Project {
         } else {
             collect_previous_review(&directory, &repo, &index, baseline.commit).ok()
         };
+        let sync_status = compute_git_sync_status(&repo, &head);
         let git = GitComparison {
             branch: head.branch(),
             head: head.commit.map(|commit| commit.to_string()),
@@ -952,6 +963,14 @@ impl Project {
             baseline_changed: baseline != head,
             index_revision: review_index_revision(&review_index::revision(&index), &head),
             worktrees: review_worktrees(&repo),
+            upstream: sync_status.upstream,
+            ahead: sync_status.ahead,
+            behind: sync_status.behind,
+            main_ref: sync_status.main_ref,
+            behind_main: sync_status.behind_main,
+            last_fetched_at_ms: sync_status.last_fetched_at_ms,
+            can_sync_remote: sync_status.can_sync_remote,
+            local_branches: sync_status.local_branches,
         };
         let branch = head
             .commit
@@ -1338,6 +1357,185 @@ fn review_index_revision(index_revision: &str, head: &GitHead) -> String {
     )
 }
 
+struct GitSyncStatus {
+    upstream: Option<String>,
+    ahead: usize,
+    behind: usize,
+    main_ref: Option<String>,
+    behind_main: usize,
+    last_fetched_at_ms: Option<u64>,
+    can_sync_remote: bool,
+    local_branches: Vec<String>,
+}
+
+fn default_remote_name(repo: &git2::Repository) -> Option<String> {
+    if repo.find_remote("origin").is_ok()
+        || repo.find_reference("refs/remotes/origin/HEAD").is_ok()
+        || repo.find_reference("refs/remotes/origin/main").is_ok()
+        || repo.find_reference("refs/remotes/origin/master").is_ok()
+    {
+        return Some("origin".to_owned());
+    }
+    repo.remotes()
+        .ok()
+        .and_then(|remotes| remotes.iter().flatten().flatten().next().map(ToOwned::to_owned))
+}
+
+fn resolve_branch_upstream(
+    repo: &git2::Repository,
+    branch_name: &str,
+) -> Option<(String, Oid)> {
+    if let Ok(branch) = repo.find_branch(branch_name, git2::BranchType::Local)
+        && let Ok(upstream) = branch.upstream()
+        && let Ok(full_name) = upstream.get().name()
+        && let Some(label) = full_name.strip_prefix("refs/remotes/")
+        && let Ok(commit) = upstream.get().peel_to_commit()
+    {
+        return Some((label.to_owned(), commit.id()));
+    }
+    if let Some(remote) = default_remote_name(repo) {
+        let fallback_ref = format!("refs/remotes/{remote}/{branch_name}");
+        if let Ok(reference) = repo.find_reference(&fallback_ref)
+            && let Ok(commit) = reference.peel_to_commit()
+        {
+            return Some((format!("{remote}/{branch_name}"), commit.id()));
+        }
+    }
+    None
+}
+
+fn worktree_ahead_behind(repo: &git2::Repository, head: &GitHead) -> (usize, usize) {
+    let Some(head_oid) = head.commit else {
+        return (0, 0);
+    };
+    let Some(branch_name) = head.branch() else {
+        return (0, 0);
+    };
+    let Some((_, upstream_oid)) = resolve_branch_upstream(repo, &branch_name) else {
+        return (0, 0);
+    };
+    repo.graph_ahead_behind(head_oid, upstream_oid)
+        .unwrap_or((0, 0))
+}
+
+fn resolve_default_main_target(repo: &git2::Repository) -> Option<(String, Oid)> {
+    let remote = default_remote_name(repo);
+    let remote_prefix = remote.as_deref().map(|r| format!("refs/remotes/{r}/"));
+    let default = remote
+        .as_deref()
+        .and_then(|r| repo.find_reference(&format!("refs/remotes/{r}/HEAD")).ok());
+    let target = default
+        .as_ref()
+        .and_then(|reference| reference.symbolic_target().ok().flatten());
+    let resolve = |name: &str| {
+        repo.find_reference(name)
+            .ok()?
+            .peel_to_commit()
+            .ok()
+            .map(|commit| (name.to_owned(), commit.id()))
+    };
+    let unambiguous = |prefix: &str| match (
+        resolve(&format!("{prefix}main")),
+        resolve(&format!("{prefix}master")),
+    ) {
+        (Some(branch), None) | (None, Some(branch)) => Some(branch),
+        _ => None,
+    };
+    let from_target = target.and_then(|t| {
+        resolve(t).or_else(|| {
+            let prefix = remote_prefix.as_deref()?;
+            let branch = t.strip_prefix(prefix)?;
+            resolve(&format!("refs/heads/{branch}"))
+        })
+    });
+    let (reference, target_commit) = from_target
+        .or_else(|| remote_prefix.as_deref().and_then(unambiguous))
+        .or_else(|| unambiguous("refs/heads/"))?;
+    let label = reference
+        .strip_prefix("refs/remotes/")
+        .or_else(|| reference.strip_prefix("refs/heads/"))?;
+    Some((label.to_owned(), target_commit))
+}
+
+fn list_local_branches(repo: &git2::Repository, current_branch: Option<&str>) -> Vec<String> {
+    let Ok(iter) = repo.branches(Some(git2::BranchType::Local)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = iter
+        .filter_map(std::result::Result::ok)
+        .filter_map(|(branch, _)| branch.name().ok().flatten().map(ToOwned::to_owned))
+        .collect();
+    names.sort_by(|left, right| {
+        let rank = |name: &str| -> u8 {
+            if Some(name) == current_branch {
+                0
+            } else if name == "main" || name == "master" {
+                1
+            } else {
+                2
+            }
+        };
+        rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
+    });
+    names.truncate(64);
+    names
+}
+
+fn compute_git_sync_status(repo: &git2::Repository, head: &GitHead) -> GitSyncStatus {
+    let branch_name = head.branch();
+    let (upstream, ahead, behind) = match (head.commit, branch_name.as_deref()) {
+        (Some(head_oid), Some(name)) => {
+            if let Some((up_name, up_oid)) = resolve_branch_upstream(repo, name) {
+                let (a, b) = repo
+                    .graph_ahead_behind(head_oid, up_oid)
+                    .unwrap_or((0, 0));
+                (Some(up_name), a, b)
+            } else {
+                (None, 0, 0)
+            }
+        }
+        _ => (None, 0, 0),
+    };
+    let (main_ref, behind_main) = match (head.commit, resolve_default_main_target(repo)) {
+        (Some(head_oid), Some((label, main_oid))) => {
+            let (_, behind_count) = repo
+                .graph_ahead_behind(head_oid, main_oid)
+                .unwrap_or((0, 0));
+            (Some(label), behind_count)
+        }
+        (_, Some((label, _))) => (Some(label), 0),
+        _ => (None, 0),
+    };
+    let fetch_head_mtime = |dir: &std::path::Path| {
+        std::fs::metadata(dir.join("FETCH_HEAD"))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+    };
+    let last_fetched_at_ms = fetch_head_mtime(repo.path())
+        .into_iter()
+        .chain(fetch_head_mtime(repo.commondir()))
+        .max();
+    #[cfg(feature = "mac-app-store")]
+    let can_sync_remote = false;
+    #[cfg(not(feature = "mac-app-store"))]
+    let can_sync_remote = repo
+        .remotes()
+        .is_ok_and(|remotes| !remotes.is_empty());
+    let local_branches = list_local_branches(repo, branch_name.as_deref());
+    GitSyncStatus {
+        upstream,
+        ahead,
+        behind,
+        main_ref,
+        behind_main,
+        last_fetched_at_ms,
+        can_sync_remote,
+        local_branches,
+    }
+}
+
 fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
     let Some(current) = repo.workdir().and_then(|path| path.canonicalize().ok()) else {
         return Vec::new();
@@ -1351,6 +1549,7 @@ fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
             return None;
         }
         let head = GitHead::load(candidate).ok()?;
+        let (ahead, behind) = worktree_ahead_behind(candidate, &head);
         Some(ReviewWorktree {
             path: path.to_str()?.to_owned(),
             name: path.file_name()?.to_string_lossy().into_owned(),
@@ -1358,6 +1557,8 @@ fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
             head: head.commit.map(|id| id.to_string()),
             primary: !candidate.is_worktree(),
             current: path == current,
+            ahead,
+            behind,
         })
     };
     let mut entries = item(repo).into_iter().collect::<Vec<_>>();
@@ -1397,39 +1598,8 @@ fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
 }
 
 fn branch_base(repo: &git2::Repository, head: Oid) -> Option<(String, Oid)> {
-    let default = repo.find_reference("refs/remotes/origin/HEAD").ok();
-    let target = default
-        .as_ref()
-        .and_then(|reference| reference.symbolic_target().ok().flatten());
-    let resolve = |name: &str| {
-        repo.find_reference(name)
-            .ok()?
-            .peel_to_commit()
-            .ok()
-            .map(|commit| (name.to_owned(), commit.id()))
-    };
-    let unambiguous = |prefix: &str| match (
-        resolve(&format!("{prefix}main")),
-        resolve(&format!("{prefix}master")),
-    ) {
-        (Some(branch), None) | (None, Some(branch)) => Some(branch),
-        _ => None,
-    };
-    let (reference, target_commit) = if let Some(target) = target {
-        resolve(target).or_else(|| {
-            let branch = target.strip_prefix("refs/remotes/origin/")?;
-            resolve(&format!("refs/heads/{branch}"))
-        })?
-    } else {
-        unambiguous("refs/remotes/origin/").or_else(|| unambiguous("refs/heads/"))?
-    };
-    let target = reference
-        .strip_prefix("refs/remotes/")
-        .or_else(|| reference.strip_prefix("refs/heads/"))?;
-    Some((
-        target.to_owned(),
-        repo.merge_base(head, target_commit).ok()?,
-    ))
+    let (target, target_commit) = resolve_default_main_target(repo)?;
+    Some((target, repo.merge_base(head, target_commit).ok()?))
 }
 
 fn collect_branch_changes(

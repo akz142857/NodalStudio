@@ -60,6 +60,7 @@
 .code-review .code-review-tool,
 .code-review .code-review-tab-close {
   --code-tool-size: max(26px, 2rem);
+  position: relative;
   display: grid;
   flex: none;
   inline-size: var(--code-tool-size);
@@ -72,6 +73,26 @@
   border-radius: var(--ds-radius-control);
   color: var(--ds-secondary);
   background: transparent;
+}
+
+.code-review-tool-badge {
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline-end: -2px;
+  display: grid;
+  min-inline-size: 14px;
+  block-size: 14px;
+  place-items: center;
+  padding-inline: 3px;
+  border: 1.5px solid var(--ds-sidebar);
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
+  font-size: var(--ds-text-badge);
+  font-weight: var(--ds-weight-emphasis);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }
 
 .code-review .code-review-tool[data-active="true"] {
@@ -333,7 +354,7 @@
 }
 
 .schema-object-menu.code-review-project-menu > button[aria-checked="true"] .schema-menu-leading {
-  color: var(--ds-accent-fill);
+  color: var(--ds-accent);
   opacity: 1;
 }
 
@@ -353,7 +374,7 @@
   width: 14px;
   height: 14px;
   margin-inline-start: 6px;
-  color: var(--ds-accent-fill);
+  color: var(--ds-accent);
 }
 
 .code-project-menu-check svg {
@@ -363,10 +384,16 @@
 }
 
 .schema-object-menu.code-review-project-menu > button:hover:not(:disabled) .schema-menu-leading,
-.schema-object-menu.code-review-project-menu > button:focus-visible:not(:disabled) .schema-menu-leading,
+.schema-object-menu.code-review-project-menu > button:focus-visible:not(:disabled) .schema-menu-leading {
+  color: var(--ds-menu-item-hover-icon);
+  opacity: 1;
+}
+
+.schema-object-menu.code-review-project-menu > button[aria-checked="true"]:hover:not(:disabled) .schema-menu-leading,
+.schema-object-menu.code-review-project-menu > button[aria-checked="true"]:focus-visible:not(:disabled) .schema-menu-leading,
 .schema-object-menu.code-review-project-menu > button:hover:not(:disabled) .code-project-menu-check,
 .schema-object-menu.code-review-project-menu > button:focus-visible:not(:disabled) .code-project-menu-check {
-  color: var(--ds-on-accent);
+  color: var(--ds-accent);
   opacity: 1;
 }
 
@@ -3177,6 +3204,187 @@
 .code-worktree-branch {
   color: var(--ds-secondary);
   font-size: var(--ds-text-caption);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-worktree-branch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.code-git-sync-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: var(--ds-radius-pill);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.code-git-sync-pill[data-direction="behind"] {
+  background: var(--ds-selection);
+  color: var(--ds-selection-text);
+}
+
+.code-git-sync-pill[data-direction="ahead"] {
+  background: var(--ds-subtle);
+  color: var(--ds-text);
+}
+
+.code-changes-source-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.code-git-sync-bar {
+  display: grid;
+  flex: none;
+  gap: 6px;
+  padding: 6px;
+  border-bottom: 1px solid var(--ds-separator);
+}
+
+.code-git-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.code-git-sync-actions > button {
+  flex: 1 1 auto;
+}
+
+.code-git-sync-notice {
+  display: grid;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.code-git-sync-notice p {
+  margin: 0;
+}
+
+.code-git-sync-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.code-git-commit-box {
+  display: grid;
+  flex: none;
+  gap: 6px;
+  padding: 6px;
+  border-bottom: 1px solid var(--ds-separator);
+}
+
+.code-git-commit-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 52px;
+  max-height: 120px;
+  padding: 6px 8px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+  overflow-y: auto;
+  resize: none;
+}
+
+.code-git-commit-input::-webkit-scrollbar:horizontal {
+  display: none;
+  height: 0;
+}
+
+.code-git-commit-input:focus-visible {
+  outline: 2px solid var(--ds-accent);
+  outline-offset: -1px;
+}
+
+.code-git-commit-submit {
+  width: 100%;
+}
+
+.code-review .code-git-commit-submit:disabled {
+  border-color: var(--ds-separator);
+  background: var(--ds-subtle);
+  color: var(--ds-tertiary);
+  opacity: 1;
+}
+
+.code-branch-menu-section {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--ds-separator);
+}
+
+.code-review .code-branch-menu-item {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  color: inherit;
+  background: transparent;
+  font-size: var(--ds-text-control);
+  text-align: start;
+}
+
+.code-review .code-branch-menu-item:hover:not(:disabled) { background: var(--ds-hover); }
+.code-review .code-branch-menu-item[aria-current="true"] { background: var(--ds-selection); color: var(--ds-selection-text); font-weight: var(--ds-weight-medium); }
+.code-review .code-branch-menu-item[aria-current="true"] > svg { color: var(--ds-accent); }
+.code-branch-menu-item svg { width: 13px; height: 13px; }
+.code-branch-menu-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.code-branch-create-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 4px 2px;
+}
+
+.code-branch-create-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--ds-control-height-small);
+  padding: 0 7px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+}
+
+.code-branch-create-input:focus-visible {
+  outline: 2px solid var(--ds-accent);
+  outline-offset: -1px;
 }
 
 .code-worktree-option small { color: var(--ds-secondary); font-size: var(--ds-text-caption); white-space: nowrap; }
@@ -3214,6 +3422,7 @@
 .code-review .code-worktree-menu > button:hover:not(:disabled) { background: var(--ds-hover); }
 .code-review .code-worktree-menu > button:focus-visible { outline-offset: var(--ds-focus-inset); }
 .code-review .code-worktree-menu > button[aria-current="true"] { background: var(--ds-selection); color: var(--ds-selection-text); }
+.code-review .code-worktree-menu > button[aria-current="true"] > svg { color: var(--ds-accent); }
 .code-worktree-menu > button svg { width: 14px; height: 14px; }
 .code-worktree-option > span:not(:first-child) { color: var(--ds-secondary); font-size: var(--ds-text-caption); }
 
@@ -3255,7 +3464,7 @@
 }
 
 .code-changes-sources > button > svg { color: var(--ds-secondary); }
-.code-changes-sources > button[aria-pressed="true"] > svg { color: currentcolor; }
+.code-changes-sources > button[aria-pressed="true"] > svg { color: var(--ds-accent); }
 .code-changes-sources > button > span:last-child { color: var(--ds-secondary); font-variant-numeric: tabular-nums; }
 
 .code-worktrees-section {
