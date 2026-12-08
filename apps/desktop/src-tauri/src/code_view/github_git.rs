@@ -2422,20 +2422,18 @@ pub(crate) async fn code_review_git_fetch(
     #[cfg(not(feature = "mac-app-store"))]
     {
         let project = resolve_active_project(&state, &project_id)?;
-        let (repo_root, resolved_remote, current_branch) =
-            tokio::task::spawn_blocking(move || {
-                let directory = project.directory()?;
-                let repo = open_git(&directory, &project.root)?;
-                let (target_remote, branch) =
-                    resolve_sync_remote_and_branch(&repo, remote.as_deref())?;
-                let root = project
-                    .root
-                    .canonicalize()
-                    .map_err(|_| UNAVAILABLE.to_owned())?;
-                Ok::<_, String>((root, target_remote, branch))
-            })
-            .await
-            .map_err(|_| UNAVAILABLE.to_owned())??;
+        let (repo_root, resolved_remote, current_branch) = tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            let (target_remote, branch) = resolve_sync_remote_and_branch(&repo, remote.as_deref())?;
+            let root = project
+                .root
+                .canonicalize()
+                .map_err(|_| UNAVAILABLE.to_owned())?;
+            Ok::<_, String>((root, target_remote, branch))
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())??;
 
         let output = run_git_network_command(
             &repo_root,
@@ -2496,9 +2494,7 @@ async fn run_git_pull_command(
                     || lower.contains("divergent")
                     || lower.contains("need to specify how to reconcile"))
             {
-                let detail = err
-                    .split_once("::")
-                    .map_or(err.as_str(), |(_, rest)| rest);
+                let detail = err.split_once("::").map_or(err.as_str(), |(_, rest)| rest);
                 return Err(format!("git_diverged::{detail}"));
             }
             if mode == "rebase" {
@@ -2599,9 +2595,14 @@ pub(crate) async fn code_review_git_pull(
             .await
             .map_err(|_| UNAVAILABLE.to_owned())??;
 
-        let output =
-            run_git_pull_command(&repo_root, mode, &target_remote, &current_branch, has_upstream)
-                .await?;
+        let output = run_git_pull_command(
+            &repo_root,
+            mode,
+            &target_remote,
+            &current_branch,
+            has_upstream,
+        )
+        .await?;
 
         let head_sha = tokio::task::spawn_blocking(move || {
             let repo = git2::Repository::open(&repo_root).ok()?;
@@ -2628,9 +2629,7 @@ fn ensure_branch_not_checked_out_in_other_worktree(
     repo: &git2::Repository,
     branch_name: &str,
 ) -> Result<(), String> {
-    let current_workdir = repo
-        .workdir()
-        .and_then(|dir| dir.canonicalize().ok());
+    let current_workdir = repo.workdir().and_then(|dir| dir.canonicalize().ok());
     let Ok((primary_repo, primary_root, _)) = open_primary_repo(repo) else {
         return Ok(());
     };
@@ -2688,9 +2687,7 @@ fn commit_workspace_in_repo(
         .read(true)
         .map_err(|err| format!("git_commit_failed::{err}"))?;
     if index.has_conflicts() {
-        return Err(
-            "git_index_conflicts::Resolve merge conflicts before committing.".to_owned(),
-        );
+        return Err("git_index_conflicts::Resolve merge conflicts before committing.".to_owned());
     }
     let sig = repo.signature().map_err(|_| {
         "git_identity_missing::Configure git user.name and user.email before committing".to_owned()
@@ -4122,10 +4119,7 @@ mod tests {
         // Create and switch branch
         let switched = switch_branch_in_repo(&repo, "feat/new", true, None).unwrap();
         assert_eq!(switched.branch, "feat/new");
-        assert_eq!(
-            repo.head().unwrap().shorthand().ok(),
-            Some("feat/new")
-        );
+        assert_eq!(repo.head().unwrap().shorthand().ok(), Some("feat/new"));
 
         // Switch back to initial branch
         let back = switch_branch_in_repo(&repo, "master", false, None)

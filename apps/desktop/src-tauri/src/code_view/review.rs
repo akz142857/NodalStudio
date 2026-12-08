@@ -1376,15 +1376,17 @@ fn default_remote_name(repo: &git2::Repository) -> Option<String> {
     {
         return Some("origin".to_owned());
     }
-    repo.remotes()
-        .ok()
-        .and_then(|remotes| remotes.iter().flatten().flatten().next().map(ToOwned::to_owned))
+    repo.remotes().ok().and_then(|remotes| {
+        remotes
+            .iter()
+            .flatten()
+            .flatten()
+            .next()
+            .map(ToOwned::to_owned)
+    })
 }
 
-fn resolve_branch_upstream(
-    repo: &git2::Repository,
-    branch_name: &str,
-) -> Option<(String, Oid)> {
+fn resolve_branch_upstream(repo: &git2::Repository, branch_name: &str) -> Option<(String, Oid)> {
     if let Ok(branch) = repo.find_branch(branch_name, git2::BranchType::Local)
         && let Ok(upstream) = branch.upstream()
         && let Ok(full_name) = upstream.get().name()
@@ -1486,9 +1488,7 @@ fn compute_git_sync_status(repo: &git2::Repository, head: &GitHead) -> GitSyncSt
     let (upstream, ahead, behind) = match (head.commit, branch_name.as_deref()) {
         (Some(head_oid), Some(name)) => {
             if let Some((up_name, up_oid)) = resolve_branch_upstream(repo, name) {
-                let (a, b) = repo
-                    .graph_ahead_behind(head_oid, up_oid)
-                    .unwrap_or((0, 0));
+                let (a, b) = repo.graph_ahead_behind(head_oid, up_oid).unwrap_or((0, 0));
                 (Some(up_name), a, b)
             } else {
                 (None, 0, 0)
@@ -1520,9 +1520,7 @@ fn compute_git_sync_status(repo: &git2::Repository, head: &GitHead) -> GitSyncSt
     #[cfg(feature = "mac-app-store")]
     let can_sync_remote = false;
     #[cfg(not(feature = "mac-app-store"))]
-    let can_sync_remote = repo
-        .remotes()
-        .is_ok_and(|remotes| !remotes.is_empty());
+    let can_sync_remote = repo.remotes().is_ok_and(|remotes| !remotes.is_empty());
     let local_branches = list_local_branches(repo, branch_name.as_deref());
     GitSyncStatus {
         upstream,

@@ -821,7 +821,9 @@ mod tests {
     #[test]
     fn clipboard_write_validation_enforces_size_limit() {
         assert!(super::validate_clipboard_text("的设计").is_ok());
-        assert!(super::validate_clipboard_text(&"a".repeat(super::MAX_CLIPBOARD_TEXT_BYTES)).is_ok());
+        assert!(
+            super::validate_clipboard_text(&"a".repeat(super::MAX_CLIPBOARD_TEXT_BYTES)).is_ok()
+        );
         assert!(
             super::validate_clipboard_text(&"a".repeat(super::MAX_CLIPBOARD_TEXT_BYTES + 1))
                 .is_err()
