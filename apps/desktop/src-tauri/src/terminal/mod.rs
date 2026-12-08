@@ -2,6 +2,7 @@
 mod links;
 mod process;
 mod session;
+pub(crate) mod screenshot;
 pub(crate) mod shell;
 
 use std::collections::HashMap;
@@ -62,6 +63,8 @@ pub(crate) struct TerminalRevokeFolderResult {
 }
 
 pub(crate) struct SshTerminalResources {
+    control_dir: Option<tempfile::TempDir>,
+    cancel_upload: tokio_util::sync::CancellationToken,
     _host: PreparedSshHost,
     _askpass: Option<crate::connection_security::OpsAskpass>,
 }
@@ -316,6 +319,7 @@ pub(crate) async fn terminal_spawn(
         let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
         let prepared = prepare_ssh_host(&host).await?;
         let mut args = build_ssh_base_args(&prepared.profile, &all_hosts, false);
+        let control_dir = screenshot::configure_master(&mut args);
 
         let host_id = host.id;
         let auth = host.auth;
@@ -358,10 +362,7 @@ pub(crate) async fn terminal_spawn(
             trusted_env.insert("NODAL_SSH_ASKPASS_TOKEN".to_owned(), helper.token.clone());
         }
 
-        #[cfg(target_os = "macos")]
-        let ssh_program = "/usr/bin/ssh";
-        #[cfg(not(target_os = "macos"))]
-        let ssh_program = "ssh";
+        let ssh_program = crate::ops::tunnel::ssh_binary();
 
         let host_name = host.name;
         let extra_env: Option<HashMap<String, String>> = None;
@@ -398,6 +399,8 @@ pub(crate) async fn terminal_spawn(
                 cols,
                 rows,
                 Some(SshTerminalResources {
+                    control_dir,
+                    cancel_upload: tokio_util::sync::CancellationToken::new(),
                     _host: prepared,
                     _askpass: askpass,
                 }),
