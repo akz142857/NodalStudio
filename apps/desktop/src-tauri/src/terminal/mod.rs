@@ -715,8 +715,13 @@ async fn write_system_clipboard_text(app: &AppHandle, text: String) -> Result<()
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn write_system_clipboard_text(_app: &AppHandle, _text: String) -> Result<(), String> {
-    Err("Native clipboard write is not implemented on this platform.".to_owned())
+fn write_system_clipboard_text(
+    _app: &AppHandle,
+    _text: String,
+) -> std::future::Ready<Result<(), String>> {
+    std::future::ready(Err(
+        "Native clipboard write is not implemented on this platform.".to_owned(),
+    ))
 }
 
 fn validate_clipboard_text(text: &str) -> Result<(), String> {
