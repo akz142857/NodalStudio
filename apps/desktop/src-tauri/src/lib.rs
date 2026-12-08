@@ -2595,6 +2595,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::ThemeChanged(theme) = event {
+                startup_window::sync_window_background_for_theme(window, *theme);
+            }
             #[cfg(target_os = "macos")]
             if matches!(
                 event,
@@ -2687,6 +2690,10 @@ pub fn run() {
                 code_view::github_git::code_review_pr_diff_file_content,
                 code_view::github_git::code_review_git_fetch_ref,
                 code_view::github_git::code_review_git_push_branch,
+                code_view::github_git::code_review_git_fetch,
+                code_view::github_git::code_review_git_pull,
+                code_view::github_git::code_review_git_commit,
+                code_view::github_git::code_review_git_switch_branch,
                 github::commands::github_list_accounts,
                 github::commands::github_detect_gh_accounts,
                 github::commands::github_save_pat_account,
@@ -3002,6 +3009,7 @@ pub fn run() {
                 terminal::terminal_check_folder_access,
                 terminal::terminal_revoke_folder_access,
                 terminal::terminal_open_url,
+                terminal::terminal_write_clipboard,
                 terminal::terminal_resolve_local_path,
                 terminal::terminal_open_local_path,
                 ops::ops_get_catalog,

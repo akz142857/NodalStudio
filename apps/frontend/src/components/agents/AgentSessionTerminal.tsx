@@ -14,6 +14,7 @@ import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "./renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
+import { isKeyboardComposing } from "../keyboard-composition";
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
 import {
   buildInteractiveCliCommand,
@@ -21,8 +22,10 @@ import {
   type InteractiveCliRuntimeOptions,
 } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
+import { writeTerminalClipboard } from "../terminal/terminal-clipboard";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
+import { parseOsc52 } from "../terminal/terminal-osc";
 import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
 import { terminalPathAtPoint, type TerminalPath } from "../terminal/terminal-paths";
 import {
@@ -130,6 +133,22 @@ export function AgentSessionTerminal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [inputPaused, setInputPaused] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeDraft, setComposeDraft] = useState("");
+  const composeInputRef = useRef<HTMLTextAreaElement>(null);
+  const composeDeliveringRef = useRef(false);
+  const composeSubmitTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (composeSubmitTimerRef.current !== null) {
+        window.clearTimeout(composeSubmitTimerRef.current);
+        composeSubmitTimerRef.current = null;
+      }
+    };
+  }, []);
   const [searchQuery, setSearchQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
@@ -145,6 +164,45 @@ export function AgentSessionTerminal({
   const cliCommand = TOOL_CLI_COMMAND[tool];
   const cliSandbox = runtime?.cliSandbox;
   const terminalBlocked = offlineMode || !remoteAiAllowed;
+  const supportsDirectSubmit = tool === "codex" || tool === "claude_code";
+
+  const deliverComposeDraft = useCallback((submitAfterWrite: boolean) => {
+    const trimmed = composeDraft.trim();
+    const writer = inputWriterRef.current;
+    const activeSid = sessionIdRef.current;
+    if (!trimmed || composeDeliveringRef.current || !writer || writer.paused || !activeSid || status !== "running" || terminalBlocked) {
+      return;
+    }
+    const safeText = stripTerminalControlChars(trimmed);
+    if (!safeText.trim()) return;
+    const payload = `\x1b[200~${safeText}\x1b[201~`;
+    const writtenRevision = writer.revision;
+    if (composeSubmitTimerRef.current !== null) {
+      window.clearTimeout(composeSubmitTimerRef.current);
+      composeSubmitTimerRef.current = null;
+    }
+    composeDeliveringRef.current = true;
+    const queued = writer.write(payload, () => {
+      composeDeliveringRef.current = false;
+      if (!mountedRef.current || sessionIdRef.current !== activeSid || inputWriterRef.current !== writer || writer.paused || writer.revision !== writtenRevision) {
+        return;
+      }
+      setComposeDraft("");
+      setComposeOpen(false);
+      terminalRef.current?.focus();
+      if (!submitAfterWrite) return;
+      composeSubmitTimerRef.current = window.setTimeout(() => {
+        composeSubmitTimerRef.current = null;
+        if (!mountedRef.current || sessionIdRef.current !== activeSid || inputWriterRef.current !== writer || writer.paused || writer.revision !== writtenRevision) {
+          return;
+        }
+        writer.write("\r");
+      }, 24);
+    });
+    if (!queued) {
+      composeDeliveringRef.current = false;
+    }
+  }, [composeDraft, status, terminalBlocked]);
 
   async function closeInteractiveSession() {
     if (!onClose || closing || (status === "starting" && !terminalBlocked)) return;
@@ -248,14 +306,26 @@ export function AgentSessionTerminal({
     inputWriterRef.current = inputWriter;
 
     const inputDisposable = listenForTerminalInput(term, apple, (data) => {
+      if (composeSubmitTimerRef.current !== null) {
+        window.clearTimeout(composeSubmitTimerRef.current);
+        composeSubmitTimerRef.current = null;
+      }
       if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
+    });
+
+    const osc52Disposable = term.parser?.registerOscHandler(52, (payload) => {
+      const parsed = parseOsc52(payload);
+      if (parsed) {
+        void writeTerminalClipboard(parsed.text, terminalApi);
+      }
+      return true;
     });
 
     const selectionDisposable = term.onSelectionChange(() => {
       if (!settingsRef.current.copyOnSelect || !term.hasSelection()) return;
       const selection = term.getSelection();
-      if (selection && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(selection).catch(() => {});
+      if (selection) {
+        void writeTerminalClipboard(selection, terminalApi);
       }
     });
 
@@ -282,6 +352,7 @@ export function AgentSessionTerminal({
         if (!event.metaKey) return true;
         if (event.shiftKey && !event.altKey && !event.ctrlKey) {
           if (event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
+          if (key === "e") { event.preventDefault(); if (!event.repeat) setComposeOpen((prev) => !prev); return false; }
           if (key === "i" || key === "p") return false;
         }
         if (!event.shiftKey && !event.altKey && !event.ctrlKey) {
@@ -298,8 +369,8 @@ export function AgentSessionTerminal({
             event.preventDefault();
             if (term.hasSelection()) {
               const selection = term.getSelection();
-              if (selection && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(selection).catch(() => {});
+              if (selection) {
+                void writeTerminalClipboard(selection, terminalApi);
               }
             }
             return false;
@@ -319,12 +390,13 @@ export function AgentSessionTerminal({
         if (key === "a") { event.preventDefault(); term.selectAll(); return false; }
         if (key === "k") { event.preventDefault(); if (!event.repeat) clearTerminal(); return false; }
         if (key === "f") { event.preventDefault(); if (!event.repeat) setSearchOpen(true); return false; }
+        if (key === "e") { event.preventDefault(); if (!event.repeat) setComposeOpen((prev) => !prev); return false; }
         if (key === "c") {
           event.preventDefault();
           if (term.hasSelection()) {
             const selection = term.getSelection();
-            if (selection && navigator.clipboard?.writeText) {
-              void navigator.clipboard.writeText(selection).catch(() => {});
+            if (selection) {
+              void writeTerminalClipboard(selection, terminalApi);
             }
           }
           return false;
@@ -453,6 +525,7 @@ export function AgentSessionTerminal({
       }
       container.removeEventListener("mousedown", preserveSelectionOnRightClick, true);
       resizeObserver.disconnect();
+      osc52Disposable?.dispose();
       selectionDisposable.dispose();
       inputDisposable.dispose();
       inputWriter.dispose();
@@ -554,6 +627,13 @@ export function AgentSessionTerminal({
     }
   }, [searchOpen]);
 
+  // Focus compose bar textarea when opened.
+  useEffect(() => {
+    if (!composeOpen) return;
+    const frame = window.requestAnimationFrame(() => composeInputRef.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [composeOpen]);
+
   // Inject context via bracketed paste so multi-line schema/markdown doesn't prematurely submit.
   useEffect(() => {
     if (!pendingInject || pendingInject.seq === lastInjectSeqRef.current) return;
@@ -592,6 +672,8 @@ export function AgentSessionTerminal({
   }, [cwd, pathAtEvent]);
 
   const handleContextMenu = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    // Allow native browser context menus inside the compose textarea and find input.
+    if (!hostRef.current?.contains(event.target as Node)) return;
     event.preventDefault();
     event.stopPropagation();
     const term = terminalRef.current;
@@ -618,8 +700,8 @@ export function AgentSessionTerminal({
 
   const menuActions = useMemo<SchemaObjectMenuAction[]>(() => {
     const copyText = (text: string | undefined) => {
-      if (text && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(text).catch(() => {});
+      if (text) {
+        void writeTerminalClipboard(text, terminalApi ?? undefined);
       }
     };
     const menuPath = paneMenu?.path;
@@ -670,7 +752,7 @@ export function AgentSessionTerminal({
         run: () => setRestartToken((n) => n + 1),
       },
     ];
-  }, [canInjectContext, clearTerminal, codeNavigation, inputPaused, onInjectContext, paneMenu, pasteFromClipboard, t]);
+  }, [canInjectContext, clearTerminal, codeNavigation, inputPaused, onInjectContext, paneMenu, pasteFromClipboard, t, terminalApi]);
 
   if (!terminalApi) {
     return (
@@ -785,6 +867,81 @@ export function AgentSessionTerminal({
         </div>
       )}
       <div ref={hostRef} className="agent-session-xterm" />
+      {status === "running" && !terminalBlocked && (
+        <div className="agent-session-compose-dock" data-open={composeOpen ? "true" : "false"}>
+          {composeOpen ? (
+            <div className="agent-session-compose-panel">
+              <textarea
+                ref={composeInputRef}
+                rows={3}
+                className="agent-session-compose-textarea"
+                value={composeDraft}
+                placeholder={t("agentsWorkspace.cliCompose.placeholder", { tool: cliCommand })}
+                aria-label={t("agentsWorkspace.cliCompose.toggle")}
+                onChange={(event) => setComposeDraft(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (isKeyboardComposing(event.nativeEvent, event.currentTarget)) return;
+                  const mod = usesAppleKeyboard() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+                  if (event.key === "Escape" || (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "e")) {
+                    event.preventDefault();
+                    setComposeOpen(false);
+                    terminalRef.current?.focus();
+                  } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && supportsDirectSubmit) {
+                    event.preventDefault();
+                    deliverComposeDraft(true);
+                  }
+                }}
+              />
+              <div className="agent-session-compose-bar">
+                <button
+                  type="button"
+                  className="agents-composer-quote-btn"
+                  onClick={() => {
+                    setComposeOpen(false);
+                    terminalRef.current?.focus();
+                  }}
+                >
+                  {t("navigation.collapse")}
+                </button>
+                <div className="agent-session-compose-actions">
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="secondary"
+                    disabled={inputPaused || !composeDraft.trim()}
+                    onClick={() => deliverComposeDraft(false)}
+                  >
+                    {t("agentsWorkspace.cliCompose.pasteOnly")}
+                  </Button>
+                  {supportsDirectSubmit && (
+                    <Button
+                      type="button"
+                      size="small"
+                      variant="primary"
+                      disabled={inputPaused || !composeDraft.trim()}
+                      onClick={() => deliverComposeDraft(true)}
+                    >
+                      {t("agentsWorkspace.cliCompose.pasteAndSubmit")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="agent-session-compose-trigger"
+              onClick={() => setComposeOpen(true)}
+            >
+              <ActionIcon name="edit" />
+              <span>{t("agentsWorkspace.cliCompose.toggle")}</span>
+              {composeDraft.trim() && (
+                <span className="agent-session-compose-draft-dot" aria-hidden="true" />
+              )}
+            </button>
+          )}
+        </div>
+      )}
       {inputPaused && status === "running" && !terminalBlocked && <TerminalInputPausedBanner onResume={() => {
         if (inputWriterRef.current?.resume()) {
           setInputPaused(false);

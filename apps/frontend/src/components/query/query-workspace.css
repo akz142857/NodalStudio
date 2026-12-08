@@ -222,10 +222,10 @@
   box-shadow: var(--ds-shadow-popover);
 }
 .query-page .query-toolbar .query-execution-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 16px; min-height: var(--ds-menu-row-height); padding: var(--ds-menu-row-padding); border: 0; border-radius: var(--ds-radius-control); background: transparent; color: var(--ds-text); font: var(--ds-text-body)/1.35 var(--ds-font-ui); }
-.query-page .query-toolbar .query-execution-menu button:hover:not(:disabled),
-.query-page .query-toolbar .query-execution-menu button:focus-visible:not(:disabled) { color: var(--ds-on-accent); background: var(--ds-accent-fill); outline: var(--ds-menu-focus-outline); }
-.query-execution-menu kbd { white-space: nowrap; color: var(--ds-secondary); }
-.query-execution-menu button:is(:hover, :focus-visible):not(:disabled) kbd { color: color-mix(in srgb, var(--ds-on-accent) 82%, transparent); }
+.query-page .query-toolbar .query-execution-menu button:hover:not(:disabled) { color: var(--ds-menu-item-hover-text); background: var(--ds-menu-item-hover-bg); }
+.query-page .query-toolbar .query-execution-menu button:focus-visible:not(:disabled) { color: var(--ds-menu-item-focus-text); background: var(--ds-menu-item-focus-bg); outline: var(--ds-menu-focus-outline); box-shadow: none; }
+.query-execution-menu kbd { white-space: nowrap; color: var(--ds-tertiary); }
+.query-execution-menu button:is(:hover, :focus-visible):not(:disabled) kbd { color: var(--ds-menu-item-hover-meta); }
 @media (forced-colors: active) {
   .query-page .query-toolbar .query-execution-controls > button:focus-visible { outline-color: Highlight; }
   .query-execution-disclosure::before { background: ButtonText; }

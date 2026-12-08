@@ -142,6 +142,33 @@ pub(crate) struct GitPushResult {
     pub output: String,
 }
 
+/// Output metadata from fetching or pulling a Git remote in the active workspace.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitSyncResult {
+    pub remote: String,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub output: String,
+}
+
+/// Output metadata from committing changes in the active workspace.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommitResult {
+    pub commit_sha: String,
+    pub branch: Option<String>,
+    pub summary: String,
+}
+
+/// Output metadata from switching or creating a local Git branch.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitSwitchBranchResult {
+    pub branch: String,
+    pub head_sha: String,
+}
+
 /// Parses a GitHub or GitHub Enterprise Server remote URL into `(host, owner, repo)`.
 ///
 /// Supports:
@@ -571,7 +598,10 @@ fn validate_git_ref_component(value: &str) -> bool {
 }
 
 fn validate_git_branch_name(branch: &str) -> Result<String, String> {
-    if branch.len() > MAX_BRANCH_NAME_LEN || !validate_git_ref_component(branch) {
+    if branch.len() > MAX_BRANCH_NAME_LEN
+        || !validate_git_ref_component(branch)
+        || !git2::Branch::name_is_valid(branch).unwrap_or(false)
+    {
         return Err("invalid_git_branch::Invalid Git branch name".to_owned());
     }
     Ok(branch.to_owned())
@@ -2065,6 +2095,15 @@ fn truncate_git_output(raw: &str) -> String {
 }
 
 #[cfg(not(feature = "mac-app-store"))]
+fn repo_has_custom_ssh_command(repo_root: &Path) -> bool {
+    git2::Repository::open(repo_root)
+        .ok()
+        .and_then(|repo| repo.config().ok())
+        .and_then(|cfg| cfg.get_string("core.sshCommand").ok())
+        .is_some_and(|val| !val.trim().is_empty())
+}
+
+#[cfg(not(feature = "mac-app-store"))]
 async fn run_git_network_command(
     repo_root: &Path,
     args: &[&str],
@@ -2074,10 +2113,18 @@ async fn run_git_network_command(
         .unwrap_or_else(|| PathBuf::from("git"));
     let mut cmd = tokio::process::Command::new(git_bin);
     cmd.current_dir(repo_root)
+        .args(["-c", "credential.interactive=never"])
         .args(args)
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .kill_on_drop(true);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && !repo_has_custom_ssh_command(repo_root) {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
     if let Some(path_env) = crate::commands::agent_tools::resolved_shell_path_env() {
         cmd.env("PATH", path_env);
     }
@@ -2288,6 +2335,512 @@ pub(crate) async fn code_review_git_push_branch(
             output,
         })
     }
+}
+
+fn has_dirty_tracked_changes(repo: &git2::Repository) -> Result<bool, String> {
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(false)
+        .include_ignored(false)
+        .include_unmodified(false)
+        .exclude_submodules(true);
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|err| format!("git_status_failed::{err}"))?;
+    Ok(statuses.iter().any(|entry| {
+        let status = entry.status();
+        status.intersects(
+            Status::INDEX_NEW
+                | Status::INDEX_MODIFIED
+                | Status::INDEX_DELETED
+                | Status::INDEX_RENAMED
+                | Status::INDEX_TYPECHANGE
+                | Status::WT_MODIFIED
+                | Status::WT_DELETED
+                | Status::WT_RENAMED
+                | Status::WT_TYPECHANGE
+                | Status::CONFLICTED,
+        )
+    }))
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn resolve_sync_remote_and_branch(
+    repo: &git2::Repository,
+    requested_remote: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let (current_branch, _) = read_head_branch_and_sha(repo);
+
+    if let Some(raw) = requested_remote.map(str::trim).filter(|s| !s.is_empty()) {
+        let remote = validate_git_remote_name(raw)?;
+        repo.find_remote(&remote)
+            .map_err(|_| format!("git_remote_not_found::Remote '{remote}' not found"))?;
+        return Ok((remote, current_branch));
+    }
+
+    if let Some(ref branch_name) = current_branch
+        && let Ok(branch) = repo.find_branch(branch_name, BranchType::Local)
+        && let Ok(upstream) = branch.upstream()
+        && let Ok(full_name) = upstream.get().name()
+        && full_name.starts_with("refs/remotes/")
+        && let Ok(remote_buf) = repo.branch_remote_name(full_name)
+        && let Ok(remote_name) = remote_buf.as_str()
+    {
+        return Ok((remote_name.to_owned(), current_branch));
+    }
+
+    if repo.find_remote("origin").is_ok() {
+        return Ok(("origin".to_owned(), current_branch));
+    }
+    if let Ok(remotes) = repo.remotes()
+        && let Some(first) = remotes.iter().flatten().flatten().next()
+    {
+        return Ok((first.to_owned(), current_branch));
+    }
+    Err("git_remote_not_found::No Git remote configured for this repository".to_owned())
+}
+
+/// Fetches remote tracking refs (`git fetch --prune`) so ahead/behind and `origin/<branch>` stay current.
+///
+/// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
+#[tauri::command]
+#[cfg_attr(
+    feature = "mac-app-store",
+    allow(clippy::unused_async, clippy::needless_pass_by_value)
+)]
+pub(crate) async fn code_review_git_fetch(
+    project_id: String,
+    remote: Option<String>,
+    state: State<'_, ReviewState>,
+    app_state: State<'_, crate::AppState>,
+) -> Result<GitSyncResult, String> {
+    ensure_online(&app_state)?;
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (project_id, remote, state);
+        Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let project = resolve_active_project(&state, &project_id)?;
+        let (repo_root, resolved_remote, current_branch) = tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            let (target_remote, branch) = resolve_sync_remote_and_branch(&repo, remote.as_deref())?;
+            let root = project
+                .root
+                .canonicalize()
+                .map_err(|_| UNAVAILABLE.to_owned())?;
+            Ok::<_, String>((root, target_remote, branch))
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+
+        let output = run_git_network_command(
+            &repo_root,
+            &["fetch", "--prune", "--", &resolved_remote],
+            "git_fetch_failed",
+        )
+        .await?;
+
+        let head_sha = tokio::task::spawn_blocking(move || {
+            let repo = git2::Repository::open(&repo_root).ok()?;
+            repo.head()
+                .ok()?
+                .peel_to_commit()
+                .ok()
+                .map(|c| c.id().to_string())
+        })
+        .await
+        .ok()
+        .flatten();
+
+        Ok(GitSyncResult {
+            remote: resolved_remote,
+            branch: current_branch,
+            head_sha,
+            output,
+        })
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn run_git_pull_command(
+    repo_root: &Path,
+    mode: &str,
+    target_remote: &str,
+    current_branch: &str,
+    has_upstream: bool,
+) -> Result<String, String> {
+    let mut args: Vec<&str> = vec!["pull"];
+    if mode == "rebase" {
+        args.push("--rebase");
+        args.push("--autostash");
+    } else {
+        args.push("--ff-only");
+    }
+    if !has_upstream {
+        args.push("--");
+        args.push(target_remote);
+        args.push(current_branch);
+    }
+
+    match run_git_network_command(repo_root, &args, "git_pull_failed").await {
+        Ok(out) => Ok(out),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            if mode == "ff_only"
+                && (lower.contains("not possible to fast-forward")
+                    || lower.contains("diverging")
+                    || lower.contains("divergent")
+                    || lower.contains("need to specify how to reconcile"))
+            {
+                let detail = err.split_once("::").map_or(err.as_str(), |(_, rest)| rest);
+                return Err(format!("git_diverged::{detail}"));
+            }
+            if mode == "rebase" {
+                let in_rebase = git2::Repository::open(repo_root).ok().is_some_and(|repo| {
+                    matches!(
+                        repo.state(),
+                        git2::RepositoryState::Rebase
+                            | git2::RepositoryState::RebaseInteractive
+                            | git2::RepositoryState::RebaseMerge
+                    )
+                });
+                if in_rebase {
+                    match run_git_network_command(repo_root, &["rebase", "--abort"], "git_abort")
+                        .await
+                    {
+                        Ok(_) => {
+                            return Err(
+                                "git_pull_conflict::Rebase hit conflicts and was cleanly aborted. Resolve in Terminal."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(abort_err) => {
+                            return Err(format!(
+                                "git_pull_conflict_abort_failed::Rebase hit conflicts and automatic abort failed ({abort_err}). Resolve in Terminal."
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Pulls incoming commits for the active branch (`--ff-only` by default, or explicit `--rebase --autostash`).
+///
+/// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
+#[tauri::command]
+#[cfg_attr(
+    feature = "mac-app-store",
+    allow(clippy::unused_async, clippy::needless_pass_by_value)
+)]
+pub(crate) async fn code_review_git_pull(
+    project_id: String,
+    strategy: Option<String>,
+    state: State<'_, ReviewState>,
+    app_state: State<'_, crate::AppState>,
+) -> Result<GitSyncResult, String> {
+    ensure_online(&app_state)?;
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (project_id, strategy, state);
+        Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let mode = strategy.as_deref().unwrap_or("ff_only");
+        if mode != "ff_only" && mode != "rebase" {
+            return Err("invalid_git_pull_strategy::Expected 'ff_only' or 'rebase'".to_owned());
+        }
+        let project = resolve_active_project(&state, &project_id)?;
+        let mode_owned = mode.to_owned();
+        let (repo_root, target_remote, current_branch, has_upstream) =
+            tokio::task::spawn_blocking(move || {
+                let directory = project.directory()?;
+                let repo = open_git(&directory, &project.root)?;
+                if repo.state() != git2::RepositoryState::Clean {
+                    return Err(
+                        "git_repo_state_dirty::Finish or abort the active merge/rebase before pulling."
+                            .to_owned(),
+                    );
+                }
+                let (remote_name, branch_opt) = resolve_sync_remote_and_branch(&repo, None)?;
+                let Some(branch_name) = branch_opt else {
+                    return Err(
+                        "git_detached_head::Cannot pull on a detached HEAD. Switch to a branch first."
+                            .to_owned(),
+                    );
+                };
+                if mode_owned == "ff_only" && has_dirty_tracked_changes(&repo)? {
+                    return Err(
+                        "git_dirty_worktree::Commit or restore local changes before pulling."
+                            .to_owned(),
+                    );
+                }
+                let has_upstream = repo
+                    .find_branch(&branch_name, BranchType::Local)
+                    .ok()
+                    .and_then(|b| b.upstream().ok())
+                    .and_then(|u| u.get().name().ok().map(ToOwned::to_owned))
+                    .is_some_and(|n| n.starts_with("refs/remotes/"));
+                let root = project
+                    .root
+                    .canonicalize()
+                    .map_err(|_| UNAVAILABLE.to_owned())?;
+                Ok::<_, String>((root, remote_name, branch_name, has_upstream))
+            })
+            .await
+            .map_err(|_| UNAVAILABLE.to_owned())??;
+
+        let output = run_git_pull_command(
+            &repo_root,
+            mode,
+            &target_remote,
+            &current_branch,
+            has_upstream,
+        )
+        .await?;
+
+        let head_sha = tokio::task::spawn_blocking(move || {
+            let repo = git2::Repository::open(&repo_root).ok()?;
+            repo.head()
+                .ok()?
+                .peel_to_commit()
+                .ok()
+                .map(|c| c.id().to_string())
+        })
+        .await
+        .ok()
+        .flatten();
+
+        Ok(GitSyncResult {
+            remote: target_remote,
+            branch: Some(current_branch),
+            head_sha,
+            output,
+        })
+    }
+}
+
+fn ensure_branch_not_checked_out_in_other_worktree(
+    repo: &git2::Repository,
+    branch_name: &str,
+) -> Result<(), String> {
+    let current_workdir = repo.workdir().and_then(|dir| dir.canonicalize().ok());
+    let Ok((primary_repo, primary_root, _)) = open_primary_repo(repo) else {
+        return Ok(());
+    };
+    if current_workdir.as_deref() != Some(primary_root.as_path())
+        && read_head_branch_and_sha(&primary_repo).0.as_deref() == Some(branch_name)
+    {
+        return Err(format!(
+            "git_branch_checked_out_in_worktree::Branch '{branch_name}' is already checked out in the primary worktree."
+        ));
+    }
+    if let Ok(worktrees) = primary_repo.worktrees() {
+        for name in worktrees.iter().flatten().flatten() {
+            let Ok(wt) = primary_repo.find_worktree(name) else {
+                continue;
+            };
+            let Ok(wt_repo) = git2::Repository::open_from_worktree(&wt) else {
+                continue;
+            };
+            let wt_workdir = wt_repo.workdir().and_then(|dir| dir.canonicalize().ok());
+            if current_workdir.is_some() && wt_workdir == current_workdir {
+                continue;
+            }
+            if read_head_branch_and_sha(&wt_repo).0.as_deref() == Some(branch_name) {
+                return Err(format!(
+                    "git_branch_checked_out_in_worktree::Branch '{branch_name}' is already checked out in another worktree."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit_workspace_in_repo(
+    repo: &git2::Repository,
+    message: &str,
+    stage_all: bool,
+) -> Result<GitCommitResult, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("git_commit_message_empty::Enter a commit message".to_owned());
+    }
+    if trimmed.chars().count() > 4096 {
+        return Err("git_commit_message_too_long::Commit message is too long".to_owned());
+    }
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err(
+            "git_repo_state_dirty::Finish or abort the active merge/rebase in Terminal before committing."
+                .to_owned(),
+        );
+    }
+    let mut index = repo
+        .index()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    index
+        .read(true)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    if index.has_conflicts() {
+        return Err("git_index_conflicts::Resolve merge conflicts before committing.".to_owned());
+    }
+    let sig = repo.signature().map_err(|_| {
+        "git_identity_missing::Configure git user.name and user.email before committing".to_owned()
+    })?;
+    if stage_all {
+        super::review_index::stage_all(repo, &mut index)
+            .map_err(|err| format!("git_stage_failed::{err}"))?;
+    }
+
+    let head_commit = match repo.head() {
+        Ok(head) => Some(
+            head.peel_to_commit()
+                .map_err(|err| format!("git_commit_failed::{err}"))?,
+        ),
+        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(err) => return Err(format!("git_commit_failed::{err}")),
+    };
+    let head_tree = head_commit
+        .as_ref()
+        .map(git2::Commit::tree)
+        .transpose()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let staged_diff = repo
+        .diff_tree_to_index(head_tree.as_ref(), Some(&index), None)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    if staged_diff.deltas().len() == 0 {
+        return Err("git_nothing_to_commit::No staged changes to commit".to_owned());
+    }
+
+    let tree_oid = index
+        .write_tree()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let tree = repo
+        .find_tree(tree_oid)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    if stage_all {
+        index
+            .write()
+            .map_err(|err| format!("git_stage_failed::{err}"))?;
+    }
+    let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
+    let commit_oid = repo
+        .commit(Some("HEAD"), &sig, &sig, trimmed, &tree, &parents)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+
+    let (branch, _) = read_head_branch_and_sha(repo);
+    let summary = trimmed.lines().next().unwrap_or(trimmed).to_owned();
+    Ok(GitCommitResult {
+        commit_sha: commit_oid.to_string(),
+        branch,
+        summary,
+    })
+}
+
+/// Commits staged changes (or all changes when `stage_all` is true) using pure `git2`.
+/// Works identically in both GitHub notarized and Mac App Store sandboxed builds.
+#[tauri::command]
+pub(crate) async fn code_review_git_commit(
+    project_id: String,
+    message: String,
+    stage_all: bool,
+    state: State<'_, ReviewState>,
+) -> Result<GitCommitResult, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        commit_workspace_in_repo(&repo, &message, stage_all)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn switch_branch_in_repo(
+    repo: &git2::Repository,
+    branch: &str,
+    create: bool,
+    start_point: Option<&str>,
+) -> Result<GitSwitchBranchResult, String> {
+    let branch_name = validate_git_branch_name(branch)?;
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err(
+            "git_repo_state_dirty::Finish or abort the active merge/rebase before switching branches."
+                .to_owned(),
+        );
+    }
+    if has_dirty_tracked_changes(repo)? {
+        return Err(
+            "git_dirty_worktree::Commit or restore local changes before switching branches."
+                .to_owned(),
+        );
+    }
+    ensure_branch_not_checked_out_in_other_worktree(repo, &branch_name)?;
+
+    let target_commit = if create {
+        if repo.find_branch(&branch_name, BranchType::Local).is_ok() {
+            return Err(format!(
+                "git_branch_exists::Branch '{branch_name}' already exists"
+            ));
+        }
+        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            resolve_commit(repo, sp)?
+        } else {
+            repo.head()
+                .and_then(|h| h.peel_to_commit())
+                .map_err(|err| format!("git_switch_failed::{err}"))?
+        }
+    } else {
+        let local = repo
+            .find_branch(&branch_name, BranchType::Local)
+            .map_err(|_| format!("git_branch_not_found::Local branch '{branch_name}' not found"))?;
+        local
+            .get()
+            .peel_to_commit()
+            .map_err(|err| format!("git_switch_failed::{err}"))?
+    };
+
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe();
+    repo.checkout_tree(target_commit.as_object(), Some(&mut checkout))
+        .map_err(|err| format!("git_switch_failed::{err}"))?;
+    if create {
+        repo.branch(&branch_name, &target_commit, false)
+            .map_err(|err| format!("git_switch_failed::{err}"))?;
+    }
+    let ref_name = format!("refs/heads/{branch_name}");
+    repo.set_head(&ref_name)
+        .map_err(|err| format!("git_switch_failed::{err}"))?;
+
+    Ok(GitSwitchBranchResult {
+        branch: branch_name,
+        head_sha: target_commit.id().to_string(),
+    })
+}
+
+/// Switches to an existing local branch or creates a new local branch using pure `git2`.
+/// Works identically in both GitHub notarized and Mac App Store sandboxed builds.
+#[tauri::command]
+pub(crate) async fn code_review_git_switch_branch(
+    project_id: String,
+    branch: String,
+    create: bool,
+    start_point: Option<String>,
+    state: State<'_, ReviewState>,
+) -> Result<GitSwitchBranchResult, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        switch_branch_in_repo(&repo, &branch, create, start_point.as_deref())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
 #[cfg(test)]
@@ -3523,5 +4076,55 @@ mod tests {
             assert!(!scrubbed.contains("ghp_secret12345"));
             assert!(scrubbed.contains("https://github.com/org/repo.git/"));
         }
+    }
+
+    #[test]
+    fn commits_staged_or_all_and_switches_branches_safely() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("sync-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let (repo, _) = init_repo_with_commit(&repo_root, &[("README.md", "v1\n")], "init");
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Test User").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+        drop(cfg);
+
+        // Empty message rejected
+        assert!(
+            commit_workspace_in_repo(&repo, "   ", true)
+                .unwrap_err()
+                .starts_with("git_commit_message_empty::")
+        );
+        // Nothing to commit rejected
+        assert!(
+            commit_workspace_in_repo(&repo, "empty", false)
+                .unwrap_err()
+                .starts_with("git_nothing_to_commit::")
+        );
+
+        // Modify file and verify dirty check blocks branch switch
+        fs::write(repo_root.join("README.md"), "v2\n").unwrap();
+        assert!(has_dirty_tracked_changes(&repo).unwrap());
+        assert!(
+            switch_branch_in_repo(&repo, "feat/new", true, None)
+                .unwrap_err()
+                .starts_with("git_dirty_worktree::")
+        );
+
+        // Commit all changes
+        let committed = commit_workspace_in_repo(&repo, "feat: update readme", true).unwrap();
+        assert_eq!(committed.summary, "feat: update readme");
+        assert!(!has_dirty_tracked_changes(&repo).unwrap());
+
+        // Create and switch branch
+        let switched = switch_branch_in_repo(&repo, "feat/new", true, None).unwrap();
+        assert_eq!(switched.branch, "feat/new");
+        assert_eq!(repo.head().unwrap().shorthand().ok(), Some("feat/new"));
+
+        // Switch back to initial branch
+        let back = switch_branch_in_repo(&repo, "master", false, None)
+            .or_else(|_| switch_branch_in_repo(&repo, "main", false, None))
+            .unwrap();
+        assert!(back.branch == "master" || back.branch == "main");
     }
 }

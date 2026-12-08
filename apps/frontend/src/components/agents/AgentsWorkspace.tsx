@@ -132,8 +132,11 @@ import { AgentMissionReader } from "./AgentMissionReader";
 import type { BrowserBridgeMcpMode } from "../../platform/browser-bridge";
 import {
   BrowserPreviewPopoverButton,
-  type BrowserBridgeEvidenceItem,
 } from "./BrowserBridgeCard";
+import {
+  formatAttachmentsForPrompt,
+  type AgentDraftAttachment,
+} from "./agent-draft-attachments";
 import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
@@ -231,6 +234,10 @@ export interface AgentPromptRequest {
   externalRef?: GitHubExternalRef | null;
   sessionLabel?: string;
   worktreePath?: string | null;
+  sourceCwd?: string | null;
+  deliveryMode?: "attach" | "replace_draft" | "auto_start";
+  switchToWorkspace?: boolean;
+  attachments?: readonly AgentDraftAttachment[];
   autoStart?: boolean;
 }
 
@@ -581,7 +588,8 @@ export function AgentsWorkspace({
   const [enableBrowserMcp, setEnableBrowserMcp] = useState(false);
   const [browserMcpModeOverride, setBrowserMcpModeOverride] = useState<BrowserBridgeMcpMode | null>(null);
   const browserMcpMode: BrowserBridgeMcpMode = browserMcpModeOverride ?? browserBridgeSettings?.defaultMcpMode ?? "observe_only";
-  const [pendingBrowserEvidence, setPendingBrowserEvidence] = useState<BrowserBridgeEvidenceItem[]>([]);
+  const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AgentDraftAttachment[]>>({});
+  const [expandedAttachmentId, setExpandedAttachmentId] = useState<string | null>(null);
   const detectedPreviewPorts = useLocalPreviewPorts();
   const [allowFullSchemaDbMcpBySource, setAllowFullSchemaDbMcpBySource] = useState<Record<string, boolean>>({});
   const [tableFilter, setTableFilter] = useState("");
@@ -806,6 +814,51 @@ export function AgentsWorkspace({
       return t("agentsWorkspace.worktreeBranchSaved", { branch });
     });
   }
+
+  const [pullingProjectId, setPullingProjectId] = useState<string | null>(null);
+  const pullingBranch = pullingProjectId !== null && pullingProjectId === activeProject?.id;
+  const activeProjectIdRef = useRef<string | null>(activeProject?.id ?? null);
+  const agentsMountedRef = useRef(true);
+  useEffect(() => {
+    activeProjectIdRef.current = activeProject?.id ?? null;
+  }, [activeProject?.id]);
+  useEffect(() => {
+    agentsMountedRef.current = true;
+    return () => {
+      agentsMountedRef.current = false;
+    };
+  }, []);
+  const handlePullLatestBranch = useCallback(async () => {
+    if (!activeProject || !codeReview?.gitPull || offlineMode || pullingProjectId) return;
+    const targetProjectId = activeProject.id;
+    const fallbackBranch = changesQuery.data?.git?.branch ?? "HEAD";
+    setPullingProjectId(targetProjectId);
+    try {
+      const result = await codeReview.gitPull(targetProjectId, "ff_only");
+      if (!agentsMountedRef.current) return;
+      void queryClient.invalidateQueries({ queryKey: codeReviewKeys.changes(targetProjectId) });
+      void queryClient.invalidateQueries({ queryKey: codeReviewKeys.files(targetProjectId) });
+      void queryClient.invalidateQueries({ queryKey: codeReviewKeys.directories(targetProjectId) });
+      void queryClient.invalidateQueries({ queryKey: codeReviewKeys.paths(targetProjectId) });
+      void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+      if (activeProjectIdRef.current === targetProjectId) {
+        await changesQuery.refetch();
+        showToast(
+          t("codeReview.gitSync.pulled", { branch: result.branch ?? fallbackBranch }),
+          "ok",
+        );
+      }
+    } catch (err) {
+      if (!agentsMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      const raw = err instanceof Error ? err.message : String(err);
+      const detail = raw.includes("::") ? raw.slice(raw.indexOf("::") + 2) : raw;
+      showToast(detail || t("settings.operationFailed"), "error");
+    } finally {
+      if (agentsMountedRef.current) {
+        setPullingProjectId((current) => (current === targetProjectId ? null : current));
+      }
+    }
+  }, [activeProject, changesQuery, codeReview, offlineMode, pullingProjectId, queryClient, showToast, t]);
 
   const changedPaths = useMemo(
     () => (changesQuery.data?.files ?? []).map((f) => f.path),
@@ -1571,11 +1624,32 @@ export function AgentsWorkspace({
       externalRef,
       sessionLabel,
       worktreePath,
+      sourceCwd,
+      deliveryMode,
+      attachments: incomingAttachments,
       autoStart,
     } = promptRequest;
     const targetRepoKey = repoKey;
     const targetSourceId = snapshotSourceId;
-    const effectiveTargetWorktree = worktreePath ?? activeWorktreePath ?? null;
+    const matchedCwdWorktree = (() => {
+      if (worktreePath) return worktreePath;
+      if (!sourceCwd) return null;
+      const normCwd = worktreePathKey(sourceCwd);
+      const candidates = (changesQuery.data?.git?.worktrees ?? []).map((wt) => wt.path);
+      let best: string | null = null;
+      let bestLen = -1;
+      for (const wt of candidates) {
+        const normWt = worktreePathKey(wt);
+        if (normWt && (normCwd === normWt || normCwd.startsWith(`${normWt}/`))) {
+          if (normWt.length > bestLen) {
+            best = wt;
+            bestLen = normWt.length;
+          }
+        }
+      }
+      return best;
+    })();
+    const effectiveTargetWorktree = matchedCwdWorktree ?? activeWorktreePath ?? null;
     const resolvedExternalRef = externalRef
       ?? (taskId
         ? (activeRepoTasks.find((item) => item.id === taskId)?.externalRef
@@ -1585,6 +1659,17 @@ export function AgentsWorkspace({
 
     void (async () => {
       let targetSession: AgentRoleRecord = activeSession;
+      if (!resolvedExternalRef && matchedCwdWorktree) {
+        const normTarget = worktreePathKey(matchedCwdWorktree);
+        const boundSession = effectiveSessions.find((session) => {
+          const boundPath = sessionWorktreePathByKey[`${targetRepoKey}:${session.id}`];
+          return boundPath && worktreePathKey(boundPath) === normTarget;
+        });
+        if (boundSession) {
+          targetSession = boundSession;
+          setSelectedSessionId(boundSession.id);
+        }
+      }
       if (source === "github-task" && resolvedExternalRef) {
         const dedicatedId = githubTaskSessionId(resolvedExternalRef);
         const existing = effectiveSessions.find((item) => item.id === dedicatedId);
@@ -1622,15 +1707,17 @@ export function AgentsWorkspace({
         setSelectedSessionId(targetSession.id);
       }
 
-      if (worktreePath) {
+      if (matchedCwdWorktree && deliveryMode !== "attach") {
         setSessionWorktreePathByKey((prev) => (
-          prev[`${targetRepoKey}:${targetSession.id}`] === worktreePath
+          prev[`${targetRepoKey}:${targetSession.id}`] === matchedCwdWorktree
             ? prev
-            : { ...prev, [`${targetRepoKey}:${targetSession.id}`]: worktreePath }
+            : { ...prev, [`${targetRepoKey}:${targetSession.id}`]: matchedCwdWorktree }
         ));
       }
 
-      const targetSessionKey = `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
+      const targetSessionKey = deliveryMode === "attach"
+        ? `${targetRepoKey}:${sessionWorktreePathByKey[`${targetRepoKey}:${targetSession.id}`] ?? activeWorktreePath ?? ""}:${targetSession.id}`
+        : `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
       const currentScopeSessionKey = `${targetRepoKey}:${activeWorktreePath ?? ""}:${targetSession.id}`;
 
       if (source === "github-task") {
@@ -1688,11 +1775,29 @@ export function AgentsWorkspace({
         return;
       }
 
-      setDraftBySession((prev) => ({
-        ...prev,
-        [targetSessionKey]: prompt,
-        ...(currentScopeSessionKey !== targetSessionKey ? { [currentScopeSessionKey]: prompt } : {}),
-      }));
+      if (deliveryMode === "attach" && incomingAttachments && incomingAttachments.length > 0) {
+        setAttachmentsBySession((prev) => {
+          const mergeList = (existing: AgentDraftAttachment[] | undefined) => {
+            const list = existing ? [...existing] : [];
+            for (const item of incomingAttachments) {
+              const idx = list.findIndex((entry) => entry.id === item.id);
+              if (idx >= 0) list[idx] = item;
+              else list.push(item);
+            }
+            return list.slice(-8);
+          };
+          return {
+            ...prev,
+            [targetSessionKey]: mergeList(prev[targetSessionKey]),
+          };
+        });
+      } else {
+        setDraftBySession((prev) => ({
+          ...prev,
+          [targetSessionKey]: prompt,
+          ...(currentScopeSessionKey !== targetSessionKey ? { [currentScopeSessionKey]: prompt } : {}),
+        }));
+      }
       setComposerFocusTick((n) => n + 1);
       if (notice) {
         showToast(notice, "ok");
@@ -1705,6 +1810,7 @@ export function AgentsWorkspace({
     activeRepoTasks,
     activeSession,
     activeWorktreePath,
+    changesQuery.data?.git?.worktrees,
     dbContextAllowed,
     defaultNativeTool,
     effectiveSessions,
@@ -1713,6 +1819,7 @@ export function AgentsWorkspace({
     promptRequest,
     remoteAiBlocked,
     repoKey,
+    sessionWorktreePathByKey,
     showToast,
     snapshotSourceId,
     switchViewMode,
@@ -2133,23 +2240,26 @@ export function AgentsWorkspace({
 
 Task: `
       : "";
-    const submittedBrowserEvidence =
-      !params.compareBaseCommit && pendingBrowserEvidence.length > 0
-        ? pendingBrowserEvidence
-        : [];
-    const browserEvidenceSuffix =
-      submittedBrowserEvidence.length > 0
-        ? `\n\n## Browser Preview Evidence\n\n${submittedBrowserEvidence.map((item) => item.markdown).join("\n")}`
-        : "";
-    const fullPrompt = roleContext + cleanPrompt + mentionHint + browserEvidenceSuffix + buildContextPromptSuffix({
+    const effectiveScopeKey = `${repoKey}:${effectiveWorktreePath}`;
+    const scopedSessionKey = `${effectiveScopeKey}:${params.session.id}`;
+    const activeScopedKey = sessionScopeKey(params.session.id);
+    const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
+    const submittedAttachments: AgentDraftAttachment[] = params.consumeComposerDraft && !params.compareBaseCommit
+      ? (
+        (attachmentsBySession[submittedDraftKey]?.length ?? 0) > 0
+          ? attachmentsBySession[submittedDraftKey]
+          : (attachmentsBySession[scopedSessionKey]?.length ?? 0) > 0
+            ? attachmentsBySession[scopedSessionKey]
+            : []
+      )
+      : [];
+    const attachmentsSuffix = formatAttachmentsForPrompt(submittedAttachments);
+    const fullPrompt = roleContext + cleanPrompt + mentionHint + attachmentsSuffix + buildContextPromptSuffix({
       changedPaths,
       includeChanged: includeChangedSummary,
       databaseContextMarkdown: compiledDbContext.markdown,
       databaseSourceLabel: compiledDbContext.logicalDatabaseName,
     });
-
-    const effectiveScopeKey = `${repoKey}:${effectiveWorktreePath}`;
-    const scopedSessionKey = `${effectiveScopeKey}:${params.session.id}`;
     const rawTurnGitHubMeta = githubTaskMetaBySession[scopedSessionKey]
       ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
       ?? githubTaskMetaBySession[sessionScopeKey(params.session.id)]
@@ -2188,6 +2298,10 @@ Task: `
       endpointHost: null,
       baseCommit: params.compareBaseCommit ?? baseCommit,
       targetCommit,
+      worktreePath: effectiveWorktreePath,
+      attachedEvidenceSummaries: submittedAttachments.length > 0
+        ? submittedAttachments.map((item) => ({ kind: item.kind, title: item.title }))
+        : undefined,
       prompt: cleanPrompt,
       contextSummary: compiledDbContext.summary,
       responseText: null,
@@ -2212,14 +2326,21 @@ Task: `
       });
     }
     updateSessionGitHubTaskMeta(scopedSessionKey, null);
-    const activeScopedKey = sessionScopeKey(params.session.id);
     if (activeScopedKey !== scopedSessionKey) {
       updateSessionGitHubTaskMeta(activeScopedKey, null);
     }
-    const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
     setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
-    if (submittedBrowserEvidence.length > 0) {
-      setPendingBrowserEvidence([]);
+    if (submittedAttachments.length > 0) {
+      const submittedIds = new Set(submittedAttachments.map((item) => item.id));
+      setAttachmentsBySession((prev) => {
+        const next: Record<string, AgentDraftAttachment[]> = { ...prev };
+        for (const key of [submittedDraftKey, scopedSessionKey]) {
+          const remaining = (prev[key] ?? []).filter((entry) => !submittedIds.has(entry.id));
+          if (remaining.length > 0) next[key] = remaining;
+          else delete next[key];
+        }
+        return next;
+      });
     }
     setForwardedQuoteBySession((prev) => {
       if (!prev[scopedSessionKey] && !prev[submittedDraftKey]) return prev;
@@ -2282,6 +2403,22 @@ Task: `
         ? snapshot.sourceId
         : null;
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+      const canTrackWorktreeDiff = Boolean(
+        effectiveCliSandbox !== "plan_readonly"
+        && activeProject
+        && codeReview
+        && activeWorktreePath
+        && worktreePathKey(activeWorktreePath) === worktreePathKey(effectiveWorktreePath),
+      );
+      const fingerprintChanges = (files: readonly { path: string; kind: string; additions?: number; deletions?: number }[]) =>
+        files
+          .map((file) => `${file.path}|${file.kind}|${file.additions ?? ""}|${file.deletions ?? ""}`)
+          .sort()
+          .join("\n");
+      const preChanges = canTrackWorktreeDiff && activeProject && codeReview
+        ? await codeReview.changes(activeProject.id).catch(() => null)
+        : null;
+      const preChangeFingerprint = preChanges ? fingerprintChanges(preChanges.files) : null;
       const result = await runAgentCliTurn({
         requestId,
         tool: effectiveTurnTool,
@@ -2345,19 +2482,38 @@ Task: `
             [scopedSessionKey]: prev[scopedSessionKey] || cleanPrompt,
             ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
           }));
-          if (submittedBrowserEvidence.length > 0) {
-            setPendingBrowserEvidence((prev) => (prev.length === 0 ? submittedBrowserEvidence : prev));
+          if (submittedAttachments.length > 0) {
+            setAttachmentsBySession((prev) => {
+              const mergeBack = (existing: AgentDraftAttachment[] | undefined) => {
+                const seen = new Set(submittedAttachments.map((item) => item.id));
+                return [...submittedAttachments, ...(existing ?? []).filter((entry) => !seen.has(entry.id))].slice(0, 8);
+              };
+              return {
+                ...prev,
+                [submittedDraftKey]: mergeBack(prev[submittedDraftKey]),
+              };
+            });
           }
         }
         showToast(message, "error");
         return;
       }
+      const postChanges = canTrackWorktreeDiff && activeProject && codeReview
+        ? await codeReview.changes(activeProject.id).catch(() => null)
+        : null;
+      const postChangeFingerprint = postChanges ? fingerprintChanges(postChanges.files) : null;
+      const postChangedFiles = postChanges
+        && postChanges.files.length > 0
+        && (preChangeFingerprint === null || postChangeFingerprint !== preChangeFingerprint)
+        ? postChanges.files.map((file) => file.path).slice(0, 60)
+        : [];
       await persistResult({
         ...initialRun,
         status: "completed",
         responseText: result.content,
         thinkingText: capturedThinking,
         toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+        changedFilesSummary: postChangedFiles.length > 0 ? postChangedFiles : undefined,
         durationMs,
         completedAt: result.completedAt,
       });
@@ -2390,8 +2546,17 @@ Task: `
       });
       // Compare prompts are already saved in the board.
       if (!params.compareBaseCommit) {
-        if (submittedBrowserEvidence.length > 0) {
-          setPendingBrowserEvidence((prev) => (prev.length === 0 ? submittedBrowserEvidence : prev));
+        if (submittedAttachments.length > 0) {
+          setAttachmentsBySession((prev) => {
+            const mergeBack = (existing: AgentDraftAttachment[] | undefined) => {
+              const seen = new Set(submittedAttachments.map((item) => item.id));
+              return [...submittedAttachments, ...(existing ?? []).filter((entry) => !seen.has(entry.id))].slice(0, 8);
+            };
+            return {
+              ...prev,
+              [submittedDraftKey]: mergeBack(prev[submittedDraftKey]),
+            };
+          });
         }
         setDraftBySession((prev) => ({
           ...prev,
@@ -2752,6 +2917,34 @@ Task: `
     setForwardMenu(null);
   }
 
+  const [reviewedRunIds, setReviewedRunIds] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = window.localStorage.getItem("nodalstudio:agents:reviewed-runs:v1");
+      if (!raw) return {};
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, boolean>)
+        : {};
+    } catch {
+      return {};
+    }
+  });
+  const markRunReviewed = useCallback((runId: string) => {
+    setReviewedRunIds((prev) => {
+      if (prev[runId]) return prev;
+      const keys = Object.keys(prev);
+      const trimmed = keys.length >= 200
+        ? Object.fromEntries(keys.slice(-199).map((k) => [k, true]))
+        : prev;
+      const next = { ...trimmed, [runId]: true };
+      try {
+        window.localStorage.setItem("nodalstudio:agents:reviewed-runs:v1", JSON.stringify(next));
+      } catch {
+        // Ignore storage quota / privacy mode failures.
+      }
+      return next;
+    });
+  }, []);
   const presenceActionsRef = useRef({
     handleSelectSession,
     handleOrchestratorDecision,
@@ -2760,6 +2953,7 @@ Task: `
     stopLiveTurn,
     effectiveSessions,
     onSwitchToAgentsMode,
+    onOpenWorktreeChanges,
   });
   useEffect(() => {
     presenceActionsRef.current = {
@@ -2770,6 +2964,7 @@ Task: `
       stopLiveTurn,
       effectiveSessions,
       onSwitchToAgentsMode,
+      onOpenWorktreeChanges,
     };
   });
 
@@ -2803,9 +2998,14 @@ Task: `
         presenceActionsRef.current.onSwitchToAgentsMode?.();
         void presenceActionsRef.current.handleQuickCreateAgent();
       },
+      openRunDiff: (item) => {
+        markRunReviewed(item.runId);
+        presenceActionsRef.current.onOpenWorktreeChanges?.(item.worktreePath, "local");
+      },
     });
-  }, [presenceStore]);
+  }, [markRunReviewed, presenceStore]);
 
+  const canOpenWorktreeChanges = Boolean(onOpenWorktreeChanges);
   useEffect(() => {
     if (!presenceStore) return;
     const unresolvedDecisions = repoOrchestration.decisions.filter((d) => !d.resolved);
@@ -2885,10 +3085,37 @@ Task: `
       };
     });
 
+    const reviewItems = canOpenWorktreeChanges
+      ? effectiveSessions
+        .map((session) => {
+          const latestRun = latestRunBySessionId.get(session.id);
+          if (
+            !latestRun
+            || latestRun.status !== "completed"
+            || !latestRun.worktreePath
+            || !latestRun.changedFilesSummary?.length
+            || reviewedRunIds[latestRun.id]
+            || activeTurnMap.has(session.id)
+          ) {
+            return null;
+          }
+          return {
+            runId: latestRun.id,
+            roleId: session.id,
+            roleLabel: session.label,
+            worktreePath: latestRun.worktreePath,
+            changedCount: latestRun.changedFilesSummary.length,
+            summary: extractRosterSnippet(latestRun.prompt, 48),
+          };
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      : [];
+
     const sortedMembers = sortPresenceMembers(rawMembers);
     presenceStore.getState().setSnapshot({
       members: sortedMembers,
       pendingDecisions,
+      reviewItems,
       activeRoleId: activeSession.id,
       runningCount: sortedMembers.filter((m) => m.status === "running").length,
       pendingDecisionCount: pendingDecisions.length,
@@ -2898,6 +3125,7 @@ Task: `
     });
   }, [
     activeSession.id,
+    canOpenWorktreeChanges,
     defaultNativeTool,
     effectiveSessions,
     modelCatalogs,
@@ -2905,6 +3133,7 @@ Task: `
     repoKey,
     repoOrchestration.decisions,
     repoOrchestration.plansById,
+    reviewedRunIds,
     runningBySessionKey,
     latestRunBySessionId,
     t,
@@ -3600,6 +3829,14 @@ Task: `
                               onOpenSqlInQuery={onOpenSqlInQuery}
                               onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
                               onToggleForwardMenu={handleToggleForwardMenu}
+                              onOpenRunDiff={onOpenWorktreeChanges ? (targetRun) => {
+                                if (!targetRun.worktreePath) {
+                                  showToast(t("agentsWorkspace.attachments.diffWorktreeUnavailable"), "error");
+                                  return;
+                                }
+                                markRunReviewed(targetRun.id);
+                                onOpenWorktreeChanges(targetRun.worktreePath, "local");
+                              } : undefined}
                               onEditFailedPrompt={
                                 (run.status === "failed" || run.status === "cancelled")
                                 && run === sessionRuns.at(-1)
@@ -3709,37 +3946,97 @@ Task: `
                         </div>
                       )}
 
-                      {pendingBrowserEvidence.length > 0 && (
-                        <div className="browser-bridge-evidence-strip">
-                          {pendingBrowserEvidence.map((item) => (
-                            <span key={item.id} className="browser-bridge-evidence-chip">
-                              {item.thumbnailDataUri && (
-                                <img
-                                  src={item.thumbnailDataUri}
-                                  alt={item.label}
-                                  className="browser-bridge-evidence-thumb"
-                                />
-                              )}
-                              <span>
-                                {item.label}
-                                {item.detail ? ` · ${item.detail}` : ""}
-                              </span>
-                              <button
-                                type="button"
-                                className="browser-bridge-evidence-remove"
-                                aria-label={t("agentsWorkspace.rosterClose")}
-                                onClick={() =>
-                                  setPendingBrowserEvidence((prev) =>
-                                    prev.filter((entry) => entry.id !== item.id),
-                                  )
-                                }
-                              >
-                                <ActionIcon name="close" />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                      {(() => {
+                        const activeAttachments = attachmentsBySession[activeSessionKey] ?? [];
+                        if (activeAttachments.length === 0) return null;
+                        return (
+                          <div className="agents-composer-attachments">
+                            {activeAttachments.map((item) => {
+                              const isExpanded = expandedAttachmentId === item.id;
+                              return (
+                                <div key={item.id} className="agents-composer-attachment-card" data-expanded={isExpanded ? "true" : "false"}>
+                                  <div className="agents-composer-attachment-bar">
+                                    <div className="agents-composer-attachment-meta">
+                                      {item.kind === "browser_evidence" && item.thumbnailDataUrl ? (
+                                        <img
+                                          src={item.thumbnailDataUrl}
+                                          alt={item.title}
+                                          className="browser-bridge-evidence-thumb"
+                                        />
+                                      ) : (
+                                        <ActionIcon
+                                          name={
+                                            item.kind === "code_review_batch"
+                                              ? "comment"
+                                              : item.kind === "browser_evidence"
+                                                ? "globe"
+                                                : "terminal"
+                                          }
+                                        />
+                                      )}
+                                      <span className="agents-composer-attachment-title" title={item.title}>
+                                        {item.title}
+                                      </span>
+                                      {item.redactedCount > 0 && (
+                                        <span className="agents-composer-attachment-badge" data-tone="warn">
+                                          {t("agentsWorkspace.attachments.redactedBadge", { count: item.redactedCount })}
+                                        </span>
+                                      )}
+                                      {item.truncated && (
+                                        <span className="agents-composer-attachment-badge">
+                                          {t("agentsWorkspace.attachments.truncatedBadge")}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="agents-composer-quote-actions">
+                                      <button
+                                        type="button"
+                                        className="agents-composer-quote-btn"
+                                        aria-expanded={isExpanded}
+                                        onClick={() => setExpandedAttachmentId((prev) => (prev === item.id ? null : item.id))}
+                                      >
+                                        {isExpanded ? t("navigation.collapse") : t("codeReview.preview")}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="agents-composer-quote-remove"
+                                        aria-label={t("agentsWorkspace.rosterClose")}
+                                        onClick={() => {
+                                          setAttachmentsBySession((prev) => ({
+                                            ...prev,
+                                            [activeSessionKey]: (prev[activeSessionKey] ?? []).filter((entry) => entry.id !== item.id),
+                                          }));
+                                          setExpandedAttachmentId((prev) => (prev === item.id ? null : prev));
+                                        }}
+                                      >
+                                        <ActionIcon name="close" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {isExpanded && (
+                                    <div className="agents-composer-attachment-preview">
+                                      <textarea
+                                        className="agents-composer-attachment-editor"
+                                        rows={6}
+                                        value={item.excerpt}
+                                        onChange={(event) => {
+                                          const nextExcerpt = event.currentTarget.value;
+                                          setAttachmentsBySession((prev) => ({
+                                            ...prev,
+                                            [activeSessionKey]: (prev[activeSessionKey] ?? []).map((entry) =>
+                                              entry.id === item.id ? { ...entry, excerpt: nextExcerpt } : entry,
+                                            ),
+                                          }));
+                                        }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
 
                       {(() => {
                         const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
@@ -3830,7 +4127,8 @@ Task: `
                           if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
                             const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
-                            if ((activeDraft.trim() || activeQuote) && !activeSessionLiveTurn && !mountedActiveTerminal && !remoteAiBlocked) {
+                            const hasAttachments = (attachmentsBySession[activeSessionKey]?.length ?? 0) > 0;
+                            if ((activeDraft.trim() || activeQuote || hasAttachments) && !activeSessionLiveTurn && !mountedActiveTerminal && !remoteAiBlocked) {
                               const userMessage = activeQuote
                                 ? buildForwardedQuotePrompt({
                                   instruction: activeDraft.trim() || t("agentsWorkspace.forwardPromptLead", {
@@ -3841,7 +4139,7 @@ Task: `
                                   branchNote: activeQuote.branchNote,
                                   replyText: activeQuote.replyText,
                                 })
-                                : activeDraft;
+                                : (activeDraft.trim() || t("agentsWorkspace.attachments.defaultPromptLead"));
                               void executeStreamingTurn({
                                 session: activeSession,
                                 userMessage,
@@ -3899,7 +4197,23 @@ Task: `
                             defaultProfileMode={browserBridgeSettings?.profileMode ?? "ephemeral"}
                             customBinaryPath={browserBridgeSettings?.customBinaryPath?.trim() || null}
                             onAttachEvidence={(item) => {
-                              setPendingBrowserEvidence((prev) => [...prev.slice(-5), item]);
+                              const converted: AgentDraftAttachment = {
+                                id: `browser:${item.id}`,
+                                kind: "browser_evidence",
+                                title: item.detail ? `${item.label} · ${item.detail}` : item.label,
+                                excerpt: item.markdown,
+                                truncated: false,
+                                redactedCount: 0,
+                                thumbnailDataUrl: item.thumbnailDataUri ?? undefined,
+                                meta: {
+                                  detail: item.detail,
+                                  capturedAt: new Date().toISOString(),
+                                },
+                              };
+                              setAttachmentsBySession((prev) => ({
+                                ...prev,
+                                [activeSessionKey]: [...(prev[activeSessionKey] ?? []).filter((e) => e.id !== converted.id).slice(-7), converted],
+                              }));
                               showToast(t("agentsWorkspace.browserBridge.evidenceAttached"), "ok");
                             }}
                           />
@@ -3933,7 +4247,9 @@ Task: `
                               disabled={
                                 remoteAiBlocked
                                 || Boolean(activeSessionLiveTurn || mountedActiveTerminal)
-                                || (!activeDraft.trim() && !forwardedQuoteBySession[activeSessionKey])
+                                || (!activeDraft.trim()
+                                  && !forwardedQuoteBySession[activeSessionKey]
+                                  && (attachmentsBySession[activeSessionKey]?.length ?? 0) === 0)
                               }
                               onClick={() => {
                                 const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
@@ -3947,7 +4263,7 @@ Task: `
                                     branchNote: activeQuote.branchNote,
                                     replyText: activeQuote.replyText,
                                   })
-                                  : activeDraft;
+                                  : (activeDraft.trim() || t("agentsWorkspace.attachments.defaultPromptLead"));
                                 void executeStreamingTurn({
                                   session: activeSession,
                                   userMessage,
@@ -4098,6 +4414,14 @@ Task: `
               handleSelectSession(id);
             }}
             worktreeBootstrapConfig={worktreeBootstrapQuery.data ?? null}
+            behindCount={changesQuery.data?.git?.behind ?? 0}
+            behindRef={changesQuery.data?.git?.upstream ?? changesQuery.data?.git?.mainRef ?? null}
+            pullingBranch={pullingBranch}
+            onPullLatestBranch={
+              !offlineMode && activeProject && codeReview?.gitPull && changesQuery.data?.git?.canSyncRemote
+                ? () => { void handlePullLatestBranch(); }
+                : undefined
+            }
             activeCompareRunCount={compareRuns.length}
             onOpenCompareBoard={compareRuns.length > 0 ? () => {
               setViewMode("chat");

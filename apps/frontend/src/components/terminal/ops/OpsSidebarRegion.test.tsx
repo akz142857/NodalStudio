@@ -366,6 +366,21 @@ describe("OpsSidebarRegion", () => {
     expect(qaCard?.getAttribute("data-state")).toBe("connected");
     const dot = qaCard?.querySelector(".ops-host-status-dot");
     expect(dot?.getAttribute("data-state")).toBe("connected");
+
+    // Active host is hoisted into the top Connected section without duplication
+    const connectedSection = qaCard?.closest("section");
+    expect(connectedSection?.getAttribute("aria-label")).toBe("Connected");
+    expect(screen.getAllByText("QA Cluster")).toHaveLength(1);
+
+    // Environment tag pill renders inline in the SSH subline
+    const tagBadge = qaCard?.querySelector(".ops-host-env-tag");
+    expect(tagBadge?.textContent).toBe("Test");
+    expect(tagBadge?.getAttribute("data-color")).toBe("teal");
+
+    // When filtering by that exact tag tab, the redundant tag pill is hidden
+    fireEvent.click(screen.getByRole("button", { name: /Test \(1\)/i }));
+    const filteredCard = screen.getByText("QA Cluster").closest(".ops-host-card");
+    expect(filteredCard?.querySelector(".ops-host-env-tag")).toBeNull();
   });
 
   it("uses explicit SSH files and omits system SSH settings in the sandbox", async () => {

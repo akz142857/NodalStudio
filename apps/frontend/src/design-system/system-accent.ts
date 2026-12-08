@@ -47,21 +47,22 @@ export function systemAccentTokens(seed: RGB, style: CSSStyleDeclaration, dark: 
   const color: RGB = [clamp(seed[0]), clamp(seed[1]), clamp(seed[2])];
   const toward = dark ? white : black;
   const surfaces = ["window", "sidebar", "surface", "field", "control", "hover", "subtle", "selected-control"].map(get);
-  const selection = mix(get("sidebar"), color, increased ? .28 : .17);
-  const listFocus = mix(get("sidebar"), color, increased ? .36 : .26);
+  const selection = get(increased ? "selection-strong" : "selection");
+  const listFocus = get("list-focus");
   const textMinimum = increased ? 7 : 4.5;
   const fill = accessibleColor(color, [white], black, textMinimum);
-  const text = accessibleColor(mix(color, get("text"), .42), [selection], toward, textMinimum);
+  const selectionText = accessibleColor(get(increased ? "selection-strong-text" : "selection-text"), [selection], toward, textMinimum);
+  const listFocusText = accessibleColor(get("list-focus-text"), [listFocus], toward, textMinimum);
   return {
     "--ds-accent": cssColor(accessibleColor(color, surfaces, toward, increased ? 6 : 4.5)),
     "--ds-accent-fill": cssColor(fill),
     "--ds-accent-hover": cssColor(mix(fill, black, .15)),
     "--ds-focus-color": cssColor(accessibleColor(color, [...surfaces, selection, listFocus], toward, increased ? 4.5 : 3)),
     "--ds-selection": cssColor(selection),
-    "--ds-selection-text": cssColor(text),
+    "--ds-selection-text": cssColor(selectionText),
     "--ds-selection-marker": cssColor(accessibleColor(color, [...surfaces, selection], toward, increased ? 4.5 : 3)),
     "--ds-list-focus": cssColor(listFocus),
-    "--ds-list-focus-text": cssColor(accessibleColor(text, [listFocus], toward, textMinimum)),
+    "--ds-list-focus-text": cssColor(listFocusText),
   };
 }
 
@@ -95,8 +96,9 @@ export function useSystemAccent() {
       clear();
       if (forced.matches) return;
       const tokens = systemAccentTokens(accents[theme === "light" ? 0 : 1], getComputedStyle(root), theme === "dark", increased.matches);
-      applied = Object.keys(tokens);
-      for (const [name, color] of Object.entries(tokens)) root.style.setProperty(name, color);
+      const accentKeys = ["--ds-accent", "--ds-accent-fill", "--ds-accent-hover", "--ds-focus-color", "--ds-selection-marker"] as const;
+      applied = [...accentKeys];
+      for (const name of accentKeys) root.style.setProperty(name, tokens[name]);
     };
     apply();
     increased.addEventListener("change", apply);

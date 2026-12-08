@@ -680,6 +680,38 @@ it("uses the command directory for historical locations and skips remote or chan
   } finally { term.dispose(); }
 });
 
+it("retains per-command IDs, commandText, exitCode, and row-based lookup after newer commands run", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    await write(`${osc133("A")}shell> pnpm test\r\n${osc7("localhost/repo/wt-a")}${osc133("C;cmd=pnpm%20test")}FAIL src/app.test.ts\r\n${osc133("D;1")}`);
+    await write(`${osc133("A")}shell> git status\r\n${osc7("localhost/repo/wt-b")}${osc133("C;cmd=git%20status")}nothing to commit\r\n${osc133("D;0")}`);
+
+    const list = history.listCommands();
+    expect(list).toHaveLength(2);
+    expect(list[0]).toMatchObject({
+      commandText: "pnpm test",
+      cwd: "/repo/wt-a",
+      exitCode: 1,
+      hasLiveOutput: true,
+    });
+    expect(list[1]).toMatchObject({
+      commandText: "git status",
+      cwd: "/repo/wt-b",
+      exitCode: 0,
+      hasLiveOutput: true,
+    });
+
+    const hitFirst = history.commandAtRow(1);
+    expect(hitFirst?.id).toBe(list[0].id);
+    const outFirst = history.readCommandOutput(list[0].id);
+    expect(outFirst.ok).toBe(true);
+    if (outFirst.ok) {
+      expect(outFirst.text).toContain("FAIL src/app.test.ts");
+      expect(outFirst.text).not.toContain("nothing to commit");
+    }
+  } finally { term.dispose(); }
+});
+
 it("tracks cursor-anchored directory segments for multi-segment, in-flight, and alternate-screen cd reports", async () => {
   const { history, term, write } = await openHistory();
   try {

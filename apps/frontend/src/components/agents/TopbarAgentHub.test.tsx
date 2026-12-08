@@ -13,7 +13,7 @@ function renderHub(props: Parameters<typeof TopbarAgentHub>[0]) {
 }
 
 describe("TopbarAgentHub & agent-presence-store", () => {
-  it("prioritizes needs_attention > running > error > unread > idle members", () => {
+  it("prioritizes needs_attention > error > running > unread > idle members", () => {
     const base: Omit<AgentPresenceMember, "id" | "status" | "isLead"> = {
       repoKey: "repo",
       label: "Agent",
@@ -31,9 +31,75 @@ describe("TopbarAgentHub & agent-presence-store", () => {
       { ...base, id: "idle", status: "idle", isLead: true },
       { ...base, id: "unread", status: "unread", isLead: false },
       { ...base, id: "running", status: "running", isLead: false },
+      { ...base, id: "failed", status: "error", isLead: false },
       { ...base, id: "approval", status: "needs_attention", isLead: false },
     ]);
-    expect(sorted.map((m) => m.id)).toEqual(["approval", "running", "unread", "idle"]);
+    expect(sorted.map((m) => m.id)).toEqual(["approval", "failed", "running", "unread", "idle"]);
+  });
+
+  it("highlights error urgency above running and exposes ready-to-review diff jumps", () => {
+    const store = createAgentPresenceStore();
+    const openRunDiff = vi.fn();
+    store.getState().setActions({ openRunDiff });
+    store.getState().setSnapshot({
+      members: [],
+      pendingDecisions: [],
+      reviewItems: [
+        {
+          runId: "run_1",
+          roleId: "dev",
+          roleLabel: "Builder",
+          worktreePath: "/tmp/wt-fix",
+          changedCount: 3,
+          summary: "Fix failing unit tests",
+        },
+      ],
+      activeRoleId: null,
+      runningCount: 1,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 1,
+    });
+
+    const view = renderHub({
+      store,
+      inAgentsMode: false,
+      compact: false,
+      onOpenAgentsWorkspace: vi.fn(),
+    });
+    const trigger = screen.getByRole("button", { name: "Active agents squad" });
+    expect(trigger).toHaveAttribute("data-urgency", "error");
+    expect(trigger.textContent).toContain("1 failed");
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Diff" }));
+    expect(openRunDiff).toHaveBeenCalledWith(expect.objectContaining({
+      runId: "run_1",
+      worktreePath: "/tmp/wt-fix",
+    }));
+
+    // When errors clear, review urgency surfaces above running.
+    store.getState().setSnapshot({
+      members: [],
+      pendingDecisions: [],
+      reviewItems: [
+        {
+          runId: "run_1",
+          roleId: "dev",
+          roleLabel: "Builder",
+          worktreePath: "/tmp/wt-fix",
+          changedCount: 3,
+          summary: "Fix failing unit tests",
+        },
+      ],
+      activeRoleId: null,
+      runningCount: 1,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+    });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Active agents squad" })).toHaveAttribute("data-urgency", "review");
   });
 
   it("renders approval status, resolves pending decisions in place, and dispatches background prompts without jumping", () => {
@@ -121,16 +187,19 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve & continue" }));
     expect(resolveDecision).toHaveBeenCalledWith("dec_1", true, undefined);
 
-    // Block 2: stop running agent directly
+    // Block 2: stop running agent directly & switch assign target in one click from squad list
     fireEvent.click(screen.getByRole("button", { name: "Stop: Builder" }));
     expect(cancelTurn).toHaveBeenCalledWith("req_42");
 
-    // Block 3: quick dispatch with Enter stays on current mode (switchToAgents: false)
+    fireEvent.click(screen.getByRole("button", { name: "Assign: Builder" }));
+    expect(screen.getByRole("button", { name: "Assign: Builder" })).toHaveAttribute("aria-pressed", "true");
+
+    // Block 3: quick dispatch with Enter stays on current mode (switchToAgents: false) and targets Builder
     const textarea = screen.getByPlaceholderText(/Run in background/);
     fireEvent.change(textarea, { target: { value: "Review indexes" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(dispatchQuickPrompt).toHaveBeenCalledWith({
-      roleId: "lead",
+      roleId: "dev",
       prompt: "[Context Table: public.orders]\n\nReview indexes",
       switchToAgents: false,
     });
@@ -176,9 +245,9 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     expect(screen.queryByRole("button", { name: "View all 2" })).toBeNull();
   });
 
-  it("hides duplicate quick-dispatch input when already in Agents mode", () => {
+  it("hides duplicate quick-dispatch input when already in Agents mode and avoids an empty popover", () => {
     const store = createAgentPresenceStore();
-    renderHub({
+    const view = renderHub({
       store,
       inAgentsMode: true,
       compact: false,
@@ -187,5 +256,78 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     fireEvent.click(screen.getByRole("button", { name: "Active agents squad" }));
     expect(screen.queryByPlaceholderText(/Run in background/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Open Agents Workspace" })).toBeNull();
+    expect(screen.getByText("Open Agents Workspace to configure your squad.")).toBeVisible();
+
+    const createNewAgent = vi.fn();
+    store.getState().setActions({ createNewAgent });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={true} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.queryByText("Open Agents Workspace to configure your squad.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New Agent" }));
+    expect(createNewAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the Active Squad section unless more than one agent exists while keeping stop control for a single running agent", () => {
+    const store = createAgentPresenceStore();
+    const createNewAgent = vi.fn();
+    const cancelTurn = vi.fn();
+    store.getState().setActions({ createNewAgent, cancelTurn });
+    const baseMember: AgentPresenceMember = {
+      id: "lead",
+      repoKey: "repo_1",
+      label: "Taoist Brows",
+      portraitId: "taoist-brows",
+      isLead: true,
+      pinned: true,
+      tool: "codex",
+      toolLabel: "Codex",
+      modelLabel: "GPT-5.4",
+      effortLabel: "High",
+      fastMode: false,
+      status: "idle",
+      statusSnippet: null,
+      activeRequestId: null,
+    };
+
+    // 0 members -> squad section hidden
+    const view = renderHub({
+      store,
+      inAgentsMode: false,
+      compact: false,
+      onOpenAgentsWorkspace: vi.fn(),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Active agents squad" }));
+    expect(screen.queryByText("Active Squad")).toBeNull();
+    expect(screen.getByRole("button", { name: "New Agent" })).toBeVisible();
+
+    // 1 running member -> squad section still hidden, but stop button remains reachable in quick dispatch
+    store.getState().setSnapshot({
+      members: [{ ...baseMember, status: "running", activeRequestId: "req_solo" }],
+      pendingDecisions: [],
+      activeRoleId: "lead",
+      runningCount: 1,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+    });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.queryByText("Active Squad")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop: Taoist Brows" }));
+    expect(cancelTurn).toHaveBeenCalledWith("req_solo");
+
+    // 2 members -> squad section shown
+    store.getState().setSnapshot({
+      members: [
+        baseMember,
+        { ...baseMember, id: "dev", label: "Builder", isLead: false, pinned: false },
+      ],
+      pendingDecisions: [],
+      activeRoleId: "lead",
+      runningCount: 0,
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+    });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.getByText("Active Squad")).toBeVisible();
   });
 });

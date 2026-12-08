@@ -121,8 +121,22 @@ export function OpsSshSidebar({
 
   const anyTunnelRunning = hosts.some((host) => isTunnelActive(runtimes[host.id]));
   const visibleHosts = filterOpsHosts(hosts, tags, runtimes, filter, search);
-  const pinnedHosts = visibleHosts.filter((host) => host.pinned);
-  const regularHosts = visibleHosts.filter((host) => !host.pinned);
+
+  function isHostRunning(host: SshHostProfile): boolean {
+    if (isTunnelActive(runtimes[host.id])) return true;
+    const sshSession = sshHostSessions?.[host.id];
+    return Boolean(sshSession && (sshSession.running > 0 || sshSession.spawning > 0));
+  }
+
+  const showConnectedSection = filter.kind !== "active";
+  const connectedHosts = showConnectedSection ? visibleHosts.filter(isHostRunning) : [];
+  const connectedIds = new Set(connectedHosts.map((host) => host.id));
+  const inactiveVisibleHosts = showConnectedSection
+    ? visibleHosts.filter((host) => !connectedIds.has(host.id))
+    : visibleHosts;
+  const pinnedHosts = inactiveVisibleHosts.filter((host) => host.pinned);
+  const regularHosts = inactiveVisibleHosts.filter((host) => !host.pinned);
+  const hasLeadingSection = connectedHosts.length > 0 || pinnedHosts.length > 0;
 
   const panelMenuActions: SchemaObjectMenuAction[] = [
     { label: t("ops.addHost"), run: onCreateHost },
@@ -235,6 +249,16 @@ export function OpsSshSidebar({
     const envColor = resolveHostColor(host, tags);
     const endpoint = `${host.username}@${host.host}${host.port !== 22 ? `:${host.port}` : ""}`;
     const stateLabel = t(`ops.status.${state}`);
+    const hostTags = host.tagIds
+      .map((tagId) => tags.find((item) => item.id === tagId))
+      .filter((item): item is OpsTag => Boolean(item));
+    const displayTags = activeTag
+      ? hostTags.filter((tag) => tag.id !== activeTag.id)
+      : hostTags;
+    const primaryTag = displayTags[0];
+    const extraTagCount = Math.max(0, displayTags.length - 1);
+    const allTagNamesTitle = hostTags.map((tag) => tag.name).join(", ");
+    const activeSshCount = sshSession?.running ?? 0;
 
     return (
       <li
@@ -270,6 +294,11 @@ export function OpsSshSidebar({
           <div className="ops-host-meta">
             <div className="ops-host-title-line">
               <strong className="ops-host-name">{host.name}</strong>
+              {activeSshCount > 1 && (
+                <span className="ops-host-session-count" title={t("ops.status.connected")}>
+                  ×{activeSshCount}
+                </span>
+              )}
               {host.credentialNeedsRebind && (
                 <span
                   className="ops-tab-count-pill"
@@ -283,24 +312,24 @@ export function OpsSshSidebar({
                   {translateOptional(t, "ops.credentialRebindBadge", "Re-enter credential")}
                 </span>
               )}
-              {host.tagIds.length > 0 && (
-                <span className="ops-host-tag-dots" aria-hidden="true">
-                  {host.tagIds.slice(0, 3).map((tagId) => {
-                    const tag = tags.find((item) => item.id === tagId);
-                    if (!tag || tag.color === "none") return null;
-                    return (
-                      <span
-                        key={tag.id}
-                        className="ops-host-tag-dot"
-                        data-color={tag.color}
-                        title={tag.name}
-                      />
-                    );
-                  })}
+            </div>
+            <div className="ops-host-subline">
+              {primaryTag && (
+                <span
+                  className="ops-host-env-tag"
+                  data-color={primaryTag.color !== "none" ? primaryTag.color : undefined}
+                  title={allTagNamesTitle}
+                >
+                  {primaryTag.name}
                 </span>
               )}
+              {extraTagCount > 0 && (
+                <span className="ops-host-env-tag-more" title={allTagNamesTitle}>
+                  +{extraTagCount}
+                </span>
+              )}
+              <span className="ops-host-endpoint">{endpoint}</span>
             </div>
-            <span className="ops-host-endpoint">{endpoint}</span>
           </div>
 
           <div className="ops-host-actions" onClick={(event) => event.stopPropagation()}>
@@ -570,6 +599,19 @@ export function OpsSshSidebar({
           </div>
         ) : (
           <>
+            {connectedHosts.length > 0 && (
+              <section
+                className="ops-host-section ops-host-section-connected"
+                aria-label={t("ops.connectedSection")}
+              >
+                <h3>
+                  <span className="ops-section-live-dot" aria-hidden="true" />
+                  <span>{t("ops.connectedSection")}</span>
+                  <span className="ops-section-count">{connectedHosts.length}</span>
+                </h3>
+                <ul className="ops-host-list">{connectedHosts.map(renderHostCard)}</ul>
+              </section>
+            )}
             {pinnedHosts.length > 0 && (
               <section className="ops-host-section" aria-label={t("ops.pinnedSection")}>
                 <h3>{t("ops.pinnedSection")}</h3>
@@ -578,7 +620,12 @@ export function OpsSshSidebar({
             )}
             {regularHosts.length > 0 && (
               <section className="ops-host-section" aria-label={t("ops.savedHostsSection")}>
-                {pinnedHosts.length > 0 && <h3>{t("ops.savedHostsSection")}</h3>}
+                {hasLeadingSection && (
+                  <h3>
+                    <span>{t("ops.savedHostsSection")}</span>
+                    <span className="ops-section-count">{regularHosts.length}</span>
+                  </h3>
+                )}
                 <ul className="ops-host-list">{regularHosts.map(renderHostCard)}</ul>
               </section>
             )}

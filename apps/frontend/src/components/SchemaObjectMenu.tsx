@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "./popup-layout";
 
@@ -47,6 +47,7 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, origin, name, actions, 
   const originBounds = useRef<DOMRect>(undefined);
   const submenuBounds = useRef<DOMRect>(undefined);
   const closeTimer = useRef<number>(undefined);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [submenu, setSubmenu] = useState<{ label: string; trigger: HTMLButtonElement; focus: boolean }>();
   const current = actions.find((action) => action.label === submenu?.label);
   useLayoutEffect(() => {
@@ -176,14 +177,27 @@ export function SchemaObjectMenu({ x = 0, y = 0, anchor, origin, name, actions, 
     </Fragment>);
   }
 
+  function syncPointerFocus(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "touch") return;
+    const prev = lastPointerRef.current;
+    if (prev && prev.x === event.clientX && prev.y === event.clientY) return;
+    lastPointerRef.current = { x: event.clientX, y: event.clientY };
+    if (event.currentTarget === root.current && sub.current?.contains(document.activeElement)) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== event.currentTarget && event.currentTarget.contains(active)) {
+      event.currentTarget.focus({ preventScroll: true });
+    }
+  }
+
   return createPortal(<div ref={surface} className="schema-menu-surface" onClick={(event) => event.stopPropagation()} onContextMenu={(event) => event.preventDefault()}>
     <div ref={root} className={className ? `schema-object-menu ds-menu-surface ${className}` : "schema-object-menu ds-menu-surface"} role="menu" tabIndex={-1} aria-label={bt("business.actionsForDetail", { value0: name })}
-      style={{ left: x, top: y }} onKeyDown={(event) => navigate(event)}>
+      style={{ left: x, top: y }} onPointerMove={syncPointerFocus} onKeyDown={(event) => navigate(event)}>
       {showName && <p>{name}</p>}{renderActions(actions)}
     </div>
     {current && "children" in current ? <div ref={sub} className={current.className ? `schema-object-menu ds-menu-surface ${current.className}` : "schema-object-menu ds-menu-surface"}
       role="menu" tabIndex={-1} aria-label={current.label}
       onPointerEnter={() => window.clearTimeout(closeTimer.current)}
+      onPointerMove={syncPointerFocus}
       onKeyDown={(event) => navigate(event, true)}>{renderActions(current.children, true)}</div> : null}
   </div>, portalHost ?? document.body);
 }

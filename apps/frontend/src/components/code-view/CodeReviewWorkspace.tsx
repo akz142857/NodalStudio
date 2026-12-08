@@ -32,6 +32,7 @@ import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
 import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
+import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import {
   archiveCommittedLineComments,
   isLineCommentOpen,
@@ -48,14 +49,14 @@ import {
 import { DirectoryTree, FileViewOptions, type InlineEntryEdit } from "./CodeDirectoryTree";
 import { CodeFinderPasteDialog } from "./CodeFinderPasteDialog";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
-import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
+import { CodeDocumentBreadcrumb, FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
 import { normalizeReviewText, type CheckFinding, type EslintAvailability, type ReadingMode } from "./code-review-checks";
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
 import { CodeDefinitionPicker } from "./CodeDefinitionPicker";
 import { CodePanelDivider } from "./CodePanelDivider";
 import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
-import { CodeChangesNavigation, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
+import { CodeChangesNavigation, CodeGitCommitBox, CodeGitSyncBar, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -139,6 +140,8 @@ const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf(
 const noChanges: readonly CodeReviewChange[] = [];
 const projectMutationScope = { id: "code-review-active-project" };
 const gitRevisionInterval = 2_000;
+const AUTO_FETCH_COOLDOWN_MS = 5 * 60 * 1000;
+const lastAutoFetchByProject = new Map<string, number>();
 const changeMarks = { added: "A", untracked: "U", modified: "M", deleted: "D", renamed: "R", conflict: "!" } as const;
 const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refresh" } as const;
 
@@ -335,7 +338,7 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
 }
 
 export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, fileOpenRequest, onConsumeFileOpenRequest,
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
@@ -350,6 +353,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   codeTableLinks?: readonly CodeTableLink[];
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
+  onSendAttachmentToAgent?: (payload: CodeReviewAgentHandoffPayload) => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps) {
   const { t, locale } = useI18n();
   const client = useQueryClient();
@@ -895,7 +899,9 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
         activeDatabaseSourceId={activeDatabaseSourceId} codeTableLinks={codeTableLinks}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
+        onOpenInTerminal={onOpenInTerminal}
         onSendToAgent={onSendToAgent}
+        onSendAttachmentToAgent={onSendAttachmentToAgent}
         offlineMode={offlineMode}
         gitNetworkCliAvailable={gitNetworkCliAvailable}
         pendingTaskUrl={routedPendingTaskUrl}
@@ -1270,7 +1276,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onSendToAgent,
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
@@ -1290,7 +1296,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   onSetActivePrDiff: (next: ActivePrDiff | null) => void;
   onGlobalNotice?: (notice: { text: string; error?: boolean } | null) => void;
   onOpenFolder?: () => void;
+  onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
+  onSendAttachmentToAgent?: (payload: CodeReviewAgentHandoffPayload) => void;
   projectSwitcher?: React.ReactNode;
   finderMenu?: FinderMenu;
   revealInFinder?: RevealInFinder;
@@ -1937,13 +1945,190 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       void client.invalidateQueries({ queryKey: codeReviewKeys.paths(projectId) });
     },
   });
-  const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending;
+  const [gitSyncAction, setGitSyncAction] = useState<"fetch" | "pull" | "push" | "commit" | "branch" | null>(null);
+  const [gitDivergedNotice, setGitDivergedNotice] = useState<string | null>(null);
+  const gitSyncInFlightRef = useRef(false);
+  const workspaceDisposedRef = useRef(false);
+  const canRemoteGitSync = Boolean(!offlineMode && gitNetworkCliAvailable !== false && git?.canSyncRemote);
+
+  const invalidateAfterGitChange = useCallback(async () => {
+    await refetch();
+    void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
+    void client.invalidateQueries({ queryKey: codeReviewKeys.directories(projectId) });
+    void client.invalidateQueries({ queryKey: codeReviewKeys.paths(projectId) });
+  }, [client, projectId, refetch]);
+
+  const formatGitSyncError = useCallback((err: unknown): { text: string; diverged?: boolean } => {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (raw.startsWith("git_dirty_worktree::")) {
+      return { text: t("codeReview.gitSync.dirtyWorktree") };
+    }
+    if (raw.startsWith("git_diverged::")) {
+      return { text: t("codeReview.gitSync.divergedPrompt"), diverged: true };
+    }
+    if (raw.startsWith("git_pull_conflict::")) {
+      return { text: t("codeReview.gitSync.conflictAborted"), diverged: true };
+    }
+    const detail = raw.includes("::") ? raw.slice(raw.indexOf("::") + 2) : raw;
+    return { text: detail || t("settings.operationFailed") };
+  }, [t]);
+
+  const handleGitFetch = useCallback(async (silent = false) => {
+    if (!api.gitFetch || !canRemoteGitSync || gitSyncInFlightRef.current) return;
+    gitSyncInFlightRef.current = true;
+    lastAutoFetchByProject.set(projectId, Date.now());
+    if (!silent) setGitSyncAction("fetch");
+    try {
+      const result = await api.gitFetch(projectId);
+      if (workspaceDisposedRef.current) return;
+      setGitDivergedNotice(null);
+      await refetch();
+      if (!silent && !workspaceDisposedRef.current) {
+        onGlobalNotice?.({ text: t("codeReview.gitSync.fetched", { remote: result.remote }) });
+      }
+    } catch (err) {
+      if (!silent && !workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        onGlobalNotice?.({ text: parsed.text, error: true });
+      }
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!silent && !workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, canRemoteGitSync, formatGitSyncError, onGlobalNotice, projectId, refetch, t]);
+
+  const handleGitPull = useCallback(async (strategy: "ff_only" | "rebase" = "ff_only") => {
+    if (!api.gitPull || !canRemoteGitSync || gitSyncInFlightRef.current) return;
+    gitSyncInFlightRef.current = true;
+    setGitSyncAction("pull");
+    try {
+      const result = await api.gitPull(projectId, strategy);
+      if (workspaceDisposedRef.current) return;
+      setGitDivergedNotice(null);
+      await invalidateAfterGitChange();
+      if (!workspaceDisposedRef.current) {
+        onGlobalNotice?.({
+          text: t("codeReview.gitSync.pulled", { branch: result.branch ?? git?.branch ?? "HEAD" }),
+        });
+      }
+    } catch (err) {
+      if (!workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        if (parsed.diverged) {
+          setGitDivergedNotice(parsed.text);
+        }
+        onGlobalNotice?.({ text: parsed.text, error: true });
+      }
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+
+  const handleGitPush = useCallback(async () => {
+    if (!api.gitPush || !canRemoteGitSync || !git?.branch || gitSyncInFlightRef.current) return;
+    const remote = git.upstream?.includes("/") ? git.upstream.split("/")[0] : "origin";
+    gitSyncInFlightRef.current = true;
+    setGitSyncAction("push");
+    try {
+      const result = await api.gitPush(projectId, remote, git.branch, !git.upstream);
+      if (workspaceDisposedRef.current) return;
+      setGitDivergedNotice(null);
+      await refetch();
+      if (!workspaceDisposedRef.current) {
+        onGlobalNotice?.({
+          text: t("codeReview.gitSync.pushed", { branch: result.branch ?? git.branch, remote: result.remote }),
+        });
+      }
+    } catch (err) {
+      if (!workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        onGlobalNotice?.({ text: parsed.text, error: true });
+      }
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, git?.upstream, onGlobalNotice, projectId, refetch, t]);
+
+  const handleGitCommit = useCallback(async (message: string, stageAll: boolean): Promise<boolean> => {
+    if (!api.gitCommit || gitSyncInFlightRef.current) return false;
+    gitSyncInFlightRef.current = true;
+    setGitSyncAction("commit");
+    try {
+      const result = await api.gitCommit(projectId, message, stageAll);
+      if (workspaceDisposedRef.current) return true;
+      setGitDivergedNotice(null);
+      await invalidateAfterGitChange();
+      if (!workspaceDisposedRef.current) {
+        onGlobalNotice?.({
+          text: t("codeReview.gitSync.committed", { sha: result.commitSha.slice(0, 7), summary: result.summary }),
+        });
+      }
+      return true;
+    } catch (err) {
+      if (!workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        onGlobalNotice?.({ text: parsed.text, error: true });
+      }
+      return false;
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, formatGitSyncError, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+
+  const handleGitSwitchBranch = useCallback(async (branchName: string, create = false) => {
+    if (!api.gitSwitchBranch || gitSyncInFlightRef.current) return;
+    gitSyncInFlightRef.current = true;
+    setGitSyncAction("branch");
+    try {
+      const result = await api.gitSwitchBranch(projectId, branchName, create);
+      if (workspaceDisposedRef.current) return;
+      setGitDivergedNotice(null);
+      await invalidateAfterGitChange();
+      if (!workspaceDisposedRef.current) {
+        onGlobalNotice?.({ text: t("codeReview.gitSync.switchedBranch", { branch: result.branch }) });
+      }
+    } catch (err) {
+      if (!workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        onGlobalNotice?.({ text: parsed.text, error: true });
+      }
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, formatGitSyncError, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+
+  useEffect(() => {
+    if (view !== "changes" || !canRemoteGitSync || !api.gitFetch || gitSyncInFlightRef.current) return;
+    const now = Date.now();
+    const lastRun = lastAutoFetchByProject.get(projectId) ?? 0;
+    if (now - lastRun < AUTO_FETCH_COOLDOWN_MS) return;
+    lastAutoFetchByProject.set(projectId, now);
+    let cancelled = false;
+    gitSyncInFlightRef.current = true;
+    void api.gitFetch(projectId).then(() => {
+      if (!cancelled && !workspaceDisposedRef.current) {
+        void refetch();
+      }
+    }).catch(() => {
+      // Silent background fetch should never interrupt local workflow.
+    }).finally(() => {
+      gitSyncInFlightRef.current = false;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, canRemoteGitSync, projectId, refetch, view]);
+
+  const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending || gitSyncAction !== null;
   const watchGit = !hasNativeWatcher && canCompare && view === "changes" && sidebarOpen && !worktreeBusy && !gitBusy;
   const gitRevision = api.gitRevision;
   const changesCoalesceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const changesRescheduleRef = useRef(false);
   const deferredChangesRefreshRef = useRef(false);
-  const workspaceDisposedRef = useRef(false);
   const pendingHiddenEventRef = useRef<CodeWorkspaceChangeEvent | null>(null);
 
   const invalidateDirectories = useCallback((dirs: readonly string[], options?: { all?: boolean; subtreePrefixes?: readonly string[] }) => {
@@ -2364,9 +2549,25 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         <h3>{dockLabel}</h3>
         {dock === "note" && note && <>
           <div className="code-review-note-target" title={note.path}>
-            <CodeFileIcon path={note.path} />
-            <strong>{basename(note.path)}</strong>
-            {folderName(note.path) && <span>{folderName(note.path)}</span>}
+            <button
+              type="button"
+              className="code-review-crumb-btn code-review-crumb-file-btn"
+              title={t("codeReview.revealFileInFiles", { path: note.path })}
+              onClick={() => revealFile(note.path)}
+            >
+              <CodeFileIcon path={note.path} />
+              <strong>{basename(note.path)}</strong>
+            </button>
+            {folderName(note.path) && (
+              <button
+                type="button"
+                className="code-review-crumb-btn"
+                title={t("codeReview.revealFolderInFiles", { path: folderName(note.path) })}
+                onClick={() => revealFolder(folderName(note.path))}
+              >
+                <span>{folderName(note.path)}</span>
+              </button>
+            )}
           </div>
           <span className="code-review-note-status code-review-note-badge" data-status={note.status}
             role="status">{t(`codeReview.${note.status}`)}</span>
@@ -2747,12 +2948,22 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(noticeText ?? t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
   };
   const revealFile = (path: string) => {
-    const segments = path.split("/");
+    const segments = path.replaceAll("\\", "/").split("/").filter(Boolean);
+    if (segments.length === 0) return;
     if (segments.some((part) => part.startsWith("."))) setShowHidden(true);
     setExpanded((current) => new Set([...current, ...segments.slice(0, -1).map((_, index) => segments.slice(0, index + 1).join("/"))]));
     setSidebarOpen(true);
     setView("files");
-    setReveal({ path });
+    setReveal({ path: segments.join("/") });
+  };
+  const revealFolder = (folderPath: string) => {
+    const segments = folderPath.replaceAll("\\", "/").split("/").filter(Boolean);
+    if (segments.length === 0) return;
+    if (segments.some((part) => part.startsWith("."))) setShowHidden(true);
+    setExpanded((current) => new Set([...current, ...segments.map((_, index) => segments.slice(0, index + 1).join("/"))]));
+    setSidebarOpen(true);
+    setView("files");
+    setReveal({ path: segments.join("/") });
   };
   const copyAbsolutePath = (relPath: string) => {
     if (!api.entryAbsolutePath) {
@@ -4329,6 +4540,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             reviewKey={commentsReviewKey}
             reviewNotes={projectReviewNotes}
             lineCommentsByPath={projectLineComments}
+            worktreePath={currentWorktreePath}
+            changesView={changesView}
+            headSha={git?.head ?? null}
             onOpenLineComment={(path, line) => {
               setMarkdownViews((current) => current.get(path) === "source" ? current : new Map(current).set(path, "source"));
               setArrival({ key: path, destination: { position: { line: line - 1, character: 0 } } });
@@ -4344,7 +4558,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               open(path, entry ? "diff" : "source", entry?.comparison);
             }}
             onCopy={copy}
-            onSendToAgent={onSendToAgent} />
+            onSendToAgent={onSendToAgent}
+            onSendAttachmentToAgent={onSendAttachmentToAgent} />
           : view === "extensions" && extensionsApi ? <CodeReviewExtensions api={extensionsApi} projectId={project.id} items={extensions}
             loading={extensionList.isPending} loadError={extensionList.isError} retry={() => { void extensionList.refetch(); }}
             refreshing={extensionList.isFetching}
@@ -4370,7 +4585,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {!projectSwitcher && choose}
             </>}
             {view === "changes" && onSwitchWorktree && worktrees && <CodeWorktreeSwitcher worktrees={worktrees}
-              busy={worktreeBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending} onSwitch={onSwitchWorktree}
+              busy={worktreeBusy || gitBusy}
+              ahead={git?.ahead ?? 0}
+              behind={git?.behind ?? 0}
+              localBranches={git?.localBranches}
+              onSwitch={onSwitchWorktree}
+              onSwitchBranch={api.gitSwitchBranch ? (branchName, create) => { void handleGitSwitchBranch(branchName, create); } : undefined}
               onRevealInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
             <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: viewLabels[view] })}>
               {view === "files" ? <>
@@ -4385,8 +4605,36 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 {sidebarOpen && <FileViewOptions compactFolders={compactFolders} showHidden={showHidden}
                   toggleCompactFolders={toggleCompactFolders} toggleHidden={() => setShowHidden((visible) => !visible)} confirmPaste={finderPastePreference} />}
               </> : <>
+                {canRemoteGitSync && api.gitPull && git?.branch && (() => {
+                  const behindCount = git.behind ?? 0;
+                  const pullLabel = gitSyncAction === "pull"
+                    ? t("codeReview.gitSync.pulling")
+                    : behindCount > 0
+                      ? t("codeReview.gitSync.pullCount", { count: formatNumber(behindCount) })
+                      : t("codeReview.gitSync.pull");
+                  return (
+                    <IconButton
+                      icon="gitPull"
+                      className="code-review-tool"
+                      data-active={behindCount > 0 ? "true" : undefined}
+                      label={pullLabel}
+                      floatingTooltip={pullLabel}
+                      disabled={gitBusy || worktreeBusy}
+                      onClick={() => { void handleGitPull((git.ahead ?? 0) > 0 ? "rebase" : "ff_only"); }}
+                    >
+                      {behindCount > 0 && (
+                        <span className="code-review-tool-badge" aria-hidden="true">
+                          {behindCount > 99 ? "99+" : formatNumber(behindCount)}
+                        </span>
+                      )}
+                    </IconButton>
+                  );
+                })()}
                 <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshChanges")}
-                  disabled={changesBusy || worktreeBusy} onClick={refreshChanges} />
+                  disabled={changesBusy || worktreeBusy} onClick={() => {
+                    refreshChanges();
+                    if (canRemoteGitSync && api.gitFetch) void handleGitFetch(true);
+                  }} />
                 {currentManagedWorktree && (
                   <IconButton
                     icon="trash"
@@ -4441,11 +4689,31 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               </div>
             </div>
           )}
+          {view === "changes" && !activePrDiff && git && (
+            <CodeGitSyncBar
+              git={canRemoteGitSync ? git : { ...git, canSyncRemote: false }}
+              busy={gitBusy || worktreeBusy}
+              syncAction={gitSyncAction === "fetch" || gitSyncAction === "pull" || gitSyncAction === "push" ? gitSyncAction : null}
+              divergedNotice={gitDivergedNotice}
+              onPull={canRemoteGitSync && api.gitPull ? (strategy) => { void handleGitPull(strategy); } : undefined}
+              onPush={canRemoteGitSync && api.gitPush ? () => { void handleGitPush(); } : undefined}
+              onOpenTerminal={onOpenInTerminal ? () => onOpenInTerminal({ cwd: currentWorktreePath ?? undefined }) : undefined}
+            />
+          )}
           {view === "changes" && !activePrDiff && modernChanges && <CodeChangesNavigation view={branchView ? "branch" : "local"} branch={branch} head={git?.head}
+            behindMain={git?.behindMain ?? 0}
             localCount={allScoped.length} localLimited={Boolean(changes.data?.localLimited)} previous={historical} onView={selectChangesView}
-            worktrees={worktrees} worktreeBusy={worktreeBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending}
+            worktrees={worktrees} worktreeBusy={worktreeBusy || gitBusy}
             onSwitchWorktree={onSwitchWorktree}
             onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
+          {view === "changes" && !activePrDiff && !branchView && !historical && api.gitCommit && allScoped.length > 0 && (
+            <CodeGitCommitBox
+              stagedCount={changes.data?.staged?.length ?? 0}
+              totalCount={allScoped.length}
+              busy={gitBusy || worktreeBusy}
+              onCommit={handleGitCommit}
+            />
+          )}
           {view === "changes" && !activePrDiff && git && <CodeGitReviewControls git={git} scope={gitScope} filter={reviewFilter} counts={reviewStates}
             canAdvance={Boolean(nextReviewEntry)} canUpdateBaseline={Boolean(api.updateBaseline)} busy={gitBusy}
             showNavigation={!modernChanges} previous={historical} onPrevious={previousAvailable && !branchView ? () => {
@@ -4723,10 +4991,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 onCopy={copy}
                 heading={
                   <div className="code-review-document-heading">
-                    <span className="code-review-document-path" title={activePrDiffEntry.path}>
-                      <CodeFileIcon path={activePrDiffEntry.path} />
-                      <strong>{activePrDiffEntry.path}</strong>
-                    </span>
+                    <CodeDocumentBreadcrumb
+                      displayPath={activePrDiffEntry.path}
+                      onRevealFolderInTree={revealFolder}
+                      onRevealFileInTree={revealFile}
+                      onRevealInFinder={revealFileInFinder(activePrDiffEntry.path, undefined)}
+                      onRevealFolderInFinder={revealEntry}
+                    />
                   </div>
                 }
                 comparison={t("codeReview.tasks.prDiffBanner", {
@@ -4761,6 +5032,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             })}
             branchReviewKey={change ? branchReviewKey : undefined} previousReview={historical && Boolean(change)}
             onRevealInFinder={revealFileInFinder(active, dependency)} onRevealFolderInFinder={dependency ? undefined : revealEntry}
+            onRevealFolderInTree={dependency ? undefined : revealFolder}
+            onRevealFileInTree={dependency ? undefined : revealFile}
             allowLanguageTools={allowDefinitions} eslintAvailability={eslintAvailability}
             showOutline={outlineOpen} renderOutline={renderOutline} renderDock={renderDock} renderStatus={renderStatus}
             checkFiles={checkRun?.status === "running" ? undefined : checkRun?.files}

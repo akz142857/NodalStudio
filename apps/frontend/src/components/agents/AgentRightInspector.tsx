@@ -210,6 +210,10 @@ export interface AgentRightInspectorProps {
   linkedAgentIds?: readonly string[];
   onOpenLinkedWorktreeAgent?: (id: string) => void;
   worktreeBootstrapConfig?: WorktreeBootstrapConfigPreview | null;
+  behindCount?: number;
+  behindRef?: string | null;
+  pullingBranch?: boolean;
+  onPullLatestBranch?: () => void;
   activeCompareRunCount?: number;
   onOpenCompareBoard?: () => void;
   onRefreshWorktreeHygiene?: () => void;
@@ -284,6 +288,10 @@ export function AgentRightInspector({
   linkedAgentIds,
   onOpenLinkedWorktreeAgent,
   worktreeBootstrapConfig = null,
+  behindCount = 0,
+  behindRef = null,
+  pullingBranch = false,
+  onPullLatestBranch,
   activeCompareRunCount = 0,
   onOpenCompareBoard,
   onRefreshWorktreeHygiene,
@@ -1360,6 +1368,29 @@ export function AgentRightInspector({
                     <dd>{String(changedFiles.length)}</dd>
                   </div>
                 </dl>
+                {behindCount > 0 && behindRef && (
+                  <div className="agents-bootstrap-status-row" data-active="true" role="status">
+                    <span>
+                      {t("codeReview.gitSync.behindMainAgentBanner", {
+                        branch: branchName ?? "HEAD",
+                        ref: behindRef,
+                        count: behindCount,
+                      })}
+                    </span>
+                    {onPullLatestBranch && (
+                      <button
+                        type="button"
+                        className="agents-orch-inline-btn"
+                        disabled={pullingBranch}
+                        onClick={onPullLatestBranch}
+                      >
+                        {pullingBranch
+                          ? t("codeReview.gitSync.pulling")
+                          : t("codeReview.gitSync.pullLatestMain")}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {changedFiles.length > 0 && (
                   <label className="agents-workspace-check-item">
                     <input

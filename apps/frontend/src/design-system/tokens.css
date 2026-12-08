@@ -36,6 +36,16 @@
   --ds-menu-fill: var(--ds-surface);
   --ds-menu-filter: none;
   --ds-menu-focus-outline: none;
+  --ds-menu-item-hover-bg: var(--ds-hover);
+  --ds-menu-item-hover-text: var(--ds-text);
+  --ds-menu-item-hover-icon: var(--ds-text);
+  --ds-menu-item-hover-meta: var(--ds-secondary);
+  --ds-menu-item-focus-bg: var(--ds-selection);
+  --ds-menu-item-focus-text: var(--ds-selection-text);
+  --ds-menu-item-selected-bg: var(--ds-selection);
+  --ds-menu-item-selected-text: var(--ds-selection-text);
+  --ds-menu-item-danger-hover-bg: var(--ds-danger-soft);
+  --ds-menu-item-danger-hover-text: var(--ds-danger);
   /* Canvas text lives inside zoomed nodes whose geometry is laid out in px, so it
      stays in px and scales with canvas zoom instead of the UI font size. */
   --ds-canvas-text-xs: 8px;
@@ -200,7 +210,7 @@
   --ds-surface: #fff;
   --ds-field: #fff;
   --ds-control: #fff;
-  --ds-hover: #ededed;
+  --ds-hover: #eee;
   --ds-text: #202020;
   --ds-secondary: #5e5e5e;
   --ds-tertiary: #6b6b6b;
@@ -210,7 +220,7 @@
   --ds-focus-color: #707070;
   --ds-list-focus: #dedede;
   --ds-list-focus-text: #202020;
-  --ds-selection: #e7e7e7;
+  --ds-selection: #eaeaea;
   --ds-agent-roster-selection: #eeefef;
   --ds-selection-text: #202020;
   --ds-selection-strong: #d0d0d0;
@@ -294,7 +304,7 @@
     --ds-surface: #fff;
     --ds-field: #fff;
     --ds-control: #fff;
-    --ds-hover: #ededed;
+    --ds-hover: #eee;
     --ds-text: #202020;
     --ds-secondary: #5e5e5e;
     --ds-tertiary: #6b6b6b;
@@ -304,7 +314,7 @@
     --ds-focus-color: #707070;
     --ds-list-focus: #dedede;
     --ds-list-focus-text: #202020;
-    --ds-selection: #e7e7e7;
+    --ds-selection: #eaeaea;
     --ds-agent-roster-selection: #eeefef;
     --ds-selection-text: #202020;
     --ds-selection-strong: #d0d0d0;
@@ -419,6 +429,7 @@
   :root {
     --ds-focus-width: 3px;
     --ds-list-focus-outline: var(--ds-focus-ring);
+    --ds-menu-focus-outline: var(--ds-focus-ring);
     --ds-selection-marker-width: 4px;
     --ds-selection-marker: var(--ds-selection-text);
     --ds-selection-underline: inset 0 -3px var(--ds-selection-marker);
@@ -444,7 +455,20 @@
   }
 }
 @media (forced-colors: active) {
-  :root { --ds-list-focus-outline: var(--ds-focus-ring); --ds-menu-focus-outline: 2px solid Highlight; }
+  :root {
+    --ds-list-focus-outline: var(--ds-focus-ring);
+    --ds-menu-focus-outline: 2px solid Highlight;
+    --ds-menu-item-hover-bg: Highlight;
+    --ds-menu-item-hover-text: HighlightText;
+    --ds-menu-item-hover-icon: HighlightText;
+    --ds-menu-item-hover-meta: HighlightText;
+    --ds-menu-item-focus-bg: Highlight;
+    --ds-menu-item-focus-text: HighlightText;
+    --ds-menu-item-selected-bg: Highlight;
+    --ds-menu-item-selected-text: HighlightText;
+    --ds-menu-item-danger-hover-bg: Highlight;
+    --ds-menu-item-danger-hover-text: HighlightText;
+  }
   :root[data-theme], :root:not([data-theme]) { --ds-focus-color: Highlight; }
   :root[data-theme], :root:not([data-theme]) { --ds-chart-mark: CanvasText; --ds-chart-highlight: CanvasText; }
 }

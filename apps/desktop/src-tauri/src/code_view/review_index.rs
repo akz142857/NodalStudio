@@ -301,7 +301,7 @@ fn regular_delta(delta: &DiffDelta<'_>) -> bool {
     delta.old_file().mode() != FileMode::Commit && delta.new_file().mode() != FileMode::Commit
 }
 
-fn stage_all(repo: &Repository, draft: &mut Index) -> Result<(), String> {
+pub(super) fn stage_all(repo: &Repository, draft: &mut Index) -> Result<(), String> {
     // Let the repository-backed index apply Git's file mode, symlink and case settings.
     // Change it only in memory and copy the resulting entries into the locked draft.
     let mut index = repo.index().map_err(|_| UNAVAILABLE)?;

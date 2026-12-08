@@ -5,28 +5,105 @@ type Point = { row: number; column: number };
 type Anchor = { marker: IMarker; offset: number; invalid?: boolean };
 type Segment = { start: Anchor; cwd?: string };
 type Running = {
+  id: string;
+  seq: number;
   prompt?: IMarker;
   start?: Anchor;
   segments: Segment[];
+  startCwd?: string;
   alternateCwd?: string;
+  commandText?: string;
   aid?: string;
+  startedAt: number;
   outputDiscarded?: boolean;
 };
-type Completed = Running & { start: Anchor; end: Anchor };
+type Completed = Running & {
+  start?: Anchor;
+  end?: Anchor;
+  exitCode?: number;
+  finishedAt: number;
+  evicted?: boolean;
+};
 type Direction = -1 | 1;
+
+export interface TerminalCommandSummary {
+  id: string;
+  seq: number;
+  commandText?: string;
+  cwd?: string;
+  exitCode?: number;
+  startedAt: number;
+  finishedAt: number;
+  hasLiveOutput: boolean;
+  canJump?: boolean;
+  evicted?: boolean;
+  outputDiscarded?: boolean;
+}
+
+export type TerminalCommandOutputResult =
+  | { ok: true; text: string; summary: TerminalCommandSummary }
+  | { ok: false; reason: "evicted" | "discarded" | "not_found"; summary?: TerminalCommandSummary };
 
 const maxCommands = 128;
 const maxWrappedRows = 128;
+const maxOscPayloadLen = 640;
 
-export function createTerminalCommandHistory(term: Terminal, onExit: (code: number | undefined) => void) {
+function sanitizeSingleLine(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    out += code < 0x20 || code === 0x7f ? " " : raw[i];
+  }
+  return out.trim();
+}
+
+function decodePercentUtf8(encoded: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < encoded.length; i += 1) {
+    if (encoded[i] === "%" && i + 2 < encoded.length) {
+      const hex = encoded.slice(i + 1, i + 3);
+      if (/^[0-9a-fA-F]{2}$/u.test(hex)) {
+        bytes.push(Number.parseInt(hex, 16));
+        i += 2;
+        continue;
+      }
+    }
+    const code = encoded.charCodeAt(i);
+    if (code < 0x80) {
+      bytes.push(code);
+    } else {
+      for (const byte of new TextEncoder().encode(encoded[i])) bytes.push(byte);
+    }
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+}
+
+function decodeCommandParam(encoded: string): string | undefined {
+  if (!encoded) return undefined;
+  try {
+    const decoded = sanitizeSingleLine(decodeURIComponent(encoded));
+    return decoded ? decoded.slice(0, 200) : undefined;
+  } catch {
+    const fallback = sanitizeSingleLine(decodePercentUtf8(encoded));
+    return fallback ? fallback.slice(0, 200) : undefined;
+  }
+}
+
+export function createTerminalCommandHistory(
+  term: Terminal,
+  onExit: (code: number | undefined) => void,
+  onHistoryChange?: () => void,
+) {
   let prompt: IMarker | undefined;
   let running: Running | undefined;
   let candidate: { path: string; point: Point } | undefined;
   const completed: Completed[] = [];
   let lastCompleted: Completed | undefined;
-  let navigation: { id: number; viewport: number } | undefined;
+  let selection: { id: string; viewportY: number } | undefined;
   let highlight: IDecoration | undefined;
   let columns = term.cols;
+  let generation = 1;
+  let nextSeq = 0;
 
   function cursor(): Point {
     const { baseY, cursorY, cursorX } = term.buffer.normal;
@@ -62,12 +139,13 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
   const at = (point: Point) => point.row * term.cols + point.column;
 
   function range(command: Completed) {
+    if (!command.start || !command.end) return;
     const start = locate(command.start);
     const end = locate(command.end);
     if (start && end && at(start) < at(end)) return { start, end };
   }
 
-  function disposeCommand(command: Running, end?: Anchor) {
+  function disposeMarkers(command: Running, end?: Anchor) {
     command.prompt?.dispose();
     command.start?.marker.dispose();
     for (const segment of command.segments) {
@@ -77,22 +155,28 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
   }
 
   function prune() {
-    for (let index = completed.length - 1; index >= 0; index -= 1) {
-      const command = completed[index];
-      if (command.start.marker.isDisposed || command.end.marker.isDisposed) {
-        disposeCommand(command, command.end);
-        completed.splice(index, 1);
+    for (const command of completed) {
+      if (!command.evicted && (!command.start || !command.end || command.start.marker.isDisposed || command.end.marker.isDisposed)) {
+        disposeMarkers(command, command.end);
+        command.start = undefined;
+        command.end = undefined;
+        command.prompt = undefined;
+        command.segments = [];
+        command.evicted = true;
+        if (selection?.id === command.id) resetNavigation();
       }
     }
     while (completed.length > maxCommands) {
       const removed = completed.shift()!;
-      disposeCommand(removed, removed.end);
+      disposeMarkers(removed, removed.end);
+      if (selection?.id === removed.id) resetNavigation();
+      if (lastCompleted?.id === removed.id) lastCompleted = undefined;
     }
   }
 
   function discardInFlight() {
     prompt?.dispose();
-    if (running) disposeCommand(running);
+    if (running) disposeMarkers(running);
     prompt = undefined;
     running = undefined;
     candidate = undefined;
@@ -101,11 +185,56 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
   function resetNavigation() {
     highlight?.dispose();
     highlight = undefined;
-    navigation = undefined;
+    selection = undefined;
+  }
+
+  function extractTextBetween(start: Point, end: Point): string | undefined {
+    const buffer = term.buffer.normal;
+    const output: string[] = [];
+    for (let row = start.row; row <= end.row; row += 1) {
+      const line = buffer.getLine(row);
+      if (!line) return;
+      if (row !== start.row && !line.isWrapped) output.push("\n");
+      const from = row === start.row ? start.column : 0;
+      const to = row === end.row ? end.column : terminalWrappedRowWidth(buffer, row, term.cols);
+      const trimRight = !(row < end.row && Boolean(buffer.getLine(row + 1)?.isWrapped));
+      if (to > from) output.push(line.translateToString(trimRight, from, to));
+    }
+    return output.join("");
+  }
+
+  function fallbackCommandText(promptMarker: IMarker | undefined, startAnchor: Anchor | undefined): string | undefined {
+    if (!promptMarker || promptMarker.isDisposed || !startAnchor) return undefined;
+    const startPoint = locate(startAnchor);
+    if (!startPoint || startPoint.row < promptMarker.line) return undefined;
+    const line = term.buffer.normal.getLine(promptMarker.line)?.translateToString(true).trim();
+    if (!line) return undefined;
+    const promptSplit = line.match(/(?:[$%#>❯➜])\s+(.+)$/u);
+    const extracted = (promptSplit?.[1] ?? line).trim();
+    return extracted ? extracted.slice(0, 140) : undefined;
+  }
+
+  function summarize(command: Completed): TerminalCommandSummary {
+    const isNormal = term.buffer.active.type === "normal";
+    const canJump = Boolean(isNormal && !command.evicted && commandMarker(command));
+    const hasLiveOutput = Boolean(isNormal && !command.evicted && !command.outputDiscarded && range(command));
+    return {
+      id: command.id,
+      seq: command.seq,
+      commandText: command.commandText,
+      cwd: command.startCwd ?? command.segments[0]?.cwd,
+      exitCode: command.exitCode,
+      startedAt: command.startedAt,
+      finishedAt: command.finishedAt,
+      hasLiveOutput,
+      canJump,
+      evicted: command.evicted,
+      outputDiscarded: command.outputDiscarded,
+    };
   }
 
   function accept(payload: string) {
-    if (term.buffer.active.type !== "normal" || payload.length > 256) return;
+    if (term.buffer.active.type !== "normal" || payload.length > maxOscPayloadLen) return;
     const [event, ...args] = payload.split(";");
     const aid = args.find((arg) => arg.startsWith("aid="))?.slice(4);
     if (event === "A") {
@@ -118,8 +247,22 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       const cwd = candidate?.point.row === point.row && candidate.point.column === point.column ? candidate.path : undefined;
       candidate = undefined;
       resetNavigation();
+      const rawCmd = args.find((arg) => arg.startsWith("cmd="))?.slice(4);
+      const commandText = (rawCmd ? decodeCommandParam(rawCmd) : undefined) ?? fallbackCommandText(prompt, start);
       const segments: Segment[] = start ? [{ start, cwd }] : [];
-      running = { prompt, start, segments, alternateCwd: cwd, aid };
+      nextSeq += 1;
+      running = {
+        id: `g${generation}:c${nextSeq}`,
+        seq: nextSeq,
+        prompt,
+        start,
+        segments,
+        startCwd: cwd,
+        alternateCwd: cwd,
+        commandText,
+        aid,
+        startedAt: Date.now(),
+      };
       prompt = undefined;
     } else if (event === "D" && running && (!aid || !running.aid || running.aid === aid)) {
       const value = args[0];
@@ -127,6 +270,7 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       if (exitValue && (!/^[0-9]{1,3}$/u.test(exitValue) || Number(exitValue) > 255)) return;
       const status = exitValue ? Number(exitValue) : undefined;
       const end = running.start && !running.start.marker.isDisposed && !running.outputDiscarded ? savePoint() : undefined;
+      const finishedAt = Date.now();
       if (running.start && end) {
         const endPoint = locate(end);
         const trailing = running.segments.at(-1);
@@ -136,16 +280,29 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
           // signals an unhooked `cd -q`; mark the preceding segment ambiguous while keeping earlier hooked segments.
           running.segments[running.segments.length - 2].cwd = undefined;
         }
-        lastCompleted = { ...running, start: running.start, end };
+        lastCompleted = { ...running, start: running.start, end, exitCode: status, finishedAt };
         completed.push(lastCompleted);
       } else {
+        // Keep metadata record even when alternate screen discarded output so failure remains visible.
+        const record: Completed = {
+          ...running,
+          start: undefined,
+          end: undefined,
+          prompt: undefined,
+          segments: [],
+          exitCode: status,
+          finishedAt,
+          evicted: !running.outputDiscarded,
+        };
+        disposeMarkers(running, end);
+        completed.push(record);
         lastCompleted = undefined;
-        disposeCommand(running, end);
       }
       running = undefined;
       candidate = undefined;
       prune();
       onExit(status);
+      onHistoryChange?.();
     }
   }
 
@@ -198,27 +355,90 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
     }
   }
 
-  function navigationTarget(direction: Direction) {
+  function navigableCommands(): Completed[] {
     prune();
+    return completed.filter((command) => !command.evicted && Boolean(commandMarker(command)));
+  }
+
+  function activeSelectedId(): string | undefined {
+    if (!selection || term.buffer.active.type !== "normal") return undefined;
+    return selection.viewportY === term.buffer.normal.viewportY ? selection.id : undefined;
+  }
+
+  function navigationTarget(direction: Direction) {
     const buffer = term.buffer.active;
     if (buffer.type !== "normal") return;
-    const selected = navigation?.viewport === buffer.viewportY
-      ? completed.findIndex((command) => command.start.marker.id === navigation?.id) : -1;
-    if (selected >= 0) return completed[selected + direction];
-    if (buffer.viewportY === buffer.baseY) return direction < 0 ? completed.at(-1) : undefined;
-    if (direction > 0) return completed.find((command) => commandMarker(command).line > buffer.viewportY);
-    for (let index = completed.length - 1; index >= 0; index -= 1) {
-      if (commandMarker(completed[index]).line < buffer.viewportY) return completed[index];
+    const list = navigableCommands();
+    if (list.length === 0) return;
+    const currentSelectedId = activeSelectedId();
+    const selected = currentSelectedId ? list.findIndex((command) => command.id === currentSelectedId) : -1;
+    if (selected >= 0) return list[selected + direction];
+    if (buffer.viewportY === buffer.baseY) return direction < 0 ? list.at(-1) : undefined;
+    if (direction > 0) {
+      return list.find((command) => {
+        const marker = commandMarker(command);
+        return marker ? marker.line > buffer.viewportY : false;
+      });
+    }
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const marker = commandMarker(list[index]);
+      if (marker && marker.line < buffer.viewportY) return list[index];
     }
   }
 
-  function commandMarker(command: Completed) {
-    return command.prompt && !command.prompt.isDisposed ? command.prompt : command.start.marker;
+  function commandMarker(command: Completed): IMarker | undefined {
+    if (command.prompt && !command.prompt.isDisposed) return command.prompt;
+    if (command.start && !command.start.marker.isDisposed) return command.start.marker;
+    return undefined;
+  }
+
+  function focusCommand(command: Completed): boolean {
+    if (term.buffer.active.type !== "normal") return false;
+    const marker = commandMarker(command);
+    if (!marker) return false;
+    term.scrollToLine(marker.line);
+    highlight?.dispose();
+    highlight = term.registerDecoration({ marker, layer: "top" });
+    highlight?.onRender((element) => element.classList.add("terminal-command-mark"));
+    selection = { id: command.id, viewportY: term.buffer.normal.viewportY };
+    onHistoryChange?.();
+    return true;
   }
 
   function latestRange() {
     prune();
     if (lastCompleted && term.buffer.active.type === "normal") return range(lastCompleted);
+  }
+
+  function readCommandOutput(id: string): TerminalCommandOutputResult {
+    prune();
+    const command = completed.find((entry) => entry.id === id);
+    if (!command) return { ok: false, reason: "not_found" };
+    const summary = summarize(command);
+    if (command.outputDiscarded) return { ok: false, reason: "discarded", summary };
+    if (command.evicted || term.buffer.active.type !== "normal") {
+      return { ok: false, reason: "evicted", summary };
+    }
+    const boundaries = range(command);
+    if (!boundaries) return { ok: false, reason: "evicted", summary };
+    const text = extractTextBetween(boundaries.start, boundaries.end);
+    if (text === undefined) return { ok: false, reason: "evicted", summary };
+    return { ok: true, text, summary };
+  }
+
+  function commandAtRow(row: number): TerminalCommandSummary | undefined {
+    if (term.buffer.active.type !== "normal") return;
+    prune();
+    for (let index = completed.length - 1; index >= 0; index -= 1) {
+      const command = completed[index];
+      const bounds = range(command);
+      if (!bounds) continue;
+      const promptRow = command.prompt && !command.prompt.isDisposed ? command.prompt.line : bounds.start.row;
+      const lastRow = bounds.end.column === 0 ? Math.max(promptRow, bounds.end.row - 1) : bounds.end.row;
+      if (row >= promptRow && row <= lastRow) {
+        return summarize(command);
+      }
+    }
   }
 
   return {
@@ -232,41 +452,52 @@ export function createTerminalCommandHistory(term: Terminal, onExit: (code: numb
       prompt = undefined;
       candidate = undefined;
       resetNavigation();
+      if (completed.length > 0) onHistoryChange?.();
     },
-    clear() {
+    clear(options?: { silent?: boolean }) {
       discardInFlight();
-      for (const command of completed.splice(0)) disposeCommand(command, command.end);
+      for (const command of completed.splice(0)) disposeMarkers(command, command.end);
       lastCompleted = undefined;
+      generation += 1;
       resetNavigation();
+      if (!options?.silent) onHistoryChange?.();
     },
     canNavigate: (direction: Direction) => Boolean(navigationTarget(direction)),
     navigate(direction: Direction) {
       const command = navigationTarget(direction);
       if (!command) return;
-      const marker = commandMarker(command);
-      term.scrollToLine(marker.line);
-      highlight?.dispose();
-      highlight = term.registerDecoration({ marker, layer: "top" });
-      highlight?.onRender((element) => element.classList.add("terminal-command-mark"));
-      navigation = { id: command.start.marker.id, viewport: term.buffer.normal.viewportY };
+      focusCommand(command);
     },
+    selectCommand(id: string): boolean {
+      if (term.buffer.active.type !== "normal") return false;
+      prune();
+      const command = completed.find((entry) => entry.id === id);
+      if (!command) return false;
+      return focusCommand(command);
+    },
+    selectedCommand(): TerminalCommandSummary | undefined {
+      prune();
+      const currentSelectedId = activeSelectedId();
+      if (!currentSelectedId) return undefined;
+      const found = completed.find((entry) => entry.id === currentSelectedId);
+      return found ? summarize(found) : undefined;
+    },
+    latestCommand(): TerminalCommandSummary | undefined {
+      prune();
+      const latest = completed.at(-1);
+      return latest ? summarize(latest) : undefined;
+    },
+    listCommands(): TerminalCommandSummary[] {
+      prune();
+      return completed.map(summarize);
+    },
+    commandAtRow,
+    readCommandOutput,
     canCopy: () => Boolean(latestRange()),
     copyLastOutput() {
       const boundaries = latestRange();
       if (!boundaries) return;
-      const { start, end } = boundaries;
-      const buffer = term.buffer.normal;
-      const output: string[] = [];
-      for (let row = start.row; row <= end.row; row += 1) {
-        const line = buffer.getLine(row);
-        if (!line) return;
-        if (row !== start.row && !line.isWrapped) output.push("\n");
-        const from = row === start.row ? start.column : 0;
-        const to = row === end.row ? end.column : terminalWrappedRowWidth(buffer, row, term.cols);
-        const trimRight = !(row < end.row && Boolean(buffer.getLine(row + 1)?.isWrapped));
-        if (to > from) output.push(line.translateToString(trimRight, from, to));
-      }
-      return output.join("");
+      return extractTextBetween(boundaries.start, boundaries.end);
     },
     isAtPrompt: () => Boolean(prompt && !prompt.isDisposed && !running && term.buffer.active.type === "normal"),
     cwdAt(row: number, column: number, length: number) {

@@ -25,6 +25,7 @@ export interface AgentTurnBubbleProps {
   onRunInTerminal?: (command: string) => void;
   onToggleForwardMenu: (replyText: string, anchor: HTMLButtonElement) => void;
   onEditFailedPrompt?: () => void;
+  onOpenRunDiff?: (run: AgentRunRecord) => void;
 }
 
 /**
@@ -47,6 +48,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   onRunInTerminal,
   onToggleForwardMenu,
   onEditFailedPrompt,
+  onOpenRunDiff,
 }: AgentTurnBubbleProps) {
   const { t } = useI18n();
   const liveTurn = useLiveTurnForRun(turnsStore, run.id, repoKey, sessionId);
@@ -91,6 +93,16 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
           onRunInTerminal={onRunInTerminal}
           worktreePath={activeWorktreePath}
         />
+        {run.attachedEvidenceSummaries && run.attachedEvidenceSummaries.length > 0 && (
+          <div className="agents-turn-evidence-chips">
+            {run.attachedEvidenceSummaries.map((item, idx) => (
+              <span key={`${item.kind}:${idx}`} className="agents-turn-evidence-chip">
+                <ActionIcon name={item.kind === "code_review_batch" ? "comment" : item.kind === "browser_evidence" ? "globe" : "terminal"} />
+                <span>{item.title}</span>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
       <div className="agents-chat-bubble-assistant" data-status={run.status} data-note-source>
         {showInlineStatus && (
@@ -117,9 +129,21 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
         {(() => {
           const canEditFailed = !isLiveThisRun && (run.status === "failed" || run.status === "cancelled") && Boolean(onEditFailedPrompt);
           const canCopyReply = Boolean(replyText.trim()) && !isLiveThisRun;
-          if (!canEditFailed && !canCopyReply) return null;
+          const canOpenDiff = !isLiveThisRun && run.status === "completed" && Boolean(onOpenRunDiff)
+            && Boolean(run.worktreePath) && Boolean(run.changedFilesSummary && run.changedFilesSummary.length > 0);
+          if (!canEditFailed && !canCopyReply && !canOpenDiff) return null;
           return (
             <div className="agents-chat-reply-actions">
+              {canOpenDiff && onOpenRunDiff && (
+                <button type="button" className="agents-chat-reply-action" onClick={() => onOpenRunDiff(run)}>
+                  <ActionIcon name="diff" />
+                  <span>
+                    {t("agentsWorkspace.attachments.viewRunDiff", {
+                      count: run.changedFilesSummary?.length ?? 0,
+                    })}
+                  </span>
+                </button>
+              )}
               {canEditFailed && onEditFailedPrompt && (
                 <button type="button" className="agents-chat-reply-action" onClick={onEditFailedPrompt}>
                   <ActionIcon name="edit" />
