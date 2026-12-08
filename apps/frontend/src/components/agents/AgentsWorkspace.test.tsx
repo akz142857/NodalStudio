@@ -184,13 +184,13 @@ describe("AgentsWorkspace Agent Roster", () => {
 
   it("returns from an empty project list to the Agents sidebar with the back button", async () => {
     renderWorkspace({ codeReview: {
-      current: async () => null,
+      current: () => Promise.resolve(null),
       choose: vi.fn(),
       changes: vi.fn(),
       directory: vi.fn(),
       file: vi.fn(),
       projects: {
-        list: async () => ({ projects: [], groups: [] }),
+        list: () => Promise.resolve({ projects: [], groups: [] }),
         open: vi.fn(), pin: vi.fn(), relocate: vi.fn(), remove: vi.fn(), editGroups: vi.fn(),
       },
     } });
