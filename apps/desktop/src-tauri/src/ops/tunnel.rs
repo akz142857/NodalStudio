@@ -447,7 +447,7 @@ pub(crate) fn preflight_local_ports(rules: &[PortForwardRule]) -> Result<(), Str
     Ok(())
 }
 
-fn ssh_binary() -> &'static str {
+pub(crate) fn ssh_binary() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "/usr/bin/ssh"

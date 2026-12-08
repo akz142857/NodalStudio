@@ -48,6 +48,17 @@ approve write steps according to the approval level you choose.
 Run CLI tools, tests, or scripts in a local shell opened from your project. For
 server work, connect to saved SSH hosts and manage port forwards from Terminal.
 
+On macOS, copy a screenshot and press **⌘V** in a saved SSH host’s terminal to
+insert its remote path into a prompt such as Claude Code. On Linux use
+**Ctrl+Shift+V**. PNG and JPEG images up to 16 MiB are uploaded over the open
+SSH connection to a private directory under the host’s `/tmp`. The file stays
+there until you or the host’s temporary-file policy removes it. Consecutive
+pastes are queued in order. If you edit the prompt during an upload, use
+**Insert path** to add the finished upload when ready. Switching to offline
+mode stops the current upload and cancels its pending pastes. A nested SSH
+login or container may have a different filesystem. Open the intended host
+directly from the host list when pasting sensitive images.
+
 ### Database
 
 Keep table data and SQL tabs open for each connection. Save queries, export

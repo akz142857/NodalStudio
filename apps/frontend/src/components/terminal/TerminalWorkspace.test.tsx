@@ -540,6 +540,201 @@ describe("TerminalWorkspace", () => {
     }
   });
 
+  it("uploads successive snapshots in paste order and separates the paths without sending Return", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    let finish!: (path: string) => void;
+    const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>()
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce("/tmp/second.jpg");
+    api.uploadScreenshot = upload;
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const host = container.querySelector(".terminal-xterm-host")!;
+    for (const byte of [1, 2]) {
+      const file = { type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new Uint8Array([byte]).buffer) };
+      expect(fireEvent.paste(host, { clipboardData: { files: [file], items: [] } })).toBe(false);
+    }
+    await waitFor(() => expect(upload).toHaveBeenCalledExactlyOnceWith("ssh-1", new Uint8Array([1])));
+    expect(mocks.write).not.toHaveBeenCalled();
+    await act(() => { finish("/tmp/first.png"); return Promise.resolve(); });
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(2));
+    expect(upload.mock.calls[1]).toEqual(["ssh-1", new Uint8Array([2])]);
+    expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
+      .toEqual([["ssh-1", "/tmp/first.png"], ["ssh-1", " /tmp/second.jpg"]]);
+    expect(fireEvent.paste(host, { clipboardData: { files: [], items: [], getData: () => "hello" } })).toBe(true);
+  });
+
+  it("never sends a late upload result into a changed prompt or replacement SSH session", async () => {
+    const { api, listeners, mocks } = createMockTerminalApi();
+    mocks.spawn.mockImplementation((_input, handler) => {
+      const sessionId = `ssh-${listeners.size}`;
+      listeners.set(sessionId, handler);
+      return Promise.resolve({ sessionId, sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    });
+    let finish!: (path: string) => void;
+    const upload = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+    api.uploadScreenshot = upload;
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const host = container.querySelector(".terminal-xterm-host")!;
+    const file = { type: "image/jpeg", size: 1, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) };
+    const paste = () => fireEvent.paste(host, { clipboardData: { files: [file], items: [] } });
+    paste();
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    act(() => {
+      terminalKey[0]({ key: "\r", domEvent: new KeyboardEvent("keydown", { key: "Enter" }) });
+      terminalInput[0]("\r");
+    });
+    await act(() => { finish("/tmp/first.jpg"); return Promise.resolve(); });
+    expect(screen.getByText(/Terminal input changed/)).toHaveTextContent("/tmp/first.jpg");
+    expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual(["\r"]);
+    fireEvent.click(screen.getByRole("button", { name: "Insert path" }));
+    paste();
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    act(() => listeners.get("ssh-0")?.({ kind: "exit", exitCode: 1 }));
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    await screen.findByText("Running");
+    await act(() => { finish("/tmp/stale.jpg"); return Promise.resolve(); });
+    expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
+      .toEqual([["ssh-0", "\r"], ["ssh-0", "/tmp/first.jpg"]]);
+  });
+
+  it("uses one clipboard snapshot for menu paste and never re-reads a native image paste without a File", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    const path = "/tmp/nodalstudio-test/screenshot.png";
+    const upload = vi.fn().mockResolvedValue(path);
+    api.uploadScreenshot = upload;
+    const image = { type: "image/png", size: 2, arrayBuffer: () => Promise.resolve(new Uint8Array([2, 5]).buffer) };
+    const read = vi.fn().mockResolvedValue([{ types: ["image/png"], getType: () => Promise.resolve(image) }]);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const readText = vi.fn().mockResolvedValue("new clipboard text");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read, readText } });
+    try {
+      const { container } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      const host = container.querySelector(".terminal-xterm-host")!;
+      expect(read).not.toHaveBeenCalled();
+      fireEvent.contextMenu(host);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+      fireEvent.paste(host, { clipboardData: { files: [], items: [], types: ["image/png"] } });
+      expect(await screen.findByText(/This paste contained no readable image/)).toBeVisible();
+      fireEvent.paste(host, { clipboardData: { files: [], types: ["Files", "text/plain"],
+        items: [{ kind: "file", type: "image/png", getAsFile: () => null }] } });
+      expect(read).toHaveBeenCalledTimes(1);
+      read.mockRejectedValueOnce(new Error("Permission denied"));
+      fireEvent.contextMenu(host);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      expect(await screen.findByText(/No readable text or image/)).toBeVisible();
+      expect(readText).not.toHaveBeenCalled();
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual([path]);
+      let grantRead!: (items: unknown[]) => void;
+      read.mockImplementationOnce(() => new Promise((resolve) => { grantRead = resolve; }));
+      fireEvent.contextMenu(host);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      act(() => {
+        terminalKey[0]({ key: "\r", domEvent: new KeyboardEvent("keydown", { key: "Enter" }) });
+        terminalInput[0]("\r");
+        grantRead([{ types: ["text/plain"], getType: () => Promise.resolve({ text: () => Promise.resolve("delayed text") }) }]);
+      });
+      expect(await screen.findByText(/Terminal input changed before the text was ready/)).toBeVisible();
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual([path, "\r"]);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("cancels queued pastes on an offline transition and accepts a new explicit paste afterward", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    let stop!: (error: Error) => void;
+    const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>()
+      .mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { stop = reject; }))
+      .mockResolvedValueOnce("/tmp/new.png");
+    api.uploadScreenshot = upload;
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const host = container.querySelector(".terminal-xterm-host")!;
+    const paste = (byte: number) => fireEvent.paste(host, { clipboardData: { items: [], files: [{
+      type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new Uint8Array([byte]).buffer),
+    }] } });
+    paste(1);
+    paste(2);
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    await act(() => { stop(new Error("[NODAL_TERM_ERR:OFFLINE] Offline mode stopped the screenshot upload.")); return Promise.resolve(); });
+    expect(await screen.findByText(/canceled the remaining queued pastes/)).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+    paste(3);
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls.map(([, bytes]) => Array.from(bytes))).toEqual([[1], [3]]);
+    expect(inputText(mocks.write.mock.calls[0][1])).toBe("/tmp/new.png");
+  });
+
+  it("distinguishes an xterm protocol reply from a Mac editing shortcut during uploads", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, listeners, mocks } = createMockTerminalApi();
+      mocks.spawn.mockImplementation((_input, handler) => {
+        listeners.set("ssh-1", handler);
+        return Promise.resolve({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+      });
+      let finish!: (path: string) => void;
+      const upload = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+      api.uploadScreenshot = upload;
+      const { container } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      const host = container.querySelector(".terminal-xterm-host")!;
+      const file = { type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) };
+      const paste = () => fireEvent.paste(host, { clipboardData: { files: [file], items: [] } });
+      paste();
+      await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+      act(() => listeners.get("ssh-1")?.({ kind: "data", bytes: new TextEncoder().encode("\x1b]11;?\x07") }));
+      await act(() => { finish("/tmp/auto.png"); return Promise.resolve(); });
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual(["\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "/tmp/auto.png"]);
+      paste();
+      paste();
+      await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+      act(() => { keyboardHandlers[0](new KeyboardEvent("keydown", { key: "Backspace", metaKey: true })); });
+      await act(() => { finish("/tmp/manual1.png"); return Promise.resolve(); });
+      await waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
+      await act(() => { finish("/tmp/manual2.png"); return Promise.resolve(); });
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data)).at(-1)).toBe("\x15");
+      expect(screen.getByText(/Terminal input changed/)).toHaveTextContent("/tmp/manual1.png /tmp/manual2.png");
+      fireEvent.click(screen.getByRole("button", { name: "Insert path" }));
+      expect(mocks.write.mock.calls.map(([, data]) => inputText(data)).at(-1)).toBe("/tmp/manual1.png /tmp/manual2.png");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("leaves images in local terminals alone and rejects oversized or failed SSH uploads without writing input", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const upload = vi.fn().mockRejectedValue(new Error("Connection closed"));
+    api.uploadScreenshot = upload;
+    const local = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const image = { type: "image/png", size: 5, arrayBuffer: () => Promise.resolve(new ArrayBuffer(5)) };
+    const paste = (host: Element, size: number) => fireEvent.paste(host, {
+      clipboardData: { files: [{ ...image, size }], items: [] },
+    });
+    expect(paste(local.container.querySelector(".terminal-xterm-host")!, 5)).toBe(true);
+    local.unmount();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const host = container.querySelector(".terminal-xterm-host")!;
+    paste(host, 16 * 1024 * 1024 + 1);
+    expect(await screen.findByText(/16 MiB/)).toBeVisible();
+    expect(upload).not.toHaveBeenCalled();
+    paste(host, 5);
+    expect(await screen.findByText(/Connection closed/)).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
   it("discards a pending clipboard read from before an input failure even after resuming the same session", async () => {
     let resolveClipboard!: (text: string) => void;
     const pendingClipboard = new Promise<string>((resolve) => { resolveClipboard = resolve; });

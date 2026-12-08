@@ -22,7 +22,7 @@ import {
   localPreviewPortsStore,
 } from "./terminal-preview-ports";
 import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
-import { writeTerminalClipboard } from "./terminal-clipboard";
+import { pastedImage, readTerminalClipboard, writeTerminalClipboard } from "./terminal-clipboard";
 import { applyOsc6, parseOsc52, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
 import { terminalCellAtPoint, terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance } from "./terminal-xterm-core";
@@ -193,16 +193,95 @@ export function TerminalPane({
     };
   });
 
-  const pasteFromClipboard = useCallback(() => {
+  const pasteQueue = useRef({ tail: Promise.resolve(), pending: 0 });
+  const inputVersion = useRef(0);
+  const lastImageVersion = useRef<number>(-1);
+  const [imageNotice, setImageNotice] = useState<
+    { kind: "uploading" | "format" | "size" | "clipboard" | "imageUnavailable" | "retryText" | "offline" | "queueFull" }
+    | { kind: "failed"; detail: string }
+  >();
+  const [deferredImages, setDeferredImages] = useState<{ sessionId: string; paths: string[] }>();
+  const markEdit = useCallback(() => { inputVersion.current++; }, []);
+  const insertImagePaths = useCallback((term: Terminal, paths: string[], manual = false) => {
+    const separator = lastImageVersion.current === inputVersion.current ? " " : "";
+    if (manual) markEdit();
+    term.paste(separator + paths.join(" "));
+    lastImageVersion.current = inputVersion.current;
+  }, [markEdit]);
+  const pasteFromClipboard = useCallback((image?: Blob) => {
     const term = terminalRef.current;
     const sessionId = sessionIdRef.current;
     const writer = inputWriterRef.current;
-    if (!term || !sessionId || !writer || writer.paused || !navigator.clipboard?.readText) return;
+    if (!term || !sessionId || !writer || writer.paused) return;
+    const ssh = sessionKindRef.current === "ssh" && typeof api.uploadScreenshot === "function";
     const revision = writer.revision;
-    void navigator.clipboard.readText().then((text) => {
-      if (text && inputWriterRef.current === writer && writer.revision === revision) term.paste(text);
-    }).catch(() => {});
-  }, []);
+    const version = inputVersion.current;
+    const queue = pasteQueue.current;
+    const current = () => pasteQueue.current === queue && inputWriterRef.current === writer
+      && writer.revision === revision && sessionIdRef.current === sessionId;
+    if (ssh && queue.pending >= 8) {
+      setImageNotice({ kind: "queueFull" });
+      return;
+    }
+    // Start the single clipboard read inside its user gesture. Consume snapshots in gesture order.
+    const snapshot = image ?? readTerminalClipboard(ssh).catch(() => undefined);
+    if (queue.pending === 0 && ssh) setImageNotice(undefined);
+    queue.pending++;
+    const paste = async () => {
+      if (!current()) return;
+      const content = await snapshot;
+      if (!current()) return;
+      if (!content) {
+        if (ssh) setImageNotice({ kind: "clipboard" });
+        return;
+      }
+      if (typeof content === "string") {
+        if (ssh && inputVersion.current !== version) {
+          setImageNotice({ kind: "retryText" });
+          return;
+        }
+        // Earlier pastes in this queue are already in gesture order. Only edits
+        // outside the queue invalidate the following snapshots.
+        lastImageVersion.current = -1;
+        term.paste(content);
+        return;
+      }
+      if (!ssh || !api.uploadScreenshot) return;
+      if (content.type !== "image/png" && content.type !== "image/jpeg") {
+        setImageNotice({ kind: "format" });
+        return;
+      }
+      if (!content.size || content.size > 16 * 1024 * 1024) {
+        setImageNotice({ kind: "size" });
+        return;
+      }
+      setImageNotice((notice) => notice ?? { kind: "uploading" });
+      const bytes = new Uint8Array(await content.arrayBuffer());
+      if (!current()) return;
+      const path = await api.uploadScreenshot(sessionId, bytes);
+      if (!current()) return;
+      if (inputVersion.current === version) {
+        insertImagePaths(term, [path]);
+      } else {
+        setDeferredImages((previous) => ({
+          sessionId, paths: previous?.sessionId === sessionId ? [...previous.paths, path] : [path],
+        }));
+      }
+    };
+    queue.tail = queue.tail.then(paste).catch((error: unknown) => {
+      if (!current()) return;
+      const parsed = parseTerminalError(error);
+      if (parsed.code === "OFFLINE") {
+        pasteQueue.current = { tail: Promise.resolve(), pending: 0 };
+        setImageNotice({ kind: "offline" });
+      } else {
+        setImageNotice({ kind: "failed", detail: parsed.message });
+      }
+    }).finally(() => {
+      queue.pending--;
+      if (ssh && current() && !queue.pending) setImageNotice((notice) => notice?.kind === "uploading" ? undefined : notice);
+    });
+  }, [api, insertImagePaths]);
 
   const sendResizeIfChanged = useCallback(
     (sid: string | undefined, cols: number, rows: number) => {
@@ -288,6 +367,10 @@ export function TerminalPane({
     const container = hostRef.current;
     if (!container) return;
     setInputPaused(false);
+    setImageNotice(undefined);
+    setDeferredImages(undefined);
+    pasteQueue.current = { tail: Promise.resolve(), pending: 0 };
+    lastImageVersion.current = -1;
 
     const apple = usesAppleKeyboard();
     const initialSettings = settingsRef.current;
@@ -335,6 +418,7 @@ export function TerminalPane({
       if (copyModeRef.current && !copyModeRef.current.isValid()) stopCopyMode(true);
     }
     disposables.push(term.buffer.onBufferChange(() => {
+      markEdit();
       history.changeBuffer();
       stopCopyMode(true);
     }));
@@ -346,6 +430,7 @@ export function TerminalPane({
     disposables.push(term.onScroll(validateCopyMode));
     disposables.push(term.onWriteParsed(validateCopyMode));
     disposables.push(term.parser.registerOscHandler(133, (payload) => {
+      if (payload.split(";", 1)[0] === "A") markEdit();
       history.accept(payload);
       return true;
     }));
@@ -493,13 +578,16 @@ export function TerminalPane({
       const sessionId = sessionIdRef.current;
       if (!sessionId) return Promise.resolve();
       return inputPerf.measureWrite(() => api.write(sessionId, bytes));
-    }, () => setInputPaused(true));
+    }, () => {
+      setInputPaused(true);
+      setImageNotice(undefined);
+    });
     inputWriterRef.current = inputWriter;
 
     disposables.push(
       listenForTerminalInput(term, apple, (data) => {
         if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
-      }),
+      }, markEdit),
     );
 
     disposables.push(
@@ -582,7 +670,10 @@ export function TerminalPane({
         if (term.buffer.active.type !== "normal") return true;
         event.preventDefault();
         if (term.buffer.active.viewportY !== term.buffer.active.baseY) term.scrollToBottom();
-        if (sessionIdRef.current) inputWriter.write(sequence);
+        if (sessionIdRef.current) {
+          markEdit();
+          inputWriter.write(sequence);
+        }
         return false;
       };
 
@@ -680,7 +771,7 @@ export function TerminalPane({
         }
         if (key === "v") {
           event.preventDefault();
-          pasteFromClipboard();
+          if (!event.repeat) void pasteFromClipboard();
           return false;
         }
       }
@@ -712,7 +803,7 @@ export function TerminalPane({
         return true;
       },
       pasteText: (text: string) => {
-        if (!inputWriter.paused) term.paste(text);
+        if (!inputWriter.paused) { markEdit(); term.paste(text); }
       },
       isInputPaused: () => inputWriter.paused,
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
@@ -724,6 +815,7 @@ export function TerminalPane({
         if (clean.includes("\n") && !term.modes.bracketedPasteMode) {
           return false;
         }
+        markEdit();
         term.paste(clean);
         return true;
       },
@@ -809,6 +901,10 @@ export function TerminalPane({
           }
         }
       } else if (event.kind === "exit") {
+        inputWriter.dispose();
+        inputWriterRef.current = null;
+        setImageNotice(undefined);
+        setDeferredImages(undefined);
         previewScanner.reset();
         if (sessionIdRef.current) {
           localPreviewPortsStore.removeSession(sessionIdRef.current);
@@ -925,7 +1021,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, clearTerminal, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
+  }, [api, clearTerminal, pane.paneId, pane.restartNonce, pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer, markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
 
   useEffect(() => {
     if (!visible) linksRef.current?.reset();
@@ -1337,11 +1433,13 @@ export function TerminalPane({
       run: () => { if (menuCodeFile) codeNavigation?.open(menuCodeFile); },
     }] : []),
     {
-      label: t("terminal.paneMenu.paste"),
+      label: pane.sshHostName && api.uploadScreenshot
+        ? t("terminal.screenshot.pasteTo", { value0: pane.sshHostName })
+        : t("terminal.paneMenu.paste"),
       leading: <ActionIcon name="paste" />,
       trailing: menuShortcut("Mod+V", "Ctrl+Shift+V"),
       disabled: inputPaused,
-      run: pasteFromClipboard,
+      run: () => { void pasteFromClipboard(); },
     },
     {
       label: t("terminal.paneMenu.selectAll"),
@@ -1671,7 +1769,57 @@ export function TerminalPane({
         </div>
       )}
 
-      <div ref={hostRef} className="terminal-xterm-host" onFocus={() => { if (visible) onFocusPane(pane.paneId); }} />
+      <div ref={hostRef} className="terminal-xterm-host"
+        onFocus={() => { if (visible) onFocusPane(pane.paneId); }}
+        onMouseDownCapture={(event) => {
+          const tracking = terminalRef.current?.modes?.mouseTrackingMode;
+          if (event.button === 0 && (event.altKey || (tracking && tracking !== "none"))) markEdit();
+        }}
+        onInputCapture={markEdit}
+        onCompositionStartCapture={markEdit}
+        onPasteCapture={(event) => {
+          if (sessionKindRef.current !== "ssh" || !api.uploadScreenshot) return;
+          const data = event.clipboardData;
+          const image = pastedImage(data);
+          // WebKit may advertise an image representation without exposing a File.
+          const imageAdvertised = Array.from(data.types ?? []).some((type) => type.startsWith("image/"))
+            || Array.from(data.items).some((item) => item.type.startsWith("image/"));
+          if (!image && !imageAdvertised) {
+            markEdit();
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          if (image) void pasteFromClipboard(image);
+          else setImageNotice({ kind: "imageUnavailable" });
+        }}
+      />
+
+      {(imageNotice || deferredImages) && (
+        <div className="terminal-pane-status-banner" role="status">
+          {imageNotice && <span>{t(`terminal.screenshot.${imageNotice.kind}`, {
+            value0: "detail" in imageNotice ? imageNotice.detail : (pane.sshHostName ?? pane.shellName ?? "SSH"),
+          })}</span>}
+          {deferredImages && <>
+            <span>{t("terminal.screenshot.uploaded", { value0: deferredImages.paths.join(" ") })}</span>
+            <Button type="button" size="small" onClick={() => {
+              const term = terminalRef.current;
+              if (!term || sessionIdRef.current !== deferredImages.sessionId || !inputWriterRef.current || inputWriterRef.current.paused) return;
+              insertImagePaths(term, deferredImages.paths, true);
+              term.focus();
+              setDeferredImages(undefined);
+            }}>{t("terminal.screenshot.insert")}</Button>
+          </>}
+          {imageNotice?.kind !== "uploading" && (
+            <button className="terminal-find-btn" type="button" aria-label={t("terminal.screenshot.dismiss")} onClick={() => {
+              setImageNotice(undefined);
+              setDeferredImages(undefined);
+            }}>
+              <ActionIcon name="close" />
+            </button>
+          )}
+        </div>
+      )}
 
       {inputPaused && pane.status === "running" && <TerminalInputPausedBanner onResume={() => {
         if (inputWriterRef.current?.resume()) {

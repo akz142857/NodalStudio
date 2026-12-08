@@ -326,6 +326,7 @@ impl PtySession {
                 };
                 reaped_for_reader.store(true, Ordering::Release);
                 if let Some(session) = session_for_cleanup.upgrade() {
+                    session.cancel_upload();
                     session.release_access_guards();
                 }
 
@@ -380,6 +381,29 @@ impl PtySession {
 
     pub(crate) fn is_reaped(&self) -> bool {
         self.reaped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn screenshot_channel(
+        &self,
+    ) -> Result<(PathBuf, tokio_util::sync::CancellationToken), String> {
+        if self.closed.load(Ordering::Acquire) || self.is_reaped() {
+            return Err("The SSH session has ended.".into());
+        }
+        let ssh = self
+            .ssh_resources
+            .as_ref()
+            .ok_or("Open a managed SSH terminal to upload images.")?;
+        let dir = ssh
+            .control_dir
+            .as_ref()
+            .ok_or("OpenSSH connection sharing is unavailable on this system.")?;
+        Ok((dir.path().join("s"), ssh.cancel_upload.clone()))
+    }
+
+    fn cancel_upload(&self) {
+        if let Some(ssh) = &self.ssh_resources {
+            ssh.cancel_upload.cancel();
+        }
     }
 
     pub(crate) fn write(&self, data: &[u8]) -> Result<(), String> {
@@ -552,6 +576,7 @@ impl PtySession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return false;
         }
+        self.cancel_upload();
         self.flow.close();
         if self.is_reaped() {
             self.release_access_guards();
