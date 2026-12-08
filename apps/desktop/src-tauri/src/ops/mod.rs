@@ -197,7 +197,7 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
 const OFFLINE_SSH_ERROR: &str =
     "Offline mode is enabled. Disable offline mode in Settings before connecting over SSH.";
 
-async fn is_offline_mode(app: &AppHandle) -> Result<bool, String> {
+pub(crate) async fn is_offline_mode(app: &AppHandle) -> Result<bool, String> {
     let Some(app_state) = app.try_state::<crate::AppState>() else {
         return Ok(false);
     };

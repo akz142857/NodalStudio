@@ -16,10 +16,11 @@ export function terminalCompositionKeyResult(event: KeyboardEvent): boolean | un
   return undefined;
 }
 
-export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">, apple: boolean, write: (data: string) => void) {
+export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">, apple: boolean, write: (data: string) => void, onUserKey?: () => void) {
   let modifiedReturn = false;
   // xterm commits pending IME text before onKey, then emits the key's bytes via onData.
   const keyListener = term.onKey(({ key, domEvent: event }) => {
+    onUserKey?.();
     modifiedReturn = key === "\r" && event.type === "keydown" && event.key === "Enter"
       && event.shiftKey && !event.ctrlKey && !event.altKey && (!event.metaKey || apple)
       && !event.isComposing && event.keyCode !== 229;

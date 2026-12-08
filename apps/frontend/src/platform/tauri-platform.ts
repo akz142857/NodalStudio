@@ -264,6 +264,9 @@ export class TauriPlatform implements NodalStudioPlatform {
     pickFolder: () => invoke("pick_workspace_path", { kind: "terminalFolder" }),
     openUrl: (url) => invoke("terminal_open_url", { url }),
     writeClipboardText: (text) => invoke("terminal_write_clipboard", { text }),
+    uploadScreenshot: (sessionId, bytes) => invoke("terminal_upload_screenshot", bytes, {
+      headers: { "x-nodal-session-id": sessionId },
+    }),
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
     openLocalPath: (sessionId, path) => invoke("terminal_open_local_path", { sessionId, path }),
   };

@@ -3026,6 +3026,7 @@ pub fn run() {
                 terminal::terminal_revoke_folder_access,
                 terminal::terminal_open_url,
                 terminal::terminal_write_clipboard,
+                terminal::screenshot::terminal_upload_screenshot,
                 terminal::terminal_resolve_local_path,
                 terminal::terminal_open_local_path,
                 ops::ops_get_catalog,

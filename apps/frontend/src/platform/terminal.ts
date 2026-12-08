@@ -8,6 +8,7 @@ export type TerminalCwdSource =
 export type TerminalInterruptMode = "ttySignal" | "outOfBand";
 
 export type TerminalErrorCode =
+  | "OFFLINE"
   | "FOLDER_PERMISSION_REQUIRED"
   | "FOLDER_NOT_FOUND"
   | "HOME_PERMISSION_REQUIRED"
@@ -102,6 +103,7 @@ export interface TerminalPlatform {
   pickFolder?(): Promise<string | null>;
   openUrl(url: string): Promise<void>;
   writeClipboardText?(text: string): Promise<void>;
+  uploadScreenshot?(sessionId: string, bytes: Uint8Array): Promise<string>;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;
 }
