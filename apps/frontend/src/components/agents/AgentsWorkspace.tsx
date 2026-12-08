@@ -2973,6 +2973,7 @@ Task: `
     });
   }, [markRunReviewed, presenceStore]);
 
+  const canOpenWorktreeChanges = Boolean(onOpenWorktreeChanges);
   useEffect(() => {
     if (!presenceStore) return;
     const unresolvedDecisions = repoOrchestration.decisions.filter((d) => !d.resolved);
@@ -3052,7 +3053,7 @@ Task: `
       };
     });
 
-    const reviewItems = onOpenWorktreeChanges
+    const reviewItems = canOpenWorktreeChanges
       ? effectiveSessions
         .map((session) => {
           const latestRun = latestRunBySessionId.get(session.id);
@@ -3092,10 +3093,10 @@ Task: `
     });
   }, [
     activeSession.id,
+    canOpenWorktreeChanges,
     defaultNativeTool,
     effectiveSessions,
     modelCatalogs,
-    onOpenWorktreeChanges,
     presenceStore,
     repoKey,
     repoOrchestration.decisions,

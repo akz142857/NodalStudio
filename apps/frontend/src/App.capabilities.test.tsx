@@ -46,6 +46,29 @@ describe("App capability integration", () => {
     expect(navigation.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(navigation.queryByRole("button", { name: "Changes" })).not.toBeInTheDocument();
   });
+  it("keeps desktop Agents visible when worktree navigation is available", async () => {
+    const platform = getPlatform();
+    Object.defineProperty(platform, "codeReview", {
+      configurable: true,
+      value: { current: vi.fn().mockResolvedValue(null), switchWorktree: vi.fn() },
+    });
+    try {
+      await mount("desktop", "community");
+      const navigation = within(screen.getByRole("group", { name: "View mode" }));
+      const agents = navigation.getByRole("button", { name: "Agents" });
+      const model = navigation.getByRole("button", { name: "Model" });
+      fireEvent.click(model);
+      fireEvent.click(agents);
+      const agentNavigation = await screen.findByRole("navigation", { name: "Projects & Task Queue" });
+      expect(agentNavigation).toBeVisible();
+      fireEvent.click(model);
+      expect(agentNavigation).not.toBeVisible();
+      fireEvent.click(agents);
+      expect(agentNavigation).toBeVisible();
+    } finally {
+      Reflect.deleteProperty(platform, "codeReview");
+    }
+  });
   it.each([
     { distribution: "macAppStore", mode: "sandboxed" },
     { distribution: "community", mode: "full" },
