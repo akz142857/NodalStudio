@@ -1,6 +1,6 @@
 {
   "name": "@nodalstudio/desktop",
-  "version": "1.7.19",
+  "version": "1.7.20",
   "private": true,
   "scripts": {
     "tauri": "tauri"

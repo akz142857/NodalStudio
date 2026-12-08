@@ -50,6 +50,27 @@ async function evaluate(expression) {
   return result.result.value;
 }
 const invoke = (name, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(name)}, ${JSON.stringify(args)})`);
+async function verifyWorkspace(mode, panelSelector) {
+  const buttonSelector = `#root .app-shell > .topbar .segmented button[data-navigation-item="${mode}"]`;
+  const clicked = await evaluate(`(() => {
+    const button = document.querySelector(${JSON.stringify(buttonSelector)});
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  assert(clicked, `Workspace button is missing: ${mode}`);
+  const ready = `(() => {
+    const button = document.querySelector(${JSON.stringify(buttonSelector)});
+    const panel = document.querySelector(${JSON.stringify(panelSelector)});
+    return button?.getAttribute('aria-pressed') === 'true' &&
+      Boolean(panel?.getClientRects().length && getComputedStyle(panel).visibility === 'visible');
+  })()`;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (await evaluate(ready)) return;
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  assert.fail(`Workspace did not render after switching: ${mode}`);
+}
 try {
   const workspaceReady = `(() => {
     const selected = document.querySelector('#root .app-shell > .topbar .segmented button[data-navigation-item][aria-pressed="true"]');
@@ -110,6 +131,17 @@ try {
     const cleared = await invoke('get_security_status', { input: { sourceId } });
     assert.equal(cleared.databaseCredentialConfigured, false);
     checks.push('source and disposable credential removed');
+    for (const [mode, panel] of [
+      ['agents', '.agents-workspace-main'],
+      ['terminal', '.terminal-workspace'],
+      ['explore', '.canvas-workspace-content .hero-card'],
+      ['database', '.database-workbench'],
+      ['code', 'section.code-review'],
+      ['agents', '.agents-workspace-main'],
+    ]) {
+      await verifyWorkspace(mode, panel);
+    }
+    checks.push('all five desktop workspaces render and Agents can be reopened');
   }
   const screenshot = await command('Page.captureScreenshot', { format: 'png' });
   await writeFile(join(output, `windows-${phase}.png`), Buffer.from(screenshot.data, 'base64'));
