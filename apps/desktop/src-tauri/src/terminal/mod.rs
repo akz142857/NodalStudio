@@ -1,8 +1,8 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
 mod links;
 mod process;
-mod session;
 pub(crate) mod screenshot;
+mod session;
 pub(crate) mod shell;
 
 use std::collections::HashMap;
