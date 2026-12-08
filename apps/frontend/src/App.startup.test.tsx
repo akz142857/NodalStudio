@@ -99,7 +99,8 @@ describe("startup workspace restoration", () => {
     mount();
     expect(await screen.findByTestId("loaded-source")).toHaveTextContent(saved.sourceId);
     fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Data Sources" }));
+    await act(() => vi.dynamicImportSettled());
+    fireEvent.click(screen.getByRole("button", { name: "Data Sources" }));
     fireEvent.click(screen.getByText("Connection maintenance"));
     fireEvent.click(screen.getByRole("button", { name: "Remove connection…" }));
     await waitFor(() => expect(remove).toHaveBeenCalledWith(sharedServer ? server.id : database.id, expect.objectContaining({ deleteConnection: true, deleteHistory: false })));
