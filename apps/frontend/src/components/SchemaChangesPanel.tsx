@@ -1,6 +1,8 @@
 import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n, type Translate } from "../i18n";
 import { Button } from "../design-system/Button";
+import { computeWorkspaceDiffFingerprint } from "../platform/agent-cli-driver";
+import { capturedComparison } from "./agents/task-evidence";
 import { OperationFeedback } from "./OperationFeedback";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DatabaseSnapshot, NodalStudioPlatform, RuntimeInfo, SchemaChangeSet, SchemaOperation } from "../platform";
@@ -140,6 +142,7 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
   const [type, setType] = useState("all");
   const [page, setPage] = useState(0);
   const [selectedIndex, setSelectedIndex] = useState<number>();
+  const comparison = capturedComparison(changeSet, before.snapshot, after.snapshot);
   const operations = changeSet.operations;
   const types = [...new Set(operations.map((operation) => operation.operationType))].sort();
   const filtered = useMemo(() => {
@@ -171,13 +174,20 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
     });
     void navigator.clipboard?.writeText(markdown).catch(() => undefined);
     window.clearTimeout(evidenceTimerRef.current);
-    if (activeTask?.externalRef) {
+    if (activeTask && comparison) {
       const label = `${currentSnapshot.database.name} (${operations.length})`;
-      const targetNumber = activeTask.externalRef.number;
+      const targetNumber = activeTask.externalRef?.number;
       try {
-        await attachModelEvidence(markdown, label);
+        const anchor = activeTask.deviceWorktreePath
+          ? await computeWorkspaceDiffFingerprint(activeTask.deviceWorktreePath).catch(() => null)
+          : null;
+        await attachModelEvidence(markdown, label, {
+          ...comparison,
+          headCommit: anchor?.headCommit ?? null,
+          diffFingerprint: anchor && anchor.fingerprint !== "unavailable" ? anchor.fingerprint : null,
+        });
         if (!mountedRef.current) return;
-        setEvidenceNotice(bt("model.migrationEvidenceAttached", { number: targetNumber }));
+        setEvidenceNotice(targetNumber ? bt("model.migrationEvidenceAttached", { number: targetNumber }) : bt("taskEvidence.attached"));
       } catch {
         if (!mountedRef.current) return;
         setEvidenceNotice(bt("codeReview.tasks.evidenceAttachFailed"));
@@ -197,11 +207,12 @@ export function SchemaChangesPanel({ changeSet, currentSnapshot, platform, runti
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
           <h2>{operations.length} {bt(operations.length === 1 ? "business.structuralChange" : "business.structuralChanges")}</h2>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <Button size="small" variant="ghost" onClick={() => void handleExportMigrationEvidence()}>
+            <Button size="small" variant="ghost" disabled={Boolean(activeTask && !comparison)} onClick={() => void handleExportMigrationEvidence()}>
               {activeTask?.externalRef
                 ? bt("model.attachMigrationEvidence", { number: activeTask.externalRef.number })
-                : bt("model.copyMigrationEvidence")}
+                : activeTask ? bt("taskEvidence.attachTo", { title: activeTask.title }) : bt("model.copyMigrationEvidence")}
             </Button>
+            {activeTask && !comparison && <span>{bt("taskEvidence.pending")}</span>}
             {evidenceNotice ? <span role="status">{evidenceNotice}</span> : null}
           </div>
         </div>

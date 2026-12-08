@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../design-system/Button";
+import { useActiveTask } from "./github/ActiveTaskContext";
 import { SearchSelect } from "./SearchSelect";
 import type {
   DatabaseSnapshot,
@@ -28,6 +29,7 @@ export function HistoryPanel({
   onCompare,
 }: HistoryPanelProps) {
   const { t: bt, formatDate } = useI18n();
+  const { compareSnapshotSelection } = useActiveTask();
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
   const [selection, setSelection] = useState<{ sourceId: string; before: string; after: string }>();
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -105,7 +107,10 @@ export function HistoryPanel({
         platform.getSnapshot(afterId),
         platform.compareSnapshots(beforeId, afterId),
       ]);
-      if (revision === requestRevision.current) onCompare(snapshot, changeSet);
+      if (revision === requestRevision.current) {
+        await compareSnapshotSelection(sourceId, beforeId, afterId);
+        if (revision === requestRevision.current) onCompare(snapshot, changeSet);
+      }
     } catch (reason) {
       if (revision === requestRevision.current) setError(reason instanceof Error ? reason.message : String(reason));
     } finally {

@@ -157,7 +157,20 @@ export interface GitHubExternalRef {
   linkedPrUrl?: string | null;
 }
 
+/** Identities of the two captured snapshots and the task checkout at attachment time. */
+export interface TaskSchemaComparison {
+  selectionChanged?: boolean;
+  sourceId: string;
+  beforeId: string;
+  beforeFingerprint: string;
+  afterId: string;
+  afterFingerprint: string;
+  headCommit: string | null;
+  diffFingerprint: string | null;
+}
+
 export interface AgentTaskEvidenceBundle {
+  schemaComparison?: TaskSchemaComparison | null;
   modelMigrationMarkdown?: string | null;
   modelSummaryLabel?: string | null;
   modelAttachedAt?: string | null;

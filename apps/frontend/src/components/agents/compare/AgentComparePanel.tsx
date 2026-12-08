@@ -43,6 +43,7 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
   onSetConfirmForce,
   onSetConfirmKeepWinner,
   onSelectSession,
+  indexedCandidates,
   onCopy,
   onStopCandidate,
   onReviewInCode,
@@ -63,7 +64,8 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
   remainingOthers: number;
   onSetConfirmForce: (id: string | null) => void;
   onSetConfirmKeepWinner: (id: string | null) => void;
-  onSelectSession: (sessionId: string) => void;
+  onSelectSession: (candidate: CompareCandidateSlot) => void;
+  indexedCandidates?: boolean;
   onCopy: (text: string) => void;
   onStopCandidate: (requestId: string) => void;
   onReviewInCode?: (candidate: CompareCandidateSlot) => void;
@@ -81,6 +83,7 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
     turnsStore ?? FALLBACK_TURNS_STORE,
     repoKey ?? "",
     candidate.sessionId,
+    true,
   );
   const liveTurn = turnsStore && repoKey
     ? (storeLiveTurn ?? liveTurnsBySessionId[candidate.sessionId])
@@ -171,6 +174,10 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
         )}
       </div>
 
+      {isCleaned && candidate.lastDiff && <p className="agents-compare-diff-summary">
+        {t("agentsWorkspace.compare.diffSummary", { files: candidate.lastDiff.changedFiles, additions: candidate.lastDiff.additions, deletions: candidate.lastDiff.deletions })}
+        {candidate.lastDiff.headCommit && <code>{candidate.lastDiff.headCommit.slice(0, 8)}</code>}
+      </p>}
       {!isCleaned && (
         <div className="agents-compare-diff-box">
           {diff?.error ? (
@@ -261,11 +268,11 @@ const CompareCandidateCard = memo(function CompareCandidateCard({
           </button>
         )}
 
-        {!candidate.agentId && (
+        {!isCleaned && (indexedCandidates || !candidate.agentId) && (
           <button
             type="button"
             className="agents-compare-action-btn"
-            onClick={() => onSelectSession(candidate.sessionId)}
+            onClick={() => onSelectSession(candidate)}
           >
             {t("agentsWorkspace.compare.viewSession")}
           </button>
@@ -367,6 +374,7 @@ export function AgentComparePanel({
   refreshingDiff,
   onRefreshDiff,
   onSelectSession,
+  indexedCandidates,
   onCopy,
   onStopCandidate,
   onReviewInCode,
@@ -384,7 +392,8 @@ export function AgentComparePanel({
   toolLabels: Record<AgentNativeTool, string>;
   refreshingDiff: boolean;
   onRefreshDiff: () => void;
-  onSelectSession: (sessionId: string) => void;
+  onSelectSession: (candidate: CompareCandidateSlot) => void;
+  indexedCandidates?: boolean;
   onCopy: (text: string) => void;
   onStopCandidate: (requestId: string) => void;
   onReviewInCode?: (candidate: CompareCandidateSlot) => void;
@@ -479,6 +488,7 @@ export function AgentComparePanel({
                 remainingOthers={otherUncleanedCount(candidate.id)}
                 onSetConfirmForce={(id) => setConfirmForceKey(id ? `${compareRun.id}:${id}` : null)}
                 onSetConfirmKeepWinner={(id) => setConfirmKeepWinnerKey(id ? `${compareRun.id}:${id}` : null)}
+                indexedCandidates={indexedCandidates}
                 onSelectSession={onSelectSession}
                 onCopy={onCopy}
                 onStopCandidate={onStopCandidate}

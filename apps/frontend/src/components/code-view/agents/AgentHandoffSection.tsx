@@ -3,6 +3,8 @@ import { Button } from "../../../design-system/Button";
 import { useI18n } from "../../../i18n";
 import { isInstalledAgentCli, launchNativeAgentTool } from "../../../platform/agent-tools";
 import { useNativeAgentTools } from "../../agents/useNativeAgentTools";
+import { computeWorkspaceDiffFingerprint } from "../../../platform/agent-cli-driver";
+import { worktreePathKey } from "../../agents/managed-worktree-items";
 import { parseAgentError } from "../../../platform/agent-models";
 import { addLineComment } from "../code-review-line-comments";
 import { saveReviewNote } from "../code-review-notes";
@@ -129,7 +131,9 @@ export function AgentHandoffSection({
     [selectedTaskId, tasks],
   );
 
-  const taskOutdated = activeTask
+  const offTaskTree = Boolean(activeTask?.deviceWorktreePath
+    && worktreePathKey(activeTask.deviceWorktreePath) !== worktreePathKey(worktreePath ?? ""));
+  const taskOutdated = activeTask && !offTaskTree
     ? isVersionOutdated({
       recordedTargetCommit: activeTask.targetCommit,
       currentTargetCommit: targetCommit,
@@ -172,11 +176,13 @@ export function AgentHandoffSection({
     const next: AgentTaskRecord = {
       ...editingTask,
       revision: isExisting ? editingTask.revision + 1 : 1,
-      deviceWorktreePath: worktreePath ?? editingTask.deviceWorktreePath,
-      baseCommit: baseCommit ?? editingTask.baseCommit,
-      targetCommit: targetCommit ?? editingTask.targetCommit,
-      isWorktreeSnapshot: isWorktreeDirty,
-      diffFingerprint: isWorktreeDirty ? currentFingerprint : null,
+      deviceWorktreePath: editingTask.deviceWorktreePath,
+      ...(editingTask.deviceWorktreePath === worktreePath && {
+        baseCommit: baseCommit ?? editingTask.baseCommit,
+        targetCommit: targetCommit ?? editingTask.targetCommit,
+        isWorktreeSnapshot: isWorktreeDirty,
+        diffFingerprint: isWorktreeDirty ? currentFingerprint : null,
+      }),
     };
     await saveAgentTask(next);
     setSelectedTaskId(next.id);
@@ -185,11 +191,11 @@ export function AgentHandoffSection({
   }
 
   async function handleRefreshAnchor() {
-    if (!activeTask) return;
+    if (!activeTask || offTaskTree) return;
     await saveAgentTask({
       ...activeTask,
       revision: activeTask.revision + 1,
-      deviceWorktreePath: worktreePath ?? activeTask.deviceWorktreePath,
+      deviceWorktreePath: activeTask.deviceWorktreePath ?? worktreePath,
       baseCommit,
       targetCommit,
       isWorktreeSnapshot: isWorktreeDirty,
@@ -205,8 +211,8 @@ export function AgentHandoffSection({
       task: activeTask,
       roleLabel,
       nextAction: t("codeReview.agents.handoff.nextActionHint", { role: roleLabel }),
-      worktreePath: worktreePath ?? activeTask.deviceWorktreePath,
-      contextPaths: activePath ? [activePath, ...changedPaths.filter((p) => p !== activePath).slice(0, 10)] : changedPaths.slice(0, 10),
+      worktreePath: activeTask.deviceWorktreePath ?? worktreePath,
+      contextPaths: offTaskTree ? activeTask.contextPaths : activePath ? [activePath, ...changedPaths.filter((p) => p !== activePath).slice(0, 10)] : changedPaths.slice(0, 10),
       databaseContextMarkdown,
     });
     onCopy(md, t("codeReview.agents.handoff.copiedMarkdown"));
@@ -214,7 +220,7 @@ export function AgentHandoffSection({
 
   async function handleLaunchTool() {
     if (!selectedTool || !selectedToolStatus?.launchSupported) return;
-    let dir = worktreePath ?? activeTask?.deviceWorktreePath ?? "";
+    let dir = activeTask?.deviceWorktreePath ?? worktreePath ?? "";
     setNotice(null);
     if (!dir && onBindProject) {
       dir = (await onBindProject()) ?? "";
@@ -227,6 +233,7 @@ export function AgentHandoffSection({
       handleCopyHandoff();
     }
     try {
+      const executionAnchor = await computeWorkspaceDiffFingerprint(dir).catch(() => null);
       const res = await launchNativeAgentTool(selectedTool, dir);
       setNotice({ kind: "ok", text: res.message });
       await saveAgentRun({
@@ -244,10 +251,11 @@ export function AgentHandoffSection({
         provider: null,
         model: null,
         endpointHost: null,
-        baseCommit,
-        targetCommit,
-        isWorktreeSnapshot: isWorktreeDirty,
-        diffFingerprint: isWorktreeDirty ? currentFingerprint : null,
+        worktreePath: dir,
+        baseCommit: activeTask?.baseCommit ?? baseCommit,
+        targetCommit: executionAnchor?.headCommit ?? (offTaskTree ? null : targetCommit),
+        isWorktreeSnapshot: executionAnchor ? executionAnchor.dirtyFiles.length > 0 : !offTaskTree && isWorktreeDirty,
+        diffFingerprint: executionAnchor?.fingerprint ?? (!offTaskTree && isWorktreeDirty ? currentFingerprint : null),
         prompt: activeTask ? `${activeTask.title} (rev ${activeTask.revision})` : t("codeReview.agents.handoff.launchedTool", { tool: selectedToolStatus?.displayName ?? selectedTool }),
         contextSummary: [],
         responseText: null,
@@ -265,7 +273,7 @@ export function AgentHandoffSection({
   async function handleRecordReview() {
     const cleanPath = reviewPath.trim();
     const cleanSummary = reviewSummary.trim();
-    if (!cleanPath || !cleanSummary) return;
+    if (offTaskTree || !cleanPath || !cleanSummary) return;
     const parsedLine = reviewLine.trim() ? Number.parseInt(reviewLine.trim(), 10) : null;
     const validLine = parsedLine !== null && Number.isInteger(parsedLine) && parsedLine > 0 ? parsedLine : null;
 
@@ -274,6 +282,7 @@ export function AgentHandoffSection({
       repoKey,
       taskId: activeTask?.id ?? null,
       taskRevision: activeTask?.revision ?? null,
+      worktreePath,
       roleId: "review",
       roleLabel: t("codeReview.agents.role.review"),
       mode: "native_agent",
@@ -313,12 +322,13 @@ export function AgentHandoffSection({
   async function handleRecordTest() {
     const cmd = testCommand.trim();
     const summary = testSummary.trim();
-    if (!cmd) return;
+    if (offTaskTree || !cmd) return;
     await saveAgentRun({
       id: generateAgentRecordId("run"),
       repoKey,
       taskId: activeTask?.id ?? null,
       taskRevision: activeTask?.revision ?? null,
+      worktreePath,
       roleId: "test",
       roleLabel: t("codeReview.agents.role.test"),
       mode: "native_agent",
@@ -468,11 +478,11 @@ export function AgentHandoffSection({
             <Button type="button" size="small" variant="primary" onClick={handleCopyHandoff}>
               {t("codeReview.agents.handoff.copyMarkdown")}
             </Button>
-            {(worktreePath ?? activeTask.deviceWorktreePath) && (
+            {(activeTask.deviceWorktreePath ?? worktreePath) && (
               <Button
                 type="button"
                 size="small"
-                onClick={() => onCopy(worktreePath ?? activeTask.deviceWorktreePath ?? "", t("codeReview.agents.handoff.copiedPath"))}
+                onClick={() => onCopy(activeTask.deviceWorktreePath ?? worktreePath ?? "", t("codeReview.agents.handoff.copiedPath"))}
               >
                 {t("codeReview.agents.handoff.copyWorktreePath")}
               </Button>
@@ -535,7 +545,7 @@ export function AgentHandoffSection({
           )}
           <Button
             type="button"
-            size="small"
+            size="small" disabled={offTaskTree}
             onClick={() => {
               setReviewPath(activePath ?? changedPaths[0] ?? "");
               setResultMode((m) => (m === "review" ? "none" : "review"));
@@ -545,7 +555,7 @@ export function AgentHandoffSection({
           </Button>
           <Button
             type="button"
-            size="small"
+            size="small" disabled={offTaskTree}
             onClick={() => setResultMode((m) => (m === "test" ? "none" : "test"))}
           >
             {t("codeReview.agents.handoff.addTestResult")}

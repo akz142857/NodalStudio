@@ -224,9 +224,9 @@ describe("AgentComparePanel", () => {
       },
     };
 
-    render(
-      <AgentComparePanel
-        compareRun={compareRun}
+    const panel = (record: CompareRunRecord) => <AgentComparePanel
+        indexedCandidates
+        compareRun={record}
         activeSessionId="cmp-1-cand-1"
         diffsByPath={diffsByPath}
         liveTurnsBySessionId={{}}
@@ -241,8 +241,8 @@ describe("AgentComparePanel", () => {
         onCleanCandidate={vi.fn()}
         onKeepAndCleanOthers={onKeepAndCleanOthers}
         onDismiss={vi.fn()}
-      />,
-    );
+      />;
+    const { rerender } = render(panel(compareRun));
 
     expect(screen.getByText("2 files · +42 / -10")).toBeTruthy();
     expect(screen.getByText("1 files · +15 / -4")).toBeTruthy();
@@ -256,5 +256,15 @@ describe("AgentComparePanel", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Keep & Clean Others" })[0]);
     fireEvent.click(screen.getByRole("button", { name: "Confirm Clean 1" }));
     expect(onKeepAndCleanOthers).toHaveBeenCalledWith(compareRun.candidates[0]);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Session" })[1]);
+    expect(onSelectSession).toHaveBeenCalledWith(compareRun.candidates[1]);
+    rerender(panel({ ...compareRun, candidates: compareRun.candidates.map((c, i) => i === 0 ? c : {
+      ...c, agentId: "specialist", cleaned: true,
+      lastDiff: { changedFiles: 3, additions: 17, deletions: 9, headCommit: "112233445566", commitsAhead: 1 },
+    }) }));
+    expect(screen.getByText("3 files · +17 / -9")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Session" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Review in Code" })).toHaveLength(1);
   });
 });

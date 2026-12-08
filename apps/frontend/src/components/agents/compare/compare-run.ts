@@ -1,4 +1,5 @@
-import type { WorktreeBootstrapSummary } from "../../../platform/agent-cli-driver";
+import { invoke } from "../../../platform/desktop-invoke";
+import type { CompareWorktreeDiffEntry, WorktreeBootstrapSummary } from "../../../platform/agent-cli-driver";
 import {
   deleteWorkspaceRecord,
   isDesktopRecordStoreAvailable,
@@ -36,6 +37,7 @@ export interface CompareCandidateSlot {
   branch: string | null;
   bootstrap?: WorktreeBootstrapSummary | null;
   cleaned?: boolean;
+  lastDiff?: Pick<CompareWorktreeDiffEntry, "changedFiles" | "additions" | "deletions" | "headCommit" | "commitsAhead">;
 }
 
 export interface CompareRunRecord {
@@ -87,6 +89,19 @@ export function createCompareRunId(): string {
   return generateAgentRecordId("cmp");
 }
 
+function parseCompareRecord(payload: string): CompareRunRecord[] {
+  try {
+    const run = JSON.parse(payload) as CompareRunRecord;
+    if (typeof run?.id === "string" && typeof run.repoKey === "string" && Array.isArray(run.candidates)) return [run];
+  } catch { /* Ignore malformed historical records. */ }
+  return [];
+}
+
+export async function listLinkedCompareRuns(projectRoot: string, repoKey: string): Promise<CompareRunRecord[]> {
+  const payloads = await invoke<string[]>("list_linked_comparisons", { projectRoot, repoKey });
+  return payloads.flatMap(parseCompareRecord);
+}
+
 export async function listCompareRuns(repoKey: string): Promise<CompareRunRecord[]> {
   if (!repoKey) return [];
   if (!isDesktopRecordStoreAvailable()) {
@@ -95,17 +110,7 @@ export async function listCompareRuns(repoKey: string): Promise<CompareRunRecord
     return [...map.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   const records = await listWorkspaceRecords("agent_compare_run", repoKey);
-  const parsed: CompareRunRecord[] = [];
-  for (const record of records) {
-    try {
-      const item = JSON.parse(record.payloadJson) as CompareRunRecord;
-      if (item && typeof item.id === "string" && Array.isArray(item.candidates)) {
-        parsed.push(item);
-      }
-    } catch {
-      // Ignore malformed rows.
-    }
-  }
+  const parsed = records.flatMap(record => parseCompareRecord(record.payloadJson));
   return parsed.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 

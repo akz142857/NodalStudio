@@ -1288,6 +1288,27 @@ mod workspace_record_sync_tests {
     }
 
     #[test]
+    fn folder_and_portable_agent_exports_exclude_native_session_bindings() {
+        let run = sample_record(
+            "agent_run",
+            "run-example",
+            r#"{"id":"run-example","worktreePath":"/device/private","nested":{"providerSessionId":"native","localSessionId":"device","nativeProjectId":"project"}}"#,
+            1,
+            "2026-12-01T01:00:00Z",
+            None,
+        );
+        let portable = sanitize_portable_record(&run).unwrap();
+        let portable_payload: serde_json::Value =
+            serde_json::from_str(&portable.payload_json).unwrap();
+        let folder = super::super::entity_codec::encode_workspace_record_outbound(&run).unwrap();
+        assert_eq!(
+            portable_payload,
+            serde_json::json!({"id":"run-example","nested":{}})
+        );
+        assert_eq!(folder["payload"], portable_payload);
+    }
+
+    #[test]
     fn merges_workspace_records_with_idempotent_lww_and_tombstones() {
         let local_rec = sample_record(
             "saved_query",

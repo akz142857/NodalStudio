@@ -48,6 +48,11 @@ const FORBIDDEN_EXACT_KEYS: &[&str] = &[
     "identityfile",
     "credential",
     "credentials",
+    "localsessionid",
+    "providersessionid",
+    "worktreepath",
+    "worktreeid",
+    "nativeprojectid",
 ];
 
 fn normalize_key(key: &str) -> String {
@@ -265,6 +270,19 @@ pub fn sanitize_workspace_payload_inbound(
         }
         "agent_run" => {
             if let Some(obj) = val.as_object_mut() {
+                // Remote replicas cannot replace the local run's execution directory or identity.
+                if let Some(local) = local_payload {
+                    for key in [
+                        "worktreePath",
+                        "localSessionId",
+                        "providerSessionId",
+                        "nativeProjectId",
+                    ] {
+                        if let Some(value) = local.get(key) {
+                            obj.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                }
                 if let Some(local_thinking) = local_payload
                     .and_then(|loc| loc.get("thinkingText"))
                     .and_then(Value::as_str)
@@ -387,6 +405,27 @@ mod tests {
         let a = json!({"b": 2, "a": {"y": 1, "x": 0}});
         let b = json!({"a": {"x": 0, "y": 1}, "b": 2});
         assert_eq!(canonical_digest(&a), canonical_digest(&b));
+    }
+
+    #[test]
+    fn device_only_session_bindings_stay_local_across_sync_roundtrips() {
+        let run = json!({"id":"r", "worktreePath":"/device/worktree", "localSessionId":"local", "providerSessionId":"native", "nativeProjectId":"private", "nested":[{"provider_session_id":"nested"}]});
+        let outbound =
+            sanitize_workspace_payload_outbound("agent_run", "r", &run.to_string()).unwrap();
+        assert_eq!(outbound, json!({"id":"r","nested":[{}]}));
+        let remote = json!({"id":"r","worktreePath":"/foreign", "localSessionId":"forged", "providerSessionId":"external", "nativeProjectId":"wrong"});
+        let imported = sanitize_workspace_payload_inbound("agent_run", "r", &remote, None, false);
+        assert_eq!(imported, json!({"id":"r"}));
+        let merged =
+            sanitize_workspace_payload_inbound("agent_run", "r", &remote, Some(&run), false);
+        for key in [
+            "worktreePath",
+            "localSessionId",
+            "providerSessionId",
+            "nativeProjectId",
+        ] {
+            assert_eq!(merged[key], run[key]);
+        }
     }
 
     #[test]

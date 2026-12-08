@@ -54,6 +54,27 @@ const LANGUAGE_OFFLINE: &str = "codeReviewLanguageOffline";
 pub(crate) struct ReviewState(Mutex<ReviewSession>);
 
 impl ReviewState {
+    pub(crate) fn matches_agent_project(&self, app: &AppHandle, root: &Path, key: &str) -> bool {
+        if let Ok(Some(project)) = self.current()
+            && crate::file_access::normalize_path(&project.root) == root
+            && project.info.repo_key == key
+        {
+            return true;
+        }
+        let Ok((dir, identity)) = Repository::open_directory(root, None) else {
+            return false;
+        };
+        let folder = ProjectFolderIdentity::from_directory(&dir, identity);
+        let Ok(_lock) = CATALOG_LOCK.lock() else {
+            return false;
+        };
+        app.path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| ProjectCatalog::load(&dir.join("code-review-projects.json")).ok())
+            .is_some_and(|catalog| catalog.review_key(root, &folder) == Some(key))
+    }
+
     pub(crate) fn active_project_root(&self) -> Option<PathBuf> {
         self.0
             .lock()
@@ -74,10 +95,10 @@ impl ReviewState {
         let Some(req_str) = req_raw else {
             return active;
         };
-        if req_str.starts_with("\\\\") || req_str.starts_with("//") {
+        let req_path = Path::new(req_str);
+        if !local_workspace_path(req_str) {
             return None;
         }
-        let req_path = Path::new(req_str);
         if req_path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -99,18 +120,39 @@ impl ReviewState {
             authorized_roots.extend(catalog.roots());
         }
 
-        let req_norm = crate::file_access::normalize_path(req_path);
-        for root in authorized_roots {
-            let root_norm = crate::file_access::normalize_path(&root);
-            if crate::file_access::is_same_or_descendant(&req_norm, &root_norm) {
-                return Some(req_norm);
-            }
-        }
-        None
+        match_registered_directory(req_path, &authorized_roots)
     }
 }
 
 static CATALOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn match_registered_directory(path: &Path, registered: &[PathBuf]) -> Option<PathBuf> {
+    let requested = crate::file_access::normalize_path(path);
+    registered
+        .iter()
+        .any(|root| {
+            crate::file_access::is_same_or_descendant(
+                &requested,
+                &crate::file_access::normalize_path(root),
+            )
+        })
+        .then_some(requested)
+}
+
+fn local_workspace_path(raw: &str) -> bool {
+    if !raw.starts_with("\\\\") && !raw.starts_with("//") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let path = Path::new(raw);
+        path.is_absolute()
+            && matches!(path.components().next(),
+            Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_)))
+    }
+    #[cfg(not(windows))]
+    false
+}
 
 pub(crate) fn close_on_exit(app: &AppHandle) {
     if let Ok(mut session) = app.state::<ReviewState>().0.lock() {
@@ -619,6 +661,22 @@ impl Drop for Project {
     }
 }
 
+fn folder_key(root: &Path, folder: &ProjectFolderIdentity) -> Result<String, String> {
+    let key_data = match folder.stable_key() {
+        StableFolderKey::VolumeInode(volume_uuid, inode) => {
+            serde_json::to_vec(&(root, volume_uuid, inode))
+        }
+        StableFolderKey::DeviceInode(identity) => serde_json::to_vec(&(root, identity)),
+    }
+    .map_err(|_| UNAVAILABLE)?;
+    Ok(format!("{:x}", Sha256::digest(key_data)))
+}
+
+pub(crate) fn local_folder_key(root: &Path) -> Result<String, String> {
+    let (dir, identity) = Repository::open_directory(root, None)?;
+    folder_key(root, &ProjectFolderIdentity::from_directory(&dir, identity))
+}
+
 impl Project {
     #[cfg(target_os = "macos")]
     pub(super) fn key(&self) -> &str {
@@ -646,19 +704,12 @@ impl Project {
                 Err(_) => (GitState::Unavailable, GitHead::default()),
             },
         };
-        let key_data = match folder.stable_key() {
-            StableFolderKey::VolumeInode(volume_uuid, inode) => {
-                serde_json::to_vec(&(&root, volume_uuid, inode))
-            }
-            StableFolderKey::DeviceInode(identity) => serde_json::to_vec(&(&root, identity)),
-        }
-        .map_err(|_| UNAVAILABLE)?;
         let language_root = if cfg!(feature = "mac-app-store") {
             None
         } else {
             root.canonicalize().ok().map(normalize_local_path)
         };
-        let key = format!("{:x}", Sha256::digest(key_data));
+        let key = folder_key(&root, &folder)?;
         let info = ProjectInfo {
             id: Uuid::new_v4(),
             saved_project_id: None,
@@ -1344,6 +1395,11 @@ pub(super) fn open_git(directory: &Repository, root: &Path) -> Result<git2::Repo
         return Err(UNAVAILABLE.into());
     }
     Ok(repo)
+}
+
+pub(crate) fn open_agent_checkout(root: &Path) -> Result<git2::Repository, String> {
+    let (directory, _) = Repository::open_directory(root, None)?;
+    open_git(&directory, root)
 }
 
 type ChangeMap = BTreeMap<String, Change>;
@@ -2061,6 +2117,42 @@ pub(crate) async fn choose_code_review_project(
     project.resume_language_services(&app);
     project.start_watcher(&app);
     Ok(Some(project.info.clone()))
+}
+
+/// Register only the managed checkout returned by the user's create-and-authorize action.
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) async fn register_created_task_checkout(
+    app: AppHandle,
+    current: Arc<Project>,
+    path: PathBuf,
+) -> Result<(), String> {
+    with_project_catalog(app, move |_, file, mut catalog| {
+        register_task_checkout(&current, path, &mut catalog)?;
+        catalog.save(file)
+    })
+    .await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn register_task_checkout(
+    current: &Project,
+    path: PathBuf,
+    catalog: &mut ProjectCatalog,
+) -> Result<(), String> {
+    let repo = open_git(&current.directory()?, &current.root)?;
+    let candidate = Project::open(path)?;
+    let linked = open_git(&candidate.directory()?, &candidate.root)?;
+    if !linked.is_worktree()
+        || linked.commondir().canonicalize().map_err(|_| UNAVAILABLE)?
+            != repo.commondir().canonicalize().map_err(|_| UNAVAILABLE)?
+        || !review_worktrees(&repo)
+            .iter()
+            .any(|tree| Path::new(&tree.path) == candidate.root)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    catalog.register(&candidate.root, &candidate.folder, &current.info.key, None)?;
+    Ok(())
 }
 
 async fn with_project_catalog<T: Send + 'static>(
@@ -2985,6 +3077,72 @@ pub(crate) async fn read_code_definition_source(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn creating_a_task_authorizes_only_the_new_linked_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let linked = dir.path().join("B");
+        let other = dir.path().join("other");
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("base.txt"), "base").unwrap();
+        commit(&repo, &["base.txt"]);
+        repo.worktree("B", &linked, None).unwrap();
+        git2::Repository::clone(main.to_str().unwrap(), &other).unwrap();
+        let current = Project::open(main.canonicalize().unwrap()).unwrap();
+        let mut catalog = ProjectCatalog::default();
+        register_task_checkout(&current, linked.canonicalize().unwrap(), &mut catalog).unwrap();
+        assert!(
+            register_task_checkout(&current, other.canonicalize().unwrap(), &mut catalog).is_err()
+        );
+        assert_eq!(catalog.roots(), vec![linked.canonicalize().unwrap()]);
+        assert_eq!(current.root, main.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn discoverable_external_worktrees_require_separate_registered_execution_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let authorized = root.path().join("one");
+        let pending = root.path().join("two");
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("base.txt"), "base").unwrap();
+        commit(&repo, &["base.txt"]);
+        for (branch, path) in [("one", &authorized), ("two", &pending)] {
+            repo.worktree(branch, path, None).unwrap();
+            fs::create_dir_all(path.join("apps/frontend")).unwrap();
+        }
+        let scope = crate::commands::local_agent_sessions::project_scope(&main).unwrap();
+        let child = |root: &Path| root.join("apps/frontend");
+        assert!(scope.match_cwd(&child(&authorized)).is_some());
+        assert!(scope.match_cwd(&child(&pending)).is_some());
+        let mut catalog = ProjectCatalog::default();
+        let register = |catalog: &mut ProjectCatalog, path: &Path| {
+            let project = Project::open(path.canonicalize().unwrap()).unwrap();
+            catalog
+                .register(&project.root, &project.folder, &project.info.repo_key, None)
+                .unwrap();
+        };
+        register(&mut catalog, &main);
+        register(&mut catalog, &authorized);
+        assert!(match_registered_directory(&child(&authorized), &catalog.roots()).is_some());
+        assert!(match_registered_directory(&child(&pending), &catalog.roots()).is_none());
+        register(&mut catalog, &pending);
+        assert!(match_registered_directory(&child(&pending), &catalog.roots()).is_some());
+    }
+
+    #[test]
+    fn canonical_local_drive_prefix_is_distinct_from_network_and_device_namespaces() {
+        assert_eq!(local_workspace_path(r"\\?\C:\repo"), cfg!(windows));
+        for path in [
+            r"\\server\share",
+            r"\\?\UNC\server\repo",
+            r"\\.\pipe\example",
+            "//server/share",
+        ] {
+            assert!(!local_workspace_path(path));
+        }
+    }
 
     #[test]
     fn resolves_only_files_within_the_active_review_root() {

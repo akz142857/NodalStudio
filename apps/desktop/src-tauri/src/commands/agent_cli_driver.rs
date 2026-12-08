@@ -111,6 +111,72 @@ impl AgentCliState {
     }
 }
 
+// A resumed conversation has one writer across chat, delegation and embedded PTYs.
+// The PTY exit callback owns its guard even while the frontend is hidden.
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Debug)]
+pub(crate) struct SessionWriter(SessionWriterKey);
+
+#[cfg(not(feature = "mac-app-store"))]
+type SessionWriterKey = (AgentNativeToolKind, String, String);
+
+#[cfg(not(feature = "mac-app-store"))]
+fn session_writers() -> &'static Mutex<std::collections::HashSet<SessionWriterKey>> {
+    static WRITERS: std::sync::OnceLock<Mutex<std::collections::HashSet<SessionWriterKey>>> =
+        std::sync::OnceLock::new();
+    WRITERS.get_or_init(Mutex::default)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn engine_name(tool: AgentNativeToolKind) -> &'static str {
+    match tool {
+        AgentNativeToolKind::Codex => "codex",
+        AgentNativeToolKind::ClaudeCode => "claude_code",
+        AgentNativeToolKind::Antigravity => "antigravity",
+        AgentNativeToolKind::Opencode => "opencode",
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl SessionWriter {
+    pub(crate) fn acquire_local(tool: AgentNativeToolKind, id: &str) -> Result<Self, String> {
+        Self::acquire(tool, &format!("#local/{id}"))
+    }
+    pub(crate) fn acquire(tool: AgentNativeToolKind, id: &str) -> Result<Self, String> {
+        let profile = super::local_agent_sessions::engine_profile(engine_name(tool));
+        Self::acquire_for_profile(tool, &profile, id)
+    }
+
+    pub(crate) fn acquire_for_profile(
+        tool: AgentNativeToolKind,
+        profile: &str,
+        id: &str,
+    ) -> Result<Self, String> {
+        let key = (tool, profile.to_owned(), id.to_owned());
+        if !session_writers()
+            .lock()
+            .map_err(|_| "Session registry unavailable")?
+            .insert(key.clone())
+        {
+            return Err("session_busy::This conversation already has an active writer.".into());
+        }
+        Ok(Self(key))
+    }
+
+    fn provider_id(&self) -> &str {
+        &self.0.2
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl Drop for SessionWriter {
+    fn drop(&mut self) {
+        if let Ok(mut writers) = session_writers().lock() {
+            writers.remove(&self.0);
+        }
+    }
+}
+
 #[cfg(not(feature = "mac-app-store"))]
 struct ActiveTurnGuard {
     active: Arc<Mutex<HashMap<String, ActiveCliEntry>>>,
@@ -164,6 +230,10 @@ pub(crate) struct RunAgentCliTurnInput {
     pub worktree_path: String,
     pub prompt: String,
     pub provider_session_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    pub native_session: Option<NativeSessionExecution>,
+    #[cfg(not(feature = "mac-app-store"))]
+    pub local_session_id: Option<String>,
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -198,6 +268,58 @@ pub(crate) struct RunAgentCliTurnInput {
     pub browser_repo_key: Option<String>,
     #[serde(default)]
     pub browser_binary_path: Option<String>,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeSessionExecution {
+    pub project_path: String,
+    pub local_session_id: String,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl NativeSessionExecution {
+    pub(crate) async fn validate(
+        &self,
+        app: &AppHandle,
+        tool: AgentNativeToolKind,
+        cwd: &str,
+        id: Option<&str>,
+    ) -> Result<String, String> {
+        let row = super::local_agent_sessions::validate_execution(
+            app,
+            &self.project_path,
+            &self.local_session_id,
+        )
+        .await?;
+        if row.engine != engine_name(tool)
+            || row.provider_session_id.as_deref() != id
+            || row.cwd.as_deref() != Some(cwd)
+        {
+            return Err(
+                "session_mismatch::The launch target differs from the selected conversation."
+                    .into(),
+            );
+        }
+        if row.source == "codex" {
+            let target = super::native_codex_reader::CodexSessionTarget {
+                provider_session_id: row.provider_session_id.ok_or("Missing native thread ID")?,
+                profile: row.profile.clone(),
+                cwd: cwd.to_owned(),
+                worktree_path: row.worktree_path.ok_or("Missing worktree")?,
+            };
+            super::native_codex_reader::validate_for_execution(
+                app,
+                &app.state::<crate::code_view::review::ReviewState>(),
+                &app.state::<AppState>(),
+                &self.project_path,
+                &target,
+            )
+            .await?;
+        }
+        Ok(row.profile)
+    }
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -377,7 +499,8 @@ pub(crate) fn normalize_cli_sandbox(raw: Option<&str>) -> Result<Option<&'static
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub(crate) struct CliRuntimeLaunchOptions {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -459,6 +582,62 @@ pub(crate) fn supports_enforced_read_only(tool: AgentNativeToolKind) -> bool {
         tool,
         AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
     )
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn codex_runtime_overrides(
+    model: Option<&str>,
+    effort: Option<&str>,
+    sandbox: Option<&str>,
+    fast: bool,
+    read_only: bool,
+) -> Vec<String> {
+    let mut overrides = Vec::new();
+    if let Some(model) = model {
+        overrides.push(format!("model=\"{model}\""));
+    }
+    if let Some(effort) = effort {
+        let effort = if effort == "max" { "xhigh" } else { effort };
+        overrides.push(format!("model_reasoning_effort=\"{effort}\""));
+    }
+    if fast {
+        overrides.push("service_tier=\"fast\"".into());
+    }
+    let sandbox = if read_only {
+        Some("plan_readonly")
+    } else {
+        sandbox
+    };
+    if let Some(sandbox) = sandbox {
+        let mode = match sandbox {
+            "plan_readonly" => "read-only",
+            "full_access" => "danger-full-access",
+            _ => "workspace-write",
+        };
+        overrides.push(format!("sandbox_mode=\"{mode}\""));
+    }
+    overrides
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn codex_interactive_resume_args(
+    provider_id: &str,
+    runtime: &CliRuntimeLaunchOptions,
+) -> Result<Vec<String>, String> {
+    let id = validate_provider_session_id(provider_id)?;
+    let model = runtime
+        .model
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .map(validate_cli_model_id)
+        .transpose()?;
+    let effort = normalize_reasoning_effort(runtime.reasoning_effort.as_deref())?;
+    let sandbox = normalize_cli_sandbox(runtime.cli_sandbox.as_deref())?;
+    let mut args = vec!["resume".into(), id.into()];
+    for setting in codex_runtime_overrides(model, effort, sandbox, runtime.fast_mode, false) {
+        args.extend(["-c".into(), setting]);
+    }
+    Ok(args)
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -573,27 +752,13 @@ pub(crate) fn prepare_cli_launch(
         }
         AgentNativeToolKind::Codex => {
             args.push("exec".into());
-            let mut codex_overrides: Vec<String> = Vec::new();
-            if let Some(model) = validated_model {
-                codex_overrides.push(format!("model=\"{model}\""));
-            }
-            if let Some(effort) = validated_effort {
-                let codex_effort = if effort == "max" { "xhigh" } else { effort };
-                codex_overrides.push(format!("model_reasoning_effort=\"{codex_effort}\""));
-            }
-            if extras.runtime.fast_mode {
-                codex_overrides.push("service_tier=\"fast\"".into());
-            }
-            if extras.read_only {
-                codex_overrides.push("sandbox_mode=\"read-only\"".into());
-            } else if let Some(sandbox) = validated_sandbox {
-                let mapped = match sandbox {
-                    "plan_readonly" => "read-only",
-                    "full_access" => "danger-full-access",
-                    _ => "workspace-write",
-                };
-                codex_overrides.push(format!("sandbox_mode=\"{mapped}\""));
-            }
+            let mut codex_overrides = codex_runtime_overrides(
+                validated_model,
+                validated_effort,
+                validated_sandbox,
+                extras.runtime.fast_mode,
+                extras.read_only,
+            );
             for mcp in &extras.mcp_endpoints {
                 let env_key = if mcp.server_name == "nodal_orchestrator" {
                     "NODAL_MCP_TOKEN".to_string()
@@ -1242,6 +1407,7 @@ pub(crate) async fn execute_cli_turn_internal(
     worktree_path: String,
     prompt: String,
     provider_session_id: Option<String>,
+    verified_profile: Option<String>,
     sandbox_mode: Option<String>,
     runtime: CliRuntimeLaunchOptions,
     mcp_endpoints: Vec<ScopedMcpEndpoint>,
@@ -1299,7 +1465,16 @@ pub(crate) async fn execute_cli_turn_internal(
         ));
     };
 
+    let profile = verified_profile
+        .unwrap_or_else(|| super::local_agent_sessions::engine_profile(engine_name(tool)));
+    let mut session_writer = provider_session_id
+        .as_deref()
+        .map(|id| SessionWriter::acquire_for_profile(tool, &profile, id))
+        .transpose()?;
     let mut cmd = tokio::process::Command::new(&binary);
+    if tool == AgentNativeToolKind::Codex {
+        cmd.env("CODEX_HOME", &profile);
+    }
     for (key, _) in std::env::vars_os() {
         if let Some(name) = key.to_str()
             && crate::terminal::shell::is_leaked_launcher_env_key(name)
@@ -1419,6 +1594,9 @@ pub(crate) async fn execute_cli_turn_internal(
                                 continue;
                             }
                             if let Some(ref sid) = ev.provider_session_id {
+                                if session_writer.as_ref().is_none_or(|writer| writer.provider_id() != sid) {
+                                    session_writer = Some(SessionWriter::acquire_for_profile(tool, &profile, sid)?);
+                                }
                                 latest_session_id = Some(sid.clone());
                             }
                             if ev.kind == "delta" && let Some(ref txt) = ev.text {
@@ -1561,6 +1739,25 @@ pub(crate) async fn run_agent_cli_turn(
         let lifecycle = orchestrator_state.turn_lifecycle().await;
         let browser_bridge = browser_state.inner().clone();
         let run = async {
+            let _local_writer = input
+                .local_session_id
+                .as_deref()
+                .map(|id| SessionWriter::acquire_local(input.tool, id))
+                .transpose()?;
+            let profile = if let Some(target) = input.native_session {
+                Some(
+                    target
+                        .validate(
+                            &app,
+                            input.tool,
+                            &input.worktree_path,
+                            input.provider_session_id.as_deref(),
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
             let mut effective_prompt = input.prompt;
             let mut effective_sandbox = input.sandbox_mode;
             let mut mcp_endpoints: Vec<ScopedMcpEndpoint> = Vec::new();
@@ -1657,6 +1854,7 @@ pub(crate) async fn run_agent_cli_turn(
                 input.worktree_path,
                 effective_prompt,
                 input.provider_session_id,
+                profile,
                 effective_sandbox,
                 CliRuntimeLaunchOptions {
                     model: input.model,
@@ -2049,6 +2247,24 @@ pub(crate) async fn read_agent_preview_image(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn session_writer_rejects_a_second_owner_until_exit() {
+        use super::{
+            AgentNativeToolKind::{ClaudeCode, Codex},
+            SessionWriter,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let terminal = SessionWriter::acquire(Codex, &id).unwrap();
+        assert!(SessionWriter::acquire(Codex, &id).is_err());
+        let pending = SessionWriter::acquire_local(Codex, &id).unwrap();
+        assert!(SessionWriter::acquire_local(Codex, &id).is_err());
+        assert!(SessionWriter::acquire(ClaudeCode, &id).is_ok());
+        drop(terminal);
+        assert!(SessionWriter::acquire(Codex, &id).is_ok());
+        drop(pending);
+        assert!(SessionWriter::acquire_local(Codex, &id).is_ok());
+    }
     use super::*;
 
     #[test]
@@ -2775,6 +2991,7 @@ mod tests {
     #[test]
     fn lead_prompt_includes_no_parrot_anti_phantom_and_untrusted_data_rules() {
         let cfg = OrchestratorTurnConfig {
+            task_id: None,
             repo_key: "repo_1".into(),
             lead_session_id: "lead".into(),
             lead_role_id: "lead".into(),

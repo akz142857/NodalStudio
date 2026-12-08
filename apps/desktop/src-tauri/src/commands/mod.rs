@@ -13,6 +13,8 @@ pub(crate) mod cloud;
 pub(crate) mod credentials;
 pub(crate) mod git_merge;
 pub(crate) mod git_workspace;
+pub(crate) mod local_agent_sessions;
+pub(crate) mod native_codex_reader;
 pub(crate) mod query;
 pub(crate) mod relationships;
 pub(crate) mod search_aliases;

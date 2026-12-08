@@ -2017,8 +2017,12 @@ export function App() {
     });
     openCodeReview();
   }
-  function handleOpenActiveTaskChanges() {
-    requestExternalTaskModal("changes");
+  function handleOpenActiveTaskChanges(task: AgentTaskRecord) {
+    if (task.deviceWorktreePath) {
+      openManagedWorktreeChanges(task.deviceWorktreePath, "local");
+      return;
+    }
+    requestExternalTaskModal("changes", task);
   }
   function openTerminal() {
     if (!hasTerminalWorkspace) return;
@@ -3195,6 +3199,7 @@ export function App() {
             <LocalAdaptationEnabled.Provider value={liveAdaptation}>
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <AgentsWorkspace
+                nativeSessionsEnabled={runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore"}
                 codeReview={platform.codeReview}
                 terminal={hasTerminalWorkspace ? platform.terminal : undefined}
                 terminalSettings={settings.app.terminal}

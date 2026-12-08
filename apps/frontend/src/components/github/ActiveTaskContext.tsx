@@ -14,7 +14,7 @@ import {
   listAgentTasks,
   saveAgentTask,
 } from "../code-view/agents/agent-storage";
-import type { AgentTaskEvidenceBundle, AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentTaskEvidenceBundle, AgentTaskRecord, TaskSchemaComparison } from "../code-view/agents/agent-types";
 
 const STORAGE_PREFIX = "nodalstudio:github:active-task:";
 const DISMISSED_SENTINEL = "__dismissed__";
@@ -24,7 +24,8 @@ export interface ActiveTaskContextValue {
   activeTask: AgentTaskRecord | null;
   setActiveTaskId: (id: string | null) => void;
   selectTask: (task: AgentTaskRecord) => void;
-  attachModelEvidence: (markdown: string, summaryLabel?: string) => Promise<void>;
+  attachModelEvidence: (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison) => Promise<void>;
+  compareSnapshotSelection: (sourceId: string, before: string, after: string) => Promise<void>;
   updateActiveTask: (patch: Partial<AgentTaskRecord>) => Promise<void>;
   dismissActiveTask: () => void;
   openTaskBrief: (task?: AgentTaskRecord) => void;
@@ -39,7 +40,7 @@ export interface ActiveTaskContextValue {
 export interface ActiveTaskProviderProps {
   repoKey?: string;
   onOpenTaskBrief?: (task: AgentTaskRecord) => void;
-  onOpenCodeChanges?: () => void;
+  onOpenCodeChanges?: (task: AgentTaskRecord) => void;
   onOpenDraftPr?: (task: AgentTaskRecord) => void;
   onOpenReviewSummary?: (task: AgentTaskRecord) => void;
   onCleanWorktree?: (task: AgentTaskRecord) => void;
@@ -53,6 +54,7 @@ const NOOP_CONTEXT: ActiveTaskContextValue = {
   setActiveTaskId: () => undefined,
   selectTask: () => undefined,
   attachModelEvidence: () => Promise.resolve(),
+  compareSnapshotSelection: () => Promise.resolve(),
   updateActiveTask: () => Promise.resolve(),
   dismissActiveTask: () => undefined,
   openTaskBrief: () => undefined,
@@ -119,6 +121,7 @@ export function ActiveTaskProvider({
     value: string | null;
   } | null>(null);
   const loadSeqRef = useRef(0);
+  const linkedSelection = useRef<{ project: string; taskScope: string; id: string } | null>(null);
   const taskQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
 
   useEffect(() => {
@@ -130,6 +133,11 @@ export function ActiveTaskProvider({
       const seq = ++loadSeqRef.current;
       try {
         const list = await listAgentTasks(repoKey);
+        const linked = linkedSelection.current;
+        if (linked?.project === repoKey && !list.some(task => task.id === linked.id)) {
+          const task = (await listAgentTasks(linked.taskScope)).find(item => item.id === linked.id);
+          if (task) list.push(task);
+        }
         if (active && seq === loadSeqRef.current) setLoadedTasks({ repoKey, items: list });
       } catch {
         if (active && seq === loadSeqRef.current) setLoadedTasks({ repoKey, items: [] });
@@ -160,12 +168,14 @@ export function ActiveTaskProvider({
     if (storedSelection) {
       const matched = tasks.find((task) => task.id === storedSelection);
       if (matched && matched.stage !== "done") return matched;
+      if (!matched && selectionOverride?.repoKey === repoKey) return null;
     }
     return findAutoSelectedTask(tasks);
-  }, [storedSelection, tasks]);
+  }, [repoKey, selectionOverride, storedSelection, tasks]);
 
   const setActiveTaskId = useCallback(
     (id: string | null) => {
+      if (linkedSelection.current?.id !== id || linkedSelection.current?.project !== repoKey) linkedSelection.current = null;
       const next = id === null ? DISMISSED_SENTINEL : id;
       setSelectionOverride({ repoKey, value: next });
       writeStoredSelection(repoKey, id);
@@ -176,6 +186,8 @@ export function ActiveTaskProvider({
   const selectTask = useCallback(
     (task: AgentTaskRecord) => {
       const effectiveRepoKey = repoKey ?? task.repoKey;
+      linkedSelection.current = effectiveRepoKey !== task.repoKey
+        ? { project: effectiveRepoKey, taskScope: task.repoKey, id: task.id } : null;
       setSelectionOverride({ repoKey: effectiveRepoKey, value: task.id });
       writeStoredSelection(effectiveRepoKey, task.id);
       if (effectiveRepoKey) {
@@ -194,6 +206,7 @@ export function ActiveTaskProvider({
   );
 
   const dismissActiveTask = useCallback(() => {
+    linkedSelection.current = null;
     setSelectionOverride({ repoKey, value: DISMISSED_SENTINEL });
     writeStoredSelection(repoKey, null);
   }, [repoKey]);
@@ -220,7 +233,8 @@ export function ActiveTaskProvider({
           loadSeqRef.current += 1;
           await saveAgentTask(updated);
           setLoadedTasks((prev) => {
-            if (prev.repoKey !== updated.repoKey) return prev;
+            const linked = linkedSelection.current;
+            if (prev.repoKey !== updated.repoKey && !(linked?.project === prev.repoKey && linked.id === updated.id && linked.taskScope === updated.repoKey)) return prev;
             const exists = prev.items.some((item) => item.id === updated.id);
             return {
               repoKey: prev.repoKey,
@@ -261,11 +275,12 @@ export function ActiveTaskProvider({
   );
 
   const attachModelEvidence = useCallback(
-    async (markdown: string, summaryLabel?: string) => {
+    async (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison) => {
       if (!activeTask) return;
       await enqueueTaskMutation(activeTask, (latest) => {
         const nextEvidence: AgentTaskEvidenceBundle = {
           ...latest.attachedEvidence,
+          schemaComparison: comparison ?? null,
           modelMigrationMarkdown: markdown,
           modelSummaryLabel: summaryLabel ?? latest.attachedEvidence?.modelSummaryLabel ?? null,
           modelAttachedAt: new Date().toISOString(),
@@ -279,6 +294,21 @@ export function ActiveTaskProvider({
     [activeTask, enqueueTaskMutation],
   );
 
+  const compareSnapshotSelection = useCallback(async (sourceId: string, before: string, after: string) => {
+    if (!activeTask) return;
+    const recorded = activeTask.attachedEvidence?.schemaComparison;
+    if (!recorded || recorded.sourceId !== sourceId || recorded.selectionChanged
+      || (recorded.beforeId === before && recorded.afterId === after)) return;
+    await enqueueTaskMutation(activeTask, (latest) => {
+      const comparison = latest.attachedEvidence?.schemaComparison;
+      if (!comparison || comparison.sourceId !== sourceId
+        || (comparison.beforeId === before && comparison.afterId === after)) return latest;
+      return { ...latest, attachedEvidence: {
+        ...latest.attachedEvidence, schemaComparison: { ...comparison, selectionChanged: true },
+      } };
+    });
+  }, [activeTask, enqueueTaskMutation]);
+
   const openTaskBrief = useCallback(
     (task?: AgentTaskRecord) => {
       const target = task ?? activeTask;
@@ -288,8 +318,8 @@ export function ActiveTaskProvider({
   );
 
   const openCodeChanges = useCallback(() => {
-    onOpenCodeChanges?.();
-  }, [onOpenCodeChanges]);
+    if (activeTask) onOpenCodeChanges?.(activeTask);
+  }, [activeTask, onOpenCodeChanges]);
 
   const openDraftPr = useCallback(
     (task?: AgentTaskRecord) => {
@@ -337,6 +367,7 @@ export function ActiveTaskProvider({
       setActiveTaskId,
       selectTask,
       attachModelEvidence,
+      compareSnapshotSelection,
       updateActiveTask,
       dismissActiveTask,
       openTaskBrief,
@@ -353,6 +384,7 @@ export function ActiveTaskProvider({
       setActiveTaskId,
       selectTask,
       attachModelEvidence,
+      compareSnapshotSelection,
       updateActiveTask,
       dismissActiveTask,
       openTaskBrief,

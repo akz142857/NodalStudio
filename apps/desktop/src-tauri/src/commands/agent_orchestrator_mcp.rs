@@ -167,6 +167,8 @@ pub(crate) struct OrchestratorRosterMember {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OrchestratorTurnConfig {
     pub repo_key: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub lead_session_id: String,
     pub lead_role_id: String,
     pub lead_label: String,
@@ -252,6 +254,8 @@ pub(crate) struct OrchestratorPlanStep {
 pub(crate) struct OrchestratorPlan {
     pub id: String,
     pub repo_key: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub worktree_path: String,
     #[serde(default)]
@@ -378,6 +382,8 @@ pub(crate) struct ScopedMcpEndpoint {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentOrchestratorEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     context_id: String,
     repo_key: String,
     worktree_path: String,
@@ -425,6 +431,8 @@ struct AgentOrchestratorEvent {
     contract_violation: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     violation_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     before_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2432,6 +2440,7 @@ fn make_event_from_meta(
     kind: &str,
 ) -> AgentOrchestratorEvent {
     AgentOrchestratorEvent {
+        task_id: None,
         context_id,
         repo_key,
         worktree_path,
@@ -2458,6 +2467,7 @@ fn make_event_from_meta(
         cross_engine: None,
         contract_violation: None,
         violation_reason: None,
+        head_commit: None,
         before_fingerprint: None,
         after_fingerprint: None,
         dirty_files_delta: None,
@@ -2472,13 +2482,15 @@ fn make_event_from_meta(
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 fn base_event(ctx: &OrchestratorContext, kind: &str) -> AgentOrchestratorEvent {
-    make_event_from_meta(
+    let mut event = make_event_from_meta(
         ctx.context_id.clone(),
         ctx.config.repo_key.clone(),
         ctx.worktree_path.clone(),
         ctx.config.lead_session_id.clone(),
         kind,
-    )
+    );
+    event.task_id.clone_from(&ctx.config.task_id);
+    event
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -2836,10 +2848,12 @@ async fn handle_tool_plan_upsert(
     let prev = if let Some(ref pid) = existing_plan {
         let found = ensure_plan_loaded_from_store(state, pid).await;
         if let Some(ref p) = found
-            && (p.repo_key != ctx.config.repo_key || p.worktree_path != ctx.worktree_path)
+            && (p.repo_key != ctx.config.repo_key
+                || p.worktree_path != ctx.worktree_path
+                || p.task_id != ctx.config.task_id)
         {
             return Err(format!(
-                "Plan '{pid}' belongs to a different repository or worktree and cannot be updated from this context."
+                "Plan '{pid}' belongs to a different repository or worktree, or a different task and cannot be updated from this context."
             ));
         }
         found
@@ -3018,6 +3032,7 @@ async fn handle_tool_plan_upsert(
 
     let mut plan = OrchestratorPlan {
         id: plan_id.clone(),
+        task_id: ctx.config.task_id.clone(),
         repo_key: ctx.config.repo_key.clone(),
         worktree_path: ctx.worktree_path.clone(),
         version: next_version,
@@ -3353,9 +3368,12 @@ fn validate_step_dispatch_against_plan(
     let plan = plans
         .get(pid)
         .ok_or_else(|| format!("Plan '{pid}' not found."))?;
-    if plan.repo_key != ctx.config.repo_key || plan.worktree_path != ctx.worktree_path {
+    if plan.repo_key != ctx.config.repo_key
+        || plan.worktree_path != ctx.worktree_path
+        || plan.task_id != ctx.config.task_id
+    {
         return Err(format!(
-            "Plan '{pid}' belongs to a different repository or worktree."
+            "Plan '{pid}' belongs to a different repository or worktree, or a different task."
         ));
     }
     if !plan.approved || plan.approved_version != Some(plan.version) {
@@ -3820,6 +3838,7 @@ async fn handle_tool_step_dispatch(
     start_ev.title = Some(title.clone());
     start_ev.goal = Some(goal.clone());
     start_ev.cross_engine = Some(cross_engine);
+    start_ev.head_commit = before_fp.head_commit.clone();
     start_ev.before_fingerprint = Some(before_fp.fingerprint.clone());
     emit_orchestrator_event(state, start_ev).await;
 
@@ -3879,6 +3898,7 @@ async fn handle_tool_step_dispatch(
             ctx.worktree_path.clone(),
             specialist_prompt,
             member.provider_session_id.clone(),
+            None,
             sandbox_mode,
             CliRuntimeLaunchOptions {
                 model: member.model.clone(),
@@ -4044,6 +4064,7 @@ async fn handle_tool_step_dispatch(
     done_ev.cross_engine = Some(cross_engine);
     done_ev.contract_violation = Some(contract_violation);
     done_ev.violation_reason = violation_reason.clone();
+    done_ev.head_commit = after_fp.head_commit.clone();
     done_ev.before_fingerprint = Some(before_fp.fingerprint.clone());
     done_ev.after_fingerprint = Some(after_fp.fingerprint.clone());
     done_ev.dirty_files_delta = Some(dirty_files_delta.clone());
@@ -4289,9 +4310,12 @@ async fn handle_tool_task_verdict(
         let plan = plans
             .get_mut(&plan_id)
             .ok_or_else(|| format!("Plan '{plan_id}' not found."))?;
-        if plan.repo_key != ctx.config.repo_key || plan.worktree_path != ctx.worktree_path {
+        if plan.repo_key != ctx.config.repo_key
+            || plan.worktree_path != ctx.worktree_path
+            || plan.task_id != ctx.config.task_id
+        {
             return Err(format!(
-                "Plan '{plan_id}' belongs to a different repository or worktree."
+                "Plan '{plan_id}' belongs to a different repository or worktree, or a different task."
             ));
         }
 
@@ -5243,6 +5267,7 @@ mod tests {
     fn sample_config() -> OrchestratorTurnConfig {
         OrchestratorTurnConfig {
             repo_key: "repo_demo".into(),
+            task_id: None,
             lead_session_id: "sess_lead".into(),
             lead_role_id: "lead".into(),
             lead_label: "主智能体".into(),
@@ -6373,6 +6398,7 @@ mod tests {
             "plan_drop".into(),
             OrchestratorPlan {
                 id: "plan_drop".into(),
+                task_id: None,
                 repo_key: "repo_demo".into(),
                 worktree_path: dir.path().to_string_lossy().to_string(),
                 version: 1,
@@ -7002,7 +7028,24 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn sqlite_persistence_survives_restart_and_resume_detects_offline_drift() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("app.rs"), "fn main() {}\n").unwrap();
+        let main = dir.path().join("primary");
+        let worktree = dir.path().join("B");
+        let repo = git2::Repository::init(&main).unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let signature = git2::Signature::now("Test", "test@local.invalid").unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "baseline",
+            &repo.find_tree(tree_id).unwrap(),
+            &[],
+        )
+        .unwrap();
+        repo.worktree("B", &worktree, None).unwrap();
+        std::fs::write(worktree.join("app.rs"), "fn main() {}\n").unwrap();
+        let mut config = sample_config();
+        config.task_id = Some("migration".into());
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
 
         let state1 = AgentOrchestratorState::default();
@@ -7011,9 +7054,9 @@ mod tests {
         let (endpoint, guard) = state1
             .register_turn_context(
                 None,
-                dir.path().to_string_lossy().to_string(),
+                worktree.to_string_lossy().to_string(),
                 AgentNativeToolKind::Codex,
-                sample_config(),
+                config,
                 None,
             )
             .await
@@ -7104,8 +7147,14 @@ mod tests {
         {
             let mut plans = state1.inner.plans.write().await;
             let plan = plans.get_mut(&plan_id).unwrap();
+            assert_eq!(plan.task_id.as_deref(), Some("migration"));
+            assert_eq!(
+                plan.approved_snapshot.as_ref().unwrap().worktree_path,
+                worktree.to_string_lossy()
+            );
             plan.steps[0].state = "running".into();
-            plan.last_write_fingerprint = Some("old_fingerprint_1234".into());
+            plan.last_write_fingerprint
+                .clone_from(&plan.diff_fingerprint_at_approval);
             persist_plan(&state1.inner, plan).await;
         }
         let art = OrchestratorArtifact {
@@ -7148,9 +7197,18 @@ mod tests {
             .unwrap();
         assert_eq!(loaded_art.content, "Full persisted specialist report");
 
+        assert_eq!(loaded_plans[0].task_id.as_deref(), Some("migration"));
+        std::fs::write(
+            main.join("app.rs"),
+            "a separate edit on the primary checkout",
+        )
+        .unwrap();
+        let b_fingerprint = compute_workspace_fingerprint(&worktree.to_string_lossy()).await;
+        assert!(!plan_workspace_changed(&loaded_plans[0], &b_fingerprint));
+
         // Mutate workspace offline and prepare resume -> must detect drift & require re-approval under L2
         std::fs::write(
-            dir.path().join("app.rs"),
+            worktree.join("app.rs"),
             "fn main() { println!(\"changed\"); }\n",
         )
         .unwrap();

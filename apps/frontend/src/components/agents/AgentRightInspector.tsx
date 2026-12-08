@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type {
@@ -144,6 +144,8 @@ export interface AgentRightInspectorProps {
   id: string;
   width: number;
   activeTab?: InspectorTab;
+  taskMission?: ReactNode;
+  sessionSource?: ReactNode;
   onActiveTabChange?: (tab: InspectorTab) => void;
   snapshot?: DatabaseSnapshot;
   logicalDbName: string | null;
@@ -225,6 +227,8 @@ export function AgentRightInspector({
   id,
   width,
   activeTab: controlledTab,
+  taskMission,
+  sessionSource,
   onActiveTabChange,
   snapshot,
   logicalDbName,
@@ -500,6 +504,7 @@ export function AgentRightInspector({
       style={{ width }}
       aria-label={t("agentsWorkspace.contextDockTitle")}
     >
+      {sessionSource}
       <div
         className="agents-inspector-tabs"
         role="tablist"
@@ -551,6 +556,7 @@ export function AgentRightInspector({
       >
         {activeTab === "mission" && (
           <div className="agents-mission-stack">
+            {taskMission}
             {/* Group 1: Overview (only shown when a Mission Plan exists or the inspector is completely idle) */}
             {(activePlan || isCompletelyIdle) && (
               <section className="agents-mission-group">

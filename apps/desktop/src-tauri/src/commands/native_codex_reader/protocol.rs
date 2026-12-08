@@ -1,0 +1,413 @@
+//! Short-lived stdio client. Only initialize and the three history reads are exposed.
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+
+use super::{CodexHistoryPage, CodexPreviewItem, CodexPreviewTurn};
+use crate::commands::agent_tools::{
+    AgentNativeToolKind, resolve_native_tool_binary, resolved_shell_path_env,
+};
+
+const MAX_FRAME: u64 = 8 * 1024 * 1024;
+const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const SOURCES: [&str; 4] = ["cli", "vscode", "exec", "appServer"];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Thread {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub updated_at: i64,
+    pub created_at: Option<i64>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub preview: String,
+    pub source: Value,
+    pub status: Value,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Page<T> {
+    pub data: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Turn {
+    id: String,
+    items: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    thread: Thread,
+}
+
+pub(super) struct Reader {
+    _child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    next_id: u32,
+}
+
+impl Reader {
+    pub(super) async fn open(profile: &str) -> Result<Self, String> {
+        let binary = tokio::task::spawn_blocking(|| {
+            resolve_native_tool_binary(AgentNativeToolKind::Codex)
+        })
+        .await
+        .map_err(|_| "reader_unavailable::Could not resolve the Codex executable.")?
+        .ok_or(
+            "tool_not_found::Codex is unavailable. Previously saved summaries remain available.",
+        )?;
+        Self::open_binary(&binary, Path::new(profile)).await
+    }
+
+    async fn open_binary(binary: &Path, profile: &Path) -> Result<Self, String> {
+        if !profile.is_absolute() || !profile.is_dir() {
+            return Err(
+                "profile_unavailable::The local Codex profile directory is unavailable.".into(),
+            );
+        }
+        let mut command = std::process::Command::new(binary);
+        crate::terminal::shell::strip_leaked_launcher_env_std(&mut command);
+        if let Some(path) = resolved_shell_path_env() {
+            command.env("PATH", path);
+        }
+        command
+            .args([
+                "app-server",
+                "--listen",
+                "stdio://",
+                "-c",
+                "analytics.enabled=false",
+            ])
+            .env("CODEX_HOME", profile)
+            .current_dir(profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "reader_unavailable::Could not start the local Codex App Server.")?;
+        let mut reader = Self {
+            input: child
+                .stdin
+                .take()
+                .ok_or("reader_unavailable::Codex input is unavailable.")?,
+            output: BufReader::new(
+                child
+                    .stdout
+                    .take()
+                    .ok_or("reader_unavailable::Codex output is unavailable.")?,
+            ),
+            _child: child,
+            next_id: 0,
+        };
+        let _: Value = reader.request("initialize", json!({
+            "clientInfo": {"name":"nodal_studio","title":"Nodal Studio","version":env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi":true}
+        })).await?;
+        reader.write(&json!({"method":"initialized"})).await?;
+        Ok(reader)
+    }
+
+    async fn write(&mut self, message: &Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(message)
+            .map_err(|_| "reader_unavailable::Invalid Codex request.")?;
+        bytes.push(b'\n');
+        self.input
+            .write_all(&bytes)
+            .await
+            .map_err(|_| "reader_unavailable::Codex closed its input.".to_string())
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            self.write(&json!({"id":id, "method":method, "params":params}))
+                .await?;
+            loop {
+                let mut frame = Vec::new();
+                let len = (&mut self.output)
+                    .take(MAX_FRAME + 1)
+                    .read_until(b'\n', &mut frame)
+                    .await
+                    .map_err(|_| "reader_unavailable::Could not read Codex history.")?;
+                if len == 0 {
+                    return Err("reader_unavailable::Codex closed the local history reader.".into());
+                }
+                if len as u64 > MAX_FRAME {
+                    return Err(
+                        "preview_too_large::The Codex history page exceeds the preview size limit."
+                            .into(),
+                    );
+                }
+                let mut response: Value = serde_json::from_slice(&frame)
+                    .map_err(|_| "reader_unavailable::Invalid Codex response.")?;
+                if response.get("id").and_then(Value::as_u64) != Some(u64::from(id))
+                    || response.get("method").is_some()
+                {
+                    continue;
+                }
+                if let Some(error) = response.get("error") {
+                    if error.get("code").and_then(Value::as_i64) == Some(-32601) {
+                        return Err(format!(
+                            "reader_unsupported::Installed Codex does not provide {method}."
+                        ));
+                    }
+                    let detail = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Request rejected");
+                    return Err(format!(
+                        "reader_unavailable::Codex {method}: {}",
+                        bounded_text(detail, 320)
+                    ));
+                }
+                let result = response
+                    .get_mut("result")
+                    .ok_or("reader_unavailable::Missing Codex response result.")?
+                    .take();
+                return serde_json::from_value(result).map_err(|_| {
+                    format!("reader_unsupported::Unexpected Codex {method} response format.")
+                });
+            }
+        })
+        .await
+        .map_err(|_| format!("reader_unavailable::Codex timed out during {method}."))?
+    }
+
+    pub(super) async fn list(
+        &mut self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<Thread>, String> {
+        self.request(
+            "thread/list",
+            json!({
+                "cursor":cursor, "limit":limit, "sortKey":"updated_at", "sortDirection":"desc",
+                "modelProviders":[], "sourceKinds": SOURCES,
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn metadata(&mut self, id: &str) -> Result<Thread, String> {
+        let result: Metadata = self
+            .request("thread/read", json!({"threadId":id,"includeTurns":false}))
+            .await?;
+        Ok(result.thread)
+    }
+
+    pub(super) async fn turns(
+        &mut self,
+        id: &str,
+        cursor: Option<&str>,
+    ) -> Result<CodexHistoryPage, String> {
+        let page: Page<Turn> = self.request("thread/turns/list", json!({
+            "threadId":id, "cursor":cursor, "limit":12, "sortDirection":"desc", "itemsView":"summary",
+        })).await?;
+        let turns = page
+            .data
+            .into_iter()
+            .rev()
+            .map(|turn| CodexPreviewTurn {
+                id: turn.id,
+                items: turn.items.iter().filter_map(preview_item).collect(),
+            })
+            .collect();
+        Ok(CodexHistoryPage {
+            turns,
+            next_cursor: page.next_cursor,
+        })
+    }
+}
+
+pub(super) fn bounded_text(value: &str, limit: usize) -> String {
+    if let Some((end, _)) = value.char_indices().nth(limit) {
+        format!("{}…", &value[..end])
+    } else {
+        value.to_owned()
+    }
+}
+
+fn preview_item(item: &Value) -> Option<CodexPreviewItem> {
+    let id = item.get("id")?.as_str()?.to_owned();
+    let (role, content) = match item.get("type")?.as_str()? {
+        "agentMessage" => ("assistant", item.get("text")?.as_str()?.to_owned()),
+        "userMessage" => {
+            let content: Vec<_> = item
+                .get("content")?
+                .as_array()?
+                .iter()
+                .filter_map(|part| match part.get("type")?.as_str()? {
+                    "text" => part.get("text")?.as_str(),
+                    "image" | "localImage" => Some("[image]"),
+                    "audio" | "localAudio" => Some("[audio]"),
+                    "skill" | "mention" => part.get("name")?.as_str(),
+                    _ => None,
+                })
+                .collect();
+            ("user", content.join("\n"))
+        }
+        _ => return None,
+    };
+    Some(CodexPreviewItem {
+        id,
+        role,
+        text: bounded_text(&content, 32_768),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_message_identity_and_omits_tool_output_and_attachment_data() {
+        let item = preview_item(&json!({"type":"userMessage","id":"item-1","content":[
+            {"type":"text","text":"question"},{"type":"image","url":"data:private"},
+            {"type":"localAudio","path":"/private/location"},
+            {"type":"mention","name":"context","path":"/private/mention"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            (item.id.as_str(), item.role, item.text.as_str()),
+            ("item-1", "user", "question\n[image]\n[audio]\ncontext")
+        );
+        assert!(
+            preview_item(&json!({"type":"reasoning","id":"x","content":["private"]})).is_none()
+        );
+        assert!(
+            preview_item(&json!({"type":"commandExecution","id":"x","aggregatedOutput":"private"}))
+                .is_none()
+        );
+        assert_eq!(bounded_text("树A🌱B", 3), "树A🌱…");
+    }
+
+    fn write_fixture_thread(profile: &std::path::Path, path: &std::path::Path, session_id: &str) {
+        use std::io::Write;
+        let now = chrono::Utc::now();
+        let sessions = profile
+            .join("sessions")
+            .join(now.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&sessions).unwrap();
+        let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let file = sessions.join(format!(
+            "rollout-{}-{session_id}.jsonl",
+            now.format("%Y-%m-%dT%H-%M-%S")
+        ));
+        let mut file = std::fs::File::create(file).unwrap();
+        let mut push = |kind: &str, payload: Value| {
+            writeln!(
+                file,
+                "{}",
+                json!({"timestamp":timestamp,"type":kind,"payload":payload})
+            )
+            .unwrap();
+        };
+        push(
+            "session_meta",
+            json!({
+                "id":session_id,"timestamp":timestamp,"cwd":path,"originator":"codex_cli_rs",
+                "cli_version":"0.173.0","source":"cli","model_provider":"openai"
+            }),
+        );
+        for n in 0..15 {
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            push(
+                "event_msg",
+                json!({"type":"task_started","turn_id":turn_id,"collaboration_mode_kind":"default"}),
+            );
+            push(
+                "turn_context",
+                json!({"turn_id":turn_id,"cwd":path,"approval_policy":"never","sandbox_policy":{"type":"read-only"},"model":"test","summary":"auto"}),
+            );
+            push(
+                "event_msg",
+                json!({"type":"user_message","message":format!("user {n}"),"images":[],"local_images":[],"text_elements":[]}),
+            );
+            push(
+                "event_msg",
+                json!({"type":"agent_message","message":format!("answer {n}"),"phase":"final_answer"}),
+            );
+            push(
+                "event_msg",
+                json!({"type":"task_complete","turn_id":turn_id,"last_agent_message":format!("answer {n}")}),
+            );
+        }
+    }
+
+    /// Run explicitly with a local Codex executable. All persisted history below is synthetic.
+    #[tokio::test]
+    #[ignore = "requires a locally installed Codex supporting thread/turns/list"]
+    async fn real_codex_scopes_discovery_and_pages_chronological_history_without_a_model() {
+        use super::super::local;
+        use crate::commands::local_agent_sessions::project_scope;
+        let binary = resolve_native_tool_binary(AgentNativeToolKind::Codex).unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let profile = fixture.path().join("profile");
+        let project = fixture.path().join("project");
+        let cwd = project.join("apps/frontend");
+        let outside = fixture.path().join("project-copy");
+        for dir in [&cwd, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let foreign_id = uuid::Uuid::new_v4().to_string();
+        write_fixture_thread(&profile, &cwd, &id);
+        write_fixture_thread(&profile, &outside, &foreign_id);
+        let profile = profile.canonicalize().unwrap();
+        let profile_string = profile.to_str().unwrap();
+        let scope = project_scope(&project).unwrap();
+        let mut reader = Reader::open_binary(&binary, &profile).await.unwrap();
+        let discovered = local::discover(&mut reader, &scope, profile_string, None, 50)
+            .await
+            .unwrap();
+        assert!(discovered.next_cursor.is_none());
+        assert_eq!(discovered.sessions.len(), 1);
+        assert_eq!(discovered.sessions[0].target.provider_session_id, id);
+        assert!(
+            local::find_session(&mut reader, &scope, &foreign_id, profile_string)
+                .await
+                .is_err()
+        );
+        let summary = local::find_session(&mut reader, &scope, &id, profile_string)
+            .await
+            .unwrap();
+        local::check_target(&summary, &discovered.sessions[0].target).unwrap();
+        let latest = reader.turns(&id, None).await.unwrap();
+        let earlier = reader
+            .turns(&id, latest.next_cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!((earlier.turns.len(), latest.turns.len()), (3, 12));
+        assert!(earlier.next_cursor.is_none());
+        let again = reader.turns(&id, None).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&latest).unwrap(),
+            serde_json::to_value(&again).unwrap()
+        );
+        for (n, turn) in earlier.turns.iter().chain(&latest.turns).enumerate() {
+            assert_eq!(turn.items.len(), 2);
+            assert_eq!(turn.items[0].text, format!("user {n}"));
+            assert_eq!(turn.items[1].text, format!("answer {n}"));
+        }
+    }
+}

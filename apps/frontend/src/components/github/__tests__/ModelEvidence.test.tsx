@@ -146,7 +146,7 @@ describe("Model migration evidence completeness and error handling", () => {
       defaultOptions: { queries: { retry: false } },
     });
     const platform = {
-      getSnapshot: vi.fn().mockResolvedValue(reportSnapshot),
+      getSnapshot: vi.fn().mockImplementation((id: string) => Promise.resolve({ ...reportSnapshot, id, fingerprint: id === sampleChangeSet.beforeSnapshotId ? "before-fingerprint" : reportSnapshot.fingerprint })),
     } as unknown as NodalStudioPlatform;
 
     render(
@@ -163,6 +163,7 @@ describe("Model migration evidence completeness and error handling", () => {
     );
 
     const attachBtn = await screen.findByRole("button", { name: "Attach Migration Evidence to #55" });
+    await waitFor(() => expect(attachBtn).toBeEnabled());
     fireEvent.click(attachBtn);
 
     expect(await screen.findByText("Database migration evidence attached to task #55.")).toBeInTheDocument();

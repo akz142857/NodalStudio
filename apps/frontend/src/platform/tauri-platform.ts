@@ -13,6 +13,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DatabaseExportProgress, DatabaseExportReceipt, DatabaseExportRequest } from "./database-export";
 import { createTauriBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
 import { invoke } from "./desktop-invoke";
+import { discardLegacyAgentSnapshot } from "./local-agent-sessions";
 import type { SchemaDdlInput, SchemaDdlReceipt } from "./schema-ddl";
 import type { SaveSqliteTableInput, SqliteTableData, SqliteTableReadOptions, SqliteTableTarget } from "./sqlite-table";
 import type {
@@ -938,7 +939,9 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke("rotate_cloud_share", { input: { sourceId, shareId, expiresAt: expiresAt ?? null } });
   }
 
-  factoryReset(confirmation: string): Promise<number> {
-    return invoke<number>("factory_reset", { input: { confirmation } });
+  async factoryReset(confirmation: string): Promise<number> {
+    const affected = await invoke<number>("factory_reset", { input: { confirmation } });
+    discardLegacyAgentSnapshot();
+    return affected;
   }
 }

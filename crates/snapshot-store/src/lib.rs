@@ -21,6 +21,7 @@ pub mod change_review;
 mod code_view;
 mod import_safety;
 mod knowledge;
+pub mod local_agent_sessions;
 pub mod ontology;
 pub mod orchestrator_store;
 pub mod relationship_batches;
@@ -1193,6 +1194,11 @@ impl LocalSnapshotStore {
             "DELETE FROM sync_applied_batches",
             "DELETE FROM sync_pending_reviews",
             "DELETE FROM workspace_records",
+            "DELETE FROM local_agent_session_links",
+            "DELETE FROM local_agent_session_cursors",
+            "DELETE FROM local_agent_sessions",
+            "DELETE FROM local_agent_legacy_claims",
+            "DELETE FROM local_agent_legacy_snapshot WHERE raw_json != '{}'",
             "DELETE FROM local_orchestrator_plans",
             "DELETE FROM local_orchestrator_artifacts",
             "DELETE FROM query_history",
@@ -1209,6 +1215,10 @@ impl LocalSnapshotStore {
                 .await?
                 .rows_affected();
         }
+        // An older open window may retry staging its pre-reset WebView snapshot.
+        sqlx::query("INSERT OR IGNORE INTO local_agent_legacy_snapshot VALUES (1, '{}')")
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await?;
         Ok(affected)
     }
@@ -2674,6 +2684,7 @@ impl LocalSnapshotStore {
         self.initialize_relationship_batches().await?;
         self.initialize_sync_tables().await?;
         orchestrator_store::ensure_orchestrator_tables(&self.pool).await?;
+        local_agent_sessions::ensure_tables(&self.pool).await?;
         self.initialize_extension_tables().await?;
         self.remove_retired_project_tables().await?;
         sqlx::query(

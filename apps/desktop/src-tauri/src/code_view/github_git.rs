@@ -1305,24 +1305,34 @@ pub(crate) async fn code_review_create_managed_worktree(
     app: AppHandle,
     project_id: String,
     input: CreateManagedWorktreeInput,
+    authorize_created_checkout: Option<bool>,
     state: State<'_, ReviewState>,
 ) -> Result<ManagedWorktreeResult, String> {
-    drop(app);
     #[cfg(feature = "mac-app-store")]
     {
-        drop((project_id, input, state));
+        drop((app, project_id, input, state, authorize_created_checkout));
         Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
     }
     #[cfg(not(feature = "mac-app-store"))]
     {
         let project = resolve_active_project(&state, &project_id)?;
-        tokio::task::spawn_blocking(move || {
+        let originating_project = Arc::clone(&project);
+        let result = tokio::task::spawn_blocking(move || {
             let directory = project.directory()?;
             let repo = open_git(&directory, &project.root)?;
             create_managed_worktree_in_repo(&repo, &input)
         })
         .await
-        .map_err(|_| UNAVAILABLE.to_owned())?
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+        if authorize_created_checkout == Some(true) {
+            super::review::register_created_task_checkout(
+                app,
+                originating_project,
+                PathBuf::from(&result.path),
+            )
+            .await?;
+        }
+        Ok(result)
     }
 }
 
