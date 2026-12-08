@@ -1,4 +1,4 @@
-import { readPanelWidth, WORKSPACE_DETAIL_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
+import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -168,8 +168,6 @@ import {
   type AgentRolePreset,
 } from "./agent-presets";
 import { AgentSessionTerminal, type PendingTerminalInject } from "./AgentSessionTerminal";
-import { useNavigationReorder } from "../use-navigation-reorder";
-import { formatCommandShortcut } from "../command-shortcuts";
 import {
   compileAgentDatabaseContext,
   EMPTY_DB_CONTEXT_SELECTION,
@@ -410,7 +408,10 @@ export function AgentsWorkspace({
   const colorMode = useResolvedTheme();
   const queryClient = useQueryClient();
   const [sidebarView, setSidebarView] = useState<"projects" | "sessions">("sessions");
-  const [leftWidth, setLeftWidth] = useState(() => readPanelWidth("nodalstudio:agents:sidebar-width", WORKSPACE_DETAIL_WIDTH, 220, 420));
+  const [sidebarTransition, setSidebarTransition] = useState<"to-projects" | "to-sessions">();
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sidebarFocusFrameRef = useRef(0);
+  const [leftWidth, setLeftWidth] = useState(() => readPanelWidth("nodalstudio:agents:sidebar-width", WORKSPACE_LEFT_WIDTH, 240, 460));
   const [dockWidth, setDockWidth] = useState(() => readPanelWidth("nodalstudio:agents:dock-width", 280, 220, 480));
   const [projectFilter, setProjectFilter] = useState("");
   const projectScrollTopRef = useRef(0);
@@ -1773,6 +1774,27 @@ export function AgentsWorkspace({
   const finder = allowFinder ? codeReview?.finder : undefined;
   const finderReveal = allowFinderReveal ? codeReview?.finder : undefined;
 
+  const openProjectsView = useCallback(() => {
+    setSidebarTransition("to-projects");
+    setSidebarView("projects");
+    setSidebarOpen?.(true);
+    cancelAnimationFrame(sidebarFocusFrameRef.current);
+    sidebarFocusFrameRef.current = requestAnimationFrame(() => {
+      const target = sidebarRef.current?.querySelector<HTMLElement>("[data-code-project-filter], .code-projects-panel button");
+      target?.focus({ preventScroll: true });
+    });
+  }, [setSidebarOpen]);
+  const closeProjectsView = useCallback(() => {
+    setSidebarTransition("to-sessions");
+    setSidebarView("sessions");
+    setSidebarOpen?.(true);
+    cancelAnimationFrame(sidebarFocusFrameRef.current);
+    sidebarFocusFrameRef.current = requestAnimationFrame(() => {
+      sidebarRef.current?.querySelector<HTMLButtonElement>("[data-code-project-switcher]")?.focus({ preventScroll: true });
+    });
+  }, [setSidebarOpen]);
+  useEffect(() => () => cancelAnimationFrame(sidebarFocusFrameRef.current), []);
+
   const {
     mutate: manageProject,
     mutateAsync: manageProjectAsync,
@@ -1801,6 +1823,16 @@ export function AgentsWorkspace({
     onSuccess: async (result, input) => {
       if (result || input.kind === "remove") {
         queryClient.setQueryData(codeReviewKeys.current, result ?? null);
+        if ((input.kind === "open" || input.kind === "add") && result) {
+          if (sidebarView === "projects") {
+            setSidebarTransition("to-sessions");
+            setSidebarView("sessions");
+            cancelAnimationFrame(sidebarFocusFrameRef.current);
+            sidebarFocusFrameRef.current = requestAnimationFrame(() => {
+              sidebarRef.current?.querySelector<HTMLButtonElement>("[data-code-project-switcher]")?.focus({ preventScroll: true });
+            });
+          }
+        }
       }
       if (library) await queryClient.invalidateQueries({ queryKey: codeReviewKeys.projects });
     },
@@ -2970,12 +3002,6 @@ Task: `
     t("agentsWorkspace.starter.review"),
     t("agentsWorkspace.starter.schema"),
   ];
-  const activityItems = {
-    projects: { icon: "folder" as const, label: t("codeReview.projects.title"), count: undefined },
-    sessions: { icon: "agent" as const, label: t("agentsWorkspace.rosterTitle"), count: effectiveSessions.length > 1 ? effectiveSessions.length : undefined },
-  };
-  const activityNavigation = useNavigationReorder("agents", "vertical", ["projects", "sessions"] as const);
-
   return (
     <section
       className="agents-workspace ds-surface"
@@ -2984,45 +3010,10 @@ Task: `
       data-dock-open={contextDockOpen ? "true" : "false"}
       aria-label={t("agentsWorkspace.title")}
     >
-      {/* Left Column: Activity Rail + Active Panel (Projects / Sessions), matching Code mode */}
+      {/* Left Column: Unified Agents Sidebar with drill-down Projects library */}
       <div className="agents-workspace-left code-review ds-surface">
-        <nav className="code-review-activity" aria-label={t("agentsWorkspace.projectsTitle")} {...activityNavigation.reorderProps}>
-          {activityNavigation.order.map((id) => {
-            const item = activityItems[id];
-            const isActive = sidebarOpen && sidebarView === id;
-            return (
-              <IconButton
-                key={id}
-                data-navigation-item={id}
-                className="code-review-tool code-review-activity-button"
-                icon={item.icon}
-                iconFilled={isActive}
-                label={item.label}
-                description={t("navigation.reorderHelp", {
-                  shortcut: `${formatCommandShortcut("Alt+Shift+ArrowUp")} / ${formatCommandShortcut("Alt+Shift+ArrowDown")}`,
-                })}
-                aria-pressed={isActive}
-                aria-controls={sidebarId}
-                onClick={() => {
-                  if (isActive && setSidebarOpen) {
-                    setSidebarOpen(false);
-                  } else {
-                    setSidebarView(id);
-                    setSidebarOpen?.(true);
-                  }
-                }}
-              >
-                {item.count !== undefined && (
-                  <span className="code-review-activity-count" aria-hidden="true">
-                    {item.count > 99 ? "99+" : item.count}
-                  </span>
-                )}
-              </IconButton>
-            );
-          })}
-        </nav>
-
         <aside
+          ref={sidebarRef}
           id={sidebarId}
           className="agents-workspace-sidebar"
           style={{ width: leftWidth }}
@@ -3044,6 +3035,8 @@ Task: `
                 filter={projectFilter}
                 onFilterChange={setProjectFilter}
                 scrollTopRef={projectScrollTopRef}
+                onBack={closeProjectsView}
+                animateIn={sidebarTransition === "to-projects"}
                 onRetry={() => { void savedProjectsQuery.refetch(); }}
                 onAction={manageProject}
                 onActionAsync={manageProjectAsync}
@@ -3062,16 +3055,18 @@ Task: `
               </header>
             )
           ) : (
-            <>
+            <div className="code-review-sidebar-pane" data-transition={sidebarTransition === "to-sessions" ? "from-right" : undefined}>
               <header className="code-review-header">
                 {library ? (
                   <CodeProjectSwitcher
                     name={activeProject ? projectName : t("agentsWorkspace.selectProjectShort")}
                     currentId={activeProject?.savedProjectId ?? null}
                     projects={savedProjects}
+                    groups={savedGroups}
                     busy={projectBusy}
+                    showBack
                     onAction={manageProject}
-                    onManage={() => setSidebarView("projects")}
+                    onManage={openProjectsView}
                   />
                 ) : (
                   <h2 className="code-review-project-name">{t("agentsWorkspace.rosterTitle")}</h2>
@@ -3233,7 +3228,7 @@ Task: `
                   </ul>
                 )}
               </div>
-            </>
+            </div>
           )}
 
           {toast && (
@@ -3247,8 +3242,8 @@ Task: `
             side="left"
             expanded
             width={leftWidth}
-            minWidth={220}
-            maxWidth={420}
+            minWidth={240}
+            maxWidth={460}
             onResize={(width) => { writePanelWidth("nodalstudio:agents:sidebar-width", width); setLeftWidth(width); }}
             onToggle={() => setSidebarOpen?.(false)}
           />

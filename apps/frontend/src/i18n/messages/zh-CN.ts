@@ -3531,6 +3531,7 @@ export const zhCN = {
   "codeReview.intro": "打开本地项目，查看源码和 SQL 模型的变更。",
   "codeReview.openFolder": "打开文件夹…",
   "codeReview.projects.title": "项目",
+  "codeReview.projects.all": "所有项目",
   "codeReview.projects.add": "添加项目…",
   "codeReview.projects.manage": "管理项目…",
   "codeReview.projects.switchFromFiles": "切换项目 · {name}",

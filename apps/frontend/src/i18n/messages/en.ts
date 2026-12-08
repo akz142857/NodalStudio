@@ -3529,6 +3529,7 @@ export const en = {
   "codeReview.intro": "Open a local project to review changes to source files and SQL models.",
   "codeReview.openFolder": "Open Folder…",
   "codeReview.projects.title": "Projects",
+  "codeReview.projects.all": "All Projects",
   "codeReview.projects.add": "Add Project…",
   "codeReview.projects.manage": "Manage Projects…",
   "codeReview.projects.switchFromFiles": "Switch project · {name}",
