@@ -2692,7 +2692,6 @@ pub fn run() {
                 code_view::github_git::code_review_git_push_branch,
                 code_view::github_git::code_review_git_fetch,
                 code_view::github_git::code_review_git_pull,
-                code_view::github_git::code_review_git_commit,
                 code_view::github_git::code_review_git_switch_branch,
                 github::commands::github_list_accounts,
                 github::commands::github_detect_gh_accounts,

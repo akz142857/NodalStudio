@@ -241,62 +241,6 @@ export function CodeGitSyncBar({
   );
 }
 
-export function CodeGitCommitBox({
-  stagedCount,
-  totalCount,
-  busy,
-  onCommit,
-}: {
-  stagedCount: number;
-  totalCount: number;
-  busy: boolean;
-  onCommit: (message: string, stageAll: boolean) => Promise<boolean>;
-}) {
-  const { t, formatNumber } = useI18n();
-  const [message, setMessage] = useState("");
-  if (totalCount <= 0) return null;
-
-  const stageAll = stagedCount === 0;
-  const count = stageAll ? totalCount : stagedCount;
-  const submit = async () => {
-    const trimmed = message.trim();
-    if (!trimmed || busy) return;
-    const ok = await onCommit(trimmed, stageAll);
-    if (ok) setMessage("");
-  };
-
-  return (
-    <div className="code-git-commit-box">
-      <textarea
-        rows={2}
-        className="code-git-commit-input"
-        value={message}
-        placeholder={t("codeReview.gitSync.commitPlaceholder")}
-        aria-label={t("codeReview.gitSync.commitPlaceholder")}
-        onChange={(event) => setMessage(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (isKeyboardComposing(event.nativeEvent, event.currentTarget)) return;
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-            event.preventDefault();
-            void submit();
-          }
-        }}
-      />
-      <Button
-        size="small"
-        variant="primary"
-        className="code-git-commit-submit"
-        disabled={busy || !message.trim()}
-        onClick={() => { void submit(); }}
-      >
-        {stageAll
-          ? t("codeReview.gitSync.commitAll", { count: formatNumber(count) })
-          : t("codeReview.gitSync.commitStaged", { count: formatNumber(count) })}
-      </Button>
-    </div>
-  );
-}
-
 function CodeWorktreesSection({ worktrees, busy, onSwitch, onRevealInFinder }: {
   worktrees: CodeReviewWorktree[];
   busy: boolean;

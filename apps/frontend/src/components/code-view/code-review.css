@@ -3343,55 +3343,6 @@
   gap: 6px;
 }
 
-.code-git-commit-box {
-  display: grid;
-  flex: none;
-  gap: 6px;
-  padding: 6px;
-  border-bottom: 1px solid var(--ds-separator);
-}
-
-.code-git-commit-input {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 52px;
-  max-height: 120px;
-  padding: 6px 8px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-control);
-  background: var(--ds-surface);
-  color: var(--ds-text);
-  font: inherit;
-  font-size: var(--ds-text-control);
-  line-height: 1.45;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  overflow-x: hidden;
-  overflow-y: auto;
-  resize: none;
-}
-
-.code-git-commit-input::-webkit-scrollbar:horizontal {
-  display: none;
-  height: 0;
-}
-
-.code-git-commit-input:focus-visible {
-  outline: 2px solid var(--ds-accent);
-  outline-offset: -1px;
-}
-
-.code-git-commit-submit {
-  width: 100%;
-}
-
-.code-review .code-git-commit-submit:disabled {
-  border-color: var(--ds-separator);
-  background: var(--ds-subtle);
-  color: var(--ds-tertiary);
-  opacity: 1;
-}
-
 .code-branch-menu-section {
   display: grid;
   gap: 2px;
