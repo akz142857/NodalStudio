@@ -815,7 +815,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   const missingProject = String(actionError) === "codeReviewSavedProjectUnavailable";
   const panel = library ? <CodeProjectsPanel projects={savedProjects ?? []} groups={projects.data?.groups ?? []} currentId={project.data?.savedProjectId}
     filter={projectFilter} onFilterChange={setProjectFilter} scrollTopRef={projectScrollTopRef}
-    onBack={project.data ? closeProjectList : undefined}
+    onBack={project.data ? closeProjectList : undefined} backLabel={t("codeReview.tasks.backToFiles")}
     animateIn={explorerTransition === "to-projects"}
     finderActions={hasFinderMenu ? (id) => finderMenu({ kind: "project", id }) : undefined}
     allowPasteProjects={Boolean(finder)}

@@ -3265,6 +3265,7 @@ Task: `
                 onFilterChange={setProjectFilter}
                 scrollTopRef={projectScrollTopRef}
                 onBack={closeProjectsView}
+                backLabel={t("agentsWorkspace.backToAgents")}
                 animateIn={sidebarTransition === "to-projects"}
                 onRetry={() => { void savedProjectsQuery.refetch(); }}
                 onAction={manageProject}

@@ -128,7 +128,7 @@ export function CodeProjectSwitcher({ projects, groups = [], currentId, name, bu
 }
 
 export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy, loading, loadFailed, finderActions, allowPasteProjects, onRetry, onAction, onActionAsync,
-  filter, onFilterChange, scrollTopRef, onBack, animateIn }: {
+  filter, onFilterChange, scrollTopRef, onBack, backLabel, animateIn }: {
   projects: readonly CodeSavedProject[];
   groups: readonly CodeSavedProjectGroup[];
   currentId: string | null | undefined;
@@ -145,6 +145,7 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
   onFilterChange: (filter: string) => void;
   scrollTopRef: RefObject<number>;
   onBack?: () => void;
+  backLabel: string;
   animateIn?: boolean;
 }) {
   const { t } = useI18n();
@@ -253,7 +254,11 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
       onBack();
     }}>
     <header className="code-review-header">
-      {onBack && <h1>{t("codeReview.projects.title")}</h1>}
+      {onBack && <div className="code-review-project-nav">
+        <IconButton className="code-review-tool code-project-back-trigger" icon="chevronRight"
+          label={backLabel} floatingTooltip={backLabel} disabled={busy} onClick={onBack} />
+        <h1>{t("codeReview.projects.title")}</h1>
+      </div>}
       <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: t("codeReview.projects.title") })}>
         <IconButton className="code-review-tool" icon="add" label={addLabel} disabled={busy || loadFailed}
           onClick={() => onAction({ kind: "add" })} />

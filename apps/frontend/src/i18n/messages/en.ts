@@ -3811,6 +3811,7 @@ export const en = {
   "agentsWorkspace.copyContextOnly": "Copy Context",
   "agentsWorkspace.copiedContext": "Copied full context (prompt, database schema, and changed files). Paste with ⌘V.",
   "agentsWorkspace.selectProjectShort": "Select Project",
+  "agentsWorkspace.backToAgents": "Back to Agents",
   "agentsWorkspace.selectProjectTitle": "Select a Project to Start",
   "agentsWorkspace.selectProjectDesc": "Bind a local repository to use your installed coding agents.",
   "agentsWorkspace.noAvailableAgents": "Add an agent using an installed CLI",

@@ -1152,6 +1152,10 @@ it("merges projects into the Files rail with drill-down, Escape return, and grou
   fireEvent.keyDown(filter, { key: "Escape" });
   expect(await screen.findByRole("complementary", { name: "Project files" })).toBeVisible();
 
+  fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+  fireEvent.click(screen.getByRole("button", { name: "Back to Files" }));
+  expect(await screen.findByRole("complementary", { name: "Project files" })).toBeVisible();
+
   // Clicking the already-active project returns straight to Files without re-opening.
   fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
   fireEvent.click(await screen.findByRole("button", { name: "Alpha" }));

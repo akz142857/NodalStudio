@@ -3813,6 +3813,7 @@ export const zhCN = {
   "agentsWorkspace.copyContextOnly": "仅复制上下文",
   "agentsWorkspace.copiedContext": "已复制完整上下文（含需求、数据库结构与代码改动），切到工具后 ⌘V 即可。",
   "agentsWorkspace.selectProjectShort": "选择项目",
+  "agentsWorkspace.backToAgents": "返回智能体",
   "agentsWorkspace.selectProjectTitle": "选择一个项目开始",
   "agentsWorkspace.selectProjectDesc": "绑定本地代码仓库后，即可使用本机已安装的智能体。",
   "agentsWorkspace.noAvailableAgents": "请使用已安装的 CLI 添加智能体",

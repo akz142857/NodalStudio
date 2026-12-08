@@ -182,6 +182,28 @@ describe("AgentsWorkspace Agent Roster", () => {
     driverMocks.cliTurnListeners.length = 0;
   });
 
+  it("returns from an empty project list to the Agents sidebar with the back button", async () => {
+    renderWorkspace({ codeReview: {
+      current: async () => null,
+      choose: vi.fn(),
+      changes: vi.fn(),
+      directory: vi.fn(),
+      file: vi.fn(),
+      projects: {
+        list: async () => ({ projects: [], groups: [] }),
+        open: vi.fn(), pin: vi.fn(), relocate: vi.fn(), remove: vi.fn(), editGroups: vi.fn(),
+      },
+    } });
+    fireEvent.click(await screen.findByRole("button", { name: "All Projects" }));
+    const projects = within(await screen.findByRole("complementary", { name: "Projects" }));
+    expect(await projects.findByText("Add a local project folder.")).toBeVisible();
+    fireEvent.click(projects.getByRole("button", { name: "Back to Agents" }));
+
+    const agents = within(await screen.findByRole("complementary", { name: "Agents" }));
+    expect(agents.getByRole("tablist", { name: "Project Agent Roster" })).toBeVisible();
+    await waitFor(() => expect(agents.getByRole("button", { name: /Switch project/ })).toHaveFocus());
+  });
+
   it("creates a new agent in 1 click named after its avatar, filters by search, keeps toolbar free of handoff clutter, and mounts DB context", async () => {
     renderWorkspace();
 
