@@ -27,19 +27,44 @@ function projectLocation(project: CodeSavedProject, projects: readonly CodeSaved
   return project.path.replace(/[\\/]$/, "").replace(/[\\/][^\\/]+$/, "");
 }
 
-export function CodeProjectSwitcher({ projects, currentId, name, busy, onAction, onManage }: {
+export function CodeProjectSwitcher({ projects, groups = [], currentId, name, busy, onAction, onManage, showBack }: {
   projects: readonly CodeSavedProject[];
+  groups?: readonly CodeSavedProjectGroup[];
   currentId: string | null | undefined;
   name: string;
   busy: boolean;
   onAction: (action: ProjectAction) => void;
   onManage: () => void;
+  showBack?: boolean;
 }) {
   const { t } = useI18n();
   const [anchor, setAnchor] = useState<HTMLButtonElement>();
   const label = t("codeReview.projects.switchFromFiles", { name });
-  const ordered = [...projects.filter((project) => project.pinned), ...projects.filter((project) => !project.pinned)];
-  return <h2 className="code-review-project-name code-review-project-heading">
+  const groupMap = new Map(groups.map((group) => [group.id, group]));
+  const ordered = [
+    ...projects.filter((project) => project.pinned).map((project) => ({
+      project,
+      section: "pinned",
+      groupColor: project.groupId ? groupMap.get(project.groupId)?.color ?? null : null,
+    })),
+    ...groups.flatMap((group) =>
+      projects
+        .filter((project) => !project.pinned && project.groupId === group.id)
+        .map((project) => ({
+          project,
+          section: `group:${group.id}`,
+          groupColor: group.color ?? null,
+        })),
+    ),
+    ...projects
+      .filter((project) => !project.pinned && (!project.groupId || !groupMap.has(project.groupId)))
+      .map((project) => ({
+        project,
+        section: "saved",
+        groupColor: null as CodeProjectGroupColor | null,
+      })),
+  ];
+  const heading = <h2 className="code-review-project-name code-review-project-heading">
     <button type="button" className="code-review-project-trigger" data-code-project-switcher=""
       data-empty={currentId ? undefined : "true"}
       title={name}
@@ -52,13 +77,13 @@ export function CodeProjectSwitcher({ projects, currentId, name, busy, onAction,
           setAnchor(event.currentTarget);
         }
       }}>
-      <ActionIcon name="folder" className="code-review-project-trigger-icon" />
+      {!showBack && <ActionIcon name="folder" className="code-review-project-trigger-icon" />}
       <span>{name}</span>
       <ActionIcon name="chevronDown" className="code-review-project-trigger-caret" />
     </button>
     {anchor && <SchemaObjectMenu anchor={anchor} name={label} showName={false} align="start" className="code-review-project-menu"
       actions={[
-        ...ordered.map((project, index) => {
+        ...ordered.map(({ project, section, groupColor }, index) => {
           const location = projectLocation(project, projects);
           const isCurrent = currentId === project.id;
           return {
@@ -67,10 +92,13 @@ export function CodeProjectSwitcher({ projects, currentId, name, busy, onAction,
             description: project.path,
             checked: isCurrent,
             leading: <ActionIcon name={isCurrent ? "folderOpen" : "folder"} />,
-            trailing: isCurrent
-              ? <span className="code-project-menu-check" aria-hidden="true"><ActionIcon name="check" /></span>
+            trailing: (groupColor || isCurrent)
+              ? <span className="code-project-menu-trailing" aria-hidden="true">
+                {groupColor && <GroupColor color={groupColor} />}
+                {isCurrent && <span className="code-project-menu-check"><ActionIcon name="check" /></span>}
+              </span>
               : undefined,
-            separatorBefore: !project.pinned && ordered[index - 1]?.pinned,
+            separatorBefore: index > 0 && section !== ordered[index - 1].section,
             run: () => { if (!isCurrent) onAction({ kind: "open", id: project.id, fromFiles: true }); },
           };
         }),
@@ -90,10 +118,17 @@ export function CodeProjectSwitcher({ projects, currentId, name, busy, onAction,
         if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });
       }} />}
   </h2>;
+  if (!showBack) return heading;
+  return <div className="code-review-project-nav">
+    <IconButton className="code-review-tool code-project-back-trigger" icon="chevronLeft"
+      label={t("codeReview.projects.all")} floatingTooltip={t("codeReview.projects.all")}
+      disabled={busy} onClick={onManage} />
+    {heading}
+  </div>;
 }
 
 export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy, loading, loadFailed, finderActions, allowPasteProjects, onRetry, onAction, onActionAsync,
-  filter, onFilterChange, scrollTopRef }: {
+  filter, onFilterChange, scrollTopRef, onBack, backLabel, animateIn }: {
   projects: readonly CodeSavedProject[];
   groups: readonly CodeSavedProjectGroup[];
   currentId: string | null | undefined;
@@ -109,6 +144,9 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
   filter: string;
   onFilterChange: (filter: string) => void;
   scrollTopRef: RefObject<number>;
+  onBack?: () => void;
+  backLabel: string;
+  animateIn?: boolean;
 }) {
   const { t } = useI18n();
   const list = useRef<HTMLDivElement>(null);
@@ -164,7 +202,10 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
           const location = projectLocation(project, projects);
           return <li key={id} className="code-project-row" data-active={currentId === id || undefined}>
             <button type="button" className="code-project-open" aria-current={currentId === id ? "true" : undefined}
-              aria-haspopup="menu" aria-keyshortcuts="Shift+F10" disabled={busy} title={path} onClick={() => onAction({ kind: "open", id })}
+              aria-haspopup="menu" aria-keyshortcuts="Shift+F10" disabled={busy} title={path} onClick={() => {
+                if (onBack && currentId === id && failedId !== id) onBack();
+                else onAction({ kind: "open", id });
+              }}
               onContextMenu={(event) => { if (!busy) contextMenu.show(event, name, rowActions(project)); }}
               onKeyDown={(event) => { if (!busy && isCodeContextMenuKey(event)) contextMenu.show(event, name, rowActions(project)); }}>
               <ActionIcon name="folder" />
@@ -205,8 +246,19 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
   };
   const groupTitle = t(editing?.group ? "codeReview.projects.renameGroup" : "codeReview.projects.newGroup");
   const matchingGroup = groups.some((group) => group.name.toLocaleLowerCase().includes(query));
-  return <>
+  return <div className="code-projects-panel" data-transition={animateIn ? "from-left" : undefined}
+    onKeyDown={(event) => {
+      if (!onBack || busy || menu || editing || event.defaultPrevented || event.key !== "Escape") return;
+      if (event.target instanceof HTMLInputElement && event.target.value) return;
+      event.preventDefault();
+      onBack();
+    }}>
     <header className="code-review-header">
+      {onBack && <div className="code-review-project-nav">
+        <IconButton className="code-review-tool code-project-back-trigger" icon="chevronRight"
+          label={backLabel} floatingTooltip={backLabel} disabled={busy} onClick={onBack} />
+        <h1>{t("codeReview.projects.title")}</h1>
+      </div>}
       <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: t("codeReview.projects.title") })}>
         <IconButton className="code-review-tool" icon="add" label={addLabel} disabled={busy || loadFailed}
           onClick={() => onAction({ kind: "add" })} />
@@ -276,5 +328,5 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
         </div>
       </form>
     </ModalSurface>}
-  </>;
+  </div>;
 }

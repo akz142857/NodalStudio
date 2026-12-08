@@ -40,12 +40,6 @@
   background: var(--ds-sidebar);
 }
 
-.agents-workspace-left > .code-review-activity {
-  flex: 0 0 var(--ds-activity-width);
-  width: var(--ds-activity-width);
-  box-sizing: border-box;
-}
-
 .agents-workspace-left > .sidebar-rail,
 .agents-workspace-right > .sidebar-rail {
   flex: 0 0 1px;
@@ -57,7 +51,7 @@
 .agents-workspace-sidebar {
   display: flex;
   flex-direction: column;
-  width: calc(322px - var(--ds-activity-width));
+  width: 322px;
   min-width: 0;
   min-height: 0;
   padding: 0;

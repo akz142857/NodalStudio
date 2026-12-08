@@ -30,6 +30,7 @@
 .code-review-header { padding-inline-start: 11px; }
 .code-review-header:has(.code-worktree-switcher) { padding: 0 6px; }
 .code-review-header:has(.code-review-project-trigger) { padding-inline-start: 6px; }
+.code-review-header:has(.code-review-project-nav) { padding-inline-start: 4px; }
 .code-review-header h1 {
   flex: 1 1 auto;
   min-width: 0;
@@ -262,7 +263,43 @@
   white-space: nowrap;
 }
 
+.code-review-project-nav {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.code-review-project-nav > .icon-action { flex: none; }
+
+.code-review .code-project-back-trigger {
+  --code-tool-size: 24px;
+  color: var(--ds-secondary);
+}
+
+.code-review .code-project-back-trigger:hover:not(:disabled) {
+  color: var(--ds-text);
+}
+
 .code-review-project-heading { overflow: visible; }
+
+.code-projects-panel,
+.code-review-sidebar-pane {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.code-projects-panel[data-transition="from-left"] {
+  animation: code-explorer-from-left 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.code-review-sidebar-pane[data-transition="from-right"] {
+  animation: code-explorer-from-right 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
 .code-review .code-review-project-trigger {
   display: inline-flex;
   align-items: center;
@@ -366,6 +403,14 @@
   white-space: nowrap;
 }
 
+.code-project-menu-trailing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: 6px;
+}
+
 .code-project-menu-check {
   flex: none;
   display: inline-flex;
@@ -375,6 +420,10 @@
   height: 14px;
   margin-inline-start: 6px;
   color: var(--ds-accent);
+}
+
+.code-project-menu-trailing .code-project-menu-check {
+  margin-inline-start: 0;
 }
 
 .code-project-menu-check svg {
@@ -414,8 +463,38 @@
   }
 }
 
+@keyframes code-explorer-from-left {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes code-explorer-from-right {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+:root[data-reduce-motion="true"] :is(.schema-object-menu.code-review-project-menu, .code-projects-panel, .code-review-sidebar-pane) {
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .schema-object-menu.code-review-project-menu {
+  .schema-object-menu.code-review-project-menu,
+  .code-projects-panel,
+  .code-review-sidebar-pane {
     animation: none;
   }
 }

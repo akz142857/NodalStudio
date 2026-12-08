@@ -373,8 +373,14 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   const projects = useQuery({ queryKey: codeReviewKeys.projects, queryFn: () => library?.list() ?? Promise.resolve({ projects: [], groups: [] }),
     enabled: Boolean(library), retry: false, staleTime: Infinity });
   const [showProjects, setShowProjects] = useState(
-    rememberedWorkspace?.showProjects ?? Boolean(library && !fileOpenRequest),
+    rememberedWorkspace?.showProjects ?? false,
   );
+  const [explorerTransition, setExplorerTransition] = useState<"to-projects" | "to-files">();
+  const [returnToFilesNonce, setReturnToFilesNonce] = useState(0);
+  const updateShowProjects = useCallback((next: boolean) => {
+    setExplorerTransition(undefined);
+    setShowProjects(next);
+  }, []);
   const [changesView, setChangesView] = useState<CodeChangesView>(rememberedWorkspace?.changesView ?? "local");
   const [autoRestoreDone, setAutoRestoreDone] = useState(rememberedWorkspace?.autoRestoreDone ?? false);
   const autoRestoreInFlightRef = useRef(false);
@@ -503,15 +509,18 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       }
       if (result || input.kind === "remove") {
         const quick = input.kind === "add" && input.quickOpen;
-        const showFiles = input.kind === "open" && input.fromFiles;
+        const enterFiles = (input.kind === "open" || input.kind === "add") && !quick;
         setSearchAfterPick(quick ? result?.id : undefined);
-        setFilesAfterSwitch(showFiles ? result?.id : undefined);
+        setFilesAfterSwitch(enterFiles ? result?.id : undefined);
         setChangesView("local");
         setActivePrDiff(null);
         setUnmatchedTaskUrl(null);
         setWorktreeFocus(undefined);
         resetWorktreeSwitch();
-        if (library && !quick) setShowProjects(!showFiles);
+        if (library && (enterFiles || quick)) {
+          setExplorerTransition(enterFiles && showProjects ? "to-files" : undefined);
+          setShowProjects(false);
+        }
         client.setQueryData(codeReviewKeys.current, result ?? null);
       }
       if (library) await client.invalidateQueries({ queryKey: codeReviewKeys.projects });
@@ -671,15 +680,31 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       if (!settled) autoRestoreInFlightRef.current = false;
     };
   }, [api, autoRestoreDone, client, firstProject, library, project.data, project.isPending, projects.isError, projects.isPending, resetWorktreeSwitch, savedProjects]);
-  const openProjectList = () => {
-    setShowProjects(true);
-    setSidebarOpen(true);
-  };
   const focusProjectsFrameRef = useRef(0);
   const focusProjectsFilter = useCallback(() => {
     setSidebarOpen(true);
     cancelAnimationFrame(focusProjectsFrameRef.current);
     focusProjectsFrameRef.current = requestAnimationFrame(() => workspace.current?.querySelector<HTMLInputElement>("[data-code-project-filter]")?.focus());
+  }, [setSidebarOpen]);
+  const openProjectList = useCallback(() => {
+    setExplorerTransition(project.data ? "to-projects" : undefined);
+    setShowProjects(true);
+    setSidebarOpen(true);
+    cancelAnimationFrame(focusProjectsFrameRef.current);
+    focusProjectsFrameRef.current = requestAnimationFrame(() => {
+      const target = workspace.current?.querySelector<HTMLElement>("[data-code-project-filter], .code-projects-panel button");
+      target?.focus({ preventScroll: true });
+    });
+  }, [project.data, setSidebarOpen]);
+  const closeProjectList = useCallback(() => {
+    setExplorerTransition("to-files");
+    setReturnToFilesNonce((n) => n + 1);
+    setShowProjects(false);
+    setSidebarOpen(true);
+    cancelAnimationFrame(focusProjectsFrameRef.current);
+    focusProjectsFrameRef.current = requestAnimationFrame(() => {
+      workspace.current?.querySelector<HTMLButtonElement>("[data-code-project-switcher]")?.focus({ preventScroll: true });
+    });
   }, [setSidebarOpen]);
   useEffect(() => () => cancelAnimationFrame(focusProjectsFrameRef.current), []);
   useEffect(() => {
@@ -790,13 +815,16 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   const missingProject = String(actionError) === "codeReviewSavedProjectUnavailable";
   const panel = library ? <CodeProjectsPanel projects={savedProjects ?? []} groups={projects.data?.groups ?? []} currentId={project.data?.savedProjectId}
     filter={projectFilter} onFilterChange={setProjectFilter} scrollTopRef={projectScrollTopRef}
+    onBack={project.data ? closeProjectList : undefined} backLabel={t("codeReview.tasks.backToFiles")}
+    animateIn={explorerTransition === "to-projects"}
     finderActions={hasFinderMenu ? (id) => finderMenu({ kind: "project", id }) : undefined}
     allowPasteProjects={Boolean(finder)}
     failedId={missingProject && action?.kind === "open" ? action.id : undefined} busy={projectBusy}
     loading={projects.isPending} loadFailed={projects.isError} onRetry={() => { void projects.refetch(); }}
     onAction={manage} onActionAsync={manageAsync} /> : undefined;
   const switcher = library && project.data ? <CodeProjectSwitcher name={project.data.name} currentId={project.data.savedProjectId}
-    projects={savedProjects ?? []} busy={projectBusy} onAction={manage} onManage={openProjectList} /> : undefined;
+    projects={savedProjects ?? []} groups={projects.data?.groups ?? []} busy={projectBusy}
+    showBack onAction={manage} onManage={openProjectList} /> : undefined;
   const renderOutline = useCallback((outline?: React.ReactNode) => (
     <CodeOutlinePane layoutStore={layoutStore} outlineId={outlineId} outlineOpen={outlineOpen}>{outline}</CodeOutlinePane>
   ), [layoutStore, outlineId, outlineOpen]);
@@ -865,7 +893,8 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         finderMenu={hasFinderMenu ? finderMenu : undefined} revealInFinder={revealInFinder}
         pasteFinderFiles={finder ? (projectId, path) => runFinder({ kind: "entry", projectId, path }, "paste") : undefined}
         finderPastePreference={finder ? { checked: confirmFinderPaste, toggle: () => updateFinderPasteConfirmation(!confirmFinderPaste) } : undefined}
-        projectsPanel={panel} showProjects={showProjects} setShowProjects={setShowProjects}
+        projectsPanel={panel} showProjects={showProjects} setShowProjects={updateShowProjects}
+        animateFilesIn={explorerTransition === "to-files"} returnToFilesNonce={returnToFilesNonce}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
         activeDatabaseSourceId={activeDatabaseSourceId} codeTableLinks={codeTableLinks}
@@ -1246,7 +1275,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 }
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
-  outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects,
+  outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
   changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
@@ -1285,6 +1314,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   projectsPanel?: React.ReactNode;
   showProjects: boolean;
   setShowProjects: (open: boolean) => void;
+  animateFilesIn?: boolean;
+  returnToFilesNonce?: number;
 }) {
   const { t, formatNumber } = useI18n();
   const adaptFiles = useContext(LocalAdaptationEnabled);
@@ -1361,7 +1392,16 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const checks = useCodeReviewChecks(api, { ...project, baseline: changes.data?.git ? changes.data.git.head ?? changes.data.git.baseline : project.baseline }, eslintAvailability);
   const { run: checkRun, verify: verifyCheck, verifyAll: verifyAllChecks } = checks;
   const filesRefreshing = useIsFetching({ queryKey: codeReviewKeys.directories(project.id) }) > 0;
-  const [selectedView, setSelectedView] = useState<ProjectView>(focusWorktree ? "changes" : filesInitially ? "files" : remembered?.view ?? (canCompare ? "changes" : "files"));
+  const [selectedView, setSelectedView] = useState<ProjectView>(
+    focusWorktree ? "changes"
+      : filesInitially ? "files"
+      : remembered?.view ?? (projectsPanel || !canCompare ? "files" : "changes"),
+  );
+  const [prevReturnToFilesNonce, setPrevReturnToFilesNonce] = useState(returnToFilesNonce);
+  if (returnToFilesNonce !== prevReturnToFilesNonce) {
+    setPrevReturnToFilesNonce(returnToFilesNonce);
+    if (selectedView !== "files") setSelectedView("files");
+  }
   const projectView = (selectedView === "extensions" && !extensionsApi) || (selectedView === "changes" && !canCompare)
     || (selectedView === "search" && !canSearchContent) ? "files" : selectedView;
   const view = projectsPanel && showProjects ? "projects" : projectView;
@@ -4358,9 +4398,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     changes: t("codeReview.changesLabel"), comments: t("codeReview.commentsPanel.title"),
     extensions: t("codeReview.extensions.title"),
   };
-  const activitiesAvailable: { view: NavigatorView; icon: ActionIconName }[] = [];
-  if (projectsPanel) activitiesAvailable.push({ view: "projects", icon: "folder" });
-  activitiesAvailable.push({ view: "files", icon: "documents" });
+  const activitiesAvailable: { view: ProjectView; icon: ActionIconName }[] = [];
+  activitiesAvailable.push({ view: "files", icon: "folder" });
   if (canSearchContent) activitiesAvailable.push({ view: "search", icon: "search" });
   if (canCompare) activitiesAvailable.push({ view: "changes", icon: "git" });
   activitiesAvailable.push({ view: "tasks", icon: "taskCheck" });
@@ -4398,7 +4437,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           {...activityNavigation.reorderProps}>
           {activityNavigation.order.map((target) => {
             const { icon } = activitiesAvailable.find(({ view: item }) => item === target)!;
-            const isActive = sidebarOpen && view === target;
+            const isActive = sidebarOpen && (view === target || (target === "files" && view === "projects"));
             const count = target === "changes" && changes.data ? allScoped.length
               : target === "comments" && totalCommentsCount > 0 ? totalCommentsCount
               : target === "tasks" && tasksLiveStatus.actionableCount > 0 ? tasksLiveStatus.actionableCount
@@ -4426,6 +4465,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               ].filter(Boolean).join(" · ") || undefined}
               aria-pressed={isActive} aria-controls={sidebarId} onClick={() => {
                 if (target !== "files" || isActive) clearInlineEntry();
+                if (target === "files" && view === "projects" && sidebarOpen) {
+                  setSidebarOpen(false);
+                  return;
+                }
                 setView(target);
                 setSidebarOpen(!isActive);
               }}>
@@ -4534,7 +4577,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           : view === "search" ? <CodeContentSearch api={api} projectId={project.id} query={contentQuery}
             searchVersion={searchVersion} paused={Boolean(quickOpen)}
             onQuery={setContentQuery} onRevealInFinder={revealEntry} onHit={(path, match) => { void locateSearchHit(path, match); }} />
-          : <>
+          : <div className="code-review-sidebar-pane" data-transition={view === "files" && animateFilesIn ? "from-right" : undefined}>
           <header className="code-review-header" onContextMenu={view === "files" ? (event) => folderMenu(event, "") : undefined}
             onKeyDown={view === "files" ? (event) => { if (isCodeContextMenuKey(event)) folderMenu(event, ""); } : undefined}>
             {view === "files" && <>
@@ -4806,7 +4849,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   : <ul>{shown.map(renderChange)}</ul>}
               </>}
           </div>
-          </>}
+          </div>}
         </aside>
         {rail}
         <div className="code-review-detail" ref={detail}>

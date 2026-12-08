@@ -914,6 +914,7 @@ it("opens group colors on hover or by keyboard and supports search before openin
     file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
     searchContent: () => Promise.resolve({ files: [], limited: false }),
   });
+  fireEvent.click(await screen.findByRole("button", { name: "All Projects" }));
   const more = await screen.findByRole("button", { name: "Manage group ERP" });
   act(() => { window.dispatchEvent(new Event("nodalstudio:code-quick-open")); });
   await waitFor(() => expect(screen.getByRole("searchbox", { name: "Filter projects" })).toHaveFocus());
@@ -1004,8 +1005,19 @@ it("switches saved projects with independent tabs, positions, modes and content 
       after: { state: "text", text: source(id) }, evidence: compare ? evidence : null, indexOnly: false }),
     searchContent,
   });
-  const selectProjectPanel = () => fireEvent.click(projectNavigator().getByRole("button", { name: "Projects" }));
+  const selectProjectPanel = () => {
+    const back = screen.queryByRole("button", { name: "All Projects" });
+    if (back) {
+      fireEvent.click(back);
+      return;
+    }
+    fireEvent.click(projectNavigator().getByRole("button", { name: "Files" }));
+    fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+  };
   fireEvent.click(await screen.findByRole("button", { name: "Add Project…" }));
+  await screen.findByRole("button", { name: /Switch project .* Alpha repo/ });
+  expect(projectNavigator().queryByRole("button", { name: "Projects" })).not.toBeInTheDocument();
+  selectProjectPanel();
   expect(await screen.findByRole("button", { name: first.name })).toHaveAttribute("aria-current", "true");
   fireEvent.click(screen.getByRole("button", { name: "Manage project Alpha repo" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "Pin Project" }));
@@ -1023,7 +1035,7 @@ it("switches saved projects with independent tabs, positions, modes and content 
   expect(searchContent).toHaveBeenCalledWith("alpha-1", "Alpha");
   selectProjectPanel();
   fireEvent.click(screen.getByRole("button", { name: "Add Project…" }));
-  await waitFor(() => expect(screen.getByRole("button", { name: second.name })).toHaveAttribute("aria-current", "true"));
+  await screen.findByRole("button", { name: /Switch project .* Beta repo/ });
   await screen.findByRole("navigation", { name: "Project navigator" });
   fireEvent.click(projectNavigator().getByRole("button", { name: "Search" }));
   const betaSearch = await screen.findByRole("combobox", { name: "Project Content" });
@@ -1075,15 +1087,80 @@ it("keeps the project list in name order after an MRU reorder and restores its f
     directory: () => Promise.resolve({ entries: [], limited: false }),
     file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
   });
+  fireEvent.click(await screen.findByRole("button", { name: "All Projects" }));
   fireEvent.change(await screen.findByRole("searchbox", { name: "Filter projects" }), { target: { value: "a" } });
   fireEvent.scroll(screen.getByRole("region", { name: "Pinned" }).parentElement!, { target: { scrollTop: 96 } });
   fireEvent.click(screen.getByRole("button", { name: "Beta" }));
+  await screen.findByRole("button", { name: /Switch project .* Beta/ });
+  fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Beta" })).toHaveAttribute("aria-current", "true"));
   expect(saved[0]).toBe(second);
   expect(screen.getByRole("searchbox", { name: "Filter projects" })).toHaveValue("a");
   const pinned = screen.getByRole("region", { name: "Pinned" });
   expect(pinned.parentElement?.scrollTop).toBe(96);
   expect(within(pinned).getAllByRole("button", { name: /^(Alpha|Beta)$/ }).map((button) => button.textContent)).toEqual(["Alpha", "Beta"]);
+});
+
+it("merges projects into the Files rail with drill-down, Escape return, and grouped switcher", async () => {
+  const alpha: CodeSavedProject = { id: "alpha", name: "Alpha", path: "/workspace/Alpha", pinned: true };
+  const beta: CodeSavedProject = { id: "beta", name: "Beta", path: "/workspace/Beta", pinned: false, groupId: "core" };
+  const gamma: CodeSavedProject = { id: "gamma", name: "Gamma", path: "/workspace/Gamma", pinned: false };
+  const groups: CodeSavedProjectGroup[] = [{ id: "core", name: "Core", collapsed: false, color: "blue" }];
+  const saved = [alpha, beta, gamma];
+  const open = vi.fn((id: string) => {
+    const entry = saved.find((item) => item.id === id)!;
+    return Promise.resolve({ id: `session-${id}`, savedProjectId: id, key: id, name: entry.name, git: "folder" as const, baseline: null });
+  });
+  renderWorkspace({
+    current: () => Promise.resolve(null),
+    choose: () => Promise.resolve(null),
+    projects: {
+      list: () => Promise.resolve({ projects: saved, groups }),
+      editGroups: () => Promise.resolve(),
+      open,
+      pin: () => Promise.resolve(),
+      relocate: () => Promise.resolve(null),
+      remove: () => Promise.resolve(null),
+    },
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
+  });
+
+  const switcher = await screen.findByRole("button", { name: /Switch project .* Alpha/ });
+  expect(projectNavigator().queryByRole("button", { name: "Projects" })).not.toBeInTheDocument();
+  expect(projectNavigator().getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
+  expect(open).toHaveBeenCalledTimes(1);
+
+  // Switcher menu lists pinned, grouped (with color dot), and ungrouped projects plus Manage Projects…
+  fireEvent.click(switcher);
+  const menu = within(screen.getByRole("menu"));
+  expect(menu.getAllByRole("menuitemradio").map((item) => item.querySelector(".schema-menu-label")?.textContent)).toEqual(["Alpha", "Beta", "Gamma"]);
+  expect(menu.getByRole("menuitemradio", { name: "Beta" }).querySelector('[data-color="blue"]')).toBeInTheDocument();
+  fireEvent.click(menu.getByRole("menuitem", { name: "Manage Projects…" }));
+
+  // Drill-down keeps the single Files rail icon active and returns on Escape or clicking active project.
+  expect(await screen.findByRole("complementary", { name: "Projects" })).toBeVisible();
+  expect(projectNavigator().getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
+  // Projects header shows the clean Projects title without duplicating the active project name.
+  expect(screen.getByRole("heading", { name: "Projects" })).toBeVisible();
+  const filter = screen.getByRole("searchbox", { name: "Filter projects" });
+  fireEvent.change(filter, { target: { value: "be" } });
+  fireEvent.keyDown(filter, { key: "Escape" });
+  expect(screen.getByRole("complementary", { name: "Projects" })).toBeVisible();
+  fireEvent.change(filter, { target: { value: "" } });
+  fireEvent.keyDown(filter, { key: "Escape" });
+  expect(await screen.findByRole("complementary", { name: "Project files" })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+  fireEvent.click(screen.getByRole("button", { name: "Back to Files" }));
+  expect(await screen.findByRole("complementary", { name: "Project files" })).toBeVisible();
+
+  // Clicking the already-active project returns straight to Files without re-opening.
+  fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Alpha" }));
+  expect(await screen.findByRole("complementary", { name: "Project files" })).toBeVisible();
+  expect(open).toHaveBeenCalledTimes(1);
 });
 
 it("keeps Source intact while marking and navigating the same changes as Diff", async () => {
@@ -3048,12 +3125,13 @@ it("defaults to the first project on startup when none was opened before, rememb
     file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
   });
 
-  await waitFor(() => expect(screen.getByRole("button", { name: "NodalStudio" })).toHaveAttribute("aria-current", "true"));
+  await screen.findByRole("button", { name: /Switch project .* NodalStudio/ });
   expect(openFirstLaunch).toHaveBeenCalledWith("nodal");
 
   // Select Temp so it becomes the remembered last project.
-  fireEvent.click(screen.getByRole("button", { name: "Temp" }));
-  await waitFor(() => expect(screen.getByRole("button", { name: "Temp" })).toHaveAttribute("aria-current", "true"));
+  fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Temp" }));
+  await screen.findByRole("button", { name: /Switch project .* Temp/ });
   expect(localStorage.getItem("nodalstudio:code-review:last-project-id")).toBe("temp");
   firstLaunch.unmount();
 
@@ -3075,7 +3153,7 @@ it("defaults to the first project on startup when none was opened before, rememb
     file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
   });
 
-  await waitFor(() => expect(screen.getByRole("button", { name: "Temp" })).toHaveAttribute("aria-current", "true"));
+  await screen.findByRole("button", { name: /Switch project .* Temp/ });
   expect(openSecondLaunch).toHaveBeenCalledWith("temp");
   secondLaunch.unmount();
 
@@ -3101,7 +3179,7 @@ it("defaults to the first project on startup when none was opened before, rememb
     file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
   });
 
-  await waitFor(() => expect(screen.getByRole("button", { name: "NodalStudio" })).toHaveAttribute("aria-current", "true"));
+  await screen.findByRole("button", { name: /Switch project .* NodalStudio/ });
   expect(openThirdLaunch).toHaveBeenNthCalledWith(1, "temp");
   expect(openThirdLaunch).toHaveBeenNthCalledWith(2, "nodal");
 });

@@ -59,12 +59,12 @@ describe("App capability integration", () => {
       const model = navigation.getByRole("button", { name: "Model" });
       fireEvent.click(model);
       fireEvent.click(agents);
-      const agentNavigation = await screen.findByRole("navigation", { name: "Projects & Task Queue" });
-      expect(agentNavigation).toBeVisible();
+      const agentsWorkspace = await screen.findByRole("region", { name: "Agents" });
+      expect(agentsWorkspace).toBeVisible();
       fireEvent.click(model);
-      expect(agentNavigation).not.toBeVisible();
+      expect(agentsWorkspace).not.toBeVisible();
       fireEvent.click(agents);
-      expect(agentNavigation).toBeVisible();
+      expect(agentsWorkspace).toBeVisible();
     } finally {
       Reflect.deleteProperty(platform, "codeReview");
     }
@@ -144,6 +144,10 @@ describe("App capability integration", () => {
       expect(files).toHaveAttribute("data-navigation-item", "files");
       fireEvent.keyDown(files, { key: "ArrowDown", altKey: true, shiftKey: true });
       expect(codeRail.getAllByRole("button").slice(0, 2)).toEqual([nextTool, files]);
+      const codeReorderFeedback = within(screen.getByRole("group", { name: "Navigation order" }));
+      fireEvent.click(codeReorderFeedback.getByRole("button", { name: "Undo" }));
+      expect(codeRail.getAllByRole("button").slice(0, 2)).toEqual([files, nextTool]);
+      expect(codeReorderFeedback.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
       const sidebar = screen.getByRole("complementary", { name: "Project files" });
       expect(screen.getByRole("button", { name: "Hide project sidebar" })).toBe(headerToggle);
       expect(headerToggle).toHaveAttribute("aria-controls", sidebar.id);
@@ -194,16 +198,8 @@ describe("App capability integration", () => {
       expect(code).toHaveAttribute("aria-pressed", "true");
       fireEvent.keyDown(document.body, { key: "1", metaKey: true });
       expect(agents).toHaveAttribute("aria-pressed", "true");
-      const agentsRail = within(await screen.findByRole("navigation", { name: "Projects & Task Queue" }));
-      const agentProjects = agentsRail.getAllByRole("button")[0];
-      expect(agentProjects).toHaveAttribute("data-navigation-item", "projects");
-      fireEvent.keyDown(agentProjects, { key: "ArrowDown", altKey: true, shiftKey: true });
-      expect(agentsRail.getAllByRole("button")[0]).toHaveAttribute("data-navigation-item", "sessions");
-      const reorderFeedback = within(screen.getByRole("group", { name: "Navigation order" }));
-      expect(screen.getAllByText("Projects moved to position 2 of 2.").length).toBeGreaterThan(0);
-      fireEvent.click(reorderFeedback.getByRole("button", { name: "Undo" }));
-      expect(agentsRail.getAllByRole("button")[0]).toBe(agentProjects);
-      expect(reorderFeedback.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+      expect(await screen.findByRole("complementary", { name: "Agents" })).toBeVisible();
+      expect(screen.queryByRole("navigation", { name: "Projects & Task Queue" })).not.toBeInTheDocument();
     } finally {
       Reflect.deleteProperty(platform, "codeReview");
       Reflect.deleteProperty(platform, "terminal");
