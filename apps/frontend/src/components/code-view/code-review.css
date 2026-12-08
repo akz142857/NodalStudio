@@ -3238,8 +3238,14 @@
 
 .code-worktree-option {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  overflow-wrap: anywhere;
+}
+
+.code-worktree-option > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .code-worktree-label {
@@ -3345,6 +3351,7 @@
 
 .code-branch-menu-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin-top: 4px;
   padding-top: 4px;
@@ -3404,6 +3411,8 @@
   inset-block-start: 100%;
   inset-inline-start: 5px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
   width: min(340px, calc(100% - 10px));
   max-height: min(55vh, 26rem);
   overflow-y: auto;

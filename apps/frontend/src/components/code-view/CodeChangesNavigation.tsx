@@ -94,13 +94,13 @@ export function CodeWorktreeSwitcher({ worktrees, busy, ahead = 0, behind = 0, l
         }}>
         {worktree.current ? <ActionIcon name="check" /> : <span />}
         <span className="code-worktree-option">
-          <span><strong>{worktree.name}</strong> {worktree.primary && <small>{t("codeReview.worktrees.primary")}</small>}</span>
-          <span>
+          <span title={worktree.name}><strong>{worktree.name}</strong> {worktree.primary && <small>{t("codeReview.worktrees.primary")}</small>}</span>
+          <span title={revision(worktree)}>
             {revision(worktree)}
             {(worktree.behind ?? 0) > 0 ? ` · ${t("codeReview.gitSync.behindBadge", { count: formatNumber(worktree.behind ?? 0) })}` : ""}
             {(worktree.ahead ?? 0) > 0 ? ` · ${t("codeReview.gitSync.aheadBadge", { count: formatNumber(worktree.ahead ?? 0) })}` : ""}
           </span>
-          <span>{worktree.path}</span>
+          <span title={worktree.path}>{worktree.path}</span>
         </span>
       </button>)}
       {onSwitchBranch && localBranches && localBranches.length > 0 && (
