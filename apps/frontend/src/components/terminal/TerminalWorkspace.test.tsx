@@ -189,7 +189,7 @@ describe("TerminalWorkspace", () => {
       host.innerHTML = '<div class="xterm"><textarea></textarea><div class="composition-view active"></div></div>';
       const input = host.querySelector("textarea")!;
       input.focus();
-      const chord = { key: "1", code: "Digit1", ctrlKey: true };
+      const chord = { key: "¡", code: "Digit1", metaKey: true, altKey: true };
       expect(fireEvent.keyDown(input, { ...chord, keyCode: 229 })).toBe(true);
       expect(fireEvent.keyDown(input, chord)).toBe(true);
       for (const type of ["keydown", "keypress", "keyup"]) {
@@ -200,6 +200,18 @@ describe("TerminalWorkspace", () => {
       }
       expect(second).toHaveAttribute("aria-selected", "true");
       host.querySelector(".composition-view")!.classList.remove("active");
+      // Idle IME keyCode 229 without active preedit must still switch tabs cleanly and block PTY leakage.
+      const idleImeEvent = new KeyboardEvent("keydown", { key: "Process", code: "Digit1", metaKey: true, altKey: true, cancelable: true });
+      Object.defineProperty(idleImeEvent, "keyCode", { value: 229 });
+      Object.defineProperty(idleImeEvent, "target", { value: input });
+      act(() => {
+        expect(keyboardHandlers.at(-1)?.(idleImeEvent)).toBe(false);
+      });
+      expect(idleImeEvent.defaultPrevented).toBe(true);
+      expect(first).toHaveAttribute("aria-selected", "true");
+      // Switch back to second tab with Option+Cmd+2 via window keydown even under idle keyCode 229.
+      expect(fireEvent.keyDown(input, { key: "™", code: "Digit2", metaKey: true, altKey: true, keyCode: 229 })).toBe(false);
+      expect(second).toHaveAttribute("aria-selected", "true");
       expect(fireEvent.keyDown(input, chord)).toBe(false);
       expect(first).toHaveAttribute("aria-selected", "true");
     } finally {
@@ -460,12 +472,12 @@ describe("TerminalWorkspace", () => {
       sendKey(0, "}", { code: "BracketRight", shiftKey: true });
       expect(secondTab).toHaveAttribute("aria-selected", "true");
 
-      sendKey(1, "1", { metaKey: false, ctrlKey: true });
+      sendKey(1, "¡", { code: "Digit1", altKey: true });
       expect(firstTab).toHaveAttribute("aria-selected", "true");
-      const leakedKeypress = new KeyboardEvent("keypress", { key: "1", ctrlKey: true, cancelable: true });
+      const leakedKeypress = new KeyboardEvent("keypress", { key: "¡", code: "Digit1", metaKey: true, altKey: true, cancelable: true });
       expect(keyboardHandlers[1](leakedKeypress)).toBe(false);
       expect(leakedKeypress.defaultPrevented).toBe(true);
-      sendKey(0, "9", { metaKey: false, ctrlKey: true });
+      sendKey(0, "ª", { code: "Digit9", altKey: true });
       expect(secondTab).toHaveAttribute("aria-selected", "true");
 
       sendKey(1, "w");

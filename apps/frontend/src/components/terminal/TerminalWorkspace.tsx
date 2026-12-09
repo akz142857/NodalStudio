@@ -673,7 +673,7 @@ export function TerminalWorkspace({
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (!visible || event.defaultPrevented || event.isComposing || event.keyCode === 229 || hasActiveTerminalComposition(event.target)) return;
+      if (!visible || event.defaultPrevented || event.isComposing || hasActiveTerminalComposition(event.target)) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const apple = usesAppleKeyboard();
@@ -689,6 +689,7 @@ export function TerminalWorkspace({
         if (!event.repeat) store.getState().cycleTab(bracketDir);
         return;
       }
+      if (event.keyCode === 229) return;
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
         event.preventDefault();
         if (!event.repeat) store.getState().cycleTab(event.shiftKey ? -1 : 1);

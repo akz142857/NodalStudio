@@ -11,6 +11,7 @@ import {
   matchesGlobalNoteShortcut,
   shortcutBindingId,
   tabCycleBracketDirection,
+  tabIndexShortcutBinding,
   tabIndexShortcutDigit,
   terminalNewTabShortcut,
   WORKSPACE_SHORTCUTS,
@@ -55,12 +56,26 @@ describe("command-shortcuts", () => {
   });
 
   it("recognizes tab index and bracket cycling shortcuts", () => {
+    expect(formatCommandShortcut(tabIndexShortcutBinding(true), true)).toBe("⌥⌘1–9");
+    expect(formatCommandShortcut(tabIndexShortcutBinding(false), false)).toBe("Alt+1–9");
+
+    const optCmd2 = new KeyboardEvent("keydown", { key: "™", code: "Digit2", metaKey: true, altKey: true });
+    expect(tabIndexShortcutDigit(optCmd2, true)).toBe(2);
+    expect(tabIndexShortcutDigit(optCmd2, false)).toBeNull();
+
     const ctrl2 = new KeyboardEvent("keydown", { key: "2", code: "Digit2", ctrlKey: true });
-    expect(tabIndexShortcutDigit(ctrl2, true)).toBe(2);
+    expect(tabIndexShortcutDigit(ctrl2, true)).toBeNull();
     expect(tabIndexShortcutDigit(ctrl2, false)).toBeNull();
 
+    const cmd2 = new KeyboardEvent("keydown", { key: "2", code: "Digit2", metaKey: true });
+    expect(tabIndexShortcutDigit(cmd2, true)).toBeNull();
+
     const alt3 = new KeyboardEvent("keydown", { key: "3", code: "Digit3", altKey: true });
+    expect(tabIndexShortcutDigit(alt3, true)).toBeNull();
     expect(tabIndexShortcutDigit(alt3, false)).toBe(3);
+
+    const altGraph3 = new KeyboardEvent("keydown", { key: "3", code: "Digit3", altKey: true, modifierAltGraph: true });
+    expect(tabIndexShortcutDigit(altGraph3, false)).toBeNull();
 
     const prevBracket = new KeyboardEvent("keydown", { key: "[", code: "BracketLeft", metaKey: true, shiftKey: true });
     const nextBracket = new KeyboardEvent("keydown", { key: "]", code: "BracketRight", metaKey: true, shiftKey: true });
