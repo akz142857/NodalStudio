@@ -1960,6 +1960,10 @@
   font-weight: var(--ds-weight-emphasis);
 }
 
+.code-review-reader-host .cm-editor .cm-disk-updated-line {
+  background-color: color-mix(in srgb, var(--ds-warning) 16%, var(--ds-surface));
+}
+
 @media (prefers-contrast: more) {
   .code-review-reader-host .cm-editor.cm-focused {
     --code-current-line-fill: color-mix(in srgb, var(--ds-text) 16%, transparent);

@@ -1,0 +1,31 @@
+import { invoke } from "../../platform/desktop-invoke";
+
+export const NATIVE_HISTORY_ENGINES = ["codex", "claude_code", "antigravity"] as const;
+export type NativeHistoryEngine = typeof NATIVE_HISTORY_ENGINES[number];
+type ExternalHistoryEngine = Exclude<NativeHistoryEngine, "codex">;
+
+export interface NativePreviewItem {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface NativePreviewTurn {
+  id: string;
+  items: NativePreviewItem[];
+}
+
+export interface NativeHistoryPage {
+  turns: NativePreviewTurn[];
+  nextCursor: string | null;
+}
+
+export function discoverExternalAgentSessions(projectPath: string, engine: ExternalHistoryEngine, cursor: string | null) {
+  return invoke<{ count: number; nextCursor: string | null }>("discover_external_agent_sessions", {
+    projectPath, engine, cursor,
+  });
+}
+
+export function readExternalAgentSessionPage(projectPath: string, localSessionId: string, cursor: string | null) {
+  return invoke<NativeHistoryPage>("read_external_agent_session_page", { projectPath, localSessionId, cursor });
+}

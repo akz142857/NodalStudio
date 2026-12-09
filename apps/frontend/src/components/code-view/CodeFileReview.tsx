@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -25,6 +25,25 @@ import type { PythonDebugSource } from "./python-debug-source";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 
 const textFor = (version: CodeReviewVersion | null | undefined) => version?.state === "text" ? version.text : undefined;
+
+function useRecentDiskBaseline(key: string, text: string | undefined) {
+  const [snapshot, setSnapshot] = useState<{ key: string; text?: string; baseline?: string }>({ key, text });
+  if (snapshot.key !== key || snapshot.text !== text) {
+    setSnapshot({
+      key,
+      text,
+      baseline: snapshot.key === key && text !== undefined ? snapshot.text : undefined,
+    });
+  }
+  useEffect(() => {
+    if (snapshot.baseline === undefined) return;
+    const timer = window.setTimeout(() => {
+      setSnapshot(current => current === snapshot ? { ...current, baseline: undefined } : current);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
+  }, [snapshot]);
+  return snapshot.baseline;
+}
 
 export type NoteStatus = ReviewNote["status"] | "recheck" | "pending";
 export type RenderDock = (current?: DisplayedCheckTarget, note?: { path: string; status: NoteStatus; body: ReactNode }) => ReactNode;
@@ -198,6 +217,13 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
     retry: false,
     gcTime: 30_000,
   });
+  const diskVersion = !dependency && !branchReviewKey && !previousReview
+    ? readWorkingTree ? workingTree.data?.after
+      : scope !== "staged" && !file.data?.indexOnly ? file.data?.after : undefined
+    : undefined;
+  const diskBaseline = useRecentDiskBaseline(
+    JSON.stringify([project.id, path, mode, scope]), textFor(diskVersion),
+  );
   if (file.isPending || (readWorkingTree && workingTree.isPending)) return <><div className="code-review-reader-body">
     <EmptyState className="code-review-placeholder" title={<span role="status">{t("navigation.loadingWorkspace")}</span>} />
     {renderOutline()}
@@ -319,7 +345,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       }}
       outline={inspector} dock={dock} footer={status} comparison={comparison} />
       : previewing && fullText !== undefined ? <CodeMarkdownPreview
-      text={fullText} viewSwitcher={viewSwitcher} heading={heading} onCopy={onCopy}
+      text={fullText} diskBaseline={diskBaseline} viewSwitcher={viewSwitcher} heading={heading} onCopy={onCopy}
       outline={inspector} dock={dock} footer={status} comparison={comparison} />
       : canPreviewMedia && mediaKind ? <CodeMediaPreview
       api={api} projectId={project.id} path={path} filename={filename} kind={mediaKind}
@@ -327,6 +353,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       comparison={comparison} onRefresh={onRefresh} onRevealInFinder={onRevealInFinder} />
       : diff || fullText !== undefined ? <CodeReviewReader path={displayPath} original={diff ? (original ?? "") : undefined}
       sourceBaseline={!diff && change && !showingOriginal ? original : undefined}
+      diskBaseline={diskBaseline}
       sourceFileChange={!diff && change ? showingOriginal ? "deleted" : before?.state === "missing" ? "added" : undefined : undefined}
       text={readerText} onCopy={onCopy} onRevealInFinder={onRevealInFinder} viewSwitcher={viewSwitcher} heading={heading}
       fallbackCopy={after.state === "missing" && diff ? original : undefined} footer={status} dock={dock} comparison={comparison}

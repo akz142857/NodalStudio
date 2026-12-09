@@ -2764,7 +2764,7 @@ it("routes native workspace change events to targeted directories, open files, a
   });
   let docsEntries = [{ name: "readme.md", path: "docs/readme.md", directory: false }];
   let otherEntries = [{ name: "keep.ts", path: "other/keep.ts", directory: false }];
-  let fileVersion = "v1";
+  let fileVersion = "# Stable heading\n\nv1";
   let worktreeCount = 1;
   const directory = vi.fn<CodeReviewPlatform["directory"]>((_, path) => {
     if (path === "") {
@@ -2828,6 +2828,7 @@ it("routes native workspace change events to targeted directories, open files, a
   fireEvent.click(projectNavigator().getByRole("button", { name: "Files" }));
   fireEvent.click(await screen.findByRole("button", { name: "docs" }));
   fireEvent.click(await screen.findByRole("button", { name: "readme.md" }));
+  expect(await screen.findByText("v1")).not.toHaveAttribute("data-disk-update");
   fireEvent.click(screen.getByRole("button", { name: "other" }));
   await screen.findByRole("button", { name: "keep.ts" });
 
@@ -2836,18 +2837,30 @@ it("routes native workspace change events to targeted directories, open files, a
   changes.mockClear();
 
   // 1) Content-only edit refreshes the edited file and Changes without touching directory queries.
-  fileVersion = "v2";
-  act(() => {
-    listener?.({
-      projectId: project.id,
-      overflow: false,
-      dirtyDirs: [],
-      dirtyFiles: ["docs/readme.md"],
-      gitChanged: false,
-      worktreesChanged: false,
+  const timers = vi.spyOn(window, "setTimeout");
+  try {
+    fileVersion = "# Stable heading\n\nv2";
+    act(() => {
+      listener?.({
+        projectId: project.id,
+        overflow: false,
+        dirtyDirs: [],
+        dirtyFiles: ["docs/readme.md"],
+        gitChanged: false,
+        worktreesChanged: false,
+      });
     });
-  });
-  await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "docs/readme.md", false));
+    await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "docs/readme.md", false));
+    expect(await screen.findByText("v2")).toHaveAttribute("data-disk-update");
+    expect(screen.getByRole("heading", { name: "Stable heading" })).not.toHaveAttribute("data-disk-update");
+    expect(screen.queryByText("readme.md was updated on disk.")).not.toBeInTheDocument();
+    const expire = timers.mock.calls.find(([, delay]) => delay === 8_000)?.[0];
+    expect(expire).toBeTypeOf("function");
+    if (typeof expire === "function") act(() => { expire(); });
+    expect(screen.getByText("v2")).not.toHaveAttribute("data-disk-update");
+  } finally {
+    timers.mockRestore();
+  }
   await waitFor(() => expect(changes).toHaveBeenCalledTimes(1));
   expect(directory).not.toHaveBeenCalled();
 

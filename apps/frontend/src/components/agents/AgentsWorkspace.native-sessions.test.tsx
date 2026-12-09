@@ -14,7 +14,7 @@ import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { AgentsWorkspace } from "./AgentsWorkspace";
 import type { CompareRunRecord } from "./compare/compare-run";
 import { AgentSessionTerminal } from "./AgentSessionTerminal";
-import type { CodexPreviewTurn } from "./native-codex-reader";
+import type { NativePreviewTurn } from "./native-session-reader";
 
 vi.mock("../../platform/desktop-invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../platform/agent-cli-driver", async (original) => ({
@@ -40,10 +40,10 @@ const summary: LocalAgentSession = {
 };
 const unviewed: LocalAgentSession = { ...summary, localSessionId: "local-Z", providerSessionId: "native-Z", title: "Unviewed conversation" };
 
-function turn(n: number): CodexPreviewTurn {
+function turn(n: number, { question = "Question " + n, answer = "Answer " + n } = {}): NativePreviewTurn {
   return { id: "turn-" + n, items: [
-    { id: "question-" + n, role: "user", text: "Question " + n },
-    { id: "answer-" + n, role: "assistant", text: "Answer " + n },
+    { id: "question-" + n, role: "user", text: question },
+    { id: "answer-" + n, role: "assistant", text: answer },
   ] };
 }
 
@@ -86,7 +86,9 @@ let rows: LocalAgentSession[];
 let links: Record<string, string>;
 let linkedRuns: AgentRunRecord[];
 let linkedBoards: CompareRunRecord[];
-let turns: CodexPreviewTurn[];
+let turns: NativePreviewTurn[];
+let externalSessions: LocalAgentSession[];
+let externalTurns: Record<string, NativePreviewTurn[]>;
 let readerError: string | null;
 let discoveryError: string | null;
 let discoverable: LocalAgentSession[];
@@ -111,6 +113,13 @@ function transport() {
           if (sessionStates.get(id) !== "deleted") sessionStates.set(id, args?.archived ? "archived" : "active");
         }
         return { nextCursor: null, sessions: sessions.map(s => ({ ...s, updatedAt: new Date(s.updatedAt).toISOString() })) };
+      }
+      case "discover_external_agent_sessions": {
+        const sessions = externalSessions.filter(s => s.engine === args?.engine);
+        for (const session of sessions) {
+          if (!rows.some(row => row.localSessionId === session.localSessionId)) rows.push(session);
+        }
+        return { count: sessions.length, nextCursor: null };
       }
       case "list_local_agent_sessions": {
         const filter = args?.worktreePath;
@@ -137,11 +146,13 @@ function transport() {
         else bookmarks.delete(key);
         return;
       }
-      case "read_codex_session_page": {
+      case "read_codex_session_page":
+      case "read_external_agent_session_page": {
         if (readerError) throw new Error(readerError);
-        const before = args?.cursor == null ? turns.length : Number(args.cursor);
+        const transcript = command === "read_codex_session_page" ? turns : externalTurns[String(args?.localSessionId)] ?? [];
+        const before = args?.cursor == null ? transcript.length : Number(args.cursor);
         const start = Math.max(0, before - 12);
-        return { turns: turns.slice(start, before), nextCursor: start ? String(start) : null };
+        return { turns: transcript.slice(start, before), nextCursor: start ? String(start) : null };
       }
       case "save_local_agent_sessions": {
         const inputs = args?.inputs as LocalAgentSessionInput[];
@@ -205,6 +216,8 @@ describe("project-native Codex conversations", () => {
     sessionStates = new Map();
     beforeSessionSave = undefined;
     turns = [turn(1)];
+    externalSessions = [];
+    externalTurns = {};
     readerError = null;
     discoveryError = null;
     transport();
@@ -369,6 +382,10 @@ describe("project-native Codex conversations", () => {
     }]);
     await saveAgentRole({ ...createLeadAgent("repo", "Project lead", "Check the project", "antigravity"),
       runtime: { cliSandbox: "workspace_write" } });
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => Promise.resolve({
+      requestId, providerSessionId: "native-agy", content: "## Antigravity reply",
+      exitCode: 0, completedAt: new Date().toISOString(),
+    }));
     discoverable = [];
     render(workspace(project(tree), client()));
     const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
@@ -382,6 +399,7 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
       tool: "antigravity", cliSandbox: "workspace_write", orchestration: null,
     })));
+    expect(await screen.findByRole("heading", { name: "Antigravity reply", level: 2 })).toBeVisible();
   });
 
   it("shows a clean worktree without diff actions", async () => {
@@ -393,8 +411,22 @@ describe("project-native Codex conversations", () => {
   it("discovers another worktree, previews, resumes in the original subdirectory and opens the right diff", async () => {
     const updatedAt = Date.now() - (3 * 60 + 10) * 60_000;
     discoverable = [{ ...summary, updatedAt }, unviewed];
+    turns = [turn(1, {
+      question: "Question 1\n\n**请检查迁移结果。**",
+      answer: [
+        "Answer 1",
+        "## Migration notes",
+        "**可以做。** [Migration guide](docs/migration.md:12)",
+        "| Step | Status |\n| --- | --- |\n| Index | Ready |",
+      ].join("\n\n"),
+    })];
     const open = vi.fn();
-    render(workspace(project(), client(), open));
+    const file = { projectId: "code", path: "docs/migration.md", position: { line: 11, character: 0 } };
+    const codeNavigation = { projectId: file.projectId, resolve: vi.fn().mockResolvedValue(file), open: vi.fn() };
+    render(<QueryClientProvider client={client()}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={project()} codeNavigation={codeNavigation}
+        managedWorktrees={[]} onOpenWorktreeChanges={open} />
+    </QueryClientProvider>);
     await screen.findByRole("combobox", { name: "Worktree scope" });
     await waitFor(() => expect(rows).toHaveLength(2));
     expect(screen.queryByRole("tab", { name: /Migration conversation/ })).toBeNull();
@@ -405,7 +437,16 @@ describe("project-native Codex conversations", () => {
     expect(within(ungrouped).getByText("3h")).toHaveAttribute("datetime", new Date(updatedAt).toISOString());
     fireEvent.click(ungrouped);
     expect(await screen.findByText("Read-only preview")).toBeVisible();
-    expect(await screen.findByText("Answer 1")).toBeVisible();
+    const preview = screen.getByRole("region", { name: "Conversations" });
+    expect(await within(preview).findByRole("heading", { name: "Migration notes", level: 2 })).toBeVisible();
+    expect(within(preview).getByText("Answer 1")).toBeVisible();
+    expect(within(preview).getByText("请检查迁移结果。").tagName).toBe("STRONG");
+    expect(within(preview).getByText("可以做。").tagName).toBe("STRONG");
+    const table = within(preview).getByRole("table");
+    expect(within(table).getByRole("cell", { name: "Ready" })).toBeVisible();
+    fireEvent.click(within(preview).getByRole("button", { name: "Migration guide" }));
+    expect(codeNavigation.resolve).toHaveBeenCalledWith({ path: "docs/migration.md", absolute: false, line: 12, column: undefined }, cwd);
+    await waitFor(() => expect(codeNavigation.open).toHaveBeenCalledWith(file));
     expect(screen.queryByPlaceholderText(/Message Codex/)).not.toBeInTheDocument();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
     expect(screen.queryByText("No uncommitted changes in the active worktree.")).not.toBeInTheDocument();
@@ -426,7 +467,6 @@ describe("project-native Codex conversations", () => {
       nativeSession: { projectPath: main, localSessionId: "local-A" }, orchestration: null,
     }));
     turns.push(turn(3)); // A later native-client turn appears on explicit refresh.
-    const preview = screen.getByRole("region", { name: "Conversations" });
     for (let i = 0; i < 2; i += 1) {
       const refresh = within(preview).getByRole("button", { name: "Refresh" });
       await waitFor(() => expect(refresh).toBeEnabled());
@@ -440,6 +480,37 @@ describe("project-native Codex conversations", () => {
       expect(screen.getAllByText("Answer " + n)).toHaveLength(1);
     }
     expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it("discovers Claude Code and Antigravity history without Codex and previews both with the chat renderer", async () => {
+    discoverable = [];
+    vi.mocked(detectNativeAgentTools).mockResolvedValue([
+      { id: "claude_code", displayName: "Claude Code", binaryName: "claude", available: true,
+        launchSupported: true, resolvedPath: "/bin/claude", launchMode: "terminal" },
+      { id: "antigravity", displayName: "Google Antigravity", binaryName: "agy", available: true,
+        launchSupported: true, resolvedPath: "/bin/agy", launchMode: "terminal" },
+    ]);
+    externalSessions = [
+      { ...summary, source: "native", engine: "claude_code", title: "External Claude conversation" },
+      { ...unviewed, source: "native", engine: "antigravity", title: "External Antigravity conversation" },
+    ];
+    externalTurns = {
+      "local-A": Array.from({ length: 13 }, (_, index) => turn(index + 1, { answer: `## Claude reply ${index + 1}` })),
+      "local-Z": [turn(1, { answer: "## Antigravity history" })],
+    };
+    render(workspace(project(tree), client()));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "External Claude conversation" }));
+    expect(await screen.findByText("Read-only preview")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Claude reply 13", level: 2 })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Earlier messages" }));
+    expect(await screen.findByRole("heading", { name: "Claude reply 1", level: 2 })).toBeVisible();
+
+    fireEvent.click(await screen.findByRole("tab", { name: "External Antigravity conversation" }));
+    expect(await screen.findByRole("heading", { name: "Antigravity history", level: 2 })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Claude reply 13" })).not.toBeInTheDocument();
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("discover_codex_sessions");
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
   it("expands agents into their own chats and carries the lead, worker and their respective models into execution", async () => {
@@ -487,11 +558,16 @@ describe("project-native Codex conversations", () => {
     });
     fireEvent.click(worker);
     fireEvent.click(await screen.findByRole("tab", { name: /Unviewed conversation/ }));
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => Promise.resolve({
+      requestId, providerSessionId: "native-Z", content: "## Claude Code reply",
+      exitCode: 0, completedAt: new Date().toISOString(),
+    }));
     await send(/Message Claude/, "Inspect the change");
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
     const workerTurn = vi.mocked(runAgentCliTurn).mock.calls[1][0];
     expect(workerTurn).toMatchObject({ tool: "claude_code", model: "review-model", providerSessionId: "native-Z", orchestration: null });
     expect(workerTurn.prompt).toContain("Check migration safety");
+    expect(await screen.findByRole("heading", { name: "Claude Code reply", level: 2 })).toBeVisible();
   });
 
   it("adds a project agent and creates a child conversation with that agent’s identity", async () => {
@@ -1314,11 +1390,11 @@ describe("project-native Codex conversations", () => {
     readerError = "tool_not_found::Codex was removed";
     const preview = screen.getByRole("region", { name: "Conversations" });
     fireEvent.click(within(preview).getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText(/Showing locally available messages.*Codex history couldn’t be loaded/)).toBeVisible();
+    expect(await screen.findByText(/Showing locally available messages.*Native conversation history couldn’t be loaded/)).toBeVisible();
     expect(screen.queryByText(/tool_not_found::/)).not.toBeInTheDocument();
     expect(screen.getByText("Answer 1")).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: /Unviewed conversation/ }));
-    expect(await screen.findByText(/Only the summary is available.*Codex history couldn’t be loaded/)).toBeVisible();
+    expect(await screen.findByText(/Only the summary is available.*Native conversation history couldn’t be loaded/)).toBeVisible();
     expect(screen.queryByText("Answer 1")).toBeNull();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
@@ -1327,13 +1403,13 @@ describe("project-native Codex conversations", () => {
     rows = [summary];
     discoveryError = "reader_unavailable::Codex timed out during thread/list.";
     render(workspace(project(tree), client()));
-    expect(await screen.findByText("Codex history couldn’t be loaded. Use Refresh to try again.")).toBeVisible();
+    expect(await screen.findByText("Native conversation history couldn’t be loaded. Use Refresh to try again.")).toBeVisible();
     expect(screen.queryByText(/thread\/list/)).not.toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
     expect(screen.getByRole("tab", { name: /Migration conversation/ })).toBeVisible();
     discoveryError = null;
     fireEvent.click(screen.getByRole("button", { name: "Refresh conversations" }));
-    await waitFor(() => expect(screen.queryByText(/Codex history couldn’t be loaded/)).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText(/Native conversation history couldn’t be loaded/)).not.toBeInTheDocument());
     expect(screen.getByRole("tab", { name: /Migration conversation/ })).toBeVisible();
   });
 

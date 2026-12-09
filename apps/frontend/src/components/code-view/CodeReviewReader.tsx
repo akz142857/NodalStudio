@@ -18,7 +18,7 @@ import type { CheckedFile } from "./use-code-review-checks";
 import { codeFileType, fileExtension } from "./code-review-file-types";
 import { createCodeFindPanel } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
-import { diffHunkNavigationExtension, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
+import { diffHunkNavigationExtension, diskUpdateDecorations, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
 import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, type LineComment } from "./code-review-line-comments";
 import { lineCommentExtension } from "./code-review-line-comment-extension";
 import { trackReaderScopes, type ReaderScope } from "./code-review-sticky-scroll";
@@ -247,13 +247,14 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
   }
 }
 
-export function CodeReviewReader({ path, text, original, sourceBaseline, sourceFileChange, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
+export function CodeReviewReader({ path, text, original, sourceBaseline, sourceFileChange, diskBaseline, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
   onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false }: {
   path: string;
   text: string;
   original?: string;
   sourceBaseline?: string;
   sourceFileChange?: "added" | "deleted";
+  diskBaseline?: string;
   onCopy: (text: string) => void;
   onRevealInFinder?: () => void;
   viewSwitcher?: ReactNode;
@@ -287,6 +288,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const phrases = useRef(new Compartment());
   const contributedSyntax = useRef(new Compartment());
   const sourceChangesSlot = useRef(new Compartment());
+  const diskUpdatesSlot = useRef(new Compartment());
   const diffHunkNavSlot = useRef(new Compartment());
   const lineCommentsSlot = useRef(new Compartment());
   const debuggerSlot = useRef(new Compartment());
@@ -318,6 +320,8 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const doc = useMemo(() => Text.of(normalizedText.split("\n")), [normalizedText]);
   const changes = useMemo(() => sourceChanges(doc, sourceBaseline === undefined ? undefined : normalizeReviewText(sourceBaseline), sourceFileChange),
     [doc, sourceBaseline, sourceFileChange]);
+  const diskChanges = useMemo(() => sourceChanges(doc, diskBaseline === undefined ? undefined : normalizeReviewText(diskBaseline), undefined),
+    [doc, diskBaseline]);
   const changesRef = useRef(changes);
   const goToReaderLine = useCallback((line: number, y: "center" | "start") => {
     const view = editor.current;
@@ -400,6 +404,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
           highlightActiveLine(),
           highlightActiveLineGutter(),
           sourceChangesSlot.current.of([]),
+          diskUpdatesSlot.current.of([]),
           diffHunkNavSlot.current.of([]),
           stickyScroll,
           EditorView.scrollMargins.of(() => ({ top: sticky.current?.offsetHeight ?? 0 })),
@@ -470,9 +475,10 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
       effects: [
         sourceChangesSlot.current.reconfigure(changes.length ? sourceChangeDecorations(changes, hunkNav) : []),
         diffHunkNavSlot.current.reconfigure(normalizedOriginal !== undefined ? diffHunkNavigationExtension(hunkNav) : []),
+        diskUpdatesSlot.current.reconfigure(diskChanges.length ? diskUpdateDecorations(diskChanges) : []),
       ],
     });
-  }, [canNavigate, changes, definitionAt, doc, goToReaderLine, highlightsAvailable, language, normalizedOriginal, normalizedText, path, t]);
+  }, [canNavigate, changes, definitionAt, diskChanges, doc, goToReaderLine, highlightsAvailable, language, normalizedOriginal, normalizedText, path, t]);
 
   useLayoutEffect(() => {
     const view = editor.current;

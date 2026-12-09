@@ -2235,7 +2235,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         deferredChangesRefreshRef.current = true;
         setNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
       } else {
-        if (activeTouched && activePath) setNotice(t("codeReview.externalFileUpdated", { name: basename(activePath) }));
         scheduleBackgroundChangesRefresh(false);
       }
       setSearchVersion((v) => v + 1);
@@ -2253,8 +2252,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       if (editingNote && activePath) {
         deferredChangesRefreshRef.current = true;
         setNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
-      } else if (activeTouched && activePath) {
-        setNotice(t("codeReview.externalFileUpdated", { name: basename(activePath) }));
       }
       void client.invalidateQueries({ queryKey: codeReviewKeys.contentRoot(projectId) });
       setSearchVersion((v) => v + 1);

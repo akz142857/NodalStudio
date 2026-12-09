@@ -1,7 +1,9 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { Text } from "@codemirror/state";
 import { useI18n } from "../../i18n";
-import { AgentContentCanvas } from "../agents/renderer/NodalRendererAdapter";
+import { AgentContentCanvas, parseAgentDocument } from "../agents/renderer";
 import { IconButton } from "../IconButton";
+import { sourceChanges } from "./code-review-source-changes";
 import "./markdown-content.css";
 
 export function MarkdownContent({
@@ -37,6 +39,7 @@ export function MarkdownContent({
 
 export function CodeMarkdownPreview({
   text,
+  diskBaseline,
   viewSwitcher,
   heading,
   onCopy,
@@ -46,6 +49,7 @@ export function CodeMarkdownPreview({
   comparison,
 }: {
   text: string;
+  diskBaseline?: string;
   viewSwitcher?: ReactNode;
   heading: ReactNode;
   onCopy: (text: string) => void;
@@ -56,6 +60,27 @@ export function CodeMarkdownPreview({
 }) {
   const { t } = useI18n();
   const copyLabel = t("codeReview.copy");
+  const article = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    if (diskBaseline === undefined) return;
+    const canvas = article.current?.firstElementChild;
+    const blocks = parseAgentDocument(text).map(block => JSON.stringify(block));
+    if (!canvas || !blocks.length || canvas.childElementCount !== blocks.length) return;
+    const previous = parseAgentDocument(diskBaseline).map(block => JSON.stringify(block));
+    const changes = sourceChanges(Text.of(blocks), previous.join("\n"), undefined);
+    const marked = new Set<Element>();
+    for (const change of changes) {
+      for (let line = change.from; line <= change.to; line += 1) {
+        const block = canvas.children.item(line - 1);
+        if (block) {
+          block.setAttribute("data-disk-update", "");
+          marked.add(block);
+        }
+      }
+    }
+    return () => marked.forEach(block => block.removeAttribute("data-disk-update"));
+  }, [diskBaseline, text]);
 
   return <>
     <div className="code-review-reader-toolbar">
@@ -69,7 +94,7 @@ export function CodeMarkdownPreview({
     </div>
     <div className="code-review-reader-body">
       <div className="code-review-markdown-frame">
-        <article className="code-review-markdown-article" aria-label={t("codeReview.preview")}>
+        <article ref={article} className="code-review-markdown-article" aria-label={t("codeReview.preview")}>
           <MarkdownContent text={text} onCopy={onCopy} />
         </article>
       </div>

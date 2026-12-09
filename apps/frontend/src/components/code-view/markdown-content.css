@@ -3,6 +3,12 @@
   inline-size: 100%;
 }
 
+.code-review-markdown-article [data-disk-update] {
+  outline: 1px solid color-mix(in srgb, var(--ds-warning) 50%, transparent);
+  outline-offset: 3px;
+  background-color: color-mix(in srgb, var(--ds-warning) 12%, transparent);
+}
+
 .code-review-markdown-content {
   max-width: 78ch;
   margin: 0 auto;

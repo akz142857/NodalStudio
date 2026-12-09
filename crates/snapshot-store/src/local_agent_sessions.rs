@@ -442,6 +442,25 @@ impl LocalSnapshotStore {
         updates: Vec<SessionUpdate>,
         archived: bool,
     ) -> Result<(), SnapshotStoreError> {
+        self.observe_native_page(updates, Some(archived)).await
+    }
+
+    /// Imports locally discovered provider sessions, retaining local archive and delete state.
+    ///
+    /// # Errors
+    /// Returns an error for conflicting session identities or failed writes.
+    pub async fn observe_external_agent_page(
+        &self,
+        updates: Vec<SessionUpdate>,
+    ) -> Result<(), SnapshotStoreError> {
+        self.observe_native_page(updates, None).await
+    }
+
+    async fn observe_native_page(
+        &self,
+        updates: Vec<SessionUpdate>,
+        codex_archived: Option<bool>,
+    ) -> Result<(), SnapshotStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for mut update in updates {
             let session = &update.session;
@@ -461,18 +480,20 @@ impl LocalSnapshotStore {
                     continue;
                 }
             }
-            if archived {
+            if codex_archived == Some(true) {
                 update.session.state = LocalAgentSessionState::Archived;
             }
             let saved = save_session(&mut tx, update).await?;
-            update_codex_archive_state(
-                &mut *tx,
-                &saved.repository_id,
-                &saved.local_session_id,
-                archived,
-                false,
-            )
-            .await?;
+            if let Some(archived) = codex_archived {
+                update_codex_archive_state(
+                    &mut *tx,
+                    &saved.repository_id,
+                    &saved.local_session_id,
+                    archived,
+                    false,
+                )
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -689,7 +710,8 @@ async fn check_observation(
         || (row.source != "legacy"
             && prior.worktree_id.is_some()
             && prior.worktree_id != row.worktree_id);
-    if discovery && (row.source == "history" || replaced) {
+    let moved = prior.source != "legacy" && row.source != "legacy" && prior.cwd != row.cwd;
+    if discovery && (row.source == "history" || replaced || moved) {
         // Preserve the old ID and evidence so rediscovery can never rebind this thread.
         let mut archived = prior.clone();
         archived.source = "history".into();
@@ -699,7 +721,7 @@ async fn check_observation(
             .await?;
         return Ok(Some(archived));
     }
-    if replaced || (prior.source != "legacy" && row.source != "legacy" && prior.cwd != row.cwd) {
+    if replaced || moved {
         return Err(conflict());
     }
     if prior.worktree_id.is_none() && prior.source == "legacy" && !verified_native_age {
@@ -709,6 +731,34 @@ async fn check_observation(
         return Ok(Some(prior.clone()));
     }
     Ok(None)
+}
+
+fn merge_session_metadata(
+    mut row: LocalAgentSession,
+    prior: LocalAgentSession,
+) -> LocalAgentSession {
+    row.local_session_id = prior.local_session_id;
+    row.provider_session_id = row.provider_session_id.or(prior.provider_session_id);
+    row.role_id = row.role_id.or(prior.role_id);
+    row.task_id = row.task_id.or(prior.task_id);
+    row.state = row.state.max(prior.state);
+    row.compare_run_id = row.compare_run_id.or(prior.compare_run_id);
+    if row.source == "legacy" || row.updated_at < prior.updated_at {
+        row.title = prior.title;
+    }
+    if row.source == "legacy" || (row.source == "nodal" && prior.source == "codex") {
+        row.cwd = prior.cwd;
+        row.worktree_path = prior.worktree_path;
+        row.worktree_id = prior.worktree_id;
+    }
+    if prior.source == "nodal"
+        || row.source == "legacy"
+        || (prior.source == "native" && row.source == "nodal")
+    {
+        row.source = prior.source;
+    }
+    row.updated_at = row.updated_at.max(prior.updated_at);
+    row
 }
 
 async fn save_session(
@@ -731,7 +781,7 @@ async fn save_session(
     };
     let discovery = update.run_id.is_none()
         && row.local_session_id.is_empty()
-        && matches!(row.source.as_str(), "codex" | "history")
+        && matches!(row.source.as_str(), "codex" | "native" | "history")
         && row.provider_session_id.is_some();
     for prior in native.iter().chain(provisional.iter()) {
         if update.run_id.is_some()
@@ -781,24 +831,7 @@ async fn save_session(
             .or_else(|| provisional.compare_run_id.clone());
     }
     if let Some(prior) = native.or(provisional) {
-        row.local_session_id = prior.local_session_id;
-        row.provider_session_id = row.provider_session_id.or(prior.provider_session_id);
-        row.role_id = row.role_id.or(prior.role_id);
-        row.task_id = row.task_id.or(prior.task_id);
-        row.state = row.state.max(prior.state);
-        row.compare_run_id = row.compare_run_id.or(prior.compare_run_id);
-        if row.source == "legacy" || row.updated_at < prior.updated_at {
-            row.title = prior.title;
-        }
-        if row.source == "legacy" || (row.source == "nodal" && prior.source == "codex") {
-            row.cwd = prior.cwd;
-            row.worktree_path = prior.worktree_path;
-            row.worktree_id = prior.worktree_id;
-        }
-        if prior.source == "nodal" || row.source == "legacy" {
-            row.source = prior.source;
-        }
-        row.updated_at = row.updated_at.max(prior.updated_at);
+        row = merge_session_metadata(row, prior);
     } else if row.local_session_id.is_empty() {
         row.local_session_id = Uuid::new_v4().to_string();
     }
@@ -848,6 +881,52 @@ mod tests {
             run_scope_key: Some("original-code-scope".into()),
             verified_native_age: false,
         }
+    }
+
+    #[tokio::test]
+    async fn external_discovery_keeps_local_visibility_and_cannot_rebind_an_existing_session() {
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let mut native = row(Some("external-thread"), "native");
+        native.engine = "claude_code".into();
+        db.observe_external_agent_page(vec![update(native.clone(), None)])
+            .await
+            .unwrap();
+        let saved = db
+            .list_local_agent_sessions("repo", None, 0)
+            .await
+            .unwrap()
+            .remove(0);
+        db.set_local_agent_session_state(
+            "repo",
+            &saved.local_session_id,
+            LocalAgentSessionState::Archived,
+        )
+        .await
+        .unwrap();
+        let mut elsewhere = native.clone();
+        elsewhere.repository_id = "other-repo".into();
+        native.title = "Updated title".into();
+        db.observe_external_agent_page(vec![update(elsewhere, None), update(native, None)])
+            .await
+            .unwrap();
+        assert!(
+            db.list_local_agent_sessions("other-repo", None, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.list_local_agent_sessions("repo", None, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let archived = db
+            .list_local_agent_sessions_in_state("repo", None, 0, LocalAgentSessionState::Archived)
+            .await
+            .unwrap();
+        assert_eq!(archived[0].local_session_id, saved.local_session_id);
+        assert_eq!(archived[0].title, "Updated title");
     }
 
     #[tokio::test]

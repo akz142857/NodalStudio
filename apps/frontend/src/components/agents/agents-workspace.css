@@ -723,18 +723,18 @@
 }
 
 .agents-native-message {
+  min-width: 0;
   padding: 12px 0;
   border-bottom: 1px solid var(--ds-border);
 }
 
-.agents-native-message div {
+.agents-native-message > div {
   margin-top: 6px;
-  white-space: pre-wrap;
   user-select: text;
 }
 
-.agents-native-message strong,
-.agents-conversation-preview small {
+.agents-native-message > strong,
+.agents-conversation-preview > small {
   color: var(--ds-secondary);
   font-size: var(--ds-text-caption);
 }

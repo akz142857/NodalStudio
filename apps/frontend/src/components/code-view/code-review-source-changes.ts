@@ -179,9 +179,9 @@ export function diffHunkNavigationExtension(options: HunkNavigationOptions): Ext
   });
 }
 
-export function sourceChangeDecorations(
+function changedLineHighlights(
   changes: readonly SourceChange[],
-  hunkNav?: HunkNavigationOptions,
+  decorationFor: (change: SourceChange) => Decoration | undefined,
 ): Extension {
   const lineBackgrounds = (view: EditorView) => {
     const ranges = [];
@@ -191,19 +191,34 @@ export function sourceChangeDecorations(
       const end = doc.lineAt(visible.to).number;
       for (let line = Math.max(last + 1, doc.lineAt(visible.from).number); line <= end; line += 1) {
         const change = changeAtLine(changes, line);
-        if (change && change.kind !== "deleted") ranges.push(backgrounds[change.kind].range(doc.line(line).from));
+        const decoration = change && decorationFor(change);
+        if (decoration) ranges.push(decoration.range(doc.line(line).from));
       }
       last = end;
     }
     return Decoration.set(ranges);
   };
-  const highlight = ViewPlugin.fromClass(class {
+  return ViewPlugin.fromClass(class {
     decorations: DecorationSet;
     constructor(view: EditorView) { this.decorations = lineBackgrounds(view); }
     update(update: ViewUpdate) {
       if (update.docChanged || update.viewportChanged) this.decorations = lineBackgrounds(update.view);
     }
   }, { decorations: (value) => value.decorations });
+}
+
+const diskUpdateHighlight = Decoration.line({ class: "cm-disk-updated-line" });
+
+export function diskUpdateDecorations(changes: readonly SourceChange[]): Extension {
+  return changedLineHighlights(changes, () => diskUpdateHighlight);
+}
+
+export function sourceChangeDecorations(
+  changes: readonly SourceChange[],
+  hunkNav?: HunkNavigationOptions,
+): Extension {
+  const highlight = changedLineHighlights(changes, change =>
+    change.kind !== "deleted" ? backgrounds[change.kind] : undefined);
   const navField = hunkNav ? [StateField.define<DecorationSet>({
     create: (state) => buildHunkNavDecorations(state, changes, hunkNav),
     update(value, tr) {

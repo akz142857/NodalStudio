@@ -12,7 +12,7 @@ export interface LocalAgentSession {
   engine: LocalSessionEngine;
   profile: string;
   providerSessionId: string | null;
-  source: "nodal" | "codex" | "legacy" | "history";
+  source: "nodal" | "codex" | "native" | "legacy" | "history";
   title: string;
   cwd: string | null;
   worktreePath: string | null;

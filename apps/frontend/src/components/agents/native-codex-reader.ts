@@ -1,4 +1,5 @@
 import { invoke } from "../../platform/desktop-invoke";
+import type { NativeHistoryPage } from "./native-session-reader";
 
 export interface CodexSessionTarget {
   providerSessionId: string;
@@ -16,24 +17,8 @@ export interface CodexSessionSummary extends CodexSessionTarget {
   busy: boolean;
 }
 
-export interface CodexPreviewItem {
-  id: string;
-  role: "user" | "assistant";
-  text: string;
-}
-
-export interface CodexPreviewTurn {
-  id: string;
-  items: CodexPreviewItem[];
-}
-
 export interface CodexDiscoveryPage {
   sessions: CodexSessionSummary[];
-  nextCursor: string | null;
-}
-
-export interface CodexHistoryPage {
-  turns: CodexPreviewTurn[];
   nextCursor: string | null;
 }
 
@@ -48,7 +33,7 @@ export function readCodexSessionPage(
   profile: string,
   cursor: string | null = null,
 ) {
-  return invoke<CodexHistoryPage>("read_codex_session_page", { projectPath, providerSessionId, profile, cursor });
+  return invoke<NativeHistoryPage>("read_codex_session_page", { projectPath, providerSessionId, profile, cursor });
 }
 
 export function validateCodexSessionExecution(projectPath: string, session: CodexSessionTarget) {

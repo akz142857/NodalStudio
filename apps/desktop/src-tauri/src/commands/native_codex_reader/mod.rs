@@ -1,5 +1,6 @@
 //! Project-scoped history and archive operations for Codex. Discovery never loads a transcript.
 //! Preview is available on linked worktrees; execution additionally requires directory authorization.
+use super::native_session_reader::NativeHistoryPage;
 use crate::AppState;
 use crate::code_view::review::ReviewState;
 use serde::{Deserialize, Serialize};
@@ -48,26 +49,6 @@ pub(crate) struct DiscoveryPage {
     next_cursor: Option<String>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct CodexPreviewItem {
-    id: String,
-    role: &'static str,
-    text: String,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPreviewTurn {
-    id: String,
-    items: Vec<CodexPreviewItem>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CodexHistoryPage {
-    turns: Vec<CodexPreviewTurn>,
-    next_cursor: Option<String>,
-}
-
 #[cfg(feature = "mac-app-store")]
 const RESTRICTED: &str =
     "sandbox_restricted::Native Codex history is unavailable in the Mac App Store edition.";
@@ -80,6 +61,7 @@ mod local {
     };
     use crate::commands::agent_cli_driver::ensure_remote_ai_allowed;
     use crate::commands::local_agent_sessions::{ProjectScope, engine_profile, project_scope};
+    use crate::commands::native_session_reader::bounded_text;
     use std::path::{Path, PathBuf};
 
     pub(super) async fn scope(
@@ -164,7 +146,7 @@ mod local {
                 worktree_path: tree.path.to_str()?.to_owned(),
             },
             branch: tree.branch.clone(),
-            title: protocol::bounded_text(title.trim(), 180),
+            title: bounded_text(title.trim(), 180),
             updated_at: updated.to_rfc3339(),
             provider_created_at,
             archived,
@@ -357,7 +339,7 @@ pub(crate) async fn read_codex_session_page(
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
-) -> Result<CodexHistoryPage, String> {
+) -> Result<NativeHistoryPage, String> {
     #[cfg(not(feature = "mac-app-store"))]
     {
         local::validate_cursor(cursor.as_deref())?;

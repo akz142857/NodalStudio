@@ -8,11 +8,12 @@ import { useI18n } from "../../i18n";
 import type { Translate } from "../../i18n/messages";
 import {
   findTaskLocalSession, getLegacySessionEngines, listCompareCandidateSessions, validateLocalSessionExecution,
-  saveLocalAgentSession, setLocalAgentSessionState, type LocalAgentSession, type LocalAgentSessionInput, type LocalSessionState,
+  saveLocalAgentSession, setLocalAgentSessionState, type LocalAgentSession, type LocalAgentSessionInput, type LocalSessionEngine, type LocalSessionState,
 } from "../../platform/local-agent-sessions";
 import { ConversationList } from "./ConversationList";
 import { isUntitledConversation, useProjectConversations, useConversationHistory, useLinkedRunHistory, sessionHistoryKey, sessionRunsKey } from "./use-project-conversations";
 import { validateCodexSessionExecution } from "./native-codex-reader";
+import { NATIVE_HISTORY_ENGINES, type NativePreviewItem } from "./native-session-reader";
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import {
   cancelAgentCliTurn,
@@ -64,8 +65,11 @@ import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "../c
 import "../code-view/code-review.css";
 import {
   AgentContentCanvas,
+  AgentTurnRenderer,
+  buildTurnMessageBlocks,
   type AgentTableRef,
 } from "./renderer";
+import { AgentUserPromptContent } from "./AgentUserPromptContent";
 import { AgentTurnBubble } from "./sections/AgentTurnBubble";
 import { ActiveAgentRunProgress } from "./sections/AgentRunProgress";
 import { AgentRosterRowSnippet } from "./sections/AgentRosterRowSnippet";
@@ -885,11 +889,13 @@ export function AgentsWorkspace({
   const useSessionList = nativeSessionsEnabled && Boolean(activeWorktreePath && sessionProjectRoot);
   const legacyEngines = useQuery({ queryKey: ["legacy-agent-engines"], queryFn: getLegacySessionEngines,
     enabled: nativeSessionsEnabled, staleTime: Infinity, retry: false });
-  const readerAvailable = !offlineMode && remoteAiAllowed && installedTools.includes("codex")
-    && legacyEngines.isSuccess && !legacyEngines.data.includes("codex");
+  const historyReaders = new Set<LocalSessionEngine>(!offlineMode && remoteAiAllowed && legacyEngines.isSuccess
+    ? NATIVE_HISTORY_ENGINES.filter(engine => installedTools.includes(engine) && !legacyEngines.data.includes(engine))
+    : []);
+  const codexReaderAvailable = historyReaders.has("codex");
   const [archiveListOpen, setArchiveListOpen] = useState(false);
   const conversations = useProjectConversations({
-    root: sessionProjectRoot, repoKey, enabled: useSessionList && visible, canReadCodex: readerAvailable,
+    root: sessionProjectRoot, repoKey, enabled: useSessionList && visible, readers: historyReaders,
     archiveOpen: archiveListOpen,
     scope: allWorktrees ? null : activeWorktreePath, roleIds: [...new Set([LEAD_AGENT_ID, ...sessions.map(s => s.id)])],
     paths: [...new Set([...(changesQuery.data?.git?.worktrees ?? []).map(w => w.path), ...(activeWorktreePath ? [activeWorktreePath] : [])])],
@@ -914,18 +920,21 @@ export function AgentsWorkspace({
   const selectedTask = localTask ?? recoveredTask.data ?? null;
   const selectedConversationTitle = selectedLocalSession && isUntitledConversation(selectedLocalSession)
     ? selectedTask?.title ?? t("agentsWorkspace.sessions.untitled") : selectedLocalSession?.title;
+  const selectedConversationEngineLabel = selectedLocalSession && (selectedLocalSession.engine === "model_api"
+    ? "API" : NATIVE_TOOL_LABELS[selectedLocalSession.engine]);
   useEffect(() => {
     if (!localTask && recoveredTask.data) selectTask(recoveredTask.data);
   }, [localTask, recoveredTask.data, selectTask]);
   const planRepoKey = selectedTask?.repoKey ?? repoKey;
   const localCodexTarget = codexTarget(selectedLocalSession);
+  const readerAvailable = Boolean(selectedLocalSession && historyReaders.has(selectedLocalSession.engine));
   const nativeHistory = useConversationHistory(sessionProjectRoot, selectedLocalSession, useSessionList && visible && readerAvailable);
   const linkedHistory = useLinkedRunHistory(sessionProjectRoot, selectedLocalSession?.localSessionId);
   const historicalOnly = selectedLocalSession?.source === "history" || selectedLocalSession?.worktreeId === null;
   const readonlyConversation = selectedLocalSession && (!selection?.writable || historicalOnly || offlineMode || !remoteAiAllowed
     || selectedLocalSession.engine === "model_api" || !installedTools.includes(selectedLocalSession.engine));
   const localHistoryItems = useMemo(() => {
-    const items = new Map<string, import("./native-codex-reader").CodexPreviewItem>();
+    const items = new Map<string, NativePreviewItem>();
     for (const page of [...(nativeHistory.data?.pages ?? [])].reverse()) {
       for (const turn of page.turns) {
         for (const item of turn.items) items.set(`${turn.id}/${item.id}`, item);
@@ -2471,6 +2480,14 @@ export function AgentsWorkspace({
     onRunInTerminal({ command, cwd: activeSessionWorktreePath ?? undefined });
   }, [activeSessionWorktreePath, onRunInTerminal]);
 
+  const historyMessageProps = {
+    onCopy: handleCopy,
+    onOpenFilePath: codeNavigation && activeSessionWorktreePath ? handleOpenFilePath : undefined,
+    knownTables,
+    onLocateTable,
+    worktreePath: activeSessionWorktreePath,
+  };
+
   const syncComposerHeight = useCallback(() => {
     const el = composerRef.current;
     if (!el) return;
@@ -2678,7 +2695,7 @@ export function AgentsWorkspace({
     try {
       await Promise.all([
         conversations.reloadLocal(),
-        readerAvailable && conversations.refreshDiscovery()
+        historyReaders.size > 0 && conversations.refreshDiscovery()
           .catch(() => showToast(t("agentsWorkspace.sessions.historyUnavailable"), "error")),
       ]);
     } catch {
@@ -3450,8 +3467,8 @@ Task: `
         && /stream_failed|timeout|network|connection.*(lost|closed)|channel.*closed/i.test(String(error)));
       turnResult = preflightFailure ?? (parsed.code === "cancelled" || stopRequested.current.has(requestId)
         ? "stopped" : deliveryUnknown ? "uncertain" : "failed");
-      if (deliveryUnknown && conversation?.engine === "codex" && readerAvailable) {
-        await queryClient.invalidateQueries({ queryKey: sessionHistoryKey(conversation) });
+      if (deliveryUnknown && conversation && historyReaders.has(conversation.engine)) {
+        await queryClient.invalidateQueries({ queryKey: sessionHistoryKey(sessionProjectRoot, conversation) });
       }
       const errorMessage = deliveryUnknown ? `${t("agentsWorkspace.sessions.uncertain")} ${parsed.message}`
         : parsed.message.startsWith("unsupported_sandbox::")
@@ -3523,8 +3540,8 @@ Task: `
       if (useSessionList) {
         void conversations.reloadLocal();
         void queryClient.invalidateQueries({ queryKey: sessionRunsKey(sessionProjectRoot, liveId) });
-        if (conversation?.engine === "codex" && readerAvailable) {
-          void queryClient.invalidateQueries({ queryKey: sessionHistoryKey(conversation) });
+        if (conversation && historyReaders.has(conversation.engine)) {
+          void queryClient.invalidateQueries({ queryKey: sessionHistoryKey(sessionProjectRoot, conversation) });
         }
         runBindings.current.delete(runId);
       }
@@ -4750,19 +4767,19 @@ Task: `
                     onSelect={session => selectConversation(session)}
                     canManage={canManageConversation} onChangeState={changeConversationState}
                     onCompare={id => { setActiveCompareRunId(id); setViewMode("chat"); }}
-                    more={conversations.local.hasNextPage || conversations.discovery.hasNextPage && readerAvailable ? () => {
+                    more={conversations.local.hasNextPage || conversations.discovery.hasNextPage ? () => {
                       if (conversations.local.hasNextPage) void conversations.local.fetchNextPage();
-                      if (readerAvailable && conversations.discovery.hasNextPage) void conversations.discovery.fetchNextPage();
+                      if (conversations.discovery.hasNextPage) void conversations.discovery.fetchNextPage();
                     } : undefined}
-                    moreArchived={readerAvailable && conversations.archivedDiscovery.hasNextPage
+                    moreArchived={codexReaderAvailable && conversations.archivedDiscovery.hasNextPage
                       ? () => void conversations.archivedDiscovery.fetchNextPage() : undefined}
-                    refreshArchive={readerAvailable
+                    refreshArchive={codexReaderAvailable
                       ? () => void conversations.archivedDiscovery.refetch({ cancelRefetch: false }) : undefined}
                     onArchiveOpenChange={setArchiveListOpen}
-                    syncingArchive={readerAvailable && conversations.archivedDiscovery.isFetching}
+                    syncingArchive={codexReaderAvailable && conversations.archivedDiscovery.isFetching}
                     busy={conversations.local.isFetching || conversations.discovery.isFetching}
                     localUnavailable={Boolean(conversations.local.error || conversations.migration.error)}
-                    historyUnavailable={readerAvailable && (conversations.discovery.isError || conversations.archivedDiscovery.isError)}
+                    historyUnavailable={conversations.discovery.isError || (codexReaderAvailable && conversations.archivedDiscovery.isError)}
                     limit={listLimit} onExpand={() => setListLimit(limit => limit + 50)} />
                 ) : effectiveSessions.length === 0 ? (
                   <p className="agents-workspace-roster-empty">{t("agentsWorkspace.rosterEmpty")}</p>
@@ -5058,7 +5075,7 @@ Task: `
                         {selectedLocalSession && <section className="agents-conversation-preview" aria-label={t("agentsWorkspace.sessions.title")}>
                           {readonlyConversation && <strong>{t("agentsWorkspace.sessions.preview")}</strong>}
                           <small title={selectedLocalSession.cwd ?? undefined}>
-                            {selectedLocalSession.engine === "model_api" ? "API" : NATIVE_TOOL_LABELS[selectedLocalSession.engine]}
+                            {selectedConversationEngineLabel}
                             {" · "}{t(`agentsWorkspace.sessions.source.${selectedLocalSession.source}`)}
                           </small>
                           {nativeHistory.hasNextPage && readerAvailable && <Button size="small" onClick={() => void nativeHistory.fetchNextPage()}>
@@ -5067,17 +5084,27 @@ Task: `
                             {t("agentsWorkspace.sessions.lastPosition")}</Button>}
                           {linkedHistory.hasNextPage && !localHistoryItems.size && <Button size="small" onClick={() => void linkedHistory.fetchNextPage()}>
                             {t("agentsWorkspace.sessions.earlier")}</Button>}
-                          {[...localHistoryItems].map(([key, item]) => <article key={key} className="agents-native-message" data-role={item.role}>
-                            <strong>{item.role === "user" ? t("agentsWorkspace.sessions.user") : "Codex"}</strong>
-                            <div>{item.text}</div>
-                          </article>)}
+                          {[...localHistoryItems].map(([key, item]) => (
+                            <article key={key} className="agents-native-message" data-role={item.role}>
+                              <strong>{item.role === "user" ? t("agentsWorkspace.sessions.user") : selectedConversationEngineLabel}</strong>
+                              {item.role === "user" ? (
+                                <AgentUserPromptContent prompt={item.text} {...historyMessageProps} />
+                              ) : (
+                                <AgentTurnRenderer
+                                  blocks={buildTurnMessageBlocks({ responseText: item.text }, null)}
+                                  markdownClassName="agents-chat-markdown"
+                                  {...historyMessageProps}
+                                />
+                              )}
+                            </article>
+                          ))}
                           {historicalOnly && <p>{t("agentsWorkspace.sessions.historyReason")}</p>}
-                          {selectedLocalSession.providerSessionId && (selectedLocalSession.engine !== "codex" || !readerAvailable || nativeHistory.isError) && <p role="status">
+                          {selectedLocalSession.providerSessionId && (!readerAvailable || nativeHistory.isError) && <p role="status">
                             {t(localHistoryItems.size || sessionRuns.length ? "agentsWorkspace.sessions.partial" : "agentsWorkspace.sessions.summary")}
                             {nativeHistory.isError && ` ${t("agentsWorkspace.sessions.historyUnavailable")}`}
                           </p>}
                           <div className="agents-conversation-actions">
-                            {localCodexTarget && readerAvailable && <Button size="small" disabled={nativeHistory.isFetching}
+                            {selectedLocalSession.providerSessionId && readerAvailable && <Button size="small" disabled={nativeHistory.isFetching}
                               onClick={() => void nativeHistory.refreshLatest()}>{t("agentsWorkspace.sessions.refresh")}</Button>}
                             {readonlyConversation && !historicalOnly && <Button size="small" variant="primary"
                               disabled={remoteAiBlocked || selectedLocalSession.engine === "model_api" || !installedTools.includes(selectedLocalSession.engine)}

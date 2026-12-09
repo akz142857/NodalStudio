@@ -2766,6 +2766,8 @@ pub fn run() {
                 commands::native_codex_reader::discover_codex_sessions,
                 commands::native_codex_reader::read_codex_session_page,
                 commands::native_codex_reader::validate_codex_session_execution,
+                commands::native_session_reader::discover_external_agent_sessions,
+                commands::native_session_reader::read_external_agent_session_page,
                 commands::agent_orchestrator_mcp::list_agent_orchestrator_plans,
                 commands::agent_orchestrator_mcp::count_interrupted_agent_plans,
                 commands::agent_orchestrator_mcp::prepare_resume_agent_orchestrator_plan,

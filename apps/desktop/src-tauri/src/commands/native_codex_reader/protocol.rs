@@ -8,9 +8,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
-use super::{CodexHistoryPage, CodexPreviewItem, CodexPreviewTurn};
 use crate::commands::agent_tools::{
     AgentNativeToolKind, resolve_native_tool_binary, resolved_shell_path_env,
+};
+use crate::commands::native_session_reader::{
+    NativeHistoryPage, NativePreviewItem, NativePreviewTurn, bounded_text,
 };
 
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -248,7 +250,7 @@ impl Reader {
         &mut self,
         id: &str,
         cursor: Option<&str>,
-    ) -> Result<CodexHistoryPage, String> {
+    ) -> Result<NativeHistoryPage, String> {
         let page: Page<Turn> = self.request("thread/turns/list", json!({
             "threadId":id, "cursor":cursor, "limit":12, "sortDirection":"desc", "itemsView":"summary",
         })).await?;
@@ -256,27 +258,19 @@ impl Reader {
             .data
             .into_iter()
             .rev()
-            .map(|turn| CodexPreviewTurn {
+            .map(|turn| NativePreviewTurn {
                 id: turn.id,
                 items: turn.items.iter().filter_map(preview_item).collect(),
             })
             .collect();
-        Ok(CodexHistoryPage {
+        Ok(NativeHistoryPage {
             turns,
             next_cursor: page.next_cursor,
         })
     }
 }
 
-pub(super) fn bounded_text(value: &str, limit: usize) -> String {
-    if let Some((end, _)) = value.char_indices().nth(limit) {
-        format!("{}…", &value[..end])
-    } else {
-        value.to_owned()
-    }
-}
-
-fn preview_item(item: &Value) -> Option<CodexPreviewItem> {
+fn preview_item(item: &Value) -> Option<NativePreviewItem> {
     let id = item.get("id")?.as_str()?.to_owned();
     let (role, content) = match item.get("type")?.as_str()? {
         "agentMessage" => ("assistant", item.get("text")?.as_str()?.to_owned()),
@@ -297,7 +291,7 @@ fn preview_item(item: &Value) -> Option<CodexPreviewItem> {
         }
         _ => return None,
     };
-    Some(CodexPreviewItem {
+    Some(NativePreviewItem {
         id,
         role,
         text: bounded_text(&content, 32_768),

@@ -282,7 +282,7 @@ pub(crate) fn engine_profile(engine: &str) -> String {
     normalize_path(&absolute).to_string_lossy().into_owned()
 }
 
-fn authorized_root(
+pub(super) fn authorized_root(
     app: &AppHandle,
     review: &ReviewState,
     project_root: &str,
@@ -391,6 +391,10 @@ pub(crate) async fn validate_execution(
         return Err("Open this conversation's original worktree in Code to authorize it.".into());
     }
     super::agent_cli_driver::ensure_remote_ai_allowed(&state.store, None).await?;
+    #[cfg(not(feature = "mac-app-store"))]
+    if row.source == "native" {
+        super::native_session_reader::validate_binding(&scope, &row).await?;
+    }
     Ok(row)
 }
 
@@ -408,15 +412,18 @@ impl LocalAgentSessionInput {
         let tree = scope
             .match_cwd(Path::new(&self.cwd))
             .ok_or("Original session directory is outside this project or unavailable.")?;
+        let external = matches!(
+            (self.source.as_str(), self.engine.as_str()),
+            ("codex", "codex") | ("native", "claude_code" | "antigravity")
+        );
         if tree.path != normalize_path(Path::new(&self.worktree_path))
             || !ENGINES.contains(&self.engine.as_str())
-            || !matches!(self.source.as_str(), "nodal" | "codex")
-            || (self.source == "codex"
-                && (self.engine != "codex"
-                    || self
-                        .provider_session_id
-                        .as_ref()
-                        .is_none_or(|v| v.trim().is_empty())))
+            || (self.source != "nodal" && !external)
+            || (external
+                && self
+                    .provider_session_id
+                    .as_ref()
+                    .is_none_or(|id| id.trim().is_empty()))
         {
             return Err("Invalid native session scope or source.".into());
         }
@@ -425,7 +432,7 @@ impl LocalAgentSessionInput {
             return Err("The active CLI profile has changed.".into());
         }
         let age = tree.compare_native_age(self.provider_created_at);
-        let predates_checkout = self.source == "codex" && age == Some(std::cmp::Ordering::Less);
+        let predates_checkout = external && age == Some(std::cmp::Ordering::Less);
         if predates_checkout && self.run_id.is_some() {
             return Err("The native session predates the current checkout.".into());
         }
@@ -475,6 +482,9 @@ pub(crate) async fn save_local_agent_sessions(
     if inputs.len() > 50 {
         return Err("Save up to 50 sessions per page.".into());
     }
+    if inputs.iter().any(|input| input.source == "native") {
+        return Err("External conversations must be discovered by their native reader.".into());
+    }
     let scope = scope_for(&app, &review, &project_root)?;
     for key in inputs.iter().filter_map(|input| input.repo_key.as_deref()) {
         if !review.matches_agent_project(&app, &normalize_path(Path::new(&project_root)), key) {
@@ -509,6 +519,36 @@ pub(super) fn codex_discovery_update(
         cwd: target.cwd.clone(),
         worktree_path: target.worktree_path.clone(),
         updated_at,
+        repo_key: None,
+        local_session_id: None,
+        role_id: None,
+        task_id: None,
+        compare_run_id: None,
+        run_id: None,
+    }
+    .into_update(scope)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) fn external_discovery_update(
+    scope: &ProjectScope,
+    engine: &str,
+    profile: &str,
+    session: super::native_session_reader::ExternalSession,
+) -> Result<SessionUpdate, String> {
+    let tree = scope
+        .match_cwd(&session.cwd)
+        .ok_or("The native conversation is outside the selected project.")?;
+    LocalAgentSessionInput {
+        engine: engine.into(),
+        profile: Some(profile.into()),
+        provider_created_at: session.created_at,
+        provider_session_id: Some(session.id),
+        source: "native".into(),
+        title: session.title,
+        cwd: session.cwd.to_string_lossy().into_owned(),
+        worktree_path: tree.path.to_string_lossy().into_owned(),
+        updated_at: session.updated_at,
         repo_key: None,
         local_session_id: None,
         role_id: None,
@@ -699,21 +739,24 @@ async fn cursor_scope(
     expected_profile: Option<&str>,
 ) -> Result<(String, String), String> {
     let repository = repository_for(app, review, root)?;
-    let profile = engine_profile("codex");
-    if expected_profile.is_some_and(|p| p != profile) {
-        return Err("The active CLI profile has changed.".into());
-    }
-    if let Some(id) = session {
+    let profile = if let Some(id) = session {
         let row = state
             .store
             .manageable_local_agent_session(&repository, id)
             .await
-            .map_err(safe_store_error)?;
-        if row.is_none_or(|r| {
-            r.engine != "codex" || r.profile != profile || r.provider_session_id.is_none()
-        }) {
-            return Err("This page bookmark belongs to another conversation or profile.".into());
-        }
+            .map_err(safe_store_error)?
+            .filter(|row| {
+                matches!(row.engine.as_str(), "codex" | "claude_code" | "antigravity")
+                    && row.profile == engine_profile(&row.engine)
+                    && row.provider_session_id.is_some()
+            })
+            .ok_or("This page bookmark belongs to another conversation or profile.")?;
+        row.profile
+    } else {
+        engine_profile("codex")
+    };
+    if expected_profile.is_some_and(|p| p != profile) {
+        return Err("The active CLI profile has changed.".into());
     }
     Ok((repository, profile))
 }
