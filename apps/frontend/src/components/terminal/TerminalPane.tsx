@@ -388,6 +388,23 @@ export function TerminalPane({
     searchRef.current = searchAddon;
 
     const disposables: { dispose: () => void }[] = [];
+    const screen = term.element?.querySelector<HTMLElement>(".xterm-screen");
+    const syncRowHeight = () => {
+      // Both xterm renderers set the screen's inline height to the rendered grid height.
+      const height = Number.parseFloat(screen?.style.height ?? "");
+      if (height > 0 && term.rows > 0) {
+        container.style.setProperty("--terminal-row-height", `${height / term.rows}px`);
+      }
+    };
+    if (screen) {
+      syncRowHeight();
+      const screenObserver = new MutationObserver(syncRowHeight);
+      screenObserver.observe(screen, { attributes: true, attributeFilter: ["style"] });
+      disposables.push({ dispose: () => {
+        screenObserver.disconnect();
+        container.style.removeProperty("--terminal-row-height");
+      } });
+    }
     const preserveSelectionOnRightClick = (event: globalThis.MouseEvent) => {
       const isContextClick = event.button === 2 || (apple && event.button === 0 && event.ctrlKey);
       if (isContextClick && term.hasSelection()) {
@@ -424,6 +441,7 @@ export function TerminalPane({
       stopCopyMode(true);
     }));
     disposables.push(term.onResize(({ cols }) => {
+      syncRowHeight();
       history.resize(cols);
       setFindMatch(undefined);
       validateCopyMode();
@@ -1599,8 +1617,8 @@ export function TerminalPane({
     <div
       className="terminal-pane"
       data-active={isActive || undefined}
-      data-split={isSplit || undefined}
-      onMouseDown={() => onFocusPane(pane.paneId)}
+      data-split={(isSplit && !isZoomed) || undefined}
+      onMouseDownCapture={() => onFocusPane(pane.paneId)}
       onDoubleClick={handleDoubleClick}
       onContextMenu={handlePaneContextMenu}
     >

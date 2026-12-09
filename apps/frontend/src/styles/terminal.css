@@ -850,8 +850,6 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .terminal-shell-panel {
-  box-sizing: border-box;
-  padding-block-end: var(--ds-space-2);
   background: var(--ds-terminal-bg);
 }
 
@@ -990,27 +988,48 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   box-sizing: border-box;
 }
 
-.terminal-pane[data-split] {
-  border: 1px solid transparent;
-}
-
-.terminal-pane[data-split][data-active] {
-  border-color: color-mix(in srgb, var(--ds-accent) 45%, transparent);
-}
-
-.terminal-pane:has(.xterm.focus),
 .agent-session-terminal-wrap:has(.xterm.focus) {
   outline: var(--ds-focus-ring);
   outline-offset: var(--ds-editor-focus-inset);
 }
 
 .terminal-xterm-host {
+  --terminal-padding-block: 6px;
+
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  padding: 6px 8px;
+  /* xterm's fit addon reads the host's computed width and height as content dimensions. */
+  box-sizing: content-box;
+  padding: var(--terminal-padding-block) 8px;
   overflow: hidden;
   background: var(--ds-terminal-bg);
+}
+
+.terminal-pane[data-split] .terminal-xterm-host {
+  position: relative;
+  isolation: isolate;
+}
+
+.terminal-pane[data-split][data-active] .terminal-xterm-host::before {
+  content: "";
+  position: absolute;
+  inset-block-start: calc(var(--terminal-padding-block) + (var(--terminal-row-height, 20px) - var(--ds-space-3)) / 2);
+  inset-inline-start: 3px;
+  inline-size: 2px;
+  block-size: var(--ds-space-3);
+  border-radius: var(--ds-radius-pill);
+  background: color-mix(in srgb, var(--ds-terminal-fg) 65%, var(--ds-terminal-bg));
+  pointer-events: none;
+}
+
+.terminal-pane[data-split]:not([data-active]) .terminal-xterm-host::after {
+  content: "";
+  position: absolute;
+  z-index: 12;
+  inset: 0;
+  background: rgb(128 128 128 / 8%);
+  pointer-events: none;
 }
 
 .terminal-xterm-host .xterm,
@@ -1208,8 +1227,13 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 @media (forced-colors: active) {
-  .terminal-pane[data-split][data-active] { border-color: Highlight; }
-  .terminal-pane:has(.xterm.focus),
+  .terminal-pane[data-split][data-active] .terminal-xterm-host::before {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+  .terminal-pane[data-split]:not([data-active]) .terminal-xterm-host::after {
+    display: none;
+  }
   .agent-session-terminal-wrap:has(.xterm.focus) { outline-color: Highlight; }
   :is(.terminal-xterm-host, .agent-session-xterm) .xterm .composition-view {
     color: CanvasText;
