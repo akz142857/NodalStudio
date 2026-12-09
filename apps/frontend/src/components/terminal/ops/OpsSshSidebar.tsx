@@ -1,4 +1,11 @@
-import { useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
 import { useI18n, type Translate } from "../../../i18n";
@@ -100,6 +107,18 @@ export function OpsSshSidebar({
   onDisconnectAll,
 }: OpsSshSidebarProps) {
   const { t } = useI18n();
+  const savedHostsListId = useId();
+  const [savedHostsCollapsed, setSavedHostsCollapsed] = useState(false);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const savedHostsSectionRef = useRef<HTMLElement | null>(null);
+  const savedHostsListRef = useRef<HTMLUListElement | null>(null);
+  const savedHostsDockRef = useRef<HTMLDivElement | null>(null);
+  const savedHostsToggleRef = useRef<HTMLButtonElement | null>(null);
+  const pendingSavedHostsTransitionRef = useRef<{
+    fromTop: number;
+    toCollapsed: boolean;
+    restoreFocus: boolean;
+  } | null>(null);
   const [menu, setMenu] = useState<{
     x?: number;
     y?: number;
@@ -109,18 +128,8 @@ export function OpsSshSidebar({
     actions: SchemaObjectMenuAction[];
   } | null>(null);
 
-  if (!open) return null;
-
-  const activeTag = filter.kind === "tag" ? tags.find((tag) => tag.id === filter.tagId) : undefined;
-  const headerTitle =
-    filter.kind === "active"
-      ? t("ops.activeTunnels")
-      : activeTag
-        ? activeTag.name
-        : t("ops.allHosts");
-
-  const anyTunnelRunning = hosts.some((host) => isTunnelActive(runtimes[host.id]));
-  const visibleHosts = filterOpsHosts(hosts, tags, runtimes, filter, search);
+  const visibleHosts = open ? filterOpsHosts(hosts, tags, runtimes, filter, search) : [];
+  const isSearching = search.trim().length > 0;
 
   function isHostRunning(host: SshHostProfile): boolean {
     if (isTunnelActive(runtimes[host.id])) return true;
@@ -137,6 +146,114 @@ export function OpsSshSidebar({
   const pinnedHosts = inactiveVisibleHosts.filter((host) => host.pinned);
   const regularHosts = inactiveVisibleHosts.filter((host) => !host.pinned);
   const hasLeadingSection = connectedHosts.length > 0 || pinnedHosts.length > 0;
+  const canCollapseSavedHosts = filter.kind === "all" && regularHosts.length > 0 && !isSearching;
+  const isSavedHostsCollapsed = canCollapseSavedHosts && savedHostsCollapsed;
+
+  useLayoutEffect(() => {
+    const pending = pendingSavedHostsTransitionRef.current;
+    if (!pending) return;
+    pendingSavedHostsTransitionRef.current = null;
+    if (!open || pending.toCollapsed !== isSavedHostsCollapsed) return;
+
+    const toggleEl = savedHostsToggleRef.current;
+    if (pending.restoreFocus) {
+      toggleEl?.focus({ preventScroll: true });
+    }
+
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (prefersReducedMotion) return;
+
+    const sidebarHeight = sidebarRef.current?.getBoundingClientRect().height || 600;
+    const clampDelta = (delta: number) => Math.max(-sidebarHeight, Math.min(sidebarHeight, delta));
+
+    if (isSavedHostsCollapsed) {
+      const dockEl = savedHostsDockRef.current;
+      if (!dockEl || typeof dockEl.animate !== "function") return;
+      const targetTop = (toggleEl ?? dockEl).getBoundingClientRect().top;
+      const deltaY = clampDelta(pending.fromTop - targetTop);
+      if (Math.abs(deltaY) <= 1) return;
+      for (const animation of dockEl.getAnimations?.() ?? []) {
+        animation.cancel();
+      }
+      dockEl.animate(
+        [
+          { transform: `translate3d(0, ${deltaY}px, 0)`, borderTopColor: "transparent" },
+          { transform: "translate3d(0, 0, 0)", borderTopColor: "var(--ds-separator)" },
+        ],
+        {
+          duration: 240,
+          easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+        },
+      );
+      return;
+    }
+
+    toggleEl?.scrollIntoView?.({ block: "nearest" });
+    const sectionEl = savedHostsSectionRef.current;
+    const listEl = savedHostsListRef.current;
+    if (!sectionEl || typeof sectionEl.animate !== "function") return;
+    const targetTop = (toggleEl ?? sectionEl).getBoundingClientRect().top;
+    const deltaY = clampDelta(pending.fromTop - targetTop);
+    if (Math.abs(deltaY) <= 1) return;
+
+    for (const animation of sectionEl.getAnimations?.() ?? []) {
+      animation.cancel();
+    }
+    sectionEl.animate(
+      [
+        { transform: `translate3d(0, ${deltaY}px, 0)` },
+        { transform: "translate3d(0, 0, 0)" },
+      ],
+      {
+        duration: 240,
+        easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+      },
+    );
+
+    if (listEl && typeof listEl.animate === "function") {
+      for (const animation of listEl.getAnimations?.() ?? []) {
+        animation.cancel();
+      }
+      listEl.animate(
+        [
+          { opacity: 0 },
+          { opacity: 1 },
+        ],
+        {
+          duration: 200,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        },
+      );
+    }
+  }, [isSavedHostsCollapsed, open]);
+
+  if (!open) return null;
+
+  function handleToggleSavedHosts() {
+    if (!canCollapseSavedHosts) return;
+    const toggleEl = savedHostsToggleRef.current;
+    const fromTop = toggleEl?.getBoundingClientRect().top ?? 0;
+    const nextCollapsed = !isSavedHostsCollapsed;
+    pendingSavedHostsTransitionRef.current = {
+      fromTop,
+      toCollapsed: nextCollapsed,
+      restoreFocus: typeof document !== "undefined" && document.activeElement === toggleEl,
+    };
+    setSavedHostsCollapsed(nextCollapsed);
+  }
+
+  const activeTag = filter.kind === "tag" ? tags.find((tag) => tag.id === filter.tagId) : undefined;
+  const headerTitle =
+    filter.kind === "active"
+      ? t("ops.activeTunnels")
+      : activeTag
+        ? activeTag.name
+        : t("ops.allHosts");
+
+  const anyTunnelRunning = hosts.some((host) => isTunnelActive(runtimes[host.id]));
 
   const panelMenuActions: SchemaObjectMenuAction[] = [
     { label: t("ops.addHost"), run: onCreateHost },
@@ -487,6 +604,7 @@ export function OpsSshSidebar({
 
   return (
     <aside
+      ref={sidebarRef}
       id={id}
       className="ops-ssh-sidebar"
       style={{ width: `${width}px` }}
@@ -618,20 +736,65 @@ export function OpsSshSidebar({
                 <ul className="ops-host-list">{pinnedHosts.map(renderHostCard)}</ul>
               </section>
             )}
-            {regularHosts.length > 0 && (
-              <section className="ops-host-section" aria-label={t("ops.savedHostsSection")}>
-                {hasLeadingSection && (
+            {regularHosts.length > 0 && !isSavedHostsCollapsed && (
+              <section
+                ref={savedHostsSectionRef}
+                className="ops-host-section ops-host-section-saved"
+                aria-label={t("ops.savedHostsSection")}
+              >
+                {canCollapseSavedHosts ? (
+                  <h3 className="ops-host-section-heading-collapsible">
+                    <button
+                      ref={savedHostsToggleRef}
+                      type="button"
+                      className="ops-section-toggle"
+                      aria-expanded={true}
+                      aria-controls={savedHostsListId}
+                      title={t("ops.collapseSavedHosts")}
+                      onClick={handleToggleSavedHosts}
+                    >
+                      <ActionIcon name="chevronDown" className="ops-section-chevron" />
+                      <span>{t("ops.savedHostsSection")}</span>
+                      <span className="ops-section-count">{regularHosts.length}</span>
+                    </button>
+                  </h3>
+                ) : hasLeadingSection ? (
                   <h3>
                     <span>{t("ops.savedHostsSection")}</span>
                     <span className="ops-section-count">{regularHosts.length}</span>
                   </h3>
-                )}
-                <ul className="ops-host-list">{regularHosts.map(renderHostCard)}</ul>
+                ) : null}
+                <ul id={savedHostsListId} ref={savedHostsListRef} className="ops-host-list">
+                  {regularHosts.map(renderHostCard)}
+                </ul>
               </section>
             )}
           </>
         )}
       </div>
+
+      {isSavedHostsCollapsed && (
+        <div
+          ref={savedHostsDockRef}
+          className="ops-saved-hosts-dock"
+          data-collapsed="true"
+        >
+          <h3 className="ops-saved-hosts-dock-heading">
+            <button
+              ref={savedHostsToggleRef}
+              type="button"
+              className="ops-section-toggle ops-section-toggle-docked"
+              aria-expanded={false}
+              title={t("ops.expandSavedHosts")}
+              onClick={handleToggleSavedHosts}
+            >
+              <ActionIcon name="chevronUp" className="ops-section-chevron" />
+              <span>{t("ops.savedHostsSection")}</span>
+              <span className="ops-section-count">{regularHosts.length}</span>
+            </button>
+          </h3>
+        </div>
+      )}
 
       {menu &&
         (menu.anchor ? (

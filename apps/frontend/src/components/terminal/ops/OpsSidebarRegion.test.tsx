@@ -452,4 +452,78 @@ describe("OpsSidebarRegion", () => {
       profile: { id: "host-legacy" },
     });
   });
+
+  it("collapses SSH Hosts into a bottom-docked bar in All Hosts view and expands back on click", async () => {
+    const { api } = createMockOpsApi();
+    render(
+      <Harness
+        api={api}
+        sshHostSessions={{
+          "host-prod": { running: 1, spawning: 0 },
+        }}
+      />,
+    );
+
+    expect(await screen.findByText("Dragonfly Prod")).toBeTruthy();
+    expect(screen.getByText("QA Cluster")).toBeTruthy();
+
+    // Initially expanded in-flow inside the host list
+    const expandedToggle = screen.getByRole("button", { name: /SSH Hosts/i });
+    expect(expandedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(expandedToggle.closest(".ops-sidebar-list")).toBeTruthy();
+    expect(document.querySelector(".ops-saved-hosts-dock")).toBeNull();
+
+    // Click SSH Hosts -> collapses regular SSH hosts and docks the row at the bottom
+    fireEvent.click(expandedToggle);
+    expect(screen.getByText("Dragonfly Prod")).toBeTruthy();
+    expect(screen.queryByText("QA Cluster")).toBeNull();
+
+    const dockedToggle = screen.getByRole("button", { name: /SSH Hosts/i });
+    expect(dockedToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(dockedToggle.closest(".ops-saved-hosts-dock")).toBeTruthy();
+    expect(dockedToggle.closest(".ops-sidebar-list")).toBeNull();
+
+    // Searching while collapsed temporarily reveals matching SSH hosts
+    const searchInput = screen.getByPlaceholderText("Filter hosts, tags, or ports…");
+    fireEvent.change(searchInput, { target: { value: "QA" } });
+    expect(screen.getByText("QA Cluster")).toBeTruthy();
+    expect(document.querySelector(".ops-saved-hosts-dock")).toBeNull();
+
+    // Clearing search returns to the bottom-docked collapsed state
+    fireEvent.change(searchInput, { target: { value: "" } });
+    expect(screen.queryByText("QA Cluster")).toBeNull();
+    expect(document.querySelector(".ops-saved-hosts-dock")).toBeTruthy();
+
+    // Click bottom-docked SSH Hosts -> expands back into the list
+    fireEvent.click(screen.getByRole("button", { name: /SSH Hosts/i }));
+    expect(screen.getByText("QA Cluster")).toBeTruthy();
+    const reopenedToggle = screen.getByRole("button", { name: /SSH Hosts/i });
+    expect(reopenedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(reopenedToggle.closest(".ops-sidebar-list")).toBeTruthy();
+    expect(document.querySelector(".ops-saved-hosts-dock")).toBeNull();
+  });
+
+  it("allows collapsing SSH Hosts in All Hosts view even when no connected or pinned hosts exist", async () => {
+    const onlyRegularHost: SshHostProfile = {
+      ...INITIAL_HOSTS[1],
+      id: "host-regular-only",
+      name: "Standalone Box",
+      pinned: false,
+    };
+    const { api } = createMockOpsApi({ hosts: [onlyRegularHost] });
+    render(<Harness api={api} />);
+
+    expect(await screen.findByText("Standalone Box")).toBeTruthy();
+
+    const toggle = screen.getByRole("button", { name: /SSH Hosts/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(toggle);
+    expect(screen.queryByText("Standalone Box")).toBeNull();
+    expect(document.querySelector(".ops-saved-hosts-dock")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /SSH Hosts/i }));
+    expect(screen.getByText("Standalone Box")).toBeTruthy();
+    expect(document.querySelector(".ops-saved-hosts-dock")).toBeNull();
+  });
 });

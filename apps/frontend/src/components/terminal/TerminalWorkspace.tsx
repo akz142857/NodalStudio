@@ -1,9 +1,10 @@
 import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useResolvedTheme } from "../../design-system/theme";
+import { readPanelWidth, writePanelWidth } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
@@ -14,6 +15,7 @@ import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
 import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { IconButton } from "../IconButton";
+import { SidebarRail } from "../SidebarRail";
 import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
 import { formatCommandShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { writeTerminalClipboard } from "./terminal-clipboard";
@@ -47,6 +49,7 @@ export interface TerminalWorkspaceProps {
   setSidebarOpen?: (open: boolean | ((prev: boolean) => boolean)) => void;
   detailsId?: string;
   detailsOpen?: boolean;
+  onCloseDetails?: () => void;
   onOpenTerminalSettings?: () => void;
   visible: boolean;
   settings?: TerminalSettings;
@@ -61,6 +64,10 @@ export interface TerminalWorkspaceProps {
 }
 
 const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = defaultAppSettings().terminal!;
+const TERMINAL_DETAILS_WIDTH_KEY = "nodalstudio:terminal:details-width";
+const TERMINAL_DETAILS_DEFAULT_WIDTH = 280;
+const TERMINAL_DETAILS_MIN_WIDTH = 220;
+const TERMINAL_DETAILS_MAX_WIDTH = 480;
 
 export function TerminalWorkspace({
   api,
@@ -71,6 +78,7 @@ export function TerminalWorkspace({
   setSidebarOpen,
   detailsId,
   detailsOpen,
+  onCloseDetails,
   onOpenTerminalSettings,
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
@@ -87,6 +95,28 @@ export function TerminalWorkspace({
   const [internalSidebarOpen, setInternalSidebarOpen] = useState(sidebarOpen);
   const resolvedSidebarOpen = setSidebarOpen ? sidebarOpen : internalSidebarOpen;
   const resolvedSetSidebarOpen = setSidebarOpen ?? setInternalSidebarOpen;
+  const mainColumn = useRef<HTMLDivElement>(null);
+  const detailsPanel = useRef<HTMLElement>(null);
+  const [preferredDetailsWidth, setPreferredDetailsWidth] = useState(() =>
+    readPanelWidth(TERMINAL_DETAILS_WIDTH_KEY, TERMINAL_DETAILS_DEFAULT_WIDTH, TERMINAL_DETAILS_MIN_WIDTH, TERMINAL_DETAILS_MAX_WIDTH));
+  const [maxDetailsWidth, setMaxDetailsWidth] = useState(TERMINAL_DETAILS_MAX_WIDTH);
+  const detailsWidth = Math.min(preferredDetailsWidth, maxDetailsWidth);
+
+  useLayoutEffect(() => {
+    const main = mainColumn.current;
+    const details = detailsPanel.current;
+    if (!visible || !detailsOpen || !main || !details || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const availableWidth = main.clientWidth + details.clientWidth;
+      if (availableWidth > 0) {
+        setMaxDetailsWidth(Math.max(120, Math.min(TERMINAL_DETAILS_MAX_WIDTH, Math.floor(availableWidth / 2))));
+      }
+    });
+    observer.observe(main);
+    observer.observe(details);
+    return () => observer.disconnect();
+  }, [detailsOpen, visible]);
+
   const [store] = useState(createTerminalStore);
   const tabs = useTerminalStore(store, (state) => state.tabs);
   const activeTabId = useTerminalStore(store, (state) => state.activeTabId);
@@ -643,7 +673,7 @@ export function TerminalWorkspace({
       store.getState().createTab({ cwd: detail?.cwd, customTitle: detail?.title });
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (!visible || event.defaultPrevented || event.isComposing || event.keyCode === 229 || hasActiveTerminalComposition(event.target)) return;
+      if (!visible || event.defaultPrevented || event.isComposing || hasActiveTerminalComposition(event.target)) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("dialog[open], [aria-modal='true']")) return;
       const apple = usesAppleKeyboard();
@@ -659,6 +689,7 @@ export function TerminalWorkspace({
         if (!event.repeat) store.getState().cycleTab(bracketDir);
         return;
       }
+      if (event.keyCode === 229) return;
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
         event.preventDefault();
         if (!event.repeat) store.getState().cycleTab(event.shiftKey ? -1 : 1);
@@ -764,7 +795,7 @@ export function TerminalWorkspace({
         />
       )}
 
-      <div className="terminal-main-column">
+      <div className="terminal-main-column" ref={mainColumn}>
       <TerminalTabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -904,7 +935,16 @@ export function TerminalWorkspace({
       </div>
       </div>
 
-      {detailsOpen && <aside id={detailsId} className="terminal-session-details" aria-label={t("terminal.details")}>
+      {detailsOpen && <SidebarRail side="right" expanded controls={detailsId}
+        label={t("navigation.resize", { value0: t("terminal.details") })}
+        width={detailsWidth} minWidth={Math.min(TERMINAL_DETAILS_MIN_WIDTH, maxDetailsWidth)} maxWidth={maxDetailsWidth}
+        onResize={(width) => {
+          if (width >= TERMINAL_DETAILS_MIN_WIDTH) writePanelWidth(TERMINAL_DETAILS_WIDTH_KEY, width);
+          setPreferredDetailsWidth(width);
+        }}
+        onToggle={onCloseDetails} />}
+      {detailsOpen && <aside id={detailsId} ref={detailsPanel} className="terminal-session-details" aria-label={t("terminal.details")}
+        style={{ width: detailsWidth }}>
         <header>
           <h2>{t("terminal.details")}</h2>
           {onOpenTerminalSettings && <IconButton icon="settings" className="terminal-header-tool"

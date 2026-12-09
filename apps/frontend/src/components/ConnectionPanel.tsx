@@ -30,6 +30,7 @@ import type {
 
 interface ConnectionPanelProps {
   enabled: boolean;
+  createRequest?: ((createdSourceId?: string) => void) | null;
   /** The source whose snapshot is on the canvas; its objects nest beneath it. */
   activeSourceId?: string;
   initializingDatabase?: boolean;
@@ -110,7 +111,7 @@ function connectionDetailsDiffer(
   );
 }
 
-export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase, sourcesRevision, children, platform, onSnapshot, onOpenDatabase, onDatabaseCleared, onActiveConnectionChange, onSourceSaved, onSourceOpenStart, onSourceDeleted, onRefresh, refreshDisabled, globalReadOnly = false, defaultDatabaseType, defaultSslMode }: ConnectionPanelProps) {
+export function ConnectionPanel({ enabled, createRequest, activeSourceId, initializingDatabase, sourcesRevision, children, platform, onSnapshot, onOpenDatabase, onDatabaseCleared, onActiveConnectionChange, onSourceSaved, onSourceOpenStart, onSourceDeleted, onRefresh, refreshDisabled, globalReadOnly = false, defaultDatabaseType, defaultSslMode }: ConnectionPanelProps) {
   const { t: bt } = useI18n();
   const queryClient = useContext(QueryClientContext);
   const sslModeDescriptions: Record<SslMode, string> = {
@@ -367,6 +368,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
       else if (mapped) onSnapshot(mapped.capture);
       setForm((current) => ({ ...current, id: profile.id, password: "", sshPassword: "", sshKeyPassphrase: "" }));
       setDialogOpen(false);
+      if (!isServerConnection(profile)) createRequest?.(profile.id);
     } catch (reason) {
       if (pendingLocalSetup && serverForm) setTestState({ status: "idle" });
       if (typeof reason === "object" && reason !== null && "stage" in reason) {
@@ -511,7 +513,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
     }
   }
 
-  function openCreateDialog() {
+  const openCreateDialog = useCallback(() => {
     newSourceId.current = undefined;
     setForm(newConnectionForm(defaultDatabaseType, defaultSslMode));
     setNamedDatabase(false);
@@ -520,7 +522,13 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
     setTestState({ status: "idle" });
     setConnectionTab("general");
     setDialogOpen(true);
-  }
+  }, [defaultDatabaseType, defaultSslMode]);
+
+  useEffect(() => {
+    if (!createRequest || !enabled) return;
+    const frame = window.requestAnimationFrame(openCreateDialog);
+    return () => window.cancelAnimationFrame(frame);
+  }, [createRequest, enabled, openCreateDialog]);
 
   function openEditDialog(profile: DataSourceProfile) {
     setForm({
@@ -543,6 +551,7 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
     setDialogOpen(false);
     setForm((current) => ({ ...current, password: "", sshPassword: "", sshKeyPassphrase: "" }));
     setError(undefined);
+    createRequest?.();
   }
 
   async function deleteSource(profile: DataSourceProfile) {
@@ -662,11 +671,12 @@ export function ConnectionPanel({ enabled, activeSourceId, initializingDatabase,
       {serverBrowser ? <DatabaseServerBrowser key={serverBrowser.server.id} server={serverBrowser.server} platform={platform}
         loadCatalog={loadDatabases} startCreating={serverBrowser.mode === "create"} firstSelection={serverBrowser.mode === "first"}
         globalReadOnly={globalReadOnly}
-        onOpenStart={onSourceOpenStart} onClose={() => setServerBrowser(undefined)}
+        onOpenStart={onSourceOpenStart} onClose={() => { setServerBrowser(undefined); createRequest?.(); }}
         onOpen={(profile, capture) => {
           setDatabaseError(undefined);
           acceptServerDatabase(serverBrowser.server, profile, capture);
           setServerBrowser(undefined);
+          createRequest?.(profile.id);
         }} /> : null}
       {visibleOpenError ? <div className="ds-surface connection-open-error">
         <ActionIcon name="warning" />

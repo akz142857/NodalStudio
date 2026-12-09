@@ -1,47 +1,54 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { ActiveTaskProvider } from "../github/ActiveTaskContext";
-import { listAgentTasks } from "../code-view/agents/agent-storage";
-import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { computeWorkspaceDiffFingerprint } from "../../platform/agent-cli-driver";
+import type { AgentRunRecord, AgentTaskRecord } from "../code-view/agents/agent-types";
 import { TaskMission } from "./TaskMission";
 
-const { fingerprint } = vi.hoisted(() => ({
-  fingerprint: vi.fn((path: string) => Promise.resolve({
-    headCommit: path === "/tree/B" ? "B-commit" : "main-commit", fingerprint: "B-diff", dirtyFiles: ["migration.sql"],
-  })),
-}));
-vi.mock("../../platform/agent-cli-driver", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../../platform/agent-cli-driver")>(), computeWorkspaceDiffFingerprint: fingerprint,
+vi.mock("../../platform/agent-cli-driver", async (original) => ({
+  ...await original<typeof import("../../platform/agent-cli-driver")>(),
+  computeWorkspaceDiffFingerprint: vi.fn().mockResolvedValue({ headCommit: "head", fingerprint: "diff", dirtyFiles: [] }),
 }));
 
-vi.mock("../../platform/local-agent-sessions", async (getOriginal) => ({
-  ...await getOriginal<typeof import("../../platform/local-agent-sessions")>(),
-  listTaskLocalSessions: () => Promise.resolve([]),
-}));
-
-it("creates the task and opens its diff on B while main remains current", async () => {
-  const repo = "mission-checkout-scope";
-  const start = vi.fn<(task: AgentTaskRecord) => Promise<void>>().mockResolvedValue(undefined);
-  const openChanges = vi.fn();
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <ActiveTaskProvider repoKey={repo}>
-      <TaskMission repoKey={repo} projectId="p" projectRoot="/tree/main" runs={[]} worktrees={[
-        { name: "main", branch: "main", path: "/tree/main", head: "main-commit", primary: true, current: true },
-        { name: "B", branch: "B", path: "/tree/B", head: "B-commit", primary: false, current: false },
-      ]} onStart={start} onOpenSession={vi.fn()} onOpenChanges={openChanges} />
-    </ActiveTaskProvider>
+it("shows the associated task and worktree without offering to start another conversation", () => {
+  const task: AgentTaskRecord = {
+    id: "task", repoKey: "repo", title: "Inspect the ledger", goal: "Inspect the ledger",
+    acceptanceCriteria: "Check the schema diff", stage: "plan", revision: 1, deviceWorktreePath: "/tree/B",
+    baseCommit: "base", targetCommit: "head", diffFingerprint: "diff", isWorktreeSnapshot: true,
+    contextPaths: [], createdAt: "2026-12-08", updatedAt: "2026-12-08",
+  };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TaskMission task={task} repoKey="repo" worktreeName="B" runs={[]} />
   </QueryClientProvider>);
-  fireEvent.click(screen.getByRole("button", { name: "New task" }));
-  fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Migrate ledger" } });
-  fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Review the captured schema" } });
-  fireEvent.change(screen.getByLabelText("Task worktree"), { target: { value: "/tree/B" } });
-  fireEvent.click(screen.getByRole("button", { name: "Open task conversation" }));
-  await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-  const [saved] = await listAgentTasks(repo);
-  expect(saved).toMatchObject({ deviceWorktreePath: "/tree/B", targetCommit: "B-commit", diffFingerprint: "B-diff" });
-  expect(await screen.findByText("Database verification pending")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Changes" }));
-  expect(openChanges).toHaveBeenCalledWith("/tree/B", "local");
-  expect(fingerprint).not.toHaveBeenCalledWith("/tree/main");
+  expect(screen.getByText("Inspect the ledger")).toBeVisible();
+  expect(screen.getByText("Task worktree · B")).toBeVisible();
+  expect(screen.getByText("Check the schema diff")).toBeVisible();
+  expect(screen.queryByText("Verification")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /New task|Open conversation/ })).not.toBeInTheDocument();
+});
+
+it("surfaces localized verification status and flags stale test runs once checkout loads", async () => {
+  vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValueOnce({ headCommit: "new-head", fingerprint: "new-diff", dirtyFiles: [] });
+  const task: AgentTaskRecord = {
+    id: "task-2", repoKey: "repo", title: "Verify billing", goal: "Verify billing end to end",
+    acceptanceCriteria: "All tests pass", stage: "verify", revision: 1, deviceWorktreePath: "/tree/B",
+    baseCommit: "base", targetCommit: "head", diffFingerprint: "diff", isWorktreeSnapshot: false,
+    contextPaths: [], createdAt: "2026-12-08", updatedAt: "2026-12-08",
+    attachedEvidence: { modelMigrationMarkdown: "ALTER TABLE orders ADD COLUMN status TEXT;" },
+  };
+  const run: AgentRunRecord = {
+    id: "run-1", repoKey: "repo", taskId: "task-2", roleId: "lead", roleLabel: "Lead",
+    mode: "native_cli", engine: "codex", prompt: "test", responseText: "ok", status: "completed",
+    targetCommit: "head", diffFingerprint: "diff", contextSummary: [], startedAt: "2026-12-08T00:00:00Z",
+    completedAt: "2026-12-08T00:01:00Z", errorCode: null,
+    testEvidence: { passed: false, summary: "1 assertion failed", command: "pnpm test", exitCode: 1, recordedAt: "2026-12-08T00:01:00Z" },
+  };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TaskMission task={task} repoKey="repo" worktreeName="B" runs={[run]} />
+  </QueryClientProvider>);
+  expect(screen.getByText("Verify billing end to end")).toBeVisible();
+  const summary = await screen.findByText(/Verification · Failed · Needs review/);
+  expect(summary).toBeVisible();
+  fireEvent.click(summary);
+  expect(await screen.findByText(/Test result · Failed · Needs review/)).toBeVisible();
 });

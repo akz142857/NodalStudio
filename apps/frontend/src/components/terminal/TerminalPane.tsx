@@ -15,7 +15,7 @@ import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMe
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
-import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
+import { createTerminalInputWriter, hasActiveTerminalComposition, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
 import {
   createLocalPreviewStreamScanner,
@@ -637,9 +637,9 @@ export function TerminalPane({
     };
 
     term.attachCustomKeyEventHandler((event) => {
-      const composition = terminalCompositionKeyResult(event);
-      if (composition !== undefined) return composition;
-      // Block keydown, keypress, and keyup for tab shortcuts so WebKit/xterm never leaks digits to the PTY.
+      if (event.isComposing || hasActiveTerminalComposition(event.target)) return false;
+      // Block keydown, keypress, and keyup for tab shortcuts so WebKit/xterm never leaks digits to the PTY,
+      // even when an idle macOS IME reports keyCode === 229 on modified chords.
       const tabDigit = tabIndexShortcutDigit(event, apple);
       if (tabDigit !== null) {
         event.preventDefault();
@@ -656,6 +656,8 @@ export function TerminalPane({
         }
         return false;
       }
+      const composition = terminalCompositionKeyResult(event);
+      if (composition !== undefined) return composition;
       if (event.type !== "keydown") return true;
       // Let the workspace receive the shortcut from any focus target, including xterm.
       if (matchesCodeShortcut(event, terminalNewTabShortcut(apple), apple)) return false;

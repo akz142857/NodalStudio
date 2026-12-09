@@ -9,11 +9,12 @@ import { revealListItem } from "./popup-layout";
 import { usePopupPointerFocus } from "./use-popup-pointer-focus";
 
 const commandScope: AdaptationScope = { type: "commands" };
-const groups = ["view", "structure", "settings"] as const;
+const groups = ["view", "structure", "conversations", "settings"] as const;
 
 export interface AppCommand<Id extends string = string> {
   id: Id;
   label: string;
+  detail?: string;
   keywords: string;
   group: typeof groups[number];
   icon: ActionIconName;
@@ -126,7 +127,11 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
                   aria-describedby={command.shortcut ? `${id}-shortcut` : undefined} aria-selected={selectedItem?.key === itemKey}
                   key={command.id} onPointerMove={() => { pointerSelection.current = true; setSelectedKey(itemKey); }}
                   onMouseDown={(event) => event.preventDefault()} onClick={() => activate(command)}>
-                  <ActionIcon name={command.icon} /><span>{command.label}</span>
+                  <ActionIcon name={command.icon} />
+                  <span className="command-item-copy">
+                    <span>{command.label}</span>
+                    {command.detail ? <small className="command-item-detail">{command.detail}</small> : null}
+                  </span>
                   {command.shortcut ? <kbd id={`${id}-shortcut`}>{formatCommandShortcut(command.shortcut)}</kbd> : null}
                 </button>;
               })}

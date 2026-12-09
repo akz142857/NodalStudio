@@ -129,6 +129,7 @@ const mockSemantics: SemanticBundle = {
 function renderWorkspace(props?: {
   sidebarOpen?: boolean;
   contextDockOpen?: boolean;
+  onContextDockCompactChange?: (compact: boolean) => void;
   managedWorktrees?: readonly ManagedWorktreeItem[];
   worktreeInspectRequest?: WorktreeInspectRequest;
   onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
@@ -160,6 +161,7 @@ function renderWorkspace(props?: {
           ontologyDefinitions={[]}
           sidebarOpen={props?.sidebarOpen ?? true}
           contextDockOpen={props?.contextDockOpen ?? true}
+          onContextDockCompactChange={props?.onContextDockCompactChange}
           managedWorktrees={props?.managedWorktrees}
           worktreeInspectRequest={props?.worktreeInspectRequest}
           onOpenWorktreeChanges={props?.onOpenWorktreeChanges}
@@ -256,15 +258,6 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.getByRole("menuitem", { name: "Remove agent" })).toHaveAttribute("data-danger", "true");
     expect(screen.queryByRole("menuitem", { name: "Engine" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-
-    // Search filters the roster by portrait name
-    fireEvent.click(screen.getByRole("button", { name: "Search agents" }));
-    const searchInput = screen.getByRole("searchbox", { name: "Search agents" });
-    fireEvent.change(searchInput, { target: { value: createdAgentName } });
-    expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(1);
-    expect(screen.getByRole("tab", { name: new RegExp(createdAgentName) })).toBeTruthy();
-    fireEvent.change(searchInput, { target: { value: "" } });
-    expect(rosterList.querySelectorAll('[role="tab"]')).toHaveLength(2);
 
     // Right Inspector opens on Mission Control by default and switches cleanly to Context to mount DB tables
     expect(screen.getByLabelText("Shared Context Dock")).toBeTruthy();
@@ -493,6 +486,34 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.queryByLabelText("Shared Context Dock")).toBeNull();
   });
 
+  it("switches to a narrow-window inspector and reserves the composer height below it", async () => {
+    const project = { id: "compact", key: "compact", name: "Compact", baseline: null, git: "folder", savedProjectId: "saved" } as const;
+    const codeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(project), choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({ files: [], limited: false }),
+      directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
+      projects: {
+        list: () => Promise.resolve({ projects: [{ id: "saved", name: "Compact", path: "/tmp/compact", pinned: false, missing: false }], groups: [] }),
+        open: vi.fn(), relocate: vi.fn(), remove: vi.fn(), pin: vi.fn(), editGroups: vi.fn(),
+      },
+    };
+    const measureWidth = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    const measureHeight = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(132);
+    const onContextDockCompactChange = vi.fn();
+    try {
+      const view = renderWorkspace({ codeReview, onContextDockCompactChange });
+      await screen.findByRole("textbox", { name: "Message" });
+      const workspace = view.container.querySelector<HTMLElement>(".agents-workspace");
+      expect(workspace).toHaveAttribute("data-compact-inspector", "true");
+      expect(workspace?.style.getPropertyValue("--agents-composer-dock-height")).toBe("132px");
+      expect(onContextDockCompactChange).toHaveBeenLastCalledWith(true);
+      expect(screen.queryByRole("separator", { name: /right inspector/i })).toBeNull();
+    } finally {
+      measureWidth.mockRestore();
+      measureHeight.mockRestore();
+    }
+  });
+
   it("consumes cross-mode promptRequest into the composer, auto-mounts tables, and switches right inspector tabs", async () => {
     const onConsumePromptRequest = vi.fn();
     renderWorkspace({
@@ -608,21 +629,21 @@ describe("AgentsWorkspace Agent Roster", () => {
     const localCheckbox = screen.getByLabelText("Include local frequent tables & join habits");
     // Must be opt-in by default (unchecked, 0 chars mounted).
     expect(localCheckbox).not.toBeChecked();
-    expect(screen.getByText(/0 \/ 12,000 chars/)).toBeTruthy();
+    expect(screen.getByText("No objects attached")).toBeVisible();
     expect(screen.getByText(/Inspect local context \(1\)/)).toBeTruthy();
 
     // Checking opts in and mounts the local context.
     fireEvent.click(localCheckbox);
     expect(localCheckbox).toBeChecked();
     await waitFor(() => {
-      expect(screen.queryByText(/0 \/ 12,000 chars/)).toBeNull();
+      expect(screen.getByRole("button", { name: "Preview Context" })).toBeVisible();
     });
 
     // Unchecking disables Local Working Context and drops mounted char count back to 0.
     fireEvent.click(localCheckbox);
     expect(localCheckbox).not.toBeChecked();
     await waitFor(() => {
-      expect(screen.getByText(/0 \/ 12,000 chars/)).toBeTruthy();
+      expect(screen.getByText("No objects attached")).toBeVisible();
     });
 
     // Historical snapshot preview suppresses local context entirely.
@@ -666,7 +687,8 @@ describe("AgentsWorkspace Agent Roster", () => {
     fireEvent.change(blockedInput, { target: { value: "Hello" } });
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
-    expect(screen.getByLabelText("public.orders")).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "Attach structure to message" })).toBeDisabled();
+    expect(screen.queryByLabelText("public.orders")).not.toBeInTheDocument();
     blockedView.unmount();
 
     // 2. databaseRemoteAiAllowed=false prevents attaching DB context while allowing non-DB turns.
@@ -680,7 +702,8 @@ describe("AgentsWorkspace Agent Roster", () => {
     const dbBlockedView = renderWorkspace({ codeReview: mockCodeReview, databaseRemoteAiAllowed: false });
     const dbBlockedInput = await screen.findByPlaceholderText(/Message Codex/);
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
-    expect(screen.getByLabelText("public.orders")).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "Attach structure to message" })).toBeDisabled();
+    expect(screen.queryByLabelText("public.orders")).not.toBeInTheDocument();
     fireEvent.change(dbBlockedInput, { target: { value: "Explain build script" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => {
@@ -741,7 +764,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     const row = await screen.findByRole("article", { name: "pr-293-review" });
     await waitFor(() => expect(row).toHaveFocus());
     expect(screen.getByRole("tab", { name: "Context" })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByRole("button", { name: /Opsique/ })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Switch project · Opsique" })).toBeVisible();
     expect(await screen.findByText("Worktree · pr-297-review · fd8c0304", { exact: false })).toBeVisible();
     expect(switchWorktree).not.toHaveBeenCalled();
     fireEvent.click(await within(row).findByRole("button", { name: "Open linked agent PR reviewer" }));

@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { useEffect, useRef, type KeyboardEvent, type Ref } from "react";
+import { useCallback, useEffect, useRef, type KeyboardEvent, type Ref } from "react";
 import { ActionIcon } from "./ActionIcon";
 import { appUiScale } from "./popup-layout";
 
@@ -12,11 +12,13 @@ type SidebarRailProps = {
   minWidth: number;
   maxWidth: number;
   label?: string;
+  controls?: string;
   onResize: (width: number) => void;
-  onToggle: () => void;
+  onToggle?: () => void;
 };
 
-type HeaderSidebarToggleProps = Pick<SidebarRailProps, "side" | "expanded" | "onToggle"> & {
+type HeaderSidebarToggleProps = Pick<SidebarRailProps, "side" | "expanded"> & {
+  onToggle: () => void;
   buttonRef?: Ref<HTMLButtonElement>;
   controls?: string;
   label?: string;
@@ -27,6 +29,7 @@ const COLLAPSE_THRESHOLD = 72;
 const REVEAL_THRESHOLD = 32;
 
 type SidebarDrag = {
+  handle: HTMLDivElement;
   startX: number;
   startWidth: number;
   pointerId: number;
@@ -74,6 +77,7 @@ export function SidebarRail({
   minWidth,
   maxWidth,
   label,
+  controls,
   onResize,
   onToggle,
 }: SidebarRailProps) {
@@ -82,6 +86,16 @@ export function SidebarRail({
   const drag = useRef<SidebarDrag | undefined>(undefined);
   const onResizeRef = useRef(onResize);
   const onToggleRef = useRef(onToggle);
+  const finishDrag = useCallback(() => {
+    const active = drag.current;
+    if (!active) return;
+    drag.current = undefined;
+    delete active.handle.dataset.resizing;
+    if (active.handle.hasPointerCapture?.(active.pointerId)) {
+      active.handle.releasePointerCapture(active.pointerId);
+    }
+    document.body.classList.remove("is-resizing-sidebar");
+  }, []);
 
   useEffect(() => {
     onResizeRef.current = onResize;
@@ -97,7 +111,7 @@ export function SidebarRail({
       const nextWidth = currentDrag.startWidth + delta;
 
       if (currentDrag.startedExpanded) {
-        if (nextWidth <= COLLAPSE_THRESHOLD && !currentDrag.toggled) {
+        if (onToggleRef.current && nextWidth <= COLLAPSE_THRESHOLD && !currentDrag.toggled) {
           currentDrag.toggled = true;
           onToggleRef.current();
           return;
@@ -112,28 +126,27 @@ export function SidebarRail({
         onResizeRef.current(Math.round(clamp(nextWidth, minWidth, maxWidth)));
         if (!currentDrag.toggled) {
           currentDrag.toggled = true;
-          onToggleRef.current();
+          onToggleRef.current?.();
         }
       }
     }
 
     function stop(event: PointerEvent) {
-      if (event.pointerId !== drag.current?.pointerId) return;
-      drag.current = undefined;
-      document.body.classList.remove("is-resizing-sidebar");
+      if (event.pointerId === drag.current?.pointerId) finishDrag();
     }
 
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", stop);
-    window.addEventListener("pointercancel", stop);
+    window.addEventListener("pointerup", stop, true);
+    window.addEventListener("pointercancel", stop, true);
+    window.addEventListener("blur", finishDrag);
     return () => {
       window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", stop);
-      window.removeEventListener("pointercancel", stop);
-      drag.current = undefined;
-      document.body.classList.remove("is-resizing-sidebar");
+      window.removeEventListener("pointerup", stop, true);
+      window.removeEventListener("pointercancel", stop, true);
+      window.removeEventListener("blur", finishDrag);
+      finishDrag();
     };
-  }, [maxWidth, minWidth, side]);
+  }, [finishDrag, maxWidth, minWidth, side]);
 
   function resizeFromKeyboard(event: KeyboardEvent<HTMLDivElement>) {
     if (!expanded) {
@@ -144,7 +157,7 @@ export function SidebarRail({
       if (!opensPanel) return;
       event.preventDefault();
       onResize(minWidth);
-      onToggle();
+      onToggle?.();
       return;
     }
     let nextWidth: number | undefined;
@@ -166,9 +179,10 @@ export function SidebarRail({
   return (
     <div className={`sidebar-rail sidebar-rail-${side}`}>
       <div
-        className="sidebar-resize-handle"
+        className="sidebar-resize-handle vertical-panel-resizer"
         role="separator"
         aria-label={label ?? t("navigation.resize", { value0: panelName })}
+        aria-controls={controls}
         aria-orientation="vertical"
         aria-valuemin={expanded ? minWidth : 0}
         aria-valuemax={maxWidth}
@@ -176,11 +190,14 @@ export function SidebarRail({
         tabIndex={0}
         onDoubleClick={onToggle}
         onKeyDown={resizeFromKeyboard}
+        onLostPointerCapture={(event) => {
+          if (event.pointerId === drag.current?.pointerId) finishDrag();
+        }}
         onPointerDown={(event) => {
-          if (event.button !== 0 || event.isPrimary === false) return;
-          event.preventDefault();
-          event.currentTarget.focus({ preventScroll: true });
+          if (drag.current || event.button !== 0 || event.isPrimary === false) return;
+          const handle = event.currentTarget;
           drag.current = {
+            handle,
             startX: event.clientX,
             startWidth: expanded ? width : 0,
             pointerId: event.pointerId,
@@ -188,7 +205,9 @@ export function SidebarRail({
             startedExpanded: expanded,
             toggled: false,
           };
+          handle.dataset.resizing = "true";
           document.body.classList.add("is-resizing-sidebar");
+          handle.setPointerCapture?.(event.pointerId);
         }}
       />
     </div>

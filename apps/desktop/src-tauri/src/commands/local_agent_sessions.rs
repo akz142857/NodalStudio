@@ -5,7 +5,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use snapshot_store::local_agent_sessions::{LocalAgentSession, SessionUpdate};
+use snapshot_store::local_agent_sessions::{
+    LocalAgentSession, LocalAgentSessionState, SessionUpdate,
+};
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
@@ -388,6 +390,7 @@ impl LocalAgentSessionInput {
             task_id: self.task_id,
             compare_run_id: self.compare_run_id,
             updated_at: self.updated_at,
+            state: LocalAgentSessionState::Active,
         };
         Ok(SessionUpdate {
             session: row,
@@ -426,6 +429,33 @@ pub(crate) async fn save_local_agent_sessions(
         .map_err(safe_store_error)
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) fn codex_discovery_update(
+    scope: &ProjectScope,
+    session: &super::native_codex_reader::CodexSessionSummary,
+    updated_at: i64,
+) -> Result<SessionUpdate, String> {
+    let target = &session.target;
+    LocalAgentSessionInput {
+        engine: "codex".into(),
+        profile: Some(target.profile.clone()),
+        provider_created_at: session.provider_created_at,
+        provider_session_id: Some(target.provider_session_id.clone()),
+        source: "codex".into(),
+        title: session.title.clone(),
+        cwd: target.cwd.clone(),
+        worktree_path: target.worktree_path.clone(),
+        updated_at,
+        repo_key: None,
+        local_session_id: None,
+        role_id: None,
+        task_id: None,
+        compare_run_id: None,
+        run_id: None,
+    }
+    .into_update(scope)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionListFilter {
@@ -435,6 +465,8 @@ pub(crate) struct SessionListFilter {
     comparison: Option<String>,
     #[serde(rename = "roleId")]
     role: Option<String>,
+    #[serde(default)]
+    archived: bool,
 }
 
 #[tauri::command]
@@ -468,6 +500,18 @@ pub(crate) async fn list_local_agent_sessions(
             .map_err(safe_store_error);
     }
     let tree = worktree_path.map(|s| normalize_path(Path::new(&s)).to_string_lossy().into_owned());
+    if filter.as_ref().is_some_and(|filter| filter.archived) {
+        return state
+            .store
+            .list_local_agent_sessions_in_state(
+                &repository_id,
+                tree.as_deref(),
+                offset,
+                LocalAgentSessionState::Archived,
+            )
+            .await
+            .map_err(safe_store_error);
+    }
     if let Some(role) = filter.and_then(|filter| filter.role) {
         return state
             .store
@@ -478,6 +522,89 @@ pub(crate) async fn list_local_agent_sessions(
     state
         .store
         .list_local_agent_sessions(&repository_id, tree.as_deref(), offset)
+        .await
+        .map_err(safe_store_error)
+}
+
+#[tauri::command]
+pub(crate) async fn set_local_agent_session_state(
+    project_root: String,
+    local_session_id: String,
+    session_state: LocalAgentSessionState,
+    app: AppHandle,
+    review: State<'_, ReviewState>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let repository_id = repository_for(&app, &review, &project_root)?;
+    #[cfg(not(feature = "mac-app-store"))]
+    let (row, _local_writer, _provider_writer) = {
+        let row = state
+            .store
+            .manageable_local_agent_session(&repository_id, &local_session_id)
+            .await
+            .map_err(safe_store_error)?;
+        let Some(row) = row else {
+            return state
+                .store
+                .set_local_agent_session_state(&repository_id, &local_session_id, session_state)
+                .await
+                .map_err(safe_store_error);
+        };
+        let tool = match row.engine.as_str() {
+            "codex" => Some(super::agent_tools::AgentNativeToolKind::Codex),
+            "claude_code" => Some(super::agent_tools::AgentNativeToolKind::ClaudeCode),
+            "antigravity" => Some(super::agent_tools::AgentNativeToolKind::Antigravity),
+            "opencode" => Some(super::agent_tools::AgentNativeToolKind::Opencode),
+            _ => None,
+        };
+        let local_writer = tool
+            .map(|kind| super::agent_cli_driver::SessionWriter::acquire_local(kind, &local_session_id))
+            .transpose()?;
+        let provider_writer = tool
+            .zip(row.provider_session_id.as_deref())
+            .map(|(kind, provider_id)| {
+                super::agent_cli_driver::SessionWriter::acquire_for_profile(
+                    kind,
+                    &row.profile,
+                    provider_id,
+                )
+            })
+            .transpose()?;
+        (row, local_writer, provider_writer)
+    };
+    #[cfg(not(feature = "mac-app-store"))]
+    if session_state != LocalAgentSessionState::Deleted
+        && row.engine == "codex"
+        && row.source != "history"
+        && let (Some(provider_session_id), Some(cwd), Some(worktree_path)) =
+            (row.provider_session_id, row.cwd, row.worktree_path)
+    {
+        let _sync = super::native_codex_reader::ARCHIVE_SYNC.lock().await;
+        let target = super::native_codex_reader::CodexSessionTarget {
+            provider_session_id,
+            profile: row.profile,
+            cwd,
+            worktree_path,
+        };
+        let archived = session_state == LocalAgentSessionState::Archived;
+        super::native_codex_reader::set_archived(
+            &app,
+            &review,
+            &state,
+            &project_root,
+            &target,
+            archived,
+        )
+        .await?;
+        return state
+            .store
+            .set_codex_archive_state(&repository_id, &local_session_id, archived)
+            .await
+            .map_err(safe_store_error);
+    }
+    state
+        .store
+        .set_local_agent_session_state(&repository_id, &local_session_id, session_state)
         .await
         .map_err(safe_store_error)
 }
@@ -526,7 +653,7 @@ async fn cursor_scope(
     if let Some(id) = session {
         let row = state
             .store
-            .local_agent_session(&repository, id)
+            .manageable_local_agent_session(&repository, id)
             .await
             .map_err(safe_store_error)?;
         if row.is_none_or(|r| {
@@ -704,6 +831,7 @@ pub(crate) async fn claim_legacy_agent_sessions(
                     task_id: None,
                     compare_run_id: None,
                     updated_at: 0,
+                    state: LocalAgentSessionState::Active,
                 };
                 candidates.push((key, row));
             }
@@ -789,6 +917,7 @@ pub(crate) async fn migrate_local_agent_runs(
                 task_id: run.task_id,
                 compare_run_id: None,
                 updated_at: run.updated_at,
+                state: LocalAgentSessionState::Active,
             },
             run_id: Some(run.id),
             run_scope_key: Some(repo_key.clone()),

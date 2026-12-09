@@ -78,9 +78,13 @@ export function usesAppleKeyboard() {
   return /Mac|iPhone|iPad/i.test(navigator.platform);
 }
 
+export const tabIndexShortcutBinding = (apple = usesAppleKeyboard()) =>
+  apple ? "Mod+Alt+1–9" : "Alt+1–9";
+
 export function tabIndexShortcutDigit(event: KeyboardEvent, apple = usesAppleKeyboard()): number | null {
+  if (event.getModifierState?.("AltGraph")) return null;
   const matchesModifier = apple
-    ? event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+    ? event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey
     : event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
   if (!matchesModifier) return null;
   if (/^[1-9]$/.test(event.key)) return Number(event.key);

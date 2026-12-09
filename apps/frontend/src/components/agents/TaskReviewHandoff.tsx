@@ -1,29 +1,28 @@
-import { useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
+import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { computeWorkspaceDiffFingerprint, type WorkspaceFingerprint } from "../../platform/agent-cli-driver";
-import { generateAgentRecordId, saveAgentTask } from "../code-view/agents/agent-storage";
 import type { AgentNativeTool, AgentTaskRecord } from "../code-view/agents/agent-types";
-import { useActiveTask } from "../github/ActiveTaskContext";
 import { buildTaskReviewPrompt } from "./task-evidence";
 
-type ReviewEngine = Extract<AgentNativeTool, "codex" | "claude_code">;
+export type ReviewEngine = Extract<AgentNativeTool, "codex" | "claude_code">;
 
 interface Props {
-  repoKey: string;
   task?: AgentTaskRecord;
-  title: string;
   path: string;
+  worktreeName: string;
   sourceSummary: string;
-  engines: ReviewEngine[];
-  onReview: (task: AgentTaskRecord, engine: ReviewEngine, prompt: string) => Promise<void>;
+  engines: readonly ReviewEngine[];
+  onReview: (engine: ReviewEngine, prompt: string) => Promise<void>;
+  onDismiss: () => void;
 }
 
-export function TaskReviewHandoff({ repoKey, task, title, path, sourceSummary, engines, onReview }: Props) {
+export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, engines, onReview, onDismiss }: Props) {
   const { t } = useI18n();
-  const { selectTask } = useActiveTask();
-  const [open, setOpen] = useState(false);
+  const titleId = useId();
   const [anchor, setAnchor] = useState<WorkspaceFingerprint>();
+  const [probing, setProbing] = useState(true);
   const [engine, setEngine] = useState<ReviewEngine>();
   const [criteria, setCriteria] = useState(task?.acceptanceCriteria ?? "");
   const [summary, setSummary] = useState("");
@@ -32,17 +31,35 @@ export function TaskReviewHandoff({ repoKey, task, title, path, sourceSummary, e
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
-  const [created, setCreated] = useState<AgentTaskRecord | null>(null);
-  if (!engines.length) return null;
+  const tRef = useRef(t);
+  tRef.current = t;
   const selectedEngine = engine && engines.includes(engine) ? engine : engines[0];
+  useEffect(() => {
+    let active = true;
+    setAnchor(undefined);
+    setError("");
+    setProbing(true);
+    void computeWorkspaceDiffFingerprint(path).then(next => {
+      if (!active) return;
+      if (next.fingerprint === "unavailable") setError(tRef.current("taskEvidence.missingTree"));
+      else setAnchor(next);
+    }).catch(reason => {
+      if (active) setError(reason instanceof Error ? reason.message : String(reason));
+    }).finally(() => {
+      if (active) setProbing(false);
+    });
+    return () => { active = false; };
+  }, [path]);
+  if (!engines.length) return null;
+
   const prompt = anchor ? buildTaskReviewPrompt({
-    goal: task?.goal || title, criteria, path, headCommit: anchor.headCommit, diffFingerprint: anchor.fingerprint,
+    goal: task?.goal || task?.title || "", criteria, path, headCommit: anchor.headCommit,
     summary, changedFiles: includePaths ? anchor.dirtyFiles.slice(0, 60) : [],
     schema: includeSchema ? task?.attachedEvidence?.modelMigrationMarkdown : null,
   }) : "";
 
   async function submit() {
-    if (!anchor || !criteria.trim() || inFlight.current) return;
+    if (!anchor || !criteria.trim() || !selectedEngine || inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
     setError("");
@@ -51,49 +68,47 @@ export function TaskReviewHandoff({ repoKey, task, title, path, sourceSummary, e
       if (live.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
       if (live.headCommit !== anchor.headCommit || live.fingerprint !== anchor.fingerprint) {
         setAnchor(live);
-        setError(t("taskEvidence.stale"));
+        setError(t("taskEvidence.reviewChanged"));
         return;
       }
-      let target = task ?? created;
-      if (!target) {
-        const now = new Date().toISOString();
-        target = { id: generateAgentRecordId("task"), repoKey, title, goal: title, acceptanceCriteria: criteria.trim(),
-          stage: "review", revision: 1, deviceWorktreePath: path, baseCommit: live.headCommit,
-          targetCommit: live.headCommit, diffFingerprint: live.fingerprint, isWorktreeSnapshot: Boolean(live.dirtyFiles.length),
-          contextPaths: [], createdAt: now, updatedAt: now };
-        await saveAgentTask(target);
-        setCreated(target);
-      }
-      selectTask(target);
-      await onReview(target, selectedEngine, prompt);
-      setOpen(false);
+      await onReview(selectedEngine, prompt);
+      onDismiss();
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { inFlight.current = false; setBusy(false); }
   }
-  async function toggle() {
-    if (open) { setOpen(false); return; }
-    setError(""); setOpen(true); setBusy(true); setAnchor(undefined); setSummary(""); setIncludeSchema(false); setIncludePaths(false);
-    try {
-      const next = await computeWorkspaceDiffFingerprint(path);
-      if (next.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
-      setAnchor(next);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { setBusy(false); }
-  }
-  return <section className="agents-mission-group">
-    <Button size="small" disabled={busy} onClick={() => void toggle()}>{t(open ? "codeReview.cancel" : "taskEvidence.crossReview")}</Button>
-    {open && <form className="code-agents-task-editor" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-      <label>{t("taskEvidence.reviewer")}<select value={selectedEngine} onChange={(e) => setEngine(e.target.value as ReviewEngine)}>
-        {engines.map((tool) => <option key={tool} value={tool}>{tool === "codex" ? "Codex" : "Claude Code"}</option>)}
-      </select></label>
-      <label>{t("taskEvidence.criteria")}<textarea required readOnly={Boolean(task?.acceptanceCriteria)} value={criteria} onChange={(e) => setCriteria(e.target.value)} /></label>
-      {sourceSummary && <Button size="small" onClick={() => setSummary(sourceSummary.slice(0, 4_000))}>{t("taskEvidence.useReply")}</Button>}
-      <label>{t("taskEvidence.summary")}<textarea maxLength={4_000} value={summary} onChange={(e) => setSummary(e.target.value)} /></label>
-      {Boolean(anchor?.dirtyFiles.length) && <label><input type="checkbox" checked={includePaths} onChange={(e) => setIncludePaths(e.target.checked)} />{t("taskEvidence.includePaths")}</label>}
-      {task?.attachedEvidence?.modelMigrationMarkdown && <label><input type="checkbox" checked={includeSchema} onChange={(e) => setIncludeSchema(e.target.checked)} />{t("activeTask.modelEvidenceAttached")}</label>}
-      <pre className="task-review-preview">{prompt}</pre>
-      <Button size="small" type="submit" disabled={busy || !criteria.trim() || !anchor}>{t(task || created ? "taskEvidence.sendReview" : "taskEvidence.createReview")}</Button>
-    </form>}
-    {error && <p role="alert">{error}</p>}
-  </section>;
+  const dirtyCount = anchor?.dirtyFiles.length ?? 0;
+  return <ModalSurface labelledBy={titleId} onDismiss={() => { if (!inFlight.current) onDismiss(); }}>
+      <form className="ds-surface agents-task-dialog agents-task-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
+        <h2 id={titleId}>{t("taskEvidence.crossReview")}</h2>
+        <p className="agents-task-meta agents-task-worktree" title={path}>{t("taskEvidence.reviewWorktree", { name: worktreeName })}</p>
+        <label className="agents-task-field">
+          <span>{t("taskEvidence.reviewer")}</span>
+          <select className="ds-select" value={selectedEngine} disabled={busy} onChange={e => setEngine(e.target.value as ReviewEngine)}>
+            {engines.map(tool => <option key={tool} value={tool}>{tool === "codex" ? "Codex" : "Claude Code"}</option>)}
+          </select>
+        </label>
+        <label className="agents-task-field">
+          <span>{t("taskEvidence.reviewCriteria")}</span>
+          <textarea rows={3} required data-modal-focus disabled={busy} value={criteria} onChange={e => setCriteria(e.target.value)} />
+        </label>
+        <div className="agents-task-summary-group">
+          <label className="agents-task-field">
+            <span>{t("taskEvidence.summary")}</span>
+            <textarea rows={2} maxLength={4_000} disabled={busy} value={summary} onChange={e => setSummary(e.target.value)} />
+          </label>
+          {sourceSummary && <Button size="small" className="agents-task-use-reply" variant="ghost" disabled={busy} onClick={() => setSummary(sourceSummary.slice(0, 4_000))}>{t("taskEvidence.useReply")}</Button>}
+        </div>
+        {probing && <p role="status" className="agents-task-meta">{t("agentsWorkspace.contextReadingChanges")}</p>}
+        {dirtyCount > 0 && <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includePaths} onChange={e => setIncludePaths(e.target.checked)} />
+          <span>{t("taskEvidence.includePaths")}{dirtyCount > 60 ? ` (${t("agentsWorkspace.contextChangedPathsPartiallyAttached", { count: 60 })})` : ""}</span>
+        </label>}
+        {task?.attachedEvidence?.modelMigrationMarkdown && <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includeSchema} onChange={e => setIncludeSchema(e.target.checked)} />{t("activeTask.modelEvidenceAttached")}</label>}
+        {prompt && <details className="agents-task-disclosure"><summary>{t("taskEvidence.reviewPreview")}</summary><pre className="task-review-preview">{prompt}</pre></details>}
+        {error && <p role="alert" className="agents-task-error">{error}</p>}
+        <div className="agents-task-actions">
+          <Button variant="ghost" disabled={busy} onClick={onDismiss}>{t("codeReview.cancel")}</Button>
+          <Button variant="primary" type="submit" busy={busy} disabled={!criteria.trim() || !anchor || !selectedEngine}>{t("taskEvidence.sendReview")}</Button>
+        </div>
+      </form>
+    </ModalSurface>;
 }

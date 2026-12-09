@@ -101,7 +101,7 @@ export function AgentTurnRenderer({
               />
             );
           case "tool_trace":
-            return <div key={key}>{renderToolTrace(block.tools, block.running)}</div>;
+            return <div key={key}>{renderToolTrace(block.tools, block.running, block.activities)}</div>;
           case "markdown":
             return (
               <AgentContentCanvas

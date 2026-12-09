@@ -410,8 +410,43 @@ describe("AgentContentCanvas", () => {
     expect(thinkingBtn).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(thinkingBtn);
     expect(screen.getByText("Reviewed diff fingerprint and test output.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Tool activity · 3" }));
     expect(screen.getByText("Update Plan")).toBeTruthy();
     expect(screen.getByText("All checks passed.")).toBeTruthy();
+  });
+
+  it("updates the same command disclosure from streaming to saved history", () => {
+    const running = {
+      id: "agy:1",
+      category: "command_execution",
+      label: "run_command",
+      phase: "running",
+      detail: "false",
+    } as const;
+    const live = buildTurnMessageBlocks({}, {
+      text: "", thinkingText: "", toolsUsed: ["run_command"], toolActivities: [running], startedAtMs: 0,
+    });
+    const { rerender } = render(<AgentTurnRenderer blocks={live} onCopy={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Run command Running" }));
+    expect(screen.getByText("false")).toBeVisible();
+    expect(screen.queryByText("run_command")).toBeNull();
+
+    const stored = buildTurnMessageBlocks({
+      responseText: "Done checking.",
+      toolsUsed: ["run_command"],
+      toolActivities: [{ ...running, phase: "failed", exitCode: 1 }],
+    }, null);
+    rerender(<AgentTurnRenderer blocks={stored} onCopy={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Run command Failed" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Exit code 1")).toBeVisible();
+    expect(screen.getByText("Done checking.")).toBeVisible();
+
+    const legacy = buildTurnMessageBlocks({ toolsUsed: ["read_file", "run_command"] }, null);
+    rerender(<AgentTurnRenderer blocks={legacy} onCopy={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Tool activity · 2" })).toBeVisible();
+    expect(screen.getByText("Read file")).toBeVisible();
+    expect(screen.getAllByText("Result unavailable")).toHaveLength(2);
+    expect(screen.queryByText("Exit code 1")).toBeNull();
   });
 
   it("avoids inline math & citation false positives, handles nested mixed lists, disclosures, images, and advanced Mermaid syntax", () => {

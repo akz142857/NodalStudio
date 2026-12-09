@@ -91,6 +91,8 @@ import { normalizeSearchText, objectId as searchTableId, snapshotSearchIndex } f
 import { PersonalAliasDialog } from "./components/PersonalAliasDialog";
 import { aliasQueryKey, deletePersonalAlias, savePersonalAlias, SearchAliasesContext, matchingPersonalAliases, usePersonalAliases, type PersonalAlias, type SavePersonalAlias } from "./platform/search-aliases";
 import { formatTableId } from "./components/agents/agent-db-context";
+import { listLocalAgentSessions, type LocalAgentSession } from "./platform/local-agent-sessions";
+import { isUntitledConversation } from "./components/agents/use-project-conversations";
 import { saveStoredOrchestrationByRepo } from "./components/agents/agent-orchestration";
 import { createSchemaSearchStore, DeferredSearchQuery } from "./components/schema-search-store";
 import { createAgentPresenceStore, useAgentPresence } from "./components/agents/agent-presence-store";
@@ -134,6 +136,28 @@ import type { AgentTaskRecord } from "./components/code-view/agents/agent-types"
 import "./components/github/github.css";
 
 const platform = getPlatform();
+
+async function loadAgentDatabaseContext(sourceId: string) {
+  const [[snapshotId], effective] = await Promise.all([
+    platform.listRecentSnapshotIds(sourceId),
+    platform.getSettings(sourceId),
+  ]);
+  const snapshot = snapshotId ? await platform.getSnapshot(snapshotId)
+    : (await platform.capturePostgresSnapshot(sourceId, "manual")).snapshot;
+  if (snapshot.sourceId !== sourceId) throw new Error("Database snapshot source mismatch");
+  const [semantics, ontologyDefinitions] = await Promise.all([
+    platform.getSemantics(sourceId),
+    requiresNewerMySqlForOntology(snapshot.database) ? [] : platform.listOntology({ sourceId, snapshotId: snapshot.id }),
+  ]);
+  const dynamicAllowed = !effective.app.privacy.offlineMode && effective.remoteAiAllowed !== false
+    && effective.project?.allowRemoteAi !== false;
+  return {
+    snapshot, semantics, ontologyDefinitions, dynamicAllowed,
+    contextScope: effective.source?.ai.contextScope,
+    staticAllowed: dynamicAllowed && (!effective.source || (effective.source.ai.enabled && effective.source.ai.provider !== "offline")),
+  };
+}
+
 const SettingsPage = lazy(() => import("./components/SettingsPage").then((module) => ({ default: module.SettingsPage })));
 const ChangeReviewWorkspace = lazy(() => import("./components/change-review/ChangeReviewWorkspace").then((module) => ({ default: module.ChangeReviewWorkspace })));
 const OntologyWorkspace = lazy(() => import("./components/ontology/OntologyWorkspace").then((module) => ({ default: module.OntologyWorkspace })));
@@ -329,7 +353,21 @@ export function App() {
   const terminalDetailsId = useId();
   const [agentsSidebarExpanded, setAgentsSidebarExpanded] = useState(true);
   const agentsSidebarId = useId();
-  const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(true);
+  const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(() => {
+    try { return localStorage.getItem("nodalstudio:agents:inspector-visible") !== "false"; } catch { return true; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("nodalstudio:agents:inspector-visible", String(agentsContextDockExpanded)); }
+    catch { /* Keep the current layout when storage is unavailable. */ }
+  }, [agentsContextDockExpanded]);
+  const [agentsContextCompact, setAgentsContextCompact] = useState(false);
+  const [agentsContextOverlayOpen, setAgentsContextOverlayOpen] = useState(false);
+  const agentsInspectorOpen = agentsContextCompact ? agentsContextOverlayOpen : agentsContextDockExpanded;
+  const updateAgentsInspectorOpen = agentsContextCompact ? setAgentsContextOverlayOpen : setAgentsContextDockExpanded;
+  const updateAgentsInspectorLayout = useCallback((compact: boolean) => {
+    setAgentsContextCompact(compact);
+    if (!compact) setAgentsContextOverlayOpen(false);
+  }, []);
   const agentsContextDockId = useId();
   const [databaseIdentifiersPanel, setDatabaseIdentifiersPanel] = useState<PanelPreference>({ expanded: false, width: 320 });
   const databaseIdentifiersId = useId();
@@ -371,6 +409,19 @@ export function App() {
     else leave();
   }, [closeSettings]);
   const [dataSources, setDataSources] = useState<DataSourceProfile[]>([]);
+  const [agentConnectionRequest, setAgentConnectionRequest] = useState<((createdSourceId?: string) => void) | null>(null);
+  const [createdAgentDatabase, setCreatedAgentDatabase] = useState<{ sourceId: string; nonce: number } | null>(null);
+  const createdAgentDatabaseNonce = useRef(0);
+  const [openAgentConversation, setOpenAgentConversation] = useState<{ session: LocalAgentSession; nonce: number } | null>(null);
+  const openAgentConversationNonce = useRef(0);
+  useEffect(() => {
+    if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
+  }, [agentConnectionRequest, mode]);
+  const agentDatabaseChoices = useMemo(() => dataSources
+    .filter((source) => !isServerConnection(source) && !source.connectionSync?.pending
+      && (!source.serverSourceId || dataSources.some((server) => server.id === source.serverSourceId && !server.connectionSync?.pending)))
+    .map((source) => ({ value: source.id, label: source.displayName,
+      detail: source.databaseType === "sqlite" ? "SQLite" : source.databaseType === "mySql" ? "MySQL" : "PostgreSQL" })), [dataSources]);
   const [activeConnectionId, setActiveConnectionId] = useState<string>();
   const [sourcesRevision, setSourcesRevision] = useState(0);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -811,9 +862,9 @@ export function App() {
     });
   }, [leaveSettings, setPreflightOpen, setSearchOpen]);
 
-  const locateTable = useCallback((table: TableDefinition) => {
-    if (!snapshot) return;
-    learnTableAccess(table);
+  const locateTable = useCallback((table: TableDefinition, target = snapshot) => {
+    if (!target) return;
+    if (target.sourceId === snapshot?.sourceId) learnTableAccess(table);
     setObjectDocument(undefined);
     setModelSubView("er");
     setMode("explore");
@@ -824,7 +875,7 @@ export function App() {
     setSavedView(undefined);
     setSelectedTable(table);
     setColumnFocus(undefined);
-    setLocateRequest({ sourceId: snapshot.sourceId, snapshotId: snapshot.id,
+    setLocateRequest({ sourceId: target.sourceId, snapshotId: target.id,
       nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
   }, [snapshot, setPreflightOpen, setQuery, setSearchOpen, learnTableAccess]);
   const locateColumn = useCallback((table: TableDefinition, columnName: string) => {
@@ -1428,6 +1479,7 @@ export function App() {
   async function updateSourceSettings(next: DataSourceSettings) {
     const refreshed = await platform.updateDataSourceSettings(next);
     setSettings(refreshed);
+    void queryClient.invalidateQueries({ queryKey: ["agents-database-context", next.sourceId] });
   }
 
   const openSettings = useCallback((category: SettingsCategory = "general") => {
@@ -1750,16 +1802,19 @@ export function App() {
     } else publishNotice({ id: "saved-query-delete", title: t("savedQueries.storageError"), message: query.name, createdAt: new Date().toISOString() });
   }
 
-  function openTable(table: TableDefinition, pin = false) {
-    if (!snapshot || (runtime.data?.kind === "desktop" && (!querySupported || historyPreview))) return;
-    learnTableAccess(table);
+  function openTable(table: TableDefinition, pin = false, target = snapshot) {
+    if (!target || (runtime.data?.kind === "desktop" && (
+      resolveCapability("read-only-query", runtime.data.kind, target.database.databaseType).status !== "supported"
+      || (target === snapshot && historyPreview)
+    ))) return;
+    if (target.sourceId === snapshot?.sourceId) learnTableAccess(table);
     setPreflightOpen(false);
     setLocateRequest(undefined);
     setQueryDraftSeed(undefined);
     setRelationshipSearch(undefined);
     setSelectedTable(table);
     setColumnFocus(undefined);
-    workbenchStore.getState().openTableTab(snapshot.sourceId, table.key.schema, table.key.name, { pin });
+    workbenchStore.getState().openTableTab(target.sourceId, table.key.schema, table.key.name, { pin });
     setMode("database");
   }
 
@@ -1773,7 +1828,6 @@ export function App() {
     if (!(await globalNote.prepareToQuit())) return t("globalNote.quitPending");
     await platform.quitFromKeyboard?.();
   };
-  const queryUnavailable = runtime.data?.kind === "web" || Boolean(snapshot && !querySupported);
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
   const [[codeLabel, codeKey], [agentsLabel, agentsKey], [terminalLabel, terminalKey],
@@ -1874,18 +1928,18 @@ export function App() {
         : mode === "agents"
           ? agentsContextDockId
           : mode === "database" ? databaseIdentifiersId : undefined;
-    if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
+    if (mode !== "agents" && panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
     if (mode === "code") {
       setCodeOutlineExpanded((expanded) => !expanded);
     } else if (mode === "terminal") {
       setTerminalDetailsExpanded((expanded) => !expanded);
     } else if (mode === "agents") {
-      setAgentsContextDockExpanded((expanded) => !expanded);
+      updateAgentsInspectorOpen((expanded) => !expanded);
     } else if (mode === "database") {
       setDatabaseIdentifiersPanel((panel) => ({ ...panel, expanded: !panel.expanded }));
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
+  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, setRightPanel, updateAgentsInspectorOpen]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -1964,7 +2018,7 @@ export function App() {
     : terminalDetailsAvailable
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
       : mode === "agents"
-        ? { id: agentsContextDockId, expanded: agentsContextDockExpanded, label: t("agentsWorkspace.toggleContextDock") }
+        ? { id: agentsContextDockId, expanded: agentsInspectorOpen, label: t("agentsWorkspace.toggleContextDock") }
         : mode === "database"
           ? {
             id: databaseIdentifiersId,
@@ -2004,7 +2058,7 @@ export function App() {
     if (!managedRepoKey) return;
     worktreeInspectNonce.current += 1;
     setWorktreeInspectRequest({ repoKey: managedRepoKey, path, nonce: worktreeInspectNonce.current });
-    setAgentsContextDockExpanded(true);
+    updateAgentsInspectorOpen(true);
     switchWorkspace("agents");
   }
   function openManagedWorktreeChanges(path: string, view: "local" | "branch") {
@@ -2038,10 +2092,11 @@ export function App() {
     setTerminalMounted(true);
     switchWorkspace("terminal");
   }
-  function openAgentSqlInQuery(sql: string) {
-    if (!snapshot || queryUnavailable) return;
+  function openAgentSqlInQuery(sql: string, target = snapshot) {
+    if (!target || resolveCapability("read-only-query", runtime.data?.kind, target.database.databaseType).status !== "supported") return;
+    if (target !== snapshot) handleCapture({ snapshot: target, stored: false, changeSet: null }, true);
     setQueryDraftSeed(undefined);
-    workbenchStore.getState().openSqlTab(snapshot.sourceId, { sql });
+    workbenchStore.getState().openSqlTab(target.sourceId, { sql });
     switchWorkspace("database");
   }
   function openDatabaseFromAgents() {
@@ -2058,18 +2113,22 @@ export function App() {
       switchWorkspace("agents");
     }
   }
-  function findSnapshotTableByRef(ref: { schema: string; name: string }): TableDefinition | undefined {
-    return snapshot?.schemas
-      .find((schema) => schema.name === ref.schema)
-      ?.tables.find((table) => table.key.name === ref.name);
+  function findSnapshotTableByRef(ref: { schema: string; name: string }, target?: DatabaseSnapshot): TableDefinition | undefined {
+    return target?.schemas.find((schema) => schema.name === ref.schema)?.tables.find((item) => item.key.name === ref.name);
   }
-  function locateTableFromAgents(ref: { schema: string; name: string }) {
-    const table = findSnapshotTableByRef(ref);
-    if (table) locateTable(table);
+  function locateTableFromAgents(ref: { schema: string; name: string }, target = snapshot) {
+    const table = findSnapshotTableByRef(ref, target);
+    if (!target || !table) return;
+    if (target !== snapshot) handleCapture({ snapshot: target, stored: false, changeSet: null }, true);
+    locateTable(table, target);
   }
-  function openTableInDatabaseFromAgents(ref: { schema: string; name: string }) {
-    const table = findSnapshotTableByRef(ref);
-    if (table) openTable(table);
+  function openTableInDatabaseFromAgents(ref: { schema: string; name: string }, target = snapshot) {
+    if (!target || resolveCapability("read-only-query", runtime.data?.kind, target.database.databaseType).status !== "supported"
+      || (target === snapshot && historyPreview)) return;
+    const table = findSnapshotTableByRef(ref, target);
+    if (!table) return;
+    if (target !== snapshot) handleCapture({ snapshot: target, stored: false, changeSet: null }, true);
+    openTable(table, false, target);
   }
   function askAgentAboutTables(
     tableKeys: readonly { schema: string; name: string }[],
@@ -2128,6 +2187,45 @@ export function App() {
       }
     : undefined;
 
+  const nativeSessionsAvailable = runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore";
+  const paletteSavedProjects = useQuery({
+    queryKey: codeReviewKeys.savedProjects,
+    queryFn: () => platform.codeReview!.savedProjects!(),
+    enabled: commandPaletteOpen && nativeSessionsAvailable && Boolean(platform.codeReview?.savedProjects && activeCodeProject.data?.savedProjectId && !managedWorktreePath),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const paletteProjectRoot = managedWorktreePath
+    ?? (activeCodeProject.data?.savedProjectId
+      ? paletteSavedProjects.data?.projects.find((item) => item.id === activeCodeProject.data?.savedProjectId)?.path ?? null
+      : null);
+  const paletteAgentSessions = useQuery({
+    queryKey: ["command-palette-agent-sessions", paletteProjectRoot],
+    queryFn: () => listLocalAgentSessions(paletteProjectRoot!, null, 0),
+    enabled: commandPaletteOpen && nativeSessionsAvailable && Boolean(paletteProjectRoot),
+    staleTime: 5_000,
+    retry: false,
+  });
+  const paletteSessionById = useMemo(
+    () => new Map((paletteAgentSessions.data ?? []).filter((session) => !session.compareRunId).map((session) => [session.localSessionId, session])),
+    [paletteAgentSessions.data],
+  );
+  const conversationCommands: AppCommand<WorkspaceCommandId>[] = useMemo(
+    () => [...paletteSessionById.values()].map((session) => {
+      const title = isUntitledConversation(session) ? t("agentsWorkspace.sessions.untitled") : session.title;
+      const detail = [session.branch || session.worktreePath?.split(/[/\\]/).filter(Boolean).at(-1), session.engine].filter(Boolean).join(" · ");
+      return {
+        id: `agent-session:${session.localSessionId}` as WorkspaceCommandId,
+        group: "conversations",
+        icon: "agent",
+        label: title,
+        detail: detail || undefined,
+        keywords: [title, session.branch, session.worktreePath, session.engine, "agent conversation session 会话 智能体"].filter(Boolean).join(" "),
+      };
+    }),
+    [paletteSessionById, t],
+  );
+
   const commands: AppCommand<WorkspaceCommandId>[] = [
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
       available: mode === "code" || Boolean(snapshot), shortcut: appShortcut(bindings.focusSearch) },
@@ -2173,6 +2271,7 @@ export function App() {
     { id: "settings-git", group: "settings", icon: "git", label: t("navigation.openGitSettings"), keywords: "repository merge conflict 仓库 合并 冲突" },
     { id: "settings-ai", group: "settings", icon: "ai", label: t("navigation.openAISettings"), keywords: "provider model explanation 提供方 模型 解释" },
     { id: "capabilities", group: "settings", icon: "grid", label: t("navigation.openCapabilityMatrix"), keywords: "support PostgreSQL MySQL Desktop Web limitations 功能 支持 范围" },
+    ...conversationCommands,
   ];
 
   function switchWorkspace(next: Exclude<ViewMode, "changes">) {
@@ -2196,6 +2295,14 @@ export function App() {
   }
 
   function runWorkspaceCommand(id: WorkspaceCommandId) {
+    if (id.startsWith("agent-session:")) {
+      const session = paletteSessionById.get(id.slice("agent-session:".length));
+      if (!session) return;
+      openAgentConversationNonce.current += 1;
+      setOpenAgentConversation({ session, nonce: openAgentConversationNonce.current });
+      switchWorkspace("agents");
+      return;
+    }
     switch (id) {
       case "open-model": return switchWorkspace("explore");
       case "open-ontology":
@@ -2270,6 +2377,12 @@ export function App() {
     }
   }
   const nativeNewTab = useEffectEvent(createWorkspaceTab);
+  const nativeToggleInspector = useEffectEvent(() => {
+    if (!rightSidebarAvailable || settingsOpen || ddlPreviewOpen || commandPaletteOpen
+      || document.querySelector("dialog[open], [aria-modal='true']")
+      || hasActiveKeyboardComposition(document.activeElement)) return;
+    toggleRightInspector();
+  });
   const nativeCloseShortcut = useEffectEvent((closeWindow: () => void) => {
     if (hasActiveKeyboardComposition(document.activeElement)) return;
     if (document.activeElement?.closest(".global-note-panel")) {
@@ -2302,9 +2415,11 @@ export function App() {
   useEffect(() => {
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
     const unlistenNewTab = platform.onNativeNewTabShortcut?.(() => nativeNewTab());
+    const unlistenToggleInspector = platform.onNativeToggleInspector?.(() => nativeToggleInspector());
     return () => {
       void unlisten?.then((dispose) => dispose(), () => {});
       void unlistenNewTab?.then((dispose) => dispose(), () => {});
+      void unlistenToggleInspector?.then((dispose) => dispose(), () => {});
     };
   }, []);
   useEffect(() => { codeChord.current = 0; }, [mode]);
@@ -2806,6 +2921,7 @@ export function App() {
             enabled={runtime.data?.kind === "desktop"}
             platform={platform}
             sourcesRevision={sourcesRevision}
+            createRequest={agentConnectionRequest}
             onSnapshot={(result) => handleCapture(result, mode === "database")}
             onOpenDatabase={(result) => {
               if (result.snapshot.sourceId !== domainWorkspace.current.snapshot?.sourceId) setInitializingDatabaseSnapshot(result.snapshot);
@@ -2815,6 +2931,7 @@ export function App() {
             onActiveConnectionChange={setActiveConnectionId}
             onSourceSaved={(profile) => {
               void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: profile.id }) });
+              void queryClient.invalidateQueries({ queryKey: ["agents-database-context", profile.id] });
               setDataSources((current) =>
                 propagateServerSafetyToChildren(
                   [...current.filter((source) => source.id !== profile.id), profile],
@@ -2827,6 +2944,7 @@ export function App() {
             refreshDisabled={refreshState === "refreshing"}
             onSourceDeleted={(sourceId) => {
               queryClient.removeQueries({ queryKey: ontologyDefinitionsKey({ sourceId }) });
+              queryClient.removeQueries({ queryKey: ["agents-database-context", sourceId] });
               clearSavedQueries(sourceId);
               clearWorkingSet({ type: "database", sourceId });
               resetSemanticSyncState(sourceId);
@@ -3171,6 +3289,7 @@ export function App() {
                 setSidebarOpen={setTerminalSidebarExpanded}
                 detailsId={terminalDetailsId}
                 detailsOpen={terminalDetailsExpanded}
+                onCloseDetails={() => setTerminalDetailsExpanded(false)}
                 onOpenTerminalSettings={() => openSettings("terminal")}
                 visible={mode === "terminal"}
                 settings={settings.app.terminal}
@@ -3221,6 +3340,24 @@ export function App() {
                 allowFinder={runtime.data?.codeFinderActions === true}
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
                 visible={mode === "agents"}
+                databaseChoices={runtime.data?.kind === "desktop" ? agentDatabaseChoices : undefined}
+                loadDatabaseContext={runtime.data?.kind === "desktop" ? loadAgentDatabaseContext : undefined}
+                onCreateDatabaseConnection={runtime.data?.kind === "desktop" ? () => {
+                  setAgentConnectionRequest(() => (createdSourceId?: string) => {
+                    setAgentConnectionRequest(null);
+                    if (createdSourceId) {
+                      createdAgentDatabaseNonce.current += 1;
+                      setCreatedAgentDatabase({ sourceId: createdSourceId, nonce: createdAgentDatabaseNonce.current });
+                    }
+                    switchWorkspace("agents");
+                  });
+                  openDatabaseFromAgents();
+                } : undefined}
+                createdDatabaseRequest={createdAgentDatabase}
+                onConsumeCreatedDatabase={(nonce) => setCreatedAgentDatabase((current) => current?.nonce === nonce ? null : current)}
+                openConversationRequest={openAgentConversation}
+                onConsumeOpenConversation={(nonce) => setOpenAgentConversation((current) => current?.nonce === nonce ? null : current)}
+                onRestoreInspectorFocus={() => rightSidebarToggle.current?.focus()}
                 snapshot={snapshot}
                 isLatestSnapshot={Boolean(snapshot && recentSnapshots.data?.[0] === snapshot.id)}
                 historyPreview={historyPreview}
@@ -3230,20 +3367,21 @@ export function App() {
                 sidebarOpen={agentsSidebarExpanded}
                 setSidebarOpen={setAgentsSidebarExpanded}
                 contextDockId={agentsContextDockId}
-                contextDockOpen={agentsContextDockExpanded}
+                contextDockOpen={agentsInspectorOpen}
                 managedWorktrees={projectManagedWorktrees}
                 worktreeInspectRequest={worktreeInspectRequest}
                 onConsumeWorktreeInspect={(nonce) => setWorktreeInspectRequest((request) => request?.nonce === nonce ? null : request)}
                 onOpenWorktreeChanges={platform.codeReview?.switchWorktree ? openManagedWorktreeChanges : undefined}
-                setContextDockOpen={setAgentsContextDockExpanded}
+                setContextDockOpen={updateAgentsInspectorOpen}
+                onContextDockCompactChange={updateAgentsInspectorLayout}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
-                onOpenSqlInQuery={!queryUnavailable ? openAgentSqlInQuery : undefined}
+                onOpenSqlInQuery={runtime.data?.kind === "desktop" ? openAgentSqlInQuery : undefined}
                 onRunInTerminal={hasTerminalWorkspace ? ({ command, cwd }) => openTerminalAt({ command, cwd }) : undefined}
                 onOpenDatabaseMode={openDatabaseFromAgents}
                 onOpenCodeMode={hasCodeWorkspace ? openCodeReview : undefined}
-                onLocateTable={snapshot ? locateTableFromAgents : undefined}
-                onOpenTableInDatabase={snapshot && querySupported && !historyPreview ? openTableInDatabaseFromAgents : undefined}
+                onLocateTable={locateTableFromAgents}
+                onOpenTableInDatabase={runtime.data?.kind === "desktop" ? openTableInDatabaseFromAgents : undefined}
                 promptRequest={agentPromptRequest}
                 onConsumePromptRequest={(id) =>
                   setAgentPromptQueue((current) => current.filter((entry) => entry.id !== id))
@@ -3661,6 +3799,7 @@ export function App() {
           onResetSource={async () => {
             if (!snapshot) return;
             setSettings(await platform.resetDataSourceSettings(snapshot.sourceId));
+            void queryClient.invalidateQueries({ queryKey: ["agents-database-context", snapshot.sourceId] });
           }}
           onReload={async () => {
             // Settings failure must not leave imported or deleted knowledge eligible.
@@ -3743,7 +3882,8 @@ export function App() {
 }
 
 type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-note" | "new-sql-tab" | "open-code" | "open-terminal" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
-  | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities";
+  | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities"
+  | `agent-session:${string}`;
 
 const COMMAND_PALETTE_SHORTCUT = "Mod+Shift+P";
 

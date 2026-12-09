@@ -3,6 +3,7 @@ import type {
   AgentNativeTool,
   AgentReasoningEffort,
 } from "../code-view/agents/agent-types";
+import { supportsEnforcedReadOnly } from "./model-picker/engine-capabilities";
 
 export const TOOL_CLI_COMMAND: Record<AgentNativeTool, string> = {
   codex: "codex",
@@ -50,7 +51,7 @@ export function buildInteractiveCliCommand(
   const sandbox = runtime?.cliSandbox && runtime.cliSandbox !== "inherit"
     ? runtime.cliSandbox
     : null;
-  if (sandbox === "plan_readonly" && (tool === "opencode" || tool === "antigravity")) {
+  if (sandbox === "plan_readonly" && !supportsEnforcedReadOnly(tool)) {
     throw new Error("unsupported_sandbox");
   }
 

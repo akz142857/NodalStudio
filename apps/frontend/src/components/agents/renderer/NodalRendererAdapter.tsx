@@ -16,7 +16,7 @@ import { useI18n } from "../../../i18n";
 import { readAgentPreviewImage } from "../../../platform/agent-cli-driver";
 import { openPlatformExternalUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
-import { TurnToolActivityBar } from "../AgentOrchestrationCards";
+import { TurnToolActivityBar } from "../TurnToolActivityBar";
 import {
   getCachedLanguageSupport,
   highlightCodeToLines,
@@ -76,7 +76,9 @@ export function NodalRendererProvider({ children }: { children: ReactNode }) {
       highlighter: nodalCodeHighlighter,
       resolveLocalImage: readAgentPreviewImage,
       openExternalUrl: openPlatformExternalUrl,
-      renderToolTrace: (tools) => <TurnToolActivityBar toolsUsed={tools} />,
+      renderToolTrace: (tools, running, activities) => (
+        <TurnToolActivityBar toolsUsed={tools} running={running} activities={activities} />
+      ),
     }),
     [t],
   );

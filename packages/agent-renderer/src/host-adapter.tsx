@@ -1,6 +1,7 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import type { CalloutKind } from "./block-parser";
 import type { MermaidDiagramKind } from "./mermaid-parser";
+import type { AgentToolActivity } from "./message-blocks";
 import type { CodeHighlighterAdapter } from "./shell-utils";
 
 export type RendererIconName =
@@ -243,6 +244,8 @@ export function DefaultToolTraceBar({
   );
 }
 
+type RenderToolTrace = (tools: readonly string[], running: boolean, activities?: readonly AgentToolActivity[]) => ReactNode;
+
 export interface AgentRendererHostAdapter {
   /** Override any UI copy strings; defaults to English (`DEFAULT_RENDERER_MESSAGES_EN`). */
   messages?: Partial<AgentRendererMessages>;
@@ -253,7 +256,7 @@ export interface AgentRendererHostAdapter {
   /** Resolve workspace-local image paths to strict CSP-safe `data:image/*;base64,...` URIs. */
   resolveLocalImage?: (worktreePath: string | null, src: string) => Promise<string>;
   /** Override the default tool activity bar inside `AgentTurnRenderer`. */
-  renderToolTrace?: (tools: readonly string[], running: boolean) => ReactNode;
+  renderToolTrace?: RenderToolTrace;
   /** Open external http(s) links via the host OS (required in desktop webviews where `target="_blank"` is blocked). */
   openExternalUrl?: (url: string) => void;
 }
@@ -263,15 +266,19 @@ export interface ResolvedAgentRendererHost {
   renderIcon: (name: RendererIconName) => ReactNode;
   highlighter?: CodeHighlighterAdapter;
   resolveLocalImage?: (worktreePath: string | null, src: string) => Promise<string>;
-  renderToolTrace: (tools: readonly string[], running: boolean) => ReactNode;
+  renderToolTrace: RenderToolTrace;
   openExternalUrl?: (url: string) => void;
 }
 
 const DEFAULT_RESOLVED_HOST: ResolvedAgentRendererHost = {
   messages: DEFAULT_RENDERER_MESSAGES_EN,
   renderIcon: (name) => <DefaultRendererIcon name={name} />,
-  renderToolTrace: (tools, running) => (
-    <DefaultToolTraceBar tools={tools} running={running} messages={DEFAULT_RENDERER_MESSAGES_EN} />
+  renderToolTrace: (tools, running, activities) => (
+    <DefaultToolTraceBar
+      tools={activities?.length ? activities.map((item) => item.label) : tools}
+      running={running}
+      messages={DEFAULT_RENDERER_MESSAGES_EN}
+    />
   ),
 };
 
@@ -305,8 +312,12 @@ export function AgentRendererProvider({
       openExternalUrl: adapter?.openExternalUrl,
       renderToolTrace:
         adapter?.renderToolTrace
-        ?? ((tools, running) => (
-          <DefaultToolTraceBar tools={tools} running={running} messages={mergedMessages} />
+        ?? ((tools, running, activities) => (
+          <DefaultToolTraceBar
+            tools={activities?.length ? activities.map((item) => item.label) : tools}
+            running={running}
+            messages={mergedMessages}
+          />
         )),
     };
   }, [adapter]);

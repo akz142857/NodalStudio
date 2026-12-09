@@ -27,8 +27,8 @@ it("resizes at the app scale and keeps the preferred width across window changes
     expect(divider()).toHaveAttribute("aria-valuenow", "336");
 
     const capture = vi.fn();
-    Object.defineProperties(divider(), { offsetWidth: { value: 8 }, setPointerCapture: { value: capture } });
-    vi.spyOn(divider(), "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 12, 200));
+    Object.defineProperties(divider(), { offsetWidth: { value: 7 }, setPointerCapture: { value: capture } });
+    vi.spyOn(divider(), "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 10.5, 200));
     fireEvent.pointerDown(divider(), { button: 0, pointerId: 1, isPrimary: true, clientX: 700 });
     fireEvent.pointerMove(divider(), { pointerId: 1, clientX: 610 });
     expect(capture).toHaveBeenCalledWith(1);

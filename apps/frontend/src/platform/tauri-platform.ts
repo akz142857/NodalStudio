@@ -104,6 +104,10 @@ export class TauriPlatform implements NodalStudioPlatform {
   onNativeNewTabShortcut(callback: () => void): Promise<() => void> {
     return listen("nodalstudio-native-new-tab", callback);
   }
+  onNativeToggleInspector(callback: () => void): Promise<() => void> {
+    return listen("nodalstudio-native-toggle-inspector", callback);
+  }
+
   onNativeCloseShortcut(callback: (closeWindow: () => void) => void): Promise<() => void> {
     return listen("nodalstudio-native-close", () => callback(() => {
       void getCurrentWindow().close().catch(() => {});
@@ -180,6 +184,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     entryAbsolutePath: (projectId, path) => invoke("code_review_entry_absolute_path", { projectId, path }),
     readMedia: (projectId, path) => invoke("read_code_review_media", { projectId, path }),
     paths: (projectId) => invoke("list_code_review_paths", { projectId }),
+    agentReferencePaths: (worktreePath, selectedPaths) => invoke("agent_reference_paths", { worktreePath, selectedPaths }),
     searchContent: (projectId, query, options) => invoke("search_code_review_content", { projectId, query, options }),
     streamSearchContent: (projectId, query, options, onEvent) => {
       const channel = new Channel<CodeContentSearchStreamEvent>();

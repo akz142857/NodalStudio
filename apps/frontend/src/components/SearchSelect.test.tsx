@@ -80,3 +80,24 @@ it("restores input focus after a scrollbar gesture without clearing the search",
   fireEvent.keyDown(input, { key: "Escape" });
   expect(input).toHaveAttribute("aria-expanded", "false");
 });
+
+
+it("shows the selected source details and treats the trailing action as an explicit choice", () => {
+  const add = vi.fn();
+  const onChange = vi.fn();
+  render(<SearchSelect label="Database" value="orders" variant="database" showSelectedDetail
+    options={[{ label: "orders.db", value: "orders", detail: "SQLite" }]}
+    trailingAction={{ label: "New Connection…", run: add }} onChange={onChange} />);
+  const field = screen.getByRole("combobox", { name: "Database" });
+  expect(field).toHaveValue("orders.db · SQLite");
+
+  fireEvent.focus(field);
+  fireEvent.change(field, { target: { value: "no match" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(add).not.toHaveBeenCalled();
+  fireEvent.keyDown(field, { key: "ArrowDown" });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(onChange).not.toHaveBeenCalled();
+  expect(field).toHaveAttribute("aria-expanded", "false");
+});

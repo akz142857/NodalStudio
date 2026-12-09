@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { ActionIcon } from "./ActionIcon";
 import { anchorMoved, appUiScale, revealListItem } from "./popup-layout";
+import { isKeyboardComposing } from "./keyboard-composition";
 import { usePopupPointerFocus } from "./use-popup-pointer-focus";
 import "./search-select.css";
 
@@ -16,6 +17,7 @@ export interface SearchChoice {
 
 interface Props {
   label: string;
+  hideLabel?: boolean;
   value: string;
   options: readonly SearchChoice[];
   placeholder?: string;
@@ -31,6 +33,8 @@ interface Props {
   onOpen?: () => void;
   emptyMessage?: string;
   validateSelection?: boolean;
+  showSelectedDetail?: boolean;
+  trailingAction?: { label: string; run: () => void };
   onChange: (value: string) => void;
 }
 
@@ -55,7 +59,7 @@ function matchingChoices(options: readonly SearchChoice[], query: string) {
   }).sort((left, right) => left.rank - right.rank).map(({ option }) => option);
 }
 
-export function SearchSelect({ label, value, options, placeholder, searchPlaceholder, missingLabel, describedBy, disabled, required, variant, labelAction, busy, loading, onOpen, emptyMessage, validateSelection = true, onChange }: Props) {
+export function SearchSelect({ label, hideLabel, value, options, placeholder, searchPlaceholder, missingLabel, describedBy, disabled, required, variant, labelAction, busy, loading, onOpen, emptyMessage, validateSelection = true, showSelectedDetail, trailingAction, onChange }: Props) {
   const { t } = useI18n();
   const id = useId();
   const listId = `${id}-options`;
@@ -76,15 +80,19 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
     visible.unshift(selected);
   }
   const selectedIndex = variant === "database" ? visible.findIndex((option) => option.value === value) : 0;
-  const active = Math.min(index ?? Math.max(0, selectedIndex), visible.length - 1);
+  const lastIndex = visible.length - (trailingAction ? 0 : 1);
+  const defaultIndex = visible.length > 0 ? (search.trim() ? 0 : Math.max(0, selectedIndex)) : -1;
+  const active = Math.min(index ?? defaultIndex, lastIndex);
   const activeId = open && active >= 0 ? `${listId}-${active}` : undefined;
-  const selectedLabel = selected?.label ?? (value ? missingLabel ?? t("business.missing", { value0: value }) : "");
+  const selectedLabel = selected
+    ? showSelectedDetail && selected.detail ? `${selected.label} · ${selected.detail}` : selected.label
+    : value ? missingLabel ?? t("business.missing", { value0: value }) : "";
   const prompt = searchPlaceholder ?? t("business.search", { value0: label.toLocaleLowerCase() });
 
   function expand(input: HTMLInputElement, last = false) {
     if (disabled || busy) return;
     setQuery("");
-    setIndex(last ? resultLimit - 1 : undefined);
+    setIndex(last ? resultLimit : undefined);
     setHost(input.closest("dialog") ?? document.body);
     onOpen?.();
   }
@@ -92,6 +100,11 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
   function choose(option: SearchChoice) {
     setHost(undefined);
     if (option.value !== value) onChange(option.value);
+  }
+
+  function runTrailingAction() {
+    setHost(undefined);
+    trailingAction?.run();
   }
 
   useLayoutEffect(() => {
@@ -149,7 +162,7 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
   }, [active, open, search]);
 
   return <div className="search-select" data-variant={variant}>
-    {labelAction ? <div className="search-select-heading"><label htmlFor={id}>{label}</label>{labelAction}</div> : <label htmlFor={id}>{label}</label>}
+    {labelAction ? <div className="search-select-heading"><label htmlFor={id}>{label}</label>{labelAction}</div> : <label htmlFor={id} className={hideLabel ? "visually-hidden" : undefined}>{label}</label>}
     <div className="search-select-anchor">
       <input id={id} ref={inputRef} role="combobox" autoComplete="off" spellCheck={false}
         aria-autocomplete="list" aria-expanded={open} aria-controls={open ? listId : undefined}
@@ -167,10 +180,10 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
         onChange={(event) => {
           if (!open) expand(event.currentTarget);
           setQuery(event.target.value);
-          setIndex(0);
+          setIndex(undefined);
         }}
         onKeyDown={(event) => {
-          if (busy || event.nativeEvent.isComposing) return;
+          if (busy || isKeyboardComposing(event.nativeEvent)) return;
           if (event.key === "Escape" && open) {
             event.preventDefault();
             event.stopPropagation();
@@ -179,17 +192,21 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
             event.preventDefault();
             if (!open) expand(event.currentTarget);
             else if (visible[active]) choose(visible[active]);
+            else if (active === visible.length && trailingAction) runTrailingAction();
           } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
             const down = event.key === "ArrowDown";
             if (!open) expand(event.currentTarget, !down);
-            else setIndex(Math.max(0, Math.min(visible.length - 1, active + (down ? 1 : -1))));
+            else setIndex(Math.max(0, Math.min(lastIndex, active + (down ? 1 : -1))));
           }
         }} />
       {variant === "database" && <ActionIcon className="search-select-leading" name={open ? "search" : "database"} />}
       {busy ? <span className="search-select-progress" aria-hidden="true" /> : <ActionIcon name={open ? "chevronUp" : "chevronDown"} />}
     </div>
     {open && host ? createPortal(<div className="search-select-popup" data-variant={variant} ref={popupRef}>
+      {!visible.length ? <div className="search-select-status" role="status">
+        {loading && <span className="search-select-progress" aria-hidden="true" />}{emptyMessage ?? t("searchSelect.noMatches")}
+      </div> : null}
       <div id={listId} ref={listRef} role="listbox" aria-label={t("business.options", { value0: label })} aria-busy={loading || undefined}>
         {visible.map((option, position) => <button type="button" role="option" tabIndex={-1} key={option.value}
           id={`${listId}-${position}`} aria-selected={option.value === value} data-active={position === active}
@@ -198,13 +215,15 @@ export function SearchSelect({ label, value, options, placeholder, searchPlaceho
           <span><span>{option.optionLabel ?? option.label}</span>{option.detail ? <small>{option.detail}</small> : null}</span>
           {option.value === value ? <ActionIcon name="check" /> : null}
         </button>)}
+        {trailingAction && <button type="button" role="option" tabIndex={-1} id={`${listId}-${visible.length}`}
+          aria-selected={false} data-active={active === visible.length} className="search-select-option search-select-action"
+          onMouseDown={(event) => event.preventDefault()} onClick={runTrailingAction}>
+          <span>{trailingAction.label}</span><ActionIcon name="add" />
+        </button>}
       </div>
-      {!visible.length ? <div className="search-select-status" role="status">
-        {loading && <span className="search-select-progress" aria-hidden="true" />}{emptyMessage ?? t("searchSelect.noMatches")}
-      </div>
-        : matches.length > resultLimit ? <div className="search-select-status" role="status">
-          {t("searchSelect.refine", { value0: resultLimit, value1: matches.length })}
-        </div> : null}
+      {visible.length > 0 && matches.length > resultLimit ? <div className="search-select-status" role="status">
+        {t("searchSelect.refine", { value0: resultLimit, value1: matches.length })}
+      </div> : null}
     </div>, host) : null}
   </div>;
 }

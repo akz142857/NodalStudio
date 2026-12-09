@@ -335,13 +335,17 @@ pub(crate) struct AgentCliEventPayload {
     pub provider_session_id: Option<String>,
 }
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentCliToolActivity {
     id: String,
+    label: String,
     category: String,
     phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -354,6 +358,8 @@ pub(crate) struct AgentCliTurnResult {
     pub thinking_text: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools_used: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_activities: Vec<AgentCliToolActivity>,
     pub exit_code: Option<i32>,
     pub completed_at: String,
 }
@@ -363,12 +369,46 @@ pub(crate) struct AgentCliTurnResult {
 struct CliParseState {
     saw_claude_thinking_delta: bool,
     saw_claude_text_delta: bool,
+    claude_tools: Vec<AgentCliToolActivity>,
 }
 
 #[cfg(not(feature = "mac-app-store"))]
 const MAX_TURN_THINKING_CHARS: usize = 24_000;
-#[cfg(not(feature = "mac-app-store"))]
+#[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_TURN_TOOLS: usize = 20;
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn record_tool_activity(
+    activities: &mut Vec<AgentCliToolActivity>,
+    activity: &AgentCliToolActivity,
+) {
+    if let Some(previous) = activities.iter_mut().find(|item| item.id == activity.id) {
+        if matches!(previous.phase, "completed" | "failed")
+            && matches!(activity.phase, "running" | "unknown")
+        {
+            return;
+        }
+        *previous = AgentCliToolActivity {
+            detail: activity.detail.clone().or_else(|| previous.detail.clone()),
+            exit_code: activity.exit_code.or(previous.exit_code),
+            ..activity.clone()
+        };
+        return;
+    }
+    if activities.len() == MAX_TURN_TOOLS {
+        activities.remove(0);
+    }
+    activities.push(activity.clone());
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn tool_detail(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(240).collect())
+}
 
 #[cfg(not(feature = "mac-app-store"))]
 fn append_bounded_thinking(buf: &mut String, buf_chars: &mut usize, chunk: &str) {
@@ -882,6 +922,51 @@ pub(crate) fn prepare_cli_launch(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn normalize_tool_id(raw: Option<&serde_json::Value>) -> Option<String> {
+    raw.and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| id.chars().take(128).collect())
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn claude_tool_started(
+    request_id: &str,
+    item: &serde_json::Value,
+    state: &mut CliParseState,
+) -> Option<AgentCliEventPayload> {
+    let label = tool_detail(item.get("name"))?;
+    let mut event = tool_event(request_id, label.clone());
+    if let Some(id) = normalize_tool_id(item.get("id")) {
+        let (category, parameter) = match label.as_str() {
+            "Bash" => ("command_execution", Some("command")),
+            "Read" => ("file_read", Some("file_path")),
+            "Grep" | "Glob" => ("file_search", Some("pattern")),
+            "Edit" | "Write" | "NotebookEdit" => ("file_change", Some("file_path")),
+            "WebSearch" => ("web_search", Some("query")),
+            _ => ("tool", None),
+        };
+        let activity = AgentCliToolActivity {
+            id: id.clone(),
+            label,
+            category: category.to_owned(),
+            phase: "running",
+            detail: parameter.and_then(|key| {
+                tool_detail(item.get("input").and_then(|input| input.get(key)))
+            }),
+            exit_code: None,
+        };
+        record_tool_activity(&mut state.claude_tools, &activity);
+        event.tool_activity = state
+            .claude_tools
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned();
+    }
+    Some(event)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 fn parse_claude_json(
     request_id: &str,
     val: &serde_json::Value,
@@ -895,7 +980,12 @@ fn parse_claude_json(
         val
     };
     let kind = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if kind == "content_block_delta" {
+    if kind == "content_block_start"
+        && let Some(block) = inner.get("content_block")
+        && block.get("type").and_then(|value| value.as_str()) == Some("tool_use")
+    {
+        events.extend(claude_tool_started(request_id, block, state));
+    } else if kind == "content_block_delta" {
         if let Some(thinking) = inner
             .get("delta")
             .and_then(|d| d.get("thinking"))
@@ -937,15 +1027,41 @@ fn parse_claude_json(
                 && !text.is_empty()
             {
                 events.push(delta_event(request_id, text.into()));
-            } else if item_type == "tool_use"
-                && let Some(name) = item.get("name").and_then(|v| v.as_str())
-            {
-                events.push(tool_event(request_id, name.into()));
+            } else if item_type == "tool_use" {
+                events.extend(claude_tool_started(request_id, item, state));
             }
         }
         // Reset per-assistant-message delta flags for subsequent multi-step tool turns.
         state.saw_claude_thinking_delta = false;
         state.saw_claude_text_delta = false;
+    } else if kind == "user"
+        && let Some(items) = inner
+            .pointer("/message/content")
+            .and_then(|value| value.as_array())
+    {
+        for item in items {
+            if item.get("type").and_then(|value| value.as_str()) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = normalize_tool_id(item.get("tool_use_id")) else {
+                continue;
+            };
+            if let Some(activity) = state
+                .claude_tools
+                .iter_mut()
+                .find(|activity| activity.id == id)
+            {
+                activity.phase =
+                    if item.get("is_error").and_then(|value| value.as_bool()) == Some(true) {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                let mut event = tool_event(request_id, activity.label.clone());
+                event.tool_activity = Some(activity.clone());
+                events.push(event);
+            }
+        }
     } else if kind == "result"
         && let Some(result_text) = inner.get("result").and_then(|v| v.as_str())
         && !result_text.is_empty()
@@ -991,29 +1107,29 @@ fn codex_tool_event(
         }
         _ => label.to_owned(),
     };
+    let raw_exit_code = item
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64);
+    let exit_code = raw_exit_code.and_then(|code| i32::try_from(code).ok());
     let phase = if !completed {
         "running"
     } else if item.get("status").and_then(serde_json::Value::as_str) == Some("failed")
-        || item
-            .get("exit_code")
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|code| code != 0)
+        || raw_exit_code.is_some_and(|code| code != 0)
     {
         "failed"
     } else {
         "completed"
     };
-    let mut event = tool_event(request_id, label.chars().take(240).collect());
-    event.tool_activity = item
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| AgentCliToolActivity {
-            id: id.chars().take(128).collect(),
-            category: category.to_owned(),
-            phase,
-        });
+    let label: String = label.chars().take(240).collect();
+    let mut event = tool_event(request_id, label.clone());
+    event.tool_activity = normalize_tool_id(item.get("id")).map(|id| AgentCliToolActivity {
+        id,
+        category: category.to_owned(),
+        label,
+        phase,
+        detail: None,
+        exit_code,
+    });
     Some(event)
 }
 
@@ -1130,6 +1246,65 @@ fn parse_opencode_json(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn antigravity_tool_event(
+    request_id: &str,
+    step: &serde_json::Value,
+    name: &str,
+) -> AgentCliEventPayload {
+    let label: String = name.chars().take(240).collect();
+    let mut event = tool_event(request_id, label.clone());
+    let Some(index) = step.get("step_index").and_then(|value| value.as_u64()) else {
+        return event;
+    };
+    let (category, parameter) = match name {
+        "run_command" => ("command_execution", Some("CommandLine")),
+        "read_file" | "view_file" => ("file_read", Some("Path")),
+        "list_dir" => ("directory_list", Some("DirectoryPath")),
+        "grep_search" | "find_by_name" => ("file_search", Some("Query")),
+        _ => ("tool", None),
+    };
+    let detail = parameter.and_then(|key| {
+        tool_detail(
+            step.pointer("/tool_info/parameters")
+                .and_then(|parameters| parameters.get(key)),
+        )
+    });
+    // Antigravity reports DONE for nonzero command exits as well.
+    let exit_code = step
+        .pointer("/tool_info/output")
+        .and_then(|value| value.as_str())
+        .and_then(|output| output.lines().next())
+        .and_then(|line| line.strip_prefix("Command exited with code "))
+        .and_then(|code| code.strip_suffix('.'))
+        .and_then(|code| code.parse::<i32>().ok())
+        .filter(|_| name == "run_command");
+    let phase = match step.get("state").and_then(|value| value.as_str()) {
+        Some("FAILED" | "ERROR") => "failed",
+        Some("DONE") if exit_code.is_some_and(|code| code != 0) => "failed",
+        Some("DONE") if name == "run_command" && exit_code.is_none() => "unknown",
+        Some("DONE") => "completed",
+        Some("ACTIVE") => "running",
+        _ => "unknown",
+    };
+    let conversation: String = step
+        .get("conversation_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .chars()
+        .take(128)
+        .collect();
+    event.tool_activity = Some(AgentCliToolActivity {
+        id: format!("agy:{conversation}:{index}"),
+        label,
+        category: category.to_owned(),
+        phase,
+        detail,
+        exit_code,
+    });
+    event
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 fn parse_antigravity_json(
     request_id: &str,
     val: &serde_json::Value,
@@ -1173,10 +1348,13 @@ fn parse_antigravity_json(
                 events.push(delta_event(request_id, text.into()));
             }
         }
-        if let Some(tool_name) = step.get("tool_name").and_then(|v| v.as_str())
+        if let Some(tool_name) = step
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
             && !tool_name.is_empty()
         {
-            events.push(tool_event(request_id, tool_name.into()));
+            events.push(antigravity_tool_event(request_id, step, tool_name));
         }
     } else if event_name == "result" {
         let result = val.get("result").unwrap_or(val);
@@ -1532,6 +1710,7 @@ pub(crate) async fn execute_cli_turn_internal(
     let mut accumulated_thinking = String::new();
     let mut accumulated_thinking_chars: usize = 0;
     let mut tools_used: Vec<String> = Vec::new();
+    let mut tool_activities: Vec<AgentCliToolActivity> = Vec::new();
     let mut fallback_done_text: Option<String> = None;
     let mut turn_failed = false;
     let mut turn_failure: Option<String> = None;
@@ -1614,6 +1793,9 @@ pub(crate) async fn execute_cli_turn_internal(
                                     tools_used.remove(0);
                                 }
                                 tools_used.push(name.clone());
+                                if let Some(activity) = &ev.tool_activity {
+                                    record_tool_activity(&mut tool_activities, activity);
+                                }
                             } else if ev.kind == "done" && let Some(ref txt) = ev.text {
                                 fallback_done_text = Some(txt.clone());
                             }
@@ -1683,12 +1865,18 @@ pub(crate) async fn execute_cli_turn_internal(
     drop(prepared);
 
     let thinking_trimmed = accumulated_thinking.trim().to_owned();
+    for activity in &mut tool_activities {
+        if activity.phase == "running" {
+            activity.phase = "unknown";
+        }
+    }
     Ok(AgentCliTurnResult {
         request_id,
         provider_session_id: latest_session_id,
         content: final_content,
         thinking_text: (!thinking_trimmed.is_empty()).then_some(thinking_trimmed),
         tools_used,
+        tool_activities,
         exit_code: status.code(),
         completed_at: Utc::now().to_rfc3339(),
     })
@@ -2316,6 +2504,80 @@ mod tests {
                 "-p=- review diff",
             ]
         );
+    }
+
+    #[test]
+    fn joins_claude_tool_results_to_the_original_calls() {
+        let mut state = CliParseState::default();
+        let mut parse = |line| {
+            parse_cli_output_line_with_state(
+                "req",
+                AgentNativeToolKind::ClaudeCode,
+                line,
+                &mut state,
+            )
+            .into_iter()
+            .filter_map(|event| event.tool_activity)
+            .collect::<Vec<_>>()
+        };
+        let start = parse(
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}}"#,
+        );
+        let calls = parse(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"false"}},{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"README.md"}}]}}"#,
+        );
+        let results = parse(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"fixture"},{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"tool failed"}]}}"#,
+        );
+        assert_eq!(start[0].id, calls[0].id);
+        assert_eq!(start[0].phase, "running");
+        assert_eq!(results[0].id, calls[1].id);
+        assert_eq!(results[0].category, "file_read");
+        assert_eq!(results[0].detail.as_deref(), Some("README.md"));
+        assert_eq!(results[0].phase, "completed");
+        assert_eq!(results[1].id, calls[0].id);
+        assert_eq!(results[1].detail.as_deref(), Some("false"));
+        assert_eq!(results[1].phase, "failed");
+    }
+
+    #[test]
+    fn tracks_antigravity_command_exit_codes_and_file_arguments() {
+        let parse = |line| {
+            parse_cli_output_line("req", AgentNativeToolKind::Antigravity, line)
+                .pop()
+                .unwrap()
+                .tool_activity
+                .unwrap()
+        };
+        let read = parse(
+            r#"{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":2,"state":"DONE","tool_name":"read_file","tool_info":{"parameters":{"Path":"README.md"},"output":"1 lines, 26 bytes"}}}"#,
+        );
+        let started = parse(
+            r#"{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":4,"state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"pwd"}}}}"#,
+        );
+        let completed = parse(
+            r#"{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":4,"state":"DONE","tool_name":"run_command","tool_info":{"output":"Command exited with code 0.\n\nCommand output:\n/tmp/nodal-tool-qa"}}}"#,
+        );
+        let failed = parse(
+            r#"{"event":"step_update","step_update":{"conversation_id":"agy-1","step_index":6,"state":"DONE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"false"},"output":"Command exited with code 1.\n\nNo output from the command."}}}"#,
+        );
+        assert_eq!(read.category, "file_read");
+        assert_eq!(read.detail.as_deref(), Some("README.md"));
+        assert_eq!(started.phase, "running");
+        assert_eq!(started.id, completed.id);
+        assert_ne!(completed.id, failed.id);
+        assert_eq!(completed.phase, "completed");
+        assert_eq!(completed.exit_code, Some(0));
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(failed.exit_code, Some(1));
+        let mut calls = vec![read, started.clone()];
+        record_tool_activity(&mut calls, &failed);
+        record_tool_activity(&mut calls, &completed);
+        record_tool_activity(&mut calls, &started);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].detail.as_deref(), Some("pwd"));
+        assert_eq!(calls[1].phase, "completed");
+        assert_eq!(calls[2].detail.as_deref(), Some("false"));
     }
 
     #[test]

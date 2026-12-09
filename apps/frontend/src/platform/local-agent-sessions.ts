@@ -4,6 +4,7 @@ import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
 export const PROVIDER_SESSIONS_STORAGE_KEY = "nodalstudio.agents.providerSessions.v1";
 export type LocalSessionEngine = AgentNativeTool | "model_api";
+export type LocalSessionState = "active" | "archived" | "deleted";
 
 export interface LocalAgentSession {
   localSessionId: string;
@@ -89,8 +90,12 @@ export function listLocalAgentSessions(projectRoot: string, worktreePath: string
   return invoke("list_local_agent_sessions", { projectRoot, worktreePath, offset, ...(roleId && { filter: { roleId } }) });
 }
 
-export function listTaskLocalSessions(projectRoot: string, taskId: string, offset = 0): Promise<LocalAgentSession[]> {
-  return invoke("list_local_agent_sessions", { projectRoot, filter: { taskId }, offset });
+export function listArchivedAgentSessions(projectRoot: string, worktreePath: string | null, offset: number): Promise<LocalAgentSession[]> {
+  return invoke("list_local_agent_sessions", { projectRoot, worktreePath, offset, filter: { archived: true } });
+}
+
+export function setLocalAgentSessionState(projectRoot: string, localSessionId: string, sessionState: LocalSessionState): Promise<void> {
+  return invoke("set_local_agent_session_state", { projectRoot, localSessionId, sessionState });
 }
 
 export function listCompareCandidateSessions(projectRoot: string, compareRunId: string, roleId: string): Promise<LocalAgentSession[]> {

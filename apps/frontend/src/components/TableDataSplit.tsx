@@ -46,15 +46,13 @@ export function TableDataSplit({ children, inspector, inspectorId, preferredWidt
       style={{ "--table-data-panel-width": `${panelWidth}px` } as CSSProperties}>
       {children}
       {inspector && <>
-        <div className="table-data-panel-divider" role="separator" aria-label={t("tableData.resizeRowPanel")} aria-controls={inspectorId}
+        <div className="table-data-panel-divider vertical-panel-resizer" role="separator" aria-label={t("tableData.resizeRowPanel")} aria-controls={inspectorId}
           aria-orientation="vertical" aria-valuemin={MIN_ROW_PANEL_WIDTH} aria-valuemax={maxWidth} aria-valuenow={panelWidth} tabIndex={0}
           title={t("tableData.resizeRowPanel")} onDoubleClick={() => onWidthChange(DEFAULT_ROW_PANEL_WIDTH)}
           onPointerDown={(event) => {
             if (event.button !== 0 || event.isPrimary === false) return;
-            event.preventDefault();
             const divider = event.currentTarget;
             const scale = (divider.offsetWidth && divider.getBoundingClientRect().width / divider.offsetWidth) || 1;
-            divider.focus({ preventScroll: true });
             divider.setPointerCapture(event.pointerId);
             drag.current = { id: event.pointerId, x: event.clientX, width: panelWidth, nextWidth: panelWidth, scale };
             divider.dataset.resizing = "true";

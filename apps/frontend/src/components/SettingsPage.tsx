@@ -19,7 +19,7 @@ import { isSavedConnection, isServerConnection } from "../platform/database-serv
 import { useUpdateBlocker } from "../platform/update-guard";
 import { lazy, Suspense, useContext, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
-import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, databaseNewSqlShortcuts, formatCommandShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
+import { CODE_SHORTCUTS, DESKTOP_SHORTCUTS, databaseNewSqlShortcuts, formatCommandShortcut, QUERY_SAVE_SHORTCUT, shortcutBindingId, tabIndexShortcutBinding, terminalNewTabShortcut, usesAppleKeyboard } from "./command-shortcuts";
 import { QUERY_RUN_CURRENT_SHORTCUT, QUERY_RUN_ENTER_SHORTCUT, QUERY_RUN_SHORTCUT, QUERY_STOP_SHORTCUT } from "./query/query-shortcuts";
 import { SettingsSection, SettingsGroup, ToggleRow, SelectRow, RangeRow, NumberRow, TextRow, SecretRow } from "./settings/SettingsControls";
 import { settingsFieldScore, settingsFields } from "./settings/settings-search";
@@ -1158,7 +1158,7 @@ function SettingsContent({
                     ["settings.codeShortcut.previous", "Mod+Shift+["] as const,
                     ["settings.codeShortcut.next", "Mod+Shift+]"] as const,
                   ] : []),
-                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"] as const,
+                  ["settings.shortcut.switchTabByIndex", tabIndexShortcutBinding()] as const,
                   ["codeReview.definitionBack", usesAppleKeyboard() ? CODE_SHORTCUTS["definition-back"] : "Alt+ArrowLeft"] as const,
                   ...(usesAppleKeyboard() ? [["settings.codeShortcut.closeWindow", "Mod+Shift+W"] as const] : []),
                   ...(runtime.codeExtensions === "full" || runtime.codeExtensions === "syntax"
@@ -1184,7 +1184,7 @@ function SettingsContent({
                   ["savedQueries.save", QUERY_SAVE_SHORTCUT],
                   ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
                   ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
-                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"],
+                  ["settings.shortcut.switchTabByIndex", tabIndexShortcutBinding()],
                 ] as const).filter(([label, ...keys]) => `${t(label)} ${keys.join(" ")}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase()))
                   .map(([label, ...keys]) => <div className="setting-row setting-static settings-workspace-shortcut" key={label}>
                     <span>{t(label)}</span><span>{keys.map((key) => <kbd key={key}>{formatCommandShortcut(key)}</kbd>)}</span>
@@ -1196,7 +1196,7 @@ function SettingsContent({
                   ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
                   ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
                   ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
-                  ["settings.shortcut.switchTabByIndex", usesAppleKeyboard() ? "Ctrl+1–9" : "Alt+1–9"],
+                  ["settings.shortcut.switchTabByIndex", tabIndexShortcutBinding()],
                   ["settings.terminalShortcut.splitRight", usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D"],
                   ["settings.terminalShortcut.splitDown", usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E"],
                   ["settings.terminalShortcut.renameTab", usesAppleKeyboard() ? "Mod+R" : "Ctrl+Shift+R"],

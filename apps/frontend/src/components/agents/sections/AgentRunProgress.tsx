@@ -1,13 +1,17 @@
+import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { useEffect, useState } from "react";
 import { useI18n, type Translate } from "../../../i18n";
 import type { AgentNativeTool } from "../../code-view/agents/agent-types";
-import { useLiveTurnForSession, type AgentTurnsStore, type LiveToolActivity, type LiveTurnStream } from "../state/agent-turns-store";
+import { useLiveTurnForSession, type AgentTurnsStore, type LiveTurnStream } from "../state/agent-turns-store";
 
-function activityLabel(activity: LiveToolActivity, t: Translate) {
-  const command = activity.label.replace(/^(?:\S*\/)?(?:zsh|bash|sh)\s+-lc\s+['"]?/, "");
+function activityLabel(activity: AgentToolActivity, t: Translate) {
+  const command = (activity.detail ?? activity.label).replace(/^(?:\S*\/)?(?:zsh|bash|sh)\s+-lc\s+['"]?/, "");
   if (/github[^\s]*\.fetch_workflow_job_logs$/i.test(activity.label)) return t("agentsWorkspace.progress.ciLogs");
   if (activity.category === "web_search") return t("agentsWorkspace.progress.webSearch");
   if (activity.category === "file_change") return t("agentsWorkspace.progress.fileChange");
+  if (activity.category === "file_read") return t("agentsWorkspace.progress.readFiles");
+  if (activity.category === "directory_list") return t("agentsWorkspace.progress.listDirectory");
+  if (activity.category === "file_search") return t("agentsWorkspace.progress.searchFiles");
   if (activity.category !== "command_execution") return t("agentsWorkspace.progress.tool");
   if (/^git\s+(?:--no-pager\s+)?diff\b/.test(command)) return t("agentsWorkspace.progress.gitDiff");
   if (/^(?:cat|nl|sed|head|tail)\s/.test(command)) return t("agentsWorkspace.progress.readFiles");
@@ -40,12 +44,11 @@ function Elapsed({ startedAt, lastEventAt }: { startedAt: number; lastEventAt: n
 function AgentRunProgress({ turn, tool }: { turn: LiveTurnStream; tool: string }) {
   const { t } = useI18n();
   const current = turn.activities?.slice().reverse().find((activity) => activity.phase === "running");
-  const latest = turn.activities?.at(-1);
-  const detail = current?.label ?? (turn.lastSignal === "tool" ? latest?.label ?? turn.toolsUsed.at(-1) : undefined);
+  const latest = turn.activities?.find((activity) => activity.id === turn.lastActivityId) ?? turn.activities?.at(-1);
   const label = turn.lastSignal === "done" || turn.lastSignal === "error"
     ? t("agentsWorkspace.progress.finishing")
     : current ? activityLabel(current, t)
-    : latest && turn.lastSignal === "tool" ? t(
+    : latest && latest.phase !== "unknown" && turn.lastSignal === "tool" ? t(
       latest.phase === "failed" ? "agentsWorkspace.progress.toolFailed" : "agentsWorkspace.progress.toolFinished",
       { tool: activityLabel(latest, t) },
     )
@@ -58,7 +61,6 @@ function AgentRunProgress({ turn, tool }: { turn: LiveTurnStream; tool: string }
     <span className="agents-chat-status-dot" data-status="running" aria-hidden="true" />
     <span className="agents-run-progress-label" role="status">{label}</span>
     <Elapsed startedAt={turn.startedAtMs} lastEventAt={turn.lastEventAtMs ?? turn.startedAtMs} />
-    {detail && <code title={detail}>{detail}</code>}
   </div>;
 }
 

@@ -1,4 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import type {
   AgentCliSandboxMode,
   AgentNativeTool,
@@ -181,11 +182,7 @@ export interface AgentCliTurnEvent {
   kind: "session" | "delta" | "thinking" | "tool" | "done" | "error";
   text?: string | null;
   toolName?: string | null;
-  toolActivity?: {
-    id: string;
-    category: string;
-    phase: "running" | "completed" | "failed";
-  };
+  toolActivity?: Omit<AgentToolActivity, "label">;
   providerSessionId?: string | null;
 }
 
@@ -227,6 +224,7 @@ export interface AgentCliTurnResult {
   content: string;
   thinkingText?: string | null;
   toolsUsed?: string[] | null;
+  toolActivities?: AgentToolActivity[];
   exitCode: number | null;
   completedAt: string;
 }

@@ -845,6 +845,9 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 }
 
 .command-results button svg { width: 16px; height: 16px; color: var(--ds-secondary); }
+.command-item-copy { display: flex; align-items: baseline; justify-content: space-between; gap: var(--ds-space-2); min-width: 0; }
+.command-item-copy > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.command-item-detail { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ds-secondary); font-size: var(--ds-text-caption); }
 
 .command-palette .command-results button[aria-selected="true"] {
   background: var(--ds-list-focus);
@@ -852,7 +855,7 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
   box-shadow: none;
 }
 
-.command-results button[aria-selected="true"] svg { color: inherit; }
+.command-results button[aria-selected="true"] :is(svg, .command-item-detail) { color: inherit; }
 .command-results > p { margin: 0; padding: var(--ds-space-4) var(--ds-space-2); color: var(--ds-secondary); }
 
 .command-hints {
@@ -981,16 +984,56 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
   pointer-events: none;
 }
 
+.workspace:has(> .sidebar[hidden]) > .sidebar-rail-left .vertical-panel-resizer::after,
+.workspace:has(> .inspector[hidden]) > .sidebar-rail-right .vertical-panel-resizer::after {
+  background: transparent;
+}
+
 .sidebar-resize-handle {
   position: absolute;
   inset: 0 -3px;
-  cursor: col-resize;
-  touch-action: none;
 }
 
-.sidebar-resize-handle:hover,
-.is-resizing-sidebar .sidebar-resize-handle { background: var(--ds-accent-soft); }
-.sidebar-resize-handle:focus-visible { outline-offset: var(--ds-focus-inset); }
+.vertical-panel-resizer {
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.vertical-panel-resizer::after {
+  position: absolute;
+  inset: 0;
+  inline-size: 1px;
+  margin-inline: auto;
+  background: var(--ds-separator);
+  content: "";
+  pointer-events: none;
+}
+
+.vertical-panel-resizer:is(:hover, [data-resizing])::after {
+  inline-size: 3px;
+  background: var(--ds-accent-fill);
+}
+
+.vertical-panel-resizer:focus-visible::after {
+  inline-size: 3px;
+  background: var(--ds-accent);
+}
+
+.vertical-panel-resizer:focus-visible {
+  outline: none;
+}
+
+@media (forced-colors: active) {
+  .vertical-panel-resizer::after {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+
+  .vertical-panel-resizer:is(:hover, :focus-visible, [data-resizing])::after {
+    background: Highlight;
+  }
+}
 
 .header-sidebar-toggle {
   position: absolute;
