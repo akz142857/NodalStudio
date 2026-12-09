@@ -186,6 +186,25 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn retain_portable_tool_names(obj: &mut Map<String, Value>) {
+    // Some native engines put full commands or search queries in toolsUsed.
+    let Some(tools) = obj.get_mut("toolsUsed").and_then(Value::as_array_mut) else {
+        obj.remove("toolsUsed");
+        return;
+    };
+    tools.retain(|tool| {
+        tool.as_str().is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        })
+    });
+    if tools.is_empty() {
+        obj.remove("toolsUsed");
+    }
+}
+
 /// Outbound sanitization for `workspace_records` `payload_json` before leaving the device.
 /// Rejects malformed JSON by returning `None`.
 pub fn sanitize_workspace_payload_outbound(
@@ -211,11 +230,12 @@ pub fn sanitize_workspace_payload_outbound(
             }
         }
         "agent_run" => {
-            // Keep verbose reasoning and raw tool activity on the originating device.
-            // Activity can contain command arguments, local paths, and native session IDs.
+            // Keep reasoning, raw activity, and native prompt matching metadata on the originating device.
             if let Some(obj) = val.as_object_mut() {
                 obj.remove("thinkingText");
                 obj.remove("toolActivities");
+                obj.remove("nativePromptDigest");
+                retain_portable_tool_names(obj);
             }
         }
         _ => {}
@@ -232,7 +252,7 @@ pub fn sanitize_workspace_payload_outbound(
 /// - For `agent_task`: NEVER trusts remote `deviceWorktreePath`; preserves local path if present,
 ///   otherwise forces `null`.
 /// - For `agent_run`: preserves local `thinkingText` when present, otherwise caps any remote
-///   `thinkingText` to `MAX_SYNC_THINKING_CHARS`. Ignores remote tool activity.
+///   `thinkingText` to `MAX_SYNC_THINKING_CHARS`. Ignores remote activity and native prompt digests.
 pub fn sanitize_workspace_payload_inbound(
     entity_type: &str,
     record_key: &str,
@@ -272,6 +292,8 @@ pub fn sanitize_workspace_payload_inbound(
         "agent_run" => {
             if let Some(obj) = val.as_object_mut() {
                 obj.remove("toolActivities");
+                obj.remove("nativePromptDigest");
+                retain_portable_tool_names(obj);
                 // Preserve device-local execution details when merging a remote run.
                 if let Some(local) = local_payload {
                     for key in [
@@ -280,6 +302,8 @@ pub fn sanitize_workspace_payload_inbound(
                         "providerSessionId",
                         "nativeProjectId",
                         "toolActivities",
+                        "nativePromptDigest",
+                        "toolsUsed",
                     ] {
                         if let Some(value) = local.get(key) {
                             obj.insert(key.to_owned(), value.clone());
@@ -412,11 +436,11 @@ mod tests {
 
     #[test]
     fn device_only_session_bindings_stay_local_across_sync_roundtrips() {
-        let run = json!({"id":"r", "worktreePath":"/device/worktree", "localSessionId":"local", "providerSessionId":"native", "nativeProjectId":"private", "nested":[{"provider_session_id":"nested"}]});
+        let run = json!({"id":"r", "worktreePath":"/device/worktree", "localSessionId":"local", "providerSessionId":"native", "nativeProjectId":"private", "nativePromptDigest":"local-digest", "nested":[{"provider_session_id":"nested"}]});
         let outbound =
             sanitize_workspace_payload_outbound("agent_run", "r", &run.to_string()).unwrap();
         assert_eq!(outbound, json!({"id":"r","nested":[{}]}));
-        let remote = json!({"id":"r","worktreePath":"/foreign", "localSessionId":"forged", "providerSessionId":"external", "nativeProjectId":"wrong"});
+        let remote = json!({"id":"r","worktreePath":"/foreign", "localSessionId":"forged", "providerSessionId":"external", "nativeProjectId":"wrong", "nativePromptDigest":"foreign-digest"});
         let imported = sanitize_workspace_payload_inbound("agent_run", "r", &remote, None, false);
         assert_eq!(imported, json!({"id":"r"}));
         let merged =
@@ -426,6 +450,7 @@ mod tests {
             "localSessionId",
             "providerSessionId",
             "nativeProjectId",
+            "nativePromptDigest",
         ] {
             assert_eq!(merged[key], run[key]);
         }
@@ -435,7 +460,7 @@ mod tests {
     fn tool_activity_details_stay_on_the_original_device() {
         let run = json!({
             "id": "r",
-            "toolsUsed": ["Bash"],
+            "toolsUsed": ["Bash", "git -C /device/private status", "/private/path/to/tool"],
             "toolActivities": [{
                 "id": "agy:local-session:1",
                 "label": "Bash",
@@ -446,12 +471,14 @@ mod tests {
             sanitize_workspace_payload_outbound("agent_run", "r", &run.to_string()).unwrap();
         assert_eq!(outbound, json!({"id": "r", "toolsUsed": ["Bash"]}));
 
-        let remote = json!({"id": "r", "toolActivities": [{"id": "remote"}]});
+        let remote =
+            json!({"id": "r", "toolsUsed": ["forged query"], "toolActivities": [{"id": "remote"}]});
         let imported = sanitize_workspace_payload_inbound("agent_run", "r", &remote, None, false);
         assert_eq!(imported, json!({"id": "r"}));
         let merged =
             sanitize_workspace_payload_inbound("agent_run", "r", &remote, Some(&run), false);
         assert_eq!(merged["toolActivities"], run["toolActivities"]);
+        assert_eq!(merged["toolsUsed"], run["toolsUsed"]);
     }
 
     #[test]

@@ -1,17 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   EMPTY_REPO_ORCHESTRATION_STATE,
+  approvalMatchesPlan,
   buildOrchestratorTurnConfig,
   cleanListItemPrefix,
   deriveRoleCapabilities,
   extractActiveMentionQuery,
   extractMentionedSpecialists,
   loadStoredOrchestrationByRepo,
+  pendingDecisionsByRun,
   planStatusLabel,
   reduceOrchestratorEvent,
   saveStoredOrchestrationByRepo,
 } from "./agent-orchestration";
 import { createTranslator } from "../../i18n";
+import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import {
   LEAD_AGENT_ID,
   type AgentRoleRecord,
@@ -79,7 +82,7 @@ describe("agent-orchestration", () => {
     const cfg = buildOrchestratorTurnConfig({
       repoKey: "repo-1",
       leadSession: leadRole,
-      sessions: [leadRole, devRole, reviewerRole],
+      sessions: [leadRole, devRole, reviewerRole, { ...devRole, id: "missing-cli", nativeTool: "opencode" }],
       nativeTools: [
         { id: "codex", displayName: "Codex", binaryName: "codex", available: true, launchSupported: true, resolvedPath: "/opt/homebrew/bin/codex", launchMode: "terminal" },
         { id: "antigravity", displayName: "Google Antigravity", binaryName: "agy", available: true, launchSupported: true, resolvedPath: "/Users/ziy/.local/bin/agy", launchMode: "app" },
@@ -97,7 +100,7 @@ describe("agent-orchestration", () => {
     });
 
     expect(cfg.autonomyLevel).toBe("L2");
-    expect(cfg.roster).toHaveLength(3);
+    expect(cfg.roster).toHaveLength(4);
     expect(cfg.roster[1]).toMatchObject({
       id: "role-dev",
       nativeTool: "antigravity",
@@ -110,6 +113,7 @@ describe("agent-orchestration", () => {
       toolInstalled: false,
       defaultReadOnly: true,
     });
+    expect(cfg.roster[3]).toMatchObject({ id: "missing-cli", toolInstalled: false });
   });
 
   it("reduces plan, delegation, human decision, and verdict events cleanly", () => {
@@ -222,6 +226,97 @@ describe("agent-orchestration", () => {
     });
     expect(state.verdictsByPlanId.plan_1?.verdict).toBe("accepted");
     expect(state.verdictsByPlanId.plan_1?.objectiveChecksPassed).toBe(true);
+  });
+
+  it("keeps a failed acceptance check separate from plan execution and clears it on revision", () => {
+    const event = { contextId: "ctx", repoKey: "repo", leadSessionId: LEAD_AGENT_ID };
+    const plan: OrchestratorPlan = {
+      id: "plan", repoKey: "repo", version: 1, title: "Clean up branches", userRequest: "Clean up branches",
+      acceptanceCriteria: [], constraints: [], autonomyLevel: "L2", approved: true, status: "in_progress",
+      steps: [], createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const planned = reduceOrchestratorEvent(EMPTY_REPO_ORCHESTRATION_STATE, {
+      ...event, kind: "plan_updated", plan,
+    });
+    const checked = reduceOrchestratorEvent(planned, {
+      ...event, kind: "verdict_rejected", planId: plan.id, planVersion: 1, verdict: "blocked",
+      gateFailures: ["Independent evidence is missing."], objectiveChecksPassed: false,
+    });
+    expect(checked.plansById.plan.status).toBe("in_progress");
+    expect(checked.verdictsByPlanId.plan.gateFailures).toEqual(["Independent evidence is missing."]);
+    const revised = reduceOrchestratorEvent(checked, {
+      ...event, kind: "plan_updated", plan: { ...checked.plansById.plan, version: 2 },
+    });
+    expect(revised.verdictsByPlanId.plan).toBeUndefined();
+
+    const accepted = reduceOrchestratorEvent(revised, {
+      ...event, kind: "verdict_recorded", planId: plan.id, planVersion: 2, verdict: "accepted",
+      plan: { ...revised.plansById.plan, status: "accepted" }, objectiveChecksPassed: true,
+    });
+    for (const planVersion of [1, 2]) {
+      const lateFailure = reduceOrchestratorEvent(accepted, {
+        ...event, kind: "verdict_rejected", planId: plan.id, planVersion, verdict: "blocked",
+        gateFailures: ["Independent evidence is missing."], objectiveChecksPassed: false,
+      });
+      expect(lateFailure.verdictsByPlanId.plan).toMatchObject({ planVersion: 2, verdict: "accepted" });
+      expect(lateFailure.plansById.plan.status).toBe("accepted");
+    }
+  });
+
+  it("keeps approvals and step attempts bound to their own plan revision", () => {
+    const event = { contextId: "ctx", repoKey: "repo", leadSessionId: "conversation-1" };
+    const plan: OrchestratorPlan = {
+      id: "plan", repoKey: "repo", version: 1, title: "Review", userRequest: "Review",
+      acceptanceCriteria: [], constraints: [], autonomyLevel: "L1", approved: false, status: "awaiting_approval",
+      steps: [], createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const pending = reduceOrchestratorEvent(EMPTY_REPO_ORCHESTRATION_STATE, {
+      ...event, kind: "plan_updated", plan, decisionId: "old",
+    });
+    expect(approvalMatchesPlan(pending.decisions[0], plan)).toBe(true);
+    expect(pending.decisions[0].leadSessionId).toBe("conversation-1");
+    const current = { ...plan, version: 2, status: "blocked", updatedAt: "2026-12-10T00:01:00Z" };
+    const blocked = reduceOrchestratorEvent(pending, { ...event, kind: "plan_updated", plan: current });
+    expect(approvalMatchesPlan(blocked.decisions[0], current)).toBe(false);
+    expect(blocked.decisions[0].resolved).toBe(true);
+    const stale = reduceOrchestratorEvent(blocked, {
+      ...event, kind: "decision_resolved", decisionId: "old", planId: plan.id, planVersion: 1,
+      approved: true, plan: { ...plan, approved: true, status: "in_progress" },
+    });
+    expect(stale.plansById.plan).toEqual(current);
+    const attempted = reduceOrchestratorEvent(stale, {
+      ...event, kind: "delegation_started", planId: plan.id, planVersion: 1, delegationId: "attempt-1",
+      requestId: "request-1", targetRoleId: "role-dev", targetTool: "codex", mode: "read_only",
+      worktreePath: "/tmp/old-worktree",
+    });
+    const finished = reduceOrchestratorEvent(attempted, {
+      ...event, kind: "delegation_completed", planId: plan.id, planVersion: 1,
+      delegationId: "attempt-1", providerSessionId: "tool-session-1",
+    });
+    expect(finished.delegations[0]).toMatchObject({
+      planVersion: 1, worktreePath: "/tmp/old-worktree", providerSessionId: "tool-session-1",
+    });
+  });
+
+  it("uses the requesting run for a revised approval and keeps legacy questions in their own conversation", () => {
+    const currentPlan: OrchestratorPlan = {
+      id: "plan", repoKey: "repo", version: 2, leadRunId: "first-run", title: "Write changes", userRequest: "Write changes",
+      acceptanceCriteria: [], constraints: [], autonomyLevel: "L2", approved: false, status: "awaiting_approval",
+      steps: [], createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const event = { contextId: "ctx", repoKey: "repo", leadSessionId: "chat", leadRunId: "second-run" };
+    const planned = reduceOrchestratorEvent(EMPTY_REPO_ORCHESTRATION_STATE, {
+      ...event, kind: "plan_updated", plan: currentPlan, decisionId: "approval",
+    });
+    const questioned = reduceOrchestratorEvent(planned, {
+      ...event, leadRunId: undefined, kind: "human_question", decisionId: "legacy", question: "Continue?",
+    });
+    const runs = new Set(["first-run", "second-run"]);
+    const grouped = pendingDecisionsByRun(questioned, "chat", runs, "second-run");
+    expect([...grouped.keys()]).toEqual(["second-run"]);
+    expect(grouped.get("second-run")?.map((decision) => decision.decisionId)).toEqual(["approval", "legacy"]);
+    expect(pendingDecisionsByRun(questioned, "other-chat", runs, "second-run").size).toBe(0);
+    expect(pendingDecisionsByRun(questioned, "chat", new Set(["first-run"]), "second-run").size).toBe(0);
   });
 
   it("extracts active @mention query and resolved specialist targets", () => {

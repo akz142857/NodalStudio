@@ -16,7 +16,7 @@ import type {
   StepExecutionMode,
   VerifiedCriterion,
 } from "../../platform/agent-cli-driver";
-import type { NativeAgentToolStatus } from "../../platform/agent-tools";
+import { isInstalledAgentCli, type NativeAgentToolStatus } from "../../platform/agent-tools";
 import { resolveEffectiveAgentRuntime } from "./model-picker/engine-capabilities";
 
 export interface RoleCapabilitySpec {
@@ -44,6 +44,7 @@ export function deriveRoleCapabilities(role: AgentRoleRecord): RoleCapabilitySpe
 
 export function buildOrchestratorTurnConfig(params: {
   taskId?: string | null;
+  leadRunId?: string;
   repoKey: string;
   leadSession: AgentRoleRecord;
   leadConversationId?: string;
@@ -58,10 +59,6 @@ export function buildOrchestratorTurnConfig(params: {
   preferCrossEngineReview: boolean;
   contextFiles: readonly string[];
 }): OrchestratorTurnConfig {
-  const availabilityByTool = new Map<AgentNativeTool, boolean>();
-  for (const status of params.nativeTools) {
-    availabilityByTool.set(status.id, status.available);
-  }
   const effectiveDefaults: AgentWorkspaceDefaults = params.workspaceDefaults ?? {
     nativeTool: params.defaultNativeTool,
     model: null,
@@ -74,7 +71,7 @@ export function buildOrchestratorTurnConfig(params: {
     const resolved = resolveEffectiveAgentRuntime(session, effectiveDefaults, params.defaultNativeTool);
     const tool = resolved.tool;
     const caps = deriveRoleCapabilities(session);
-    const toolInstalled = availabilityByTool.get(tool) ?? true;
+    const toolInstalled = params.nativeTools.some((status) => status.id === tool && isInstalledAgentCli(status));
     const sessionToolKey = `${params.sessionScopeKey(session.id)}:${tool}`;
     return {
       id: session.id,
@@ -96,6 +93,7 @@ export function buildOrchestratorTurnConfig(params: {
 
   return {
     taskId: params.taskId ?? null,
+    ...(params.leadRunId ? { leadRunId: params.leadRunId } : {}),
     repoKey: params.repoKey,
     leadSessionId: params.leadConversationId ?? params.leadSession.id,
     leadRoleId: params.leadSession.id,
@@ -110,10 +108,13 @@ export function buildOrchestratorTurnConfig(params: {
 
 export interface ActiveDelegationEntry {
   taskId?: string | null;
+  leadRunId?: string;
   delegationId: string;
   requestId: string;
   repoKey: string;
+  worktreePath?: string;
   planId: string | null;
+  planVersion?: number;
   stepId: string | null;
   targetRoleId: string;
   targetRoleLabel: string;
@@ -129,6 +130,7 @@ export interface ActiveDelegationEntry {
   afterFingerprint: string | null;
   dirtyFilesDelta: string[];
   artifact: OrchestratorArtifact | null;
+  providerSessionId?: string | null;
   startedAt: string;
   completedAt: string | null;
 }
@@ -139,6 +141,9 @@ export interface PendingHumanDecision {
   repoKey: string;
   kind: "plan_approval" | "human_question";
   planId: string | null;
+  planVersion?: number;
+  leadSessionId?: string;
+  leadRunId?: string;
   question: string;
   options: string[];
   context: string | null;
@@ -149,13 +154,44 @@ export interface PendingHumanDecision {
 
 export interface OrchestratorVerdictEntry {
   planId: string;
+  planVersion?: number;
   repoKey: string;
   verdict: "accepted" | "needs_changes" | "blocked";
   summary: string;
   diffFingerprint: string | null;
   verifiedCriteria: VerifiedCriterion[];
   objectiveChecksPassed: boolean;
+  gateFailures?: string[];
   recordedAt: string;
+}
+
+export function approvalMatchesPlan(decision: PendingHumanDecision | null, plan: OrchestratorPlan | null): boolean {
+  return Boolean(decision && plan && !decision.resolved && decision.kind === "plan_approval"
+    && plan.status === "awaiting_approval" && decision.planId === plan.id && decision.planVersion === plan.version);
+}
+
+/** Keep a live decision in the run that requested it, even when a plan is revised in a later turn. */
+export function pendingDecisionsByRun(
+  state: Pick<RepoOrchestrationState, "decisions" | "plansById">,
+  conversationId: string,
+  runIds: ReadonlySet<string>,
+  liveRunId?: string,
+): Map<string, PendingHumanDecision[]> {
+  const byRun = new Map<string, PendingHumanDecision[]>();
+  for (const decision of state.decisions) {
+    if (decision.resolved || (decision.leadSessionId && decision.leadSessionId !== conversationId)) continue;
+    const plan = decision.planId ? state.plansById[decision.planId] ?? null : null;
+    if (decision.kind === "plan_approval" && !approvalMatchesPlan(decision, plan)) continue;
+    if (decision.planVersion !== undefined && plan && decision.planVersion !== plan.version) continue;
+    // Older event payloads carry the conversation, but may omit the run.
+    const runId = decision.leadRunId ?? (decision.leadSessionId === conversationId ? liveRunId : undefined)
+      ?? plan?.leadRunId;
+    if (!runId || !runIds.has(runId)) continue;
+    const related = byRun.get(runId) ?? [];
+    related.push(decision);
+    byRun.set(runId, related);
+  }
+  return byRun;
 }
 
 export interface RepoOrchestrationState {
@@ -296,14 +332,29 @@ export function reduceOrchestratorEvent(
     verdictsByPlanId: { ...prev.verdictsByPlanId },
   };
 
-  if (event.plan) {
+  const eventPlanId = event.plan?.id ?? event.planId;
+  const previous = eventPlanId ? prev.plansById[eventPlanId] : undefined;
+  const eventPlanVersion = event.planVersion ?? event.plan?.version;
+  const staleRevision = eventPlanVersion !== undefined && previous?.version !== undefined
+    && eventPlanVersion < previous.version;
+  const staleSnapshot = staleRevision || Boolean(event.plan && previous && event.plan.version === previous.version
+    && Date.parse(event.plan.updatedAt) < Date.parse(previous.updatedAt));
+  if (event.plan && !staleSnapshot) {
+    if (previous && previous.version !== event.plan.version) {
+      delete next.verdictsByPlanId[event.plan.id];
+      next.decisions = next.decisions.map((decision) => decision.planId === event.plan?.id
+        && !decision.resolved && (decision.kind === "plan_approval" || decision.planVersion !== undefined)
+        && decision.planVersion !== eventPlanVersion
+        ? { ...decision, resolved: true, approved: false }
+        : decision);
+    }
     next.plansById[event.plan.id] = event.plan;
     next.activePlanId = event.plan.id;
   }
 
   switch (event.kind) {
     case "plan_updated": {
-      if (event.decisionId && event.plan) {
+      if (event.decisionId && event.plan?.status === "awaiting_approval" && !staleSnapshot) {
         const exists = next.decisions.some((d) => d.decisionId === event.decisionId);
         if (!exists) {
           next.decisions.push({
@@ -312,6 +363,9 @@ export function reduceOrchestratorEvent(
             repoKey: event.repoKey,
             kind: "plan_approval",
             planId: event.plan.id,
+            planVersion: eventPlanVersion,
+            leadSessionId: event.leadSessionId,
+            leadRunId: event.leadRunId,
             question: event.plan.title,
             options: [],
             context: null,
@@ -327,10 +381,13 @@ export function reduceOrchestratorEvent(
       if (event.delegationId && event.requestId && event.targetRoleId && event.targetTool && event.mode) {
         next.delegations.push({
           taskId: event.taskId,
+          leadRunId: event.leadRunId,
           delegationId: event.delegationId,
           requestId: event.requestId,
           repoKey: event.repoKey,
+          worktreePath: event.worktreePath,
           planId: event.planId ?? null,
+          planVersion: eventPlanVersion,
           stepId: event.stepId ?? null,
           targetRoleId: event.targetRoleId,
           targetRoleLabel: event.targetRoleLabel ?? event.targetRoleId,
@@ -364,6 +421,10 @@ export function reduceOrchestratorEvent(
           const existing = next.delegations[idx];
           next.delegations[idx] = {
             ...existing,
+            leadRunId: existing.leadRunId ?? event.leadRunId,
+            worktreePath: event.worktreePath ?? existing.worktreePath,
+            planVersion: eventPlanVersion ?? existing.planVersion,
+            providerSessionId: event.providerSessionId ?? existing.providerSessionId,
             status: resolvedStatus,
             crossEngine: event.crossEngine ?? existing.crossEngine,
             contractViolation: Boolean(event.contractViolation),
@@ -379,7 +440,7 @@ export function reduceOrchestratorEvent(
       break;
     }
     case "human_question": {
-      if (event.decisionId && event.question) {
+      if (event.decisionId && event.question && !staleRevision) {
         const exists = next.decisions.some((d) => d.decisionId === event.decisionId);
         if (!exists) {
           next.decisions.push({
@@ -388,6 +449,9 @@ export function reduceOrchestratorEvent(
             repoKey: event.repoKey,
             kind: "human_question",
             planId: event.planId ?? null,
+            planVersion: eventPlanVersion,
+            leadSessionId: event.leadSessionId,
+            leadRunId: event.leadRunId,
             question: event.question,
             options: event.options ?? [],
             context: event.questionContext ?? null,
@@ -406,7 +470,7 @@ export function reduceOrchestratorEvent(
             ? {
                 ...d,
                 resolved: true,
-                approved: event.approved ?? null,
+                approved: staleRevision ? false : event.approved ?? null,
                 answer: event.answer ?? null,
               }
             : d
@@ -414,16 +478,23 @@ export function reduceOrchestratorEvent(
       }
       break;
     }
+    case "verdict_rejected":
     case "verdict_recorded": {
-      if (event.planId && event.verdict) {
+      if (event.planId && event.verdict && !staleSnapshot) {
+        const plan = next.plansById[event.planId];
+        const recorded = next.verdictsByPlanId[event.planId];
+        if (eventPlanVersion !== undefined && plan?.version !== undefined && eventPlanVersion !== plan.version) break;
+        if (event.kind === "verdict_rejected" && (plan?.status === "accepted" || (recorded && !recorded.gateFailures?.length))) break;
         next.verdictsByPlanId[event.planId] = {
           planId: event.planId,
+          planVersion: eventPlanVersion ?? plan?.version,
           repoKey: event.repoKey,
           verdict: event.verdict,
           summary: event.summary ?? "",
           diffFingerprint: event.afterFingerprint ?? null,
           verifiedCriteria: event.verifiedCriteria ?? [],
           objectiveChecksPassed: Boolean(event.objectiveChecksPassed),
+          ...(event.gateFailures?.length ? { gateFailures: event.gateFailures } : {}),
           recordedAt: new Date().toISOString(),
         };
       }
@@ -471,7 +542,7 @@ export function extractMentionedSpecialists(
 }
 
 export type MissionReaderTarget =
-  | { kind: "plan" }
+  | { kind: "plan"; planId?: string }
   | { kind: "artifact"; artifactId: string };
 
 /**

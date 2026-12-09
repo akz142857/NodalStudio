@@ -3,7 +3,10 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
-import { computeWorkspaceDiffFingerprint, runAgentCliTurn, type AgentCliTurnResult } from "../../platform/agent-cli-driver";
+import {
+  computeWorkspaceDiffFingerprint, listenAgentOrchestratorEvents, respondAgentOrchestratorDecision, runAgentCliTurn,
+  type AgentCliTurnResult, type AgentOrchestratorEvent, type OrchestratorPlan,
+} from "../../platform/agent-cli-driver";
 import type { CodeReviewChange, CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { LocalAgentSession, LocalAgentSessionInput, LocalSessionState } from "../../platform/local-agent-sessions";
@@ -20,6 +23,8 @@ vi.mock("../../platform/desktop-invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../platform/agent-cli-driver", async (original) => ({
   ...await original<typeof import("../../platform/agent-cli-driver")>(), runAgentCliTurn: vi.fn(),
   computeWorkspaceDiffFingerprint: vi.fn().mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }),
+  listenAgentOrchestratorEvents: vi.fn(),
+  respondAgentOrchestratorDecision: vi.fn(),
 }));
 vi.mock("../../platform/agent-tools", async (original) => ({
   ...await original<typeof import("../../platform/agent-tools")>(),
@@ -194,12 +199,20 @@ function changeScope() {
 }
 
 describe("project-native Codex conversations", () => {
+  let emitOrchestrator: ((event: AgentOrchestratorEvent) => void) | undefined;
+
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
     localStorage.clear();
     vi.clearAllMocks();
     vi.mocked(computeWorkspaceDiffFingerprint).mockReset();
     vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
+    emitOrchestrator = undefined;
+    vi.mocked(listenAgentOrchestratorEvents).mockImplementation((listener) => {
+      emitOrchestrator = listener;
+      return Promise.resolve(() => { if (emitOrchestrator === listener) emitOrchestrator = undefined; });
+    });
+    vi.mocked(respondAgentOrchestratorDecision).mockResolvedValue(true);
     vi.mocked(detectNativeAgentTools).mockReset();
     vi.mocked(detectNativeAgentTools).mockResolvedValue([{
       id: "codex", displayName: "Codex", binaryName: "codex", available: true,
@@ -225,6 +238,58 @@ describe("project-native Codex conversations", () => {
       await Promise.resolve();
       turns.push(turn(2));
       return { requestId: input.requestId, providerSessionId: "native-A", content: "Answer 2", exitCode: 0, completedAt: new Date().toISOString() };
+    });
+  });
+
+  it("places plan approval and questions only inside the turn that requested them", async () => {
+    discoverable = [];
+    rows = [{ ...summary, roleId: "lead", source: "nodal" }];
+    let finish: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => new Promise((resolve) => {
+      finish = () => resolve({ requestId, providerSessionId: "native-A", content: "Finished", exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    render(workspace(project(tree), client()));
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await within(roster).findByRole("tab", { name: /Migration conversation/ }));
+    const input = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.change(input, { target: { value: "Prepare workspace updates" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const config = vi.mocked(runAgentCliTurn).mock.calls[0][0].orchestration;
+    if (!config?.leadRunId || !emitOrchestrator) throw new Error("Expected an active orchestration turn");
+
+    const plan: OrchestratorPlan = {
+      id: "fixture-plan", repoKey: config.repoKey, version: 1, leadRunId: config.leadRunId,
+      title: "Apply workspace updates", userRequest: "Prepare workspace updates", acceptanceCriteria: ["Preserve existing work"],
+      constraints: [], autonomyLevel: "L2", approved: false, status: "awaiting_approval", steps: [],
+      createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const event = { contextId: "ctx-fixture", repoKey: config.repoKey, leadSessionId: config.leadSessionId, leadRunId: config.leadRunId };
+    act(() => {
+      emitOrchestrator?.({ ...event, kind: "plan_updated", plan, decisionId: "approve-fixture" });
+      emitOrchestrator?.({ ...event, kind: "human_question", decisionId: "question-fixture", question: "Preserve these files?", options: ["Keep existing work"] });
+      emitOrchestrator?.({ ...event, kind: "human_question", leadSessionId: "local-Z", decisionId: "other-question", question: "Question for another conversation" });
+    });
+    const turn = screen.getByText("Prepare workspace updates", { selector: ".agents-chat-bubble-user p" }).closest(".agents-chat-turn");
+    if (!(turn instanceof HTMLElement)) throw new Error("Expected the turn in the transcript");
+    expect(within(turn).getByRole("button", { name: "Approve & Run" })).toBeVisible();
+    expect(within(turn).getByRole("button", { name: "Keep existing work" })).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Approve & Run" })).toHaveLength(1);
+    expect(screen.queryByText("Question for another conversation")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review Git cleanup" })).not.toBeInTheDocument();
+
+    fireEvent.click(within(turn).getByRole("button", { name: "View Full Plan" }));
+    const details = await screen.findByRole("dialog", { name: plan.title });
+    expect(within(details).queryByRole("button", { name: "Approve & Run" })).not.toBeInTheDocument();
+    fireEvent.keyDown(details, { key: "Escape" });
+    fireEvent.click(within(turn).getByRole("button", { name: "Approve & Run" }));
+    fireEvent.click(within(turn).getByRole("button", { name: "Keep existing work" }));
+    expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "approve-fixture", approved: true, answer: null });
+    expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "question-fixture", approved: true, answer: "Keep existing work" });
+    await act(() => {
+      finish?.();
+      return Promise.resolve();
     });
   });
 
@@ -382,10 +447,11 @@ describe("project-native Codex conversations", () => {
     }]);
     await saveAgentRole({ ...createLeadAgent("repo", "Project lead", "Check the project", "antigravity"),
       runtime: { cliSandbox: "workspace_write" } });
-    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => Promise.resolve({
-      requestId, providerSessionId: "native-agy", content: "## Antigravity reply",
-      exitCode: 0, completedAt: new Date().toISOString(),
-    }));
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId, localSessionId, prompt }) => {
+      const answer = "## Antigravity reply";
+      if (localSessionId) externalTurns[localSessionId] = [turn(1, { question: prompt, answer })];
+      return Promise.resolve({ requestId, providerSessionId: "native-agy", content: answer, exitCode: 0, completedAt: new Date().toISOString() });
+    });
     discoverable = [];
     render(workspace(project(tree), client()));
     const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
@@ -393,13 +459,19 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
     await within(roster).findByRole("tab", { name: "Untitled conversation", selected: true });
     const editor = await screen.findByPlaceholderText(/Message Google Antigravity/);
-    expect(screen.queryByRole("button", { name: /Confirmation policy:|Current agent only/ })).toBeNull();
+    expect(screen.getByText("Current agent only")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Current agent only" })).toBeNull();
     fireEvent.change(editor, { target: { value: "Reply with a short greeting" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
       tool: "antigravity", cliSandbox: "workspace_write", orchestration: null,
+      prompt: "Agent role: Check the project\n\nTask: Reply with a short greeting",
     })));
-    expect(await screen.findByRole("heading", { name: "Antigravity reply", level: 2 })).toBeVisible();
+    const transcript = within(screen.getByRole("region", { name: "Conversations" }));
+    expect(await transcript.findByText("Run context", { selector: "summary" })).toBeVisible();
+    expect(transcript.getAllByRole("heading", { name: "Antigravity reply", level: 2 })).toHaveLength(1);
+    expect(transcript.getByText("Reply with a short greeting")).toBeVisible();
+    expect(transcript.getByText("Agent role: Check the project", { exact: false })).not.toBeVisible();
   });
 
   it("shows a clean worktree without diff actions", async () => {
@@ -636,14 +708,14 @@ describe("project-native Codex conversations", () => {
     const first = await screen.findByRole("tab", { name: /Migration conversation/ });
     const second = await screen.findByRole("tab", { name: /Unviewed conversation/ });
     function openDelegationSettings() {
-      fireEvent.click(screen.getByRole("button", { name: /Confirmation policy: Step-by-Step/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Step-by-step · / }));
       const dialog = screen.getByRole("dialog", { name: "Execution settings" });
       fireEvent.click(within(dialog).getByText("Task delegation", { selector: "summary" }));
       return within(dialog);
     }
     fireEvent.click(first);
     fireEvent.click(openDelegationSettings().getByRole("radio", { name: "Force orchestration" }));
-    expect(screen.getByText("Force orchestration", { selector: ".agents-lead-mode-badge" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Step-by-step · Orchestrate" })).toBeVisible();
     fireEvent.keyDown(document, { key: "Escape" });
     first.focus();
     fireEvent.keyDown(first, { key: "End" });
@@ -653,8 +725,9 @@ describe("project-native Codex conversations", () => {
     fireEvent.change(input(), { target: { value: "Draft for A" } });
     fireEvent.click(second);
     expect(openDelegationSettings().getByRole("radio", { name: "Delegate as needed" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Step-by-step · Delegate" })).toBeVisible();
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByText("Force orchestration", { selector: ".agents-lead-mode-badge" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Step-by-step · Orchestrate" })).toBeNull();
     expect(input()).toHaveValue("");
     fireEvent.change(input(), { target: { value: "Draft for Z" } });
     fireEvent.click(first);

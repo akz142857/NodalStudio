@@ -64,6 +64,7 @@ function presentActivity(activity: AgentToolActivity, t: Translate) {
       icon: "ai" as const,
       title: t(orchestrationLabels[toolName as keyof typeof orchestrationLabels]),
       detail: activity.detail,
+      group: "orchestration" as const,
     };
   }
   const type = Object.hasOwn(activityTypes, activity.category)
@@ -72,17 +73,23 @@ function presentActivity(activity: AgentToolActivity, t: Translate) {
   const knownIdentifier = activity.label === activity.category || (
     !/\s/.test(activity.label) && legacyCategory(activity.label) !== "tool"
   );
+  const detail = activity.detail ?? (knownIdentifier ? undefined : activity.label);
+  const git = activity.category === "command_execution" && Boolean(detail
+    && /(?:^|[\s/"'$])git(?:_bin)?(?=["'\s/]|$)/.test(detail));
   return {
     icon: type?.icon ?? "list" as const,
     title: t(type?.label ?? "agentsWorkspace.activity.tool"),
-    detail: activity.detail ?? (knownIdentifier ? undefined : activity.label),
+    detail,
+    group: git ? "git" as const : "tools" as const,
   };
 }
 
-export function TurnToolActivityBar({ toolsUsed, running, activities = [] }: {
+export function TurnToolActivityBar({ toolsUsed, running, activities = [], evidence = false, duration }: {
   toolsUsed: readonly string[];
   running: boolean;
   activities?: readonly AgentToolActivity[];
+  evidence?: boolean;
+  duration?: string | null;
 }) {
   const { t, formatNumber } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -100,12 +107,18 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [] }: {
   const count = rows.length;
   const failed = rows.filter((activity) => activity.phase === "failed").length;
   const single = count === 1 ? presentActivity(first, t) : undefined;
-  const title = single?.title ?? t("agentsWorkspace.activity.summary", { count: formatNumber(count) });
+  const title = evidence && !running ? t("agentsWorkspace.evidence.activities", { count: formatNumber(count) })
+    : single?.title ?? t("agentsWorkspace.activity.summary", { count: formatNumber(count) });
   const phase = first.phase === "running" && !running ? "unknown" : first.phase;
   const summaryPhase = single ? phase : active ? "running" : failed > 0 ? "failed" : "unknown";
   const status = summaryPhase === "unknown" ? undefined
     : !single && summaryPhase === "failed" ? t("agentsWorkspace.activity.failedCount", { count: formatNumber(failed) })
+    : evidence && single?.group === "orchestration" && summaryPhase === "completed"
+      ? t("agentsWorkspace.evidence.callReturned")
     : t(phaseLabels[summaryPhase]);
+  const failure = rows.find((activity) => activity.phase === "failed");
+  const entries = rows.map((activity) => ({ activity, item: presentActivity(activity, t) }));
+  const current = running && entries.filter(({ activity }) => activity.phase === "running").at(-1);
 
   return (
     <div className="agents-tool-activity">
@@ -118,36 +131,53 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [] }: {
       >
         <ActionIcon name={single?.icon ?? "list"} />
         <span>{title}</span>
+        {evidence && current && !single && <span className="agents-tool-activity-status">
+          {t(`agentsWorkspace.evidence.group.${current.item.group}`)} · {current.item.title}
+        </span>}
+        {duration && !running && <span className="agents-tool-activity-status">{duration}</span>}
         {status && (
           <span className="agents-tool-activity-status" data-phase={summaryPhase}>{status}</span>
         )}
         <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
       </button>
+      {evidence && failure && !expanded && <span className="agents-evidence-failure">
+        {t("agentsWorkspace.evidence.failedAction", { action: presentActivity(failure, t).title })}
+      </span>}
       {expanded && (
         <ul className="agents-tool-activity-list">
-          {rows.map((activity) => {
-            const item = presentActivity(activity, t);
+          {entries.map(({ activity, item }, index) => {
             const itemPhase = activity.phase === "running" && !running ? "unknown" : activity.phase;
-            const result = (!single || !item.detail || itemPhase === "unknown" || activity.exitCode !== undefined) && (
+            const groupHeading = evidence && entries[index - 1]?.item.group !== item.group;
+            const rowStatus = item.group === "orchestration" && itemPhase === "completed"
+              ? t("agentsWorkspace.evidence.callReturned") : t(phaseLabels[itemPhase]);
+            const truncated = activity.detailTruncated || (!activity.detail && activity.label.length === 240);
+            const label = evidence && (!single || item.group === "orchestration");
+            const result = (!single || label || !item.detail || itemPhase === "unknown" || activity.exitCode !== undefined) && (
               <span className="agents-tool-activity-status" data-phase={itemPhase}>
-                {(!single || activity.exitCode === undefined) && t(phaseLabels[itemPhase])}
+                {(!single || activity.exitCode === undefined) && rowStatus}
                 {activity.exitCode !== undefined && (
                   <span>{t("agentsWorkspace.activity.exitCode", { code: formatNumber(activity.exitCode) })}</span>
                 )}
               </span>
             );
             return (
-              <li key={activity.id} className="agents-tool-activity-item">
-                {!single && <ActionIcon name={item.icon} />}
-                <div className="agents-tool-activity-item-body">
-                  {!single && (
-                    <div className="agents-tool-activity-item-label">
-                      <span>{item.title}</span>
-                      {result}
-                    </div>
-                  )}
-                  {item.detail && <code>{item.detail}</code>}
-                  {single && result}
+              <li key={activity.id}>
+                {groupHeading && <div className="agents-evidence-group">{t(`agentsWorkspace.evidence.group.${item.group}`)}</div>}
+                <div className="agents-tool-activity-item">
+                  {(!single || label) && <ActionIcon name={item.icon} />}
+                  <div className="agents-tool-activity-item-body">
+                    {(!single || label) && (
+                      <div className="agents-tool-activity-item-label">
+                        <span>{item.title}</span>
+                        {result}
+                      </div>
+                    )}
+                    {item.detail && (evidence ? <details className="agents-evidence-command">
+                      <summary>{t(truncated ? "agentsWorkspace.evidence.commandExcerpt" : "agentsWorkspace.evidence.details")}</summary>
+                      <code>{item.detail}</code>
+                    </details> : <code>{item.detail}</code>)}
+                    {single && !label && result}
+                  </div>
                 </div>
               </li>
             );

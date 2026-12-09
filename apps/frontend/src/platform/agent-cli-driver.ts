@@ -31,6 +31,7 @@ export interface OrchestratorRosterMember {
 
 export interface OrchestratorTurnConfig {
   taskId?: string | null;
+  leadRunId?: string;
   repoKey: string;
   leadSessionId: string;
   leadRoleId: string;
@@ -70,6 +71,12 @@ export interface OrchestratorPlanStep {
 
 export interface OrchestratorPlan {
   taskId?: string | null;
+  leadRunId?: string;
+  preflightIssues?: Array<{
+    stepId?: string | null;
+    reason: "lead_assignee" | "engine_unavailable" | "read_only_unsupported" | "assignee_read_only"
+      | "no_independent_verifier" | "no_independent_verification_step";
+  }>;
   id: string;
   repoKey: string;
   worktreePath?: string;
@@ -133,6 +140,7 @@ export interface VerifiedCriterion {
 
 export interface AgentOrchestratorEvent {
   taskId?: string | null;
+  leadRunId?: string;
   contextId: string;
   repoKey: string;
   worktreePath?: string;
@@ -143,7 +151,8 @@ export interface AgentOrchestratorEvent {
     | "delegation_completed"
     | "human_question"
     | "decision_resolved"
-    | "verdict_recorded";
+    | "verdict_recorded"
+    | "verdict_rejected";
   plan?: OrchestratorPlan | null;
   decisionId?: string | null;
   question?: string | null;
@@ -154,6 +163,7 @@ export interface AgentOrchestratorEvent {
   delegationId?: string | null;
   requestId?: string | null;
   planId?: string | null;
+  planVersion?: number;
   stepId?: string | null;
   targetRoleId?: string | null;
   targetRoleLabel?: string | null;
@@ -175,6 +185,7 @@ export interface AgentOrchestratorEvent {
   summary?: string | null;
   verifiedCriteria?: VerifiedCriterion[] | null;
   objectiveChecksPassed?: boolean | null;
+  gateFailures?: string[] | null;
 }
 
 export interface AgentCliTurnEvent {

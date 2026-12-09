@@ -253,6 +253,8 @@ export interface AgentRunRecord {
   /** Compact summary of evidence attachments submitted with this run. */
   attachedEvidenceSummaries?: { kind: string; title: string }[];
   prompt: string;
+  /** Matches the submitted input without storing a second copy of attached context. */
+  nativePromptDigest?: string;
   contextSummary: AgentContextItemSummary[];
   responseText: string | null;
   thinkingText?: string | null;

@@ -7,6 +7,7 @@ import type {
   AgentRoleRecord,
 } from "../code-view/agents/agent-types";
 import {
+  approvalMatchesPlan,
   cleanListItemPrefix,
   planStatusLabel,
   stepModeLabel,
@@ -17,185 +18,177 @@ import {
 } from "./agent-orchestration";
 import { AgentAvatar, resolveAgentIdentity } from "./avatar";
 
-/**
- * Focused approval & human decision card docked directly above the main chat composer
- * so users never lose attention focus when L1/L2 pauses for confirmation.
- */
-export function OrchestratorDecisionDock({
-  plan,
+export function OrchestratorTurnDecisions({
+  decisions,
+  plansById,
   toolLabels,
-  pendingApproval,
-  pendingQuestions,
   onApprovePlan,
   onRejectPlan,
   onRespondQuestion,
   onOpenFullPlan,
 }: {
-  plan: OrchestratorPlan | null;
+  decisions: readonly PendingHumanDecision[];
+  plansById: Readonly<Record<string, OrchestratorPlan>>;
   toolLabels: Record<AgentNativeTool, string>;
-  pendingApproval: PendingHumanDecision | null;
-  pendingQuestions: readonly PendingHumanDecision[];
   onApprovePlan: (decisionId: string) => void;
   onRejectPlan: (decisionId: string, feedback: string) => void;
   onRespondQuestion: (decisionId: string, answer: string) => void;
-  onOpenFullPlan: () => void;
+  onOpenFullPlan: (planId: string) => void;
 }) {
   const { t } = useI18n();
-  const [showRejectInput, setShowRejectInput] = useState(false);
-  const [rejectDraft, setRejectDraft] = useState("");
+  const [rejection, setRejection] = useState<{ decisionId: string; draft: string } | null>(null);
   const [replyByDecisionId, setReplyByDecisionId] = useState<Record<string, string>>({});
 
-  const activeApproval = pendingApproval && !pendingApproval.resolved ? pendingApproval : null;
-  const openQuestions = pendingQuestions.filter((q) => !q.resolved);
+  const approvals = decisions.flatMap((decision) => {
+    const plan = decision.planId ? plansById[decision.planId] : undefined;
+    return plan && approvalMatchesPlan(decision, plan) ? [{ decision, plan }] : [];
+  });
+  const openQuestions = decisions.filter((decision) => decision.kind === "human_question" && !decision.resolved);
 
-  if (!activeApproval && openQuestions.length === 0) {
+  if (approvals.length === 0 && openQuestions.length === 0) {
     return null;
   }
 
-  const previewCriteria = plan ? plan.acceptanceCriteria.slice(0, 2) : [];
-  const hiddenCriteriaCount = plan ? Math.max(0, plan.acceptanceCriteria.length - previewCriteria.length) : 0;
-
   return (
     <div
-      className="agents-decision-dock"
+      className="agents-turn-decisions"
       role="region"
       aria-label={t("agentsWorkspace.orchestrator.humanDecisionNeeded")}
     >
-      {activeApproval && (
-        <div className="agents-decision-card">
-          <div className="agents-decision-head">
-            <span className="agents-orch-inline-dot" data-tone="warn" />
-            <span className="agents-orch-badge" data-tone="warn">
-              {t("agentsWorkspace.orchestrator.planStatus.awaiting_approval")}
-            </span>
-            <strong className="agents-decision-title">
-              {plan?.title ?? activeApproval.question}
-            </strong>
-            {plan && (
+      {approvals.map(({ decision: activeApproval, plan }) => {
+        const rejectDraft = rejection?.decisionId === activeApproval.decisionId ? rejection.draft : undefined;
+        const previewCriteria = plan.acceptanceCriteria.slice(0, 2);
+        const hiddenCriteriaCount = plan.acceptanceCriteria.length - previewCriteria.length;
+        return (
+          <div className="agents-decision-card" key={activeApproval.decisionId}>
+            <div className="agents-decision-head">
+              <span className="agents-orch-inline-dot" data-tone="warn" />
+              <span className="agents-orch-badge" data-tone="warn">
+                {t("agentsWorkspace.orchestrator.planStatus.awaiting_approval")}
+              </span>
+              <strong className="agents-decision-title">
+                {plan.title}
+              </strong>
               <span className="agents-mission-count-pill">{plan.autonomyLevel}</span>
-            )}
-            {plan && (
               <button
                 type="button"
                 className="agents-orch-inline-link"
-                onClick={onOpenFullPlan}
+                onClick={() => onOpenFullPlan(plan.id)}
               >
                 {t("agentsWorkspace.orchestrator.viewFullPlan")}
               </button>
-            )}
-          </div>
-
-          {plan && plan.steps.length > 0 && (
-            <div className="agents-decision-steps">
-              {plan.steps.map((step, idx) => (
-                <span key={step.id} className="agents-decision-step-chip">
-                  <span className="agents-decision-step-idx">{idx + 1}</span>
-                  <span>{stepModeLabel(step.mode, t)}</span>
-                  <span className="agents-decision-step-sep">·</span>
-                  <span>{step.assigneeLabel}</span>
-                  {step.assigneeTool && (
-                    <span className="agents-decision-step-engine">({toolLabels[step.assigneeTool]})</span>
-                  )}
-                </span>
-              ))}
             </div>
-          )}
 
-          {previewCriteria.length > 0 && (
-            <div className="agents-decision-criteria-preview">
-              <ol className="agents-decision-criteria-list">
-                {previewCriteria.map((item, idx) => (
-                  <li key={`dock-c-${idx}`}>{cleanListItemPrefix(item)}</li>
+            {plan.steps.length > 0 && (
+              <div className="agents-decision-steps">
+                {plan.steps.map((step, idx) => (
+                  <span key={step.id} className="agents-decision-step-chip">
+                    <span className="agents-decision-step-idx">{idx + 1}</span>
+                    <span>{stepModeLabel(step.mode, t)}</span>
+                    <span className="agents-decision-step-sep">·</span>
+                    <span>{step.assigneeLabel}</span>
+                    {step.assigneeTool && (
+                      <span className="agents-decision-step-engine">({toolLabels[step.assigneeTool]})</span>
+                    )}
+                  </span>
                 ))}
-              </ol>
-              {(hiddenCriteriaCount > 0 || (plan && plan.constraints.length > 0)) && (
-                <button
-                  type="button"
-                  className="agents-decision-more-btn"
-                  onClick={onOpenFullPlan}
-                >
-                  {t("agentsWorkspace.orchestrator.viewFullPlan")}
-                  {" · "}
-                  {t("agentsWorkspace.orchestrator.criteriaCount", { count: plan?.acceptanceCriteria.length ?? 0 })}
-                  {plan && plan.constraints.length > 0
-                    ? ` / ${t("agentsWorkspace.orchestrator.constraintsCount", { count: plan.constraints.length })}`
-                    : ""}
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="agents-decision-footer">
-            {showRejectInput ? (
-              <div className="agents-orch-reject-row">
-                <input
-                  type="text"
-                  className="agents-orch-text-input"
-                  value={rejectDraft}
-                  placeholder={t("agentsWorkspace.orchestrator.rejectPlaceholder")}
-                  autoFocus
-                  onChange={(e) => setRejectDraft(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      onRejectPlan(activeApproval.decisionId, rejectDraft.trim());
-                      setShowRejectInput(false);
-                      setRejectDraft("");
-                    } else if (e.key === "Escape") {
-                      setShowRejectInput(false);
-                    }
-                  }}
-                />
-                <Button
-                  type="button"
-                  variant="danger"
-                  size="small"
-                  onClick={() => {
-                    onRejectPlan(activeApproval.decisionId, rejectDraft.trim());
-                    setShowRejectInput(false);
-                    setRejectDraft("");
-                  }}
-                >
-                  {t("agentsWorkspace.orchestrator.confirmRevise")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  onClick={() => setShowRejectInput(false)}
-                >
-                  {t("agentsWorkspace.rosterCancel")}
-                </Button>
               </div>
-            ) : (
-              <>
-                <span className="agents-decision-hint">
-                  {t("agentsWorkspace.orchestrator.approvalPrompt")}
-                </span>
-                <div className="agents-orch-approval-actions">
+            )}
+
+            {previewCriteria.length > 0 && (
+              <div className="agents-decision-criteria-preview">
+                <ol className="agents-decision-criteria-list">
+                  {previewCriteria.map((item, idx) => (
+                    <li key={idx}>{cleanListItemPrefix(item)}</li>
+                  ))}
+                </ol>
+                {(hiddenCriteriaCount > 0 || plan.constraints.length > 0) && (
+                  <button
+                    type="button"
+                    className="agents-decision-more-btn"
+                    onClick={() => onOpenFullPlan(plan.id)}
+                  >
+                    {t("agentsWorkspace.orchestrator.viewFullPlan")}
+                    {" · "}
+                    {t("agentsWorkspace.orchestrator.criteriaCount", { count: plan.acceptanceCriteria.length })}
+                    {plan.constraints.length > 0
+                      ? ` / ${t("agentsWorkspace.orchestrator.constraintsCount", { count: plan.constraints.length })}`
+                      : ""}
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="agents-decision-footer">
+              {rejectDraft !== undefined ? (
+                <div className="agents-orch-reject-row">
+                  <input
+                    type="text"
+                    className="agents-orch-text-input"
+                    value={rejectDraft}
+                    placeholder={t("agentsWorkspace.orchestrator.rejectPlaceholder")}
+                    autoFocus
+                    onChange={(e) => setRejection({ decisionId: activeApproval.decisionId, draft: e.currentTarget.value })}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        onRejectPlan(activeApproval.decisionId, rejectDraft.trim());
+                        setRejection(null);
+                      } else if (e.key === "Escape") {
+                        setRejection(null);
+                      }
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="small"
+                    onClick={() => {
+                      onRejectPlan(activeApproval.decisionId, rejectDraft.trim());
+                      setRejection(null);
+                    }}
+                  >
+                    {t("agentsWorkspace.orchestrator.confirmRevise")}
+                  </Button>
                   <Button
                     type="button"
                     variant="ghost"
                     size="small"
-                    onClick={() => setShowRejectInput(true)}
+                    onClick={() => setRejection(null)}
                   >
-                    {t("agentsWorkspace.orchestrator.requestRevision")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="small"
-                    onClick={() => onApprovePlan(activeApproval.decisionId)}
-                  >
-                    {t("agentsWorkspace.orchestrator.approvePlan")}
+                    {t("agentsWorkspace.rosterCancel")}
                   </Button>
                 </div>
-              </>
-            )}
+              ) : (
+                <>
+                  <span className="agents-decision-hint">
+                    {t("agentsWorkspace.orchestrator.approvalPrompt")}
+                  </span>
+                  <div className="agents-orch-approval-actions">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="small"
+                      onClick={() => setRejection({ decisionId: activeApproval.decisionId, draft: "" })}
+                    >
+                      {t("agentsWorkspace.orchestrator.requestRevision")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="small"
+                      onClick={() => onApprovePlan(activeApproval.decisionId)}
+                    >
+                      {t("agentsWorkspace.orchestrator.approvePlan")}
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })}
 
       {openQuestions.map((decision) => {
         const reply = replyByDecisionId[decision.decisionId] ?? "";
@@ -268,7 +261,7 @@ export function OrchestratorDecisionDock({
 
 /**
  * Compact one-line status receipt inside the Lead chat stream.
- * Interactive approvals live in OrchestratorDecisionDock right above the composer;
+ * Interactive approvals live alongside the originating turn;
  * full plan details & deliverable reports open in the Mission Reader overlay.
  */
 export function OrchestratorChatStrip({
@@ -277,29 +270,42 @@ export function OrchestratorChatStrip({
   sessions,
   toolLabels,
   verdict,
+  leadReported,
   onOpenPlanReader,
   onResumeInterruptedPlan,
-  onJumpToSession,
+  onOpenArtifact,
 }: {
   plan: OrchestratorPlan | null;
   delegations: readonly ActiveDelegationEntry[];
   sessions: readonly AgentRoleRecord[];
   toolLabels: Record<AgentNativeTool, string>;
   verdict: OrchestratorVerdictEntry | null;
-  onOpenPlanReader: () => void;
+  leadReported?: boolean;
+  onOpenPlanReader?: () => void;
   onResumeInterruptedPlan?: (planId: string) => void;
-  onJumpToSession: (roleId: string) => void;
+  onOpenArtifact: (artifactId: string) => void;
 }) {
   const { t } = useI18n();
-  const latestDelegation = delegations[delegations.length - 1] ?? null;
-  const completedSteps = plan ? plan.steps.filter((s) => s.state === "completed").length : 0;
+  const latestDelegation = plan ? [...delegations].reverse().find((entry) => {
+    if (entry.planId !== plan.id) return false;
+    const step = plan.steps.find((step) => step.id === entry.stepId && step.assigneeRoleId === entry.targetRoleId);
+    return step && (Boolean(step.artifactId && step.artifactId === entry.artifact?.id)
+      || (step.attempt > 0 && (entry.planVersion ?? undefined) === plan.version));
+  }) : delegations.at(-1);
+  const dispatched = plan?.steps.filter((step) => step.attempt > 0 || Boolean(step.artifactId)).length ?? 0;
+  const cannotDispatch = Boolean(plan?.preflightIssues?.length);
+  const awaitingAcceptance = Boolean(plan?.steps.some((step) => step.mode === "write")) && !verdict;
+  const preflightIssue = plan?.preflightIssues?.find((issue) => issue.reason === "no_independent_verifier")
+    ?? plan?.preflightIssues?.[0];
+  const acceptanceReason = verdict?.summary || verdict?.gateFailures?.[0]
+    || (preflightIssue ? t(`agentsWorkspace.evidence.preflight.${preflightIssue.reason}`) : undefined);
 
   if (!plan && !latestDelegation && !verdict) {
     return null;
   }
 
   return (
-    <div className="agents-orch-strip-stack" aria-label={t("agentsWorkspace.orchestrator.planTitle")}>
+    <div className="agents-orch-strip-stack" aria-label={t(plan ? "agentsWorkspace.orchestrator.planTitle" : "agentsWorkspace.mission.delegationsTitle")}>
       {plan && (
         <div className="agents-orch-inline-row" data-status={plan.status}>
           <span className="agents-orch-inline-dot" data-tone={
@@ -308,13 +314,17 @@ export function OrchestratorChatStrip({
               : plan.status === "awaiting_approval"
                 ? "warn"
                 : plan.status === "blocked" || plan.status === "needs_changes"
-                  ? "danger"
+                  ? "warn"
                   : "accent"
           } />
           <span className="agents-orch-inline-text">
             <strong>{plan.title}</strong>
             <span>
-              {completedSteps}/{plan.steps.length} · {planStatusLabel(plan.status, plan.approved, t)}
+              {leadReported && <>{t("agentsWorkspace.evidence.leadReported")} · </>}
+              {dispatched === 0 ? t("agentsWorkspace.evidence.notDispatched")
+                : t("agentsWorkspace.evidence.dispatchedSteps", { count: dispatched, total: plan.steps.length })}
+              {cannotDispatch && <> · {t("agentsWorkspace.evidence.planBlocked")}</>}
+              {!cannotDispatch && plan.status !== "blocked" && <> · {planStatusLabel(plan.status, plan.approved, t)}</>}
             </span>
           </span>
           {plan.status === "interrupted" && onResumeInterruptedPlan && (
@@ -326,24 +336,26 @@ export function OrchestratorChatStrip({
               {t("agentsWorkspace.orchestrator.resumePlan")}
             </button>
           )}
-          <button
+          {onOpenPlanReader && <button
             type="button"
             className="agents-orch-inline-link"
             onClick={onOpenPlanReader}
           >
             {t("agentsWorkspace.orchestrator.viewDetails")}
-          </button>
+          </button>}
         </div>
       )}
 
       {latestDelegation && (() => {
         const role = sessions.find((s) => s.id === latestDelegation.targetRoleId);
         const identity = role ? resolveAgentIdentity(role) : null;
+        const artifactId = latestDelegation.artifact?.id;
         const isReadOnlyCheck = latestDelegation.mode === "read_only" || latestDelegation.mode === "verify";
         const unchangedVerified = isReadOnlyCheck
           && latestDelegation.status === "completed"
           && !latestDelegation.contractViolation
           && latestDelegation.beforeFingerprint
+          && latestDelegation.beforeFingerprint !== "unavailable"
           && latestDelegation.afterFingerprint === latestDelegation.beforeFingerprint;
         return (
           <div className="agents-orch-inline-row" data-status={latestDelegation.status}>
@@ -370,37 +382,39 @@ export function OrchestratorChatStrip({
                 {t("agentsWorkspace.orchestrator.stateViolation")}
               </span>
             )}
-            <button
+            {artifactId && <button
               type="button"
               className="agents-orch-inline-link"
-              onClick={() => onJumpToSession(latestDelegation.targetRoleId)}
+              onClick={() => onOpenArtifact(artifactId)}
             >
-              {t("agentsWorkspace.orchestrator.openSpecialistSession")}
-            </button>
+              {t("agentsWorkspace.orchestrator.peekReport")}
+            </button>}
           </div>
         );
       })()}
 
-      {verdict && (
-        <div className="agents-orch-inline-row" data-status={verdict.verdict}>
+      {(verdict || awaitingAcceptance) && (
+        <div className="agents-orch-inline-row" data-status={verdict?.verdict}>
           <span
             className="agents-orch-inline-dot"
-            data-tone={verdict.verdict === "accepted" ? "ok" : verdict.verdict === "needs_changes" ? "warn" : "danger"}
+            data-tone={verdict?.verdict === "accepted" ? "ok" : "warn"}
           />
           <span className="agents-orch-inline-text">
-            <strong>{t(`agentsWorkspace.orchestrator.verdict.${verdict.verdict}`)}</strong>
-            <span>{verdict.summary}</span>
+            <strong>{verdict?.verdict === "blocked" || cannotDispatch ? t("agentsWorkspace.evidence.acceptanceBlocked")
+              : verdict ? t(`agentsWorkspace.orchestrator.verdict.${verdict.verdict}`)
+              : t("agentsWorkspace.evidence.acceptancePending")}</strong>
+            {acceptanceReason && <span title={acceptanceReason}>{acceptanceReason}</span>}
           </span>
-          {verdict.diffFingerprint && (
+          {verdict?.diffFingerprint && (
             <code className="agents-orch-fp">{verdict.diffFingerprint.slice(0, 8)}</code>
           )}
-          <button
+          {onOpenPlanReader && <button
             type="button"
             className="agents-orch-inline-link"
             onClick={onOpenPlanReader}
           >
             {t("agentsWorkspace.orchestrator.viewDetails")}
-          </button>
+          </button>}
         </div>
       )}
     </div>

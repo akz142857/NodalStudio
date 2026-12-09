@@ -8,6 +8,7 @@ export interface NativePreviewItem {
   id: string;
   role: "user" | "assistant";
   text: string;
+  promptDigests?: string[];
 }
 
 export interface NativePreviewTurn {

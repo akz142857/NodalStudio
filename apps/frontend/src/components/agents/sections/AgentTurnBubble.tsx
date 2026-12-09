@@ -1,17 +1,23 @@
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 import { useI18n } from "../../../i18n";
 import { ActionIcon } from "../../ActionIcon";
 import type { AgentRunRecord } from "../../code-view/agents/agent-types";
 import { AgentUserPromptContent } from "../AgentUserPromptContent";
+import { TurnToolActivityBar } from "../TurnToolActivityBar";
 import {
   AgentTurnRenderer,
   buildTurnMessageBlocks,
+  formatTurnDuration,
   type AgentTableRef,
 } from "../renderer";
 import { useLiveTurnForRun, type AgentTurnsStore } from "../state/agent-turns-store";
 
 export interface AgentTurnBubbleProps {
   run: AgentRunRecord;
+  runtimeContext?: string;
+  progressNotes?: readonly string[];
+  finalReply?: string;
+  outcome?: ReactNode;
   repoKey: string;
   sessionId: string;
   turnsStore: AgentTurnsStore;
@@ -19,10 +25,10 @@ export interface AgentTurnBubbleProps {
   activeWorktreePath: string;
   forwardMenuReplyText: string | null;
   onCopy: (text: string, notice: string) => void;
-  onOpenFilePath?: (target: { relativePath: string; line?: number; column?: number }) => void;
+  onOpenFilePath?: (target: { relativePath: string; line?: number; column?: number }, worktreePath?: string) => void;
   onLocateTable?: (table: AgentTableRef) => void;
   onOpenSqlInQuery?: (sql: string) => void;
-  onRunInTerminal?: (command: string) => void;
+  onRunInTerminal?: (command: string, worktreePath?: string) => void;
   onToggleForwardMenu: (replyText: string, anchor: HTMLButtonElement) => void;
   onEditFailedPrompt?: () => void;
   onOpenRunDiff?: (run: AgentRunRecord) => void;
@@ -35,6 +41,10 @@ export interface AgentTurnBubbleProps {
  */
 export const AgentTurnBubble = memo(function AgentTurnBubble({
   run,
+  runtimeContext,
+  progressNotes,
+  finalReply,
+  outcome,
   repoKey,
   sessionId,
   turnsStore,
@@ -63,9 +73,18 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
         startedAtMs: liveTurn.startedAtMs,
       }
     : null;
-  const replyText = liveSnapshot ? liveSnapshot.text : (run.responseText ?? "");
-  const turnBlocks = buildTurnMessageBlocks(run, liveSnapshot);
-  const isCompactReceipt = turnBlocks.length === 0 && !isLiveThisRun && run.status !== "failed" && run.status !== "cancelled";
+  const savedReply = finalReply === undefined ? run : { ...run, responseText: finalReply };
+  const replyText = liveSnapshot ? liveSnapshot.text : (savedReply.responseText ?? "");
+  const turnBlocks = buildTurnMessageBlocks(savedReply, liveSnapshot);
+  const trace = turnBlocks.find((block) => block.type === "tool_trace");
+  const thinking = turnBlocks.find((block) => block.type === "thinking");
+  const messageBlocks = turnBlocks.filter((block) => block.type !== "tool_trace" && block.type !== "thinking");
+  const duration = formatTurnDuration(run.durationMs ?? (run.completedAt ? Date.parse(run.completedAt) - Date.parse(run.startedAt) : null));
+  const runWorktreePath = run.worktreePath ?? activeWorktreePath;
+  const openRunFile = onOpenFilePath ? (target: { relativePath: string; line?: number; column?: number }) => onOpenFilePath(target, runWorktreePath) : undefined;
+  const runInTurnWorktree = onRunInTerminal ? (command: string) => onRunInTerminal(command, runWorktreePath) : undefined;
+  const isCompactReceipt = !outcome && !runtimeContext && turnBlocks.length === 0 && !isLiveThisRun
+    && run.status !== "failed" && run.status !== "cancelled";
 
   if (isCompactReceipt) {
     return (
@@ -87,12 +106,12 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
         <AgentUserPromptContent
           prompt={run.prompt}
           onCopy={(text) => onCopy(text, t("codeReview.copied"))}
-          onOpenFilePath={onOpenFilePath}
+          onOpenFilePath={openRunFile}
           knownTables={knownTables}
           onLocateTable={onLocateTable}
           onOpenSqlInQuery={onOpenSqlInQuery}
-          onRunInTerminal={onRunInTerminal}
-          worktreePath={activeWorktreePath}
+          onRunInTerminal={runInTurnWorktree}
+          worktreePath={runWorktreePath}
         />
         {run.attachedEvidenceSummaries && run.attachedEvidenceSummaries.length > 0 && (
           <div className="agents-turn-evidence-chips">
@@ -114,19 +133,35 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
             </span>
           </div>
         )}
-        {turnBlocks.length > 0 ? (
+        {isLiveThisRun && thinking && <AgentTurnRenderer blocks={[thinking]}
+          onCopy={(text) => onCopy(text, t("codeReview.copied"))} markdownClassName="agents-chat-markdown" />}
+        {isLiveThisRun && trace && <TurnToolActivityBar toolsUsed={trace.tools} running activities={trace.activities} evidence />}
+        {Boolean(progressNotes?.length) && <details className="agents-turn-context">
+          <summary>{t("agentsWorkspace.evidence.progressNotes")}</summary>
+          <AgentTurnRenderer blocks={buildTurnMessageBlocks({ responseText: progressNotes?.join("\n\n") }, null)}
+            onCopy={(text) => onCopy(text, t("codeReview.copied"))} markdownClassName="agents-chat-markdown" />
+        </details>}
+        {messageBlocks.length > 0 ? (
           <AgentTurnRenderer
-            blocks={turnBlocks}
+            blocks={messageBlocks}
             onCopy={(text) => onCopy(text, t("codeReview.copied"))}
-            onOpenFilePath={onOpenFilePath}
+            onOpenFilePath={openRunFile}
             knownTables={knownTables}
             onLocateTable={onLocateTable}
             onOpenSqlInQuery={onOpenSqlInQuery}
-            onRunInTerminal={onRunInTerminal}
-            worktreePath={activeWorktreePath}
+            onRunInTerminal={runInTurnWorktree}
+            worktreePath={runWorktreePath}
             markdownClassName="agents-chat-markdown"
           />
         ) : null}
+        {outcome}
+        {!isLiveThisRun && trace && <TurnToolActivityBar toolsUsed={trace.tools} running={false}
+          activities={trace.activities} evidence duration={duration} />}
+        {!isLiveThisRun && (runtimeContext || thinking) && <details className="agents-turn-context">
+          <summary>{t("agentsWorkspace.evidence.runtimeContext")}</summary>
+          {runtimeContext && <pre>{runtimeContext}</pre>}
+          {thinking && <pre>{thinking.text}</pre>}
+        </details>}
         {(() => {
           const canEditFailed = !isLiveThisRun && (run.status === "failed" || run.status === "cancelled") && Boolean(onEditFailedPrompt);
           const canCopyReply = Boolean(replyText.trim()) && !isLiveThisRun;

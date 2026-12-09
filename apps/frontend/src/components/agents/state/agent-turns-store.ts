@@ -91,6 +91,7 @@ export function createAgentTurnsStore(): AgentTurnsStore {
               ...activity,
               label: ev.toolName,
               detail: activity.detail ?? previous.detail,
+              detailTruncated: activity.detail !== undefined ? activity.detailTruncated : previous.detailTruncated,
               exitCode: activity.exitCode ?? previous.exitCode,
             };
           }
