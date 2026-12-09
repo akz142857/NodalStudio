@@ -985,6 +985,7 @@ export const en = {
   "navigation.returnToTheLatestModelToSaveViews": "Return to the latest model to save views.",
   "navigation.returnToTheLatestModelToDeleteViews": "Return to the latest model to delete views.",
   "navigation.loadingWorkspace": "Loading workspace…",
+  "navigation.dismissNotification": "Dismiss notification",
   "navigation.detectingRuntime": "Detecting runtime…",
   "navigation.lIVINGSYSTEMBLUEPRINT": "LIVING SYSTEM BLUEPRINT",
   "navigation.viewMode": "View mode",

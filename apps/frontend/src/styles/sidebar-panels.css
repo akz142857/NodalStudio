@@ -9,10 +9,30 @@
 
 .schema-tree {
   display: grid;
-  gap: 8px;
+  gap: var(--ds-space-2);
   margin-top: 24px;
   padding-top: 18px;
   border-top: 1px solid var(--ds-border);
+}
+
+.schema-copy-feedback {
+  position: sticky;
+  z-index: 6;
+  inset-block-end: var(--ds-space-3);
+  block-size: 0;
+  margin-block-start: calc(-1 * var(--ds-space-2));
+}
+
+.schema-copy-feedback > .operation-feedback {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  max-block-size: min(220px, 45vh);
+  margin: 0;
+  overflow: auto;
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-floating);
+  font-size: var(--ds-text-caption);
 }
 
 .knowledge-panel {

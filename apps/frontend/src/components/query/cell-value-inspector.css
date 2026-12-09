@@ -9,6 +9,7 @@
 }
 
 .cell-inspector-dialog {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: min(760px, calc(100vw - 40px));
@@ -315,12 +316,6 @@
 
 .cell-inspector-hint {
   color: var(--ds-tertiary);
-}
-
-.cell-inspector-feedback {
-  color: var(--ds-positive);
-  font-weight: var(--ds-weight-medium);
-  white-space: nowrap;
 }
 
 .cell-inspector-meta {

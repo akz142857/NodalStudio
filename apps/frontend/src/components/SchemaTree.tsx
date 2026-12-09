@@ -476,7 +476,6 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
     </div>
     {filtering ? <p className="schema-search-count" role="status">{totals} {translateUiLabel(totals === 1 ? "match" : "matches", bt)}</p> : null}
     {filtering && !totals ? <p className="schema-search-empty">{bt("objects.empty")}</p> : null}
-    {copy.state ? <OperationFeedback label={bt("business.objectNameCopy")} state={copy.state} onRetry={lastCopy ? () => copyName(lastCopy) : undefined} retryLabel={bt("business.retryNameCopy")} onDismiss={copy.dismiss} /> : null}
     {preview && !onOpenObject ? <section className="schema-object-preview schema-view-preview" aria-label={bt("business.definitionOf", { value0: preview.key.schema, value1: preview.key.name })} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); closePreview(event); } }}>
       <header><strong>{preview.materialized ? bt("business.materializedView") : bt("business.view")} · {preview.key.schema}.{preview.key.name}</strong><button type="button" aria-label={bt("business.closeViewDefinition")} onClick={closePreview}>×</button></header>
       <p>{bt("business.readOnlyDefinitionViewsAreNotDrawnInDiagram")}</p>
@@ -563,6 +562,11 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
       </div>;
     })}
     {!queriesBeforeObjects && savedQuerySection}
+    <div className="schema-copy-feedback">
+      <OperationFeedback label={bt("business.objectNameCopy")} state={copy.state}
+        onRetry={lastCopy ? () => copyName(lastCopy) : undefined} retryLabel={bt("business.retryNameCopy")}
+        onDismiss={copy.dismiss} autoDismissMs={4000} />
+    </div>
     {activeMenu && menuName && actions.length > 0 ? <SchemaObjectMenu key={JSON.stringify(typeof menuObject === "string" ? menuObject : menuObject?.key)}
       {...activeMenu} name={menuName} actions={actions} onClose={closeMenu} origin={activeMenu.trigger} /> : null}
   </section>;

@@ -1,0 +1,40 @@
+.workspace-notification {
+  --notification-bottom: var(--workspace-notification-bottom, var(--ds-space-4));
+  position: absolute;
+  z-index: 6;
+  inset-inline-end: var(--ds-space-4);
+  inset-block-end: var(--notification-bottom);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ds-space-2);
+  box-sizing: border-box;
+  max-inline-size: min(420px, calc(100% - 2 * var(--ds-space-4)));
+  max-block-size: calc(100% - var(--notification-bottom) - var(--ds-space-3));
+  color: var(--ds-text);
+  font-size: var(--ds-text-control);
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.workspace-notification[data-tone] {
+  padding: 8px 10px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-menu);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-floating);
+}
+
+.workspace-notification:is([data-tone="warning"], [data-tone="error"]) { pointer-events: auto; }
+.workspace-notification > svg { flex: none; inline-size: 16px; block-size: 16px; margin-block-start: 2px; }
+.workspace-notification[data-tone="success"] > svg { color: var(--ds-positive); }
+.workspace-notification[data-tone="info"] > svg { color: var(--ds-accent); }
+.workspace-notification[data-tone="warning"] > svg { color: var(--ds-warning); }
+.workspace-notification[data-tone="error"] > svg { color: var(--ds-danger); }
+.workspace-notification > .icon-action { flex: none; }
+.workspace-notification-text {
+  align-self: stretch;
+  min-inline-size: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

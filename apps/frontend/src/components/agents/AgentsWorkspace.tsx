@@ -11,6 +11,7 @@ import {
   saveLocalAgentSession, setLocalAgentSessionState, type LocalAgentSession, type LocalAgentSessionInput, type LocalSessionEngine, type LocalSessionState,
 } from "../../platform/local-agent-sessions";
 import { ConversationList } from "./ConversationList";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { isUntitledConversation, useProjectConversations, useConversationHistory, useLinkedRunHistory, sessionHistoryKey, sessionRunsKey } from "./use-project-conversations";
 import { validateCodexSessionExecution } from "./native-codex-reader";
 import { NATIVE_HISTORY_ENGINES, type NativePreviewItem } from "./native-session-reader";
@@ -638,7 +639,7 @@ export function AgentsWorkspace({
   });
   const [projectFilter, setProjectFilter] = useState("");
   const projectScrollTopRef = useRef(0);
-  const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [toast, setToast] = useState<WorkspaceNotificationMessage | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(LEAD_AGENT_ID);
   const [sessions, setSessions] = useState<AgentRoleRecord[]>([]);
   const [loadedRolesRepoKey, setLoadedRolesRepoKey] = useState<string | null>(null);
@@ -739,7 +740,6 @@ export function AgentsWorkspace({
     },
     [],
   );
-  const toastTimerRef = useRef<number | undefined>(undefined);
   const scrollTimerRef = useRef<number | undefined>(undefined);
   const loadSeqRef = useRef(0);
   const selectedSessionIdRef = useRef(selectedSessionId);
@@ -760,7 +760,6 @@ export function AgentsWorkspace({
   }, [visible]);
 
   useEffect(() => () => {
-    window.clearTimeout(toastTimerRef.current);
     window.clearTimeout(scrollTimerRef.current);
   }, []);
 
@@ -827,9 +826,7 @@ export function AgentsWorkspace({
   const [includeChangedBySession, setIncludeChangedBySession] = useState<Record<string, boolean>>({});
 
   const showToast = useCallback((text: string, kind: "ok" | "error" = "ok") => {
-    setToast({ kind, text });
-    window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+    setToast({ text, tone: kind === "ok" ? "success" : "error" });
   }, []);
 
   const api = codeReview ?? EMPTY_API;
@@ -4792,11 +4789,6 @@ Task: `
             </div>
           )}
 
-          {toast && (
-            <div className="agents-workspace-toast" data-kind={toast.kind} role="status">
-              {toast.text}
-            </div>
-          )}
         </aside>
         {sidebarOpen && (
           <SidebarRail
@@ -5889,6 +5881,7 @@ Task: `
           onClose={() => setForwardMenu(null)}
         />
       )}
+      <WorkspaceNotification message={toast} onDismiss={() => setToast(null)} />
     </section>
   );
 }

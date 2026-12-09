@@ -8,13 +8,13 @@ import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { ActionIcon } from "../ActionIcon";
 import { DefinitionReader } from "../ObjectDocument";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import "./code-view.css";
 
 const pageSize = 80;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const labelObject = (key: ObjectKey) => `${key.schema}.${key.name}`;
 type Position = { path: string; start: number };
-type Feedback = { message: string; error: boolean };
 
 export function CodeViewWorkspace({ platform, snapshot, initialObject, initialPosition, onPosition, onLocate, onOntology, onQuery, onReturn, returnLabel }: {
   platform: NodalStudioPlatform;
@@ -40,7 +40,7 @@ export function CodeViewWorkspace({ platform, snapshot, initialObject, initialPo
   const [pickedPosition, setPosition] = useState(initialPosition);
   const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback>();
+  const [feedback, setFeedback] = useState<WorkspaceNotificationMessage>();
   const [baselineId, setBaselineId] = useState("");
   const [confirmation, setConfirmation] = useState<{ object?: ObjectKey; definition?: { id: string; revision: number } }>();
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
@@ -114,7 +114,7 @@ export function CodeViewWorkspace({ platform, snapshot, initialObject, initialPo
     try {
       await action();
     } catch (error) {
-      if (active.current) setFeedback({ error: true, message: errorText(error) });
+      if (active.current) setFeedback({ tone: "error", text: errorText(error) });
     } finally {
       if (active.current) setBusy(false);
     }
@@ -181,7 +181,7 @@ export function CodeViewWorkspace({ platform, snapshot, initialObject, initialPo
       </div>
       {currentProject && <div className="code-view-actions">
         {isScanning
-          ? <Button size="small" onClick={() => void api.cancel({ sourceId, bindingId: currentProject.id }).catch((error: unknown) => setFeedback({ error: true, message: errorText(error) }))}>{t("codeView.cancelScan")}</Button>
+          ? <Button size="small" onClick={() => void api.cancel({ sourceId, bindingId: currentProject.id }).catch((error: unknown) => setFeedback({ tone: "error", text: errorText(error) }))}>{t("codeView.cancelScan")}</Button>
           : <Button size="small" variant="primary" disabled={busy} onClick={() => void perform(() => runScan(currentProject.id))}>{t(scan ? "codeView.rescan" : "codeView.scan")}</Button>}
         <Button size="small" disabled={busy || isScanning} onClick={pick}>{t("codeView.choose")}</Button>
         <Button size="small" disabled={busy || isScanning} onClick={() => setConfirmDisconnect(true)}>{t("codeView.remove")}</Button>
@@ -189,7 +189,6 @@ export function CodeViewWorkspace({ platform, snapshot, initialObject, initialPo
     </header>
     {page.isPending && <p className="code-view-notice" role="status">{t("navigation.loadingWorkspace")}</p>}
     {page.isError && <p className="code-view-notice" role="alert">{errorText(page.error)}</p>}
-    {feedback && <p className="code-view-notice" role={feedback.error ? "alert" : "status"}>{feedback.message}</p>}
     {isScanning && <p className="code-view-notice" role="status">{t("codeView.scanning")}</p>}
     {!page.isPending && !currentProject && <div className="code-view-setup">
       <p>{t("codeView.chooseHelp")}</p>
@@ -335,5 +334,6 @@ export function CodeViewWorkspace({ platform, snapshot, initialObject, initialPo
         </div>
       </section></div>
     </ModalSurface>}
+    <WorkspaceNotification message={feedback} onDismiss={() => setFeedback(undefined)} />
   </section>;
 }

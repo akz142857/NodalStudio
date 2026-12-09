@@ -312,16 +312,6 @@
   font-size: var(--ds-text-caption);
 }
 
-.agents-workspace-toast {
-  margin-top: auto;
-  padding: 8px 10px;
-  border-radius: var(--ds-radius-control);
-  border: 1px solid var(--ds-accent);
-  background: var(--ds-accent-soft);
-  color: var(--ds-accent);
-  font-size: var(--ds-text-caption);
-}
-
 .agents-workspace-main {
   min-width: 0;
   min-height: 0;
@@ -1834,11 +1824,6 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-}
-
-.agents-workspace-toast[data-kind="error"] {
-  border-color: var(--ds-danger);
-  color: var(--ds-danger);
 }
 
 /* Streaming Flat Editorial Chat Mode */

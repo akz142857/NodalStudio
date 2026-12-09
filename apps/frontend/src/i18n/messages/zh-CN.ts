@@ -987,6 +987,7 @@ export const zhCN = {
   "navigation.returnToTheLatestModelToSaveViews": "请返回最新模型后保存视图。",
   "navigation.returnToTheLatestModelToDeleteViews": "请返回最新模型后删除视图。",
   "navigation.loadingWorkspace": "正在加载工作区…",
+  "navigation.dismissNotification": "关闭提示",
   "navigation.detectingRuntime": "正在检测运行环境…",
   "navigation.lIVINGSYSTEMBLUEPRINT": "动态系统蓝图",
   "navigation.viewMode": "视图模式",

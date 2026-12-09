@@ -239,7 +239,6 @@
 .schema-enum-uses ul { margin: 0; padding-left: 20px; }
 .schema-enum-uses li li { padding: 3px 0; overflow-wrap: anywhere; }
 .schema-enum-uses small { margin-left: 6px; opacity: .7; }
-.schema-tree > .operation-feedback { margin: 6px 0; font-size: var(--ds-text-caption); overflow-wrap: anywhere; }
 
 /* Overview keeps each node's geometry and relationship anchors intact. */
 .table-overview-summary { padding: 10px; margin: 0; color: inherit; opacity: .7; }

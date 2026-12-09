@@ -310,6 +310,36 @@ it("creates entries inline in the Files tree through the toolbar and file or fol
   await waitFor(() => expect(createEntry).toHaveBeenNthCalledWith(5, project.id, "", "root-folder", "folder"));
 });
 
+it("shows Git pull results in the workspace notification and lets users dismiss errors", async () => {
+  const project = { id: "git-pull", key: "git-pull", name: "Pull fixture", git: "ready", baseline: "base" } as const;
+  const git = { branch: "master", baseline: "base", baselineChanged: false, indexRevision: "index", canSyncRemote: true };
+  const gitPull = vi.fn<NonNullable<CodeReviewPlatform["gitPull"]>>()
+    .mockResolvedValueOnce({ remote: "origin", branch: "master", headSha: "abc", output: "" })
+    .mockRejectedValueOnce(new Error("git_pull_failed::Remote unavailable"));
+  const { container } = renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), gitPull,
+    changes: () => Promise.resolve({ files: [], limited: false, git }),
+    directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
+  });
+
+  const actions = within(await screen.findByRole("group", { name: "Changes actions" }));
+  const pull = await actions.findByRole("button", { name: "Pull" });
+  await waitFor(() => expect(pull).toBeEnabled());
+  fireEvent.click(pull);
+  const feedback = () => container.querySelector(".workspace-notification[data-tone]");
+  await waitFor(() => expect(feedback()).toHaveTextContent("Pulled latest changes on master"));
+  expect(feedback()?.parentElement).toHaveClass("code-review");
+  expect(container.querySelector(".code-review-notice")).toBeNull();
+  expect(gitPull).toHaveBeenCalledWith(project.id, "ff_only");
+
+  fireEvent.click(pull);
+  const dismiss = await screen.findByRole("button", { name: "Dismiss notification" });
+  expect(feedback()).toHaveTextContent("Remote unavailable");
+  expect(screen.getByText("Remote unavailable")).toHaveAttribute("aria-live", "assertive");
+  fireEvent.click(dismiss);
+  expect(feedback()).toBeNull();
+});
+
 it("confirms each file action for mixed unstaged changes and keeps staged files separate", async () => {
   const project = { id: "restore-files", key: "restore-files", name: "Restore fixture", git: "ready", baseline: "base" } as const;
   const change = (path: string, comparison: CodeChangeComparison, kind: CodeReviewChange["kind"] = "modified"): CodeReviewChange => ({
@@ -331,7 +361,7 @@ it("confirms each file action for mixed unstaged changes and keeps staged files 
     changes.mockResolvedValue({ ...original, files: [staged, stagedNew, middle], unstaged: [middle] });
     return Promise.resolve({ restored: 3 });
   });
-  renderWorkspace({
+  const { container } = renderWorkspace({
     current: () => Promise.resolve(project), choose: vi.fn(), changes, restoreFiles,
     file: () => Promise.resolve({ before: { state: "text", text: "original" }, after: { state: "text", text: "changed" }, evidence: null, indexOnly: false }),
     directory: () => Promise.resolve({ entries: [], limited: false }),
@@ -394,6 +424,7 @@ it("confirms each file action for mixed unstaged changes and keeps staged files 
   const currentStagedList = within(screen.getByText("Staged", { selector: "summary" }).parentElement!);
   expect(currentStagedList.getByRole("button", { name: /^first.txt/ })).toBeVisible();
   expect(unstagedList.queryByRole("button", { name: /^new.txt/ })).not.toBeInTheDocument();
+  expect(container.querySelector(".workspace-notification")).toHaveTextContent("Unstaged changes discarded.");
 });
 
 it("stages and unstages the entire group even with a filename filter", async () => {

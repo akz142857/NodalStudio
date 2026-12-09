@@ -32,9 +32,6 @@
 .query-save-action { border-color: var(--ds-border); color: var(--ds-text); background: var(--ds-control); }
 .query-document-name { min-width: 0; max-width: 180px; }
 .query-document-name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.query-save-feedback { display: flex; align-items: center; gap: 5px; padding: 5px 16px; color: var(--ds-positive); background: var(--ds-field); font-size: var(--ds-text-caption); }
-.query-save-feedback[role="alert"] { color: var(--ds-danger); }
-.query-save-feedback > svg { flex: none; width: 14px; height: 14px; }
 .query-name-dialog { width: min(360px, calc(100% - 40px)); border-radius: var(--ds-radius-dialog); background: var(--ds-surface); box-shadow: var(--ds-shadow-dialog); }
 .query-name-dialog h3 { margin: 0; font-size: var(--ds-text-heading); }
 .query-dialog .saved-query-name { display: grid; gap: 6px; margin-block: 14px 18px; }

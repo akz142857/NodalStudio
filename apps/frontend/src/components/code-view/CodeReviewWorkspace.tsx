@@ -21,6 +21,7 @@ import { IconButton } from "../IconButton";
 import type { SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { SidebarRail } from "../SidebarRail";
 import { Segmented } from "../Segmented";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { useNavigationReorder } from "../use-navigation-reorder";
 import { CODE_SHORTCUTS, codeShortcutEvent, DOUBLE_TAP_MAX_HOLD_MS, DOUBLE_TAP_MAX_INTERVAL_MS, formatCommandShortcut, isRightShiftKeyEvent, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
 import { isKeyboardComposing } from "../keyboard-composition";
@@ -363,6 +364,15 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   const [projectFilter, setProjectFilter] = useState(rememberedWorkspace?.projectFilter ?? "");
   const projectScrollTopRef = useRef(rememberedWorkspace?.projectScrollTop ?? 0);
   const project = useQuery({ queryKey: codeReviewKeys.current, queryFn: () => api.current(), retry: false, staleTime: Infinity });
+  const currentProjectId = project.data?.id;
+  const [notification, setNotification] = useState<(WorkspaceNotificationMessage & { projectId?: string; editor?: boolean }) | null>(null);
+  const setProjectNotice = useCallback((message: WorkspaceNotificationMessage | null, editor = false) => {
+    if (client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)?.id !== currentProjectId) return;
+    setNotification((current) => {
+      if (message) return { ...message, projectId: currentProjectId, editor };
+      return current?.projectId === currentProjectId && current?.editor === editor ? null : current;
+    });
+  }, [client, currentProjectId]);
   const library = api.projects;
   const extensionsApi = useMemo(() => {
     if (extensionsMode === "syntax" && api.extensions) return { ...api.extensions, openVsx: undefined };
@@ -419,14 +429,14 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     },
     onSuccess: (next) => {
       setWorktreeFocus(next.id);
+      setNotification((current) => current?.projectId && current.projectId !== next.id ? null : current);
       client.setQueryData(codeReviewKeys.current, next);
     },
+    onError: () => setNotification({ text: t("codeReview.worktrees.failed"), tone: "error" }),
   });
   const resetWorktreeSwitch = worktreeSwitch.reset;
   const [searchAfterPick, setSearchAfterPick] = useState<string>();
   const [filesAfterSwitch, setFilesAfterSwitch] = useState<string>();
-  const [finderNotice, setFinderNotice] = useState<{ text: string; error?: boolean }>();
-  const [taskNotice, setTaskNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [activePrDiff, setActivePrDiff] = useState<ActivePrDiff | null>(null);
   const [unmatchedTaskUrl, setUnmatchedTaskUrl] = useState<ParsedGitHubUrl | null>(null);
   const [routedPendingTaskUrl, setRoutedPendingTaskUrl] = useState<ParsedGitHubUrl | null>(null);
@@ -462,23 +472,23 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     setFinderPastePrompt(undefined);
     resolve(skipConfirmation);
   };
-  const describePaste = (result: CodePasteResult, addProjects = false) => ({
+  const describePaste = (result: CodePasteResult, addProjects = false): WorkspaceNotificationMessage => ({
     text: result.added === 0 ? t(addProjects ? "codeReview.projects.clipboardFoldersOnly" : "codeReview.files.pasteFailed")
       : t(addProjects ? "codeReview.projects.pastedFolders" : "codeReview.files.pastedItems", result),
-    error: result.added === 0,
+    tone: result.added === 0 ? "error" : "success",
   });
-  const finderError = (error: unknown) => ({
+  const finderError = (error: unknown): WorkspaceNotificationMessage => ({
     text: t(String(error) === "codeReviewClipboardEmpty" ? "codeReview.files.clipboardEmpty"
       : String(error) === "codeReviewClipboardLimit" ? "codeReview.files.clipboardLimit"
         : String(error) === "codeReviewClipboardChanged" ? "codeReview.files.clipboardChanged"
         : "codeReview.files.actionFailed"),
-    error: true,
+    tone: "error",
   });
   const { mutate: manage, mutateAsync: manageAsync, isPending: managing, error: actionError, variables: action } = useMutation({
     networkMode: "always",
     scope: projectMutationScope,
     mutationFn: async (input: ProjectAction) => {
-      setFinderNotice(undefined);
+      setNotification(null);
       if (input.kind === "add" || input.kind === "open" || input.kind === "relocate" || input.kind === "remove") {
         projectOpenRevisionRef.current += 1;
       }
@@ -497,11 +507,20 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       if (input.kind === "group") await library?.editGroups(input.input);
       if (input.kind === "pasteProjects" && finder) {
         try {
-          setFinderNotice(describePaste(await finder.addProjects(), true));
+          setNotification(describePaste(await finder.addProjects(), true));
         } catch (error) {
-          setFinderNotice(finderError(error));
+          setNotification(finderError(error));
         }
       }
+    },
+    onError: (error) => {
+      const code = String(error);
+      const text = t(code === "codeReviewSavedProjectUnavailable" ? "codeReview.projects.unavailable"
+        : code === "codeReviewProjectAlreadyAdded" ? "codeReview.projects.alreadyAdded"
+        : code === "codeReviewDuplicateGroupName" ? "codeReview.projects.duplicateGroup"
+        : code === "codeReviewInvalidGroupName" ? "codeReview.projects.invalidGroup"
+        : library ? "codeReview.projects.actionFailed" : "codeReview.openFailed");
+      setNotification({ text, tone: "error" });
     },
     onSuccess: async (result, input) => {
       if (input.kind === "remove" && readLastProjectId() === input.id) {
@@ -536,7 +555,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       if (finderPastePending.current) return;
       finderPastePending.current = true;
     }
-    setFinderNotice(undefined);
+    setNotification(null);
     try {
       let changeCount: number | undefined;
       let skipConfirmation = false;
@@ -555,17 +574,17 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         changeCount = preview.changeCount;
       }
       const result = changeCount === undefined ? await native.act(target, action) : await native.act(target, action, changeCount);
-      if (action === "copy") setFinderNotice({ text: t("codeReview.copied") });
+      if (action === "copy") setNotification({ text: t("codeReview.copied"), tone: "success" });
       if (action === "paste") {
         if (result.added && skipConfirmation) updateFinderPasteConfirmation(false);
-        setFinderNotice(describePaste(result));
+        setNotification(describePaste(result));
         const active = client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current);
         const sameProject = target.kind === "entry" ? active?.id === target.projectId : target.kind === "project" && active?.savedProjectId === target.id;
         if (result.added && sameProject) refreshActiveRef.current?.();
       }
       return result;
     } catch (error) {
-      setFinderNotice(finderError(error));
+      setNotification(finderError(error));
     } finally {
       if (action === "paste") finderPastePending.current = false;
     }
@@ -830,9 +849,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   ), [layoutStore, outlineId, outlineOpen]);
 
   return <section ref={workspace} className="code-review ds-surface" aria-label={t("codeReview.title")}>
-    {worktreeSwitch.isError && !taskNotice?.error && <p className="code-review-notice" role="alert">{t("codeReview.worktrees.failed")}</p>}
-    {finderNotice && <p className="code-review-notice" role={finderNotice.error ? "alert" : "status"}>{finderNotice.text}</p>}
-    {taskNotice && <p className="code-review-notice" role={taskNotice.error ? "alert" : "status"}>{taskNotice.text}</p>}
     {unmatchedTaskUrl && (
       <div className="code-tasks-banner code-unmatched-task-banner" data-tone="warning" role="status">
         <ActionIcon name="warning" />
@@ -867,13 +883,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     )}
     {finderPastePrompt && <CodeFinderPasteDialog {...finderPastePrompt}
       onCancel={() => finishFinderPastePrompt()} onPaste={finishFinderPastePrompt} />}
-    {actionError && <p className="code-review-notice" role="alert">{t(
-      missingProject ? "codeReview.projects.unavailable"
-        : String(actionError) === "codeReviewProjectAlreadyAdded" ? "codeReview.projects.alreadyAdded"
-          : String(actionError) === "codeReviewDuplicateGroupName" ? "codeReview.projects.duplicateGroup"
-            : String(actionError) === "codeReviewInvalidGroupName" ? "codeReview.projects.invalidGroup"
-              : library ? "codeReview.projects.actionFailed" : "codeReview.openFailed",
-    )}</p>}
     {project.isPending || awaitingStartupRestore ? <p className="code-review-status" role="status">{t("navigation.loadingWorkspace")}</p>
       : project.data ? <ProjectReview key={project.data.id} api={api} project={project.data} choose={choose}
         layoutStore={layoutStore} refreshRef={refreshActiveRef}
@@ -883,7 +892,8 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         focusWorktree={project.data.id === worktreeFocus}
         activePrDiff={activePrDiff}
         onSetActivePrDiff={setActivePrDiff}
-        onGlobalNotice={setTaskNotice}
+        onGlobalNotice={setNotification}
+        onProjectNotice={setProjectNotice}
         onOpenFolder={() => manage({ kind: "add" })}
         onSwitchWorktree={api.switchWorktree ? (path) => {
           setActivePrDiff(null);
@@ -916,6 +926,8 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         openProjectList={openProjectList} focusProjectsFilter={focusProjectsFilter}
         layoutStore={layoutStore} renderOutline={renderOutline}
         sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />}
+    <WorkspaceNotification message={notification?.projectId && notification.projectId !== currentProjectId ? null : notification}
+      onDismiss={() => setNotification(null)} />
   </section>;
 }
 
@@ -1276,7 +1288,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
+  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
@@ -1294,7 +1306,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   onSwitchWorktreeAsync?: (path: string) => Promise<CodeReviewProject>;
   activePrDiff: ActivePrDiff | null;
   onSetActivePrDiff: (next: ActivePrDiff | null) => void;
-  onGlobalNotice?: (notice: { text: string; error?: boolean } | null) => void;
+  onGlobalNotice: (message: WorkspaceNotificationMessage) => void;
+  onProjectNotice: (message: WorkspaceNotificationMessage | null, editor?: boolean) => void;
   onOpenFolder?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
@@ -1498,7 +1511,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [comparisonChoices, setComparisonChoices] = useState<ReadonlyMap<string, CodeChangeComparison | null>>(() => remembered?.comparisonChoices ?? new Map());
   const [contentQuery, setContentQuery] = useState(remembered?.contentQuery ?? "");
   const [searchVersion, setSearchVersion] = useState(0);
-  const [notice, setNotice] = useState("");
+  const setEditorNotice = useCallback((text: string, tone: WorkspaceNotificationMessage["tone"] = "warning") => {
+    onProjectNotice(text ? { text, tone } : null, true);
+  }, [onProjectNotice]);
   const quickOpenRequestId = useRef(1);
   const [quickOpen, setQuickOpen] = useState<{ findInFile: boolean; mode: "files" | "content"; requestId: number } | undefined>(
     quickOpenInitially ? { findInFile: false, mode: "files", requestId: 1 } : undefined,
@@ -1787,7 +1802,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       pendingFocus.current = "tab";
       setTabState((prev) => openTabInState(prev ?? currentTabState, path));
       setSelected(path);
-      setNotice("");
+      setEditorNotice("");
     };
     window.addEventListener("nodalstudio:code-quick-open", showQuickOpen);
     window.addEventListener("keydown", cycle);
@@ -1796,7 +1811,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.removeEventListener("nodalstudio:code-quick-open", showQuickOpen);
       window.removeEventListener("keydown", cycle);
     };
-  }, [active, api, currentTabState, openTabs, quickOpen, setSidebarOpen, view]);
+  }, [active, api, currentTabState, openTabs, quickOpen, setEditorNotice, setSidebarOpen, view]);
 
   useLayoutEffect(() => {
     if (!pendingFocus.current) return;
@@ -1869,10 +1884,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       client.setQueryData(codeReviewKeys.changes(projectId), result);
       void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
     },
-    onError: () => setNotice(t("codeReview.gitReview.baselineUnavailable")),
+    onError: () => onProjectNotice({ text: t("codeReview.gitReview.baselineUnavailable"), tone: "error" }),
   });
   const indexMutation = useMutation({
     networkMode: "always",
+    onMutate: () => onProjectNotice(null),
     mutationFn: (input: CodeIndexChange | { all: true; comparison: CodeChangeComparison; indexRevision: string }) =>
       "path" in input ? api.changeIndex!(projectId, input)
         : api.changeAllIndex!(projectId, input.comparison, input.indexRevision),
@@ -1880,7 +1896,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       if (!("path" in input)) {
         setComparisonChoices(new Map());
         setRestoreSelection(undefined);
-        setNotice(t(input.comparison === "staged" ? "codeReview.gitReview.unstagedAllNotice" : "codeReview.gitReview.stagedAllNotice"));
+        onProjectNotice({
+          text: t(input.comparison === "staged" ? "codeReview.gitReview.unstagedAllNotice" : "codeReview.gitReview.stagedAllNotice"),
+          tone: "success",
+        });
         return;
       }
       selectComparison(input.path, input.comparison === "staged" ? "unstaged" : "staged");
@@ -1889,7 +1908,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         const paths = current.paths.filter((path) => path !== input.path);
         return paths.length ? { paths, anchor: current.anchor === input.path ? paths[0] : current.anchor } : undefined;
       });
-      setNotice(t(input.comparison === "staged" ? "codeReview.gitReview.unstagedNotice" : "codeReview.gitReview.stagedNotice"));
+      onProjectNotice({
+        text: t(input.comparison === "staged" ? "codeReview.gitReview.unstagedNotice" : "codeReview.gitReview.stagedNotice"),
+        tone: "success",
+      });
     },
     onError: (error) => {
       const code = error instanceof Error ? error.message : String(error);
@@ -1897,7 +1919,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         ["codeReviewStale", "stale"], ["codeReviewIndexLocked", "locked"],
         ["codeReviewIndexUnsupported", "unsupported"], ["codeReviewIndexConflict", "conflict"],
       ]);
-      setNotice(t(`codeReview.gitReview.${messages.get(code) ?? "unavailable"}`));
+      onProjectNotice({ text: t(`codeReview.gitReview.${messages.get(code) ?? "unavailable"}`), tone: "error" });
     },
     onSettled: async () => {
       await refetch();
@@ -1925,18 +1947,24 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [branchView, historical, indexInput, indexPending, indexSucceeded, view]);
   const restoreMutation = useMutation({
     networkMode: "always",
+    onMutate: () => onProjectNotice(null),
     mutationFn: (input: CodeRestoreChanges) => api.restoreFiles!(projectId, input),
     onSuccess: ({ restored }, { files }) => {
       setRestoreSelection(undefined);
-      setNotice(t(restored === files.length ? "codeReview.gitReview.restoreDone" : "codeReview.gitReview.restorePartial", {
-        restored, total: files.length,
-      }));
+      const complete = restored === files.length;
+      onProjectNotice({
+        text: t(complete ? "codeReview.gitReview.restoreDone" : "codeReview.gitReview.restorePartial", { restored, total: files.length }),
+        tone: complete ? "success" : "warning",
+      });
     },
     onError: (error) => {
       const code = error instanceof Error ? error.message : String(error);
-      setNotice(t(code === "codeReviewStale" ? "codeReview.gitReview.stale"
-        : code === "codeReviewIndexLocked" ? "codeReview.gitReview.locked"
-          : code === "codeReviewIndexUnsupported" ? "codeReview.gitReview.restoreUnsupported" : "codeReview.gitReview.restoreFailed"));
+      onProjectNotice({
+        text: t(code === "codeReviewStale" ? "codeReview.gitReview.stale"
+          : code === "codeReviewIndexLocked" ? "codeReview.gitReview.locked"
+            : code === "codeReviewIndexUnsupported" ? "codeReview.gitReview.restoreUnsupported" : "codeReview.gitReview.restoreFailed"),
+        tone: "error",
+      });
     },
     onSettled: async () => {
       await refetch();
@@ -1977,29 +2005,33 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (!api.gitFetch || !canRemoteGitSync || gitSyncInFlightRef.current) return;
     gitSyncInFlightRef.current = true;
     lastAutoFetchByProject.set(projectId, Date.now());
-    if (!silent) setGitSyncAction("fetch");
+    if (!silent) {
+      onProjectNotice(null);
+      setGitSyncAction("fetch");
+    }
     try {
       const result = await api.gitFetch(projectId);
       if (workspaceDisposedRef.current) return;
       setGitDivergedNotice(null);
       await refetch();
       if (!silent && !workspaceDisposedRef.current) {
-        onGlobalNotice?.({ text: t("codeReview.gitSync.fetched", { remote: result.remote }) });
+        onProjectNotice({ text: t("codeReview.gitSync.fetched", { remote: result.remote }), tone: "success" });
       }
     } catch (err) {
       if (!silent && !workspaceDisposedRef.current) {
         const parsed = formatGitSyncError(err);
-        onGlobalNotice?.({ text: parsed.text, error: true });
+        onProjectNotice({ text: parsed.text, tone: "error" });
       }
     } finally {
       gitSyncInFlightRef.current = false;
       if (!silent && !workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, canRemoteGitSync, formatGitSyncError, onGlobalNotice, projectId, refetch, t]);
+  }, [api, canRemoteGitSync, formatGitSyncError, onProjectNotice, projectId, refetch, t]);
 
   const handleGitPull = useCallback(async (strategy: "ff_only" | "rebase" = "ff_only") => {
     if (!api.gitPull || !canRemoteGitSync || gitSyncInFlightRef.current) return;
     gitSyncInFlightRef.current = true;
+    onProjectNotice(null);
     setGitSyncAction("pull");
     try {
       const result = await api.gitPull(projectId, strategy);
@@ -2007,8 +2039,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       setGitDivergedNotice(null);
       await invalidateAfterGitChange();
       if (!workspaceDisposedRef.current) {
-        onGlobalNotice?.({
+        onProjectNotice({
           text: t("codeReview.gitSync.pulled", { branch: result.branch ?? git?.branch ?? "HEAD" }),
+          tone: "success",
         });
       }
     } catch (err) {
@@ -2017,18 +2050,19 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         if (parsed.diverged) {
           setGitDivergedNotice(parsed.text);
         }
-        onGlobalNotice?.({ text: parsed.text, error: true });
+        onProjectNotice({ text: parsed.text, tone: "error" });
       }
     } finally {
       gitSyncInFlightRef.current = false;
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, invalidateAfterGitChange, onProjectNotice, projectId, t]);
 
   const handleGitPush = useCallback(async () => {
     if (!api.gitPush || !canRemoteGitSync || !git?.branch || gitSyncInFlightRef.current) return;
     const remote = git.upstream?.includes("/") ? git.upstream.split("/")[0] : "origin";
     gitSyncInFlightRef.current = true;
+    onProjectNotice(null);
     setGitSyncAction("push");
     try {
       const result = await api.gitPush(projectId, remote, git.branch, !git.upstream);
@@ -2036,24 +2070,26 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       setGitDivergedNotice(null);
       await refetch();
       if (!workspaceDisposedRef.current) {
-        onGlobalNotice?.({
+        onProjectNotice({
           text: t("codeReview.gitSync.pushed", { branch: result.branch ?? git.branch, remote: result.remote }),
+          tone: "success",
         });
       }
     } catch (err) {
       if (!workspaceDisposedRef.current) {
         const parsed = formatGitSyncError(err);
-        onGlobalNotice?.({ text: parsed.text, error: true });
+        onProjectNotice({ text: parsed.text, tone: "error" });
       }
     } finally {
       gitSyncInFlightRef.current = false;
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, git?.upstream, onGlobalNotice, projectId, refetch, t]);
+  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, git?.upstream, onProjectNotice, projectId, refetch, t]);
 
   const handleGitSwitchBranch = useCallback(async (branchName: string, create = false) => {
     if (!api.gitSwitchBranch || gitSyncInFlightRef.current) return;
     gitSyncInFlightRef.current = true;
+    onProjectNotice(null);
     setGitSyncAction("branch");
     try {
       const result = await api.gitSwitchBranch(projectId, branchName, create);
@@ -2061,18 +2097,18 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       setGitDivergedNotice(null);
       await invalidateAfterGitChange();
       if (!workspaceDisposedRef.current) {
-        onGlobalNotice?.({ text: t("codeReview.gitSync.switchedBranch", { branch: result.branch }) });
+        onProjectNotice({ text: t("codeReview.gitSync.switchedBranch", { branch: result.branch }), tone: "success" });
       }
     } catch (err) {
       if (!workspaceDisposedRef.current) {
         const parsed = formatGitSyncError(err);
-        onGlobalNotice?.({ text: parsed.text, error: true });
+        onProjectNotice({ text: parsed.text, tone: "error" });
       }
     } finally {
       gitSyncInFlightRef.current = false;
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, formatGitSyncError, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+  }, [api, formatGitSyncError, invalidateAfterGitChange, onProjectNotice, projectId, t]);
 
   useEffect(() => {
     if (view !== "changes" || !canRemoteGitSync || !api.gitFetch || gitSyncInFlightRef.current) return;
@@ -2233,7 +2269,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       invalidateFiles([], { all: true, workingTreeOnly, excludePath: editingNote && activePath ? activePath : undefined });
       if (editingNote && activePath) {
         deferredChangesRefreshRef.current = true;
-        setNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
+        setEditorNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
       } else {
         scheduleBackgroundChangesRefresh(false);
       }
@@ -2251,7 +2287,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       });
       if (editingNote && activePath) {
         deferredChangesRefreshRef.current = true;
-        setNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
+        setEditorNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
       }
       void client.invalidateQueries({ queryKey: codeReviewKeys.contentRoot(projectId) });
       setSearchVersion((v) => v + 1);
@@ -2377,14 +2413,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   function updateIndex(entry: CodeReviewChange, action?: HTMLButtonElement) {
     if (!git || !entry.comparison || !entry.evidence || !indexAllowed(entry)) return;
     indexRowAction.current = action && document.activeElement === action ? action : null;
-    setNotice("");
+    setEditorNotice("");
     indexMutation.mutate({ path: entry.path, comparison: entry.comparison, evidence: entry.evidence, indexRevision: git.indexRevision });
   }
   const checkRunRef = useRef(checkRun);
   useLayoutEffect(() => { checkRunRef.current = checkRun; }, [checkRun]);
 
   const refreshChanges = useCallback(() => {
-    setNotice("");
+    setEditorNotice("");
     setRefreshingChanges(true);
     setManualRefreshFailed(false);
     refreshVerifyAbort.current?.abort();
@@ -2393,6 +2429,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     void refetch({ cancelRefetch: false }).then((result) => {
       if (controller.signal.aborted) return;
       setManualRefreshFailed(result.isError);
+      if (result.isError && result.data) onProjectNotice({ text: t("codeReview.refreshFailed"), tone: "error" });
       void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
       const currentRun = checkRunRef.current;
       if (currentRun && currentRun.status !== "running") {
@@ -2401,7 +2438,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }).finally(() => {
       if (!controller.signal.aborted) setRefreshingChanges(false);
     });
-  }, [client, projectId, refetch, verifyAllChecks]);
+  }, [client, onProjectNotice, projectId, refetch, setEditorNotice, t, verifyAllChecks]);
 
   const refreshFileTree = useCallback(() => {
     void client.invalidateQueries({ queryKey: codeReviewKeys.directories(projectId) });
@@ -2409,12 +2446,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [client, projectId]);
 
   const refreshFiles = useCallback(() => {
-    setNotice("");
+    setEditorNotice("");
     deferredChangesRefreshRef.current = false;
     refreshFileTree();
     if (canCompare) refreshChanges();
     else void client.invalidateQueries({ queryKey: codeReviewKeys.files(projectId) });
-  }, [canCompare, client, projectId, refreshChanges, refreshFileTree]);
+  }, [canCompare, client, projectId, refreshChanges, refreshFileTree, setEditorNotice]);
 
   const refreshProject = useCallback(() => {
     deferredChangesRefreshRef.current = false;
@@ -2447,7 +2484,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       setRecentFiles((current) => [path, ...current.filter((file) => file !== path)].slice(0, 40));
       if (adaptFiles) recordWorkingFile(project.id, path);
     }
-    setNotice("");
+    setEditorNotice("");
   };
   const openRequestedFile = useEffectEvent((request: CodeFileOpenRequest) => {
     if (request.projectId === project.id) {
@@ -2478,7 +2515,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       if (version !== definitionVersion.current) return;
       const line = source.after.state === "text" ? normalizeReviewText(source.after.text).split("\n")[match.line] : undefined;
       if (line?.slice(match.character, match.character + match.matched.length) !== match.matched) {
-        setNotice(t("codeReview.contentStale"));
+        setEditorNotice(t("codeReview.contentStale"));
         return;
       }
       client.setQueryData(codeReviewKeys.file(project.id, path, false), source);
@@ -2486,7 +2523,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       learnFileAccess(path);
       open(path, "source");
     } catch {
-      if (version === definitionVersion.current) setNotice(t("codeReview.fileFailed"));
+      if (version === definitionVersion.current) setEditorNotice(t("codeReview.fileFailed"));
     }
   };
 
@@ -2643,7 +2680,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (!api.definition) return;
     const version = ++definitionVersion.current;
     setDefinitionDialog(undefined);
-    setNotice(t("codeReview.definitionFinding"));
+    setEditorNotice(t("codeReview.definitionFinding"), "info");
     try {
       const result = await api.definition(project.id, input);
       if (version !== definitionVersion.current) return;
@@ -2651,20 +2688,20 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         case "resolved":
           if (result.targets.length === 1) visitDefinition(result.targets[0], point);
           else if (result.targets.length > 1) {
-            setNotice("");
+            setEditorNotice("");
             setDefinitionDialog({ point, targets: result.targets });
-          } else setNotice(t("codeReview.definitionNotFound"));
+          } else setEditorNotice(t("codeReview.definitionNotFound"));
           break;
         case "disabled":
         case "missingServer":
-        case "notFound": setNotice(t("codeReview.definitionNotFound")); break;
-        case "unsupported": setNotice(t("codeReview.definitionUnsupported")); break;
-        case "offline": setNotice(t("codeReview.languages.offline")); break;
-        case "stale": setNotice(t("codeReview.definitionStale")); break;
-        case "unavailable": setNotice(t("codeReview.definitionUnavailable")); break;
+        case "notFound": setEditorNotice(t("codeReview.definitionNotFound")); break;
+        case "unsupported": setEditorNotice(t("codeReview.definitionUnsupported")); break;
+        case "offline": setEditorNotice(t("codeReview.languages.offline")); break;
+        case "stale": setEditorNotice(t("codeReview.definitionStale")); break;
+        case "unavailable": setEditorNotice(t("codeReview.definitionUnavailable")); break;
       }
     } catch {
-      if (version === definitionVersion.current) setNotice(t("codeReview.definitionUnavailable"));
+      if (version === definitionVersion.current) setEditorNotice(t("codeReview.definitionUnavailable"));
     }
   };
   const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean; focus?: boolean }) => {
@@ -2683,7 +2720,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (closingActive) {
       definitionVersion.current += 1;
       setDefinitionDialog(undefined);
-      setNotice("");
+      setEditorNotice("");
     }
     const remaining = visualTabOrder(nextState);
     const next = closingActive && active !== undefined ? remaining[Math.min(openTabs.indexOf(active), remaining.length - 1)] : active;
@@ -2915,7 +2952,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (next?.comparison) selectComparison(next.path, next.comparison);
   }
   const copy = (text: string, noticeText?: string) => {
-    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setNotice(noticeText ?? t("codeReview.copied"))).catch(() => setNotice(t("codeReview.copyFailed")));
+    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setEditorNotice(noticeText ?? t("codeReview.copied"), "success")).catch(() => setEditorNotice(t("codeReview.copyFailed"), "error"));
   };
   const revealFile = (path: string) => {
     const segments = path.replaceAll("\\", "/").split("/").filter(Boolean);
@@ -2942,7 +2979,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
     void api.entryAbsolutePath(project.id, relPath)
       .then((absolute) => copy(absolute))
-      .catch(() => setNotice(t("codeReview.files.actionFailed")));
+      .catch(() => setEditorNotice(t("codeReview.files.actionFailed"), "error"));
   };
   const pasteCutEntry = (targetDirectory: string) => {
     if (!cutEntry || !api.moveEntry) return;
@@ -2957,7 +2994,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         revealFile(nextPath);
       })
       .catch((error: unknown) => {
-        setNotice(t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"));
+        setEditorNotice(t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"), "error");
       });
   };
   const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean, treeTrigger?: HTMLElement): SchemaObjectMenuAction[] => {
@@ -2975,7 +3012,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         separatorBefore: true,
         run: () => {
           setCutEntry(targetPath);
-          setNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }));
+          setEditorNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }), "success");
         },
       }] : []),
       ...(canPasteCut ? [{
@@ -3670,8 +3707,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       const report = await codeReviewInspectWorktreeSafety(project.id, worktreePath);
       if (report.isPrimary) {
         const msg = t("codeReview.tasks.worktreePrimaryCannotClean");
-        setNotice(msg);
-        onGlobalNotice?.({ text: msg, error: true });
+        onGlobalNotice({ text: msg, tone: "error" });
         return;
       }
       let force = false;
@@ -3692,8 +3728,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         const primaryPath = git?.worktrees?.find((w) => w.primary)?.path;
         if (!primaryPath || !onSwitchWorktreeAsync) {
           const msg = t("codeReview.worktrees.failed");
-          setNotice(msg);
-          onGlobalNotice?.({ text: msg, error: true });
+          onGlobalNotice({ text: msg, tone: "error" });
           return;
         }
         const switched = await onSwitchWorktreeAsync(primaryPath);
@@ -3717,16 +3752,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
 
       if (!workspaceDisposedRef.current) {
         setManagedWorktrees((prev) => prev.filter((wt) => wt.worktreePath !== worktreePath));
-        setNotice(t("codeReview.tasks.cleanWorktreeDone"));
         refreshChanges();
       }
-      onGlobalNotice?.({ text: t("codeReview.tasks.cleanWorktreeDone") });
+      onGlobalNotice({ text: t("codeReview.tasks.cleanWorktreeDone"), tone: "success" });
     } catch (err) {
       const msg = parseGitHubError(err).message || t("settings.github.unexpectedError");
-      if (!workspaceDisposedRef.current) {
-        setNotice(msg);
-      }
-      onGlobalNotice?.({ text: msg, error: true });
+      onGlobalNotice({ text: msg, tone: "error" });
     } finally {
       cleaningWorktreesRef.current.delete(worktreePath);
     }
@@ -4143,10 +4174,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       await preparePrWorktreeForDetail(detail, { openChanges: true });
     } catch (err) {
       const msg = parseGitHubError(err).message || t("settings.github.unexpectedError");
-      if (!workspaceDisposedRef.current) {
-        setNotice(msg);
-      }
-      onGlobalNotice?.({ text: msg, error: true });
+      onGlobalNotice({ text: msg, tone: "error" });
     } finally {
       reviewPrBusyRef.current = false;
       if (!workspaceDisposedRef.current) {
@@ -4237,9 +4265,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       })
       .catch((error) => {
         if (workspaceDisposedRef.current || accountsSeq !== accountsEventSeqRef.current) return;
-        setNotice(typeof error === "string" ? error : error instanceof Error ? error.message : t("settings.github.unexpectedError"));
+        setEditorNotice(typeof error === "string" ? error : error instanceof Error ? error.message : t("settings.github.unexpectedError"), "error");
       });
-  }, [dispatchTaskToAgent, preparePrWorktreeForDispatch, t]);
+  }, [dispatchTaskToAgent, preparePrWorktreeForDispatch, setEditorNotice, t]);
 
   const handleOpenDispatchFromItem = useCallback(async (
     item: GitHubTaskItem,
@@ -4274,8 +4302,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     } catch (err) {
       if (workspaceDisposedRef.current || seq !== dispatchFetchSeqRef.current) return;
       const msg = parseGitHubError(err).message || t("settings.github.unexpectedError");
-      setNotice(msg);
-      onGlobalNotice?.({ text: msg, error: true });
+      onGlobalNotice({ text: msg, tone: "error" });
     }
   }, [gitRemotes, githubMetaLoadedProjectId, onGlobalNotice, project.id, repoBinding?.accountId, t]);
 
@@ -4298,7 +4325,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         onChangesView(worktree.view);
         if (worktree.path !== currentWorktreePath) {
           void onSwitchWorktreeAsync?.(worktree.path).catch(() => {
-            onGlobalNotice?.({ text: t("agentsWorkspace.worktreeOpenFailed"), error: true });
+            onGlobalNotice({ text: t("agentsWorkspace.worktreeOpenFailed"), tone: "error" });
           });
         }
       }
@@ -4341,8 +4368,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         void handleCleanWorktree(wtPath);
       } else {
         const msg = t("codeReview.tasks.worktreeNotFoundToClean");
-        setNotice(msg);
-        onGlobalNotice?.({ text: msg, error: true });
+        onGlobalNotice({ text: msg, tone: "error" });
       }
     }
     onConsumeExternalModalRequest?.();
@@ -4400,7 +4426,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     </Button>}
   </div> : undefined;
   return <>
-    {changesFailed && <p className="code-review-notice" role="alert">{t("codeReview.refreshFailed")}</p>}
+    {changesFailed && !changes.data && <p className="code-review-notice" role="alert">{t("codeReview.refreshFailed")}</p>}
     <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}>
       {(rail) => <>
         <nav ref={activityBar} className="code-review-activity" aria-label={t("codeReview.navigatorMode")} onKeyDown={navigateActivityBar}
@@ -4800,7 +4826,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                         onClick={(event) => {
                           event.preventDefault();
                           indexRowAction.current = null;
-                          setNotice("");
+                          setEditorNotice("");
                           indexMutation.mutate({ all: true, comparison: scope, indexRevision: git.indexRevision });
                         }}
                       />}
@@ -5010,7 +5036,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             baseline={baseline} baselineCommit={baselineCommit} gitControls={diffControls} readPosition={readPosition} savePosition={savePosition} onModeChange={(mode) => {
               definitionVersion.current += 1;
               setDefinitionDialog(undefined);
-              setNotice("");
+              setEditorNotice("");
               setReadingMode(active, mode);
             }}
             onSaved={() => {
@@ -5019,7 +5045,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             }} onRefresh={refreshProject} onCopy={copy}
             arrival={arrival?.key === active ? arrival.destination : undefined} onArrival={(found) => {
               setArrival(undefined);
-              if (found === false) setNotice(t("codeReview.contentStale"));
+              if (found === false) setEditorNotice(t("codeReview.contentStale"));
             }} onBack={back}
             onDefinition={api.definition ? (gesture, mode) => {
               const origin = dependency?.sourceId
@@ -5035,7 +5061,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {renderOutline()}
             </div>{renderDock()}<div className="code-review-reading-status">{renderStatus()}<span>{baseline}</span></div></>}
           </>}
-          <div className="code-review-announcement" role="status">{notice && <p>{notice}</p>}</div>
         </div>
       </>}
     </CodeWorkspaceFrame>
@@ -5127,7 +5152,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           <Button data-modal-focus onClick={() => setRestoreRequest(undefined)}>{t("codeReview.cancel")}</Button>
           <Button variant="danger" disabled={gitBusy || worktreeBusy} onClick={() => {
             setRestoreRequest(undefined);
-            setNotice("");
+            setEditorNotice("");
             restoreMutation.mutate({
               indexRevision: restoreRequest.indexRevision,
               files: restoreRequest.files.map(({ path, evidence }) => ({ path, evidence })),
@@ -5155,8 +5180,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           setStartWorkDetail(null);
           selectTask(task);
           if (warning) {
-            setNotice(warning);
-            onGlobalNotice?.({ text: warning, error: true });
+            onGlobalNotice({ text: warning, tone: "warning" });
           }
           void githubListManagedWorktrees(stableRepoKey).then(setManagedWorktrees).catch(() => {});
           if (onSwitchWorktree && worktreePath && worktreePath !== currentWorktreePath) {

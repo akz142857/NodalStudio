@@ -161,7 +161,6 @@
 /* ── 4. Top Contextual Banners & Inline Toolbars ────────────────────────── */
 .active-task-bar,
 .app-update-banner,
-.query-save-feedback,
 .code-pr-diff-banner,
 .terminal-find-bar {
   animation: ds-panel-slide-down var(--ds-motion-ui) var(--ds-ease-out);
@@ -270,7 +269,6 @@
   .app-update-banner,
   .global-note-panel,
   .relationship-more > div,
-  .query-save-feedback,
   .code-pr-diff-banner,
   .terminal-find-bar,
   .schema-object-menu,
