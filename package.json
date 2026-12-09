@@ -1,6 +1,6 @@
 {
   "name": "nodalstudio",
-  "version": "1.7.20",
+  "version": "1.8.0",
   "private": true,
   "packageManager": "pnpm@10.32.1",
   "engines": {
